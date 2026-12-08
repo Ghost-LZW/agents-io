@@ -388,6 +388,27 @@
           "type": "number"
         }
       }
+    },
+    "activeRule": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "ruleId",
+        "stepIndex"
+      ],
+      "properties": {
+        "ruleId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "stepIndex": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
     }
   }
 }

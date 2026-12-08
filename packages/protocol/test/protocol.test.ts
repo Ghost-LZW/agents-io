@@ -776,4 +776,267 @@ describe('waiting requests risk classification and additive schemas', () => {
       }),
     ).toEqual([]);
   });
+
+  it('validates IO Rules schemas, duration helpers, additive request fields, resolve passOn variant, and rules.* frames #PR-1 #RQ-6 #RQ-7', async () => {
+    const {
+      AgentResolver,
+      AppointedDecision,
+      CLIENT_FRAME_TYPES,
+      ClientCommand,
+      ClientFrame,
+      HOST_REQUEST_FRAME_TYPES,
+      IoRule,
+      IoRuleDraft,
+      IoRuleExecutionPlan,
+      IoRuleTestResult,
+      IoRuleTestSample,
+      OpenRequest,
+      PROTOCOL_VERSION,
+      RequestOverturnArgs,
+      ResolvedBy,
+      RuleDuration,
+      RulesAddArgs,
+      RulesAddResult,
+      RulesListArgs,
+      RulesListResult,
+      RulesRemoveArgs,
+      RulesRemoveResult,
+      RulesTestArgs,
+      RulesTestResult,
+      STORED_RULE_ID_PATTERN,
+      USER_RULE_ID_PATTERN,
+      formatRuleDuration,
+      parseRuleDuration,
+    } = await import('../src/index.js');
+
+    // Duration parsing and formatting
+    expect(parseRuleDuration(0)).toBe(0);
+    expect(parseRuleDuration(500)).toBe(500);
+    expect(parseRuleDuration('0s')).toBe(0);
+    expect(parseRuleDuration('30s')).toBe(30_000);
+    expect(parseRuleDuration('10m')).toBe(600_000);
+    expect(parseRuleDuration('2h')).toBe(7_200_000);
+    expect(parseRuleDuration('7d')).toBe(604_800_000);
+    expect(parseRuleDuration('250ms')).toBe(250);
+    // Rejects invalid, negative, float, NaN, overflow
+    expect(parseRuleDuration(-1)).toBeUndefined();
+    expect(parseRuleDuration(1.5)).toBeUndefined();
+    expect(parseRuleDuration(Number.NaN)).toBeUndefined();
+    expect(parseRuleDuration(Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(parseRuleDuration(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
+    expect(parseRuleDuration('-5s')).toBeUndefined();
+    expect(parseRuleDuration('5w')).toBeUndefined();
+    expect(parseRuleDuration('10')).toBeUndefined();
+    expect(parseRuleDuration('99999999999999999999d')).toBeUndefined();
+    expect(parseRuleDuration('9007199254740992ms')).toBeUndefined();
+
+    expect(formatRuleDuration(0)).toBe('0s');
+    expect(formatRuleDuration(250)).toBe('250ms');
+    expect(formatRuleDuration(30_000)).toBe('30s');
+    expect(formatRuleDuration(600_000)).toBe('10m');
+    expect(formatRuleDuration(7_200_000)).toBe('2h');
+    expect(formatRuleDuration(604_800_000)).toBe('7d');
+    expect(() => formatRuleDuration(-1)).toThrow(RangeError);
+    expect(() => formatRuleDuration(1.5)).toThrow(RangeError);
+
+    expect(errors(RuleDuration, '30s')).toEqual([]);
+    expect(errors(RuleDuration, 0)).toEqual([]);
+    expect(check(RuleDuration, -1)).toBe(false);
+    expect(check(RuleDuration, '10x')).toBe(false);
+
+    // ID pattern separation
+    const userRe = new RegExp(USER_RULE_ID_PATTERN);
+    const storedRe = new RegExp(STORED_RULE_ID_PATTERN);
+    expect(userRe.test('owner-requests')).toBe(true);
+    expect(userRe.test('default:request-lifecycle')).toBe(false);
+    expect(userRe.test('legacy:policy:requests')).toBe(false);
+    expect(storedRe.test('owner-requests')).toBe(true);
+    expect(storedRe.test('default:request-lifecycle')).toBe(true);
+    expect(storedRe.test('legacy:host-binding:abc-123:requests')).toBe(true);
+    expect(storedRe.test('other:foo')).toBe(false);
+
+    // Rule draft & stored rule schemas
+    const draft = {
+      id: 'owner-requests',
+      label: 'Inbox first then chat channel',
+      on: ['request' as const],
+      when: { agents: ['worker-agent'], bindings: ['b1'], maxRisk: 'low' as const },
+      steps: [
+        { after: '0s', target: { kind: 'inbox' as const }, standing: 'answer' as const },
+        { after: '30s', target: { kind: 'channel' as const, channel: 'chat-channel' }, standing: 'answer' as const },
+        { after: '24h', target: { kind: 'expire' as const } },
+      ],
+    };
+    expect(errors(IoRuleDraft, draft)).toEqual([]);
+    expect(check(IoRuleDraft, { ...draft, id: 'default:bad' })).toBe(false);
+    expect(check(IoRuleDraft, { ...draft, extra: true })).toBe(false);
+
+    const storedRule = {
+      ...draft,
+      id: 'legacy:feed:r0',
+      enabled: true,
+      priority: 0,
+      source: 'legacy' as const,
+      createdBy: 'owner:alice',
+      createdAt: 1000,
+    };
+    expect(errors(IoRule, storedRule)).toEqual([]);
+
+    // Dry-run sample & result schemas
+    const sample = {
+      event: 'request' as const,
+      sessionKey: 'worker-agent:main',
+      agent: 'worker-agent',
+      bindingId: 'b1',
+      requestKind: 'tool_approval' as const,
+      riskLevel: 'low' as const,
+      isOwner: true,
+    };
+    expect(errors(IoRuleTestSample, sample)).toEqual([]);
+    const plan = {
+      ownerEligible: true,
+      inbox: true,
+      agentAnswerSteps: [],
+      agentObserveSteps: [],
+      channelSteps: [
+        {
+          ruleId: 'owner-requests',
+          ruleSource: 'config' as const,
+          stepIndex: 1,
+          stepKey: 'step:owner-requests:1',
+          afterMs: 30_000,
+          target: { kind: 'channel' as const, channel: 'chat-channel' },
+          standing: 'answer' as const,
+        },
+      ],
+      steps: [],
+      skipped: [],
+      allowsHeadlessUpgrade: true,
+    };
+    expect(errors(IoRuleExecutionPlan, plan)).toEqual([]);
+    const testResult = {
+      matched: [{ ruleId: 'owner-requests', source: 'config' as const, priority: 0, specificity: 1500 }],
+      plan,
+      notes: [],
+    };
+    expect(errors(IoRuleTestResult, testResult)).toEqual([]);
+    expect(errors(RulesListArgs, { includeAll: true })).toEqual([]);
+    expect(errors(RulesListResult, { rules: [storedRule] })).toEqual([]);
+    expect(errors(RulesAddArgs, { rule: draft })).toEqual([]);
+    expect(errors(RulesAddResult, { rule: storedRule })).toEqual([]);
+    expect(errors(RulesRemoveArgs, { ruleId: 'legacy:feed:r0' })).toEqual([]);
+    expect(errors(RulesRemoveResult, { removed: true, rule: storedRule })).toEqual([]);
+    expect(errors(RulesTestArgs, { sample })).toEqual([]);
+    expect(errors(RulesTestResult, testResult)).toEqual([]);
+
+    // Additive fields on existing request schemas
+    expect(
+      errors(AgentResolver, {
+        kind: 'agent',
+        sessionKey: 'helper:main',
+        appointedBy: 'owner:alice',
+        appointmentId: 'helper-low-risk',
+        ruleId: 'helper-low-risk',
+        stepIndex: 0,
+        timeoutMs: 120_000,
+        kinds: ['tool_approval'],
+        maxRisk: 'low',
+      }),
+    ).toEqual([]);
+    expect(
+      errors(ResolvedBy, {
+        kind: 'agent',
+        id: 'session:helper:main',
+        where: 'rule:helper-low-risk',
+        appointedBy: 'owner:alice',
+        appointmentId: 'helper-low-risk',
+        ruleId: 'helper-low-risk',
+      }),
+    ).toEqual([]);
+    expect(
+      errors(OpenRequest, {
+        sessionKey: 'worker:1',
+        requestId: 'r1',
+        kind: 'tool_approval',
+        title: 'Run tests',
+        openedAt: 1000,
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        answerable: true,
+        activeRule: { ruleId: 'owner-requests', stepIndex: 1, label: 'Inbox first' },
+      }),
+    ).toEqual([]);
+    expect(
+      errors(AppointedDecision, {
+        id: 'dec-1',
+        sessionKey: 'worker:1',
+        turnKey: 't1',
+        requestId: 'r1',
+        requestKind: 'tool_approval',
+        requestTitle: 'Run tests',
+        riskLevel: 'low',
+        appointmentId: 'helper-low-risk',
+        ruleId: 'helper-low-risk',
+        appointedBy: 'owner:alice',
+        delegateSessionKey: 'helper:main',
+        decision: { kind: 'allow_once' },
+        decidedAt: 2000,
+      }),
+    ).toEqual([]);
+    expect(errors(RequestOverturnArgs, { sessionKey: 'worker:1', requestId: 'r1', revokeRule: true })).toEqual([]);
+
+    // Discriminated resolve variants on ClientCommand
+    expect(
+      errors(ClientCommand, {
+        type: 'resolve',
+        sessionKey: 'worker:1',
+        requestId: 'r1',
+        decision: { kind: 'allow_once' },
+        note: 'safe read',
+        // Open Variant 1 keeps full Command with `origin` valid
+        origin: { kind: 'human', principal: { id: 'owner:alice', labels: ['owner'] }, evidence: 'daemon', via: 'local' },
+      }),
+    ).toEqual([]);
+    expect(
+      errors(ClientCommand, {
+        type: 'resolve',
+        sessionKey: 'worker:1',
+        requestId: 'r1',
+        passOn: true,
+        note: 'ambiguous path',
+      }),
+    ).toEqual([]);
+    // Variant 2 rejects extra keys (`decision`, `onBehalfOf`) and non-true `passOn`
+    expect(
+      check(ClientCommand, {
+        type: 'resolve',
+        sessionKey: 'worker:1',
+        requestId: 'r1',
+        passOn: true,
+        onBehalfOf: 'owner:alice',
+      }),
+    ).toBe(false);
+    expect(
+      check(ClientCommand, {
+        type: 'resolve',
+        sessionKey: 'worker:1',
+        requestId: 'r1',
+        passOn: false,
+      }),
+    ).toBe(false);
+
+    // ClientFrame `rules.*` frames & disjointness from HOST_REQUEST_FRAME_TYPES
+    const hostSet = new Set<string>(HOST_REQUEST_FRAME_TYPES);
+    for (const t of ['rules.list', 'rules.add', 'rules.remove', 'rules.test']) {
+      expect(CLIENT_FRAME_TYPES).toContain(t);
+      expect(hostSet.has(t)).toBe(false);
+    }
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.list', id: 'r1', includeAll: true })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.add', id: 'r2', rule: draft })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.remove', id: 'r3', ruleId: 'owner-requests' })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.test', id: 'r4', sample })).toEqual([]);
+    expect(check(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.remove', id: 'r5', ruleId: 'bad id' })).toBe(false);
+  });
 });

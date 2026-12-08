@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/RuleDuration",
+  "anyOf": [
+    {
+      "minimum": 0,
+      "type": "integer"
+    },
+    {
+      "pattern": "^[0-9]+(ms|s|m|h|d)$",
+      "type": "string"
+    }
+  ]
+}

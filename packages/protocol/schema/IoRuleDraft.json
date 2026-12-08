@@ -1,0 +1,311 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleDraft",
+  "additionalProperties": false,
+  "type": "object",
+  "required": [
+    "on",
+    "steps"
+  ],
+  "properties": {
+    "id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "type": "string"
+    },
+    "label": {
+      "minLength": 1,
+      "maxLength": 64,
+      "type": "string"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "priority": {
+      "minimum": -1000,
+      "maximum": 1000,
+      "type": "integer"
+    },
+    "on": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "request",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "type": "string"
+          },
+          {
+            "const": "question",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "type": "string"
+          },
+          {
+            "const": "letter",
+            "type": "string"
+          },
+          {
+            "const": "stalled",
+            "type": "string"
+          },
+          {
+            "const": "notice",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "when": {
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "agents": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "bindings": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "kinds": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "tool_approval",
+                "type": "string"
+              },
+              {
+                "const": "file_change",
+                "type": "string"
+              },
+              {
+                "const": "permissions",
+                "type": "string"
+              },
+              {
+                "const": "question",
+                "type": "string"
+              },
+              {
+                "const": "elicitation",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "minRisk": {
+          "anyOf": [
+            {
+              "const": "low",
+              "type": "string"
+            },
+            {
+              "const": "medium",
+              "type": "string"
+            },
+            {
+              "const": "high",
+              "type": "string"
+            }
+          ]
+        },
+        "maxRisk": {
+          "anyOf": [
+            {
+              "const": "low",
+              "type": "string"
+            },
+            {
+              "const": "medium",
+              "type": "string"
+            },
+            {
+              "const": "high",
+              "type": "string"
+            }
+          ]
+        },
+        "minDurationMs": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      }
+    },
+    "steps": {
+      "minItems": 1,
+      "maxItems": 16,
+      "type": "array",
+      "items": {
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[0-9]+(ms|s|m|h|d)$",
+                "type": "string"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[0-9]+(ms|s|m|h|d)$",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "ttlMs": {
+      "minimum": 1000,
+      "type": "integer"
+    },
+    "expiresAt": {
+      "type": "number"
+    }
+  }
+}

@@ -93,6 +93,10 @@
             "minLength": 1,
             "type": "string"
           },
+          "ruleId": {
+            "minLength": 1,
+            "type": "string"
+          },
           "appointedBy": {
             "minLength": 1,
             "type": "string"

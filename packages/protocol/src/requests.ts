@@ -61,6 +61,10 @@ export const AgentResolver = Type.Object({
   sessionKey: Type.String({ minLength: 1 }),
   appointedBy: Type.String({ minLength: 1 }),
   appointmentId: Type.String({ minLength: 1 }),
+  /** Originating IO rule id when delegated by `io.rules`. */
+  ruleId: Type.Optional(Type.String({ minLength: 1 })),
+  /** Zero-based step index inside the originating IO rule. */
+  stepIndex: Type.Optional(Type.Integer({ minimum: 0 })),
   timeoutMs: Type.Integer({ minimum: 5_000, maximum: 900_000 }),
   kinds: Type.Array(RequestKind, { minItems: 1 }),
   maxRisk: Type.Union([Type.Literal('low'), Type.Literal('medium')]),
@@ -113,6 +117,8 @@ export const ResolvedBy = Type.Union([
     appointedBy: Type.Optional(Type.String({ minLength: 1 })),
     /** Appointment id authorizing the delegate agent (`kind: 'agent'` only, `RQ-8`). */
     appointmentId: Type.Optional(Type.String({ minLength: 1 })),
+    /** IO rule id authorizing the delegate agent (`kind: 'agent'` only, `io.rules`). */
+    ruleId: Type.Optional(Type.String({ minLength: 1 })),
   }),
   Type.Literal('timeout'),
   Type.Literal('runtime_cancelled'),
@@ -300,6 +306,17 @@ export const OpenRequest = Type.Object(
         { additionalProperties: true },
       ),
     ),
+    /** Active IO rule step handling this request (`io.rules`). */
+    activeRule: Type.Optional(
+      Type.Object(
+        {
+          ruleId: Type.String({ minLength: 1 }),
+          stepIndex: Type.Integer({ minimum: 0 }),
+          label: Type.Optional(Type.String()),
+        },
+        { additionalProperties: true },
+      ),
+    ),
   },
   { additionalProperties: true },
 );
@@ -438,6 +455,8 @@ export const AppointedDecision = Type.Object(
     requestTitle: Type.String(),
     riskLevel: RequestRiskLevel,
     appointmentId: Type.String({ minLength: 1 }),
+    /** IO rule id that authorized the delegate agent (mirrors `appointmentId` for rule-backed answers). */
+    ruleId: Type.Optional(Type.String({ minLength: 1 })),
     appointedBy: Type.String({ minLength: 1 }),
     delegateSessionKey: Type.String({ minLength: 1 }),
     delegateAgent: Type.Optional(Type.String()),
@@ -483,6 +502,7 @@ export const RequestOverturnArgsFields = {
   note: Type.Optional(Type.String({ maxLength: 2000 })),
   interrupt: Type.Optional(Type.Boolean()),
   revokeAppointment: Type.Optional(Type.Boolean()),
+  revokeRule: Type.Optional(Type.Boolean()),
 };
 export const RequestOverturnArgs = Type.Object(RequestOverturnArgsFields, { additionalProperties: false });
 export type RequestOverturnArgs = Static<typeof RequestOverturnArgs>;

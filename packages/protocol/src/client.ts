@@ -19,6 +19,12 @@ import {
   Decision,
   RequestOverturnArgsFields,
 } from './requests.js';
+import {
+  RulesAddArgsFields,
+  RulesListArgsFields,
+  RulesRemoveArgsFields,
+  RulesTestArgsFields,
+} from './rules.js';
 import { SessionReadFields } from './refs.js';
 import {
   ListenAddFields,
@@ -69,14 +75,28 @@ export const ClientCommand = Type.Union([
     expectedTurnId: Type.Optional(Type.String()),
   }),
   Type.Object({ type: Type.Literal('interrupt'), sessionKey: Type.String(), turnId: Type.Optional(Type.String()), cancelQueue: Type.Optional(Type.Boolean()) }),
+  // Variant 1: Answer a request (`decision` REQUIRED — keeps `ClientCommand` open so full `Command`
+  // with `origin` stays valid; `passOn` is disallowed on Variant 1 and rejected in `Gateway.command`).
   Type.Object({
     type: Type.Literal('resolve'),
-    sessionKey: Type.String(),
-    requestId: Type.String(),
+    sessionKey: Type.String({ minLength: 1 }),
+    requestId: Type.String({ minLength: 1 }),
     decision: Decision,
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
     /** Host connections only: answer as this principal (checked against a `human` resolver's principals; recorded with `via`). */
     onBehalfOf: Type.Optional(Type.String()),
   }),
+  // Variant 2: Pass on a rule-delegated request (session callers ONLY; `decision` & `onBehalfOf` disallowed).
+  Type.Object(
+    {
+      type: Type.Literal('resolve'),
+      sessionKey: Type.String({ minLength: 1 }),
+      requestId: Type.String({ minLength: 1 }),
+      passOn: Type.Literal(true),
+      note: Type.Optional(Type.String({ maxLength: 1000 })),
+    },
+    { additionalProperties: false },
+  ),
   Type.Object({
     type: Type.Literal('control'),
     sessionKey: Type.String(),
@@ -587,6 +607,46 @@ export const ClientFrame = Type.Union([
       type: Type.Literal('request.appointed.reply'),
       id: Type.String(),
       ...AppointedReplyArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** List active (or all) IO rules (feature `io.rules`, owner/host only). Value: `RulesListResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('rules.list'),
+      id: Type.String(),
+      ...RulesListArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Create a runtime IO rule (feature `io.rules`, owner/host only). Value: `RulesAddResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('rules.add'),
+      id: Type.String(),
+      ...RulesAddArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Revoke/remove an IO rule (feature `io.rules`, owner/host only). Value: `RulesRemoveResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('rules.remove'),
+      id: Type.String(),
+      ...RulesRemoveArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Dry-run simulate IO rules against a synthetic or live event sample (feature `io.rules`, owner/host only). Value: `RulesTestResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('rules.test'),
+      id: Type.String(),
+      ...RulesTestArgsFields,
     },
     { additionalProperties: false },
   ),
@@ -1733,5 +1793,5 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

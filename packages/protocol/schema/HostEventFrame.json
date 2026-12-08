@@ -3982,6 +3982,14 @@
                           "minLength": 1,
                           "type": "string"
                         },
+                        "ruleId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "stepIndex": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "timeoutMs": {
                           "minimum": 5000,
                           "maximum": 900000,
@@ -5490,6 +5498,14 @@
                         "appointmentId": {
                           "minLength": 1,
                           "type": "string"
+                        },
+                        "ruleId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "stepIndex": {
+                          "minimum": 0,
+                          "type": "integer"
                         },
                         "timeoutMs": {
                           "minimum": 5000,

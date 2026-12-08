@@ -121,6 +121,9 @@
     },
     "revokeAppointment": {
       "type": "boolean"
+    },
+    "revokeRule": {
+      "type": "boolean"
     }
   }
 }

@@ -219,6 +219,66 @@ export interface RequestMilestoneEvent {
   screen?: boolean;
 }
 
+/** Next scheduled milestone returned by `RequestScheduleDriver.nextMilestone` (docs/design/io-rules §2.3). */
+export interface RequestNextMilestone {
+  action: 'deliver_steps' | 'default_assume' | 'expire_park';
+  at: number;
+  token?: string;
+  meta?: {
+    nextAction?: RequestNextAction;
+    nextActionAt?: number;
+    nextReminderIndex?: number;
+    defaultAt?: number;
+    expiresAt?: number;
+  };
+}
+
+/** Read-only query passed to `RequestScheduleDriver.nextMilestone`. */
+export interface RequestMilestoneQuery {
+  sessionKey: string;
+  turnId?: string;
+  turnKey: string;
+  requestId: string;
+  request: BodyOf<'request.opened'>;
+  resolver: Resolver;
+  ctx: TurnContext;
+  openedAt: number;
+  waitingSince: number;
+  now: number;
+  riskLevel: RequestRiskLevel;
+  screen?: boolean;
+  declaredDefaults?: Record<string, string | string[]>;
+  /** Effective expiry ceiling from harness `req.expiresAt` / host `HumanResolver.timeoutMs` / `LaneOptions.requestTimeoutMs`. */
+  expireCapAt?: number;
+  reminderStage: number;
+}
+
+/** Arguments passed to `RequestScheduleDriver.fireSteps` when `deliver_steps` is due. */
+export interface RequestStepFireArgs extends RequestMilestoneQuery {
+  token?: string;
+  initial?: boolean;
+}
+
+/** Result returned by `RequestScheduleDriver.fireSteps` so `Lane` stays synchronized with durable wait state. */
+export interface RequestStepFireResult {
+  delivered: boolean;
+  state?: RequestWaitState;
+  reminderStage?: number;
+  remindedAt?: number[];
+  nextAction?: RequestNextAction;
+  nextActionAt?: number;
+  nextReminderIndex?: number;
+}
+
+/**
+ * Boundary-clean timed-step scheduler injected into `LaneOptions` so `Lane` owns `Lane.serial()`
+ * timing, `RS-7` confirmation gating, and `settle()` ordering without importing `@agents-io/kernel`.
+ */
+export interface RequestScheduleDriver {
+  nextMilestone(ctx: RequestMilestoneQuery): RequestNextMilestone | undefined;
+  fireSteps(ctx: RequestStepFireArgs): Promise<RequestStepFireResult>;
+}
+
 /** Summary of an expired-parked request returned by `LookupExpiredRequest`. */
 export interface ExpiredRequestInfo {
   sessionKey: string;
@@ -349,6 +409,8 @@ export interface LaneOptions {
   onRequestWaitState?: (update: RequestWaitStateUpdate) => void;
   /** Called when a waiting reminder milestone fires (at most once per overdue catch-up). Return `false` if deferred/uncommitted. */
   onRequestMilestone?: (event: RequestMilestoneEvent) => boolean | void | Promise<boolean | void>;
+  /** Boundary-clean IO Rules timed-step scheduler driver (`deliver_steps` / `default_assume` / `expire_park`). */
+  requestScheduler?: RequestScheduleDriver;
   /** Hydrate persisted waiting state for a request across a daemon restart. */
   initialWaitState?: (args: { sessionKey: string; turnId?: string; turnKey: string; requestId: string }) => InitialRequestWaitState | undefined;
   /** Look up a persisted expired-parked request so late answers return `request_expired` + `resumeHint`. */
@@ -1400,7 +1462,7 @@ export class Lane {
       const resolver = req.resolver;
       if (!resolver) continue;
       const meta = snap.pendingMeta?.[req.requestId];
-      const screen = observed?.answers === 'screen' && req.allowedDecisions.length > 0;
+      const screen = observed?.answers === 'none' || observed?.answers === 'screen';
       const openedAt = meta?.openedAt ?? Date.now();
       const turnId = meta?.turnId;
       const tKey = requestTurnKey(turnId, openedAt);
@@ -3665,6 +3727,17 @@ export class Lane {
           ) {
             existing.waitTracked = true;
             await this.arm(b.requestId, existing);
+          } else if (
+            this.o.requestScheduler &&
+            existing.resolver.kind === 'human' &&
+            existing.resolver.principals.length === 0 &&
+            observed
+          ) {
+            existing.screen = true;
+            if (this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(existing, Date.now())) !== undefined) {
+              existing.waitTracked = true;
+              await this.arm(b.requestId, existing);
+            }
           }
           this.refreshState();
           return;
@@ -3689,6 +3762,7 @@ export class Lane {
         resolver,
         turnId: reqTurnId,
         audience: audienceFor(resolver, e.audience),
+        screen: true,
         confirmed: true,
         openedAt,
         waitingSince: now,
@@ -3702,7 +3776,14 @@ export class Lane {
       this.expiredByRequest.delete(b.requestId);
       this.nonExpiredResolvedIds.delete(b.requestId);
       this.requests.set(b.requestId, p);
+      const trackObs =
+        this.o.requestScheduler !== undefined &&
+        this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now)) !== undefined;
+      const preNotified = trackObs ? this.prepareInitialWaitState(p) : false;
       this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+      if (trackObs) {
+        await this.arm(b.requestId, p, { initial: true, preNotified });
+      }
       this.refreshState();
       return;
     }
@@ -3907,7 +3988,12 @@ export class Lane {
     this.expiredByRequest.delete(b.requestId);
     this.nonExpiredResolvedIds.delete(b.requestId);
     this.requests.set(b.requestId, p);
-    const trackWait = resolver.kind === 'host' || (resolver.kind === 'human' && resolver.principals.length > 0);
+    const trackWait =
+      resolver.kind === 'host' ||
+      (resolver.kind === 'human' &&
+        (resolver.principals.length > 0 ||
+          (this.o.requestScheduler !== undefined &&
+            this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now)) !== undefined)));
     const preNotified = trackWait ? this.prepareInitialWaitState(p) : false;
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
     if (trackWait) {
@@ -4403,13 +4489,51 @@ export class Lane {
     return best;
   }
 
-  private scheduleMilestoneTimer(id: string, p: PendingRequest): void {
+  private computeExpireCapAt(p: PendingRequest): number | undefined {
+    if (p.screen) return undefined;
+    let cap: number | undefined;
+    const applyCap = (candidate: number | undefined): void => {
+      if (candidate === undefined || !Number.isFinite(candidate)) return;
+      cap = cap === undefined ? candidate : Math.min(cap, candidate);
+    };
+    applyCap(p.body.expiresAt);
+    if (p.resolver.kind === 'human' && p.resolver.timeoutMs !== undefined && Number.isFinite(p.resolver.timeoutMs) && p.resolver.timeoutMs >= 1) {
+      applyCap(p.waitingSince + Math.floor(p.resolver.timeoutMs));
+    }
+    if (this.o.requestTimeoutMs !== undefined && Number.isFinite(this.o.requestTimeoutMs) && this.o.requestTimeoutMs >= 1) {
+      applyCap(p.waitingSince + Math.floor(this.o.requestTimeoutMs));
+    }
+    return cap;
+  }
+
+  private buildMilestoneQuery(p: PendingRequest, now: number): RequestMilestoneQuery {
+    const expireCapAt = this.computeExpireCapAt(p);
+    return {
+      sessionKey: this.sessionKey,
+      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+      turnKey: requestTurnKey(p.turnId, p.openedAt),
+      requestId: p.body.requestId,
+      request: p.body,
+      resolver: p.resolver,
+      ctx: this.context(p.turnId),
+      openedAt: p.openedAt,
+      waitingSince: p.waitingSince,
+      now,
+      riskLevel: p.riskLevel,
+      ...(p.screen ? { screen: true } : {}),
+      ...(p.declaredDefaults !== undefined ? { declaredDefaults: p.declaredDefaults } : {}),
+      ...(expireCapAt !== undefined ? { expireCapAt } : {}),
+      reminderStage: p.reminderStage,
+    };
+  }
+
+  private scheduleMilestoneTimer(id: string, p: PendingRequest, wakeAt = p.nextActionAt): void {
     if (p.timer) {
       clearTimeout(p.timer);
       p.timer = undefined;
     }
-    if (p.nextActionAt === undefined) return;
-    const delay = Math.min(MAX_TIMER_MS, Math.max(0, p.nextActionAt - Date.now()));
+    if (wakeAt === undefined) return;
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, wakeAt - Date.now()));
     p.timer = setTimeout(() => {
       void this.serial(() => this.arm(id, p, { fromTimer: true })).catch(() => undefined);
     }, delay);
@@ -4425,6 +4549,34 @@ export class Lane {
   private prepareInitialWaitState(p: PendingRequest, opts?: { updated?: boolean }): boolean {
     p.waitTracked = true;
     const now = Date.now();
+    if (this.o.requestScheduler) {
+      const next = this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now));
+      p.expiresAt = p.screen ? undefined : next?.meta?.expiresAt;
+      p.defaultAt = p.screen ? undefined : next?.meta?.defaultAt;
+      if (
+        !p.screen &&
+        next &&
+        (next.action === 'expire_park' || next.action === 'default_assume') &&
+        next.at <= now
+      ) {
+        return false;
+      }
+      if (next && next.action === 'deliver_steps' && next.at <= now) {
+        p.nextAction = next.meta?.nextAction;
+        p.nextActionAt = next.meta?.nextActionAt;
+        p.nextReminderIndex = next.meta?.nextReminderIndex;
+      } else if (next) {
+        p.nextAction = next.meta?.nextAction ?? (next.action === 'deliver_steps' ? 'remind' : next.action);
+        p.nextActionAt = next.meta?.nextActionAt ?? next.at;
+        p.nextReminderIndex = next.meta?.nextReminderIndex;
+      } else {
+        p.nextAction = undefined;
+        p.nextActionAt = undefined;
+        p.nextReminderIndex = undefined;
+      }
+      this.notifyWaitState(p, { updated: opts?.updated ?? false });
+      return true;
+    }
     const expiresAt = p.screen ? undefined : p.expiresAt;
     const defaultAt = p.screen ? undefined : p.defaultAt;
     if ((expiresAt !== undefined && now >= expiresAt) || (defaultAt !== undefined && now >= defaultAt)) {
@@ -4439,18 +4591,110 @@ export class Lane {
   }
 
   /**
-   * Schedule or catch up waiting milestones (`default_assume`, `remind`, `expire_park`) for `p` (`RQ-7`).
+   * Schedule or catch up waiting milestones (`default_assume`, `remind`/`deliver_steps`, `expire_park`) for `p` (`RQ-7`).
+   * Strictly gated by `p.confirmed !== false` (`RS-7`).
    * Evaluates overdue milestones in strict priority order:
-   *   1. past `expiresAt` -> park immediately (0 reminders)
-   *   2. past `defaultAt` -> assume default immediately (0 reminders)
-   *   3. multiple reminders overdue -> jump to highest overdue stage and fire at most 1 reminder
+   *   1. past `expiresAt` -> park immediately (0 channel pushes / reminders)
+   *   2. past `defaultAt` -> assume default immediately (0 channel pushes / reminders)
+   *   3. overdue timed steps / reminders -> catch up without bursts
    */
   private async arm(id: string, p: PendingRequest, opts?: { initial?: boolean; preNotified?: boolean; fromTimer?: boolean }): Promise<void> {
     if (p.timer) {
       clearTimeout(p.timer);
       p.timer = undefined;
     }
-    if (this.closed || this.requests.get(id) !== p) return;
+    if (this.closed || this.requests.get(id) !== p || p.confirmed === false) return;
+
+    if (this.o.requestScheduler) {
+      let curOpts = opts;
+      for (let iter = 0; iter < 8; iter++) {
+        if (this.closed || this.requests.get(id) !== p) return;
+        const now = Date.now();
+        const query = this.buildMilestoneQuery(p, now);
+        const next = this.o.requestScheduler.nextMilestone(query);
+        if (!next) {
+          const changed =
+            p.nextAction !== undefined ||
+            p.nextActionAt !== undefined ||
+            p.nextReminderIndex !== undefined ||
+            p.expiresAt !== undefined ||
+            p.defaultAt !== undefined;
+          p.expiresAt = undefined;
+          p.defaultAt = undefined;
+          p.nextAction = undefined;
+          p.nextActionAt = undefined;
+          p.nextReminderIndex = undefined;
+          if ((!curOpts?.preNotified && !curOpts?.fromTimer) || changed) {
+            this.notifyWaitState(p, { updated: curOpts?.initial !== true });
+          }
+          return;
+        }
+        p.expiresAt = p.screen ? undefined : next.meta?.expiresAt;
+        p.defaultAt = p.screen ? undefined : next.meta?.defaultAt;
+
+        if (next.at <= now) {
+          if (next.action === 'expire_park') {
+            if (p.screen) return;
+            await this.expireRequest(id);
+            return;
+          }
+          if (next.action === 'default_assume') {
+            if (p.screen) return;
+            await this.assumeDefault(id);
+            return;
+          }
+          let res: RequestStepFireResult;
+          try {
+            res = await this.o.requestScheduler.fireSteps({
+              ...query,
+              ...(next.token !== undefined ? { token: next.token } : {}),
+              ...(curOpts?.initial ? { initial: true } : {}),
+            });
+          } catch {
+            res = { delivered: false };
+          }
+          if (this.closed || this.requests.get(id) !== p) return;
+          if (res.state !== undefined) p.waitState = res.state;
+          if (res.reminderStage !== undefined) p.reminderStage = Math.max(p.reminderStage, res.reminderStage);
+          if (res.remindedAt !== undefined) p.remindedAt = [...res.remindedAt];
+          if (!res.delivered) {
+            if (res.nextAction !== undefined || res.nextActionAt !== undefined) {
+              p.nextAction = res.nextAction;
+              p.nextActionAt = res.nextActionAt;
+              p.nextReminderIndex = res.nextReminderIndex;
+            }
+            // Deferred or already settled: do not spin; schedule next future milestone if known.
+            if (next.meta?.nextActionAt !== undefined && next.meta.nextActionAt > now) {
+              this.scheduleMilestoneTimer(id, p, next.meta.nextActionAt);
+            }
+            return;
+          }
+          p.nextAction = res.nextAction;
+          p.nextActionAt = res.nextActionAt;
+          p.nextReminderIndex = res.nextReminderIndex;
+          curOpts = { ...curOpts, preNotified: true };
+          continue;
+        }
+
+        const nextAction = next.meta?.nextAction ?? (next.action === 'deliver_steps' ? 'remind' : next.action);
+        const nextActionAt = next.meta?.nextActionAt ?? next.at;
+        const nextReminderIndex = next.meta?.nextReminderIndex;
+        const changed =
+          p.nextAction !== nextAction ||
+          p.nextActionAt !== nextActionAt ||
+          p.nextReminderIndex !== nextReminderIndex;
+        p.nextAction = nextAction;
+        p.nextActionAt = nextActionAt;
+        p.nextReminderIndex = nextReminderIndex;
+        if ((!curOpts?.preNotified && !curOpts?.fromTimer) || changed) {
+          this.notifyWaitState(p, { updated: curOpts?.initial !== true });
+        }
+        this.scheduleMilestoneTimer(id, p, next.at);
+        return;
+      }
+      return;
+    }
+
     const now = Date.now();
     const expiresAt = p.screen ? undefined : p.expiresAt;
     const defaultAt = p.screen ? undefined : p.defaultAt;
@@ -4608,7 +4852,7 @@ export class Lane {
     const reason = unparkable ? 'expired_unparkable' : 'expired_parked';
     const resumeHint = buildResumeHint(this.sessionKey, p.body.title, unparkable);
 
-    // 1. Commit durable expiry first (before any async harness I/O).
+    // 1. Commit durable expiry and terminal `request_wait_state` atomically before any async harness I/O.
     this.dropPending(id, p);
     const k = turnReqKey(p.turnId, id);
     this.resolvedIds.add(id);
@@ -4617,25 +4861,26 @@ export class Lane {
     this.expiredByRequest.set(id, { turnId: p.turnId, resumeHint, expiredAt: now });
     this.nonExpiredResolvedIds.delete(id);
 
-    this.emit({
-      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
-      audience: p.audience,
-      body: { t: 'request.resolved', requestId: id, decision: null, by: 'timeout', reason },
-    });
-
     const noticeMsg = unparkable
       ? `Request "${p.body.title}" expired unanswered; this harness could not be cleanly interrupted so the session is being closed. ${resumeHint}`
       : isRun
         ? `Request "${p.body.title}" expired unanswered; task run timed out. ${resumeHint}`
         : `Request "${p.body.title}" expired unanswered; turn parked (not refused). ${resumeHint}`;
-    this.emit({
-      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
-      level: 'primary',
-      audience: 'status',
-      body: { t: 'notice', code: 'request_expired_parked', message: noticeMsg },
-    });
 
-    this.notifySettledWaitState(p, 'expired_parked', now, reason, resumeHint);
+    this.o.hub.batch(() => {
+      this.emit({
+        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+        audience: p.audience,
+        body: { t: 'request.resolved', requestId: id, decision: null, by: 'timeout', reason },
+      });
+      this.emit({
+        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+        level: 'primary',
+        audience: 'status',
+        body: { t: 'notice', code: 'request_expired_parked', message: noticeMsg },
+      });
+      this.notifySettledWaitState(p, 'expired_parked', now, reason, resumeHint);
+    });
 
     if (t) {
       t.parkReason = { code: 'request_expired_parked', message: resumeHint };
@@ -4769,17 +5014,22 @@ export class Lane {
     const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
     const s = this.session;
     const settledAt = Date.now();
+    const settledState: RequestWaitState =
+      typeof by === 'object' && by.kind === 'default'
+        ? 'default_assumed'
+        : by === 'runtime_cancelled'
+          ? 'withdrawn'
+          : 'answered';
     const body: BodyOf<'request.resolved'> = { t: 'request.resolved', requestId: id, decision: recorded, by, ...(reason !== undefined ? { reason } : {}) };
-    if (pressed && s?.prepareRespond) {
-      // Durable respond (host-executor §9.3, HX-11): `request.resolved` and the outbox row commit in one log transaction.
-      // Mutate in-memory request state only after the batch commits so a rollback leaves the request open for retry.
-      this.o.hub.batch(() => {
-        this.emit({ turnId: p.turnId, audience: p.audience, body });
-        s.prepareRespond!(id, toHarness);
-      });
-    } else {
+    // Commit `request.resolved`, optional durable `prepareRespond`, and terminal `request_wait_state`
+    // synchronously inside one `Hub.batch` transaction (eliminating settlement-vs-push TOCTOU).
+    this.o.hub.batch(() => {
       this.emit({ turnId: p.turnId, audience: p.audience, body });
-    }
+      if (pressed && s?.prepareRespond) {
+        s.prepareRespond(id, toHarness);
+      }
+      this.notifySettledWaitState(p, settledState, settledAt, reason);
+    });
     this.dropPending(id, p);
     const k = turnReqKey(p.turnId, id);
     this.resolvedIds.add(id);
@@ -4787,13 +5037,6 @@ export class Lane {
     this.replayableResolved.delete(k);
     this.expiredByRequest.delete(id);
     this.nonExpiredResolvedIds.add(id);
-    const settledState: RequestWaitState =
-      typeof by === 'object' && by.kind === 'default'
-        ? 'default_assumed'
-        : by === 'runtime_cancelled'
-          ? 'withdrawn'
-          : 'answered';
-    this.notifySettledWaitState(p, settledState, settledAt, reason);
     try {
       if (pressed) await s?.respond(id, toHarness);
     } catch (err) {

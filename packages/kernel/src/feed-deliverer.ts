@@ -20,6 +20,8 @@ import {
   type Origin,
   type RenderedMessage,
   type ReplyRoute,
+  type RequestNextAction,
+  type RequestRiskLevel,
   type ResolvedBy,
   type Resolver,
   type TurnContext,
@@ -84,11 +86,70 @@ interface ReceiptMeta {
   answeredBy?: ResolvedBy;
 }
 
+export interface RuleChannelDestination {
+  channel: string;
+  account?: string;
+  conversationId?: string;
+  threadId?: string;
+}
+
+export interface RuleChannelRequestStep {
+  /** Stored rule ID written to `feed_deliveries.rule_id` (`legacyRouteId` for legacy `feed.routes`). */
+  ruleId: string;
+  /** Canonical `IoRule.id` used in `:step:<ruleId>:<stepIndex>` item keys. */
+  canonicalRuleId: string;
+  stepIndex: number;
+  stepKey: string;
+  afterMs: number;
+  target: RuleChannelDestination;
+  label?: string;
+  isLegacy: boolean;
+  legacyReminderIndex?: number;
+  legacyForceReminderStage?: boolean;
+}
+
+export interface RuleChannelNoticeStep {
+  ruleId: string;
+  target: RuleChannelDestination;
+  label?: string;
+}
+
+export interface DeliverRuleRequestStepsArgs {
+  sessionKey: string;
+  turnId?: string;
+  turnKey: string;
+  request: BodyOf<'request.opened'>;
+  openedAt: number;
+  waitingSince: number;
+  now: number;
+  riskLevel: RequestRiskLevel;
+  steps: readonly RuleChannelRequestStep[];
+  executedStepKeys: readonly string[];
+  isTimedStep: boolean;
+  nextReminderStage?: number;
+  nextAction?: RequestNextAction;
+  nextActionAt?: number;
+  defaultAt?: number;
+  expiresAt?: number;
+  screen?: boolean;
+}
+
+export interface DeliverRuleRequestStepsResult {
+  committed: boolean;
+  deliveredCount: number;
+}
+
+export interface OwnerNoticeDeliveryOptions {
+  durationMs?: number;
+  syntheticNoInbox?: boolean;
+}
+
 type BufferedEvent =
   | { kind: 'opened'; sessionKey: string; req: BodyOf<'request.opened'>; meta?: { openedAt?: number; turnId?: string } }
   | { kind: 'reminder'; event: RequestMilestoneEvent }
+  | { kind: 'rule_steps'; args: DeliverRuleRequestStepsArgs }
   | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; turnId?: string }
-  | { kind: 'notice'; notice: WaitNotice };
+  | { kind: 'notice'; notice: WaitNotice; opts?: OwnerNoticeDeliveryOptions };
 
 interface StoredRow {
   id: string;
@@ -150,6 +211,24 @@ export interface FeedDelivererDeps {
   hasReminders?: (sessionKey: string, req?: BodyOf<'request.opened'>, ctx?: TurnContext) => boolean;
   /** Called immediately after a reminder milestone commits atomically to SQLite. */
   onReminderCommitted?: (event: RequestMilestoneEvent) => void;
+  /** Optional IO Rules headless-upgrade check (replaces legacy `hasMatchingRunningRule` when provided). */
+  allowsHeadlessUpgrade?: (req: BodyOf<'request.opened'>, ctx: TurnContext) => boolean;
+  /** Optional IO Rules notice planner (replaces scanning `d.rules` directly in `onOwnerNotice`). */
+  planNoticeSteps?: (args: {
+    notice: WaitNotice;
+    category: FeedDeliveryCategory;
+    sessionKey: string;
+    critical: boolean;
+    durationMs?: number;
+  }) => RuleChannelNoticeStep[];
+  /** Called immediately after rule-driven request steps commit atomically to SQLite. */
+  onRuleStepsCommitted?: (info: {
+    sessionKey: string;
+    requestId: string;
+    openedAt: number;
+    turnId?: string;
+    isTimedStep: boolean;
+  }) => void;
 }
 
 function truncateUtf16(raw: string, maxUnits: number): string {
@@ -385,6 +464,8 @@ export class FeedDeliverer {
   private readonly closingIds = new Set<string>();
   private readonly pendingOps = new Set<Promise<void>>();
   private readonly startupBuffer: BufferedEvent[] = [];
+  private channelsReady = false;
+  private sendingReconciled = false;
   private started = false;
   private stopped = false;
   private q: Record<
@@ -554,17 +635,39 @@ export class FeedDeliverer {
         ctx.inputs.length > 0
           ? ctx.inputs.every((i) => isOwnerOrigin(i.origin, owners))
           : ctx.owner !== undefined && owners.has(ctx.owner);
-      if (ownerTurn && this.hasMatchingRunningRule(ctx.sessionKey, requestCategory(req), req, ctx)) {
+      const canUpgrade = this.d.allowsHeadlessUpgrade
+        ? this.d.allowsHeadlessUpgrade(req, ctx)
+        : this.hasMatchingRunningRule(ctx.sessionKey, requestCategory(req), req, ctx);
+      if (ownerTurn && canUpgrade) {
         return { kind: 'human', principals: [...owners], routes: [] };
       }
     }
     return this.expandOwnerResolver(r);
   }
 
+  /**
+   * Mark channels and outbox recovered right before `adoptRunningTurns()` so confirmed hydrated
+   * requests can commit overdue rule steps atomically without deferring into `startupBuffer`.
+   */
+  markChannelsReady(): void {
+    if (this.stopped) return;
+    if (!this.sendingReconciled) {
+      this.reconcileSending();
+      this.sendingReconciled = true;
+    }
+    this.channelsReady = true;
+  }
+
+  /** Clear any cached resolved outcome when a `requestId` is reused in a fresh turn. */
+  clearResolvedOutcome(sessionKey: string, requestId: string, turnId?: string): void {
+    this.resolvedOutcomes.delete(this.outcomeKey(sessionKey, requestId, turnId));
+  }
+
   /** Log warnings for enabled rules naming non-running channels, drain buffered boot events, and reconcile open receipts. */
   start(): void {
     if (this.stopped) return;
     this.started = true;
+    this.channelsReady = true;
     for (const rule of this.d.rules) {
       if (!rule.enabled) continue;
       const ch = this.resolveChannel(rule);
@@ -575,7 +678,10 @@ export class FeedDeliverer {
         this.d.log('warn', `feed.routes[${rule.id}]: push is "on_reminder" while policy.requests.remindAfterMs is empty; requests matching only this rule will not be pushed`);
       }
     }
-    this.reconcileSending();
+    if (!this.sendingReconciled) {
+      this.reconcileSending();
+      this.sendingReconciled = true;
+    }
     this.drainStartupBuffer();
     this.backfillCriticalNotices();
     this.trackOp(this.reconcileOpenRequests());
@@ -596,8 +702,11 @@ export class FeedDeliverer {
       if (this.stopped) return;
       if (ev.kind === 'opened') this.onRequestOpened(ev.sessionKey, ev.req, ev.meta);
       else if (ev.kind === 'reminder') this.deliverReminder(ev.event);
+      else if (ev.kind === 'rule_steps') {
+        this.deliverRuleRequestSteps({ ...ev.args, now: Math.max(ev.args.now, this.now()) });
+      }
       else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by, ev.reason, ev.turnId);
-      else this.onOwnerNotice(ev.notice);
+      else this.onOwnerNotice(ev.notice, ev.opts);
     }
   }
 
@@ -912,6 +1021,285 @@ export class FeedDeliverer {
     return true;
   }
 
+  /**
+   * Atomically deliver IO rule request steps (`after === 0` initial pushes and `after > 0` timed
+   * steps) inside one SQLite `SAVEPOINT` transaction:
+   *   1. Re-checks `request_wait_state.state IN ('open', 'reminded')` (aborts if already settled).
+   *   2. Inserts `'sending'` (or `'sent'` if mirrored at `after === 0`) rows in `feed_deliveries`.
+   *   3. Appends `executedStepKeys` to `request_wait_state.executed_steps_json` and advances
+   *      `state` / `reminder_stage` / `next_action` / `next_action_at`.
+   * Dispatches `Outbox.send` only after the `SAVEPOINT` commits.
+   */
+  deliverRuleRequestSteps(args: DeliverRuleRequestStepsArgs): DeliverRuleRequestStepsResult {
+    if (this.stopped) return { committed: false, deliveredCount: 0 };
+    if (!this.channelsReady) {
+      this.startupBuffer.push({ kind: 'rule_steps', args });
+      return { committed: false, deliveredCount: 0 };
+    }
+    const { sessionKey, request: req, turnId, turnKey, now } = args;
+    if (!this.isRequestStillOpen(sessionKey, req.requestId, turnId)) {
+      return { committed: false, deliveredCount: 0 };
+    }
+    if (args.steps.some((s) => s.afterMs === 0)) {
+      this.resolvedOutcomes.delete(this.outcomeKey(sessionKey, req.requestId, turnId));
+    }
+
+    const category = requestCategory(req);
+    const snap = this.d.hub.snapshot(sessionKey);
+    const turnRoutes: ReplyRoute[] = snap.turn ? [snap.turn.replyRoute, ...snap.turn.deliveries].filter((x): x is ReplyRoute => !!x) : [];
+    const resolverRoutes = req.resolver?.kind === 'human' ? req.resolver.routes : [];
+    const sameTurn = turnId !== undefined && snap.turn?.turnId === turnId;
+    const agent = this.d.agentOf(sessionKey);
+    const agentLabel = agent ?? sessionKey;
+    const isReadOnly = req.allowedDecisions.length === 0;
+    const preview = sanitizePreview(req.inputPreview);
+    const questions = req.questions?.length ? req.questions : [{ id: '0', text: req.title }];
+    const hasSecret = questions.some((q) => q.secret === true);
+    const elapsedMs = Math.max(0, now - args.waitingSince);
+
+    interface PlannedRuleSend {
+      id: string;
+      itemKey: string;
+      operationId: string;
+      ruleId: string;
+      target: string;
+      dest: ReplyRoute;
+      canonical: string | undefined;
+      adapter: ChannelAdapter;
+      msg?: RenderedMessage;
+      meta: ReceiptMeta;
+      mirrored: boolean;
+    }
+
+    const planned: PlannedRuleSend[] = [];
+    const seenDestKeys = new Set<string>();
+    const existingRows = this.q.byRequest.all(sessionKey, req.requestId) as unknown as StoredRow[];
+
+    for (const step of args.steps) {
+      const resolved = this.resolveChannelDestination(step.target, step.label);
+      if (!resolved) continue;
+      const { adapter, dest, target } = resolved;
+      const canonical = this.knownCanonical(dest.channel, dest.account, dest.conversationId);
+      const itemKey =
+        step.afterMs === 0
+          ? `req:${sessionKey}/${turnKey}/${req.requestId}`
+          : step.isLegacy
+            ? `req:${sessionKey}/${turnKey}/${req.requestId}:rem:${step.legacyReminderIndex ?? 1}`
+            : `req:${sessionKey}/${turnKey}/${req.requestId}:step:${step.canonicalRuleId}:${step.stepIndex}`;
+      if (this.hasDestination(itemKey, dest, canonical)) continue;
+      const destKey = `${dest.channel}\0${dest.account}\0${canonical ?? dest.conversationId}\0${dest.threadId ?? ''}`;
+      if (seenDestKeys.has(destKey)) continue;
+      seenDestKeys.add(destKey);
+
+      const caps = adapter.caps(dest.account);
+      const isMirrored =
+        step.afterMs === 0 &&
+        sameTurn &&
+        caps.buttons === true &&
+        turnRoutes.some(
+          (tr) =>
+            sameConversation(tr, dest.channel, dest.account, dest.conversationId, canonical, dest.threadId) &&
+            (resolverRoutes.length === 0 || resolverRoutes.includes(routeKey(tr)) || resolverRoutes.includes(routeKey(dest))),
+        );
+
+      const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      if (isMirrored) {
+        planned.push({
+          id,
+          itemKey,
+          operationId: `feed:${id}`,
+          ruleId: step.ruleId,
+          target,
+          dest,
+          canonical,
+          adapter,
+          meta: {
+            title: req.title,
+            ...(turnId !== undefined ? { turnId } : {}),
+            turnKey,
+            stage: 'initial',
+            mirrored: true,
+            ...(hasSecret ? { secret: true } : {}),
+            ...(isReadOnly ? { readOnly: true } : {}),
+          },
+          mirrored: true,
+        });
+        continue;
+      }
+
+      const priorForDest = this.countPriorDeliveriesForDest(existingRows, turnKey, turnId, dest, canonical);
+      let stage: 'initial' | 'reminder';
+      let reminderIndex: number | undefined;
+      if (step.isLegacy && step.legacyForceReminderStage) {
+        stage = 'reminder';
+        reminderIndex = step.legacyReminderIndex ?? priorForDest + 1;
+      } else if (step.afterMs === 0 || priorForDest === 0) {
+        stage = 'initial';
+      } else {
+        stage = 'reminder';
+        reminderIndex = priorForDest;
+      }
+
+      const rendered = this.renderRequest(
+        req,
+        sessionKey,
+        agentLabel,
+        caps.buttons,
+        dest,
+        canonical,
+        hasSecret,
+        isReadOnly,
+        preview,
+        questions,
+        turnId,
+        stage === 'reminder'
+          ? {
+              stage: reminderIndex ?? 1,
+              elapsedMs,
+              now,
+              ...(args.defaultAt !== undefined ? { defaultAt: args.defaultAt } : {}),
+              ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
+              ...(args.screen ? { screen: true } : {}),
+            }
+          : undefined,
+        turnKey,
+      );
+      const storedMeta: ReceiptMeta = {
+        ...rendered.meta,
+        ...(turnId !== undefined ? { turnId } : {}),
+        turnKey,
+        stage,
+        ...(reminderIndex !== undefined ? { reminderIndex } : {}),
+      };
+      planned.push({
+        id,
+        itemKey,
+        operationId: `feed:${id}`,
+        ruleId: step.ruleId,
+        target,
+        dest,
+        canonical,
+        adapter,
+        msg: rendered.msg,
+        meta: storedMeta,
+        mirrored: false,
+      });
+    }
+
+    const ABORT_TX = Symbol('abort_rule_step_tx');
+    const inserted: PlannedRuleSend[] = [];
+    try {
+      this.runInTx(() => {
+        if (this.d.requestWait) {
+          const cur = this.d.requestWait.get(sessionKey, turnKey, req.requestId);
+          if (cur && cur.state !== 'open' && cur.state !== 'reminded') {
+            throw ABORT_TX;
+          }
+        }
+        for (const p of planned) {
+          const info = this.q.insert.run(
+            p.id,
+            p.itemKey,
+            'request',
+            category,
+            sessionKey,
+            req.requestId,
+            null,
+            null,
+            p.ruleId,
+            p.target,
+            p.dest.channel,
+            p.dest.account,
+            p.dest.conversationId,
+            p.canonical ?? null,
+            p.dest.threadId ?? null,
+            null,
+            p.mirrored ? 'sent' : 'sending',
+            now,
+            null,
+            null,
+            null,
+            JSON.stringify(p.meta),
+          ) as { changes: number };
+          if (info.changes > 0) inserted.push(p);
+        }
+        if (this.d.requestWait) {
+          const ok = this.d.requestWait.recordExecutedSteps({
+            sessionKey,
+            turnKey,
+            requestId: req.requestId,
+            stepKeys: args.executedStepKeys,
+            markReminded: args.isTimedStep,
+            ...(args.nextReminderStage !== undefined ? { stage: args.nextReminderStage } : {}),
+            ...(args.isTimedStep ? { remindedAt: now } : {}),
+            ...(args.nextAction !== undefined ? { nextAction: args.nextAction } : {}),
+            ...(args.nextActionAt !== undefined ? { nextActionAt: args.nextActionAt } : {}),
+            openedAt: args.openedAt,
+            waitingSince: args.waitingSince,
+            riskLevel: args.riskLevel,
+            ...(args.defaultAt !== undefined ? { defaultAt: args.defaultAt } : {}),
+            ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
+            kind: req.kind,
+            title: req.title,
+            updatedAt: now,
+          });
+          if (!ok) throw ABORT_TX;
+        }
+      });
+    } catch (err) {
+      if (err === ABORT_TX) return { committed: false, deliveredCount: 0 };
+      throw err;
+    }
+
+    for (const p of inserted) {
+      const rec = this.getById(p.id);
+      if (rec) this.emitChange(rec);
+      if (!p.mirrored && p.msg) {
+        this.trackOp(this.sendRequestReceipt(p.id, p.operationId, sessionKey, req.requestId, turnId, p.adapter, p.dest, p.msg));
+      }
+    }
+    try {
+      this.d.onRuleStepsCommitted?.({
+        sessionKey,
+        requestId: req.requestId,
+        openedAt: args.openedAt,
+        ...(turnId !== undefined ? { turnId } : {}),
+        isTimedStep: args.isTimedStep,
+      });
+    } catch {
+      // observer failure must not break step delivery
+    }
+    return { committed: true, deliveredCount: inserted.length };
+  }
+
+  private countPriorDeliveriesForDest(
+    rows: readonly StoredRow[],
+    turnKey: string,
+    turnId: string | undefined,
+    dest: ReplyRoute,
+    canonical: string | undefined,
+  ): number {
+    let count = 0;
+    for (const r of rows) {
+      if (r.kind !== 'request') continue;
+      if (r.status !== 'sent' && r.status !== 'sending') continue;
+      const m = parseMeta(r.meta_json);
+      if (m.turnKey !== undefined) {
+        if (m.turnKey !== turnKey) continue;
+      } else if (m.turnId !== turnId) {
+        continue;
+      }
+      if (r.channel !== dest.channel || r.account !== dest.account) continue;
+      if ((r.thread_id ?? '') !== (dest.threadId ?? '')) continue;
+      const convMatch =
+        r.conversation_id === dest.conversationId ||
+        r.canonical_conversation_id === dest.conversationId ||
+        (canonical !== undefined && (r.conversation_id === canonical || r.canonical_conversation_id === canonical));
+      if (convMatch) count++;
+    }
+    return count;
+  }
+
   /** Handle `request.resolved` from any surface, closing all open receipts (and marking in-flight ones). */
   onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy, reason?: string, turnId?: string): void {
     if (this.stopped) return;
@@ -951,19 +1339,19 @@ export class FeedDeliverer {
     }
   }
 
-  /** Deliver owner feed notices (`WaitNotice`) to matching `feed.routes` destinations. */
-  onOwnerNotice(notice: WaitNotice): void {
+  /** Deliver owner feed notices (`WaitNotice`) to matching IO rules or legacy `feed.routes` destinations. */
+  onOwnerNotice(notice: WaitNotice, opts?: OwnerNoticeDeliveryOptions): void {
     if (this.stopped) return;
     if (!this.started) {
-      this.startupBuffer.push({ kind: 'notice', notice });
+      this.startupBuffer.push({ kind: 'notice', notice, ...(opts ? { opts } : {}) });
       return;
     }
-    // Structured request notices are already delivered via request.opened.
+    // Structured request notices are already delivered via request.opened / rule steps.
     if (notice.block.event === 'agent.needs_you' && notice.block.request !== null && notice.block.request !== undefined) {
       return;
     }
 
-    const category = this.classifyNotice(notice);
+    const category = this.classifyNotice(notice, opts);
     if (!category) return;
 
     const sessionKey = this.resolveNoticeSessionKey(notice);
@@ -977,10 +1365,26 @@ export class FeedDeliverer {
     const ts = notice.at || this.now();
     const critical = isCriticalRecoveryNotice(notice);
     const suppressUncertainNotice = isDeliveryUncertainNotice(notice);
+    const noticeSeqValue = opts?.syntheticNoInbox ? null : notice.seq;
 
-    for (const rule of this.d.rules) {
-      if (!this.ruleMatches(rule, sessionKey, category, critical)) continue;
-      const resolved = this.resolveDestination(rule);
+    const targetSteps: RuleChannelNoticeStep[] = this.d.planNoticeSteps
+      ? this.d.planNoticeSteps({
+          notice,
+          category,
+          sessionKey,
+          critical,
+          ...(opts?.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+        })
+      : this.d.rules
+          .filter((rule) => this.ruleMatches(rule, sessionKey, category, critical))
+          .map((rule) => ({
+            ruleId: rule.id,
+            target: rule.to,
+            ...(rule.label !== undefined ? { label: rule.label } : {}),
+          }));
+
+    for (const step of targetSteps) {
+      const resolved = this.resolveChannelDestination(step.target, step.label);
       if (!resolved) continue;
       const { adapter, dest, target } = resolved;
       const canonical = this.knownCanonical(dest.channel, dest.account, dest.conversationId);
@@ -995,9 +1399,9 @@ export class FeedDeliverer {
           category,
           sessionKey,
           null,
-          notice.seq,
+          noticeSeqValue,
           notice.eventId,
-          rule.id,
+          step.ruleId,
           target,
           dest.channel,
           dest.account,
@@ -1032,9 +1436,9 @@ export class FeedDeliverer {
           category,
           sessionKey,
           null,
-          notice.seq,
+          noticeSeqValue,
           notice.eventId,
-          rule.id,
+          step.ruleId,
           target,
           dest.channel,
           dest.account,
@@ -1065,9 +1469,9 @@ export class FeedDeliverer {
         category,
         sessionKey,
         null,
-        notice.seq,
+        noticeSeqValue,
         notice.eventId,
-        rule.id,
+        step.ruleId,
         target,
         dest.channel,
         dest.account,
@@ -1844,6 +2248,7 @@ export class FeedDeliverer {
     questions: BodyOf<'request.opened'>['questions'] & {},
     turnId?: string,
     reminder?: { stage: number; elapsedMs: number; now: number; defaultAt?: number; expiresAt?: number; screen?: boolean },
+    turnKey?: string,
   ): { msg: RenderedMessage; meta: ReceiptMeta } {
     const isQuestionKind = req.kind === 'question' || req.kind === 'elicitation';
     const basePrefix = (req.resolver?.kind === 'human' && req.resolver.heading) || (isQuestionKind ? 'Answer needed: ' : 'Approval needed: ');
@@ -1872,7 +2277,7 @@ export class FeedDeliverer {
       }
     }
     const note = [baseNote, reminderNote].filter((s): s is string => !!s).join('\n') || undefined;
-    const reqRef = { sessionKey, requestId: req.requestId, turnId };
+    const reqRef = { sessionKey, requestId: req.requestId, turnId, turnKey };
 
     if (buttons) {
       if (isReadOnly || req.kind === 'elicitation') {
@@ -2012,7 +2417,7 @@ export class FeedDeliverer {
   private nextShortNum(
     dest: ReplyRoute,
     canonical: string | undefined,
-    reuseFor?: { sessionKey: string; requestId: string; turnId?: string },
+    reuseFor?: { sessionKey: string; requestId: string; turnId?: string; turnKey?: string },
   ): number {
     const conv = canonical ?? dest.conversationId;
     const rows = this.q.openOrSendingInConv.all(
@@ -2027,11 +2432,15 @@ export class FeedDeliverer {
     let maxNum = 0;
     for (const r of rows) {
       const m = parseMeta(r.meta_json);
+      const sameTurn =
+        reuseFor?.turnKey !== undefined && m.turnKey !== undefined
+          ? m.turnKey === reuseFor.turnKey
+          : m.turnId === reuseFor?.turnId;
       if (
         reuseFor &&
         r.session_key === reuseFor.sessionKey &&
         r.request_id === reuseFor.requestId &&
-        m.turnId === reuseFor.turnId &&
+        sameTurn &&
         m.shortNum !== undefined
       ) {
         return m.shortNum;
@@ -2043,7 +2452,7 @@ export class FeedDeliverer {
     return maxNum + 1;
   }
 
-  private classifyNotice(notice: WaitNotice): FeedDeliveryCategory | undefined {
+  private classifyNotice(notice: WaitNotice, opts?: OwnerNoticeDeliveryOptions): FeedDeliveryCategory | undefined {
     const b = notice.block;
     if (b.event === 'notice') {
       if (b.code === 'tell') return 'letter';
@@ -2056,7 +2465,7 @@ export class FeedDeliverer {
         return b.requestKind === 'question' || b.requestKind === 'elicitation' ? 'question' : 'approval';
       }
       if (b.code === 'turn.completed') {
-        if (this.d.turnNoticeAfterMs() <= 0) return undefined;
+        if (opts?.durationMs === undefined && !this.d.planNoticeSteps && this.d.turnNoticeAfterMs() <= 0) return undefined;
         return 'finished';
       }
       return 'notice';
@@ -2156,22 +2565,29 @@ export class FeedDeliverer {
   }
 
   private resolveDestination(rule: FeedRouteRule): { adapter: ChannelAdapter; dest: ReplyRoute; target: string } | undefined {
-    const ch = this.resolveChannel(rule);
+    return this.resolveChannelDestination(rule.to, rule.label);
+  }
+
+  private resolveChannelDestination(
+    to: RuleChannelDestination,
+    label?: string,
+  ): { adapter: ChannelAdapter; dest: ReplyRoute; target: string } | undefined {
+    const ch = this.d.channelFor({ channel: to.channel, account: to.account ?? 'default' });
     if (!ch) return undefined;
-    let conversationId = rule.to.conversationId;
+    let conversationId = to.conversationId;
     if (!conversationId) {
       const own = this.d.ownerRoute();
-      if (!own || own.channel !== rule.to.channel || own.account !== ch.account) return undefined;
+      if (!own || own.channel !== to.channel || own.account !== ch.account) return undefined;
       conversationId = own.conversationId;
     }
     const dest: ReplyRoute = {
-      channel: rule.to.channel,
+      channel: to.channel,
       account: ch.account,
       conversationId,
-      ...(rule.to.threadId !== undefined ? { threadId: rule.to.threadId } : {}),
+      ...(to.threadId !== undefined ? { threadId: to.threadId } : {}),
     };
-    const multi = this.d.configuredAccounts(rule.to.channel).length > 1;
-    const target = rule.label ?? (ch.account !== 'default' && multi ? `${rule.to.channel}:${ch.account}` : rule.to.channel);
+    const multi = this.d.configuredAccounts(to.channel).length > 1;
+    const target = label ?? (ch.account !== 'default' && multi ? `${to.channel}:${ch.account}` : to.channel);
     return { adapter: ch.adapter, dest, target };
   }
 

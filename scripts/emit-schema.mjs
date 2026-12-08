@@ -50,6 +50,8 @@ const names = [
   'TenantView', 'TenantListResult', 'TenantApplyResult', 'TenantRemoveResult',
   // Two-slot host updates (docs/design/two-slot/README.md; TS-10)
   'SlotId', 'SlotState', 'SlotEntry', 'FailedVersion', 'HandoverOutcome', 'HandoverMetrics', 'ProbationState', 'HostSlotsStatus', 'SlotsChanged', 'KeeperToDaemonMsg', 'DaemonToKeeperMsg',
+  // Unified IO Rules (docs/design/io-rules/README.md; feature io.rules)
+  'RuleDuration', 'IoEventKind', 'IoRuleCondition', 'IoRuleTarget', 'IoRuleStanding', 'IoRuleStep', 'IoRuleSource', 'IoRuleDraft', 'IoRule', 'IoRuleTestSample', 'IoRuleSkippedStep', 'IoRuleTestMatch', 'IoRulePlannedStep', 'IoRuleExecutionPlan', 'IoRuleTestResult', 'RulesListArgs', 'RulesListResult', 'RulesAddArgs', 'RulesAddResult', 'RulesRemoveArgs', 'RulesRemoveResult', 'RulesTestArgs', 'RulesTestResult',
 ];
 /** Modules whose admin contribution declares schemas, and where they go. */
 const modules = [

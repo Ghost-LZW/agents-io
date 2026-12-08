@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleSource",
+  "anyOf": [
+    {
+      "const": "runtime",
+      "type": "string"
+    },
+    {
+      "const": "config",
+      "type": "string"
+    },
+    {
+      "const": "legacy",
+      "type": "string"
+    },
+    {
+      "const": "default",
+      "type": "string"
+    }
+  ]
+}

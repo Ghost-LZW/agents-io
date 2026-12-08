@@ -10,6 +10,7 @@ import {
   Evidence,
   FeedRouteCategory,
   IdentityEntry,
+  IoRuleDraft,
   ScheduleDraft,
   Tier,
   WatchAgentEventSource,
@@ -23,6 +24,7 @@ import {
   type HarnessChildSecrets,
   type HarnessModule,
   type HarnessResolveContext,
+  type IoRule,
   type ModuleConfig,
   type ModuleManifest,
   type OutboundScopeRoute,
@@ -40,6 +42,7 @@ import { CORE_CHANNEL_IDS, type ChannelRegistry } from './channel-registry.js';
 import { BACKEND_ID } from './backends.js';
 import { ConfigError } from './config-error.js';
 import { loadEnvFile } from './env-file.js';
+import { lowerLegacyRules, validateRuleDraft, type LegacyLoweredIoRule } from './io-rules-plan.js';
 import type { HarnessRegistry } from './harness-registry.js';
 import { setChannelResolveSlotDir } from './module-channel.js';
 import { resolveModuleFile } from './module-loader.js';
@@ -565,6 +568,10 @@ const KernelFile = Type.Object(
       ),
     ),
     /**
+     * Unified IO rules (feature `io.rules`): declarative event routing, timed escalation, and session delivery.
+     */
+    rules: Type.Optional(Type.Array(IoRuleDraft)),
+    /**
      * Feed channel delivery routing rules (feature `feed.deliveries`, INVARIANTS FD-1).
      */
     feed: Type.Optional(
@@ -1033,6 +1040,12 @@ export interface Config {
   topics: { parkedIdleMs: number };
   /** The `waits` section with its defaults (docs/design/waited-on §11.2). */
   waits?: { personRoute: 'owner' | 'none'; rate: { perChild: { count: number; windowMs: number } }; maxChildren?: number; turnNoticeAfterMs?: number };
+  /** Resolved top-level IO rules (`rules[]`, feature `io.rules`). */
+  rules?: IoRule[];
+  /** Deterministically lowered legacy IO rules from `policy.requests`, `agents.*.requests`, `bindings[].requests`, `feed.routes`, and `policy.appointments`. */
+  legacyRules?: LegacyLoweredIoRule[];
+  /** Concise deprecation notices when legacy rule config sections are present (logged once at `Gateway.start()`). */
+  legacyRuleDeprecations?: string[];
   /** Feed channel delivery routing rules (feature `feed.deliveries`, INVARIANTS FD-1). */
   feed?: FeedConfig;
   /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
@@ -1591,6 +1604,33 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const defaultAppointedBy = effectiveOwners[0] ?? c.local?.principal ?? 'local:owner';
   const policyAppointments = validateAppointments(c.policy?.appointments, defaultAppointedBy);
   const maxDelegationDepth = validateMaxDelegationDepth(c.policy?.maxDelegationDepth);
+  const feed = c.feed !== undefined ? resolveFeed(c.feed, env) : undefined;
+  const resolvedRules = resolveRules(c.rules, env, defaultAppointedBy);
+  const legacyRules = lowerLegacyRules({
+    policy: {
+      ...(policyRequests !== undefined ? { requests: policyRequests } : {}),
+      ...(policyAppointments !== undefined ? { appointments: policyAppointments } : {}),
+    },
+    agents,
+    ...(table ? { table } : {}),
+    ...(feed ? { feed } : {}),
+  });
+  const legacySources: string[] = [];
+  if (feed && feed.routes.length > 0) legacySources.push('feed.routes');
+  if (
+    policyRequests !== undefined ||
+    Object.values(agents).some((a) => a.requests !== undefined) ||
+    (table?.bindings.some((b) => b.requests !== undefined) ?? false)
+  ) {
+    legacySources.push('policy.requests');
+  }
+  if (policyAppointments && policyAppointments.length > 0) legacySources.push('policy.appointments');
+  const legacyRuleDeprecations =
+    legacySources.length > 0
+      ? [
+          `deprecated config section${legacySources.length > 1 ? 's' : ''} (${legacySources.join(', ')}) lowered to IO rules (source: legacy); migrate to top-level "rules" (legacy forms remain supported until v2.0)`,
+        ]
+      : undefined;
 
   const config: Config = {
     dataDir,
@@ -1655,7 +1695,10 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     ...(c.models ? { models: modelsSection(c.models) } : {}),
     ...(c.contextWindows && Object.keys(c.contextWindows).length ? { contextWindows: { ...c.contextWindows } } : {}),
     ...(c.launchMaterial ? { launchMaterial: launchSection(c.launchMaterial) } : {}),
-    ...(c.feed !== undefined ? { feed: resolveFeed(c.feed, env) } : {}),
+    ...(resolvedRules !== undefined ? { rules: resolvedRules } : {}),
+    ...(legacyRules.length > 0 ? { legacyRules } : {}),
+    ...(legacyRuleDeprecations !== undefined ? { legacyRuleDeprecations } : {}),
+    ...(feed !== undefined ? { feed } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
     ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
   };
@@ -2208,6 +2251,47 @@ export function configTable(c: Pick<Config, 'defaultAgent' | 'identities' | 'tab
 /** `backends`: ids are checked (they become consumer names and operation id prefixes), registered routes must name all three fields. */
 const DEFAULT_FEED_WHEN: readonly FeedRouteCategory[] = ['request', 'failed', 'letter', 'finished'];
 const FEED_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+function resolveRules(
+  raw: readonly IoRuleDraft[] | undefined,
+  env: Record<string, string | undefined>,
+  defaultCreatedBy: string,
+): IoRule[] | undefined {
+  if (raw === undefined) return undefined;
+  const seenIds = new Set<string>();
+  const out: IoRule[] = [];
+  const now = Date.now();
+  for (let i = 0; i < raw.length; i++) {
+    const where = `rules[${i}]`;
+    const res = validateRuleDraft(raw[i]!, {
+      requireId: true,
+      now,
+      existingIds: seenIds,
+      resolveEnv: (val, field) => substituteEnv(val, env, `${where}.${field}`) as string,
+    });
+    if (!res.ok) {
+      const msg =
+        res.message.startsWith(`${where}.`) || res.message.startsWith(`${where}:`) ? res.message : `${where}: ${res.message}`;
+      fail(msg);
+    }
+    const v = res.value;
+    seenIds.add(v.id);
+    out.push({
+      id: v.id,
+      ...(v.label !== undefined ? { label: v.label } : {}),
+      enabled: v.enabled,
+      priority: v.priority,
+      on: v.on,
+      ...(v.when !== undefined ? { when: v.when } : {}),
+      steps: v.steps,
+      source: 'config',
+      createdBy: defaultCreatedBy,
+      createdAt: 0,
+      ...(v.expiresAt !== undefined ? { expiresAt: v.expiresAt } : {}),
+    });
+  }
+  return out;
+}
 
 function resolveFeed(raw: NonNullable<ConfigFile['feed']>, env: Record<string, string | undefined>): FeedConfig {
   const routes: FeedRouteRule[] = [];

@@ -6,8 +6,8 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestOverturnArgs, RequestOverturnResult, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, formatRuleDuration, parseRuleDuration } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -116,6 +116,10 @@ local ends (as the local principal)
   aio appoint   add --delegate <sessionKey> (--agent <name>… | --session <key>…) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]
   aio appoint   list [--all] [--json] | remove <id> [--json]
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
+                                                                       aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
+  aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+                                                                      (manage owner-only unified IO rules and run read-only event routing dry-runs;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
                                                                       (from an appointed delegate session: answer or pass up a delegated request using its single-use review token;
@@ -348,6 +352,12 @@ const EXAMPLES: Record<string, string[]> = {
   deliveries: ['aio deliveries --session local:main --json', 'aio deliveries --request req_1 --limit 20'],
   requests: ['aio requests --json', 'aio requests --by-agent --since 24h --json', 'aio requests overturn s:worker req_1 --deny --note "revert change"'],
   appoint: ['aio appoint add --delegate s:reviewer --agent worker --kinds question,file_change --max-risk medium --timeout 60s', 'aio appoint list --json', 'aio appoint remove apt_1'],
+  rules: [
+    'aio rules list --json',
+    'aio rules add --id owner-ch --on request --channel chat-channel --after 30s --json',
+    'aio rules test --event request --agent worker --req-kind tool_approval --risk low --json',
+    'aio rules remove owner-ch',
+  ],
   request: ['aio request reply --token rv_… --allow --note "checked diff"', 'aio request reply --token rv_… --pass-up --note "needs owner sign-off"'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
@@ -2237,6 +2247,560 @@ async function appointCmd(a: CliArgs): Promise<number> {
   // Fallback when invoked through COMMANDS directly; `main` routes `appoint` to `runAppointCommand`.
   const argv = ['appoint', ...a.rest];
   return runAppointCommand(argv);
+}
+
+const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const VALID_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
+const VALID_RISK_LEVELS = new Set<RequestRiskLevel>(['low', 'medium', 'high']);
+
+async function rulesSupported(client: LocalClient): Promise<boolean> {
+  try {
+    const f = await client.features();
+    if (f.includes('io.rules')) return true;
+    console.error('aio: this daemon is older: it has no io.rules (upgrade it)');
+    return false;
+  } catch (e) {
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+      console.error('aio: this daemon is older: it has no io.rules (upgrade it)');
+      return false;
+    }
+    throw e;
+  }
+}
+
+function formatRuleTargetBrief(target: IoRuleTarget): string {
+  switch (target.kind) {
+    case 'inbox':
+      return 'inbox';
+    case 'channel':
+      return target.account ? `channel:${target.channel}/${target.account}` : `channel:${target.channel}`;
+    case 'agent':
+      return `agent:${target.sessionKey}`;
+    case 'default_answer':
+      return 'default_answer';
+    case 'expire':
+      return 'expire';
+  }
+}
+
+function formatRuleStepBrief(step: IoRuleStep): string {
+  const afterMs = parseRuleDuration(step.after ?? 0) ?? 0;
+  const when = formatRuleDuration(afterMs);
+  const tgt = formatRuleTargetBrief(step.target);
+  const st = step.standing ? `(${step.standing})` : '';
+  const to = step.timeout !== undefined ? `[timeout:${formatRuleDuration(parseRuleDuration(step.timeout) ?? 0)}]` : '';
+  return `${when}->${tgt}${st}${to}`;
+}
+
+function formatRuleLines(r: RulesListResult): string[] {
+  if (r.rules.length === 0) return ['(no rules)'];
+  return r.rules.map((rule: IoRule) => {
+    const state = rule.revokedAt !== undefined ? 'revoked' : rule.enabled ? 'active' : 'disabled';
+    const whenParts: string[] = [];
+    if (rule.when?.sessions?.length) whenParts.push(`sessions=${rule.when.sessions.join(',')}`);
+    if (rule.when?.agents?.length) whenParts.push(`agents=${rule.when.agents.join(',')}`);
+    if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
+    if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
+    if (rule.when?.minRisk) whenParts.push(`minRisk=${rule.when.minRisk}`);
+    if (rule.when?.maxRisk) whenParts.push(`maxRisk=${rule.when.maxRisk}`);
+    if (rule.when?.minDurationMs !== undefined) whenParts.push(`minDurationMs=${rule.when.minDurationMs}`);
+    const whenStr = whenParts.length > 0 ? whenParts.join(' ') : '*';
+    const stepsStr = rule.steps.map(formatRuleStepBrief).join(', ');
+    const labelStr = rule.label ? `\t${JSON.stringify(rule.label)}` : '';
+    return `${rule.id}\t${rule.source}\t${state}\tp:${rule.priority}\ton:${rule.on.join(',')}\twhen:${whenStr}\tsteps:${stepsStr}${labelStr}`;
+  });
+}
+
+function formatRulesTestLines(r: RulesTestResult): string[] {
+  const lines: string[] = [];
+  if (r.matched.length === 0) {
+    lines.push('matched: (none)');
+  } else {
+    lines.push(`matched (${r.matched.length}):`);
+    for (const m of r.matched) {
+      lines.push(`  - ${m.ruleId} (${m.source}, priority=${m.priority}, specificity=${m.specificity})`);
+    }
+  }
+  lines.push(
+    `plan: ownerEligible=${r.plan.ownerEligible} inbox=${r.plan.inbox} allowsHeadlessUpgrade=${r.plan.allowsHeadlessUpgrade}`,
+  );
+  if (r.plan.steps.length === 0) {
+    lines.push('steps: (none)');
+  } else {
+    lines.push(`steps (${r.plan.steps.length}):`);
+    for (const s of r.plan.steps) {
+      const when = formatRuleDuration(s.afterMs);
+      const tgt = formatRuleTargetBrief(s.target);
+      const st = s.standing ? ` (${s.standing})` : '';
+      lines.push(`  - ${when} ${tgt}${st} [${s.ruleId}#${s.stepIndex}]`);
+    }
+  }
+  if (r.plan.skipped.length > 0) {
+    lines.push(`skipped (${r.plan.skipped.length}):`);
+    for (const sk of r.plan.skipped) {
+      lines.push(`  - ${sk.ruleId}#${sk.stepIndex} ${formatRuleTargetBrief(sk.target)}: ${sk.code} (${sk.reason})`);
+    }
+  }
+  if (r.plan.escalationNotice) {
+    lines.push(`escalation: ${r.plan.escalationNotice.code} (${r.plan.escalationNotice.detail})`);
+  }
+  for (const note of r.notes ?? []) {
+    lines.push(`note: ${note}`);
+  }
+  return lines;
+}
+
+async function runRulesCommand(argv: string[]): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        config: { type: 'string' },
+        'env-file': { type: 'string' },
+        socket: { type: 'string' },
+        all: { type: 'boolean' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        // `add` options
+        file: { type: 'string' },
+        id: { type: 'string' },
+        label: { type: 'string' },
+        priority: { type: 'string' },
+        disabled: { type: 'boolean' },
+        on: { type: 'string', multiple: true },
+        session: { type: 'string', multiple: true },
+        agent: { type: 'string', multiple: true },
+        binding: { type: 'string', multiple: true },
+        kinds: { type: 'string', multiple: true },
+        'min-risk': { type: 'string' },
+        'max-risk': { type: 'string' },
+        'min-duration-ms': { type: 'string' },
+        step: { type: 'string', multiple: true },
+        inbox: { type: 'boolean' },
+        channel: { type: 'string' },
+        account: { type: 'string' },
+        conversation: { type: 'string' },
+        thread: { type: 'string' },
+        delegate: { type: 'string' },
+        standing: { type: 'string' },
+        after: { type: 'string' },
+        timeout: { type: 'string' },
+        'default-after': { type: 'string' },
+        'expire-after': { type: 'string' },
+        for: { type: 'string' },
+        'expires-at': { type: 'string' },
+        // `test` options
+        event: { type: 'string' },
+        'req-kind': { type: 'string' },
+        risk: { type: 'string' },
+        'duration-ms': { type: 'string' },
+        secret: { type: 'boolean' },
+        observed: { type: 'boolean' },
+        defaults: { type: 'boolean' },
+        'no-defaults': { type: 'boolean' },
+        'non-owner': { type: 'boolean' },
+        principal: { type: 'string', multiple: true },
+        chain: { type: 'string', multiple: true },
+      },
+    });
+  } catch (e) {
+    throw new ConfigError((e as Error).message);
+  }
+  const values = parsed.values;
+  const [, sub = 'list', ...rest] = parsed.positionals;
+  const usage =
+    'usage:\n' +
+    '  aio rules [list] [--all] [--json]\n' +
+    '  aio rules add --file <json|-> [--json]\n' +
+    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
+    '  aio rules remove <id> [--json]\n' +
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+  if (values.help) {
+    console.log(usage);
+    return 0;
+  }
+  const a: CliArgs = {
+    cmd: 'rules',
+    values: values as Record<string, string | boolean | string[] | undefined>,
+    rest: [sub, ...rest],
+  };
+
+  const requireNonEmpty = (raw: string, flag: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new ConfigError(`aio rules: ${flag} must be non-empty`);
+    return trimmed;
+  };
+
+  const splitMulti = (raw: string[] | undefined, flag: string): string[] => {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out: string[] = [];
+    for (const entry of raw) {
+      const parts = entry.split(',').map((s) => s.trim());
+      if (parts.some((p) => !p)) {
+        throw new ConfigError(`aio rules: ${flag} entries must be non-empty`);
+      }
+      for (const p of parts) {
+        if (!out.includes(p)) out.push(p);
+      }
+    }
+    return out;
+  };
+
+  const nonEmptyList = (raw: string[] | undefined, flag: string): string[] => {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out: string[] = [];
+    for (const entry of raw) {
+      const trimmed = requireNonEmpty(entry, flag);
+      if (!out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  };
+
+  const singleFlag = (raw: string[] | undefined, flag: string): string | undefined => {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    if (raw.length > 1) {
+      throw new ConfigError(`aio rules test: ${flag} accepts at most one value`);
+    }
+    return requireNonEmpty(raw[0]!, flag);
+  };
+
+  const parseStrictInt = (raw: string, flag: string, opts?: { min?: number }): number => {
+    const trimmed = raw.trim();
+    const expected = opts?.min === 0 ? 'a non-negative integer' : 'an integer';
+    if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+      throw new ConfigError(`aio rules: ${flag} must be ${expected}`);
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || (opts?.min !== undefined && n < opts.min)) {
+      throw new ConfigError(`aio rules: ${flag} must be ${expected}`);
+    }
+    return n;
+  };
+
+  const parseStrictNumber = (raw: string, flag: string): number => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new ConfigError(`aio rules: ${flag} must be an epoch ms number`);
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      throw new ConfigError(`aio rules: ${flag} must be an epoch ms number`);
+    }
+    return n;
+  };
+
+  const parseStrictDuration = (raw: string, flag: string): number => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new ConfigError(`aio rules: invalid duration for ${flag}: ${JSON.stringify(raw)} (use ms integer or e.g. 0s, 30s, 10m, 2h, 24h)`);
+    }
+    const asNum = /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+    const ms = parseRuleDuration(asNum);
+    if (ms === undefined) {
+      throw new ConfigError(`aio rules: invalid duration for ${flag}: ${JSON.stringify(raw)} (use ms integer or e.g. 0s, 30s, 10m, 2h, 24h)`);
+    }
+    return ms;
+  };
+
+  // Validate subcommand and flags locally before connecting to the daemon so offline usage errors
+  // report ConfigError instead of DaemonUnavailable.
+  type ParsedRulesAction =
+    | { kind: 'list'; includeAll: boolean }
+    | { kind: 'add'; draft: IoRuleDraft }
+    | { kind: 'remove'; ruleId: string }
+    | { kind: 'test'; sample: IoRuleTestSample };
+
+  let action: ParsedRulesAction;
+  switch (sub) {
+    case 'list':
+    case 'ls': {
+      if (rest.length > 0) throw new ConfigError('usage: aio rules [list] [--all] [--json]');
+      action = { kind: 'list', includeAll: values.all === true };
+      break;
+    }
+    case 'add': {
+      if (rest.length > 0) throw new ConfigError(usage);
+      let draft: IoRuleDraft;
+      if (typeof values.file === 'string') {
+        const filePath = requireNonEmpty(values.file, '--file');
+        let rawText: string;
+        try {
+          rawText = filePath === '-' ? readFileSync(0, 'utf8') : readFileSync(filePath, 'utf8');
+        } catch (e) {
+          throw new ConfigError(`aio rules add --file: failed to read ${JSON.stringify(filePath)}: ${(e as Error).message}`);
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch (e) {
+          throw new ConfigError(`aio rules add --file: invalid JSON: ${(e as Error).message}`);
+        }
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+          throw new ConfigError('aio rules add --file: JSON root must be a rule draft object');
+        }
+        draft = parsedJson as IoRuleDraft;
+      } else {
+        const onRaw = splitMulti(values.on, '--on');
+        if (onRaw.length === 0) {
+          throw new ConfigError('aio rules add: specify --file <json> or --on <events>');
+        }
+        const on: IoEventKind[] = [];
+        for (const ev of onRaw) {
+          if (!VALID_IO_EVENTS.has(ev as IoEventKind)) {
+            throw new ConfigError(`aio rules add: invalid event ${JSON.stringify(ev)} in --on`);
+          }
+          if (!on.includes(ev as IoEventKind)) on.push(ev as IoEventKind);
+        }
+
+        const when: IoRuleCondition = {};
+        const sessions = splitMulti(values.session, '--session');
+        if (sessions.length > 0) when.sessions = sessions;
+        const agents = splitMulti(values.agent, '--agent');
+        if (agents.length > 0) when.agents = agents;
+        const bindings = nonEmptyList(values.binding, '--binding');
+        if (bindings.length > 0) when.bindings = bindings;
+        const kindsRaw = splitMulti(values.kinds, '--kinds');
+        if (kindsRaw.length > 0) {
+          const kinds: RequestKind[] = [];
+          for (const k of kindsRaw) {
+            if (!VALID_REQUEST_KINDS.has(k as RequestKind)) {
+              throw new ConfigError(`aio rules add: invalid kind ${JSON.stringify(k)} in --kinds`);
+            }
+            if (!kinds.includes(k as RequestKind)) kinds.push(k as RequestKind);
+          }
+          when.kinds = kinds;
+        }
+        if (typeof values['min-risk'] === 'string') {
+          const r = values['min-risk'].trim();
+          if (!VALID_RISK_LEVELS.has(r as RequestRiskLevel)) {
+            throw new ConfigError('aio rules add: --min-risk must be "low", "medium", or "high"');
+          }
+          when.minRisk = r as RequestRiskLevel;
+        }
+        if (typeof values['max-risk'] === 'string') {
+          const r = values['max-risk'].trim();
+          if (!VALID_RISK_LEVELS.has(r as RequestRiskLevel)) {
+            throw new ConfigError('aio rules add: --max-risk must be "low", "medium", or "high"');
+          }
+          when.maxRisk = r as RequestRiskLevel;
+        }
+        if (typeof values['min-duration-ms'] === 'string') {
+          when.minDurationMs = parseStrictInt(values['min-duration-ms'], '--min-duration-ms', { min: 0 });
+        }
+
+        const standingRaw = typeof values.standing === 'string' ? values.standing.trim() : undefined;
+        if (standingRaw !== undefined && standingRaw !== 'observe' && standingRaw !== 'answer') {
+          throw new ConfigError('aio rules add: --standing must be "observe" or "answer"');
+        }
+        const standing = standingRaw as IoRuleStanding | undefined;
+        const afterMs = typeof values.after === 'string' ? parseStrictDuration(values.after, '--after') : undefined;
+
+        const steps: IoRuleStep[] = [];
+        for (const rawStep of Array.isArray(values.step) ? values.step : []) {
+          let parsedStep: unknown;
+          try {
+            parsedStep = JSON.parse(rawStep);
+          } catch (e) {
+            throw new ConfigError(`aio rules add: invalid --step JSON: ${(e as Error).message}`);
+          }
+          if (!parsedStep || typeof parsedStep !== 'object' || Array.isArray(parsedStep)) {
+            throw new ConfigError('aio rules add: --step must be a JSON object');
+          }
+          steps.push(parsedStep as IoRuleStep);
+        }
+        if (values.inbox === true) {
+          steps.push({
+            ...(afterMs !== undefined ? { after: afterMs } : {}),
+            target: { kind: 'inbox' },
+            ...(standing !== undefined ? { standing } : {}),
+          });
+        }
+        if (typeof values.channel === 'string') {
+          const channel = requireNonEmpty(values.channel, '--channel');
+          const account = typeof values.account === 'string' ? requireNonEmpty(values.account, '--account') : undefined;
+          const conversationId =
+            typeof values.conversation === 'string' ? requireNonEmpty(values.conversation, '--conversation') : undefined;
+          const threadId = typeof values.thread === 'string' ? requireNonEmpty(values.thread, '--thread') : undefined;
+          steps.push({
+            ...(afterMs !== undefined ? { after: afterMs } : {}),
+            target: {
+              kind: 'channel',
+              channel,
+              ...(account !== undefined ? { account } : {}),
+              ...(conversationId !== undefined ? { conversationId } : {}),
+              ...(threadId !== undefined ? { threadId } : {}),
+            },
+            ...(standing !== undefined ? { standing } : {}),
+          });
+        }
+        if (typeof values.delegate === 'string') {
+          const delegate = requireNonEmpty(values.delegate, '--delegate');
+          const timeoutMs = typeof values.timeout === 'string' ? parseStrictDuration(values.timeout, '--timeout') : undefined;
+          steps.push({
+            ...(afterMs !== undefined ? { after: afterMs } : {}),
+            target: { kind: 'agent', sessionKey: delegate },
+            standing: standing ?? 'answer',
+            ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+          });
+        }
+        if (typeof values['default-after'] === 'string') {
+          steps.push({
+            after: parseStrictDuration(values['default-after'], '--default-after'),
+            target: { kind: 'default_answer' },
+          });
+        }
+        if (typeof values['expire-after'] === 'string') {
+          steps.push({
+            after: parseStrictDuration(values['expire-after'], '--expire-after'),
+            target: { kind: 'expire' },
+          });
+        }
+        if (steps.length === 0) {
+          throw new ConfigError('aio rules add: specify at least one step (--step, --inbox, --channel, --delegate, --default-after, or --expire-after)');
+        }
+
+        const id = typeof values.id === 'string' ? requireNonEmpty(values.id, '--id') : undefined;
+        const label = typeof values.label === 'string' ? requireNonEmpty(values.label, '--label') : undefined;
+        const priority = typeof values.priority === 'string' ? parseStrictInt(values.priority, '--priority') : undefined;
+        const ttlMs = typeof values.for === 'string' ? parseStrictDuration(values.for, '--for') : undefined;
+        const expiresAt = typeof values['expires-at'] === 'string' ? parseStrictNumber(values['expires-at'], '--expires-at') : undefined;
+
+        draft = {
+          ...(id !== undefined ? { id } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(values.disabled === true ? { enabled: false } : {}),
+          ...(priority !== undefined ? { priority } : {}),
+          on,
+          ...(Object.keys(when).length > 0 ? { when } : {}),
+          steps,
+          ...(ttlMs !== undefined ? { ttlMs } : {}),
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
+        };
+      }
+      action = { kind: 'add', draft };
+      break;
+    }
+    case 'remove':
+    case 'rm': {
+      if (rest.length !== 1 || !rest[0]?.trim()) throw new ConfigError('usage: aio rules remove <id> [--json]');
+      action = { kind: 'remove', ruleId: rest[0]! };
+      break;
+    }
+    case 'test': {
+      if (rest.length > 0) throw new ConfigError(usage);
+      const evRaw = typeof values.event === 'string' ? values.event.trim() : '';
+      if (!evRaw || !VALID_IO_EVENTS.has(evRaw as IoEventKind)) {
+        throw new ConfigError('aio rules test: --event <request|approval|question|failed|finished|letter|stalled|notice> is required');
+      }
+      const sessionKey = singleFlag(values.session, '--session');
+      const agent = singleFlag(values.agent, '--agent');
+      const bindingId = singleFlag(values.binding, '--binding');
+      const principals = splitMulti(values.principal, '--principal');
+      const chain = splitMulti(values.chain, '--chain');
+      let requestKind: RequestKind | undefined;
+      if (typeof values['req-kind'] === 'string') {
+        const rk = values['req-kind'].trim();
+        if (!VALID_REQUEST_KINDS.has(rk as RequestKind)) {
+          throw new ConfigError(`aio rules test: invalid --req-kind ${JSON.stringify(rk)}`);
+        }
+        requestKind = rk as RequestKind;
+      }
+      let riskLevel: RequestRiskLevel | undefined;
+      if (typeof values.risk === 'string') {
+        const rl = values.risk.trim();
+        if (!VALID_RISK_LEVELS.has(rl as RequestRiskLevel)) {
+          throw new ConfigError('aio rules test: --risk must be "low", "medium", or "high"');
+        }
+        riskLevel = rl as RequestRiskLevel;
+      }
+      const durationMs =
+        typeof values['duration-ms'] === 'string'
+          ? parseStrictInt(values['duration-ms'], '--duration-ms', { min: 0 })
+          : undefined;
+      if (values.defaults === true && values['no-defaults'] === true) {
+        throw new ConfigError('aio rules test: specify either --defaults or --no-defaults, not both');
+      }
+      action = {
+        kind: 'test',
+        sample: {
+          event: evRaw as IoEventKind,
+          ...(sessionKey !== undefined ? { sessionKey } : {}),
+          ...(agent !== undefined ? { agent } : {}),
+          ...(bindingId !== undefined ? { bindingId } : {}),
+          ...(requestKind !== undefined ? { requestKind } : {}),
+          ...(riskLevel !== undefined ? { riskLevel } : {}),
+          ...(values.secret === true ? { hasSecretQuestion: true } : {}),
+          ...(values.observed === true ? { isObservedScreenCard: true } : {}),
+          ...(values.defaults === true ? { hasDeclaredDefaults: true } : {}),
+          ...(values['no-defaults'] === true ? { hasDeclaredDefaults: false } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(chain.length > 0 ? { delegationChain: chain } : {}),
+          ...(values['non-owner'] === true ? { isOwner: false } : {}),
+          ...(principals.length > 0 ? { principals } : {}),
+        },
+      };
+      break;
+    }
+    default:
+      throw new ConfigError(`unknown rules subcommand ${JSON.stringify(sub)} (list, add, remove, test)`);
+  }
+
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    try {
+      switch (action.kind) {
+        case 'list': {
+          const r = await client.rulesList({ ...(action.includeAll ? { includeAll: true } : {}) });
+          if (values.json) console.log(JSON.stringify(r, null, 2));
+          else for (const line of formatRuleLines(r)) console.log(line);
+          return 0;
+        }
+        case 'add': {
+          const res = await client.rulesAdd(action.draft);
+          if (values.json) console.log(JSON.stringify(res, null, 2));
+          else console.log(`${res.rule.id}\t${res.rule.source}\ton:${res.rule.on.join(',')}\tsteps:${res.rule.steps.map(formatRuleStepBrief).join(', ')}`);
+          return 0;
+        }
+        case 'remove': {
+          const r = await client.rulesRemove(action.ruleId);
+          if (values.json) console.log(JSON.stringify(r, null, 2));
+          else console.log(r.removed ? `removed ${action.ruleId}` : `no active rule ${action.ruleId}`);
+          return r.removed ? 0 : 1;
+        }
+        case 'test': {
+          const r = await client.rulesTest(action.sample);
+          if (values.json) console.log(JSON.stringify(r, null, 2));
+          else for (const line of formatRulesTestLines(r)) console.log(line);
+          return 0;
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await rulesSupported(client))) return 69;
+        return emitCliError(a, e, 65);
+      }
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      if (e.code === 'bad_request' || e.code === 'conflict' || e.code === 'high_risk_human_only') return emitCliError(a, e, 65);
+      return emitCliError(a, e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function rulesCmd(a: CliArgs): Promise<number> {
+  // Fallback when invoked through COMMANDS directly; `main` routes `rules` to `runRulesCommand`.
+  const argv = ['rules', ...a.rest];
+  return runRulesCommand(argv);
 }
 
 async function requestCmd(a: CliArgs): Promise<number> {
@@ -5723,7 +6287,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
@@ -5855,8 +6419,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   // The help needs no tenant.
   const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
   if (wanted !== undefined) cliTenant = findTenant(wanted, argv, env);
-  // `aio appoint ...` parses repeatable `--agent` / `--session` options without changing global single-string flags.
+  // `aio appoint ...` and `aio rules ...` parse repeatable options without changing global single-string flags.
   if (first === 'appoint') return runAppointCommand(argv);
+  if (first === 'rules') return runRulesCommand(argv);
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');

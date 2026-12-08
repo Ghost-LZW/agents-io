@@ -86,6 +86,13 @@ import type {
   RequestBy,
   RequestOverturnArgs,
   RequestOverturnResult,
+  IoRuleDraft,
+  IoRuleTestSample,
+  RulesAddResult,
+  RulesListArgs,
+  RulesListResult,
+  RulesRemoveResult,
+  RulesTestResult,
   ModelsAnswer,
   ModelsQuery,
   ModulePlacement,
@@ -236,7 +243,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'timers', 'slots', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
+  'schedules', 'timers', 'slots', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'rules',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1185,6 +1192,10 @@ export interface KernelBackend {
   appointmentsList?(origin: Origin, opts?: { includeAll?: boolean }): Promise<{ ok: true; value: AppointmentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   appointmentsAdd?(origin: Origin, draft: AppointmentDraft): Promise<{ ok: true; value: Appointment } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   appointmentsRemove?(origin: Origin, appointmentId: string): Promise<{ ok: true; value: { removed: boolean; appointment?: Appointment } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  rulesList?(origin: Origin, opts?: RulesListArgs): Promise<{ ok: true; value: RulesListResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  rulesAdd?(origin: Origin, draft: IoRuleDraft): Promise<{ ok: true; value: RulesAddResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  rulesRemove?(origin: Origin, ruleId: string): Promise<{ ok: true; value: RulesRemoveResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  rulesTest?(origin: Origin, sample: IoRuleTestSample): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
   onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
   /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
@@ -1619,6 +1630,55 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const fn = live().appointmentsRemove;
         if (!fn) return { ok: false, code: 'unsupported', message: 'appointments.remove is not supported' };
         return fn(origin, aid);
+      },
+    },
+    rules: {
+      list: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: rules.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: rules.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: rules.list requires an owner origin`);
+        }
+        const fn = live().rulesList;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'rules.list is not supported' };
+        return fn(origin, isObject(opts) && opts.includeAll === true ? { includeAll: true } : undefined);
+      },
+      add: async (origin, draft) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: rules.add takes the caller's origin`);
+        if (!isObject(draft)) throw new Error(`module ${id}: rules.add takes a rule draft`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: rules.add refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: rules.add requires an owner origin`);
+        }
+        const fn = live().rulesAdd;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'rules.add is not supported' };
+        return fn(origin, draft as IoRuleDraft);
+      },
+      remove: async (origin, ruleId) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: rules.remove takes the caller's origin`);
+        const rid = text(ruleId, 'rules.remove: ruleId');
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: rules.remove refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: rules.remove requires an owner origin`);
+        }
+        const fn = live().rulesRemove;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'rules.remove is not supported' };
+        return fn(origin, rid);
+      },
+      test: async (origin, sample) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: rules.test takes the caller's origin`);
+        if (!isObject(sample)) throw new Error(`module ${id}: rules.test takes a test sample`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: rules.test refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: rules.test requires an owner origin`);
+        }
+        const fn = live().rulesTest;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'rules.test is not supported' };
+        return fn(origin, sample as IoRuleTestSample);
       },
     },
     attention: {
