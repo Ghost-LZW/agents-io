@@ -505,4 +505,36 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     const newHello = newLink.frames.find((f): f is ExecHello => f.t === 'hello');
     expect(newHello?.observed).toHaveLength(80);
   });
+
+  it('defers onClosed while opening so held observe close notice sets closed.reason in strict order (P1-5)', async () => {
+    const { rt, obsClaude } = makeRuntime();
+    const link = await connect(rt);
+    const oldId = 'nat-claude-open-race-1';
+    const newId = 'nat-claude-open-race-2';
+    const switchMsg = `switched to conversation ${newId}: this session ended and its history is kept`;
+
+    // Adapter emits the switch notice and exits immediately on open (triggering closed between live.set and opened()).
+    obsClaude.open = async (args) => {
+      const s = new ControllableSession(args.resume ?? oldId);
+      obsClaude.opened.set(args.sessionKey, s);
+      s.push({
+        ts: Date.now(),
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'notice', code: 'other', message: switchMsg },
+      });
+      s.exit();
+      return s;
+    };
+
+    const b = bid('r');
+    const cmd = openCmd(b, 1, 'observe-claude', { resume: oldId });
+    rt.command(cmd);
+    const res = await waitFor(() => link.res(cmd.cid));
+    expect(res.ok).toBe(true);
+
+    const closedEv = await waitFor(() => link.evs(b).find((e) => e.closed));
+    expect(closedEv.closed).toEqual({ reason: switchMsg });
+  });
 });

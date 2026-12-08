@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
 import { fileKeyOf } from '../../src/observe/discover.js';
 import { Observer } from '../../src/observe/observer.js';
-import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
+import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
 import { claudeDir, fixture, psText, tmp } from './helpers.js';
 
@@ -132,10 +132,14 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     m.state.alive = false;
     await m.observer.scan();
     appendFileSync(m.path, lines.slice(cut).join('\n') + '\n');
-    const s2 = await m.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!) } });
+    const s2 = await m.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!), [OBSERVE_REOPEN_OPTION]: true } });
     const rest = await collect(s2, () => false, 2000);
     expect(rest.some((e) => e.body.t === 'turn.started')).toBe(false);
     expect(rest.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([expect.objectContaining({ turnId: 'o:p-0001', status: 'completed' })]);
+    // Without OBSERVE_REOPEN_OPTION, an already-ended/unbound cursor open immediately refuses observe_gone (P2-3).
+    await expect(
+      m.harness.open({ sessionKey: 'b1-host', generation: 1, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!) } }),
+    ).rejects.toMatchObject({ code: 'observe_gone' });
   });
 
   it('every cursor names the terminal agent’s process (its owner)', async () => {
@@ -153,7 +157,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await s.close('test');
     m.state.psFails = true;
     const r = m.restart();
-    const s2 = await r.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!) } });
+    const s2 = await r.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!), [OBSERVE_REOPEN_OPTION]: true } });
     const meanwhile = await collect(s2, () => false, 300);
     expect(meanwhile.filter((e) => e.body.t === 'turn.completed')).toEqual([]);
     m.state.psFails = false;
@@ -163,25 +167,48 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await s2.close('test');
   });
 
-  it('reopened while its process is not bound (a registry file being rewritten), then after a `/clear` it missed: it waits, then follows the new conversation #OV-6', async () => {
+  it('reopened after the process lost its binding or missed a `/clear`: ends the old session cleanly with conversation_cleared and an actionable notice, never following the new conversation in the old session #OV-6', async () => {
+    // Case 1: reopened while registry names no session id (confirmed unbind).
     const m = machine();
     const s = await m.harness.open({ sessionKey: 'b1', generation: 1, cwd: '/', run, resume: SESSION });
     const seen = await collect(s, (evs) => evs.some((e) => e.body.t === 'turn.started'));
     await s.close('test');
-    // The executor is down; the registry file names no session for a moment.
     const reg = m.c.registry(PID, { sessionId: SESSION, cwd: CWD, procStartSec: T, status: 'busy' });
     writeFileSync(reg, JSON.stringify({ ...JSON.parse(readFileSync(reg, 'utf8')), sessionId: undefined }));
     const r = m.restart();
-    const s2 = await r.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!) } });
-    const meanwhile = await collect(s2, () => false, 300);
-    expect(meanwhile.filter((e) => e.body.t === 'turn.completed')).toEqual([]);
-    // Then it is bound again, to the conversation a `/clear` started.
+    const s2 = await r.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen.at(-1)!), [OBSERVE_REOPEN_OPTION]: true } });
+    const evsUnbound = await collect(s2, () => false, 1000);
+    await s2.ended;
+    expect(evsUnbound.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([
+      expect.objectContaining({ turnId: 'o:p-0001', error: expect.objectContaining({ code: 'conversation_cleared' }) }),
+    ]);
+    expect(evsUnbound.find((e) => e.body.t === 'notice')?.body).toMatchObject({
+      code: 'other',
+      message: expect.stringContaining('left conversation without proving a new one'),
+    });
+    expect(s2.nativeId()).toBe(SESSION);
+
+    // Case 2: reopened after a `/clear` it missed: ends old session naming NEXT, never mutating nativeId().
+    const m2 = machine();
+    const sa = await m2.harness.open({ sessionKey: 'b2', generation: 1, cwd: '/', run, resume: SESSION });
+    const seen2 = await collect(sa, (evs) => evs.some((e) => e.body.t === 'turn.started'));
+    await sa.close('test');
     const NEXT = '7c2f1d3b-2222-4d3e-8f40-1b2c3d4e5f60';
-    m.c.transcript(CWD, NEXT, [JSON.parse(lines[0]!)]);
-    m.c.registry(PID, { sessionId: NEXT, cwd: CWD, procStartSec: T, status: 'idle' });
-    const after = await collect(s2, (evs) => evs.some((e) => e.body.t === 'session.bound' && e.body.nativeId === NEXT));
-    expect(after.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([expect.objectContaining({ turnId: 'o:p-0001', error: expect.objectContaining({ code: 'conversation_cleared' }) })]);
-    await s2.close('test');
+    m2.c.transcript(CWD, NEXT, [JSON.parse(lines[0]!)]);
+    m2.c.registry(PID, { sessionId: NEXT, cwd: CWD, procStartSec: T, status: 'idle' });
+    const r2 = m2.restart();
+    const sb = await r2.harness.open({ sessionKey: 'b2', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(seen2.at(-1)!), [OBSERVE_REOPEN_OPTION]: true } });
+    const evsSwitched = await collect(sb, () => false, 1000);
+    await sb.ended;
+    expect(sb.nativeId()).toBe(SESSION);
+    expect(evsSwitched.some((e) => e.body.t === 'session.bound')).toBe(false);
+    expect(evsSwitched.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([
+      expect.objectContaining({ turnId: 'o:p-0001', error: expect.objectContaining({ code: 'conversation_cleared' }) }),
+    ]);
+    expect(evsSwitched.find((e) => e.body.t === 'notice')?.body).toMatchObject({
+      code: 'other',
+      message: expect.stringContaining(`switched to conversation ${NEXT}`),
+    });
   });
 
   it('the transcript rewritten mid-turn: its last turn is read again, nothing of it is sent twice #OV-6', async () => {
@@ -765,5 +792,286 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const resNoCards = await collect(sNoCards, (e) => e.some((x) => x.body.t === 'request.resolved' && x.body.requestId === 'b:restored:1'), 2000);
     expect(resNoCards.some((e) => e.body.t === 'request.resolved' && e.body.requestId === 'b:restored:1')).toBe(true);
     await sNoCards.close('test');
+  });
+
+  it('switch and unbind safety across claude-code, codex, and agy: ends old session, refuses input without typing, keeps nativeId, and waits only on transient herdr outage', async () => {
+    const base = tmp();
+    const claude = claudeDir(join(base, 'cc'));
+    const codexHome = join(base, 'codex');
+    const agyHome = join(base, 'agy');
+    const codexDay = join(codexHome, 'sessions', '2026', '12', '08');
+    mkdirSync(codexDay, { recursive: true });
+
+    const ccOld = '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f';
+    const ccNew = '5b1e0c2a-2222-4c2d-9e3f-0a1b2c3d4e5f';
+    const cxOld = '01000000-0000-7000-8000-000000000801';
+    const cxNew = '01000000-0000-7000-8000-000000000802';
+    const agOld = '66666666-1111-4666-8666-000000000001';
+    const agNew = '66666666-2222-4666-8666-000000000002';
+
+    const ccOldPath = claude.transcript(CWD, ccOld, []);
+    appendFileSync(ccOldPath, lines.slice(0, cut).join('\n') + '\n');
+    claude.transcript(CWD, ccNew, [JSON.parse(lines[0]!)]);
+    claude.registry(4101, { sessionId: ccOld, cwd: CWD, procStartSec: T, status: 'busy' });
+
+    const writeCodexRollout = (id: string, openTurn: boolean) => {
+      const p = join(codexDay, `rollout-2026-12-08T10-00-00-${id}.jsonl`);
+      const rows = [
+        { timestamp: '2026-12-08T10:00:00.000Z', type: 'session_meta', payload: { id, cwd: CWD, originator: 'codex_cli_rs' } },
+        { timestamp: '2026-12-08T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: `t-${id.slice(-3)}` } },
+        { timestamp: '2026-12-08T10:00:01.100Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: `t-${id.slice(-3)}`, item: { type: 'UserMessage', id: 'u1', content: [{ type: 'text', text: 'hi' }] } } },
+        ...(openTurn ? [] : [{ timestamp: '2026-12-08T10:00:02.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: `t-${id.slice(-3)}` } }]),
+      ];
+      writeFileSync(p, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      return p;
+    };
+    const cxOldRollout = writeCodexRollout(cxOld, true);
+    const cxNewRollout = writeCodexRollout(cxNew, false);
+
+    for (const [id, status] of [
+      [agOld, 'RUNNING'],
+      [agNew, 'DONE'],
+    ] as const) {
+      const logs = join(agyHome, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(
+        join(logs, 'transcript.jsonl'),
+        [
+          { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T10:00:00Z', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' },
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status, created_at: '2026-12-08T10:00:01Z', content: status === 'RUNNING' ? 'working' : 'done' },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join('\n') + '\n',
+      );
+    }
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 201, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: 202, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: 203, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: 4101, ppid: 201, startSec: T, command: 'claude' },
+        { pid: 4102, ppid: 202, startSec: T, command: `codex resume ${cxOld}` },
+        { pid: 4103, ppid: 203, startSec: T, command: 'agy' },
+      ]);
+
+    let herdrAnswers = true;
+    let agySession: string | undefined = agOld;
+    let codexOpen: string[] = [cxOldRollout];
+    let rev = 1;
+    const sentToPane: string[] = [];
+
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (!herdrAnswers) return undefined;
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 'term_cc', revision: rev, agent: 'claude', agent_status: 'idle', cwd: CWD },
+              { pane_id: 'w1:p2', terminal_id: 'term_cx', revision: rev, agent: 'codex', agent_status: 'idle', cwd: CWD },
+              {
+                pane_id: 'w1:p3',
+                terminal_id: 'term_ag',
+                revision: rev,
+                agent: 'agy',
+                agent_status: 'idle',
+                cwd: CWD,
+                ...(agySession ? { agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: agySession } } : {}),
+              },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'list') {
+        return JSON.stringify({
+          panes: [
+            { pane_id: 'w1:p1', terminal_id: 'term_cc' },
+            { pane_id: 'w1:p2', terminal_id: 'term_cx' },
+            { pane_id: 'w1:p3', terminal_id: 'term_ag' },
+          ],
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const pane = args[args.indexOf('--pane') + 1];
+        const shell_pid = pane === 'w1:p1' ? 201 : pane === 'w1:p2' ? 202 : 203;
+        return JSON.stringify({ result: { process_info: { shell_pid } } });
+      }
+      return undefined;
+    };
+    const paneHerdr = new PaneHerdr({
+      exec: async (_p, args) => {
+        if (!herdrAnswers) return { ok: false, stdout: '' };
+        if (args[0] === 'pane' && (args[1] === 'send-text' || args[1] === 'send-keys')) {
+          sentToPane.push(`${args[1]}:${args[3]}`);
+          return { ok: true, stdout: '{}' };
+        }
+        return { ok: true, stdout: '{}' };
+      },
+    });
+
+    const observer = new Observer({
+      claudeConfigDirs: [claude.dir],
+      codexHomes: [codexHome],
+      agyHomes: [agyHome],
+      ps,
+      herdrExec,
+      openFiles: (pid) => (pid === 4102 ? { cwd: CWD, files: codexOpen } : undefined),
+      scanMs: 25,
+      input: 'pane',
+    });
+
+    const mkHarness = (name: string, kind: 'claude-code' | 'codex' | 'agy') => {
+      const h = new ObserveHarness({ name, kind, observer, herdr: paneHerdr, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => true });
+      stops.push(() => h.dispose());
+      return h;
+    };
+    const hCc = mkHarness('observe-claude', 'claude-code');
+    const hCx = mkHarness('observe-codex', 'codex');
+    const hAg = mkHarness('observe-agy', 'agy');
+    const inputOpt = { step: () => undefined };
+    const mkInput = (text: string) => [{ inputId: `in-${text}`, ts: 1, origin: { kind: 'human' as const, principal: { id: 'p', labels: ['owner'] }, evidence: 'verified' as const, via: 'local' }, content: [{ type: 'text' as const, text }] }];
+
+    const sCc = await hCc.open({ sessionKey: 'k-cc', generation: 1, cwd: '/', run, resume: ccOld, options: { [INPUT_OPTION]: inputOpt } });
+    const sCx = await hCx.open({ sessionKey: 'k-cx', generation: 1, cwd: '/', run: { harness: 'observe-codex', model: '', profile: 'default' }, resume: cxOld, options: { [INPUT_OPTION]: inputOpt } });
+    const sAg = await hAg.open({ sessionKey: 'k-ag', generation: 1, cwd: '/', run: { harness: 'observe-agy', model: '', profile: 'default' }, resume: agOld, options: { [INPUT_OPTION]: inputOpt } });
+
+    await Promise.all([
+      collect(sCc, (e) => e.some((x) => x.body.t === 'turn.started')),
+      collect(sCx, (e) => e.some((x) => x.body.t === 'turn.started')),
+      collect(sAg, (e) => e.some((x) => x.body.t === 'turn.started')),
+    ]);
+
+    // Transient herdr outage: sessions stay alive (do NOT end!), and input is refused safely without typing!
+    herdrAnswers = false;
+    await observer.scan();
+    await new Promise((r) => setTimeout(r, 80));
+    await expect(sAg.startTurn('t-outage', mkInput('no-type'), run)).rejects.toMatchObject({ code: 'input_unavailable' });
+    expect(sentToPane).toEqual([]);
+    herdrAnswers = true;
+    await observer.scan();
+
+    // Case A: Switch to new proved conversations on all 3 harnesses -> old sessions end, keep old nativeId(), emit notice naming newId, and refuse input!
+    claude.registry(4101, { sessionId: ccNew, cwd: CWD, procStartSec: T, status: 'idle' });
+    codexOpen = [cxNewRollout];
+    agySession = agNew;
+    rev += 1;
+    await observer.scan();
+
+    const [ccEnd, cxEnd, agEnd] = await Promise.all([collect(sCc, () => false, 1000), collect(sCx, () => false, 1000), collect(sAg, () => false, 1000)]);
+    await Promise.all([sCc.ended, sCx.ended, sAg.ended]);
+
+    for (const [sess, oldId, newId, evs] of [
+      [sCc, ccOld, ccNew, ccEnd],
+      [sCx, cxOld, cxNew, cxEnd],
+      [sAg, agOld, agNew, agEnd],
+    ] as const) {
+      expect(sess.nativeId()).toBe(oldId);
+      expect(evs.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'conversation_cleared')).toBe(true);
+      expect(evs.find((e) => e.body.t === 'notice')?.body).toMatchObject({
+        code: 'other',
+        message: expect.stringContaining(`switched to conversation ${newId}`),
+      });
+      await expect(sess.startTurn('t-after-switch', mkInput('stale'), run)).rejects.toMatchObject({
+        code: 'input_unavailable',
+        message: expect.stringContaining(newId),
+      });
+    }
+    expect(sentToPane).toEqual([]);
+
+    // Case B: Re-open on the new conversations, then become CONFIRMED UNBOUND (stale registry / 2 codex rollouts / cleared herdr session):
+    // all 3 old sessions end and refuse input with actionable words!
+    rev += 1;
+    await observer.scan();
+    const sCc2 = await hCc.open({ sessionKey: 'k-cc2', generation: 1, cwd: '/', run, resume: ccNew, options: { [INPUT_OPTION]: inputOpt } });
+    const sCx2 = await hCx.open({ sessionKey: 'k-cx2', generation: 1, cwd: '/', run: { harness: 'observe-codex', model: '', profile: 'default' }, resume: cxNew, options: { [INPUT_OPTION]: inputOpt } });
+    const sAg2 = await hAg.open({ sessionKey: 'k-ag2', generation: 1, cwd: '/', run: { harness: 'observe-agy', model: '', profile: 'default' }, resume: agNew, options: { [INPUT_OPTION]: inputOpt } });
+    await Promise.all([
+      collect(sCc2, (e) => e.some((x) => x.body.t === 'session.bound')),
+      collect(sCx2, (e) => e.some((x) => x.body.t === 'session.bound')),
+      collect(sAg2, (e) => e.some((x) => x.body.t === 'session.bound')),
+    ]);
+
+    claude.registry(4101, { sessionId: ccNew, cwd: CWD, procStartSec: T - 900 }); // stale registry
+    codexOpen = [cxOldRollout, cxNewRollout]; // 2 open rollouts
+    agySession = undefined; // herdr cleared agent_session
+    rev += 1;
+    await observer.scan();
+
+    const [ccUnb, cxUnb, agUnb] = await Promise.all([collect(sCc2, () => false, 1000), collect(sCx2, () => false, 1000), collect(sAg2, () => false, 1000)]);
+    await Promise.all([sCc2.ended, sCx2.ended, sAg2.ended]);
+
+    for (const [sess, evs] of [
+      [sCc2, ccUnb],
+      [sCx2, cxUnb],
+      [sAg2, agUnb],
+    ] as const) {
+      expect(evs.find((e) => e.body.t === 'notice')?.body).toMatchObject({
+        code: 'other',
+        message: expect.stringContaining('left conversation without proving a new one'),
+      });
+      await expect(sess.startTurn('t-after-unbind', mkInput('stale'), run)).rejects.toMatchObject({
+        code: 'input_unavailable',
+        message: expect.stringContaining('not proved yet'),
+      });
+    }
+    expect(sentToPane).toEqual([]);
+  });
+
+  it('startTurn() immediately after /clear (before scanMs poll fires) detects switch/unbind and refuses with input_unavailable and zero pane writes', async () => {
+    const base = tmp();
+    const claude = claudeDir(join(base, 'cc-fast'));
+    const oldId = '5b1e0c2a-3333-4c2d-9e3f-0a1b2c3d4e5f';
+    const newId = '5b1e0c2a-4444-4c2d-9e3f-0a1b2c3d4e5f';
+    const oldPath = claude.transcript(CWD, oldId, []);
+    appendFileSync(oldPath, lines.slice(0, cut).join('\n') + '\n');
+    claude.transcript(CWD, newId, [JSON.parse(lines[0]!)]);
+    claude.registry(4201, { sessionId: oldId, cwd: CWD, procStartSec: T, status: 'idle' });
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 201, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: 4201, ppid: 201, startSec: T, command: 'claude' },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({ result: { agents: [{ pane_id: 'w1:p1', terminal_id: 'term_1', revision: 1, agent: 'claude', agent_status: 'idle', cwd: CWD }] } });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 201 } } });
+      return undefined;
+    };
+    const paneWrites: string[] = [];
+    const paneHerdr = new PaneHerdr({
+      exec: async (_p, args) => {
+        if (args[0] === 'pane' && (args[1] === 'send-text' || args[1] === 'send-keys')) {
+          paneWrites.push(`${args[1]}:${args[3]}`);
+        }
+        return { ok: true, stdout: '{}' };
+      },
+    });
+
+    // Long 4s scanMs poll so the periodic poll will NOT fire on its own.
+    const observer = new Observer({ claudeConfigDirs: [claude.dir], ps, herdrExec, scanMs: 4000, input: 'pane' });
+    const h = new ObserveHarness({ name: 'observe-claude', kind: 'claude-code', observer, herdr: paneHerdr, pace: { runningMs: 1000, idleMs: 4000, scanMs: 4000 }, alive: () => true });
+    stops.push(() => h.dispose());
+    const mkInput = (text: string) => [{ inputId: `in-${text}`, ts: 1, origin: { kind: 'human' as const, principal: { id: 'p', labels: ['owner'] }, evidence: 'verified' as const, via: 'local' }, content: [{ type: 'text' as const, text }] }];
+
+    const s = await h.open({ sessionKey: 'k-fast', generation: 1, cwd: '/', run, resume: oldId, options: { [INPUT_OPTION]: { step: () => undefined } } });
+    await collect(s, (e) => e.some((x) => x.body.t === 'session.bound'));
+
+    // Terminal clears into newId BEFORE the 4s scanMs poll fires; do NOT call observer.scan() manually!
+    claude.registry(4201, { sessionId: newId, cwd: CWD, procStartSec: T, status: 'idle' });
+    await expect(s.startTurn('t-race', mkInput('hello'), run)).rejects.toMatchObject({
+      code: 'input_unavailable',
+      message: expect.stringContaining(newId),
+    });
+    expect(paneWrites).toEqual([]);
+    // Loop was woken immediately and ends well before 4s!
+    const endEvs = await collect(s, () => false, 1000);
+    await s.ended;
+    expect(endEvs.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'conversation_cleared')).toBe(true);
   });
 });

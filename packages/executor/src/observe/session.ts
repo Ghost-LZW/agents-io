@@ -42,10 +42,12 @@ import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine 
  * from its last turn's start; what was already sent of that turn is not sent again (`onceKey`).
  *
  * The cursor also names the terminal agent's process (`owner`, `pid:<pid>:<start>`) and the
- * choiceless request open then. A reopen whose terminal agent is not listed and bound right now
- * waits while that process lives (a scan that failed, a registry file being rewritten, a `/clear`
- * the binder has not seen since the restart), and follows it to another conversation the same way
- * a `/clear` is followed; only a process that is gone ends the session.
+ * choiceless request open then. A reopen whose terminal agent is not listed or transiently lacks
+ * binding evidence right now (a scan that failed, herdr did not answer, a registry file being
+ * rewritten, or `starting:`) waits while that process lives. A proved conversation switch or
+ * confirmed unbind (including a `/clear` across a restart) drains the old transcript and ends the
+ * old session cleanly with `conversation_cleared` (keeping its history and never following the new
+ * conversation in the old session); process exit ends with `process_exited`.
  *
  * The session's `session.bound` carries its `observe` declaration (where, the herdr pane, read only)
  * and is sent again when it changes (a pane move). In a herdr pane, herdr's `blocked` opens a
@@ -88,6 +90,8 @@ export interface ObsCursor {
 
 /** The executor-internal open option a reopen passes (the host cannot send `options`). */
 export const OBSERVE_CURSOR_OPTION = 'observeCursor';
+/** Executor-internal reopen flag passed ONLY by HostRuntime.reopenObserved() / rebuild() for restart drain/wait. */
+export const OBSERVE_REOPEN_OPTION = 'observeReopen';
 
 /**
  * The executor-internal open option for typed input (observe-only §5.3, §5.4): how a step is
@@ -196,6 +200,7 @@ export class ObserveHarness implements HarnessAdapter {
     if (id === undefined) throw coded('observe_gone', 'adopting a terminal agent needs its conversation id (resume); see the observed list');
     const raw = args.options?.[OBSERVE_CURSOR_OPTION];
     const cursor = isObsCursor(raw) ? raw : undefined;
+    const reopen = args.options?.[OBSERVE_REOPEN_OPTION] === true;
     const inputRaw = args.options?.[INPUT_OPTION];
     const input = isInputOption(inputRaw) ? inputRaw : undefined;
     const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : this.o.name === 'observe-agy' ? 'agy' : 'claude-code');
@@ -206,8 +211,8 @@ export class ObserveHarness implements HarnessAdapter {
     } else {
       // A reopen: its terminal agent is not listed and bound now. While its process lives the session
       // waits for it; gone while the executor was down, what it wrote is still read, then the session ends.
-      const path = cursor ? this.o.observer.discovery.findTranscript(cursor.nativeId, kind) : undefined;
-      if (!cursor || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
+      const path = reopen && cursor ? this.o.observer.discovery.findTranscript(cursor.nativeId, kind) : undefined;
+      if (!reopen || !cursor || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
       s = new ObserveSession({ ...this.sessionOptions(kind), nativeId: cursor.nativeId, path, cursor, ...(input ? { input } : {}) });
     }
     this.sessions.add(s);
@@ -482,6 +487,10 @@ export class ObserveSession implements HarnessSession {
   private readonly cards: PaneCards | undefined;
   /** Shared screen-card polling and choiceless blocked-request state. */
   private readonly watch: ScreenWatch;
+  /** Set when this session ended because the terminal switched to another proved conversation or left unbound. */
+  private switchedTo: string | undefined;
+  private unboundNote: string | undefined;
+  private forceScan = false;
   /** The model last reported while reading lines (matches replay cursor `n` on reopen). */
   private reportedModel: string | undefined;
   /** The model last emitted past `skipTo` (or carried in the reopen cursor); persisted in `obs.model`. */
@@ -564,19 +573,24 @@ export class ObserveSession implements HarnessSession {
     return this.o.input?.key !== undefined && this.o.input.cards?.() === true;
   }
 
-  /** The herdr pane typed input goes into now: the terminal agent's, while herdr answers for it. */
+  /** The herdr pane typed input goes into now: only while this terminal agent is bound to `this.native` and herdr answers for it. */
   private inputPane(): InputPane | undefined {
     const t = this.target;
-    const w = t?.entry.where;
-    if (!this.o.herdr || !t?.herdr || w?.mux !== 'herdr' || !w.pane) return undefined;
+    if (!t?.entry.bound || t.entry.nativeId !== this.native) return undefined;
+    const w = t.entry.where;
+    if (!this.o.herdr || !t.herdr || w.mux !== 'herdr' || !w.pane) return undefined;
     const server = w.server ?? 'default';
     // One per server (it looks the server up once); the pane id is read at each use (a move gives a new one).
-    // It must still hold the terminal agent this session follows: its process, and the terminal herdr gave its pane (OV-4).
+    // It must still hold the terminal agent this session follows: its process, bound to this conversation, and the terminal herdr gave its pane (OV-4).
     if (this.paneOf?.server !== server)
       this.paneOf = {
         server,
         pane: herdrPane(this.o.herdr, server, () => this.target?.entry.where.pane ?? w.pane!, {
-          alive: () => this.target !== undefined && this.o.alive(this.target.pid),
+          alive: () =>
+            this.target !== undefined &&
+            this.target.entry.bound &&
+            this.target.entry.nativeId === this.native &&
+            this.o.alive(this.target.pid),
           terminal: () => this.target?.herdr?.terminal,
           place: () => {
             const cur = this.target?.entry.where;
@@ -599,9 +613,94 @@ export class ObserveSession implements HarnessSession {
     });
   }
 
-  /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused read only. */
+  /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused with actionable words. */
   async startTurn(turnId: string, inputs: InputRecord[], _run?: RunSpec): Promise<void> {
-    if (!this.input || !this.inputPane() || this.done) throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+    if (this.switchedTo !== undefined) {
+      throw coded(
+        'input_unavailable',
+        `the terminal started a new conversation (${this.switchedTo}) and this session ended; nothing was typed — open the pane's new conversation or type in its terminal`,
+      );
+    }
+    if (this.unboundNote !== undefined) {
+      throw coded(
+        'input_unavailable',
+        `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
+      );
+    }
+    if (this.done || this.closing) {
+      throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
+    }
+    if (!this.input) {
+      throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+    }
+    // Fresh scan before typing so an immediate `/clear` or exit cannot race ahead of the periodic scanMs poll.
+    const pid = this.target?.pid ?? this.awaiting?.pid;
+    const dead = pid === undefined || !this.o.alive(pid);
+    if (dead && (this.target || this.awaiting)) {
+      this.forceScan = true;
+      this.wake?.();
+      throw coded('input_unavailable', 'the terminal agent exited; nothing was typed — open a new session or start the agent again');
+    }
+    const list = await this.o.observer.scan();
+    if (this.switchedTo !== undefined) {
+      throw coded(
+        'input_unavailable',
+        `the terminal started a new conversation (${this.switchedTo}) and this session ended; nothing was typed — open the pane's new conversation or type in its terminal`,
+      );
+    }
+    if (this.unboundNote !== undefined) {
+      throw coded(
+        'input_unavailable',
+        `the terminal left this conversation and its new conversation is not proved yet (${this.unboundNote}); nothing was typed — send a message in its terminal or reopen it with its session id`,
+      );
+    }
+    if (this.done || this.closing) {
+      throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
+    }
+    if (this.o.observer.failed) {
+      throw coded('input_unavailable', 'could not verify the terminal agent right now (scan failed); nothing was typed — try again or type in its terminal');
+    }
+    const owner = this.target?.owner ?? this.awaiting?.owner;
+    const now = owner !== undefined ? list.find((l) => l.owner === owner) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
+    if (!now) {
+      if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) {
+        throw coded('input_unavailable', 'the terminal agent could not be verified right now; nothing was typed — try again or type in its terminal');
+      }
+      this.forceScan = true;
+      this.wake?.();
+      throw coded('input_unavailable', 'the terminal agent exited; nothing was typed — open a new session or start the agent again');
+    }
+    if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {
+      this.target = now;
+      this.awaiting = undefined;
+      this.forceScan = true;
+      this.wake?.();
+      throw coded(
+        'input_unavailable',
+        `the terminal started a new conversation (${now.entry.nativeId}) and this session ended; nothing was typed — open the pane's new conversation or type in its terminal`,
+      );
+    }
+    if (!now.entry.bound) {
+      this.target = { ...now };
+      this.awaiting = undefined;
+      const transient = now.evidenceUnavailable === true || isTransientHerdrUnbind(now) || (now.entry.nativeId === this.native && now.entry.note?.startsWith('starting:'));
+      if (!transient) {
+        this.forceScan = true;
+        this.wake?.();
+      }
+      const why = now.entry.note ?? 'no active conversation proved';
+      throw coded(
+        'input_unavailable',
+        transient
+          ? `this terminal is not bound to this conversation (${why}); nothing was typed — type in its terminal`
+          : `the terminal left this conversation and its new conversation is not proved yet (${why}); nothing was typed — send a message in its terminal or reopen it with its session id`,
+      );
+    }
+    this.target = now;
+    this.awaiting = undefined;
+    if (!this.inputPane()) {
+      throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+    }
     // What the transcript holds now: the receipt is looked for after it.
     if (this.tail) this.drain();
     await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
@@ -950,7 +1049,8 @@ export class ObserveSession implements HarnessSession {
       this.watch.unblockIfTurnEnded(this.parser.turnId);
       const pid = this.target?.pid ?? this.awaiting?.pid;
       const dead = pid === undefined || !this.o.alive(pid);
-      if (dead || Date.now() - lastScan >= this.o.pace.scanMs) {
+      if (dead || this.forceScan || Date.now() - lastScan >= this.o.pace.scanMs) {
+        this.forceScan = false;
         lastScan = Date.now();
         const now = await this.look(dead);
         if (this.closing || this.done) break;
@@ -967,28 +1067,38 @@ export class ObserveSession implements HarnessSession {
           this.input?.exited(whereLine(this.target?.entry.where));
           break;
         }
-        if (now.path && now.entry.nativeId && now.entry.nativeId !== this.native) {
-          // `/clear` (or a resume) in the same process: another conversation, read from its start; the host writes `continuity`.
+        if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {
+          // Switched to another proved conversation: drain old transcript, end this session cleanly (never mutate `this.native`).
+          this.target = now;
+          this.awaiting = undefined;
+          this.switchedTo = now.entry.nativeId;
           this.drain();
           this.watch.resolve();
           this.cards?.drop();
           this.signal(this.parser.end('conversation_cleared'));
-          this.native = now.entry.nativeId;
-          this.path = now.path;
-          this.target = now;
-          this.fileKey = fileKeyOf(this.native, this.path);
-          this.parser = this.newParser();
-          this.pendingTurnStart = undefined;
-          this.reportedModel = undefined;
-          this.emittedModel = undefined;
-          this.turnStart = 0;
-          this.n = 0;
-          this.out(this.bound(), { turnStart: 0, n: 0 });
-          this.tail = this.newTail(0);
+          this.input?.cleared(whereLine(now.entry.where), `switched to conversation ${now.entry.nativeId}`);
+          this.signal([notice(`switched to conversation ${now.entry.nativeId}: this session ended and its history is kept`)]);
+          break;
+        }
+        if (!now.entry.bound) {
+          if (this.o.observer.failed || now.evidenceUnavailable === true || isTransientHerdrUnbind(now) || (now.entry.nativeId === this.native && now.entry.note?.startsWith('starting:'))) {
+            this.target = { ...now };
+            this.awaiting = undefined;
+            await this.pause();
+            continue;
+          }
+          // Confirmed unbind: terminal left this conversation without proving the new one yet.
+          this.target = { ...now };
           this.awaiting = undefined;
-          this.o.observer.adopted.add(this.native);
-          this.rewatch();
-          continue;
+          const why = now.entry.note ?? 'no active conversation proved';
+          this.unboundNote = why;
+          this.drain();
+          this.watch.resolve();
+          this.cards?.drop();
+          this.signal(this.parser.end('conversation_cleared'));
+          this.input?.cleared(whereLine(now.entry.where), 'left this conversation');
+          this.signal([notice(`left conversation without proving a new one (${why}): this session ended and its history is kept`)]);
+          break;
         }
         this.target = now;
         this.awaiting = undefined;
@@ -1017,26 +1127,36 @@ export class ObserveSession implements HarnessSession {
 
   /**
    * The terminal agent in the observer's list now: by its process (`owner`), or, for a reopen from a
-   * cursor without one, by its conversation. `wait`: its process lives but is not listed and bound
-   * now (a reopen), or the scan failed and it is not in the last list; `gone`: it exited.
+   * cursor without one, by its conversation. `wait`: its process lives but is not listed or
+   * transiently lacks binding evidence now (a reopen), or the scan failed; `gone`: it exited.
    */
   private async look(dead: boolean): Promise<ObservedLocal | 'wait' | 'gone'> {
     if (dead && (this.target || this.awaiting)) return 'gone';
     const list = await this.o.observer.snapshot(this.o.pace.scanMs);
+    if (this.o.observer.failed) return 'wait';
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const now = owner !== undefined ? list.find((l) => l.owner === owner) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
     if (!now) {
-      if (this.o.observer.failed) return 'wait';
       // Never declare a process exited while the exact `pid:startSec` owner is still in the latest `ps`
       // snapshot and alive (handles transient discovery/herdr/subagent unlisting while staying immune to PID reuse).
       const pid = this.target?.pid ?? this.awaiting?.pid;
       if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) return 'wait';
       return 'gone';
     }
-    if (!this.target && !(now.entry.bound && now.path && now.entry.nativeId)) return 'wait';
+    if (!this.target && !now.entry.bound) {
+      if (now.entry.nativeId && now.entry.nativeId !== this.native && now.entry.note?.startsWith('starting:')) return now;
+      if (now.evidenceUnavailable === true || isTransientHerdrUnbind(now) || (now.entry.nativeId === this.native && now.entry.note?.startsWith('starting:'))) return 'wait';
+      return now;
+    }
     return now;
   }
 
+}
+
+function isTransientHerdrUnbind(now: ObservedLocal): boolean {
+  if (now.evidenceUnavailable === true) return true;
+  const note = (now.entry.note ?? '').trim().toLowerCase();
+  return note === 'herdr did not answer' || note.startsWith('herdr did not answer:') || note.endsWith('; herdr did not answer');
 }
 
 const notice = (message: string): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });

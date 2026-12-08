@@ -77,7 +77,7 @@ import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
-import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, type InputOption } from './observe/session.js';
+import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption } from './observe/session.js';
 import { claudeSlug, defaultClaudeConfigDirs, harnessOf, procStartOf, procStat, procState } from './observe/discover.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
@@ -197,6 +197,8 @@ interface Live {
   answeredRequests: Set<string>;
   /** Per-binding loopback HTTP credential proxy when `credentials` is configured on this instance. */
   credProxy?: CredentialProxy;
+  /** Closing notice from an observe session (switch or unbind) so `onClosed` emits it with `closed: true` instead of claiming the agent exited. */
+  observeCloseMessage?: string;
 }
 
 export interface HostRuntimeOptions {
@@ -1429,7 +1431,7 @@ export class HostRuntime {
       const inst = this.cfg.instances.get(b.harness)!;
       const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
       const pending = this.openInputs(b);
-      const options = { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(b.bid, pending) };
+      const options = { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor, [OBSERVE_REOPEN_OPTION]: true } : {}), [INPUT_OPTION]: this.inputPort(b.bid, pending) };
       const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, options });
       if (opened.ok) {
         this.opened(b);
@@ -2623,6 +2625,12 @@ export class HostRuntime {
     }
     // A binding whose harness is not open in this process (the executor restarted, or it timed out) is rebuilt with `resume` first.
     if (!this.live.has(b.bid)) {
+      if (this.isObserve(b.harness) && b.ended) {
+        return this.result(b, c, {
+          ok: false,
+          error: execError('observe_gone', "this observed session has ended; nothing was typed — open the pane's current conversation or type in its terminal"),
+        });
+      }
       const rebuilt = await this.rebuild(b, c.he);
       if (!rebuilt.ok) return this.result(b, c, { ok: false, error: rebuilt.error });
     }
@@ -2725,7 +2733,17 @@ export class HostRuntime {
       let inst = plan.value.instance;
       let args = plan.value.args;
       // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
-      if (inst.mode === 'observe') args = { ...args, options: { ...args.options, [INPUT_OPTION]: this.inputPort(b.bid) } };
+      if (inst.mode === 'observe') {
+        const cursor = (b.nativeId !== undefined ? b.obs : undefined) ?? (b.nativeId !== undefined ? this.journal.obsCursors.get(`${inst.name}:${b.nativeId}`) : undefined);
+        args = {
+          ...args,
+          options: {
+            ...args.options,
+            ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor, [OBSERVE_REOPEN_OPTION]: true } : {}),
+            [INPUT_OPTION]: this.inputPort(b.bid),
+          },
+        };
+      }
       // The journal keeps the name: it is resolved again here (never replaced by another model, PL-3).
       let resolution: Resolution | undefined;
       if (body.namedModel !== undefined) {
@@ -2875,6 +2893,16 @@ export class HostRuntime {
     }
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
+    if (
+      live &&
+      this.isObserve(instance) &&
+      ev.body.t === 'notice' &&
+      ev.body.code === 'other' &&
+      (ev.body.message.startsWith('switched to conversation ') || ev.body.message.startsWith('left conversation without proving a new one'))
+    ) {
+      live.observeCloseMessage = ev.body.message;
+      return;
+    }
     if (ev.body.t === 'turn.completed') {
       live?.interrupting.delete(ev.body.turnId);
       live?.credProxy?.cancelTurn(ev.body.turnId);
@@ -2926,7 +2954,7 @@ export class HostRuntime {
    * says the session is gone (`closed`), and the next command rebuilds it.
    */
   private onClosed(instance: string, bid: string): void {
-    if (this.opening.has(bid) && this.live.get(bid)?.instance !== instance) return void this.endedWhileOpening.set(bid, instance);
+    if (this.opening.has(bid)) return void this.endedWhileOpening.set(bid, instance);
     const b = this.journal.bindings.get(bid);
     const live = this.live.get(bid);
     if (!b || live?.instance !== instance) return;
@@ -2945,7 +2973,7 @@ export class HostRuntime {
     const ended = this.paneEnded.get(bid);
     this.paneEnded.delete(bid);
     const reason = this.isObserve(instance)
-      ? 'the terminal agent exited'
+      ? (live.observeCloseMessage ?? 'the terminal agent exited')
       : closed
         ? `closed ${this.paneWhere(bid)} (asked ${closed.by ? `by ${closed.by}` : `by ${closed.why}`}); nothing is deleted: the next message starts it again in a new tab`
         : pane
