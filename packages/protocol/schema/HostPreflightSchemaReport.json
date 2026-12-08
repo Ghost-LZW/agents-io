@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HostPreflightSchemaReport",
+  "type": "object",
+  "required": [
+    "before",
+    "after",
+    "migrated",
+    "migrationMs",
+    "liveStateMigrated",
+    "rollbackCompatible"
+  ],
+  "properties": {
+    "before": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "minReaderVersion"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minReaderVersion": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      }
+    },
+    "after": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "minReaderVersion"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "minReaderVersion": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      }
+    },
+    "migrated": {
+      "type": "boolean"
+    },
+    "migrationMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "liveStateMigrated": {
+      "const": false,
+      "type": "boolean"
+    },
+    "againstSchema": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "rollbackCompatible": {
+      "type": "boolean"
+    },
+    "rollbackWarning": {
+      "type": "string"
+    }
+  }
+}

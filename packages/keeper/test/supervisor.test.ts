@@ -104,6 +104,16 @@ interface FakeDaemonBehavior {
   };
   /** If this file exists when `startServing()` runs, emit `{ t: 'fatal', stage: 'activate', message }` from its contents and exit 1. */
   activateFatalFile?: string;
+  /** Customize `host preflight` behavior in fake daemon release. */
+  preflightOk?: boolean;
+  preflightCode?: string;
+  preflightExitCode?: number;
+  preflightFatal?: string;
+  preflightUnsupported?: boolean;
+  preflightDelayMs?: number;
+  preflightMarkerFile?: string;
+  preflightRestoreFailures?: Array<{ kind: string; key: string; sessionKey?: string; code: string; reason: string; at: number }>;
+  preflightRollbackIncompatible?: boolean;
 }
 
 const temps: string[] = [];
@@ -189,6 +199,64 @@ if (args[0] === 'host' && args[1] === 'check') {
     setTimeout(runCheck, b0.checkDelayMs);
   } else {
     runCheck();
+  }
+} else if (args[0] === 'host' && args[1] === 'preflight') {
+  const runPf = () => {
+    if (b0.preflightMarkerFile) {
+      appendFileSync(b0.preflightMarkerFile, JSON.stringify({ version: b0.version, args }) + '\\n');
+    }
+    if (b0.preflightUnsupported) {
+      console.error('unknown host subcommand "preflight" (run \`aio host --help\`)');
+      process.exit(2);
+    }
+    const idx = args.indexOf('--against-schema');
+    const against = idx >= 0 ? Number(args[idx + 1]) : 1;
+    if (b0.preflightOk === false) {
+      const exitCode = b0.preflightExitCode ?? 1;
+      console.log(JSON.stringify({
+        ok: false,
+        outcome: 'fatal',
+        code: b0.preflightCode ?? 'preflight_fatal',
+        version: b0.version,
+        schemaVersion,
+        minReaderVersion,
+        fatal: b0.preflightFatal ?? 'synthetic preflight fatal',
+        restoreFailures: b0.preflightRestoreFailures ?? [],
+        snapshotDir: join(rootDir, 'fake-snapshot'),
+        logPath: join(rootDir, 'fake-preflight.log'),
+        rerunCommand: 'aio host preflight ' + rootDir,
+      }));
+      process.exit(exitCode);
+    }
+    const rollbackCompatible = b0.preflightRollbackIncompatible ? false : minReaderVersion <= against;
+    console.log(JSON.stringify({
+      ok: true,
+      outcome: 'ok',
+      version: b0.version,
+      schemaVersion,
+      minReaderVersion,
+      snapshot: { bytes: 4096, durationMs: 2, files: 1, limitBytes: 4294967296, existed: true },
+      schema: {
+        before: { schemaVersion: against, minReaderVersion: 1 },
+        after: { schemaVersion, minReaderVersion: b0.preflightRollbackIncompatible ? against + 1 : minReaderVersion },
+        migrated: schemaVersion > against,
+        migrationMs: 1,
+        liveStateMigrated: false,
+        againstSchema: against,
+        rollbackCompatible,
+        ...(rollbackCompatible ? {} : { rollbackWarning: 'migration breaks rollback to schema ' + against }),
+      },
+      restoreMs: 3,
+      totalMs: 5,
+      restoreFailures: b0.preflightRestoreFailures ?? [],
+      tenants: [],
+    }));
+    process.exit(0);
+  };
+  if (typeof b0.preflightDelayMs === 'number' && b0.preflightDelayMs > 0) {
+    setTimeout(runPf, b0.preflightDelayMs);
+  } else {
+    runPf();
   }
 } else if (args[0] === 'serve') {
   let gen = Number(process.env.AIO_KEEPER_GEN || '1');
@@ -1758,5 +1826,192 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(res2.error).not.toContain('same fatal');
     expect(res2.error).toContain('slot-a specific failure');
     expect(keeper2.getStatus().degradedReason).toBe(res2.error);
+  });
+
+  it('live-state preflight: refuses fatal without handover or keeper state change, reports RS-10 failures on ok, respects skipPreflight and degraded auto-skip, and never silently skips oversized/timeout/unsupported #TS-5 #RS-10', async () => {
+    const root = makeShortTempDir('ak-pf-');
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const eventLog = join(root, 'events.jsonl');
+    const pfMarker = join(root, 'pf-marker.jsonl');
+
+    const relA = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      eventLogFile: eventLog,
+    });
+    const relFatal = makeFakeDaemonRelease(join(root, 'slot-fatal'), {
+      version: '1.1.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightOk: false,
+      preflightFatal: 'session log schema requires reader >= 99',
+      preflightMarkerFile: pfMarker,
+    });
+    const relTooLarge = makeFakeDaemonRelease(join(root, 'slot-big'), {
+      version: '1.2.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightOk: false,
+      preflightCode: 'preflight_state_too_large',
+      preflightExitCode: 65,
+      preflightFatal: 'live SQLite state (5.00 GiB) exceeds preflight snapshot limit (4.00 GiB)',
+    });
+    const relUnsupported = makeFakeDaemonRelease(join(root, 'slot-old'), {
+      version: '1.3.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightUnsupported: true,
+    });
+    const relTimeout = makeFakeDaemonRelease(join(root, 'slot-slow'), {
+      version: '1.4.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightDelayMs: 1000,
+    });
+    const relOkWithFailures = makeFakeDaemonRelease(join(root, 'slot-ok-warn'), {
+      version: '1.5.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightMarkerFile: pfMarker,
+      preflightRestoreFailures: [
+        {
+          kind: 'session',
+          key: 'broken:session:1',
+          sessionKey: 'broken:session:1',
+          code: 'agent_unavailable',
+          reason: 'configured agent removed',
+          at: Date.now(),
+        },
+      ],
+    });
+    const relSkip = makeFakeDaemonRelease(join(root, 'slot-skip'), {
+      version: '1.6.0',
+      dataDir,
+      eventLogFile: eventLog,
+      preflightOk: false,
+      preflightFatal: 'should not run when skipped',
+      preflightMarkerFile: pfMarker,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: relA,
+      keeperVersion: '1.0.0',
+      ...fastTimings(),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const statusBefore = keeper.getStatus();
+    const keeperJsonBefore = readFileSync(join(slotsDir, 'keeper.json'), 'utf8');
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    // 1. Fatal preflight refuses BEFORE handover; old daemon never drained; keeper.json unchanged.
+    const fatalRes = await client.update({ source: relFatal, wait: true });
+    expect(fatalRes.ok).toBe(false);
+    expect(fatalRes.exitCode).toBe(1);
+    expect(fatalRes.code).toBe('preflight_fatal');
+    expect(fatalRes.error).toContain('session log schema requires reader >= 99');
+    expect(fatalRes.error).toContain('snapshot kept:');
+    expect(fatalRes.error).toContain('preflight log:');
+    expect(fatalRes.hint).toContain('run preflight alone:');
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(keeper.getStatus().failed).toEqual(statusBefore.failed);
+    expect(readFileSync(join(slotsDir, 'keeper.json'), 'utf8')).toBe(keeperJsonBefore);
+    const eventsAfterFatal = readFileSync(eventLog, 'utf8');
+    expect(eventsAfterFatal).not.toContain('"drain"');
+    expect(eventsAfterFatal).not.toContain('"backup"');
+
+    // 2. Oversized state refuses with exit 65 (never silently skipped).
+    const bigRes = await client.update({ source: relTooLarge, wait: true });
+    expect(bigRes.ok).toBe(false);
+    expect(bigRes.exitCode).toBe(65);
+    expect(bigRes.code).toBe('preflight_state_too_large');
+    expect(bigRes.hint).toContain('--skip-preflight');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+
+    // 3. Older target lacking `host preflight` refuses with exit 65 (never silently skipped).
+    const oldRes = await client.update({ source: relUnsupported, wait: true });
+    expect(oldRes.ok).toBe(false);
+    expect(oldRes.exitCode).toBe(65);
+    expect(oldRes.code).toBe('preflight_unsupported');
+    expect(oldRes.hint).toContain('--skip-preflight');
+
+    // 4. Timed-out preflight refuses with exit 124 (never silently skipped).
+    const slowRes = await client.update({ source: relTimeout, preflightTimeoutMs: 120, wait: true });
+    expect(slowRes.ok).toBe(false);
+    expect(slowRes.exitCode).toBe(124);
+    expect(slowRes.code).toBe('preflight_timeout');
+    expect(slowRes.hint).toContain('--skip-preflight');
+
+    // 5. `ok` with RS-10 restore failures proceeds and emits `preflight_ok` with failures BEFORE handover.
+    const progressEvents: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const okRes = await client.update(
+      { source: relOkWithFailures, waitProbation: true },
+      { onProgress: (ev) => progressEvents.push({ event: ev.event, data: ev.data }) },
+    );
+    expect(okRes.ok).toBe(true);
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    const pfOkIdx = progressEvents.findIndex((e) => e.event === 'preflight_ok');
+    const handIdx = progressEvents.findIndex((e) => e.event === 'handing_over');
+    expect(pfOkIdx).toBeGreaterThanOrEqual(0);
+    expect(handIdx).toBeGreaterThan(pfOkIdx);
+    const pfPayload = okRes.data?.preflight as { restoreFailures?: Array<{ key: string }> } | undefined;
+    expect(pfPayload?.restoreFailures?.map((f) => f.key)).toEqual(['broken:session:1']);
+
+    // 6. Explicit `skipPreflight: true` skips live-state preflight cleanly and reports `skipReason: 'flag'`.
+    const markerBeforeSkip = existsSync(pfMarker) ? readFileSync(pfMarker, 'utf8') : '';
+    const skipEvents: string[] = [];
+    const skipRes = await client.update(
+      { source: relSkip, skipPreflight: true, waitProbation: true },
+      { onProgress: (ev) => skipEvents.push(ev.event) },
+    );
+    expect(skipRes.ok).toBe(true);
+    expect(skipEvents).toContain('preflight_skipped');
+    expect((skipRes.data?.preflight as { skipReason?: string } | undefined)?.skipReason).toBe('flag');
+    expect(readFileSync(pfMarker, 'utf8')).toBe(markerBeforeSkip);
+
+    // 7. In `degraded` state (host already down), preflight auto-skips with `skipReason: 'degraded'`.
+    const rootDeg = makeShortTempDir('ak-pfd-');
+    const slotsDeg = join(rootDeg, 'slots');
+    const dataDeg = join(rootDeg, 'data');
+    mkdirSync(dataDeg, { recursive: true });
+    const degFatal = join(rootDeg, 'deg-fatal.txt');
+    writeFileSync(degFatal, 'boot died\n');
+    const relBroken = makeFakeDaemonRelease(join(rootDeg, 'slot-a'), {
+      version: '1.0.0',
+      dataDir: dataDeg,
+      activateFatalFile: degFatal,
+    });
+    const relRecover = makeFakeDaemonRelease(join(rootDeg, 'slot-b'), {
+      version: '1.1.0',
+      dataDir: dataDeg,
+      preflightOk: false,
+      preflightFatal: 'must be auto-skipped when degraded',
+    });
+    const keeperDeg = new KeeperSupervisor({
+      slotsDir: slotsDeg,
+      dataDir: dataDeg,
+      seedDir: relBroken,
+      keeperVersion: '1.0.0',
+      ...fastTimings({ stepBackBackoffMs: [20, 20] }),
+    });
+    activeKeepers.push(keeperDeg);
+    await keeperDeg.start();
+    expect(keeperDeg.getStatus().state).toBe('degraded');
+    const degClient = new KeeperControlClient(keeperDeg.socketPath);
+    const degEvents: string[] = [];
+    const degRes = await degClient.update(
+      { source: relRecover, waitProbation: true },
+      { onProgress: (ev) => degEvents.push(ev.event) },
+    );
+    expect(degRes.ok).toBe(true);
+    expect(degEvents).toContain('preflight_skipped');
+    expect((degRes.data?.preflight as { skipReason?: string } | undefined)?.skipReason).toBe('degraded');
+    expect(keeperDeg.getStatus().state).toBe('steady');
+    expect(keeperDeg.getStatus().activeSlot).toBe('b');
   });
 });

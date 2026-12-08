@@ -176,6 +176,83 @@ export const SlotsChanged = Type.Object({
 });
 export type SlotsChanged = Static<typeof SlotsChanged>;
 
+// ---- Live-state update preflight (`aio host preflight` & `aio host update`) -
+
+/** Outcome of running live-state update preflight against a snapshot copy. */
+export const HostPreflightOutcome = Type.Union([
+  Type.Literal('ok'),
+  Type.Literal('fatal'),
+  Type.Literal('skipped'),
+]);
+export type HostPreflightOutcome = Static<typeof HostPreflightOutcome>;
+
+/** Serialized RS-10 restore failure recorded during preflight startup restoration. */
+export const HostPreflightRestoreFailure = Type.Object({
+  kind: Type.String({ minLength: 1 }),
+  key: Type.String({ minLength: 1 }),
+  sessionKey: Type.Optional(Type.String()),
+  tenant: Type.Optional(Type.String()),
+  code: Type.String({ minLength: 1 }),
+  reason: Type.String(),
+  at: Type.Number(),
+});
+export type HostPreflightRestoreFailure = Static<typeof HostPreflightRestoreFailure>;
+
+/** Live-state snapshot metrics collected during preflight. */
+export const HostPreflightSnapshotReport = Type.Object({
+  bytes: NonNegInt,
+  durationMs: NonNegNum,
+  files: NonNegInt,
+  limitBytes: NonNegInt,
+  existed: Type.Boolean(),
+});
+export type HostPreflightSnapshotReport = Static<typeof HostPreflightSnapshotReport>;
+
+/** Schema version/migration and rollback compatibility report from running on the snapshot copy. */
+export const HostPreflightSchemaReport = Type.Object({
+  before: Type.Object({
+    schemaVersion: NonNegInt,
+    minReaderVersion: NonNegInt,
+  }),
+  after: Type.Object({
+    schemaVersion: PosInt,
+    minReaderVersion: PosInt,
+  }),
+  migrated: Type.Boolean(),
+  migrationMs: NonNegNum,
+  liveStateMigrated: Type.Literal(false),
+  againstSchema: Type.Optional(PosInt),
+  rollbackCompatible: Type.Boolean(),
+  rollbackWarning: Type.Optional(Type.String()),
+});
+export type HostPreflightSchemaReport = Static<typeof HostPreflightSchemaReport>;
+
+/**
+ * Structured output of `aio host preflight --json` and the preflight section of
+ * `aio host update --json`.
+ */
+export const HostPreflightResult = Type.Object({
+  ok: Type.Boolean(),
+  outcome: HostPreflightOutcome,
+  code: Type.Optional(Type.String()),
+  version: Type.Optional(Type.String()),
+  schemaVersion: Type.Optional(PosInt),
+  minReaderVersion: Type.Optional(PosInt),
+  fatal: Type.Optional(Type.String()),
+  skipReason: Type.Optional(Type.Union([Type.Literal('degraded'), Type.Literal('flag')])),
+  message: Type.Optional(Type.String()),
+  snapshot: Type.Optional(HostPreflightSnapshotReport),
+  schema: Type.Optional(HostPreflightSchemaReport),
+  restoreMs: Type.Optional(NonNegNum),
+  totalMs: Type.Optional(NonNegNum),
+  restoreFailures: Type.Array(HostPreflightRestoreFailure),
+  tenants: Type.Optional(Type.Array(Type.String())),
+  snapshotDir: Type.Optional(Type.String()),
+  logPath: Type.Optional(Type.String()),
+  rerunCommand: Type.Optional(Type.String()),
+});
+export type HostPreflightResult = Static<typeof HostPreflightResult>;
+
 // ---- Keeper <-> Daemon IPC messages (keeperProtocol = 1) ------------------
 
 export const KeeperActivateMsg = Type.Object({

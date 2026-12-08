@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HostPreflightRestoreFailure",
+  "type": "object",
+  "required": [
+    "kind",
+    "key",
+    "code",
+    "reason",
+    "at"
+  ],
+  "properties": {
+    "kind": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "key": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "sessionKey": {
+      "type": "string"
+    },
+    "tenant": {
+      "type": "string"
+    },
+    "code": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "at": {
+      "type": "number"
+    }
+  }
+}

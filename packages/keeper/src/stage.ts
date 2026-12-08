@@ -10,6 +10,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -23,9 +24,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { once } from 'node:events';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { createGunzip } from 'node:zlib';
-import { describeTlsError, type SlotId } from '@agents-io/protocol';
+import { describeTlsError, type HostPreflightResult, type SlotId } from '@agents-io/protocol';
 import { computeSlotKeeperFingerprint } from './fingerprint.js';
 import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
@@ -139,6 +141,33 @@ export interface PreflightCheckResult {
   schemaVersion?: number;
   minReaderVersion?: number;
   raw?: unknown;
+}
+
+export interface LivePreflightOptions {
+  configPath?: string;
+  envFile?: string;
+  dataDir?: string;
+  againstSchema: number;
+  maxSnapshotBytes?: number;
+  timeoutMs?: number;
+  sourceLabel?: string;
+  runCommand?: CommandRunner;
+  env?: NodeJS.ProcessEnv;
+  profile?: SlotProgramProfile;
+}
+
+export interface LivePreflightRunResult {
+  ok: boolean;
+  exitCode: number;
+  code?: string;
+  reason?: string;
+  preflight?: HostPreflightResult;
+}
+
+export interface InspectedReleaseSource {
+  dir: string;
+  entry: string;
+  cleanup: () => void;
 }
 
 export interface SeedSlotOptions extends StageSlotOptions {
@@ -1685,5 +1714,214 @@ export async function runPreflightCheck(
     schemaVersion: parsedSchema,
     minReaderVersion: parsedMinReader,
     raw: parsed ?? undefined,
+  };
+}
+
+/**
+ * Resolve a release `<source>` (local directory, `.tar.gz`/`.tgz`, `https://` URL, or manifest
+ * `.json`) into a readable directory + entrypoint for read-only inspection (`aio host preflight`)
+ * without touching any live slot. Callers MUST invoke `cleanup()` in a `finally` block.
+ */
+export async function resolveReleaseSourceForInspect(
+  source: string,
+  opts: Pick<StageSlotOptions, 'sha256' | 'allowInsecureHttp' | 'fetch' | 'maxBytes' | 'idleTimeoutMs' | 'profile'> = {},
+): Promise<InspectedReleaseSource> {
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
+  const fetchFn = opts.fetch ?? defaultFetch;
+  const allowInsecureHttp = opts.allowInsecureHttp === true;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS;
+
+  let expectedSha = opts.sha256 ? opts.sha256.toLowerCase() : undefined;
+  if (expectedSha && !/^[0-9a-f]{64}$/.test(expectedSha)) {
+    throw new StageError('invalid_source', `invalid --sha256 digest: expected 64 hex chars`, 2);
+  }
+
+  let effectiveSource = source;
+  if (isManifestPath(source)) {
+    const manifest = await loadManifest(source, allowInsecureHttp, fetchFn, idleTimeoutMs);
+    effectiveSource = manifest.url;
+    if (manifest.sha256) {
+      if (expectedSha && expectedSha !== manifest.sha256) {
+        throw new StageError(
+          'sha256_mismatch',
+          `manifest sha256 (${manifest.sha256}) does not match requested --sha256 (${expectedSha})`,
+          2,
+        );
+      }
+      expectedSha = manifest.sha256;
+    }
+  }
+
+  if (!isRemoteUrl(effectiveSource) && !isTarballPath(effectiveSource)) {
+    const localDir = resolve(effectiveSource);
+    if (!existsSync(localDir) || !statSync(localDir).isDirectory()) {
+      throw new StageError('invalid_source', `source directory not found: ${effectiveSource}`, 2);
+    }
+    const entry = resolveSlotEntry(localDir, profile.entryCandidates);
+    return { dir: localDir, entry, cleanup: () => undefined };
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), 'aio-preflight-src-'));
+  try {
+    let tarballPath: string;
+    if (isRemoteUrl(effectiveSource)) {
+      assertAllowedUrl(effectiveSource, allowInsecureHttp);
+      tarballPath = join(workDir, 'release.tar.gz');
+      await downloadToFile(effectiveSource, tarballPath, fetchFn, {
+        allowInsecureHttp,
+        maxBytes: opts.maxBytes,
+        idleTimeoutMs,
+      });
+    } else {
+      tarballPath = resolve(effectiveSource);
+      if (!existsSync(tarballPath) || !statSync(tarballPath).isFile()) {
+        throw new StageError('invalid_source', `tarball not found: ${effectiveSource}`, 2);
+      }
+    }
+
+    if (expectedSha) {
+      const computedSha = sha256File(tarballPath);
+      if (computedSha !== expectedSha) {
+        throw new StageError(
+          'sha256_mismatch',
+          `sha256 mismatch for ${effectiveSource}: expected ${expectedSha}, got ${computedSha}`,
+          2,
+        );
+      }
+    }
+
+    const extractDir = join(workDir, 'unpacked');
+    await extractTarballSafely(tarballPath, extractDir, defaultCommandRunner);
+    const contentDir = maybeUnwrapSingleTopDir(extractDir, profile.entryCandidates);
+    verifyExtractedTree(contentDir);
+    const entry = resolveSlotEntry(contentDir, profile.entryCandidates);
+    return {
+      dir: contentDir,
+      entry,
+      cleanup: () => {
+        try {
+          rmSync(workDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      },
+    };
+  } catch (err) {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+export const DEFAULT_LIVE_PREFLIGHT_TIMEOUT_MS = 120_000;
+
+/**
+ * Run live-state snapshot preflight against a staged slot:
+ * `<slot> host preflight [--config <cfg>] [--env-file <env>] [--data-dir <dir>] --against-schema <n> --json`.
+ * Never silently skips on failure, timeout, oversized state, or an older binary lacking `host preflight`.
+ */
+export async function runLivePreflight(
+  slotsDir: string,
+  slot: SlotId,
+  opts: LivePreflightOptions,
+): Promise<LivePreflightRunResult> {
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
+  if (!profile.preflightArgs) {
+    return { ok: true, exitCode: 0 };
+  }
+  const dir = resolve(slotDir(slotsDir, slot));
+  const meta = readSlotMeta(slotsDir, slot);
+  const entry = meta?.entry ?? resolveSlotEntry(dir, profile.entryCandidates);
+  const run = opts.runCommand ?? defaultCommandRunner;
+  const { command, prefixArgs } = buildEntryInvocation(dir, entry);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_LIVE_PREFLIGHT_TIMEOUT_MS;
+
+  const preflightArgs = profile.preflightArgs({
+    configPath: opts.configPath,
+    envFile: opts.envFile,
+    dataDir: opts.dataDir,
+    againstSchema: opts.againstSchema,
+    maxSnapshotBytes: opts.maxSnapshotBytes,
+    timeoutMs,
+    sourceLabel: opts.sourceLabel ?? slot,
+  });
+  const args = [...prefixArgs, ...preflightArgs];
+
+  let res: CommandRunResult;
+  try {
+    res = await run(command, args, {
+      cwd: dir,
+      timeoutMs,
+      env: { ...process.env, ...opts.env, AIO_SLOT_DIR: dir },
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: 'preflight_failed',
+      reason: `live-state preflight invocation failed: ${(err as Error).message}`,
+    };
+  }
+
+  const parsed = parseJsonObject(res.stdout) ?? parseJsonObject(res.stderr);
+  const preflight =
+    parsed && typeof parsed.outcome === 'string' && Array.isArray(parsed.restoreFailures)
+      ? (parsed as unknown as HostPreflightResult)
+      : undefined;
+
+  if (res.exitCode === 124) {
+    const reason =
+      preflight?.fatal ??
+      preflight?.message ??
+      `live-state preflight timed out after ${timeoutMs}ms`;
+    return {
+      ok: false,
+      exitCode: 124,
+      code: 'preflight_timeout',
+      reason,
+      ...(preflight ? { preflight } : {}),
+    };
+  }
+
+  if (!preflight && res.exitCode !== 0) {
+    const combined = `${res.stderr}\n${res.stdout}`.trim();
+    if (/unknown host subcommand.*preflight/i.test(combined)) {
+      return {
+        ok: false,
+        exitCode: 65,
+        code: 'preflight_unsupported',
+        reason: `target release in slot ${slot} (${meta?.version ?? 'unknown'}) does not support \`aio host preflight\``,
+      };
+    }
+    return {
+      ok: false,
+      exitCode: res.exitCode || 1,
+      code: 'preflight_failed',
+      reason: combined || `live-state preflight exited ${res.exitCode}`,
+    };
+  }
+
+  if (res.exitCode !== 0 || (preflight && !preflight.ok)) {
+    const code = preflight?.code ?? (res.exitCode === 65 ? 'preflight_refused' : 'preflight_fatal');
+    const reason =
+      preflight?.fatal ??
+      preflight?.message ??
+      ((res.stderr || res.stdout).trim() || `live-state preflight failed (exit ${res.exitCode})`);
+    return {
+      ok: false,
+      exitCode: res.exitCode || 1,
+      code,
+      reason,
+      ...(preflight ? { preflight } : {}),
+    };
+  }
+
+  return {
+    ok: true,
+    exitCode: 0,
+    ...(preflight ? { preflight } : {}),
   };
 }

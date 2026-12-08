@@ -576,6 +576,17 @@ export interface GatewayOptions {
   schemaVersion?: number;
   /** Override `MIN_READER_VERSION` for SQLite log metadata (testing only; defaults to `MIN_READER_VERSION`). */
   minReaderVersion?: number;
+  /**
+   * Restore-only preflight mode (`aio host preflight` / `aio host update` live-state preflight):
+   * runs module construction (`modules.setup`), SQLite open/migrations/schema checks, store
+   * construction, harness factory validation, and every RS-10 startup restore loop against a
+   * snapshot copy while suppressing ALL external side effects: no `HostLock`, no live token file
+   * I/O, no channel creation/connection, no `modules.start()` (no executors/MCP/ACP/plugin starts),
+   * no outbox replay, no feed deliveries, no harness probes/opens/turns, no timers/schedules firing,
+   * and no local/console/MCP socket listeners. Enforced in one place so plugin modules/channels need
+   * zero changes to stay safe.
+   */
+  restoreOnly?: boolean;
   /** Shared host HTTP/WS mux seam (`KernelContext.http`, present on shared-host tenants; undefined standalone, TN-5). */
   http?: KernelHttp;
   /** Host-provided `tenants.console` config for mounted tenant consoles (TN-3). */
@@ -1038,6 +1049,9 @@ export class Gateway {
   private readonly laneInfo = new Map<string, { agent: AgentConfig; cwd?: string }>();
   /** Per-session startup restore failures (cleared when a lane for that session opens cleanly). */
   private readonly restoreFailures = new Map<string, RestoreFailure>();
+  /** Complete deduplicated list of all startup RS-10 restore failures (session and non-session). */
+  private readonly allRestoreFailures: RestoreFailure[] = [];
+  private readonly allRestoreFailureKeys = new Set<string>();
   /** Feature `session.placement`: one row per session, derived from its log and the tables (PL-6). */
   private readonly index: SessionIndex;
   /** Handles of reads of other sessions (docs/design/session-references §3.4, RF-9): one per reader and target, in the host's database. */
@@ -1133,7 +1147,7 @@ export class Gateway {
     this.log = o.logger ?? defaultLog;
     for (const w of c.warnings ?? []) this.log('warn', `config: ${w}`);
     // Before anything opens: a bad token file fails the start without leaving handles behind.
-    this.token = o.token ?? this.hostToken(o.tokenFile ?? c.host?.tokenFile);
+    this.token = o.token ?? (o.restoreOnly ? randomBytes(24).toString('hex') : this.hostToken(o.tokenFile ?? c.host?.tokenFile));
     if (!o.log && c.logPath !== ':memory:') {
       // Transcripts and tool output: 0600 before SQLite opens it (its -wal/-shm files take the database's mode).
       const warn = (msg: string) => this.log('warn', msg);
@@ -1175,7 +1189,7 @@ export class Gateway {
       ...o.hostBlobs,
     });
     // Uploads that expired while the daemon was down go now; the rest on the hourly sweep.
-    void this.hostBlobs.sweep();
+    if (!o.restoreOnly) void this.hostBlobs.sweep();
     for (const id of this.backends.pruneUnconfigured()) this.log('warn', `backend ${id} is no longer in the config: its keys are revoked (its queue items, cursor and send grants are kept; aio backend forget ${id} removes them)`);
     // Every topic change is recorded (topic.changed) in the session left and the one now current.
     this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch), log: (level, msg) => this.log(level, msg), onRestoreFailure: (f) => this.recordRestoreFailure(f) });
@@ -2886,8 +2900,9 @@ export class Gateway {
     const ref: { gw?: Gateway } = {};
     const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog, o.http, o.release);
     // TS-1: acquire the kernel-reclaimed data-dir lock before modules.setup() and new Gateway()
-    // open SQLite RW; release on any setup or construction failure.
-    const hostLock = !o.log && o.config.logPath !== ':memory:' ? await HostLock.acquire(o.config.logPath) : undefined;
+    // open SQLite RW; release on any setup or construction failure. Skipped in `restoreOnly`
+    // preflight (runs against an isolated private snapshot copy and never locks live state).
+    const hostLock = !o.restoreOnly && !o.log && o.config.logPath !== ':memory:' ? await HostLock.acquire(o.config.logPath) : undefined;
     let gw: Gateway;
     try {
       await modules.setup((id, ownerBy, builtin) => kernelContext(id, backend, ownerBy, builtin));
@@ -2900,11 +2915,11 @@ export class Gateway {
     try {
       // The modules' identities (the stranger approval's guests) before any input is identified.
       modules.identities((id, entries) => gw.setExtraIdentities(`module:${id}`, entries));
-      gw.sweepSessionFiles('start');
+      if (!o.restoreOnly) gw.sweepSessionFiles('start');
       await gw.loadHarnessModules();
-      await gw.probeHarnesses();
+      if (!o.restoreOnly) await gw.probeHarnesses();
       gw.harness();
-      if (gw.mcp) {
+      if (!o.restoreOnly && gw.mcp) {
         const url = await gw.mcp.listen();
         gw.log('info', `host MCP output tools on ${url}`);
       }
@@ -2912,7 +2927,8 @@ export class Gateway {
       gw.refusingInboundReason = GATEWAY_STARTING;
       gw.refusingInbound = true;
       // Step 2: settle dangling runs/dispatches, bring waits/watches/config schedules online.
-      gw.watches.start();
+      if (o.restoreOnly) gw.watches.stop();
+      else gw.watches.start();
       gw.runs.settleAllDangling();
       // Settle any pre-turn.started dangling run dispatches left active by a crashed daemon.
       gw.dispatches.settleDanglingRuns();
@@ -2922,30 +2938,38 @@ export class Gateway {
         gw.log('info', `folded owner notices at start: ${folded.folded} duplicate row(s) removed, ${folded.rehomed} row(s) rehomed`);
       }
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
-      gw.waits.start();
+      if (!o.restoreOnly) gw.waits.start();
       gw.repairDrivenAgentPins();
       gw.healObservedAgents();
+      // Synthetic uncaught-restore-step fault hook (AIO_TEST_HOOKS=1 only) for testing preflight refusal.
+      if (o.testHooks && process.env.AIO_TEST_FATAL_RESTORE_STEP) {
+        throw new Error(process.env.AIO_TEST_FATAL_RESTORE_STEP);
+      }
       await gw.loadConfigWatches();
       gw.loadConfigSchedules();
-      // Step 3: channels initialize for outbound use while inbound remains gated (IN-7).
-      await gw.startChannels();
-      // Step 4: sends an earlier process left in flight: replay once when safe (`outboundDedup` / `edit`),
-      // else settle `unknown` and emit a `delivery_uncertain` owner notice (DL-1, DL-2).
-      await gw.recoverOutbox();
-      // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
-      const left = gw.ingress.resolveDeferred();
-      if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
-      // Step 6: seed Hub.where from durable snapshots, adopt or settle running turns and open
-      // requests (gated by adoptionBarrier), then restore queued inputs (RS-6, RS-7).
-      // Reconcile any prior in-flight `'sending'` feed receipts right after outbox recovery so
-      // confirmed hydrated requests can commit overdue IO rule steps atomically during adoption.
-      gw.feedDeliverer.markChannelsReady();
+      if (!o.restoreOnly) {
+        // Step 3: channels initialize for outbound use while inbound remains gated (IN-7).
+        await gw.startChannels();
+        // Step 4: sends an earlier process left in flight: replay once when safe (`outboundDedup` / `edit`),
+        // else settle `unknown` and emit a `delivery_uncertain` owner notice (DL-1, DL-2).
+        await gw.recoverOutbox();
+        // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
+        const left = gw.ingress.resolveDeferred();
+        if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
+        // Step 6: seed Hub.where from durable snapshots, adopt or settle running turns and open
+        // requests (gated by adoptionBarrier), then restore queued inputs (RS-6, RS-7).
+        // Reconcile any prior in-flight `'sending'` feed receipts right after outbox recovery so
+        // confirmed hydrated requests can commit overdue IO rule steps atomically during adoption.
+        gw.feedDeliverer.markChannelsReady();
+      }
       gw.ioRuleEngine.cleanupAfterRestart();
       gw.hub.rebuildIndex({ log: (level, msg) => gw.log(level, msg), onFailure: (f) => gw.recordRestoreFailure(f) });
       await gw.adoptRunningTurns();
-      await gw.ioRuleEngine.passOnAllPendingAgent('host_restarted');
-      // Step 7: reconcile feed deliveries.
-      gw.feedDeliverer.start();
+      if (!o.restoreOnly) {
+        await gw.ioRuleEngine.passOnAllPendingAgent('host_restarted');
+        // Step 7: reconcile feed deliveries.
+        gw.feedDeliverer.start();
+      }
       for (const dep of gw.o.config.legacyRuleDeprecations ?? []) {
         gw.log('warn', `config: ${dep}`);
       }
@@ -2954,6 +2978,11 @@ export class Gateway {
           'warn',
           'policy.agentOwner is true, but no active owner reach path (rules[] channel/agent/inbox step or legacy feed/appointments) is reachable; non-owner requests will be denied',
         );
+      }
+      if (o.restoreOnly) {
+        gw.settleObservedLeftoverInputs();
+        gw.reopenPaneSessions();
+        return gw;
       }
       // Step 8: recovery complete; release inbound traffic.
       gw.refusingInbound = false;
@@ -2994,6 +3023,30 @@ export class Gateway {
   /** Authoritative `min_reader_version` from `aio_schema_meta` (TS-7). */
   get dbMinReaderVersion(): number {
     return this.hub.log instanceof SqliteSessionLog ? this.hub.log.getSchemaMeta().minReaderVersion : MIN_READER_VERSION;
+  }
+
+  /** All RS-10 restore failures observed during startup (both session and non-session items). */
+  get startupRestoreFailures(): readonly RestoreFailure[] {
+    return this.allRestoreFailures;
+  }
+
+  /** SQLite schema version and migration telemetry captured when the session log opened. */
+  get startupSchemaInfo():
+    | {
+        before: { schemaVersion: number; minReaderVersion: number };
+        after: { schemaVersion: number; minReaderVersion: number };
+        migrated: boolean;
+        migrationMs: number;
+      }
+    | undefined {
+    if (!(this.hub.log instanceof SqliteSessionLog)) return undefined;
+    const after = this.hub.log.getSchemaMeta();
+    return {
+      before: this.hub.log.schemaBefore,
+      after: { schemaVersion: after.schemaVersion, minReaderVersion: after.minReaderVersion },
+      migrated: this.hub.log.schemaMigrated,
+      migrationMs: this.hub.log.schemaMigrationMs,
+    };
   }
 
   private emitTimerChange(ev: TimerChangeEvent): void {
@@ -3637,13 +3690,22 @@ export class Gateway {
    * Its id is the instance name, so session events and resume ids stay per instance.
    */
   harness(name: string = this.o.config.defaultHarness): HarnessAdapter {
-    if (this.o.harness) return this.o.harness;
+    if (this.o.harness) {
+      if (!this.o.restoreOnly) return this.o.harness;
+      let a = this.instances.get('__embedded__');
+      if (!a) {
+        a = inertHarnessAdapter(this.o.harness);
+        this.instances.set('__embedded__', a);
+      }
+      return a;
+    }
     let a = this.instances.get(name);
     if (a) return a;
     // Feature `session.create.place`: a session placed on another machine runs on `@<machine>/<target>`.
     const placed = parsePlacedInstance(name);
     if (placed) {
       a = this.placedHarness(name, placed.machine, placed.target);
+      if (this.o.restoreOnly) a = inertHarnessAdapter(a);
       this.instances.set(name, a);
       return a;
     }
@@ -3840,10 +3902,11 @@ export class Gateway {
 
   /** An instance's adapter, built now: a registered kind's by its module, a module instance wraps what its factory returned at start. */
   private build(inst: HarnessInstance): HarnessAdapter {
+    const maybeInert = (a: HarnessAdapter): HarnessAdapter => (this.o.restoreOnly ? inertHarnessAdapter(a) : a);
     const own = this.o.buildHarness?.(inst);
     if (own) {
       this.embedderBuilt.add(own);
-      return own;
+      return maybeInert(own);
     }
     if (inst.kind === EMBEDDED_HARNESS && !this.harnessRegistry.get(inst.kind)) throw new ConfigError(`harness instance ${inst.name} stands for the embedder's adapter (no harness kind is registered): pass it to Gateway.start (GatewayOptions.harness or buildHarness)`);
     if (inst.kind !== 'module') {
@@ -3857,11 +3920,11 @@ export class Gateway {
       });
       // Launch material (PL-12): only with the section, only for a kind whose module says how it takes it; an embedder's own adapter (`buildHarness` option) never.
       const support = this.harnessRegistry.get(inst.kind)?.launchMaterial;
-      return this.launchMaterial && support ? built.withLaunch({ ...this.launchMaterial, support }) : built;
+      return maybeInert(this.launchMaterial && support ? built.withLaunch({ ...this.launchMaterial, support }) : built);
     }
     const a = this.moduleAdapters.get(inst.name);
     if (!a) throw new Error(inst.unavailable ? `harness instance ${inst.name} is unavailable: ${inst.unavailable}` : `harness instance ${inst.name}: its module was not loaded`);
-    return new InstanceHarness(inst, a, undefined, undefined, undefined, undefined, this.o.config.dataDir);
+    return maybeInert(new InstanceHarness(inst, a, undefined, undefined, undefined, undefined, this.o.config.dataDir));
   }
 
   /**
@@ -6883,8 +6946,13 @@ ${a.summary}` }],
     }
   }
 
-  /** Record a per-session startup restore failure so `SessionInfo` and `aio` expose why the session is not live. */
+  /** Record a startup restore failure for preflight telemetry and (when session-scoped) `SessionInfo`. */
   private recordRestoreFailure(failure: RestoreFailure): void {
+    const dedupKey = `${failure.kind}\0${failure.key}`;
+    if (!this.allRestoreFailureKeys.has(dedupKey)) {
+      this.allRestoreFailureKeys.add(dedupKey);
+      this.allRestoreFailures.push(failure);
+    }
     const key = failure.sessionKey;
     if (!key) return;
     if (!this.restoreFailures.has(key)) {
@@ -7047,11 +7115,13 @@ ${a.summary}` }],
           if (hasPending) {
             try {
               if (reopen) {
-                if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
+                if (!this.o.restoreOnly && snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
                 const lane = this.lane(key);
                 lane.hydratePendingRequests();
-                await lane.open();
-                this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+                if (!this.o.restoreOnly) {
+                  await lane.open();
+                  this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+                }
               } else {
                 const ids = await this.lane(key).withdrawLeftoverRequests(HOST_RESTARTED);
                 if (ids.length) this.log('warn', `${key}: withdrew ${ids.length} leftover open request(s) (host_restarted)`);
@@ -7090,15 +7160,17 @@ ${a.summary}` }],
         const prevTurn = snap.turn;
         try {
           if (reopen) {
-            if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
+            if (!this.o.restoreOnly && snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
             const lane = this.lane(key);
             if (hasPending) lane.hydratePendingRequests();
-            await lane.open(undefined, { settleNow: true });
-            if (!this.hub.snapshot(key).turn && this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
-              this.emitTurnCutNotice(key, prevTurn.turnId);
-              this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and could not be adopted; settled ambiguous (host_restarted)`);
-            } else {
-              this.log('info', `${key}: reopened to adopt turn ${prevTurn.turnId}`);
+            if (!this.o.restoreOnly) {
+              await lane.open(undefined, { settleNow: true });
+              if (!this.hub.snapshot(key).turn && this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
+                this.emitTurnCutNotice(key, prevTurn.turnId);
+                this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and could not be adopted; settled ambiguous (host_restarted)`);
+              } else {
+                this.log('info', `${key}: reopened to adopt turn ${prevTurn.turnId}`);
+              }
             }
           } else {
             const lane = this.lane(key);
@@ -7169,6 +7241,11 @@ ${a.summary}` }],
         const place = this.placeRecord(key);
         if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) return;
         if (this.nativeIdOf(key, place.instance) === undefined) return;
+        if (this.o.restoreOnly) {
+          // Validate lane/agent resolution synchronously in preflight without opening the harness or dialing executors.
+          this.lane(key);
+          return;
+        }
         restoreDetached(
           'pane_session',
           key,
@@ -7232,7 +7309,9 @@ ${a.summary}` }],
 
   private async restoreQueued(key: string): Promise<void> {
     try {
-      const ids = await this.lane(key).restoreQueued();
+      const lane = this.lane(key);
+      if (this.o.restoreOnly) return;
+      const ids = await lane.restoreQueued();
       if (ids.length) this.log('info', `${key}: ${ids.length} queued input(s) restored from log`);
     } catch (e) {
       if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
@@ -7265,7 +7344,7 @@ ${a.summary}` }],
         if (r.ok) this.log('info', `watch ${w.id} → ${w.target.sessionKey} (${w.mode})`);
         else this.log('warn', `config watch ${w.id}: ${r.message}`);
       },
-      { kind: 'config_watch', keyOf: (w) => w.id, log: (level, msg) => this.log(level, msg) },
+      { kind: 'config_watch', keyOf: (w) => w.id, log: (level, msg) => this.log(level, msg), onFailure: (f) => this.recordRestoreFailure(f) },
     );
   }
 
@@ -7282,6 +7361,7 @@ ${a.summary}` }],
         kind: 'config_schedule',
         keyOf: (d) => d.id,
         log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
         formatMessage: (f) => `config schedule ${f.key}: ${f.reason}`,
       },
     );
@@ -15990,6 +16070,62 @@ ${a.summary}` }],
     }
     closeSafe('hub.log', () => log.close?.());
   }
+}
+
+const INERT_HARNESS_CAPS: HarnessCaps = {
+  steer: 'none',
+  interrupt: false,
+  approvals: false,
+  questions: false,
+  tokenDeltas: false,
+  cancelQueued: false,
+  injectWithoutTurn: false,
+  resume: false,
+  switchModelMidSession: false,
+  switchProfileMidSession: false,
+};
+
+/**
+ * Defense-in-depth wrapper applied in `Gateway.build()` / `Gateway.harness()` when
+ * `GatewayOptions.restoreOnly` is set: preserves static declarations (`id`, `adopts`,
+ * `durableDispatch`, `keepsQueue`, `sessionEnv`, …) while making `probe`, `open`, `detach`,
+ * `dispose`, `ownProcess`, `takeover`, `models`, and `nativeClient` inert so no harness can spawn
+ * a process, dial an executor, detach live handles, or open a terminal during preflight.
+ */
+function inertHarnessAdapter(inner: HarnessAdapter): HarnessAdapter {
+  const proxy: HarnessAdapter = new Proxy(inner, {
+    get(target, prop) {
+      if (prop === 'probe') {
+        return () => Promise.resolve({ version: 'preflight', caps: INERT_HARNESS_CAPS });
+      }
+      if (prop === 'open') {
+        return () => Promise.reject(new Error('harness open disabled in restore-only preflight'));
+      }
+      if (prop === 'detach') {
+        return target.detach ? () => Promise.resolve() : undefined;
+      }
+      if (prop === 'dispose') {
+        return target.dispose ? () => Promise.resolve() : undefined;
+      }
+      if (prop === 'ownProcess') {
+        return target.ownProcess ? () => proxy : undefined;
+      }
+      if (prop === 'takeover') {
+        return target.takeover
+          ? () => Promise.reject(new Error('harness takeover disabled in restore-only preflight'))
+          : undefined;
+      }
+      if (prop === 'models') {
+        return undefined;
+      }
+      if (prop === 'nativeClient') {
+        return target.nativeClient ? () => undefined : undefined;
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return proxy;
 }
 
 function backupStandaloneSqlite(srcPath: string, destPath: string): void {

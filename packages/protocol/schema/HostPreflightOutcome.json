@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HostPreflightOutcome",
+  "anyOf": [
+    {
+      "const": "ok",
+      "type": "string"
+    },
+    {
+      "const": "fatal",
+      "type": "string"
+    },
+    {
+      "const": "skipped",
+      "type": "string"
+    }
+  ]
+}

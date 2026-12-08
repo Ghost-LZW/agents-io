@@ -54,6 +54,9 @@ export type KeeperControlRequest =
       force?: boolean;
       probationMs?: number;
       allowIrreversibleMigration?: boolean;
+      skipPreflight?: boolean;
+      preflightTimeoutMs?: number;
+      maxSnapshotBytes?: number;
       wait?: boolean;
       waitProbation?: boolean;
     }
