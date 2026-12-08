@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleTestMatch",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "ruleId",
+    "source",
+    "priority",
+    "specificity"
+  ],
+  "properties": {
+    "ruleId": {
+      "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+      "type": "string"
+    },
+    "label": {
+      "type": "string"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "const": "runtime",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "type": "string"
+        },
+        {
+          "const": "legacy",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "type": "string"
+        }
+      ]
+    },
+    "priority": {
+      "type": "integer"
+    },
+    "specificity": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "skippedSteps": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "stepIndex",
+          "targetKind",
+          "code",
+          "reason"
+        ],
+        "properties": {
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "targetKind": {
+            "anyOf": [
+              {
+                "const": "inbox",
+                "type": "string"
+              },
+              {
+                "const": "channel",
+                "type": "string"
+              },
+              {
+                "const": "agent",
+                "type": "string"
+              },
+              {
+                "const": "default_answer",
+                "type": "string"
+              },
+              {
+                "const": "expire",
+                "type": "string"
+              }
+            ]
+          },
+          "code": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

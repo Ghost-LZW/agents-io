@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleStanding",
+  "anyOf": [
+    {
+      "const": "observe",
+      "type": "string"
+    },
+    {
+      "const": "answer",
+      "type": "string"
+    }
+  ]
+}

@@ -1,0 +1,385 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { RequestKind, RequestRiskLevel } from './requests.js';
+
+/*
+ * Unified IO Rules protocol schemas (docs/design/io-rules/README.md, feature `io.rules`).
+ *
+ * Replaces `feed.routes`, `policy.requests`, and `policy.appointments` with one declarative
+ * event-routing, timed-escalation, and session-delivery rule model.
+ */
+
+/** User-authored rule IDs (`rules[]` in config and `rules.add`): no `:` allowed (reserves `default:` / `legacy:`). */
+export const USER_RULE_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
+
+/** Stored/returned rule IDs (`IoRule.id` and `rules.remove`): permits system-reserved `default:` and `legacy:` namespaces up to 128 chars. */
+export const STORED_RULE_ID_PATTERN =
+  '^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$';
+
+/**
+ * Duration literal: non-negative integer milliseconds OR compact duration string
+ * matching `/^([0-9]+)(ms|s|m|h|d)$/` (e.g. `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"`, `"7d"`).
+ * Normalized to integer milliseconds at load/add time.
+ */
+export const RuleDuration = Type.Union([
+  Type.Integer({ minimum: 0 }),
+  Type.String({ pattern: '^[0-9]+(ms|s|m|h|d)$' }),
+]);
+export type RuleDuration = Static<typeof RuleDuration>;
+
+const RULE_DURATION_RE = /^([0-9]+)(ms|s|m|h|d)$/;
+const RULE_DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Strictly parse a `RuleDuration` (non-negative safe integer ms or `/^([0-9]+)(ms|s|m|h|d)$/`)
+ * into integer milliseconds. Returns `undefined` on invalid format, negative, NaN, float, or overflow.
+ */
+export function parseRuleDuration(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) return undefined;
+    return value;
+  }
+  if (typeof value !== 'string') return undefined;
+  const match = RULE_DURATION_RE.exec(value);
+  if (!match) return undefined;
+  const unitMs = RULE_DURATION_UNIT_MS[match[2]!];
+  if (unitMs === undefined) return undefined;
+  const raw = BigInt(match[1]!) * BigInt(unitMs);
+  if (raw > MAX_SAFE_BIGINT) return undefined;
+  return Number(raw);
+}
+
+/** Format non-negative integer milliseconds as a compact `RuleDuration` string (e.g. `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"7d"`). */
+export function formatRuleDuration(ms: number): string {
+  if (!Number.isSafeInteger(ms) || ms < 0) {
+    throw new RangeError(`invalid rule duration ms: ${ms}`);
+  }
+  if (ms === 0) return '0s';
+  if (ms % 86_400_000 === 0) return `${ms / 86_400_000}d`;
+  if (ms % 3_600_000 === 0) return `${ms / 3_600_000}h`;
+  if (ms % 60_000 === 0) return `${ms / 60_000}m`;
+  if (ms % 1_000 === 0) return `${ms / 1_000}s`;
+  return `${ms}ms`;
+}
+
+export const IoEventKind = Type.Union([
+  Type.Literal('request'),   // matches all request kinds (approval + question + elicitation)
+  Type.Literal('approval'),  // tool_approval | file_change | permissions
+  Type.Literal('question'),  // question | elicitation
+  Type.Literal('failed'),    // turn.failed | delivery_uncertain | turn_cut
+  Type.Literal('finished'),  // turn.completed (subject to minDurationMs)
+  Type.Literal('letter'),    // mailbox / tell letter notices
+  Type.Literal('stalled'),   // agent.needs_you stalled notices
+  Type.Literal('notice'),    // general owner notices (incl. request lifecycle notices)
+]);
+export type IoEventKind = Static<typeof IoEventKind>;
+
+export const IoRuleCondition = Type.Object(
+  {
+    /** Exact session keys or `prefix*` wildcards (e.g. `"worker-agent:*"`). */
+    sessions: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    /** Agent names. */
+    agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    /** Binding IDs matched via `router.explain(firstInputId)` (supports static and host bindings). */
+    bindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    /** Specific request kinds (only meaningful when `on` includes request/approval/question). */
+    kinds: Type.Optional(Type.Array(RequestKind, { minItems: 1 })),
+    /** Inclusive risk bounds evaluated against `classifyRequestRisk(req)` (`RQ-6`). */
+    minRisk: Type.Optional(RequestRiskLevel),
+    maxRisk: Type.Optional(RequestRiskLevel),
+    /** Minimum live turn duration in ms for `finished` events (requires `'finished'` in `on`). */
+    minDurationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+  },
+  { additionalProperties: false },
+);
+export type IoRuleCondition = Static<typeof IoRuleCondition>;
+
+export const IoRuleTarget = Type.Union([
+  /** Owner's durable inbox (`requests.list` / `notices.read` / northbound display surfaces). */
+  Type.Object({ kind: Type.Literal('inbox') }, { additionalProperties: false }),
+  /** Out-of-band channel destination delivered via `FeedDeliverer` + `Outbox`. */
+  Type.Object(
+    {
+      kind: Type.Literal('channel'),
+      channel: Type.String({ minLength: 1 }),
+      account: Type.Optional(Type.String({ minLength: 1 })),
+      conversationId: Type.Optional(Type.String({ minLength: 1 })),
+      threadId: Type.Optional(Type.String({ minLength: 1 })),
+    },
+    { additionalProperties: false },
+  ),
+  /** Another agent session, delivered via `listen_items` + `WN-3` hosted `system` input. */
+  Type.Object(
+    {
+      kind: Type.Literal('agent'),
+      sessionKey: Type.String({ minLength: 1 }),
+    },
+    { additionalProperties: false },
+  ),
+  /** Terminal step: assume validated declared defaults on eligible non-high-risk `question` requests. */
+  Type.Object({ kind: Type.Literal('default_answer') }, { additionalProperties: false }),
+  /** Terminal step: expire an unanswered request and park its turn (never synthesize `deny`). */
+  Type.Object({ kind: Type.Literal('expire') }, { additionalProperties: false }),
+]);
+export type IoRuleTarget = Static<typeof IoRuleTarget>;
+
+export const IoRuleStanding = Type.Union([
+  Type.Literal('observe'),
+  Type.Literal('answer'),
+]);
+export type IoRuleStanding = Static<typeof IoRuleStanding>;
+
+export const IoRuleStep = Type.Object(
+  {
+    /** Delay relative to the current phase clock (default 0 ms; MUST be 0 for `agent` `answer` steps). */
+    after: Type.Optional(RuleDuration),
+    target: IoRuleTarget,
+    /**
+     * What the target may do with the delivered event:
+     * - `inbox`: defaults to `'answer'` on request events, `'observe'` on notices.
+     * - `channel`: defaults to `'answer'` on request events, `'observe'` on notices.
+     * - `agent`: REQUIRED (explicit over implicit — `'observe'` or `'answer'`).
+     * - `default_answer` / `expire`: MUST be omitted.
+     */
+    standing: Type.Optional(IoRuleStanding),
+    /**
+     * Time limit for `target.kind === 'agent'` with `standing === 'answer'` only.
+     * Bounds: [5s, 15m] (5_000..900_000 ms); default `"2m"` (120_000 ms).
+     * Expiry always passes on to subsequent steps — NEVER answers.
+     */
+    timeout: Type.Optional(RuleDuration),
+  },
+  { additionalProperties: false },
+);
+export type IoRuleStep = Static<typeof IoRuleStep>;
+
+export const IoRuleSource = Type.Union([
+  Type.Literal('runtime'),
+  Type.Literal('config'),
+  Type.Literal('legacy'),
+  Type.Literal('default'),
+]);
+export type IoRuleSource = Static<typeof IoRuleSource>;
+
+export const IoRuleDraft = Type.Object(
+  {
+    id: Type.Optional(Type.String({ pattern: USER_RULE_ID_PATTERN })),
+    label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    enabled: Type.Optional(Type.Boolean()),
+    priority: Type.Optional(Type.Integer({ minimum: -1000, maximum: 1000 })),
+    on: Type.Array(IoEventKind, { minItems: 1 }),
+    when: Type.Optional(IoRuleCondition),
+    steps: Type.Array(IoRuleStep, { minItems: 1, maxItems: 16 }),
+    ttlMs: Type.Optional(Type.Integer({ minimum: 1_000 })),
+    expiresAt: Type.Optional(Type.Number()),
+  },
+  { additionalProperties: false },
+);
+export type IoRuleDraft = Static<typeof IoRuleDraft>;
+
+export const IoRule = Type.Object(
+  {
+    id: Type.String({ pattern: STORED_RULE_ID_PATTERN }),
+    label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    enabled: Type.Boolean(),
+    priority: Type.Integer(),
+    on: Type.Array(IoEventKind, { minItems: 1 }),
+    when: Type.Optional(IoRuleCondition),
+    steps: Type.Array(IoRuleStep, { minItems: 1, maxItems: 16 }),
+    source: IoRuleSource,
+    createdBy: Type.String({ minLength: 1 }),
+    createdAt: Type.Number(),
+    expiresAt: Type.Optional(Type.Number()),
+    revokedAt: Type.Optional(Type.Number()),
+    revokedBy: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: true },
+);
+export type IoRule = Static<typeof IoRule>;
+
+export const IoRuleTestSample = Type.Object(
+  {
+    event: IoEventKind,
+    sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+    agent: Type.Optional(Type.String({ minLength: 1 })),
+    bindingId: Type.Optional(Type.String({ minLength: 1 })),
+    requestKind: Type.Optional(RequestKind),
+    riskLevel: Type.Optional(RequestRiskLevel),
+    hasSecretQuestion: Type.Optional(Type.Boolean()),
+    isObservedScreenCard: Type.Optional(Type.Boolean()),
+    hasDeclaredDefaults: Type.Optional(Type.Boolean()),
+    durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    delegationChain: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    isOwner: Type.Optional(Type.Boolean()),
+    principals: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  },
+  { additionalProperties: false },
+);
+export type IoRuleTestSample = Static<typeof IoRuleTestSample>;
+
+export const IoRuleSkippedStep = Type.Object(
+  {
+    ruleId: Type.String({ pattern: STORED_RULE_ID_PATTERN }),
+    stepIndex: Type.Integer({ minimum: 0 }),
+    target: IoRuleTarget,
+    standing: Type.Optional(IoRuleStanding),
+    code: Type.String({ minLength: 1 }),
+    reason: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: true },
+);
+export type IoRuleSkippedStep = Static<typeof IoRuleSkippedStep>;
+
+export const IoRuleTestMatch = Type.Object(
+  {
+    ruleId: Type.String({ pattern: STORED_RULE_ID_PATTERN }),
+    label: Type.Optional(Type.String()),
+    source: IoRuleSource,
+    priority: Type.Integer(),
+    specificity: Type.Integer({ minimum: 0 }),
+    skippedSteps: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            stepIndex: Type.Integer({ minimum: 0 }),
+            targetKind: Type.Union([
+              Type.Literal('inbox'),
+              Type.Literal('channel'),
+              Type.Literal('agent'),
+              Type.Literal('default_answer'),
+              Type.Literal('expire'),
+            ]),
+            code: Type.String({ minLength: 1 }),
+            reason: Type.String({ minLength: 1 }),
+          },
+          { additionalProperties: true },
+        ),
+      ),
+    ),
+  },
+  { additionalProperties: true },
+);
+export type IoRuleTestMatch = Static<typeof IoRuleTestMatch>;
+
+export const IoRulePlannedStep = Type.Object(
+  {
+    ruleId: Type.String({ pattern: STORED_RULE_ID_PATTERN }),
+    ruleSource: IoRuleSource,
+    stepIndex: Type.Integer({ minimum: 0 }),
+    stepKey: Type.String({ minLength: 1 }),
+    afterMs: Type.Integer({ minimum: 0 }),
+    target: IoRuleTarget,
+    standing: Type.Optional(IoRuleStanding),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 5_000, maximum: 900_000 })),
+    /** Preserved `feed.routes[].id` for legacy-lowered channel steps (`feed_deliveries.rule_id` compat). */
+    legacyRouteId: Type.Optional(Type.String({ minLength: 1 })),
+    /** Legacy 1-based reminder stage when lowered from `feed.routes` reminders. */
+    legacyReminderIndex: Type.Optional(Type.Integer({ minimum: 1 })),
+    /** For legacy `feed.routes` with `push: 'on_reminder'`, timed steps preserve `stage: 'reminder'`. */
+    legacyForceReminderStage: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: true },
+);
+export type IoRulePlannedStep = Static<typeof IoRulePlannedStep>;
+
+export const IoRuleExecutionPlan = Type.Object(
+  {
+    ownerEligible: Type.Boolean(),
+    inbox: Type.Boolean(),
+    agentAnswerSteps: Type.Array(IoRulePlannedStep),
+    agentObserveSteps: Type.Array(IoRulePlannedStep),
+    channelSteps: Type.Array(IoRulePlannedStep),
+    defaultAnswer: Type.Optional(IoRulePlannedStep),
+    expire: Type.Optional(IoRulePlannedStep),
+    steps: Type.Array(IoRulePlannedStep),
+    skipped: Type.Array(IoRuleSkippedStep),
+    escalationNotice: Type.Optional(
+      Type.Object(
+        {
+          code: Type.Union([Type.Literal('delegation_cycle'), Type.Literal('delegation_depth_exceeded')]),
+          detail: Type.String({ minLength: 1 }),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+    allowsHeadlessUpgrade: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type IoRuleExecutionPlan = Static<typeof IoRuleExecutionPlan>;
+
+export const IoRuleTestResult = Type.Object(
+  {
+    matched: Type.Array(IoRuleTestMatch),
+    plan: IoRuleExecutionPlan,
+    notes: Type.Optional(Type.Array(Type.String())),
+  },
+  { additionalProperties: true },
+);
+export type IoRuleTestResult = Static<typeof IoRuleTestResult>;
+
+/** Arguments for `rules.list` (owner/host only, feature `io.rules`). */
+export const RulesListArgsFields = {
+  includeAll: Type.Optional(Type.Boolean()),
+};
+export const RulesListArgs = Type.Object(RulesListArgsFields, { additionalProperties: false });
+export type RulesListArgs = Static<typeof RulesListArgs>;
+
+/** Result payload for `rules.list`. */
+export const RulesListResult = Type.Object(
+  {
+    rules: Type.Array(IoRule),
+  },
+  { additionalProperties: true },
+);
+export type RulesListResult = Static<typeof RulesListResult>;
+
+/** Arguments for `rules.add` (owner/host only, feature `io.rules`). */
+export const RulesAddArgsFields = {
+  rule: IoRuleDraft,
+};
+export const RulesAddArgs = Type.Object(RulesAddArgsFields, { additionalProperties: false });
+export type RulesAddArgs = Static<typeof RulesAddArgs>;
+
+/** Result payload for `rules.add`. */
+export const RulesAddResult = Type.Object(
+  {
+    rule: IoRule,
+  },
+  { additionalProperties: true },
+);
+export type RulesAddResult = Static<typeof RulesAddResult>;
+
+/** Arguments for `rules.remove` (owner/host only, feature `io.rules`). */
+export const RulesRemoveArgsFields = {
+  ruleId: Type.String({ minLength: 1, maxLength: 128, pattern: STORED_RULE_ID_PATTERN }),
+};
+export const RulesRemoveArgs = Type.Object(RulesRemoveArgsFields, { additionalProperties: false });
+export type RulesRemoveArgs = Static<typeof RulesRemoveArgs>;
+
+/** Result payload for `rules.remove`. */
+export const RulesRemoveResult = Type.Object(
+  {
+    removed: Type.Boolean(),
+    rule: Type.Optional(IoRule),
+  },
+  { additionalProperties: true },
+);
+export type RulesRemoveResult = Static<typeof RulesRemoveResult>;
+
+/** Arguments for `rules.test` (owner/host only, feature `io.rules`). */
+export const RulesTestArgsFields = {
+  sample: IoRuleTestSample,
+};
+export const RulesTestArgs = Type.Object(RulesTestArgsFields, { additionalProperties: false });
+export type RulesTestArgs = Static<typeof RulesTestArgs>;
+
+/** Result payload for `rules.test`. */
+export const RulesTestResult = IoRuleTestResult;
+export type RulesTestResult = IoRuleTestResult;

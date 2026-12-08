@@ -53,6 +53,17 @@ interface StoredWaitRow {
   settled_reason: string | null;
   request_kind: RequestKind | null;
   request_title: string | null;
+  rule_step_index: number | null;
+  executed_steps_json: string | null;
+  grant_scope_json: string | null;
+  answered_by_json: string | null;
+  decision_json: string | null;
+  answer_note: string | null;
+  overturn_status: string | null;
+  overturned_at: number | null;
+  overturned_by: string | null;
+  overturn_note: string | null;
+  overturn_input_id: string | null;
   updated_at: number;
 }
 
@@ -85,6 +96,17 @@ export interface RequestWaitRecord {
   settledReason?: string;
   kind?: RequestKind;
   title?: string;
+  ruleStepIndex?: number;
+  executedSteps: string[];
+  grantScopeJson?: string;
+  answeredByJson?: string;
+  decisionJson?: string;
+  answerNote?: string;
+  overturnStatus?: string;
+  overturnedAt?: number;
+  overturnedBy?: string;
+  overturnNote?: string;
+  overturnInputId?: string;
   updatedAt: number;
 }
 
@@ -107,6 +129,29 @@ export interface UpsertOpenRequestWait {
   appointedBy?: string;
   agentDeadlineAt?: number;
   passUp?: RequestPassUp;
+  kind?: RequestKind;
+  title?: string;
+  executedSteps?: readonly string[];
+  updatedAt?: number;
+}
+
+export interface RecordExecutedStepsArgs {
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  stepKeys: readonly string[];
+  /** When true, transitions `state` to `'reminded'` and records `remindedAt`. */
+  markReminded?: boolean;
+  /** Reminder stage to advance to monotonically via `MAX(reminder_stage, stage)`. */
+  stage?: number;
+  remindedAt?: number;
+  nextAction?: RequestNextAction;
+  nextActionAt?: number;
+  openedAt?: number;
+  waitingSince?: number;
+  riskLevel?: RequestRiskLevel;
+  defaultAt?: number;
+  expiresAt?: number;
   kind?: RequestKind;
   title?: string;
   updatedAt?: number;
@@ -216,6 +261,29 @@ function parseRemindedAt(raw: string | null): number[] {
   }
 }
 
+function parseExecutedSteps(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function mergeStepKeys(existing: readonly string[], added: readonly string[]): string[] {
+  const out = [...existing];
+  const seen = new Set(existing);
+  for (const key of added) {
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
 function rowToRecord(r: StoredWaitRow): RequestWaitRecord {
   const turnId = parseTurnId(r.turn_key);
   const remindedAt = parseRemindedAt(r.reminded_at_json);
@@ -259,6 +327,17 @@ function rowToRecord(r: StoredWaitRow): RequestWaitRecord {
     ...(r.settled_reason !== null ? { settledReason: r.settled_reason } : {}),
     ...(r.request_kind !== null ? { kind: r.request_kind } : {}),
     ...(r.request_title !== null ? { title: r.request_title } : {}),
+    ...(r.rule_step_index !== null && r.rule_step_index !== undefined ? { ruleStepIndex: r.rule_step_index } : {}),
+    executedSteps: parseExecutedSteps(r.executed_steps_json),
+    ...(r.grant_scope_json !== null && r.grant_scope_json !== undefined ? { grantScopeJson: r.grant_scope_json } : {}),
+    ...(r.answered_by_json !== null && r.answered_by_json !== undefined ? { answeredByJson: r.answered_by_json } : {}),
+    ...(r.decision_json !== null && r.decision_json !== undefined ? { decisionJson: r.decision_json } : {}),
+    ...(r.answer_note !== null && r.answer_note !== undefined ? { answerNote: r.answer_note } : {}),
+    ...(r.overturn_status !== null && r.overturn_status !== undefined ? { overturnStatus: r.overturn_status } : {}),
+    ...(r.overturned_at !== null && r.overturned_at !== undefined ? { overturnedAt: r.overturned_at } : {}),
+    ...(r.overturned_by !== null && r.overturned_by !== undefined ? { overturnedBy: r.overturned_by } : {}),
+    ...(r.overturn_note !== null && r.overturn_note !== undefined ? { overturnNote: r.overturn_note } : {}),
+    ...(r.overturn_input_id !== null && r.overturn_input_id !== undefined ? { overturnInputId: r.overturn_input_id } : {}),
     updatedAt: r.updated_at,
   };
 }
@@ -288,7 +367,9 @@ export class RequestWaitStore {
     | 'listPendingAgentEdges'
     | 'get'
     | 'getActive'
+    | 'getStateAndSteps'
     | 'markReminderSent'
+    | 'recordExecutedSteps'
     | 'updateSchedule'
     | 'markSettled'
     | 'upsertSettled'
@@ -337,6 +418,17 @@ export class RequestWaitStore {
         settled_reason TEXT,
         request_kind TEXT,
         request_title TEXT,
+        rule_step_index INTEGER,
+        executed_steps_json TEXT,
+        grant_scope_json TEXT,
+        answered_by_json TEXT,
+        decision_json TEXT,
+        answer_note TEXT,
+        overturn_status TEXT,
+        overturned_at INTEGER,
+        overturned_by TEXT,
+        overturn_note TEXT,
+        overturn_input_id TEXT,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (session_key, turn_key, request_id)
       ) WITHOUT ROWID;
@@ -347,6 +439,32 @@ export class RequestWaitStore {
       CREATE INDEX IF NOT EXISTS request_wait_state_token
         ON request_wait_state (review_token_hash) WHERE review_token_hash IS NOT NULL;
     `);
+    // Strictly additive nullable columns on existing DBs (`MIN_READER_VERSION = 1`, TS-7).
+    const existingCols = new Set(
+      (this.db.prepare('PRAGMA table_info(request_wait_state)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const additiveCols: ReadonlyArray<readonly [string, string]> = [
+      ['rule_step_index', 'INTEGER'],
+      ['executed_steps_json', 'TEXT'],
+      ['grant_scope_json', 'TEXT'],
+      ['answered_by_json', 'TEXT'],
+      ['decision_json', 'TEXT'],
+      ['answer_note', 'TEXT'],
+      ['overturn_status', 'TEXT'],
+      ['overturned_at', 'INTEGER'],
+      ['overturned_by', 'TEXT'],
+      ['overturn_note', 'TEXT'],
+      ['overturn_input_id', 'TEXT'],
+    ];
+    for (const [col, type] of additiveCols) {
+      if (!existingCols.has(col)) {
+        this.db.exec(`ALTER TABLE request_wait_state ADD COLUMN ${col} ${type}`);
+      }
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS request_wait_state_agent_answers
+        ON request_wait_state (settled_at DESC) WHERE answered_by_json IS NOT NULL;
+    `);
 
     this.q = {
       upsertOpen: this.db.prepare(`
@@ -355,8 +473,8 @@ export class RequestWaitStore {
           next_action, next_action_at, reminder_stage, reminded_at_json, default_at, expires_at,
           agent_session_key, appointment_id, appointed_by, agent_deadline_at,
           pass_up_note, pass_up_reason,
-          request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          request_kind, request_title, executed_steps_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = excluded.state,
           waiting_since = excluded.waiting_since,
@@ -385,6 +503,7 @@ export class RequestWaitStore {
           pass_up_reason = COALESCE(excluded.pass_up_reason, request_wait_state.pass_up_reason),
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
           request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
+          executed_steps_json = COALESCE(excluded.executed_steps_json, request_wait_state.executed_steps_json),
           updated_at = excluded.updated_at
       `),
       setAgentPending: this.db.prepare(`
@@ -447,11 +566,26 @@ export class RequestWaitStore {
          WHERE session_key = ? AND request_id = ? AND state IN ('open', 'pending_agent', 'reminded')
          ORDER BY opened_at DESC, updated_at DESC LIMIT 1`,
       ),
+      getStateAndSteps: this.db.prepare(
+        'SELECT state, executed_steps_json FROM request_wait_state WHERE session_key = ? AND turn_key = ? AND request_id = ?',
+      ),
       markReminderSent: this.db.prepare(`
         UPDATE request_wait_state
         SET state = 'reminded',
             reminder_stage = MAX(reminder_stage, ?),
             reminded_at_json = ?,
+            next_action = ?,
+            next_action_at = ?,
+            updated_at = ?
+        WHERE session_key = ? AND turn_key = ? AND request_id = ?
+          AND state IN ('open', 'reminded')
+      `),
+      recordExecutedSteps: this.db.prepare(`
+        UPDATE request_wait_state
+        SET state = ?,
+            reminder_stage = MAX(reminder_stage, ?),
+            reminded_at_json = ?,
+            executed_steps_json = ?,
             next_action = ?,
             next_action_at = ?,
             updated_at = ?
@@ -572,6 +706,7 @@ export class RequestWaitStore {
       prune: this.db.prepare(
         `DELETE FROM request_wait_state
          WHERE state IN ('answered', 'default_assumed', 'expired_parked', 'withdrawn')
+           AND answered_by_json IS NULL
            AND updated_at < ?`,
       ),
     };
@@ -585,6 +720,7 @@ export class RequestWaitStore {
     const now = args.updatedAt ?? this.now();
     const state = args.state ?? (args.reminderStage && args.reminderStage > 0 ? 'reminded' : 'open');
     const remindedJson = args.remindedAt ? JSON.stringify([...args.remindedAt]) : null;
+    const executedJson = args.executedSteps ? JSON.stringify(mergeStepKeys([], args.executedSteps)) : null;
     this.q.upsertOpen.run(
       args.sessionKey,
       args.turnKey,
@@ -607,6 +743,7 @@ export class RequestWaitStore {
       args.passUp?.reason ?? null,
       args.kind ?? null,
       args.title ?? null,
+      executedJson,
       now,
     );
   }
@@ -753,6 +890,83 @@ export class RequestWaitStore {
       ...(args.kind !== undefined ? { kind: args.kind } : {}),
       ...(args.title !== undefined ? { title: args.title } : {}),
       ...(args.updatedAt !== undefined ? { updatedAt: args.updatedAt } : {}),
+    });
+    return true;
+  }
+
+  /** Read the list of durably executed IO rule step keys for `(sessionKey, turnKey, requestId)`. */
+  getExecutedSteps(sessionKey: string, turnKey: string, requestId: string): string[] {
+    const row = this.q.getStateAndSteps.get(sessionKey, turnKey, requestId) as
+      | { state: RequestWaitState; executed_steps_json: string | null }
+      | undefined;
+    return parseExecutedSteps(row?.executed_steps_json);
+  }
+
+  /**
+   * True when the persisted wait row is in an active human-waiting state (`open` or `reminded`).
+   * Returns `false` if settled, withdrawn, expired, or `pending_agent`.
+   */
+  isHumanWaitActive(sessionKey: string, turnKey: string, requestId: string): boolean {
+    const row = this.q.getStateAndSteps.get(sessionKey, turnKey, requestId) as
+      | { state: RequestWaitState; executed_steps_json: string | null }
+      | undefined;
+    return row !== undefined && (row.state === 'open' || row.state === 'reminded');
+  }
+
+  /**
+   * Atomically record executed IO rule step keys (and optionally advance `state` / `reminder_stage` /
+   * `next_action` / `next_action_at`) inside the caller's `SAVEPOINT` transaction alongside
+   * `feed_deliveries` inserts. Re-checks `state IN ('open', 'reminded')` and aborts (`false`) if
+   * the request was already settled or is not in human waiting.
+   */
+  recordExecutedSteps(args: RecordExecutedStepsArgs): boolean {
+    const existing = this.get(args.sessionKey, args.turnKey, args.requestId);
+    const now = args.updatedAt ?? this.now();
+    if (existing) {
+      if (existing.state !== 'open' && existing.state !== 'reminded') return false;
+      const mergedSteps = mergeStepKeys(existing.executedSteps, args.stepKeys);
+      const nextState: RequestWaitState = args.markReminded ? 'reminded' : existing.state;
+      const nextStage = args.stage !== undefined ? Math.max(existing.reminderStage, args.stage) : existing.reminderStage;
+      const remindedAt = [...existing.remindedAt];
+      if (args.markReminded && args.remindedAt !== undefined) {
+        remindedAt.push(args.remindedAt);
+      }
+      const res = this.q.recordExecutedSteps.run(
+        nextState,
+        nextStage,
+        remindedAt.length > 0 ? JSON.stringify(remindedAt) : null,
+        JSON.stringify(mergedSteps),
+        args.nextAction ?? null,
+        args.nextActionAt ?? null,
+        now,
+        args.sessionKey,
+        args.turnKey,
+        args.requestId,
+      );
+      return Number(res.changes ?? 0) > 0;
+    }
+    if (args.openedAt === undefined) return false;
+    const mergedSteps = mergeStepKeys([], args.stepKeys);
+    const stage = args.stage ?? 0;
+    const remindedAt = args.markReminded && args.remindedAt !== undefined ? [args.remindedAt] : [];
+    this.upsertOpen({
+      sessionKey: args.sessionKey,
+      turnKey: args.turnKey,
+      requestId: args.requestId,
+      state: args.markReminded ? 'reminded' : 'open',
+      openedAt: args.openedAt,
+      waitingSince: args.waitingSince ?? args.openedAt,
+      riskLevel: args.riskLevel ?? 'high',
+      ...(args.nextAction !== undefined ? { nextAction: args.nextAction } : {}),
+      ...(args.nextActionAt !== undefined ? { nextActionAt: args.nextActionAt } : {}),
+      reminderStage: stage,
+      ...(remindedAt.length > 0 ? { remindedAt } : {}),
+      ...(args.defaultAt !== undefined ? { defaultAt: args.defaultAt } : {}),
+      ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
+      ...(args.kind !== undefined ? { kind: args.kind } : {}),
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      executedSteps: mergedSteps,
+      updatedAt: now,
     });
     return true;
   }

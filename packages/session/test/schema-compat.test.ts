@@ -193,6 +193,72 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
     }
   });
 
+  it('rollback compatibility: additive io_rules table keeps MIN_READER_VERSION = 1 and opens cleanly in v1 readers #TS-7', () => {
+    const dbPath = join(root, 'v4-rollback-io-rules.sqlite');
+    const v1 = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    v1.append('s1', draft({ t: 'headline', text: 'before-io-rules' }));
+    v1.close();
+
+    const upgraded = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:4.1.0' });
+    expect(upgraded.getSchemaMeta().minReaderVersion).toBe(1);
+    upgraded.db.exec(`
+      CREATE TABLE IF NOT EXISTS io_rules (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        label TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 0,
+        on_json TEXT NOT NULL,
+        when_json TEXT,
+        steps_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        revoked_by TEXT
+      ) WITHOUT ROWID;
+    `);
+    upgraded.db
+      .prepare(
+        `INSERT INTO io_rules (id, source, label, enabled, priority, on_json, when_json, steps_json, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'owner-ch',
+        'runtime',
+        'Push to chat channel',
+        1,
+        0,
+        '["request"]',
+        null,
+        '[{"after":30000,"target":{"kind":"channel","channel":"chat-channel"},"standing":"answer"}]',
+        'owner:alice',
+        1000,
+      );
+    upgraded.append('s1', draft({ t: 'headline', text: 'with-io-rules' }));
+    upgraded.close();
+
+    // Roll back to v1 reader: must open without schema error and ignore io_rules cleanly.
+    const rolledBack = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    try {
+      expect(rolledBack.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['before-io-rules', 'with-io-rules']);
+      rolledBack.append('s1', draft({ t: 'headline', text: 'after-rollback' }));
+    } finally {
+      rolledBack.close();
+    }
+
+    // Roll forward again: io_rules row is still intact.
+    const forward = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:4.1.0' });
+    try {
+      const row = forward.db.prepare('SELECT id, source, enabled FROM io_rules WHERE id = ?').get('owner-ch') as
+        | { id: string; source: string; enabled: number }
+        | undefined;
+      expect(row).toEqual({ id: 'owner-ch', source: 'runtime', enabled: 1 });
+    } finally {
+      forward.close();
+    }
+  });
+
   it('opening a DB with min_reader_version > reader schemaVersion fails fast and writes 0 bytes #TS-7', () => {
     const subDir = join(root, 'incompat');
     mkdirSync(subDir, { recursive: true });

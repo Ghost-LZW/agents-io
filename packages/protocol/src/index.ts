@@ -3,6 +3,7 @@ export * from './address.js';
 export * from './inbound.js';
 export * from './run.js';
 export * from './requests.js';
+export * from './rules.js';
 export * from './events.js';
 export * from './attention.js';
 export * from './commands.js';

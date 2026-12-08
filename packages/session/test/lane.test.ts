@@ -3531,4 +3531,119 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
       await lane.close();
     }
   });
+
+  it('hydrates choiceless observed requests as screen (no expiresAt/defaultAt) and avoids redundant wait-state updates after final non-expiring step #RQ-7 #RS-7', async () => {
+    // 1. Hydrating a choiceless observed request (`answers: 'none'` or `answers: 'screen'` with `allowedDecisions: []`)
+    //    must mark `screen: true` immediately so no transient `expiresAt`/`defaultAt` is computed.
+    for (const answersMode of ['none', 'screen'] as const) {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const t0 = Date.now() - 100;
+      const sk = `s_obs_hyd_${answersMode}`;
+      log.append(sk, {
+        ts: t0,
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          t: 'session.bound',
+          nativeId: `nat_${answersMode}`,
+          observe: { input: 'pane', answers: answersMode, interrupt: 'keys', fidelity: 'transcript' },
+        },
+      });
+      log.append(sk, {
+        ts: t0,
+        turnId: 't_obs',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'turn.started', turnId: 't_obs', inputIds: ['i1'], replyRoute: null },
+      });
+      log.append(sk, {
+        ts: t0,
+        turnId: 't_obs',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          ...req('r_obs_choiceless', {
+            kind: 'question',
+            allowedDecisions: [],
+            questions: [{ id: '0', text: 'Pick?', defaultAnswer: 'a', options: [{ label: 'a' }] }],
+          }),
+          resolver: { kind: 'human', principals: [], routes: [], note: 'answer in its terminal' },
+        },
+      });
+      const h = new ManualHarness();
+      (h as { adopts?: boolean }).adopts = true;
+      const lane = new Lane({
+        sessionKey: sk,
+        harness: h,
+        hub,
+        observable: true,
+        policy: policy({ resolve: async () => ({ kind: 'human', principals: [], routes: [] }) }),
+      });
+      expect(lane.hydratePendingRequests()).toEqual(['r_obs_choiceless']);
+      const hydratedEntry = (
+        lane as unknown as { requests: Map<string, { screen?: boolean; expiresAt?: number; defaultAt?: number }> }
+      ).requests.get('r_obs_choiceless');
+      expect(hydratedEntry?.screen).toBe(true);
+      expect(hydratedEntry?.expiresAt).toBeUndefined();
+      expect(hydratedEntry?.defaultAt).toBeUndefined();
+      await lane.close();
+    }
+
+    // 2. When `requestScheduler.fireSteps()` finishes the last step of a non-expiring request
+    //    (`nextAction === undefined`), `Lane.arm()` clears `p.nextAction`/`p.nextActionAt` before
+    //    re-checking `nextMilestone()` so no redundant `onRequestWaitState({ updated: true })` fires.
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const h = new ManualHarness();
+    const waitUpdates: Array<{ updated?: boolean; nextAction?: string; state: string }> = [];
+    let fired = false;
+    const lane = new Lane({
+      sessionKey: 's_sched_no_dup',
+      harness: h,
+      hub,
+      policy: policy({ resolve: async () => ({ kind: 'human', principals: ['local:me'], routes: [] }) }),
+      onRequestWaitState: (u) => {
+        waitUpdates.push({ updated: u.updated, nextAction: u.nextAction, state: u.state });
+      },
+      requestScheduler: {
+        nextMilestone: (q) => {
+          if (fired) return undefined;
+          const fireAt = q.waitingSince + 40;
+          if (q.now < fireAt) {
+            return {
+              action: 'deliver_steps',
+              at: fireAt,
+              meta: { nextAction: 'remind', nextActionAt: fireAt },
+            };
+          }
+          return {
+            action: 'deliver_steps',
+            at: fireAt,
+            token: 'step-only',
+            meta: {},
+          };
+        },
+        fireSteps: async () => {
+          fired = true;
+          return { delivered: true, state: 'reminded', reminderStage: 1, remindedAt: [Date.now()] };
+        },
+      },
+    });
+    await lane.command({ type: 'input', sessionKey: 's_sched_no_dup', input: input('go', { id: 'i1' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 1);
+    h.session!.push(req('r_only_step', { kind: 'tool_approval', risk: { writes: true } }), { turnId: h.session!.starts[0]!.turnId });
+    await until(() => fired, 2000);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(waitUpdates.filter((u) => u.updated === true)).toHaveLength(0);
+    const activeEntry = (
+      lane as unknown as { requests: Map<string, { nextAction?: string; nextActionAt?: number }> }
+    ).requests.get('r_only_step');
+    expect(activeEntry?.nextAction).toBeUndefined();
+    expect(activeEntry?.nextActionAt).toBeUndefined();
+    await lane.close();
+  });
 });

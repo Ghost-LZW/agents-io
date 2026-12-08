@@ -24,6 +24,15 @@ import type {
   RequestsListAnswer,
   Resolver,
 } from './requests.js';
+import type {
+  IoRuleDraft,
+  IoRuleTestSample,
+  RulesAddResult,
+  RulesListArgs,
+  RulesListResult,
+  RulesRemoveResult,
+  RulesTestResult,
+} from './rules.js';
 import type { ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
@@ -907,6 +916,29 @@ export interface KernelSlots {
 }
 
 /**
+ * Owner-managed IO rules (`KernelContext.rules`, feature `io.rules`).
+ * Strictly owner-only (`ID-10`); agents, peers, and backend keys are refused.
+ */
+export interface KernelRules {
+  list(
+    origin: Origin,
+    opts?: RulesListArgs,
+  ): Promise<{ ok: true; value: RulesListResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  add(
+    origin: Origin,
+    draft: IoRuleDraft,
+  ): Promise<{ ok: true; value: RulesAddResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  remove(
+    origin: Origin,
+    ruleId: string,
+  ): Promise<{ ok: true; value: RulesRemoveResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  test(
+    origin: Origin,
+    sample: IoRuleTestSample,
+  ): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+}
+
+/**
  * What a module gets of the kernel: views of the host's core objects, each an existing capability
  * of the host (nothing a built-in feature could not already do). A module is in-process code the
  * composition root, the embedder or the deployment's config file (the daemon's `modules` entries)
@@ -1102,6 +1134,11 @@ export interface KernelContext {
     add(origin: Origin, draft: AppointmentDraft): Promise<{ ok: true; value: Appointment } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     remove(origin: Origin, appointmentId: string): Promise<{ ok: true; value: { removed: boolean; appointment?: Appointment } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
+  /**
+   * Owner-managed IO rules (feature `io.rules`, `ID-10`).
+   * Strictly owner-only; agents, peers, and backend keys are refused.
+   */
+  readonly rules?: KernelRules;
   /**
    * Live attention state transitions across sessions visible to `origin` (LN-11, feature
    * `attention`): fires once per committed change to a visible session's folded `Attention`

@@ -1,0 +1,1617 @@
+import { createHash } from 'node:crypto';
+import {
+  STORED_RULE_ID_PATTERN,
+  USER_RULE_ID_PATTERN,
+  formatRuleDuration,
+  parseRuleDuration,
+  riskRank,
+  type Binding,
+  type IoEventKind,
+  type IoRule,
+  type IoRuleCondition,
+  type IoRuleDraft,
+  type IoRuleExecutionPlan,
+  type IoRulePlannedStep,
+  type IoRuleSkippedStep,
+  type IoRuleSource,
+  type IoRuleStanding,
+  type IoRuleStep,
+  type IoRuleTarget,
+  type IoRuleTestMatch,
+  type IoRuleTestResult,
+  type IoRuleTestSample,
+  type RequestKind,
+  type RequestRiskLevel,
+} from '@agents-io/protocol';
+import { DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_REQUEST_WAIT_POLICY } from '@agents-io/session';
+import { CORE_CHANNEL_IDS } from './channel-registry.js';
+import type { AppointmentConfig, FeedRouteRule, RequestWaitPolicyConfig } from './config.js';
+
+/*
+ * Pure, deterministic IO Rules planner, validator, default builder, and legacy config lowerer
+ * (docs/design/io-rules/README.md §1.1, §1.3, §1.4, §1.5).
+ *
+ * Zero I/O, zero SQLite, zero wall-clock calls (callers pass `now` explicitly when needed).
+ */
+
+export const MIN_AGENT_TIMEOUT_MS = 5_000;
+export const MAX_AGENT_TIMEOUT_MS = 900_000;
+export const DEFAULT_AGENT_TIMEOUT_MS = 120_000;
+export const MIN_LIFECYCLE_AFTER_MS = 1_000;
+export const MAX_EXPIRE_AFTER_MS = 7 * 86_400_000; // 7d
+export const MAX_DEFAULT_ANSWER_AFTER_MS = MAX_EXPIRE_AFTER_MS - 1;
+export const MAX_CHANNEL_INBOX_AFTER_MS = MAX_EXPIRE_AFTER_MS - 1;
+export const MIN_RULE_PRIORITY = -1_000;
+export const MAX_RULE_PRIORITY = 1_000;
+export const MAX_RULE_STEPS = 16;
+
+const USER_RULE_ID_RE = new RegExp(USER_RULE_ID_PATTERN);
+const STORED_RULE_ID_RE = new RegExp(STORED_RULE_ID_PATTERN);
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f]/;
+
+const ALL_EVENT_KINDS = new Set<string>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const REQUEST_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question']);
+const APPROVAL_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions']);
+const QUESTION_REQUEST_KINDS = new Set<RequestKind>(['question', 'elicitation']);
+const ALL_REQUEST_KINDS = new Set<string>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
+const AGENT_ANSWERABLE_KINDS: readonly RequestKind[] = ['tool_approval', 'file_change', 'question', 'elicitation'];
+const ALL_RISK_LEVELS = new Set<string>(['low', 'medium', 'high']);
+
+/** Critical recovery notices that also match any active rule whose `on` includes `'notice'` (§1.3). */
+export const CRITICAL_RECOVERY_NOTICE_CODES: ReadonlySet<string> = new Set([
+  'delivery_uncertain',
+  'turn_cut',
+  'request.expired_parked',
+  'request.default_assumed',
+  'request.answered_by_agent',
+]);
+
+const SOURCE_TIER: Readonly<Record<IoRuleSource, number>> = {
+  runtime: 3,
+  config: 2,
+  legacy: 1,
+  default: 0,
+};
+
+/** Optional internal metadata attached to legacy-lowered `IoRule` objects (`IoRule` allows additional properties). */
+export interface LegacyLoweredIoRule extends IoRule {
+  /** Legacy `policy.requests` / `agents.*.requests` / `bindings[].requests` reminder schedule (may be `[]`). */
+  legacyRemindAfterMs?: number[];
+  /** Preserved `feed.routes[].id` so `feed_deliveries.rule_id` stays unchanged. */
+  legacyRouteId?: string;
+  /** Preserved `feed.routes[].push` mode (`'immediate'` or `'on_reminder'`). */
+  legacyFeedPush?: 'immediate' | 'on_reminder';
+  /** Preserved channel destination for dynamic legacy reminder expansion. */
+  legacyFeedChannelTarget?: Extract<IoRuleTarget, { kind: 'channel' }>;
+  /** Preserved `policy.appointments[].id` for bidirectional compatibility mapping. */
+  legacyAppointmentId?: string;
+}
+
+/** Sanitize/hash an arbitrary string into a safe segment (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`). */
+export function normalizeLegacySegment(raw: string): string {
+  if (SAFE_SEGMENT_RE.test(raw)) return raw;
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  const slug = raw
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 32);
+  return slug ? `${slug}-${hash}` : `h-${hash}`;
+}
+
+/**
+ * Synthesize a canonical legacy binding rule ID (`legacy:binding:<norm>:requests` or
+ * `legacy:host-binding:<norm>:requests`) that strictly satisfies `STORED_RULE_ID_PATTERN`
+ * for any arbitrary `Binding.id`, while `when.bindings` preserves the raw `Binding.id`.
+ */
+export function normalizeBindingRuleId(prefix: 'binding' | 'host-binding', rawBindingId: string): string {
+  const norm = normalizeLegacySegment(rawBindingId);
+  const id = `legacy:${prefix}:${norm}:requests`;
+  // Defensive invariant check: must always satisfy STORED_RULE_ID_PATTERN.
+  if (!STORED_RULE_ID_RE.test(id)) {
+    const hash = createHash('sha256').update(rawBindingId).digest('hex').slice(0, 16);
+    return `legacy:${prefix}:h-${hash}:requests`;
+  }
+  return id;
+}
+
+export interface ValidateRuleDraftOptions {
+  /** Require an explicit `draft.id` (e.g. config load). When false, `generatedId` is used if omitted. */
+  requireId?: boolean;
+  /** Fallback user ID when `draft.id` is omitted (must satisfy `USER_RULE_ID_PATTERN`). */
+  generatedId?: string;
+  /** Current epoch ms (used to convert `ttlMs` and validate `expiresAt > now`). */
+  now?: number;
+  /** Core reserved channel IDs to reject (defaults to `CORE_CHANNEL_IDS`). */
+  coreChannelIds?: readonly string[];
+  /** Optional delegate session validator for `target.kind === 'agent'`. Returns an error string on refusal. */
+  validateDelegateSession?: (sessionKey: string, standing: IoRuleStanding) => string | undefined;
+  /** Optional env substitution hook for config-loaded channel fields (`account`, `conversationId`, `threadId`). */
+  resolveEnv?: (value: string, field: string) => string;
+  /** Existing rule IDs to reject with `conflict`. */
+  existingIds?: ReadonlySet<string>;
+}
+
+export interface ValidatedRuleDraft {
+  id: string;
+  label?: string;
+  enabled: boolean;
+  priority: number;
+  on: IoEventKind[];
+  when?: IoRuleCondition;
+  steps: IoRuleStep[];
+  expiresAt?: number;
+}
+
+export type RuleValidationResult =
+  | { ok: true; value: ValidatedRuleDraft }
+  | { ok: false; code: 'bad_request' | 'conflict' | 'high_risk_human_only'; message: string };
+
+function bad(message: string): RuleValidationResult {
+  return { ok: false, code: 'bad_request', message };
+}
+
+/**
+ * Pure validator & normalizer for `IoRuleDraft` (used by config load and `rules.add`).
+ * Enforces every static and safety rule in `docs/design/io-rules/README.md` §1.1.
+ */
+export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOptions = {}): RuleValidationResult {
+  if (!draft || typeof draft !== 'object') return bad('rule draft must be an object');
+
+  // 1. ID validation
+  let id: string;
+  if (draft.id !== undefined) {
+    if (typeof draft.id !== 'string' || !USER_RULE_ID_RE.test(draft.id)) {
+      return bad(`invalid rule id ${JSON.stringify(draft.id)} (must match ${USER_RULE_ID_PATTERN}; ":" is reserved)`);
+    }
+    id = draft.id;
+  } else {
+    if (opts.requireId) return bad('rule.id is required');
+    if (!opts.generatedId || !USER_RULE_ID_RE.test(opts.generatedId)) {
+      return bad('rule.id is required when no valid generatedId is provided');
+    }
+    id = opts.generatedId;
+  }
+  if (opts.existingIds?.has(id)) {
+    return { ok: false, code: 'conflict', message: `rule id ${JSON.stringify(id)} already exists` };
+  }
+
+  // 2. Label, enabled, priority
+  let label: string | undefined;
+  if (draft.label !== undefined) {
+    if (typeof draft.label !== 'string' || draft.label.length < 1 || draft.label.length > 64 || CONTROL_CHAR_RE.test(draft.label)) {
+      return bad('rule.label must be 1..64 characters without control characters');
+    }
+    label = draft.label;
+  }
+
+  const enabled = draft.enabled ?? true;
+  if (typeof enabled !== 'boolean') return bad('rule.enabled must be a boolean');
+
+  const priority = draft.priority ?? 0;
+  if (!Number.isSafeInteger(priority) || priority < MIN_RULE_PRIORITY || priority > MAX_RULE_PRIORITY) {
+    return bad(`rule.priority must be an integer in [${MIN_RULE_PRIORITY}, ${MAX_RULE_PRIORITY}]`);
+  }
+
+  // 3. TTL / expiresAt
+  if (draft.ttlMs !== undefined && draft.expiresAt !== undefined) {
+    return bad('specify either ttlMs or expiresAt, not both');
+  }
+  let expiresAt: number | undefined;
+  if (draft.ttlMs !== undefined) {
+    if (!Number.isSafeInteger(draft.ttlMs) || draft.ttlMs < 1_000) {
+      return bad('rule.ttlMs must be an integer >= 1000');
+    }
+    if (opts.now === undefined || !Number.isFinite(opts.now)) {
+      return bad('now must be provided to resolve ttlMs');
+    }
+    expiresAt = Math.trunc(opts.now) + draft.ttlMs;
+  } else if (draft.expiresAt !== undefined) {
+    if (typeof draft.expiresAt !== 'number' || !Number.isFinite(draft.expiresAt)) {
+      return bad('rule.expiresAt must be a finite number');
+    }
+    if (opts.now !== undefined && draft.expiresAt <= opts.now) {
+      return bad('rule.expiresAt must be in the future');
+    }
+    expiresAt = Math.trunc(draft.expiresAt);
+  }
+
+  // 4. Event list (`on`)
+  if (!Array.isArray(draft.on) || draft.on.length === 0) {
+    return bad('rule.on must be a non-empty array of event kinds');
+  }
+  const on: IoEventKind[] = [];
+  for (const ev of draft.on) {
+    if (typeof ev !== 'string' || !ALL_EVENT_KINDS.has(ev)) {
+      return bad(`invalid event kind ${JSON.stringify(ev)} in rule.on`);
+    }
+    if (!on.includes(ev as IoEventKind)) on.push(ev as IoEventKind);
+  }
+  const hasRequestEvent = on.some((e) => REQUEST_EVENTS.has(e));
+  const hasNoticeEvent = on.some((e) => !REQUEST_EVENTS.has(e));
+  const isNoticeOnly = !hasRequestEvent;
+  const isMixedRule = hasRequestEvent && hasNoticeEvent;
+
+  // 5. Condition (`when`)
+  let normalizedWhen: IoRuleCondition | undefined;
+  if (draft.when !== undefined) {
+    if (typeof draft.when !== 'object' || draft.when === null) return bad('rule.when must be an object');
+    const w = draft.when;
+    const out: IoRuleCondition = {};
+
+    const normStringList = (arr: readonly string[] | undefined, field: string): string[] | undefined => {
+      if (arr === undefined) return undefined;
+      if (!Array.isArray(arr) || arr.length === 0) {
+        throw new Error(`when.${field} must be a non-empty array`);
+      }
+      const res: string[] = [];
+      for (const item of arr) {
+        if (typeof item !== 'string' || !item.trim()) {
+          throw new Error(`when.${field} entries must be non-empty strings`);
+        }
+        const trimmed = item.trim();
+        if (!res.includes(trimmed)) res.push(trimmed);
+      }
+      return res;
+    };
+
+    try {
+      const sessions = normStringList(w.sessions, 'sessions');
+      if (sessions) {
+        for (const pat of sessions) {
+          if (pat.endsWith('*') && pat.slice(0, -1).length === 0) {
+            throw new Error(
+              'when.sessions wildcard pattern must have a non-empty prefix before "*" (bare "*" is not allowed; omit when.sessions for wildcard rules)',
+            );
+          }
+        }
+        out.sessions = sessions;
+      }
+      const agents = normStringList(w.agents, 'agents');
+      if (agents) out.agents = agents;
+      const bindings = normStringList(w.bindings, 'bindings');
+      if (bindings) out.bindings = bindings;
+    } catch (err) {
+      return bad((err as Error).message);
+    }
+
+    if (w.kinds !== undefined) {
+      if (!Array.isArray(w.kinds) || w.kinds.length === 0) {
+        return bad('when.kinds must be a non-empty array');
+      }
+      const kinds: RequestKind[] = [];
+      for (const k of w.kinds) {
+        if (typeof k !== 'string' || !ALL_REQUEST_KINDS.has(k)) {
+          return bad(`invalid request kind ${JSON.stringify(k)} in when.kinds`);
+        }
+        if (!kinds.includes(k as RequestKind)) kinds.push(k as RequestKind);
+      }
+      out.kinds = kinds;
+    }
+
+    if (w.minRisk !== undefined) {
+      if (typeof w.minRisk !== 'string' || !ALL_RISK_LEVELS.has(w.minRisk)) {
+        return bad(`invalid when.minRisk ${JSON.stringify(w.minRisk)}`);
+      }
+      out.minRisk = w.minRisk;
+    }
+    if (w.maxRisk !== undefined) {
+      if (typeof w.maxRisk !== 'string' || !ALL_RISK_LEVELS.has(w.maxRisk)) {
+        return bad(`invalid when.maxRisk ${JSON.stringify(w.maxRisk)}`);
+      }
+      out.maxRisk = w.maxRisk;
+    }
+    if (out.minRisk !== undefined && out.maxRisk !== undefined && riskRank(out.minRisk) > riskRank(out.maxRisk)) {
+      return bad(`when.minRisk (${out.minRisk}) cannot exceed when.maxRisk (${out.maxRisk})`);
+    }
+
+    if (w.minDurationMs !== undefined) {
+      if (!Number.isSafeInteger(w.minDurationMs) || w.minDurationMs < 0) {
+        return bad('when.minDurationMs must be a non-negative integer');
+      }
+      if (!on.includes('finished')) {
+        return bad('when.minDurationMs requires "finished" in rule.on');
+      }
+      out.minDurationMs = w.minDurationMs;
+    }
+
+    if (Object.keys(out).length > 0) normalizedWhen = out;
+  }
+
+  // 6. Steps
+  if (!Array.isArray(draft.steps) || draft.steps.length === 0 || draft.steps.length > MAX_RULE_STEPS) {
+    return bad(`rule.steps must contain 1..${MAX_RULE_STEPS} steps`);
+  }
+
+  const coreChannels = opts.coreChannelIds ?? CORE_CHANNEL_IDS;
+  const normalizedSteps: IoRuleStep[] = [];
+  const expireAfterList: number[] = [];
+  const defaultAnswerAfterList: number[] = [];
+  let hasAgentAnswerStep = false;
+
+  for (let i = 0; i < draft.steps.length; i++) {
+    const rawStep = draft.steps[i]!;
+    if (!rawStep || typeof rawStep !== 'object' || !rawStep.target || typeof rawStep.target !== 'object') {
+      return bad(`steps[${i}] must be an object with a target`);
+    }
+    const where = `steps[${i}]`;
+    const afterMs = parseRuleDuration(rawStep.after ?? 0);
+    if (afterMs === undefined) {
+      return bad(`${where}.after is not a valid duration`);
+    }
+
+    const target = rawStep.target;
+    if (target.kind === 'inbox') {
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
+      if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
+        return bad(`${where}.after must be strictly less than ${formatRuleDuration(MAX_EXPIRE_AFTER_MS)}`);
+      }
+      if (rawStep.standing !== undefined && rawStep.standing !== 'observe' && rawStep.standing !== 'answer') {
+        return bad(`${where}.standing must be "observe" or "answer"`);
+      }
+      // On mixed request+notice rules, preserve omitted `standing` so `planIoEvent` resolves
+      // `'answer'` for requests and `'observe'` for notices without baking `'answer'` onto notices.
+      const standing: IoRuleStanding | undefined =
+        rawStep.standing ?? (isMixedRule ? undefined : hasRequestEvent ? 'answer' : 'observe');
+      if (isNoticeOnly) {
+        if (afterMs > 0) return bad(`${where}.after must be 0 on notice-only rules`);
+        if (standing === 'answer') return bad(`${where}.standing "answer" is not allowed on notice-only rules`);
+      }
+      normalizedSteps.push({
+        after: afterMs,
+        target: { kind: 'inbox' },
+        ...(standing !== undefined ? { standing } : {}),
+      });
+      continue;
+    }
+
+    if (target.kind === 'channel') {
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
+      const ch = target.channel;
+      if (typeof ch !== 'string' || !ch.trim() || WHITESPACE_OR_CONTROL_RE.test(ch)) {
+        return bad(`${where}.target.channel must be a non-empty channel id without whitespace or control characters`);
+      }
+      if (coreChannels.includes(ch)) {
+        return bad(`${where}.target.channel ${JSON.stringify(ch)} is a reserved core channel id`);
+      }
+      const resolveOptField = (val: string | undefined, key: 'account' | 'conversationId' | 'threadId'): string | undefined => {
+        if (val === undefined) return undefined;
+        if (typeof val !== 'string' || !val) throw new Error(`${where}.target.${key} must be a non-empty string`);
+        const resolved = opts.resolveEnv ? opts.resolveEnv(val, `${where}.target.${key}`) : val;
+        if (!resolved || CONTROL_CHAR_RE.test(resolved)) {
+          throw new Error(`${where}.target.${key} must be a non-empty string without control characters`);
+        }
+        return resolved;
+      };
+      let account: string | undefined;
+      let conversationId: string | undefined;
+      let threadId: string | undefined;
+      try {
+        account = resolveOptField(target.account, 'account');
+        conversationId = resolveOptField(target.conversationId, 'conversationId');
+        threadId = resolveOptField(target.threadId, 'threadId');
+      } catch (err) {
+        return bad((err as Error).message);
+      }
+
+      if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
+        return bad(`${where}.after must be strictly less than ${formatRuleDuration(MAX_EXPIRE_AFTER_MS)}`);
+      }
+      if (rawStep.standing !== undefined && rawStep.standing !== 'observe' && rawStep.standing !== 'answer') {
+        return bad(`${where}.standing must be "observe" or "answer"`);
+      }
+      const standing: IoRuleStanding | undefined =
+        rawStep.standing ?? (isMixedRule ? undefined : hasRequestEvent ? 'answer' : 'observe');
+      if (isNoticeOnly) {
+        if (afterMs > 0) return bad(`${where}.after must be 0 on notice-only rules`);
+        if (standing === 'answer') return bad(`${where}.standing "answer" is not allowed on notice-only rules`);
+      }
+      normalizedSteps.push({
+        after: afterMs,
+        target: {
+          kind: 'channel',
+          channel: ch,
+          ...(account !== undefined ? { account } : {}),
+          ...(conversationId !== undefined ? { conversationId } : {}),
+          ...(threadId !== undefined ? { threadId } : {}),
+        },
+        ...(standing !== undefined ? { standing } : {}),
+      });
+      continue;
+    }
+
+    if (target.kind === 'agent') {
+      const sessionKey = typeof target.sessionKey === 'string' ? target.sessionKey.trim() : '';
+      if (!sessionKey || CONTROL_CHAR_RE.test(sessionKey)) {
+        return bad(`${where}.target.sessionKey must be a non-empty string`);
+      }
+      if (rawStep.standing === undefined) {
+        return bad(`${where}.standing is required when target.kind is "agent"`);
+      }
+      if (rawStep.standing !== 'observe' && rawStep.standing !== 'answer') {
+        return bad(`${where}.standing must be "observe" or "answer"`);
+      }
+      const standing = rawStep.standing;
+
+      if (standing === 'answer') {
+        hasAgentAnswerStep = true;
+        if (!hasRequestEvent) {
+          return bad(`${where}: agent target with standing "answer" requires at least one request event in rule.on`);
+        }
+        if (afterMs !== 0) {
+          return bad(`${where}.after must be 0 for agent target with standing "answer"`);
+        }
+        if (sessionKey.startsWith('run:')) {
+          return bad(`${where}.target.sessionKey: task run sessions ("run:*") cannot be granted answer standing`);
+        }
+        const timeoutMs = parseRuleDuration(rawStep.timeout ?? DEFAULT_AGENT_TIMEOUT_MS);
+        if (timeoutMs === undefined || timeoutMs < MIN_AGENT_TIMEOUT_MS || timeoutMs > MAX_AGENT_TIMEOUT_MS) {
+          return bad(`${where}.timeout must be in [${MIN_AGENT_TIMEOUT_MS}, ${MAX_AGENT_TIMEOUT_MS}] ms`);
+        }
+        const delegateErr = opts.validateDelegateSession?.(sessionKey, 'answer');
+        if (delegateErr) return bad(delegateErr);
+        normalizedSteps.push({
+          after: 0,
+          target: { kind: 'agent', sessionKey },
+          standing: 'answer',
+          timeout: timeoutMs,
+        });
+      } else {
+        if (rawStep.timeout !== undefined) {
+          return bad(`${where}.timeout is only allowed on agent answer steps`);
+        }
+        if (isNoticeOnly && afterMs > 0) {
+          return bad(`${where}.after must be 0 on notice-only rules`);
+        }
+        if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
+          return bad(`${where}.after must be strictly less than ${formatRuleDuration(MAX_EXPIRE_AFTER_MS)}`);
+        }
+        const delegateErr = opts.validateDelegateSession?.(sessionKey, 'observe');
+        if (delegateErr) return bad(delegateErr);
+        normalizedSteps.push({
+          after: afterMs,
+          target: { kind: 'agent', sessionKey },
+          standing: 'observe',
+        });
+      }
+      continue;
+    }
+
+    if (target.kind === 'default_answer') {
+      if (rawStep.standing !== undefined) return bad(`${where}.standing must be omitted for default_answer`);
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout must be omitted for default_answer`);
+      if (isNoticeOnly) return bad(`${where}: default_answer is not allowed on notice-only rules`);
+      if (defaultAnswerAfterList.length > 0) {
+        return bad(`${where}: at most one default_answer step is allowed per rule`);
+      }
+      if (afterMs < MIN_LIFECYCLE_AFTER_MS || afterMs > MAX_DEFAULT_ANSWER_AFTER_MS) {
+        return bad(`${where}.after for default_answer must be in [${MIN_LIFECYCLE_AFTER_MS}, ${MAX_DEFAULT_ANSWER_AFTER_MS}] ms`);
+      }
+      defaultAnswerAfterList.push(afterMs);
+      normalizedSteps.push({ after: afterMs, target: { kind: 'default_answer' } });
+      continue;
+    }
+
+    if (target.kind === 'expire') {
+      if (rawStep.standing !== undefined) return bad(`${where}.standing must be omitted for expire`);
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout must be omitted for expire`);
+      if (isNoticeOnly) return bad(`${where}: expire is not allowed on notice-only rules`);
+      if (expireAfterList.length > 0) {
+        return bad(`${where}: at most one expire step is allowed per rule`);
+      }
+      if (afterMs < MIN_LIFECYCLE_AFTER_MS || afterMs > MAX_EXPIRE_AFTER_MS) {
+        return bad(`${where}.after for expire must be in [${MIN_LIFECYCLE_AFTER_MS}, ${MAX_EXPIRE_AFTER_MS}] ms`);
+      }
+      expireAfterList.push(afterMs);
+      normalizedSteps.push({ after: afterMs, target: { kind: 'expire' } });
+      continue;
+    }
+
+    return bad(`${where}.target.kind is invalid`);
+  }
+
+  // 7. Cross-step lifecycle check: default_answer.after < expire.after within the same rule
+  if (defaultAnswerAfterList.length > 0 && expireAfterList.length > 0) {
+    const earliestExpire = Math.min(...expireAfterList);
+    for (const defMs of defaultAnswerAfterList) {
+      if (defMs >= earliestExpire) {
+        return bad(`default_answer.after (${defMs}ms) must be strictly less than expire.after (${earliestExpire}ms)`);
+      }
+    }
+  }
+
+  // 8. Rule-wide constraints when any step grants agent `standing: 'answer'` (§1.1 #3)
+  if (hasAgentAnswerStep) {
+    const hasScope =
+      (normalizedWhen?.sessions?.length ?? 0) > 0 ||
+      (normalizedWhen?.agents?.length ?? 0) > 0 ||
+      (normalizedWhen?.bindings?.length ?? 0) > 0;
+    if (!hasScope) {
+      return bad('agent target with standing "answer" requires at least one of when.sessions, when.agents, or when.bindings');
+    }
+    if (normalizedWhen?.kinds?.includes('permissions')) {
+      return bad('request kind "permissions" is forbidden on agent answer rules (human-only, RQ-6)');
+    }
+    if (normalizedWhen?.maxRisk === 'high') {
+      return {
+        ok: false,
+        code: 'high_risk_human_only',
+        message: 'when.maxRisk "high" is forbidden on agent answer rules (high-risk requests are human-only, RQ-6)',
+      };
+    }
+    const effectiveMaxRisk: 'low' | 'medium' = normalizedWhen?.maxRisk ?? 'low';
+    if (normalizedWhen?.minRisk !== undefined && riskRank(normalizedWhen.minRisk) > riskRank(effectiveMaxRisk)) {
+      return bad(`when.minRisk (${normalizedWhen.minRisk}) cannot exceed effective agent maxRisk (${effectiveMaxRisk})`);
+    }
+    normalizedWhen = { ...normalizedWhen, maxRisk: effectiveMaxRisk };
+  }
+
+  return {
+    ok: true,
+    value: {
+      id,
+      ...(label !== undefined ? { label } : {}),
+      enabled,
+      priority,
+      on,
+      ...(normalizedWhen !== undefined ? { when: normalizedWhen } : {}),
+      steps: normalizedSteps,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    },
+  };
+}
+
+export interface BuildDefaultRulesOptions {
+  /** `waits.turnNoticeAfterMs` (default `0`). When `> 0`, `default:owner-inbox` also matches `'finished'` with `minDurationMs`. */
+  turnNoticeAfterMs?: number;
+}
+
+/**
+ * Build the two built-in default rules (`default:request-lifecycle` and `default:owner-inbox`, §1.4).
+ * Guaranteed to never trigger headless default-deny upgrades (`source: 'default'`).
+ */
+export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[] {
+  const turnNoticeAfterMs =
+    opts.turnNoticeAfterMs !== undefined && Number.isSafeInteger(opts.turnNoticeAfterMs) && opts.turnNoticeAfterMs > 0
+      ? opts.turnNoticeAfterMs
+      : 0;
+
+  const requestLifecycle: IoRule = {
+    id: 'default:request-lifecycle',
+    label: 'Default request lifecycle',
+    enabled: true,
+    priority: 0,
+    on: ['request'],
+    steps: [
+      { after: 0, target: { kind: 'inbox' }, standing: 'answer' },
+      { after: DEFAULT_REQUEST_WAIT_POLICY.questionDefaultAfterMs, target: { kind: 'default_answer' } },
+      { after: DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs, target: { kind: 'expire' } },
+    ],
+    source: 'default',
+    createdBy: 'system:default',
+    createdAt: 0,
+  };
+
+  const ownerInbox: IoRule = {
+    id: 'default:owner-inbox',
+    label: 'Default owner inbox',
+    enabled: true,
+    priority: 0,
+    on: turnNoticeAfterMs > 0 ? ['failed', 'letter', 'stalled', 'notice', 'finished'] : ['failed', 'letter', 'stalled', 'notice'],
+    ...(turnNoticeAfterMs > 0 ? { when: { minDurationMs: turnNoticeAfterMs } } : {}),
+    steps: [{ after: 0, target: { kind: 'inbox' }, standing: 'observe' }],
+    source: 'default',
+    createdBy: 'system:default',
+    createdAt: 0,
+  };
+
+  return [requestLifecycle, ownerInbox];
+}
+
+/** Minimal config slice accepted by `lowerLegacyRules` (full `Config` satisfies this directly). */
+export interface LegacyLoweringInput {
+  policy?: {
+    requests?: RequestWaitPolicyConfig;
+    appointments?: readonly AppointmentConfig[];
+  };
+  agents?: Readonly<Record<string, { requests?: RequestWaitPolicyConfig }>>;
+  table?: {
+    bindings: readonly Pick<Binding, 'id' | 'requests'>[];
+  };
+  feed?: {
+    routes: readonly FeedRouteRule[];
+  };
+}
+
+function buildLegacyRequestLayerRule(
+  id: string,
+  when: IoRuleCondition | undefined,
+  layer: RequestWaitPolicyConfig,
+): LegacyLoweredIoRule | undefined {
+  const hasRemind = layer.remindAfterMs !== undefined;
+  const hasDefault = layer.questionDefaultAfterMs !== undefined;
+  const hasExpire = layer.expireAfterMs !== undefined;
+  if (!hasRemind && !hasDefault && !hasExpire) return undefined;
+
+  const steps: IoRuleStep[] = [];
+  if (hasDefault) {
+    steps.push({ after: layer.questionDefaultAfterMs!, target: { kind: 'default_answer' } });
+  }
+  if (hasExpire) {
+    steps.push({ after: layer.expireAfterMs!, target: { kind: 'expire' } });
+  }
+  // `IoRule.steps` requires minItems: 1; when a layer overrides only `remindAfterMs`,
+  // keep a neutral legacy inbox step (never triggers headless upgrade since `source: 'legacy'`).
+  if (steps.length === 0) {
+    steps.push({ after: 0, target: { kind: 'inbox' }, standing: 'answer' });
+  }
+
+  return {
+    id,
+    enabled: true,
+    priority: 0,
+    on: ['request'],
+    ...(when !== undefined ? { when } : {}),
+    steps,
+    source: 'legacy',
+    createdBy: 'system:legacy',
+    createdAt: 0,
+    ...(hasRemind ? { legacyRemindAfterMs: [...layer.remindAfterMs!] } : {}),
+  };
+}
+
+/**
+ * Deterministically lower legacy config blocks (`policy.requests`, `agents.<name>.requests`,
+ * `bindings[].requests` + live `hostBindings`, `feed.routes[]`, and `policy.appointments[]`)
+ * into canonical `IoRule` objects (`source: 'legacy'`, §1.5).
+ */
+export function lowerLegacyRules(
+  config: LegacyLoweringInput,
+  hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[],
+): LegacyLoweredIoRule[] {
+  const out: LegacyLoweredIoRule[] = [];
+
+  // 1. Dynamic host bindings (`bindings[].requests`) — live host bindings shadow static config
+  // bindings with the same `Binding.id` (matching `resolveRequestWaitPolicy` in `gateway.ts`).
+  const shadowedStaticBindingIds = new Set<string>();
+  if (hostBindings) {
+    const seenHostIds = new Set<string>();
+    for (const b of hostBindings) {
+      shadowedStaticBindingIds.add(b.id);
+      if (!b.requests) continue;
+      const id = normalizeBindingRuleId('host-binding', b.id);
+      if (seenHostIds.has(id)) continue;
+      seenHostIds.add(id);
+      const rule = buildLegacyRequestLayerRule(id, { bindings: [b.id] }, b.requests);
+      if (rule) out.push(rule);
+    }
+  }
+
+  // 2. Static config bindings (`table.bindings[].requests`).
+  if (config.table?.bindings) {
+    const seenBindingIds = new Set<string>();
+    for (const b of config.table.bindings) {
+      if (shadowedStaticBindingIds.has(b.id)) continue;
+      if (!b.requests) continue;
+      const id = normalizeBindingRuleId('binding', b.id);
+      if (seenBindingIds.has(id)) continue;
+      seenBindingIds.add(id);
+      const rule = buildLegacyRequestLayerRule(id, { bindings: [b.id] }, b.requests);
+      if (rule) out.push(rule);
+    }
+  }
+
+  // 3. Per-agent request policies (`agents.<name>.requests`).
+  if (config.agents) {
+    const agentNames = Object.keys(config.agents).sort();
+    for (const name of agentNames) {
+      const reqPolicy = config.agents[name]?.requests;
+      if (!reqPolicy) continue;
+      const id = `legacy:agent:${normalizeLegacySegment(name)}:requests`;
+      const rule = buildLegacyRequestLayerRule(id, { agents: [name] }, reqPolicy);
+      if (rule) out.push(rule);
+    }
+  }
+
+  // 4. Deployment-wide request policy (`policy.requests`).
+  if (config.policy?.requests) {
+    const rule = buildLegacyRequestLayerRule('legacy:policy:requests', undefined, config.policy.requests);
+    if (rule) out.push(rule);
+  }
+
+  // 5. Feed routes (`feed.routes[]`).
+  const baselineRemind = config.policy?.requests?.remindAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.remindAfterMs;
+  if (config.feed?.routes) {
+    for (const route of config.feed.routes) {
+      const id = `legacy:feed:${normalizeLegacySegment(route.id)}`;
+      const push = route.push ?? 'immediate';
+      const channelTarget: Extract<IoRuleTarget, { kind: 'channel' }> = {
+        kind: 'channel',
+        channel: route.to.channel,
+        ...(route.to.account !== undefined ? { account: route.to.account } : {}),
+        ...(route.to.conversationId !== undefined ? { conversationId: route.to.conversationId } : {}),
+        ...(route.to.threadId !== undefined ? { threadId: route.to.threadId } : {}),
+      };
+      const hasRequest = route.when.some((cat) => REQUEST_EVENTS.has(cat));
+      const steps: IoRuleStep[] = [];
+      if (!hasRequest) {
+        steps.push({ after: 0, target: channelTarget, standing: 'observe' });
+      } else {
+        if (push === 'immediate') {
+          steps.push({ after: 0, target: channelTarget, standing: 'answer' });
+        }
+        for (const delayMs of baselineRemind) {
+          if (steps.length >= MAX_RULE_STEPS) break;
+          steps.push({ after: delayMs, target: channelTarget, standing: 'answer' });
+        }
+        // Keep schema validity (`minItems: 1`) when `push === 'on_reminder'` and baseline `remindAfterMs === []`,
+        // preserving the configured channel destination so `rules list` renders the channel (not a fake inbox step).
+        // Plan-time expansion uses `legacyFeedPush` + `legacyFeedChannelTarget` + merged `remindAfterMs`.
+        if (steps.length === 0) {
+          steps.push({ after: 0, target: channelTarget, standing: 'observe' });
+        }
+      }
+
+      out.push({
+        id,
+        ...(route.label !== undefined ? { label: route.label } : {}),
+        enabled: route.enabled,
+        priority: 0,
+        on: [...route.when],
+        ...(route.agents && route.agents.length > 0 ? { when: { agents: [...route.agents] } } : {}),
+        steps,
+        source: 'legacy',
+        createdBy: 'system:legacy',
+        createdAt: 0,
+        legacyRouteId: route.id,
+        legacyFeedPush: push,
+        legacyFeedChannelTarget: channelTarget,
+      });
+    }
+  }
+
+  // 6. Appointments (`policy.appointments[]`).
+  if (config.policy?.appointments) {
+    for (const apt of config.policy.appointments) {
+      const id = `legacy:appoint:${normalizeLegacySegment(apt.id)}`;
+      const when: IoRuleCondition = {
+        ...(apt.scope.sessions && apt.scope.sessions.length > 0 ? { sessions: [...apt.scope.sessions] } : {}),
+        ...(apt.scope.agents && apt.scope.agents.length > 0 ? { agents: [...apt.scope.agents] } : {}),
+        kinds: [...apt.scope.kinds],
+        maxRisk: apt.scope.maxRisk,
+      };
+      out.push({
+        id,
+        enabled: apt.enabled,
+        priority: 0,
+        on: ['request'],
+        when,
+        steps: [
+          {
+            after: 0,
+            target: { kind: 'agent', sessionKey: apt.delegate.sessionKey },
+            standing: 'answer',
+            timeout: apt.timeoutMs,
+          },
+        ],
+        source: 'legacy',
+        createdBy: apt.appointedBy,
+        createdAt: 0,
+        legacyAppointmentId: apt.id,
+      });
+    }
+  }
+
+  return out;
+}
+
+/** Compute static specificity tier for ordering rules without an event sample (§1.3). */
+export function ruleStaticSpecificity(rule: IoRule): number {
+  const w = rule.when;
+  if (!w) return 0;
+  let best = 0;
+  if (w.sessions && w.sessions.length > 0) {
+    for (const pat of w.sessions) {
+      if (pat.endsWith('*')) {
+        const prefixLen = pat.length - 1;
+        if (prefixLen > 0) best = Math.max(best, 2_000 + prefixLen);
+      } else {
+        return 10_000;
+      }
+    }
+  }
+  if (w.bindings && w.bindings.length > 0) best = Math.max(best, 1_500);
+  if (w.agents && w.agents.length > 0) best = Math.max(best, 1_000);
+  return best;
+}
+
+/**
+ * Deterministically sort rules in precedence order (§1.3):
+ * 1. `priority` descending
+ * 2. specificity descending
+ * 3. source tier (`runtime: 3 > config: 2 > legacy: 1 > default: 0`)
+ * 4. `createdAt` / declaration order ascending
+ */
+export function sortRules<T extends IoRule>(rules: readonly T[], specificityFn: (rule: T) => number = ruleStaticSpecificity): T[] {
+  return rules
+    .map((rule, index) => ({ rule, index, specificity: specificityFn(rule) }))
+    .sort((a, b) => {
+      if (a.rule.priority !== b.rule.priority) return b.rule.priority - a.rule.priority;
+      if (a.specificity !== b.specificity) return b.specificity - a.specificity;
+      const tierDiff = SOURCE_TIER[b.rule.source] - SOURCE_TIER[a.rule.source];
+      if (tierDiff !== 0) return tierDiff;
+      if (a.rule.createdAt !== b.rule.createdAt) return a.rule.createdAt - b.rule.createdAt;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.rule);
+}
+
+/** Runtime read-only checks injected into `planIoEvent` (all optional; zero I/O). */
+export interface IoRuleRuntimeChecks {
+  /** Current epoch ms (excludes rules with `expiresAt <= now`). */
+  now?: number;
+  /** Maximum causal delegation depth (default `3`, bounds `[1, 6]`). */
+  maxDelegationDepth?: number;
+  /** Validate delegate session eligibility (`undefined` = eligible, else `{ code, reason }`). */
+  checkDelegateSession?: (
+    sessionKey: string,
+    standing: IoRuleStanding,
+  ) => { code: string; reason: string } | undefined;
+  /** Live wait-graph cycle check: true if `delegateSessionKey` already has a pending agent path back to `askingSessionKey`. */
+  hasPendingAgentPath?: (delegateSessionKey: string, askingSessionKey: string) => boolean;
+  /** Check whether a channel destination is currently reachable/running (default `true`). */
+  isChannelReachable?: (target: Extract<IoRuleTarget, { kind: 'channel' }>) => boolean;
+  /** Optional notice code (enables critical recovery notice `'notice'` matching per §1.3). */
+  noticeCode?: string;
+  /** Optional relative expiry cap from harness `req.expiresAt` / host `HumanResolver.timeoutMs`. */
+  effectiveExpireCapMs?: number;
+  /** True when the asking session is an observed terminal session. */
+  isAskingSessionObserved?: boolean;
+  /** Dynamic live host bindings synthesized ephemerally as `legacy:host-binding:<norm>:requests`. */
+  hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[];
+}
+
+function matchSessionPatterns(patterns: readonly string[], sessionKey: string | undefined): number {
+  if (!sessionKey) return 0;
+  let best = 0;
+  for (const pat of patterns) {
+    if (pat.endsWith('*')) {
+      const prefix = pat.slice(0, -1);
+      if (prefix.length === 0) continue; // defense-in-depth: never match bare "*" wildcard
+      if (sessionKey.startsWith(prefix)) {
+        best = Math.max(best, 2_000 + prefix.length);
+      }
+    } else if (pat === sessionKey) {
+      return 10_000;
+    }
+  }
+  return best;
+}
+
+function eventMatchesRule(rule: IoRule, sample: IoRuleTestSample, noticeCode?: string): boolean {
+  const isRequest = REQUEST_EVENTS.has(sample.event);
+  if (!isRequest) {
+    if (rule.on.includes(sample.event)) return true;
+    if (noticeCode !== undefined && CRITICAL_RECOVERY_NOTICE_CODES.has(noticeCode) && rule.on.includes('notice')) {
+      return true;
+    }
+    return false;
+  }
+
+  // Request event matching
+  if (rule.on.includes('request')) return true;
+  if (sample.requestKind !== undefined) {
+    if (APPROVAL_REQUEST_KINDS.has(sample.requestKind) && rule.on.includes('approval')) return true;
+    if (QUESTION_REQUEST_KINDS.has(sample.requestKind) && rule.on.includes('question')) return true;
+    return false;
+  }
+  if (sample.event === 'approval') return rule.on.includes('approval');
+  if (sample.event === 'question') return rule.on.includes('question');
+  return false;
+}
+
+function effectiveAgentKindsForRule(rule: IoRule): RequestKind[] {
+  if (rule.when?.kinds) {
+    return rule.when.kinds.filter((k) => k !== 'permissions');
+  }
+  if (rule.on.includes('request')) return [...AGENT_ANSWERABLE_KINDS];
+  const out: RequestKind[] = [];
+  if (rule.on.includes('approval')) out.push('tool_approval', 'file_change');
+  if (rule.on.includes('question')) out.push('question', 'elicitation');
+  return out;
+}
+
+function matchCondition(
+  rule: LegacyLoweredIoRule,
+  sample: IoRuleTestSample,
+  effectiveRisk: RequestRiskLevel | undefined,
+): { matched: true; specificity: number } | { matched: false } {
+  const w = rule.when;
+  if (!w) return { matched: true, specificity: 0 };
+
+  let specificity = 0;
+
+  // Legacy appointments used OR semantics between `scope.sessions` and `scope.agents`.
+  if (rule.legacyAppointmentId !== undefined) {
+    const sessScore = w.sessions ? matchSessionPatterns(w.sessions, sample.sessionKey) : 0;
+    const agentScore = sample.agent !== undefined && w.agents?.includes(sample.agent) ? 1_000 : 0;
+    if (sessScore === 0 && agentScore === 0) return { matched: false };
+    specificity = Math.max(sessScore, agentScore);
+  } else {
+    if (w.sessions !== undefined) {
+      const sessScore = matchSessionPatterns(w.sessions, sample.sessionKey);
+      if (sessScore === 0) return { matched: false };
+      specificity = Math.max(specificity, sessScore);
+    }
+    if (w.bindings !== undefined) {
+      if (!sample.bindingId || !w.bindings.includes(sample.bindingId)) return { matched: false };
+      specificity = Math.max(specificity, 1_500);
+    }
+    if (w.agents !== undefined) {
+      if (!sample.agent || !w.agents.includes(sample.agent)) return { matched: false };
+      specificity = Math.max(specificity, 1_000);
+    }
+  }
+
+  const isRequest = REQUEST_EVENTS.has(sample.event);
+  if (isRequest) {
+    if (w.kinds !== undefined) {
+      if (sample.requestKind !== undefined) {
+        if (!w.kinds.includes(sample.requestKind)) return { matched: false };
+      } else if (sample.event === 'approval') {
+        if (!w.kinds.some((k) => APPROVAL_REQUEST_KINDS.has(k))) return { matched: false };
+      } else if (sample.event === 'question') {
+        if (!w.kinds.some((k) => QUESTION_REQUEST_KINDS.has(k))) return { matched: false };
+      } else {
+        // Generic `event: 'request'` without `requestKind` cannot satisfy a `when.kinds` filter.
+        return { matched: false };
+      }
+    }
+    if (effectiveRisk !== undefined) {
+      if (w.minRisk !== undefined && riskRank(effectiveRisk) < riskRank(w.minRisk)) return { matched: false };
+      if (w.maxRisk !== undefined && riskRank(effectiveRisk) > riskRank(w.maxRisk)) return { matched: false };
+    }
+  }
+
+  // `when.minDurationMs` filters `finished` events only (never blocks sibling events like `failed`/`letter`).
+  if (sample.event === 'finished' && w.minDurationMs !== undefined) {
+    if (sample.durationMs === undefined || sample.durationMs < w.minDurationMs) return { matched: false };
+  }
+
+  return { matched: true, specificity };
+}
+
+/** Stable deduplication key for a channel destination `(channel, account, conversationId, threadId)`. */
+export function channelDestinationKey(target: Extract<IoRuleTarget, { kind: 'channel' }>): string {
+  return `${target.channel}\x00${target.account ?? 'default'}\x00${target.conversationId ?? ''}\x00${target.threadId ?? ''}`;
+}
+
+function emptyPlan(ownerEligible: boolean): IoRuleExecutionPlan {
+  return {
+    ownerEligible,
+    inbox: false,
+    agentAnswerSteps: [],
+    agentObserveSteps: [],
+    channelSteps: [],
+    steps: [],
+    skipped: [],
+    allowsHeadlessUpgrade: false,
+  };
+}
+
+/**
+ * Pure deterministic event planner (`docs/design/io-rules/README.md` §1.3).
+ * Used identically at runtime by `IoRuleEngine` and for dry-run simulation by `rules.test`.
+ */
+export function planIoEvent(
+  rules: readonly LegacyLoweredIoRule[],
+  sample: IoRuleTestSample,
+  runtimeChecks: IoRuleRuntimeChecks = {},
+): IoRuleTestResult {
+  const notes: string[] = [];
+  const isRequest = REQUEST_EVENTS.has(sample.event);
+
+  // 1. Owner-eligibility gate (`ID-10`)
+  let ownerEligible: boolean;
+  if (sample.isOwner === false) {
+    ownerEligible = false;
+    notes.push('owner-eligibility gate: non-owner event does not match owner IO rules (ID-10)');
+    return { matched: [], plan: emptyPlan(false), notes };
+  }
+  if (sample.isOwner === undefined) {
+    ownerEligible = true;
+    notes.push('isOwner omitted; assumed true for dry-run simulation');
+  } else {
+    ownerEligible = true;
+  }
+
+  // 2. Synthesize optional live host-binding legacy rules without mutating caller's array,
+  //    suppressing any shadowed static `legacy:binding:<norm>:requests` rule sharing the same `Binding.id`
+  //    (matching `resolveRequestWaitPolicy` in `gateway.ts`, where host bindings never fall back to static).
+  let candidateRules: readonly LegacyLoweredIoRule[] = rules;
+  if (runtimeChecks.hostBindings && runtimeChecks.hostBindings.length > 0) {
+    const hostRawIds = new Set(runtimeChecks.hostBindings.map((b) => b.id));
+    const shadowedStaticRuleIds = new Set(runtimeChecks.hostBindings.map((b) => normalizeBindingRuleId('binding', b.id)));
+    const filteredRules = rules.filter((r) => {
+      if (r.source !== 'legacy' || !r.id.startsWith('legacy:binding:')) return true;
+      if (shadowedStaticRuleIds.has(r.id)) return false;
+      if (r.when?.bindings?.some((id) => hostRawIds.has(id))) return false;
+      return true;
+    });
+    const existingIds = new Set(filteredRules.map((r) => r.id));
+    const synthesized = lowerLegacyRules({}, runtimeChecks.hostBindings).filter((r) => !existingIds.has(r.id));
+    candidateRules = synthesized.length > 0 ? [...synthesized, ...filteredRules] : filteredRules;
+  }
+
+  // 3. Risk floor & request classification
+  const effectiveRequestKind = sample.requestKind;
+  if (sample.event === 'request' && effectiveRequestKind === undefined) {
+    notes.push('requestKind omitted for generic "request" event; pass requestKind (or use event "approval"/"question") to match kind-filtered rules and default_answer');
+  }
+  let effectiveRisk: RequestRiskLevel | undefined = sample.riskLevel;
+  if (sample.hasSecretQuestion === true || effectiveRequestKind === 'permissions') {
+    effectiveRisk = 'high';
+  }
+  const isHighRisk = effectiveRisk === 'high';
+  const isObservedScreenCard = sample.isObservedScreenCard === true;
+  const isAskingObserved = runtimeChecks.isAskingSessionObserved === true || isObservedScreenCard;
+
+  // 4. Filter active rules and match conditions
+  const matchedEntries: Array<{ rule: LegacyLoweredIoRule; specificity: number; index: number }> = [];
+  for (let i = 0; i < candidateRules.length; i++) {
+    const rule = candidateRules[i]!;
+    if (!rule.enabled) continue;
+    if (rule.revokedAt !== undefined) continue;
+    if (runtimeChecks.now !== undefined && rule.expiresAt !== undefined && rule.expiresAt <= runtimeChecks.now) continue;
+    if (!eventMatchesRule(rule, sample, runtimeChecks.noticeCode)) continue;
+    const cond = matchCondition(rule, sample, effectiveRisk);
+    if (!cond.matched) continue;
+    matchedEntries.push({ rule, specificity: cond.specificity, index: i });
+  }
+
+  // 5. Sort matched rules in §1.3 deterministic precedence order
+  matchedEntries.sort((a, b) => {
+    if (a.rule.priority !== b.rule.priority) return b.rule.priority - a.rule.priority;
+    if (a.specificity !== b.specificity) return b.specificity - a.specificity;
+    const tierDiff = SOURCE_TIER[b.rule.source] - SOURCE_TIER[a.rule.source];
+    if (tierDiff !== 0) return tierDiff;
+    if (a.rule.createdAt !== b.rule.createdAt) return a.rule.createdAt - b.rule.createdAt;
+    return a.index - b.index;
+  });
+
+  const skipped: IoRuleSkippedStep[] = [];
+  const skippedByRule = new Map<string, NonNullable<IoRuleTestMatch['skippedSteps']>>();
+  const recordSkip = (
+    ruleId: string,
+    stepIndex: number,
+    target: IoRuleTarget,
+    standing: IoRuleStanding | undefined,
+    code: string,
+    reason: string,
+  ): void => {
+    skipped.push({
+      ruleId,
+      stepIndex,
+      target,
+      ...(standing !== undefined ? { standing } : {}),
+      code,
+      reason,
+    });
+    let list = skippedByRule.get(ruleId);
+    if (!list) {
+      list = [];
+      skippedByRule.set(ruleId, list);
+    }
+    list.push({ stepIndex, targetKind: target.kind, code, reason });
+  };
+
+  // 6. Single-valued lifecycle steps (`expire`, `default_answer`) & merged legacy `remindAfterMs`
+  let winningExpire: IoRulePlannedStep | undefined;
+  let winningDefaultAnswer: IoRulePlannedStep | undefined;
+  let effectiveLegacyRemindAfterMs: readonly number[] | undefined;
+
+  if (isRequest) {
+    for (const { rule } of matchedEntries) {
+      if (effectiveLegacyRemindAfterMs === undefined && rule.legacyRemindAfterMs !== undefined) {
+        effectiveLegacyRemindAfterMs = rule.legacyRemindAfterMs;
+      }
+      for (let idx = 0; idx < rule.steps.length; idx++) {
+        const step = rule.steps[idx]!;
+        const afterMs = parseRuleDuration(step.after ?? 0) ?? 0;
+
+        if (step.target.kind === 'expire') {
+          if (isObservedScreenCard) {
+            recordSkip(rule.id, idx, step.target, undefined, 'observed_screen_card', 'observed screen cards never arm expire');
+            continue;
+          }
+          if (!winningExpire) {
+            winningExpire = {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: idx,
+              stepKey: `expire:${rule.id}:${idx}`,
+              afterMs,
+              target: step.target,
+            };
+          } else if (winningExpire.ruleId === rule.id) {
+            recordSkip(
+              rule.id,
+              idx,
+              step.target,
+              undefined,
+              'duplicate_lifecycle_step',
+              `rule ${rule.id} already declared an expire step at index ${winningExpire.stepIndex}`,
+            );
+          }
+        } else if (step.target.kind === 'default_answer') {
+          if (isObservedScreenCard) {
+            recordSkip(rule.id, idx, step.target, undefined, 'observed_screen_card', 'observed screen cards never arm default_answer');
+            continue;
+          }
+          if (isHighRisk) {
+            recordSkip(rule.id, idx, step.target, undefined, 'high_risk_human_only', 'high-risk requests cannot assume defaults (RQ-6)');
+            continue;
+          }
+          const isQuestion =
+            effectiveRequestKind !== undefined ? effectiveRequestKind === 'question' : sample.event === 'question';
+          if (!isQuestion) {
+            recordSkip(rule.id, idx, step.target, undefined, 'not_question_request', 'default_answer applies only to question requests');
+            continue;
+          }
+          if (sample.hasDeclaredDefaults === false) {
+            recordSkip(rule.id, idx, step.target, undefined, 'no_declared_defaults', 'request has no valid declared defaults');
+            continue;
+          }
+          if (!winningDefaultAnswer) {
+            winningDefaultAnswer = {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: idx,
+              stepKey: `default_answer:${rule.id}:${idx}`,
+              afterMs,
+              target: step.target,
+            };
+          } else if (winningDefaultAnswer.ruleId === rule.id) {
+            recordSkip(
+              rule.id,
+              idx,
+              step.target,
+              undefined,
+              'duplicate_lifecycle_step',
+              `rule ${rule.id} already declared a default_answer step at index ${winningDefaultAnswer.stepIndex}`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const effectiveRemindAfterMs = effectiveLegacyRemindAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.remindAfterMs;
+
+  let effectiveExpireMs: number | undefined = winningExpire?.afterMs;
+  if (runtimeChecks.effectiveExpireCapMs !== undefined) {
+    effectiveExpireMs =
+      effectiveExpireMs !== undefined
+        ? Math.min(effectiveExpireMs, runtimeChecks.effectiveExpireCapMs)
+        : runtimeChecks.effectiveExpireCapMs;
+    if (winningExpire && winningExpire.afterMs > effectiveExpireMs) {
+      winningExpire = { ...winningExpire, afterMs: effectiveExpireMs };
+    }
+  }
+
+  if (winningDefaultAnswer && effectiveExpireMs !== undefined && winningDefaultAnswer.afterMs >= effectiveExpireMs) {
+    recordSkip(
+      winningDefaultAnswer.ruleId,
+      winningDefaultAnswer.stepIndex,
+      winningDefaultAnswer.target,
+      undefined,
+      'after_expire',
+      `default_answer (${winningDefaultAnswer.afterMs}ms) is at or after effective expire (${effectiveExpireMs}ms)`,
+    );
+    winningDefaultAnswer = undefined;
+  }
+
+  // 7. Agent `answer` candidate selection (§1.3)
+  const rawMaxDepth = runtimeChecks.maxDelegationDepth;
+  const maxDepth =
+    rawMaxDepth !== undefined && Number.isInteger(rawMaxDepth) && rawMaxDepth >= 1 && rawMaxDepth <= 6
+      ? rawMaxDepth
+      : DEFAULT_MAX_DELEGATION_DEPTH;
+  const effectiveChain = sample.sessionKey ? [...(sample.delegationChain ?? []), sample.sessionKey] : [...(sample.delegationChain ?? [])];
+  const depthExceeded = effectiveChain.length >= maxDepth;
+
+  let winningAgentAnswerRuleId: string | undefined;
+  const agentAnswerSteps: IoRulePlannedStep[] = [];
+  let escalationNotice: IoRuleExecutionPlan['escalationNotice'];
+
+  if (isRequest) {
+    for (const { rule } of matchedEntries) {
+      const allowedKinds = effectiveAgentKindsForRule(rule);
+      const effectiveRuleMaxRisk: 'low' | 'medium' = rule.when?.maxRisk === 'medium' ? 'medium' : 'low';
+
+      for (let idx = 0; idx < rule.steps.length; idx++) {
+        const step = rule.steps[idx]!;
+        if (step.target.kind !== 'agent' || step.standing !== 'answer') continue;
+
+        if (winningAgentAnswerRuleId !== undefined && winningAgentAnswerRuleId !== rule.id) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'answer',
+            'shadowed_by_higher_rule',
+            `higher-precedence rule ${winningAgentAnswerRuleId} already selected for agent answer`,
+          );
+          continue;
+        }
+        if (isObservedScreenCard || isAskingObserved) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'observed_screen_card', 'observed terminal requests are human-only');
+          continue;
+        }
+        if (sample.hasSecretQuestion === true) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'secret question requests are human-only (RQ-6)');
+          continue;
+        }
+        if (effectiveRequestKind === 'permissions') {
+          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'permissions requests are human-only (RQ-6)');
+          continue;
+        }
+        if (isHighRisk) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'high-risk requests are human-only (RQ-6)');
+          continue;
+        }
+        if (effectiveRequestKind !== undefined && !allowedKinds.includes(effectiveRequestKind)) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'answer',
+            'kind_not_allowed',
+            `request kind ${effectiveRequestKind} is not allowed by rule ${rule.id}`,
+          );
+          continue;
+        }
+        if (effectiveRisk !== undefined && riskRank(effectiveRisk) > riskRank(effectiveRuleMaxRisk)) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'answer',
+            'risk_exceeds_max',
+            `risk ${effectiveRisk} exceeds rule maxRisk ${effectiveRuleMaxRisk}`,
+          );
+          continue;
+        }
+
+        const delegateKey = step.target.sessionKey;
+        if (sample.sessionKey && delegateKey === sample.sessionKey) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'self_target', 'agent cannot answer its own session request');
+          continue;
+        }
+        if (delegateKey.startsWith('run:')) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'delegate_ineligible', 'task run sessions cannot answer requests');
+          continue;
+        }
+        const delegateCheck = runtimeChecks.checkDelegateSession?.(delegateKey, 'answer');
+        if (delegateCheck) {
+          recordSkip(rule.id, idx, step.target, 'answer', delegateCheck.code, delegateCheck.reason);
+          continue;
+        }
+        if (effectiveChain.includes(delegateKey)) {
+          const detail = `delegation cycle detected (${[...effectiveChain, delegateKey].join(' -> ')})`;
+          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
+          escalationNotice ??= { code: 'delegation_cycle', detail };
+          continue;
+        }
+        if (sample.sessionKey && runtimeChecks.hasPendingAgentPath?.(delegateKey, sample.sessionKey)) {
+          const detail = `mutual delegation cycle detected between ${sample.sessionKey} and ${delegateKey}`;
+          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_cycle', detail);
+          escalationNotice ??= { code: 'delegation_cycle', detail };
+          continue;
+        }
+        if (depthExceeded) {
+          const detail = `delegation chain depth ${effectiveChain.length} reached limit ${maxDepth}`;
+          recordSkip(rule.id, idx, step.target, 'answer', 'delegation_depth_exceeded', detail);
+          escalationNotice ??= { code: 'delegation_depth_exceeded', detail };
+          continue;
+        }
+
+        winningAgentAnswerRuleId = rule.id;
+        const timeoutMs = parseRuleDuration(step.timeout ?? DEFAULT_AGENT_TIMEOUT_MS) ?? DEFAULT_AGENT_TIMEOUT_MS;
+        agentAnswerSteps.push({
+          ruleId: rule.id,
+          ruleSource: rule.source,
+          stepIndex: idx,
+          stepKey: `agent:${rule.id}:${idx}`,
+          afterMs: 0,
+          target: step.target,
+          standing: 'answer',
+          timeoutMs,
+        });
+      }
+    }
+  }
+  if (agentAnswerSteps.length > 0) {
+    escalationNotice = undefined;
+  }
+
+  // 8. Inbox, channel, and agent `observe` steps across all matched rules
+  let hasInbox = false;
+  let hasExplicitOperatorInboxAnswer = false;
+  const inboxByAfter = new Map<number, IoRulePlannedStep>();
+  const channelByDestAndTime = new Map<string, IoRulePlannedStep>();
+  const agentObserveBySession = new Map<string, IoRulePlannedStep>();
+
+  for (const { rule } of matchedEntries) {
+    // Special dynamic expansion for legacy-lowered `feed.routes[]`
+    if (rule.legacyRouteId !== undefined && rule.legacyFeedChannelTarget !== undefined) {
+      const target = rule.legacyFeedChannelTarget;
+      const push = rule.legacyFeedPush ?? 'immediate';
+
+      if (!isRequest) {
+        const dedupKey = `${channelDestinationKey(target)}\x000`;
+        if (!channelByDestAndTime.has(dedupKey)) {
+          channelByDestAndTime.set(dedupKey, {
+            ruleId: rule.id,
+            ruleSource: rule.source,
+            stepIndex: 0,
+            stepKey: 'notice:0',
+            afterMs: 0,
+            target,
+            standing: 'observe',
+            legacyRouteId: rule.legacyRouteId,
+          });
+        } else {
+          recordSkip(rule.id, 0, target, 'observe', 'duplicate_channel_step', 'duplicate channel destination at 0ms');
+        }
+        continue;
+      }
+
+      if (push === 'immediate') {
+        if (effectiveExpireMs !== undefined && 0 >= effectiveExpireMs) {
+          recordSkip(rule.id, 0, target, 'answer', 'after_expire', 'channel step at 0ms is at or after effective expire');
+        } else {
+          const dedupKey = `${channelDestinationKey(target)}\x000`;
+          if (!channelByDestAndTime.has(dedupKey)) {
+            channelByDestAndTime.set(dedupKey, {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: 0,
+              stepKey: 'initial',
+              afterMs: 0,
+              target,
+              standing: 'answer',
+              legacyRouteId: rule.legacyRouteId,
+            });
+          } else {
+            recordSkip(rule.id, 0, target, 'answer', 'duplicate_channel_step', 'duplicate channel destination at 0ms');
+          }
+        }
+      }
+
+      const baseStepIdx = push === 'immediate' ? 1 : 0;
+      for (let k = 0; k < effectiveRemindAfterMs.length; k++) {
+        const delayMs = effectiveRemindAfterMs[k]!;
+        const remIdx = k + 1;
+        const stepIdx = baseStepIdx + k;
+        if (effectiveExpireMs !== undefined && delayMs >= effectiveExpireMs) {
+          recordSkip(
+            rule.id,
+            stepIdx,
+            target,
+            'answer',
+            'after_expire',
+            `legacy reminder #${remIdx} (${delayMs}ms) is at or after effective expire (${effectiveExpireMs}ms)`,
+          );
+          continue;
+        }
+        const dedupKey = `${channelDestinationKey(target)}\x00${delayMs}`;
+        if (!channelByDestAndTime.has(dedupKey)) {
+          channelByDestAndTime.set(dedupKey, {
+            ruleId: rule.id,
+            ruleSource: rule.source,
+            stepIndex: stepIdx,
+            stepKey: `rem:${remIdx}`,
+            afterMs: delayMs,
+            target,
+            standing: 'answer',
+            legacyRouteId: rule.legacyRouteId,
+            legacyReminderIndex: remIdx,
+            legacyForceReminderStage: true,
+          });
+        } else {
+          recordSkip(
+            rule.id,
+            stepIdx,
+            target,
+            'answer',
+            'duplicate_channel_step',
+            `duplicate channel destination at ${delayMs}ms`,
+          );
+        }
+      }
+      continue;
+    }
+
+    // Standard (native, default, and non-feed legacy) steps
+    for (let idx = 0; idx < rule.steps.length; idx++) {
+      const step = rule.steps[idx]!;
+      const afterMs = parseRuleDuration(step.after ?? 0) ?? 0;
+
+      if (step.target.kind === 'inbox') {
+        const standing: IoRuleStanding = isRequest ? (step.standing ?? 'answer') : 'observe';
+        if (!isRequest && afterMs > 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
+          continue;
+        }
+        if (isRequest && effectiveExpireMs !== undefined && afterMs >= effectiveExpireMs) {
+          recordSkip(rule.id, idx, step.target, standing, 'after_expire', `inbox step (${afterMs}ms) is at or after effective expire`);
+          continue;
+        }
+        hasInbox = true;
+        if (isRequest && standing === 'answer' && (rule.source === 'config' || rule.source === 'runtime')) {
+          hasExplicitOperatorInboxAnswer = true;
+        }
+        if (!inboxByAfter.has(afterMs)) {
+          inboxByAfter.set(afterMs, {
+            ruleId: rule.id,
+            ruleSource: rule.source,
+            stepIndex: idx,
+            stepKey: `inbox:${afterMs}`,
+            afterMs,
+            target: step.target,
+            standing,
+          });
+        }
+        continue;
+      }
+
+      if (step.target.kind === 'channel') {
+        const standing: IoRuleStanding = isRequest ? (step.standing ?? 'answer') : 'observe';
+        if (!isRequest && afterMs > 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
+          continue;
+        }
+        if (isRequest && effectiveExpireMs !== undefined && afterMs >= effectiveExpireMs) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            standing,
+            'after_expire',
+            `channel step (${afterMs}ms) is at or after effective expire (${effectiveExpireMs}ms)`,
+          );
+          continue;
+        }
+        const dedupKey = `${channelDestinationKey(step.target)}\x00${afterMs}`;
+        if (!channelByDestAndTime.has(dedupKey)) {
+          channelByDestAndTime.set(dedupKey, {
+            ruleId: rule.id,
+            ruleSource: rule.source,
+            stepIndex: idx,
+            stepKey: isRequest ? (afterMs === 0 ? 'initial' : `step:${rule.id}:${idx}`) : `notice:${rule.id}:${idx}`,
+            afterMs,
+            target: step.target,
+            standing,
+          });
+        } else {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            standing,
+            'duplicate_channel_step',
+            `duplicate channel destination at ${afterMs}ms`,
+          );
+        }
+        continue;
+      }
+
+      if (step.target.kind === 'agent' && step.standing === 'observe') {
+        if (!isRequest && afterMs > 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
+          continue;
+        }
+        if (isRequest && effectiveExpireMs !== undefined && afterMs >= effectiveExpireMs) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'observe',
+            'after_expire',
+            `agent observe step (${afterMs}ms) is at or after effective expire (${effectiveExpireMs}ms)`,
+          );
+          continue;
+        }
+        const delegateCheck = runtimeChecks.checkDelegateSession?.(step.target.sessionKey, 'observe');
+        if (delegateCheck) {
+          recordSkip(rule.id, idx, step.target, 'observe', delegateCheck.code, delegateCheck.reason);
+          continue;
+        }
+        if (!agentObserveBySession.has(step.target.sessionKey)) {
+          agentObserveBySession.set(step.target.sessionKey, {
+            ruleId: rule.id,
+            ruleSource: rule.source,
+            stepIndex: idx,
+            stepKey: `observe:${step.target.sessionKey}`,
+            afterMs,
+            target: step.target,
+            standing: 'observe',
+          });
+        } else {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'observe',
+            'duplicate_agent_observe',
+            `agent session ${step.target.sessionKey} already observing this event`,
+          );
+        }
+      }
+    }
+  }
+
+  const inboxSteps = [...inboxByAfter.values()].sort((a, b) => a.afterMs - b.afterMs);
+  const channelSteps = [...channelByDestAndTime.values()].sort((a, b) => a.afterMs - b.afterMs);
+  const agentObserveSteps = [...agentObserveBySession.values()].sort((a, b) => a.afterMs - b.afterMs);
+
+  // 9. Headless black-hole guard (§1.3: built-in `default` rules NEVER trigger headless upgrades)
+  let allowsHeadlessUpgrade = false;
+  if (isRequest && ownerEligible) {
+    const hasReachableChannelAnswer = channelSteps.some(
+      (s) =>
+        s.ruleSource !== 'default' &&
+        s.standing === 'answer' &&
+        s.target.kind === 'channel' &&
+        (runtimeChecks.isChannelReachable ? runtimeChecks.isChannelReachable(s.target) : true),
+    );
+    const hasEligibleAgentAnswer = agentAnswerSteps.some((s) => s.ruleSource !== 'default');
+    allowsHeadlessUpgrade = hasReachableChannelAnswer || hasEligibleAgentAnswer || hasExplicitOperatorInboxAnswer;
+  }
+
+  // 10. Assemble ordered timeline (`agentAnswerSteps` first, then phase-2 steps sorted by `afterMs`)
+  const phase2: IoRulePlannedStep[] = [
+    ...inboxSteps,
+    ...channelSteps,
+    ...agentObserveSteps,
+    ...(winningDefaultAnswer ? [winningDefaultAnswer] : []),
+    ...(winningExpire ? [winningExpire] : []),
+  ].sort((a, b) => a.afterMs - b.afterMs);
+
+  const steps: IoRulePlannedStep[] = [...agentAnswerSteps, ...phase2];
+
+  const matched: IoRuleTestMatch[] = matchedEntries.map(({ rule, specificity }) => {
+    const ruleSkips = skippedByRule.get(rule.id);
+    return {
+      ruleId: rule.id,
+      ...(rule.label !== undefined ? { label: rule.label } : {}),
+      source: rule.source,
+      priority: rule.priority,
+      specificity,
+      ...(ruleSkips && ruleSkips.length > 0 ? { skippedSteps: ruleSkips } : {}),
+    };
+  });
+
+  const plan: IoRuleExecutionPlan = {
+    ownerEligible,
+    inbox: hasInbox,
+    agentAnswerSteps,
+    agentObserveSteps,
+    channelSteps,
+    ...(winningDefaultAnswer ? { defaultAnswer: winningDefaultAnswer } : {}),
+    ...(winningExpire ? { expire: winningExpire } : {}),
+    steps,
+    skipped,
+    ...(escalationNotice ? { escalationNotice } : {}),
+    allowsHeadlessUpgrade,
+  };
+
+  return {
+    matched,
+    plan,
+    ...(notes.length > 0 ? { notes } : {}),
+  };
+}

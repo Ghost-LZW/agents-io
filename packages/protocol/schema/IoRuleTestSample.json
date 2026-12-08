@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleTestSample",
+  "additionalProperties": false,
+  "type": "object",
+  "required": [
+    "event"
+  ],
+  "properties": {
+    "event": {
+      "anyOf": [
+        {
+          "const": "request",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "type": "string"
+        },
+        {
+          "const": "letter",
+          "type": "string"
+        },
+        {
+          "const": "stalled",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "type": "string"
+        }
+      ]
+    },
+    "sessionKey": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "agent": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "bindingId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "requestKind": {
+      "anyOf": [
+        {
+          "const": "tool_approval",
+          "type": "string"
+        },
+        {
+          "const": "file_change",
+          "type": "string"
+        },
+        {
+          "const": "permissions",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "type": "string"
+        },
+        {
+          "const": "elicitation",
+          "type": "string"
+        }
+      ]
+    },
+    "riskLevel": {
+      "anyOf": [
+        {
+          "const": "low",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "type": "string"
+        }
+      ]
+    },
+    "hasSecretQuestion": {
+      "type": "boolean"
+    },
+    "isObservedScreenCard": {
+      "type": "boolean"
+    },
+    "hasDeclaredDefaults": {
+      "type": "boolean"
+    },
+    "durationMs": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "delegationChain": {
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "isOwner": {
+      "type": "boolean"
+    },
+    "principals": {
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    }
+  }
+}

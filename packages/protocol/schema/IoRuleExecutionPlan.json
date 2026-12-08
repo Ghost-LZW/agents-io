@@ -1,0 +1,1214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleExecutionPlan",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "ownerEligible",
+    "inbox",
+    "agentAnswerSteps",
+    "agentObserveSteps",
+    "channelSteps",
+    "steps",
+    "skipped",
+    "allowsHeadlessUpgrade"
+  ],
+  "properties": {
+    "ownerEligible": {
+      "type": "boolean"
+    },
+    "inbox": {
+      "type": "boolean"
+    },
+    "agentAnswerSteps": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ruleId",
+          "ruleSource",
+          "stepIndex",
+          "stepKey",
+          "afterMs",
+          "target"
+        ],
+        "properties": {
+          "ruleId": {
+            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "type": "string"
+          },
+          "ruleSource": {
+            "anyOf": [
+              {
+                "const": "runtime",
+                "type": "string"
+              },
+              {
+                "const": "config",
+                "type": "string"
+              },
+              {
+                "const": "legacy",
+                "type": "string"
+              },
+              {
+                "const": "default",
+                "type": "string"
+              }
+            ]
+          },
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stepKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "afterMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "timeoutMs": {
+            "minimum": 5000,
+            "maximum": 900000,
+            "type": "integer"
+          },
+          "legacyRouteId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "legacyReminderIndex": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "legacyForceReminderStage": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "agentObserveSteps": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ruleId",
+          "ruleSource",
+          "stepIndex",
+          "stepKey",
+          "afterMs",
+          "target"
+        ],
+        "properties": {
+          "ruleId": {
+            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "type": "string"
+          },
+          "ruleSource": {
+            "anyOf": [
+              {
+                "const": "runtime",
+                "type": "string"
+              },
+              {
+                "const": "config",
+                "type": "string"
+              },
+              {
+                "const": "legacy",
+                "type": "string"
+              },
+              {
+                "const": "default",
+                "type": "string"
+              }
+            ]
+          },
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stepKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "afterMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "timeoutMs": {
+            "minimum": 5000,
+            "maximum": 900000,
+            "type": "integer"
+          },
+          "legacyRouteId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "legacyReminderIndex": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "legacyForceReminderStage": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "channelSteps": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ruleId",
+          "ruleSource",
+          "stepIndex",
+          "stepKey",
+          "afterMs",
+          "target"
+        ],
+        "properties": {
+          "ruleId": {
+            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "type": "string"
+          },
+          "ruleSource": {
+            "anyOf": [
+              {
+                "const": "runtime",
+                "type": "string"
+              },
+              {
+                "const": "config",
+                "type": "string"
+              },
+              {
+                "const": "legacy",
+                "type": "string"
+              },
+              {
+                "const": "default",
+                "type": "string"
+              }
+            ]
+          },
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stepKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "afterMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "timeoutMs": {
+            "minimum": 5000,
+            "maximum": 900000,
+            "type": "integer"
+          },
+          "legacyRouteId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "legacyReminderIndex": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "legacyForceReminderStage": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "defaultAnswer": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "ruleId",
+        "ruleSource",
+        "stepIndex",
+        "stepKey",
+        "afterMs",
+        "target"
+      ],
+      "properties": {
+        "ruleId": {
+          "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+          "type": "string"
+        },
+        "ruleSource": {
+          "anyOf": [
+            {
+              "const": "runtime",
+              "type": "string"
+            },
+            {
+              "const": "config",
+              "type": "string"
+            },
+            {
+              "const": "legacy",
+              "type": "string"
+            },
+            {
+              "const": "default",
+              "type": "string"
+            }
+          ]
+        },
+        "stepIndex": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stepKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "afterMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "inbox",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind",
+                "channel"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "channel",
+                  "type": "string"
+                },
+                "channel": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "account": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "conversationId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "threadId": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind",
+                "sessionKey"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "agent",
+                  "type": "string"
+                },
+                "sessionKey": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "default_answer",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "expire",
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "standing": {
+          "anyOf": [
+            {
+              "const": "observe",
+              "type": "string"
+            },
+            {
+              "const": "answer",
+              "type": "string"
+            }
+          ]
+        },
+        "timeoutMs": {
+          "minimum": 5000,
+          "maximum": 900000,
+          "type": "integer"
+        },
+        "legacyRouteId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "legacyReminderIndex": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "legacyForceReminderStage": {
+          "type": "boolean"
+        }
+      }
+    },
+    "expire": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "ruleId",
+        "ruleSource",
+        "stepIndex",
+        "stepKey",
+        "afterMs",
+        "target"
+      ],
+      "properties": {
+        "ruleId": {
+          "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+          "type": "string"
+        },
+        "ruleSource": {
+          "anyOf": [
+            {
+              "const": "runtime",
+              "type": "string"
+            },
+            {
+              "const": "config",
+              "type": "string"
+            },
+            {
+              "const": "legacy",
+              "type": "string"
+            },
+            {
+              "const": "default",
+              "type": "string"
+            }
+          ]
+        },
+        "stepIndex": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stepKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "afterMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "inbox",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind",
+                "channel"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "channel",
+                  "type": "string"
+                },
+                "channel": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "account": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "conversationId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "threadId": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind",
+                "sessionKey"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "agent",
+                  "type": "string"
+                },
+                "sessionKey": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "default_answer",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "expire",
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "standing": {
+          "anyOf": [
+            {
+              "const": "observe",
+              "type": "string"
+            },
+            {
+              "const": "answer",
+              "type": "string"
+            }
+          ]
+        },
+        "timeoutMs": {
+          "minimum": 5000,
+          "maximum": 900000,
+          "type": "integer"
+        },
+        "legacyRouteId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "legacyReminderIndex": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "legacyForceReminderStage": {
+          "type": "boolean"
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ruleId",
+          "ruleSource",
+          "stepIndex",
+          "stepKey",
+          "afterMs",
+          "target"
+        ],
+        "properties": {
+          "ruleId": {
+            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "type": "string"
+          },
+          "ruleSource": {
+            "anyOf": [
+              {
+                "const": "runtime",
+                "type": "string"
+              },
+              {
+                "const": "config",
+                "type": "string"
+              },
+              {
+                "const": "legacy",
+                "type": "string"
+              },
+              {
+                "const": "default",
+                "type": "string"
+              }
+            ]
+          },
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stepKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "afterMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "timeoutMs": {
+            "minimum": 5000,
+            "maximum": 900000,
+            "type": "integer"
+          },
+          "legacyRouteId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "legacyReminderIndex": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "legacyForceReminderStage": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ruleId",
+          "stepIndex",
+          "target",
+          "code",
+          "reason"
+        ],
+        "properties": {
+          "ruleId": {
+            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "type": "string"
+          },
+          "stepIndex": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "channel"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "channel",
+                    "type": "string"
+                  },
+                  "channel": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "account": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "sessionKey": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "default_answer",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "expire",
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "const": "observe",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              }
+            ]
+          },
+          "code": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          }
+        }
+      }
+    },
+    "escalationNotice": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "code",
+        "detail"
+      ],
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "const": "delegation_cycle",
+              "type": "string"
+            },
+            {
+              "const": "delegation_depth_exceeded",
+              "type": "string"
+            }
+          ]
+        },
+        "detail": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    "allowsHeadlessUpgrade": {
+      "type": "boolean"
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoRuleCondition",
+  "additionalProperties": false,
+  "type": "object",
+  "properties": {
+    "sessions": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "agents": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "bindings": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "kinds": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "tool_approval",
+            "type": "string"
+          },
+          {
+            "const": "file_change",
+            "type": "string"
+          },
+          {
+            "const": "permissions",
+            "type": "string"
+          },
+          {
+            "const": "question",
+            "type": "string"
+          },
+          {
+            "const": "elicitation",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "minRisk": {
+      "anyOf": [
+        {
+          "const": "low",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "type": "string"
+        }
+      ]
+    },
+    "maxRisk": {
+      "anyOf": [
+        {
+          "const": "low",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "type": "string"
+        }
+      ]
+    },
+    "minDurationMs": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  }
+}

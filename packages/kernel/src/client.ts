@@ -47,6 +47,13 @@ import {
   type RequestOverturnArgs,
   type RequestOverturnResult,
   type RequestsListAnswer,
+  type IoRuleDraft,
+  type IoRuleTestSample,
+  type RulesAddResult,
+  type RulesListArgs,
+  type RulesListResult,
+  type RulesRemoveResult,
+  type RulesTestResult,
   type SessionGitStatusAnswer,
   type SessionGitStatusQuery,
   type SessionGitDiffAnswer,
@@ -733,6 +740,37 @@ export class LocalClient {
     const r = await this.request({ type: 'request.appointed.reply', ...args });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as AppointedReplyResult;
+  }
+
+  /** List active (or all) IO rules (`rules.list`, feature `io.rules`). */
+  async rulesList(opts: RulesListArgs = {}): Promise<RulesListResult> {
+    const r = await this.request({
+      type: 'rules.list',
+      ...(opts.includeAll === true ? { includeAll: true } : {}),
+    });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RulesListResult;
+  }
+
+  /** Add a runtime IO rule (`rules.add`, feature `io.rules`). */
+  async rulesAdd(rule: IoRuleDraft): Promise<RulesAddResult> {
+    const r = await this.request({ type: 'rules.add', rule });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RulesAddResult;
+  }
+
+  /** Revoke/remove an IO rule (`rules.remove`, feature `io.rules`). */
+  async rulesRemove(ruleId: string): Promise<RulesRemoveResult> {
+    const r = await this.request({ type: 'rules.remove', ruleId });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RulesRemoveResult;
+  }
+
+  /** Read-only dry-run simulation against active IO rules (`rules.test`, feature `io.rules`). */
+  async rulesTest(sample: IoRuleTestSample): Promise<RulesTestResult> {
+    const r = await this.request({ type: 'rules.test', sample });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RulesTestResult;
   }
 
   /** Durable feed channel delivery receipts (`deliveries.list`, feature `feed.deliveries`, FD-2). */

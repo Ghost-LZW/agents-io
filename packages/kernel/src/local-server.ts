@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -97,6 +97,14 @@ export interface LocalHost {
   requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Outcome;
   /** Feature `requests.appointed` (RQ-8): overturn an appointed-agent decision (owner/host only). */
   requestsOverturn?(origin: Origin, args: RequestOverturnArgs): Promise<Outcome>;
+  /** Feature `io.rules`: list IO rules (owner/host only). */
+  rulesList?(origin: Origin, opts?: RulesListArgs): Outcome;
+  /** Feature `io.rules`: add a runtime IO rule (owner/host only). */
+  rulesAdd?(origin: Origin, rule: IoRuleDraft): Outcome;
+  /** Feature `io.rules`: remove/revoke an IO rule (owner/host only). */
+  rulesRemove?(origin: Origin, ruleId: string): Outcome;
+  /** Feature `io.rules`: read-only dry-run simulation against active IO rules (owner/host only). */
+  rulesTest?(origin: Origin, sample: IoRuleTestSample): Outcome;
   /** Feature `session.git` (SI-10): live working-tree git status. */
   sessionGitStatusQuery?(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.git` (SI-10): live uncommitted git diff for one file. */
@@ -1074,6 +1082,38 @@ export class FrameConn implements Peer {
         code: 'forbidden',
         message: 'request.appointed.reply requires a session-token connection for the appointed delegate session',
       });
+    }
+    if (f.type === 'rules.list') {
+      if (!this.host.rulesList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.list is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.rulesList(this.origin(''), f.includeAll === true ? { includeAll: true } : undefined));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'rules.add') {
+      if (!this.host.rulesAdd) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.add is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.rulesAdd(this.origin(''), f.rule));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'rules.remove') {
+      if (!this.host.rulesRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.remove is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.rulesRemove(this.origin(''), f.ruleId));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'rules.test') {
+      if (!this.host.rulesTest) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.test is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.rulesTest(this.origin(''), f.sample));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
     }
     const cmd = f.command;
     try {

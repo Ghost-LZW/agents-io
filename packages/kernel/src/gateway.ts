@@ -63,6 +63,10 @@ import {
   type DispatchWaiter,
   type DeliveriesListQuery,
   type DispatchedAnswer,
+  type IoRuleDraft,
+  type IoRuleStanding,
+  type IoRuleTestSample,
+  type RulesListArgs,
   type DispatchedQuery,
   type FeedDelivery,
   type ExecObservedChild,
@@ -335,6 +339,8 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { RequestWaitStore } from './request-wait.js';
 import { AppointedAgentManager, type ExecutionInspection } from './appointed.js';
+import { IoRuleEngine, IoRuleStore } from './io-rules.js';
+import { lowerLegacyRules } from './io-rules-plan.js';
 import { DEFAULT_WAITS, KernelWaits, agentSessionOf } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
@@ -929,7 +935,11 @@ export class Gateway {
   readonly requestWait: RequestWaitStore;
   /** Appointed-agent delegation manager (`RQ-8`, feature `requests.appointed`). */
   readonly appointed: AppointedAgentManager;
+  /** Unified IO rules store & dry-run simulator (feature `io.rules`). */
+  readonly ioRules: IoRuleStore;
+  readonly ioRuleEngine: IoRuleEngine;
   private readonly feedDeliverer: FeedDeliverer;
+  private readonly pendingTurnNoticeDuration = new Map<string, number>();
   /** Original `request.opened` seq per `(sessionKey, turnId, requestId)` so wait-state update events preserve `seq`. */
   private readonly openRequestSeq = new Map<string, number>();
   /** Subscribers for `KernelContext.requests.onChange` receiving `{ type: 'opened', updated: true, ... }` updates. */
@@ -1645,6 +1655,13 @@ export class Gateway {
       requestWait: this.requestWait,
       hasReminders: (sessionKey, req, ctx) => this.hasConfiguredReminders(sessionKey, req, ctx),
       onReminderCommitted: (ev) => this.emitRequestWaitUpdated(ev.sessionKey, ev.requestId, ev.openedAt, ev.turnId),
+      allowsHeadlessUpgrade: (req, ctx) => this.ioRuleEngine.allowsHeadlessUpgrade(req, ctx),
+      planNoticeSteps: (args) => this.ioRuleEngine.planNoticeSteps(args),
+      onRuleStepsCommitted: (info) => {
+        if (info.isTimedStep) {
+          this.emitRequestWaitUpdated(info.sessionKey, info.requestId, info.openedAt, info.turnId);
+        }
+      },
     });
     this.appointed = new AppointedAgentManager({
       db: this.records.db,
@@ -1695,16 +1712,71 @@ export class Gateway {
       },
       log: (level, msg, data) => this.log(level, msg, data),
     });
+    this.ioRules = new IoRuleStore({
+      db: this.records.db,
+      configRules: () => this.o.config.rules ?? [],
+      legacyRules: () => this.o.config.legacyRules ?? lowerLegacyRules(this.o.config),
+      turnNoticeAfterMs: () => this.turnNoticeThresholdMs(),
+      maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
+      hostBindings: () => this.router.hostTable()?.table.bindings ?? [],
+      validateDelegateSession: (key, standing) => this.validateRuleDelegateSession(key, standing),
+      checkDelegateSessionForPlan: (key, standing) => this.validateRuleDelegateSession(key, standing, { checkEnded: true }),
+      hasPendingAgentPath: (delegateKey, askingKey) => this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
+      isChannelReachable: (target) => {
+        const ch = this.channelFor({ channel: target.channel, account: target.account ?? 'default' });
+        if (!ch) return false;
+        if (target.conversationId !== undefined) return true;
+        const own = this.ownerRoute();
+        return own !== null && own.channel === target.channel && own.account === ch.account;
+      },
+      agentOfSession: (key) => this.agentOfSession(key),
+      bindingOfSession: (key) => this.latestBindingOfSession(key),
+      isObservedSession: (key) => this.isObservedSession(key),
+      isOwnerPrincipals: (principals) => {
+        const owners = new Set(this.ownerPrincipals());
+        return principals.some((p) => owners.has(p));
+      },
+      isSessionOwnerEligible: (key) => {
+        if (this.moduleSessionIsolated.get(key) === true) return false;
+        if (this.isSharedListenSession(key)) return false;
+        if (!this.sessionExists(key)) return undefined;
+        if (this.isObservedSession(key)) return true;
+        const owners = this.ownerPrincipals();
+        const holder = this.sessionHolder(key, owners);
+        if (holder !== undefined) return owners.includes(holder);
+        return undefined;
+      },
+    });
+    this.ioRuleEngine = new IoRuleEngine({
+      store: this.ioRules,
+      requestWait: this.requestWait,
+      feedDeliverer: this.feedDeliverer,
+      owners: () => this.ownerPrincipals(),
+      isOwnerObservedSession: (key) => this.isObservedSession(key) && !this.isSharedListenSession(key),
+      agentOfSession: (key) => this.agentOfSession(key),
+      bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
+      isChannelReachable: (target) => {
+        const ch = this.channelFor({ channel: target.channel, account: target.account ?? 'default' });
+        if (!ch) return false;
+        if (target.conversationId !== undefined) return true;
+        const own = this.ownerRoute();
+        return own !== null && own.channel === target.channel && own.account === ch.account;
+      },
+      turnNoticeAfterMs: () => this.turnNoticeThresholdMs(),
+      hostBindings: () => this.router.hostTable()?.table.bindings ?? [],
+      maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
+      checkDelegateSession: (key, standing) => this.validateRuleDelegateSession(key, standing, { checkEnded: true }),
+      hasPendingAgentPath: (delegateKey, askingKey) => this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
+    });
     this.hub.onEvent((e) => {
       if (e.visibility === 'internal' || !this.isOurSession(e.sessionKey)) return;
       if (e.body.t === 'request.opened') {
         const seqKey = `${e.sessionKey}\0${e.turnId ?? ''}\0${e.body.requestId}`;
         if (!this.openRequestSeq.has(seqKey)) this.openRequestSeq.set(seqKey, e.seq);
-        const snapMeta = this.hub.snapshot(e.sessionKey).pendingMeta?.[e.body.requestId];
-        this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, {
-          openedAt: snapMeta?.openedAt ?? e.ts,
-          ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
-        });
+        // Initial (`after: 0s`) and timed (`after > 0`) channel steps are delivered atomically via
+        // `Lane.arm()` -> `IoRuleEngine.fireSteps()` -> `FeedDeliverer.deliverRuleRequestSteps()`;
+        // do not call `feedDeliverer.onRequestOpened()` here to avoid double-delivery.
+        this.feedDeliverer.clearResolvedOutcome(e.sessionKey, e.body.requestId, e.turnId);
       } else if (e.body.t === 'request.resolved') {
         this.openRequestSeq.delete(`${e.sessionKey}\0${e.turnId ?? ''}\0${e.body.requestId}`);
         if (typeof e.body.by === 'object' && e.body.by.kind === 'agent' && e.body.decision !== null) {
@@ -1723,7 +1795,11 @@ export class Gateway {
         this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason, e.turnId);
       }
     });
-    this.onOwnerNotice(this.localOrigin(''), (notice) => this.feedDeliverer.onOwnerNotice(notice));
+    this.onOwnerNotice(this.localOrigin(''), (notice) => {
+      const durationMs = this.pendingTurnNoticeDuration.get(notice.eventId);
+      if (durationMs !== undefined) this.pendingTurnNoticeDuration.delete(notice.eventId);
+      this.feedDeliverer.onOwnerNotice(notice, durationMs !== undefined ? { durationMs } : undefined);
+    });
     // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
     this.hub.onEvent((e) => {
       const b = e.body;
@@ -2082,6 +2158,14 @@ export class Gateway {
         gw().appointmentsAdd(origin, draft) as Awaited<ReturnType<NonNullable<KernelBackend['appointmentsAdd']>>>,
       appointmentsRemove: async (origin, appointmentId) =>
         gw().appointmentsRemove(origin, appointmentId) as Awaited<ReturnType<NonNullable<KernelBackend['appointmentsRemove']>>>,
+      rulesList: async (origin, opts) =>
+        gw().rulesList(origin, opts) as Awaited<ReturnType<NonNullable<KernelBackend['rulesList']>>>,
+      rulesAdd: async (origin, draft) =>
+        gw().rulesAdd(origin, draft) as Awaited<ReturnType<NonNullable<KernelBackend['rulesAdd']>>>,
+      rulesRemove: async (origin, ruleId) =>
+        gw().rulesRemove(origin, ruleId) as Awaited<ReturnType<NonNullable<KernelBackend['rulesRemove']>>>,
+      rulesTest: async (origin, sample) =>
+        gw().rulesTest(origin, sample) as Awaited<ReturnType<NonNullable<KernelBackend['rulesTest']>>>,
       onRequestChange: (origin, fn) => gw().onRequestChange(origin, fn),
       onAttentionChange: (origin, fn) => gw().onAttentionChange(origin, fn),
       noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
@@ -2451,11 +2535,17 @@ export class Gateway {
       if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
       // Step 6: seed Hub.where from durable snapshots, adopt or settle running turns and open
       // requests (gated by adoptionBarrier), then restore queued inputs (RS-6, RS-7).
+      // Reconcile any prior in-flight `'sending'` feed receipts right after outbox recovery so
+      // confirmed hydrated requests can commit overdue IO rule steps atomically during adoption.
+      gw.feedDeliverer.markChannelsReady();
       gw.appointed.cleanupAfterRestart();
       gw.hub.rebuildIndex();
       await gw.adoptRunningTurns();
       // Step 7: reconcile feed deliveries.
       gw.feedDeliverer.start();
+      for (const dep of gw.o.config.legacyRuleDeprecations ?? []) {
+        gw.log('warn', `config: ${dep}`);
+      }
       // Step 8: recovery complete; release inbound traffic.
       gw.refusingInbound = false;
       // Step 9: local socket, console, modules, observed leftover cleanup, catalog & panes.
@@ -8803,12 +8893,17 @@ ${a.summary}` }],
       // timer/schedule id and reason (never duplicated with a generic `turn.failed` notice).
       return;
     }
+    let finishedPlan: { writeInbox: boolean; hasChannelDelivery: boolean } | undefined;
+    let finishedElapsed = 0;
     if (!failed) {
-      const thresholdMs = this.turnNoticeThresholdMs();
-      if (thresholdMs <= 0) return;
       const eventElapsed = Math.max(0, e.ts - live.startedAt);
       const wallElapsed = Math.max(0, Date.now() - live.wallAt);
-      if (eventElapsed < thresholdMs || wallElapsed < thresholdMs) return;
+      finishedElapsed = Math.min(eventElapsed, wallElapsed);
+      finishedPlan = this.ioRuleEngine.planFinishedTurn({
+        sessionKey: e.sessionKey,
+        durationMs: finishedElapsed,
+      });
+      if (!finishedPlan.writeInbox && !finishedPlan.hasChannelDelivery) return;
     }
     if (!this.isOurSession(e.sessionKey) || this.isSubagentSession(e.sessionKey)) return;
     const owners = new Set(this.ownerPrincipals());
@@ -8843,15 +8938,46 @@ ${a.summary}` }],
     const failSummary = failed ? (errCode ? `Turn failed (${errCode}).` : 'Turn failed.') : '';
     const parts = [failSummary, safeAnswer].filter(Boolean);
     const text = Gateway.truncateHeadUtf16(parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.'), 2000);
-    this.waits.addOwnerNotice(
-      `turn-notice:${e.sessionKey}:${b.turnId}`,
-      {
-        code: failed ? 'turn.failed' : 'turn.completed',
-        text,
-        target: e.sessionKey,
-      },
-      e.sessionKey,
-    );
+    const eventId = `turn-notice:${e.sessionKey}:${b.turnId}`;
+    if (!failed && finishedPlan && !finishedPlan.writeInbox) {
+      // Channel-only `finished` rule (no `inbox` step and `waits.turnNoticeAfterMs === 0`):
+      // dispatch directly to `FeedDeliverer` without writing an unsolicited `WaitNotice` to the inbox.
+      const synthetic: WaitNotice = {
+        seq: 0,
+        at: e.ts || Date.now(),
+        wait: null,
+        source: 'notice',
+        eventId,
+        event: 'notice',
+        child: e.sessionKey,
+        final: false,
+        read: false,
+        block: {
+          event: 'notice',
+          code: 'turn.completed',
+          text,
+          target: e.sessionKey,
+        },
+      };
+      this.feedDeliverer.onOwnerNotice(synthetic, { durationMs: finishedElapsed, syntheticNoInbox: true });
+      return;
+    }
+    if (!failed) {
+      this.pendingTurnNoticeDuration.set(eventId, finishedElapsed);
+    }
+    try {
+      this.waits.addOwnerNotice(
+        eventId,
+        {
+          code: failed ? 'turn.failed' : 'turn.completed',
+          text,
+          target: e.sessionKey,
+        },
+        e.sessionKey,
+      );
+    } finally {
+      this.pendingTurnNoticeDuration.delete(eventId);
+    }
   }
 
   /**
@@ -9066,6 +9192,86 @@ ${a.summary}` }],
     return this.appointed.overturn(args, origin);
   }
 
+  private validateRuleDelegateSession(
+    sessionKey: string,
+    standing: IoRuleStanding,
+    opts?: { checkEnded?: boolean },
+  ): { code: string; reason: string } | undefined {
+    const key = sessionKey.trim();
+    if (!key) return { code: 'delegate_ineligible', reason: 'target.sessionKey must be non-empty' };
+    if (standing === 'answer') {
+      if (key.startsWith('run:')) {
+        return { code: 'delegate_ineligible', reason: 'task run sessions ("run:*") cannot be granted answer standing' };
+      }
+      if (this.isObservedSession(key)) {
+        return { code: 'delegate_ineligible', reason: `observed terminal session ${key} cannot be granted answer standing` };
+      }
+      if (this.isSharedListenSession(key)) {
+        return { code: 'delegate_ineligible', reason: `shared or group conversation ${key} cannot be granted answer standing` };
+      }
+      if (this.moduleSessionIsolated.get(key) === true) {
+        return { code: 'delegate_ineligible', reason: `isolated module session ${key} cannot be granted answer standing` };
+      }
+    } else {
+      if (this.isSharedListenSession(key)) {
+        return { code: 'delegate_ineligible', reason: `shared or group conversation ${key} cannot be targeted by agent observe rule (RF-16)` };
+      }
+      if (this.moduleSessionIsolated.get(key) === true) {
+        return { code: 'delegate_ineligible', reason: `isolated module session ${key} cannot be targeted by agent observe rule (RF-16)` };
+      }
+    }
+    if (opts?.checkEnded && this.index.get(key)?.endedAt !== undefined) {
+      return { code: 'delegate_unavailable', reason: `delegate session ${key} has ended` };
+    }
+    return undefined;
+  }
+
+  private latestBindingOfSession(sessionKey: string): string | undefined {
+    const head = this.hub.log.head(sessionKey);
+    if (head <= 0) return undefined;
+    const from = Math.max(0, head - 50);
+    const events = this.hub.log.read(sessionKey, from);
+    for (let i = events.length - 1; i >= 0; i--) {
+      const b = events[i]!.body;
+      if (b.t === 'input.admitted') {
+        const ex = this.router.explain(b.inputId);
+        const matched = ex?.matched.find((m) => m.sessionKey === sessionKey) ?? ex?.matched[0];
+        if (matched) return matched.bindingId;
+      }
+    }
+    return undefined;
+  }
+
+  /** Feature `io.rules`: list IO rules (owner/host only). */
+  rulesList(origin: Origin, opts?: RulesListArgs): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'rules.list');
+    if (denied) return denied;
+    return { ok: true, value: { rules: this.ioRules.list(opts) } };
+  }
+
+  /** Feature `io.rules`: add a runtime IO rule (owner/host only). */
+  rulesAdd(origin: Origin, draft: IoRuleDraft): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'rules.add');
+    if (denied) return denied;
+    const createdBy = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
+    return this.ioRules.add(draft, createdBy);
+  }
+
+  /** Feature `io.rules`: revoke/remove an IO rule (owner/host only). */
+  rulesRemove(origin: Origin, ruleId: string): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'rules.remove');
+    if (denied) return denied;
+    const revokedBy = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
+    return this.ioRules.remove(ruleId, revokedBy);
+  }
+
+  /** Feature `io.rules`: read-only dry-run simulation against active IO rules (owner/host only). */
+  rulesTest(origin: Origin, sample: IoRuleTestSample): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'rules.test');
+    if (denied) return denied;
+    return { ok: true, value: this.ioRules.test(sample) };
+  }
+
   private async submitAppointedReviewInput(
     delegateSessionKey: string,
     args: { inputId: string; text: string; delegationChain: string[] },
@@ -9203,13 +9409,14 @@ ${a.summary}` }],
     };
   }
 
-  /** Lane hooks for request waiting policy, milestone reminders, expiry/parking (`RQ-7`), and appointed agents (`RQ-8`). */
+  /** Lane hooks for request waiting policy, IO rule scheduling, expiry/parking (`RQ-7`), and appointed agents (`RQ-8`). */
   private requestWaitHooks(sessionKey: string): Pick<
     LaneOptions,
     | 'requestWaitPolicy'
     | 'initialWaitState'
     | 'onRequestWaitState'
     | 'onRequestMilestone'
+    | 'requestScheduler'
     | 'lookupExpiredRequest'
     | 'agentReviewer'
     | 'maxDelegationDepth'
@@ -9220,11 +9427,22 @@ ${a.summary}` }],
       initialWaitState: (args) => this.requestWait.initialWaitState(args),
       onRequestWaitState: (update) => this.handleRequestWaitState(update),
       onRequestMilestone: (event) => this.handleRequestMilestone(event),
+      requestScheduler: this.ioRuleEngine,
       lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
       agentReviewer: (args) => this.appointed.review(args),
       maxDelegationDepth: this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ownerPrincipals: () => this.ownerPrincipals(),
     };
+  }
+
+  private bindingOfSessionForRules(sessionKey: string, ctx?: TurnContext): string | undefined {
+    const firstInputId = ctx?.inputs[0]?.inputId;
+    if (firstInputId) {
+      const ex = this.router.explain(firstInputId);
+      const matched = ex?.matched.find((m) => m.sessionKey === sessionKey) ?? ex?.matched[0];
+      if (matched?.bindingId) return matched.bindingId;
+    }
+    return this.latestBindingOfSession(sessionKey);
   }
 
   /**
@@ -9365,16 +9583,19 @@ ${a.summary}` }],
       const resumeHint =
         update.parkedResumeHint ??
         buildResumeHint(update.sessionKey, update.title, update.settledReason === 'expired_unparkable');
-      this.waits.addOwnerNotice(
-        `request_parked:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
-        {
-          code: 'request.expired_parked',
-          text: `[${agentLabel}] ${resumeHint}`,
-          target: update.sessionKey,
-          requestKind: update.kind,
-        },
-        update.sessionKey,
-      );
+      this.hub.afterCommit(() => {
+        if (this.stopped) return;
+        this.waits.addOwnerNotice(
+          `request_parked:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
+          {
+            code: 'request.expired_parked',
+            text: `[${agentLabel}] ${resumeHint}`,
+            target: update.sessionKey,
+            requestKind: update.kind,
+          },
+          update.sessionKey,
+        );
+      });
       return;
     }
     if (update.state === 'default_assumed') {
@@ -9389,16 +9610,19 @@ ${a.summary}` }],
       const text = safeVals
         ? `[${agentLabel}] Assumed declared default for "${update.title}": ${safeVals}. Send a message to correct if needed.`
         : `[${agentLabel}] Assumed declared default for "${update.title}". Send a message to correct if needed.`;
-      this.waits.addOwnerNotice(
-        `default_assumed:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
-        {
-          code: 'request.default_assumed',
-          text,
-          target: update.sessionKey,
-          requestKind: 'question',
-        },
-        update.sessionKey,
-      );
+      this.hub.afterCommit(() => {
+        if (this.stopped) return;
+        this.waits.addOwnerNotice(
+          `default_assumed:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
+          {
+            code: 'request.default_assumed',
+            text,
+            target: update.sessionKey,
+            requestKind: 'question',
+          },
+          update.sessionKey,
+        );
+      });
       return;
     }
     if (update.updated && (update.state === 'open' || update.state === 'reminded' || update.state === 'pending_agent')) {
@@ -11561,12 +11785,17 @@ ${a.summary}` }],
             : await lane.command({ type: 'input', sessionKey: cmd.sessionKey, input, mode: cmd.mode, ...(cmd.expectedTurnId ? { expectedTurnId: cmd.expectedTurnId } : {}) }, hooks);
         return answer(r);
       }
-      case 'resolve':
+      case 'resolve': {
+        if ('passOn' in cmd && cmd.passOn !== undefined) return fail('bad_request', 'passOn is only allowed for session callers');
+        if (!('decision' in cmd)) return fail('bad_request', 'decision is required for resolve');
         // Answering on someone's behalf is the host's (its connection is authenticated with the token).
         if (cmd.onBehalfOf !== undefined && !isHostOrigin(origin)) return fail('not_eligible', 'onBehalfOf is for host connections');
         // And only where the deployment turned it on (decision 13: one explicit switch, default off).
         if (cmd.onBehalfOf !== undefined && !this.o.config.policy.answerOnBehalf) return fail('on_behalf_not_allowed', 'answering on behalf is off: set policy.answerOnBehalf: true');
-      // falls through
+        const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: {} } : fail(r.reason, r.message));
+        const r = await lane.command({ ...cmd, origin });
+        return answer(r);
+      }
       case 'interrupt':
       case 'control': {
         const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: {} } : fail(r.reason, r.message));
