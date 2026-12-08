@@ -405,6 +405,97 @@ describe('owner notice per-person deduplication and startup fold #WN-9 #ID-10', 
       adapter: 'test',
     };
     expect(w.gw.noticesReadOwner(unmatchedOwner, {})).toMatchObject({ ok: false, code: 'bad_request' });
+    expect(w.gw.noticesReadOwnerGroups(unmatchedOwner, {})).toMatchObject({ ok: false, code: 'bad_request' });
     expect(w.gw.noticesAckOwner(unmatchedOwner, {})).toMatchObject({ ok: false, code: 'bad_request' });
+  });
+
+  it('readGroups / onGroupChange / ack(person) read all owner feed groups with attribution and emit live read transitions #WN-9 #ID-10', async () => {
+    const probe = makeProbeModule();
+    const w = await daemon({
+      moduleRegistry: probe.registry,
+      raw: {
+        policy: { owners: [] },
+        identities: [
+          { channel: 'fake', channelUserId: 'u_alice', principal: 'alice', labels: ['owner'] },
+          { channel: 'fake', channelUserId: 'u_bob', principal: 'bob', labels: ['owner'] },
+          { channel: 'fake', channelUserId: 'u_guest', principal: 'guest', labels: ['member'] },
+        ],
+        local: { principal: 'alice', labels: ['owner'] },
+        feedProbe: { ownerBy: [{ tenant: 'default' }] },
+      },
+    });
+
+    const aliceOrigin: Origin = {
+      kind: 'human',
+      principal: { id: 'alice', labels: ['owner'] },
+      evidence: 'device_only',
+      via: 'module:feed-probe',
+      adapter: 'display-relay',
+      by: { tenant: 'default' },
+    } as Origin;
+
+    // Seed one notice per owner group + one non-owner notice (which must never leak into owner groups).
+    const seqAlice = w.gw.waits.addNotice('alice', 'ev:alice-only', { code: 'tell', text: 'For Alice', target: 'local:main' }, 'local:main')!;
+    const seqBob = w.gw.waits.addNotice('bob', 'ev:bob-only', { code: 'tell', text: 'For Bob', target: 'local:main' }, 'local:main')!;
+    w.gw.waits.addNotice('guest', 'ev:guest-only', { code: 'tell', text: 'For Guest', target: 'local:main' }, 'local:main');
+
+    const groupEvents: Array<{ person: string; seq: number; read: boolean; eventId: string }> = [];
+    cleanups.push(
+      probe.ctx().notices!.onGroupChange!(aliceOrigin, ({ person, notice }) => {
+        groupEvents.push({ person, seq: notice.seq, read: notice.read, eventId: notice.eventId });
+      }),
+    );
+
+    // readGroups returns both owner groups in seq order, excludes non-owner 'guest', and supports pagination via after/limit.
+    const page1 = await probe.ctx().notices!.readGroups!(aliceOrigin, { limit: 1 });
+    expect(page1.ok).toBe(true);
+    if (page1.ok) {
+      expect(page1.value.groups).toEqual(['alice', 'bob']);
+      expect(page1.value.unread).toBe(2);
+      expect(page1.value.notices.map((e) => ({ person: e.person, seq: e.notice.seq, eventId: e.notice.eventId }))).toEqual([
+        { person: 'alice', seq: seqAlice, eventId: 'ev:alice-only' },
+      ]);
+    }
+    const page2 = await probe.ctx().notices!.readGroups!(aliceOrigin, { after: seqAlice, limit: 10 });
+    expect(page2.ok).toBe(true);
+    if (page2.ok) {
+      expect(page2.value.notices.map((e) => ({ person: e.person, seq: e.notice.seq, eventId: e.notice.eventId }))).toEqual([
+        { person: 'bob', seq: seqBob, eventId: 'ev:bob-only' },
+      ]);
+    }
+
+    // Alice runs `aio notify` (CLI as local principal 'alice'): emits a live read:true transition ONLY for Alice.
+    const cliAlice = await cli(['notify', '--socket', w.config.socketPath, '--json']);
+    expect(cliAlice.code).toBe(0);
+    await until(() => groupEvents.some((e) => e.person === 'alice' && e.seq === seqAlice && e.read === true));
+    expect(groupEvents.filter((e) => e.read)).toEqual([{ person: 'alice', seq: seqAlice, read: true, eventId: 'ev:alice-only' }]);
+
+    // readGroups now shows only Bob's unread notice.
+    const afterAlice = await probe.ctx().notices!.readGroups!(aliceOrigin, {});
+    expect(afterAlice.ok).toBe(true);
+    if (afterAlice.ok) {
+      expect(afterAlice.value.unread).toBe(1);
+      expect(afterAlice.value.notices.map((e) => ({ person: e.person, seq: e.notice.seq }))).toEqual([{ person: 'bob', seq: seqBob }]);
+    }
+
+    // Acking a non-owner principal via ack({ person: 'guest' }) is refused.
+    expect(await probe.ctx().notices!.ack(aliceOrigin, { person: 'guest' })).toMatchObject({ ok: false, code: 'bad_request' });
+
+    // Acking Bob's group via ack({ person: 'bob', seq: seqBob }) marks Bob read and emits a live read:true transition for Bob.
+    const ackBob = await probe.ctx().notices!.ack(aliceOrigin, { person: 'bob', seq: seqBob });
+    expect(ackBob).toMatchObject({ ok: true, value: { acked: 1, unread: 0 } });
+    await until(() => groupEvents.some((e) => e.person === 'bob' && e.seq === seqBob && e.read === true));
+
+    const afterBoth = await probe.ctx().notices!.readGroups!(aliceOrigin, {});
+    expect(afterBoth.ok).toBe(true);
+    if (afterBoth.ok) {
+      expect(afterBoth.value.unread).toBe(0);
+      expect(afterBoth.value.notices).toEqual([]);
+    }
+
+    // ackRequestNotice (ackEventIds -> ackEventRead) also emits a live read:true transition on onGroupChange.
+    const seqReq = w.gw.waits.addNotice('bob', 'needs_you:s:child:req_live', { code: 'tell', text: 'Needs answer', target: 's:child' }, 's:child')!;
+    expect(w.gw.waits.ackRequestNotice('bob', 's:child', 'req_live')).toBe(1);
+    await until(() => groupEvents.some((e) => e.person === 'bob' && e.seq === seqReq && e.read === true));
   });
 });

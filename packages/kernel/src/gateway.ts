@@ -85,6 +85,8 @@ import {
   type FeedDelivery,
   type ExecObservedChild,
   type NoticesReadResult,
+  type OwnerGroupNotice,
+  type OwnerGroupsNoticesReadResult,
   type OpenRequest,
   type ParkedRequest,
   type AppointedDecisionsListQuery,
@@ -2503,8 +2505,11 @@ export class Gateway {
       onRequestChange: (origin, fn) => gw().onRequestChange(origin, fn),
       onAttentionChange: (origin, fn) => gw().onAttentionChange(origin, fn),
       noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
+      noticesReadGroups: async (origin, opts) =>
+        gw().noticesReadOwnerGroups(origin, opts) as Awaited<ReturnType<NonNullable<KernelBackend['noticesReadGroups']>>>,
       noticesAck: async (origin, opts) => gw().noticesAckOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesAck']>>,
       onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
+      onNoticeGroupChange: (origin, fn) => gw().onOwnerGroupNotice(origin, fn),
       deliveriesList: async (origin, opts) => gw().deliveriesList(opts ?? {}, origin) as Awaited<ReturnType<KernelBackend['deliveriesList']>>,
       onDeliveryChange: (origin, fn) => gw().onDeliveryChange(origin, fn),
       itemsList: async (origin, opts) => gw().itemsList(opts ?? {}, origin) as Awaited<ReturnType<NonNullable<KernelBackend['itemsList']>>>,
@@ -10607,22 +10612,58 @@ ${a.summary}` }],
     return { ok: true, value };
   }
 
-  /** Ack rows in the caller's owner person's durable feed (`KernelContext.notices.ack`). */
-  noticesAckOwner(origin: Origin, opts: { upTo?: number; seq?: number }): Outcome {
+  /** Read notices across all owner feed groups (`KernelContext.notices.readGroups`), ordered by `seq` ascending with group attribution. */
+  noticesReadOwnerGroups(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    const person = this.ownerFeedPerson(origin);
-    if (person === undefined) return fail('bad_request', 'no owner feed configured');
+    if (this.ownerFeedPerson(origin) === undefined) return fail('bad_request', 'no owner feed configured');
+    const groups = this.ownerFeedGroups().map((g) => g.canonical);
+    const value: OwnerGroupsNoticesReadResult = this.waits.readForGroups(groups, opts ?? {});
+    return { ok: true, value };
+  }
+
+  /** Ack rows in the caller's owner person's (or specified owner group's) durable feed (`KernelContext.notices.ack`). */
+  noticesAckOwner(origin: Origin, opts: { upTo?: number; seq?: number; person?: string }): Outcome {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const caller = this.ownerFeedPerson(origin);
+    if (caller === undefined) return fail('bad_request', 'no owner feed configured');
+    let person = caller;
+    if (opts.person !== undefined) {
+      const matched = this.ownerFeedGroups().find((g) => g.canonical === opts.person || g.principals.includes(opts.person!));
+      if (!matched) return fail('bad_request', `unknown owner feed group ${JSON.stringify(opts.person)}`);
+      person = matched.canonical;
+    }
     const upTo = opts.upTo ?? opts.seq;
     const { acked, unread } = this.waits.ackFor(person, { ...(upTo !== undefined ? { upTo } : {}) });
     return { ok: true, value: { acked, unread } };
   }
 
-  /** Subscribe to new rows appended to the caller's owner person's durable feed (`KernelContext.notices.onChange`). */
+  /** Subscribe to new rows and read transitions in the caller's owner person's durable feed (`KernelContext.notices.onChange`). */
   onOwnerNotice(origin: Origin, fn: (notice: WaitNotice) => void): () => void {
-    return this.waits.onNotice((person, notice) => {
+    const dispatch = (person: string, notice: WaitNotice) => {
       const target = this.ownerFeedPerson(origin);
       if (target !== undefined && person === target) fn(notice);
-    });
+    };
+    const offAdd = this.waits.onNotice(dispatch);
+    const offRead = this.waits.onNoticeRead(dispatch);
+    return () => {
+      offAdd();
+      offRead();
+    };
+  }
+
+  /** Subscribe to new rows and read transitions across all owner feed groups (`KernelContext.notices.onGroupChange`). */
+  onOwnerGroupNotice(origin: Origin, fn: (entry: OwnerGroupNotice) => void): () => void {
+    const dispatch = (person: string, notice: WaitNotice) => {
+      if (this.ownerFeedPerson(origin) === undefined) return;
+      if (!this.ownerFeedGroups().some((g) => g.canonical === person)) return;
+      fn({ person, notice });
+    };
+    const offAdd = this.waits.onNotice(dispatch);
+    const offRead = this.waits.onNoticeRead(dispatch);
+    return () => {
+      offAdd();
+      offRead();
+    };
   }
 
   /** Set of relative paths changed in this session (respecting U20 withholding for non-owner callers). */

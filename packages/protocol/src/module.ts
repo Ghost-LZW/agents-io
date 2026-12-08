@@ -43,7 +43,7 @@ import type { ScheduleDraft } from './schedule.js';
 import type { HostSlotsStatus, ReplayProgress } from './slots.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
-import type { NoticesReadResult, Wait, WaitAddRequest, WaitNotice } from './wait.js';
+import type { NoticesReadResult, OwnerGroupNotice, OwnerGroupsNoticesReadResult, Wait, WaitAddRequest, WaitNotice } from './wait.js';
 import type {
   SessionFsFindAnswer,
   SessionFsFindQuery,
@@ -1242,8 +1242,12 @@ export interface KernelContext {
    */
   readonly notices?: {
     read(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
-    ack(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** Read notices across all owner feed groups (`ownerFeedGroups()`), ordered by `seq` ascending, each tagged with its group (`person`). */
+    readGroups?(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: OwnerGroupsNoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    ack(origin: Origin, opts: { upTo?: number; seq?: number; person?: string }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+    /** Subscribe to notice additions and read-state transitions across all owner feed groups, each tagged with its group (`person`). */
+    onGroupChange?(origin: Origin, fn: (entry: OwnerGroupNotice) => void): () => void;
   };
   /**
    * Durable feed channel delivery receipts (feature `feed.deliveries`, INVARIANTS FD-2).

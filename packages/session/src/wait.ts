@@ -56,7 +56,35 @@ export interface WaitRegistryOptions {
   canonicalPerson?: (person: string) => string;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'ackEvent' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+
+interface RawNoticeRow {
+  seq: number;
+  at: number;
+  wait_id: string | null;
+  source: 'wait' | 'notice';
+  event_id: string;
+  event: WaitEvent | 'notice';
+  child: string;
+  final: number;
+  block: string;
+  read_at: number | null;
+}
+
+function rowToNotice(r: RawNoticeRow): WaitNotice {
+  return {
+    seq: Number(r.seq),
+    at: Number(r.at),
+    wait: r.wait_id,
+    source: r.source ?? (r.wait_id === null ? 'notice' : 'wait'),
+    eventId: r.event_id,
+    event: r.event,
+    child: r.child,
+    final: r.final === 1,
+    read: r.read_at !== null,
+    block: JSON.parse(r.block) as WaitNoticeBlock | FeedNoticeBlock,
+  };
+}
 
 /** `waits.rate.perChild`: at most `count` channel notices per (waiter, child) in `windowMs`; past it one digest line per window. */
 export interface WaitRate {
@@ -70,6 +98,7 @@ export class WaitRegistry {
   private readonly now: () => number;
   private readonly canon: (person: string) => string;
   private readonly waits = new Map<string, Wait>();
+  private readonly readListeners = new Set<(person: string, notices: WaitNotice[]) => void>();
   private readonly q: Record<Q, StatementSync>;
   private depth = 0;
 
@@ -115,8 +144,11 @@ export class WaitRegistry {
       unread: p('SELECT COUNT(*) AS n FROM wait_notices WHERE principal = ? AND read_at IS NULL'),
       unreadOf: p('SELECT 1 AS x FROM wait_notices WHERE wait_id = ? AND read_at IS NULL LIMIT 1'),
       ack: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND read_at IS NULL'),
+      ackRead: p(`UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND read_at IS NULL RETURNING ${cols}`),
       ackWait: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND wait_id = ? AND read_at IS NULL'),
+      ackWaitRead: p(`UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND wait_id = ? AND read_at IS NULL RETURNING ${cols}`),
       ackEvent: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND event_id = ? AND read_at IS NULL'),
+      ackEventRead: p(`UPDATE wait_notices SET read_at = ? WHERE principal = ? AND event_id = ? AND read_at IS NULL RETURNING ${cols}`),
       pruneClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       // Only read rows: an unread one is what someone has not been told yet (WN-2), kept until read.
       pruneNotices: p('DELETE FROM wait_notices WHERE read_at IS NOT NULL AND read_at < ?'),
@@ -351,45 +383,76 @@ export class WaitRegistry {
     return { ok, fold, windowStart };
   }
 
+  /** Subscribe to rows transitioned from unread to read via `ack` or `ackEventIds`. */
+  onRead(fn: (person: string, notices: WaitNotice[]) => void): () => void {
+    this.readListeners.add(fn);
+    return () => void this.readListeners.delete(fn);
+  }
+
+  private emitRead(person: string, notices: WaitNotice[]): void {
+    if (!notices.length || !this.readListeners.size) return;
+    for (const fn of [...this.readListeners]) {
+      try {
+        fn(person, notices);
+      } catch {
+        // Listener errors must never abort notice acknowledgement.
+      }
+    }
+  }
+
   notices(person: string, o: NoticeQuery = {}): WaitNotice[] {
     const canonical = this.canon(person);
     const after = o.after ?? 0;
     const all = o.all ? 1 : 0;
     const limit = o.limit ?? 100;
-    const rows = (o.wait !== undefined ? this.q.readWait.all(canonical, after, all, o.wait, limit) : this.q.read.all(canonical, after, all, limit)) as {
-      seq: number;
-      at: number;
-      wait_id: string | null;
-      source: 'wait' | 'notice';
-      event_id: string;
-      event: WaitEvent | 'notice';
-      child: string;
-      final: number;
-      block: string;
-      read_at: number | null;
-    }[];
-    return rows.map((r) => ({
-      seq: Number(r.seq),
-      at: Number(r.at),
-      wait: r.wait_id,
-      source: r.source ?? (r.wait_id === null ? 'notice' : 'wait'),
-      eventId: r.event_id,
-      event: r.event,
-      child: r.child,
-      final: r.final === 1,
-      read: r.read_at !== null,
-      block: JSON.parse(r.block) as WaitNoticeBlock | FeedNoticeBlock,
-    }));
+    const rows = (o.wait !== undefined ? this.q.readWait.all(canonical, after, all, o.wait, limit) : this.q.read.all(canonical, after, all, limit)) as unknown as RawNoticeRow[];
+    return rows.map(rowToNotice);
+  }
+
+  /** Read notices across multiple canonical people, merged in ascending `seq` order, each tagged with its canonical `person`. */
+  noticesFor(persons: readonly string[], o: NoticeQuery = {}): Array<{ person: string; notice: WaitNotice }> {
+    const canonicals = [...new Set(persons.map((p) => this.canon(p)))];
+    if (canonicals.length === 0) return [];
+    if (canonicals.length === 1) {
+      const p = canonicals[0]!;
+      return this.notices(p, o).map((notice) => ({ person: p, notice }));
+    }
+    const limit = o.limit ?? 100;
+    const merged: Array<{ person: string; notice: WaitNotice }> = [];
+    for (const p of canonicals) {
+      for (const notice of this.notices(p, { ...o, limit })) {
+        merged.push({ person: p, notice });
+      }
+    }
+    merged.sort((a, b) => a.notice.seq - b.notice.seq);
+    return merged.length > limit ? merged.slice(0, limit) : merged;
   }
 
   unread(person: string): number {
     return Number((this.q.unread.get(this.canon(person)) as { n: number }).n);
   }
 
+  /** Total unread count across multiple canonical people (deduplicated by canonical principal). */
+  unreadFor(persons: readonly string[]): number {
+    let total = 0;
+    for (const p of new Set(persons.map((x) => this.canon(x)))) {
+      total += this.unread(p);
+    }
+    return total;
+  }
+
   /** Mark rows read: `seq <= upTo` (all without it), only `wait`'s when given. Returns how many were marked now. */
   ack(person: string, o: { upTo?: number; wait?: string } = {}): number {
     const canonical = this.canon(person);
     const upTo = o.upTo ?? Number.MAX_SAFE_INTEGER;
+    if (this.readListeners.size > 0) {
+      const rows = (o.wait !== undefined ? this.q.ackWaitRead.all(this.now(), canonical, upTo, o.wait) : this.q.ackRead.all(this.now(), canonical, upTo)) as unknown as RawNoticeRow[];
+      if (rows.length > 0) {
+        const notices = rows.map(rowToNotice).sort((a, b) => a.seq - b.seq);
+        this.emitRead(canonical, notices);
+      }
+      return rows.length;
+    }
     const r = o.wait !== undefined ? this.q.ackWait.run(this.now(), canonical, upTo, o.wait) : this.q.ack.run(this.now(), canonical, upTo);
     return Number(r.changes);
   }
@@ -400,11 +463,23 @@ export class WaitRegistry {
     const canonical = this.canon(person);
     const now = this.now();
     let total = 0;
+    const notify = this.readListeners.size > 0;
+    const acked: WaitNotice[] = [];
     this.tx(() => {
       for (const id of eventIds) {
-        total += Number(this.q.ackEvent.run(now, canonical, id).changes);
+        if (notify) {
+          const rows = this.q.ackEventRead.all(now, canonical, id) as unknown as RawNoticeRow[];
+          for (const r of rows) acked.push(rowToNotice(r));
+          total += rows.length;
+        } else {
+          total += Number(this.q.ackEvent.run(now, canonical, id).changes);
+        }
       }
     });
+    if (acked.length > 0) {
+      acked.sort((a, b) => a.seq - b.seq);
+      this.emitRead(canonical, acked);
+    }
     return total;
   }
 
@@ -667,6 +742,19 @@ export class WaitDispatcher {
   onNotice(fn: (person: string, notice: WaitNotice) => void): () => void {
     this.noticeListeners.add(fn);
     return () => void this.noticeListeners.delete(fn);
+  }
+
+  /** Subscribe to feed rows transitioned to read (`ack` / `ackEventIds`) for any person. */
+  onNoticeRead(fn: (person: string, notice: WaitNotice) => void): () => void {
+    return this.registry.onRead((person, notices) => {
+      for (const notice of notices) {
+        try {
+          fn(person, notice);
+        } catch (err) {
+          this.o.onError?.(err, `feed-read:${person}:${notice.seq}`);
+        }
+      }
+    });
   }
 
   /** Write a wait-free feed row (WN-9) for `person` and wake any long-poll on their feed. */

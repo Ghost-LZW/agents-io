@@ -159,6 +159,11 @@ export class KernelWaits {
     return this.dispatcher.onNotice(fn);
   }
 
+  /** Subscribe to feed rows transitioned to read (`ack` / `ackEventIds`) for any person. */
+  onNoticeRead(fn: (person: string, notice: WaitNotice) => void): () => void {
+    return this.dispatcher.onNoticeRead(fn);
+  }
+
   /** Fold existing duplicate `wait_notices` rows across each owner person's principals without re-notifying anyone. */
   foldOwners(): { folded: number; rehomed: number } {
     return this.dispatcher.registry.foldPrincipals(this.groups());
@@ -516,6 +521,20 @@ export class KernelWaits {
       limit: f.limit ?? Number.MAX_SAFE_INTEGER,
     });
     return { person: canonical, notices, unread: this.dispatcher.registry.unread(canonical) };
+  }
+
+  /** Read feeds across all specified canonical owner groups synchronously, merged by `seq` ascending with group attribution. */
+  readForGroups(
+    persons: readonly string[],
+    f: { after?: number; all?: boolean; limit?: number } = {},
+  ): { groups: string[]; notices: Array<{ person: string; notice: WaitNotice }>; unread: number } {
+    const groups = [...new Set(persons.map((p) => this.canonicalPerson(p)))];
+    const notices = this.dispatcher.registry.noticesFor(groups, {
+      ...(f.after !== undefined ? { after: f.after } : {}),
+      ...(f.all ? { all: true } : {}),
+      limit: f.limit ?? Number.MAX_SAFE_INTEGER,
+    });
+    return { groups, notices, unread: this.dispatcher.registry.unreadFor(groups) };
   }
 
   /** Ack a specific person's unified feed rows (used by `KernelContext.notices.ack` for verified owner origins). */
