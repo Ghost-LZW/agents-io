@@ -62,7 +62,7 @@ describe('nothing to configure', () => {
     expect(() => mailboxChannelModule.validateAll!([e(0), e(2)], ctx)).toThrow('channels[2]: one mailbox entry per daemon (the first is channels[0])');
     expect(mailboxModule.config).toBeUndefined();
     expect(Object.keys(mailboxModule.cli!)).toEqual(['mail']);
-    expect(mailboxChannelModule.tenantSafe).toBeUndefined();
+    expect(mailboxChannelModule.tenantSafe).toBe(true);
   });
 });
 

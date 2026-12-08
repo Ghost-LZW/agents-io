@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { HttpMountHandle, HttpMountHandler, MuxRateCtx } from '@agents-io/protocol';
 import { PREFIX, WireError, type MailEvent } from './wire.js';
 
 /*
@@ -26,6 +27,8 @@ const JOIN_PAGE = `<!doctype html><meta charset="utf-8"><title>agents-io mailbox
 
 export class MailboxListener {
   private server: Server | undefined;
+  private mountHandle: HttpMountHandle | undefined;
+  private closing = false;
   private readonly open = new Set<ServerResponse>();
 
   constructor(private readonly h: ListenerHandlers) {}
@@ -80,52 +83,75 @@ export class MailboxListener {
   }
 
   get listening(): boolean {
-    return this.server !== undefined;
+    return this.server !== undefined || this.mountHandle !== undefined;
+  }
+
+  /** Handler for mounting onto a shared host `HttpMux`. */
+  mountHandler(): HttpMountHandler {
+    return {
+      request: (req, res, subPath, rate) => this.handle(req, res, subPath, rate),
+    };
+  }
+
+  /** Attach the `HttpMountHandle` returned by `KernelContext.http.mount`. */
+  attachMount(handle: HttpMountHandle): void {
+    this.mountHandle = handle;
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    const mount = this.mountHandle;
+    this.mountHandle = undefined;
+    if (mount) await mount.unmount();
+    for (const r of this.open) r.destroy();
     const s = this.server;
     this.server = undefined;
     if (!s) return;
-    for (const r of this.open) r.destroy();
     const closed = new Promise<void>((resolve) => s.close(() => resolve()));
     // Idle keep-alive connections too: a stop never waits for a pal's client to let go.
     s.closeAllConnections();
     await closed;
   }
 
-  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handle(req: IncomingMessage, res: ServerResponse, subPath?: string, rate?: MuxRateCtx): Promise<void> {
+    if (this.closing) {
+      this.answer(res, { status: 503, body: { error: { code: 'unavailable', message: 'the mailbox is stopping' } } });
+      return;
+    }
     this.open.add(res);
     res.on('close', () => this.open.delete(res));
     const ac = new AbortController();
     res.on('close', () => ac.abort());
     try {
+      if (rate?.limited()) throw new WireError(429, 'too_many', 'too many requests');
       const url = new URL(req.url ?? '/', 'http://x');
-      const path = url.pathname.replace(/\/+$/, '');
+      const path = (subPath !== undefined ? subPath : url.pathname).replace(/\/+$/, '');
       if (req.method === 'GET' && path === `${PREFIX}/join`) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(JOIN_PAGE);
         return;
       }
-      if (req.method === 'POST' && path === `${PREFIX}/pair`) return this.answer(res, await this.h.pair(await body(req)));
+      if (req.method === 'POST' && path === `${PREFIX}/pair`) return this.answer(res, await this.h.pair(await body(req)), rate);
       const token = bearer(req);
       if (req.method === 'POST' && path === `${PREFIX}/events`) {
         if (!token) throw new WireError(401, 'unauthorized', 'Authorization: Bearer <token>');
-        return this.answer(res, await this.h.events(token, await body(req)));
+        return this.answer(res, await this.h.events(token, await body(req)), rate);
       }
       if (req.method === 'GET' && path === `${PREFIX}/poll`) {
         if (!token) throw new WireError(401, 'unauthorized', 'Authorization: Bearer <token>');
         const wait = Math.max(0, Math.min(30, Number(url.searchParams.get('wait') ?? '0') || 0));
         const acks = (url.searchParams.get('ack') ?? '').split(',').filter((a) => /^ev_\d+$/.test(a)).slice(0, 100);
-        return this.answer(res, await this.h.poll(token, { wait, acks, signal: ac.signal }));
+        return this.answer(res, await this.h.poll(token, { wait, acks, signal: ac.signal }), rate);
       }
       throw new WireError(404, 'not_found', 'no such endpoint');
     } catch (e) {
       const w = e instanceof WireError ? e : new WireError(503, 'unavailable', 'the mailbox could not take it now');
+      if (w.status === 401 || w.status === 403) rate?.noteFailure();
       this.answer(res, { status: w.status, body: { error: { code: w.code, message: w.message } } });
     }
   }
 
-  private answer(res: ServerResponse, a: { status: number; body: unknown }): void {
+  private answer(res: ServerResponse, a: { status: number; body: unknown }, rate?: MuxRateCtx): void {
+    if (a.status === 401 || a.status === 403) rate?.noteFailure();
     if (res.writableEnded || res.destroyed) return;
     const json = JSON.stringify(a.body);
     res.writeHead(a.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(json) }).end(json);

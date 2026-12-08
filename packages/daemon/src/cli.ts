@@ -779,6 +779,8 @@ async function serve(a: CliArgs): Promise<number> {
   const tokenFile = str(a, 'token-file');
   // The tenants of this host (docs/design/tenants): none without a `tenants` section, and then nothing changes (TN-5).
   const tenants = new Tenants({ configPath: c.source!.path, registries, ...(testHooksFromEnv(process.env) ? { testHooks: true } : {}) });
+  await tenants.startListeners(c);
+  const http = tenants.httpFor('', true);
   let gw: Gateway;
   try {
     // Test hooks only from the daemon's own environment, never from the config file (SE-6).
@@ -792,8 +794,10 @@ async function serve(a: CliArgs): Promise<number> {
       // The default tenant first: its channels' accounts are claimed before any tenant's (TN-6).
       claimAccounts: tenants.claimFor(''),
       tenantFrames: tenants,
+      ...(http ? { http } : {}),
     });
   } catch (e) {
+    await tenants.closeListeners().catch(() => undefined);
     // A bad operator token file is a configuration error, not "daemon not running".
     if (e instanceof TokenError) throw new ConfigError(e.message);
     throw e;
@@ -821,8 +825,10 @@ async function serve(a: CliArgs): Promise<number> {
       if (stopping) process.exit(130);
       stopping = true;
       console.error(`[aio] ${sig}: stopping (again to force)`);
-      // Every kernel at once, each bounded by its own stop (RS-8 per tenant).
-      void Promise.all([gw.stop(), tenants.stopAll()]).finally(done);
+      // Every kernel at once, each bounded by its own stop (RS-8 per tenant), then close shared muxes.
+      void Promise.allSettled([gw.stop(), tenants.stopAll()])
+        .finally(() => tenants.closeListeners().catch(() => undefined))
+        .finally(done);
     };
     process.on('SIGINT', () => stop('SIGINT'));
     process.on('SIGTERM', () => stop('SIGTERM'));

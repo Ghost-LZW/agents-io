@@ -104,10 +104,10 @@ export class LocalChild {
 
 
   /**
-   * Start it for `host` listening on `port` (loopback). False when it is not started (no program,
-   * or the owner revoked `local`), with one line saying why.
+   * Start it for `host` listening on `port` (loopback) or full `url` (e.g. `HttpMux` localUrl).
+   * False when it is not started (no program, or the owner revoked `local`), with one line saying why.
    */
-  start(host: ExecutorHost, listen: { host: string; port: number }): boolean {
+  start(host: ExecutorHost, listen: { url: string } | { host: string; port: number }): boolean {
     const program = this.o.program();
     if (!program) {
       this.log('info', 'executors.local: aio-exec is not installed here, so this machine opens no herdr tabs (install @agents-io/executor next to the daemon)');
@@ -120,9 +120,9 @@ export class LocalChild {
       this.log('info', `executors.local: the machine ${LOCAL_MACHINE_NAME} is revoked here, so the local executor does not start; aio executor approve ${LOCAL_MACHINE_NAME} turns it back on`);
       return false;
     }
-    const address = listen.host === '0.0.0.0' || listen.host === '::' ? '127.0.0.1' : listen.host;
+    const baseUrl = listenBaseUrl(listen);
     // A fresh token each start (a running child reads it at its next dial).
-    const files = writeLocalChild(this.cfg, host.hostId, wsUrlOf(`http://${address.includes(':') ? `[${address}]` : address}:${listen.port}`), machine.token);
+    const files = writeLocalChild(this.cfg, host.hostId, wsUrlOf(baseUrl), machine.token);
     if (this.started) return true;
     this.started = true;
     this.run(program, files);
@@ -185,4 +185,11 @@ export class LocalChild {
     await exited;
     clearTimeout(t);
   }
+}
+
+function listenBaseUrl(listen: { url: string } | { host: string; port: number }): string {
+  if ('url' in listen) return listen.url;
+  const host = listen.host === '0.0.0.0' || listen.host === '::' ? '127.0.0.1' : listen.host;
+  const formatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${formatted}:${listen.port}`;
 }

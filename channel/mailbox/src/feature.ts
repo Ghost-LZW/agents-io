@@ -37,8 +37,8 @@ export function createMailboxModule(o: MailboxOptions = {}): ModuleManifest {
   return {
     id: MAILBOX_MODULE_ID,
     kind: 'feature',
-    // It runs nothing of the host's on its own: its listener comes with the `mailbox` channel, a type
-    // that is not tenantSafe, so a tenant has no mailbox channel and the module stays idle there (TN-3).
+    // Mounted onto the host's shared mux via `KernelContext.http` when present; poll-only on
+    // non-local tenants without a shared mailbox mux on the host (TN-3).
     tenantSafe: true,
     needs: ['kernel:db', 'kernel:channelFor', 'kernel:redispatch', 'kernel:causeOf', 'kernel:explain', 'kernel:events', 'kernel:head', 'kernel:owner', 'kernel:ownerRoute', 'kernel:sessions'],
     cli: {

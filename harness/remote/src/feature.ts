@@ -215,9 +215,10 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
     resolve: (raw, ctx) => {
       const s = (raw ?? {}) as Omit<ExecutorsSection, 'enabled'>;
       if (ctx.tenant && !ctx.tenant.local) {
-        // TN-3: the listener is the host's. Until the shared one serves tenants (tenants increment T2), a tenant's would be a listener of its own.
-        for (const k of ['listen', 'publicUrl'] as const) if (s[k] !== undefined) ctx.fail(`${ctx.where}.${k}: the host sets a tenant's executor listener (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
-        ctx.fail(`${ctx.where}: a tenant's machines join the host's shared executor listener, which does not serve tenants yet (docs/design/tenants increment T2); until then only a tenant in tenants.local turns executors on`);
+        // TN-3: the listener and local executor belong to the host; a non-local tenant uses the host's shared mux.
+        for (const k of ['listen', 'publicUrl', 'local'] as const) {
+          if (s[k] !== undefined) ctx.fail(`${ctx.where}.${k}: the host sets a tenant's executor listener and local executor (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
+        }
       }
       const local = s.local ? localChildConfig(s.local === true ? {} : s.local, ctx) : undefined;
       const rawAdopt = s.observe?.adopt;
@@ -353,7 +354,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let listener: ExecutorListener | undefined;
   let url: string | undefined;
   let local: LocalChild | undefined;
-  let localListen: { host: string; port: number } | undefined;
+  let localListen: { url: string } | { host: string; port: number } | undefined;
   const cards = new ApproveCards(kernel, () => host);
   /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
   const act = (op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown => {
@@ -412,21 +413,34 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         }
       };
       listener = new ExecutorListener(host, { ...cfg.listen, ...o });
-      const a = await listener.listen();
-      url = cfg.publicUrl ?? `http://${hostname()}:${a.port}`;
-      host.publicUrl = url;
-      kernel.log('info', `executors: listening on ${a.address}:${a.port}; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+      const handle = kernel.http?.mount('executors', '/executor', listener.mountHandler());
+      let listenTarget: { url: string } | { host: string; port: number } | undefined;
+      if (handle) {
+        listener.attachMount(handle);
+        url = handle.baseUrl;
+        listenTarget = { url: handle.localUrl };
+        host.publicUrl = url;
+        kernel.log('info', `executors: mounted on shared listener; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+      } else if (kernel.http?.nonLocal) {
+        throw new Error('no shared executor listener configured on host');
+      } else {
+        const a = await listener.listen();
+        url = cfg.publicUrl ?? `http://${hostname()}:${a.port}`;
+        listenTarget = { host: cfg.listen.host, port: a.port };
+        host.publicUrl = url;
+        kernel.log('info', `executors: listening on ${a.address}:${a.port}; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+      }
       // Feature `session.placement`: `local` is this host's own machine. One enrolled under that name before it was reserved,
       // on another host, would be shown as this one: say so once, with the way out.
       const named = host.enroll.list().find((m) => m.name === LOCAL_MACHINE_NAME && m.state !== 'revoked');
       if (named?.hostname && named.hostname !== hostname())
         kernel.log('warn', `executors: the machine named ${LOCAL_MACHINE_NAME} runs on ${named.hostname}, but ${LOCAL_MACHINE_NAME} is this host's own machine: placement shows its sessions and agents as this host's. Revoke it (aio executor revoke ${LOCAL_MACHINE_NAME}) and invite it under another name`);
       // This machine as an executor (`executors.local`, session-placement §5.3): its herdr tabs, its terminal agents.
-      if (cfg.local) {
+      if (cfg.local && listenTarget) {
         if (!localOptions) kernel.log('info', 'executors.local: this daemon cannot start aio-exec itself here, so this machine opens no herdr tabs');
         else {
           local = new LocalChild(cfg.local, localOptions, (l, m) => kernel.log(l, m));
-          localListen = { host: cfg.listen.host, port: a.port };
+          localListen = listenTarget;
           try {
             local.start(host, localListen);
           } catch (e) {
@@ -476,7 +490,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         host.joinWaiting = () => {};
         host.onObserved = () => {};
       }
-      await listener?.close();
+      await listener?.close(o);
     },
     status: () => (host ? { url, ...host.status() } : undefined),
     // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first);
