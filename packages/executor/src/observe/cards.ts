@@ -87,7 +87,7 @@ const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permissi
   mode: 'permission_mode',
 };
 
-const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : 'Claude Code');
+export const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : 'Claude Code');
 
 const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
   const name = harnessLabel(kind);
@@ -250,29 +250,6 @@ export async function answerLaunchPrompt(o: {
   return 'stale';
 }
 
-/**
- * Answer a launch-time folder-trust prompt (`origin: "pane"` only), delegating to `answerLaunchPrompt`.
- */
-export async function answerTrustPrompt(o: {
-  pane: InputPane;
-  kind: ScreenKind;
-  key: (cid: string, key: PaneKey) => void;
-  cid: string;
-  expectedFp: string;
-  acceptOption: number;
-  closed?: () => boolean;
-}): Promise<'answered' | 'stale'> {
-  return answerLaunchPrompt({
-    pane: o.pane,
-    kind: o.kind,
-    key: o.key,
-    cid: o.cid,
-    expectedFp: o.expectedFp,
-    targetOption: o.acceptOption,
-    closed: o.closed,
-  });
-}
-
 export class PaneCards {
   private readonly kind: ScreenKind;
   private readonly pace: CardsPace;
@@ -292,6 +269,7 @@ export class PaneCards {
   private dialogUnrecognized = false;
   private next = 0;
   private reading = false;
+  private readOnce = false;
   private answering = false;
   private closed = false;
 
@@ -304,6 +282,11 @@ export class PaneCards {
   get card(): OpenCard | undefined {
     const c = this.open ?? this.restored;
     return c ? { requestId: c.requestId, fp: c.fp, ...(c.turnId !== undefined ? { turnId: c.turnId } : {}) } : undefined;
+  }
+
+  /** A card is currently pressing keys (`respond` in flight). */
+  get isAnswering(): boolean {
+    return this.answering;
   }
 
   /** A card is open, or one was just answered: the choiceless request is not opened meanwhile. */
@@ -324,6 +307,16 @@ export class PaneCards {
   /** True when the last read showed an unrecognised dialog screen (so the session can surface a choiceless request even when herdr does not report `blocked`). */
   get hasUnrecognizedDialog(): boolean {
     return this.dialogUnrecognized;
+  }
+
+  /** True once at least one screen read has completed (for restart blocked-state reconciliation). */
+  get hasRead(): boolean {
+    return this.readOnce;
+  }
+
+  /** True when a menu has been read once and is waiting for its second stability read. */
+  get hasCandidate(): boolean {
+    return this.candidate !== undefined;
   }
 
   /** How long a blocked agent may take to show a card (two reads `stableMs` apart, at the read pace): the choiceless request waits this long first. */
@@ -372,6 +365,7 @@ export class PaneCards {
       .read(SCREEN_LINES)
       .then((raw) => {
         if (this.closed || this.answering || raw === undefined) return;
+        this.readOnce = true;
         if (isFeedbackPrompt(this.kind, raw)) {
           this.feedback = true;
           this.unrecognized = undefined;
@@ -453,6 +447,7 @@ export class PaneCards {
     this.unrecognized = undefined;
     this.feedback = false;
     this.dialogUnrecognized = false;
+    this.readOnce = false;
     if (c) this.resolve(c);
   }
 

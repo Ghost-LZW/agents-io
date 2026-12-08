@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import type { HerdrStatus } from '../observe/herdr.js';
+import { cleanMuxLabel, type HerdrStatus } from '../observe/herdr.js';
 
 /*
  * The machine's herdr, for agents agents-io starts in a tab (docs/design/session-placement §5.2,
@@ -109,6 +109,8 @@ export interface ListedPane {
   pane: string;
   terminal?: string;
   tab?: string;
+  workspaceLabel?: string;
+  tabLabel?: string;
   /** herdr says the pane's process exited and keeps the pane (an explicit flag only; never guessed). */
   exited?: boolean;
 }
@@ -120,6 +122,8 @@ export interface NewTab {
   tab: string;
   pane: string;
   terminal?: string;
+  workspaceLabel?: string;
+  tabLabel?: string;
 }
 
 /**
@@ -224,7 +228,18 @@ export class PaneHerdr {
     const pane = str(root?.pane_id) ?? str(root?.id);
     if (!pane) return { ok: false, message: 'herdr answered tab create without a pane' };
     const terminal = str(root?.terminal_id);
-    return { ok: true, tab: { tab: tabId ?? '', pane, ...(terminal ? { terminal } : {}) } };
+    const workspaceLabel = cleanMuxLabel(tab?.workspace_label) ?? cleanMuxLabel(root?.workspace_label);
+    const tabLabel = cleanMuxLabel(tab?.label) ?? cleanMuxLabel(tab?.tab_label) ?? cleanMuxLabel(root?.tab_label);
+    return {
+      ok: true,
+      tab: {
+        tab: tabId ?? '',
+        pane,
+        ...(terminal ? { terminal } : {}),
+        ...(workspaceLabel ? { workspaceLabel } : {}),
+        ...(tabLabel ? { tabLabel } : {}),
+      },
+    };
   }
 
   /** Step 3: the pane's shell and its foreground (`pane process-info`); undefined when herdr did not answer. */
@@ -260,11 +275,16 @@ export class PaneHerdr {
    * As `paneOfTerminal`, saying whether herdr answered (step 1c): `{ answered: true }` without a
    * pane is a terminal herdr does not list now (it ended, or herdr restarted and renumbered).
    */
-  async terminalPane(server: PaneServer, terminal: string): Promise<{ answered: boolean; pane?: string }> {
+  async terminalPane(server: PaneServer, terminal: string): Promise<{ answered: boolean; pane?: string; workspaceLabel?: string; tabLabel?: string }> {
     const panes = await this.panes(server);
     if (!panes) return { answered: false };
-    const pane = panes.find((p) => p.terminal === terminal)?.pane;
-    return { answered: true, ...(pane ? { pane } : {}) };
+    const found = panes.find((p) => p.terminal === terminal);
+    return {
+      answered: true,
+      ...(found ? { pane: found.pane } : {}),
+      ...(found?.workspaceLabel ? { workspaceLabel: found.workspaceLabel } : {}),
+      ...(found?.tabLabel ? { tabLabel: found.tabLabel } : {}),
+    };
   }
 
   /** Every pane herdr lists on `server` with its terminal id (`pane list`); undefined when it did not answer. */
@@ -277,9 +297,22 @@ export class PaneHerdr {
       const pane = str(p?.pane_id);
       const terminal = str(p?.terminal_id);
       const tab = str(p?.tab_id);
+      const workspaceLabel = cleanMuxLabel(p?.workspace_label);
+      const tabLabel = cleanMuxLabel(p?.tab_label);
       // Only herdr's explicit word that the pane's process ended (§5.7) **(check herdr 0.9.3's field)**.
       const exited = p?.exited === true || p?.dead === true || p?.state === 'exited' || p?.status === 'exited';
-      return pane ? [{ pane, ...(terminal ? { terminal } : {}), ...(tab ? { tab } : {}), ...(exited ? { exited: true } : {}) }] : [];
+      return pane
+        ? [
+            {
+              pane,
+              ...(terminal ? { terminal } : {}),
+              ...(tab ? { tab } : {}),
+              ...(workspaceLabel ? { workspaceLabel } : {}),
+              ...(tabLabel ? { tabLabel } : {}),
+              ...(exited ? { exited: true } : {}),
+            },
+          ]
+        : [];
     });
   }
 
@@ -312,7 +345,7 @@ export class PaneHerdr {
    * `pane list`, then `pane process-info` of each, read only (`holdsPid`: its shell, or its
    * foreground). Undefined when none is, or herdr did not answer.
    */
-  async paneOfPid(server: PaneServer, pid: number): Promise<{ pane: string; terminal?: string } | undefined> {
+  async paneOfPid(server: PaneServer, pid: number): Promise<ListedPane | undefined> {
     for (const p of (await this.panes(server)) ?? []) {
       const info = await this.processInfo(server, p.pane);
       if (info && holdsPid(info, pid)) return p;

@@ -18,6 +18,7 @@ import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
+import { ScreenWatch } from './watch.js';
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from './parse-codex.js';
@@ -287,7 +288,9 @@ function alive(pid: number): boolean {
 /** One line of where a terminal agent runs: `herdr default w1:p1 · iTerm2`, `tmux · ssh`, `iTerm2`. */
 export function whereLine(w: ObservedLocal['entry']['where'] | undefined): string {
   if (!w) return 'its terminal';
-  const mux = w.mux === 'none' ? '' : [w.mux, w.server, w.pane].filter(Boolean).join(' ');
+  const place = [w.workspaceLabel, w.tabLabel].filter(Boolean).join(' › ');
+  const muxBase = w.mux === 'none' ? '' : [w.mux, w.server, w.pane].filter(Boolean).join(' ');
+  const mux = muxBase && place ? `${muxBase} (${place})` : muxBase;
   return [mux, w.terminal ?? ''].filter(Boolean).join(' · ') || 'its terminal';
 }
 
@@ -462,8 +465,7 @@ export class ObserveSession implements HarnessSession {
   private pendingTurnStart: { offset: number; key?: string } | undefined;
   /** A reopen drops every event at or below this cursor. */
   private skipTo: { turnStart: number; n: number } | undefined;
-  /** herdr said `blocked`: the choiceless request open for it, and how many blocked periods this turn had (without herdr's seq). */
-  private blocked: { requestId: string; turnId?: string } | undefined;
+  /** How many blocked periods this turn had (without herdr's seq). */
   private blockedCount = new Map<string, number>();
   /** A reopen without its terminal agent listed and bound: the process it waits for. */
   private awaiting: { owner: string; pid: number } | undefined;
@@ -478,12 +480,8 @@ export class ObserveSession implements HarnessSession {
   private readonly input: PaneInput | undefined;
   /** Menus as cards and stop (increment 5), where typed input goes. */
   private readonly cards: PaneCards | undefined;
-  /** The blocked period's request id a card replaced, and how often it opened again since (`<id>:<n>`). */
-  private blockedDone: { base: string; n: number } | undefined;
-  /** When herdr first said blocked in this period (the choiceless request waits `graceMs` for a card). */
-  private blockedSince: number | undefined;
-  /** The base id of the choiceless request open now. */
-  private blockedBase: string | undefined;
+  /** Shared screen-card polling and choiceless blocked-request state. */
+  private readonly watch: ScreenWatch;
   /** The model last reported while reading lines (matches replay cursor `n` on reopen). */
   private reportedModel: string | undefined;
   /** The model last emitted past `skipTo` (or carried in the reopen cursor); persisted in `obs.model`. */
@@ -499,7 +497,6 @@ export class ObserveSession implements HarnessSession {
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
     const c = o.cursor;
     if (c && c.nativeId === this.native) {
-      if (c.blocked) this.blocked = { ...c.blocked };
       if (c.fileKey === this.fileKey && c.model) this.emittedModel = c.model;
       const pid = pidOf(c.owner);
       if (!o.target && c.owner && pid !== undefined) this.awaiting = { owner: c.owner, pid };
@@ -527,17 +524,39 @@ export class ObserveSession implements HarnessSession {
         emit: (events) => this.signal(events),
         base: () => `m:${this.fileKey}`,
         turn: () => (this.parser.turnOpen ? this.parser.turnId : undefined),
+        cwd: () => this.target?.entry.cwd,
         mark: () => this.parser.toolResults,
         ...(port.keyed ? { keyed: (cid: string) => port.keyed!(cid) } : {}),
-        beforeOpen: () => {
-          const b = this.blocked;
-          if (b) this.blockedDone = { base: this.blockedBase ?? b.requestId, n: this.blockedDone?.base === (this.blockedBase ?? b.requestId) ? this.blockedDone.n : 0 };
-          this.resolveBlocked();
-        },
+        beforeOpen: () => this.watch.beforeOpen(),
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.cardsPace ? { pace: o.cardsPace } : {}),
       });
-    if (c && c.nativeId === this.native && c.card) this.cards?.restore(c.card);
+    this.watch = new ScreenWatch({
+      kind: interactiveKind,
+      ...(this.cards ? { cards: this.cards } : {}),
+      takesCards: () => this.takesCards(),
+      hasPane: () => this.inputPane() !== undefined,
+      turnId: () => this.parser.turnId,
+      where: () => whereLine(this.target?.entry.where),
+      mintBase: (turnId, herdrBlocked) => {
+        const turnKey = turnId ?? `idle:${this.tail?.offset ?? 0}`;
+        const seq = herdrBlocked ? this.target?.herdr?.stateSeq : undefined;
+        let period: string;
+        if (seq !== undefined) period = `s${seq}`;
+        else {
+          const k = (this.blockedCount.get(turnKey) ?? 0) + 1;
+          this.blockedCount.set(turnKey, k);
+          period = String(k);
+        }
+        return `b:${this.fileKey}:${turnKey}:${period}`;
+      },
+      emit: (events) => this.signal(events),
+      ...(o.cardsPace?.readEveryMs !== undefined ? { idleWatchMs: Math.max(o.cardsPace.readEveryMs * 2, 20) } : {}),
+    });
+    if (c && c.nativeId === this.native) {
+      if (c.blocked) this.watch.restore(c.blocked);
+      if (c.card) this.cards?.restore(c.card);
+    }
   }
 
   /** Cards and stop here: keys journaled, and a host that takes them (`InputOption.cards`). */
@@ -559,6 +578,10 @@ export class ObserveSession implements HarnessSession {
         pane: herdrPane(this.o.herdr, server, () => this.target?.entry.where.pane ?? w.pane!, {
           alive: () => this.target !== undefined && this.o.alive(this.target.pid),
           terminal: () => this.target?.herdr?.terminal,
+          place: () => {
+            const cur = this.target?.entry.where;
+            return cur ? { workspaceLabel: cur.workspaceLabel, tabLabel: cur.tabLabel } : undefined;
+          },
         }),
       };
     return this.paneOf.pane;
@@ -679,7 +702,7 @@ export class ObserveSession implements HarnessSession {
       n: cursor.n,
       ...(cursor.turnKey ? { turnKey: cursor.turnKey } : {}),
       ...(owner ? { owner } : {}),
-      ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
+      ...(this.watch.blocked ? { blocked: { requestId: this.watch.blocked.requestId, ...(this.watch.blocked.turnId ? { turnId: this.watch.blocked.turnId } : {}) } } : {}),
       ...(this.cards?.card ? { card: this.cards.card } : {}),
       ...(this.emittedModel ? { model: this.emittedModel } : {}),
     };
@@ -924,7 +947,7 @@ export class ObserveSession implements HarnessSession {
     let lastScan = this.target ? Date.now() : 0;
     while (!this.closing && !this.done) {
       this.drain();
-      this.unblockIfTurnEnded();
+      this.watch.unblockIfTurnEnded(this.parser.turnId);
       const pid = this.target?.pid ?? this.awaiting?.pid;
       const dead = pid === undefined || !this.o.alive(pid);
       if (dead || Date.now() - lastScan >= this.o.pace.scanMs) {
@@ -938,7 +961,7 @@ export class ObserveSession implements HarnessSession {
         if (now === 'gone') {
           // The terminal agent exited (§3.4): what it wrote is read first; only a turn still open then ends ambiguous.
           this.drain();
-          this.resolveBlocked();
+          this.watch.resolve();
           this.cards?.drop();
           this.signal(this.parser.end('process_exited'));
           this.input?.exited(whereLine(this.target?.entry.where));
@@ -947,7 +970,7 @@ export class ObserveSession implements HarnessSession {
         if (now.path && now.entry.nativeId && now.entry.nativeId !== this.native) {
           // `/clear` (or a resume) in the same process: another conversation, read from its start; the host writes `continuity`.
           this.drain();
-          this.resolveBlocked();
+          this.watch.resolve();
           this.cards?.drop();
           this.signal(this.parser.end('conversation_cleared'));
           this.native = now.entry.nativeId;
@@ -975,17 +998,10 @@ export class ObserveSession implements HarnessSession {
           this.signal(this.parser.idle());
           this.input?.idle();
         }
-        this.herdrState(now);
       }
       if (this.input) await this.input.poll();
-      // Menus as cards (increment 5): read while herdr says it is blocked, while a card is open, or
-      // for agy / Codex while a turn is open (some prompts may appear without flipping herdr to `blocked`).
-      if (this.cards) {
-        const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
-        const watch = herdrBlocked || ((this.o.kind === 'agy' || this.o.kind === 'codex') && this.target?.herdr?.detected === true && (this.parser.turnOpen || this.input?.busy === true || this.blocked !== undefined));
-        await this.cards.poll(watch);
-        if (this.target && (this.o.kind === 'agy' || this.o.kind === 'codex') && (this.cards.hasUnrecognizedDialog || this.cards.feedbackVisible || this.blocked !== undefined)) this.herdrState(this.target);
-      }
+      const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
+      await this.watch.poll(this.parser.turnOpen || this.input?.busy === true, herdrBlocked);
       await this.pause();
     }
     if (!this.closing) this.finish();
@@ -1021,87 +1037,6 @@ export class ObserveSession implements HarnessSession {
     return now;
   }
 
-  // ---- herdr's state: a choiceless request while it says `blocked` (§6) ----
-
-  private herdrState(now: ObservedLocal): void {
-    // Non-request feedback lines (e.g. agy's CLI experience survey) are never surfaced, even if herdr reports blocked.
-    if (this.cards?.feedbackVisible) {
-      this.blockedDone = undefined;
-      this.blockedSince = undefined;
-      return this.resolveBlocked();
-    }
-    const blocked = (now.herdr?.detected === true && now.herdr.status === 'blocked') || ((this.o.kind === 'agy' || this.o.kind === 'codex') && this.cards?.hasUnrecognizedDialog === true);
-    if (!blocked) {
-      this.blockedDone = undefined;
-      this.blockedSince = undefined;
-      return this.resolveBlocked();
-    }
-    this.blockedSince ??= Date.now();
-    // A card shows what it waits for (increment 5): no choiceless request beside it, nor one a card would replace at once.
-    if (this.blocked || this.cards?.busy) return;
-    if (this.cards && this.takesCards() && Date.now() - this.blockedSince < this.cards.graceMs) return;
-    const turnId = this.parser.turnId;
-    const turnKey = turnId ?? `idle:${this.tail?.offset ?? 0}`;
-    // herdr's state_change_seq names the blocked period across an executor restart (the same id: the
-    // lane keeps one request); a herdr without it, this process's count (a restart may reuse an id).
-    const seq = now.herdr?.stateSeq;
-    let period: string;
-    if (seq !== undefined) period = `s${seq}`;
-    else {
-      const k = (this.blockedCount.get(turnKey) ?? 0) + 1;
-      this.blockedCount.set(turnKey, k);
-      period = String(k);
-    }
-    const base = `b:${this.fileKey}:${turnKey}:${period}`;
-    // The period a card already replaced: no card now (answered, refused, or a screen no card reads), so it opens again, under a new id.
-    const requestId = this.blockedDone?.base === base ? `${base}:${++this.blockedDone.n}` : base;
-    this.blockedBase = base;
-    this.blocked = { requestId, turnId };
-    const where = whereLine(now.entry.where);
-    const screenText = this.cards?.unrecognizedText;
-    const text = screenText ? `${screenText}\n\nWaiting for an answer in its terminal (${where}).` : `Waiting for an answer in its terminal (${where}).`;
-    this.signal([
-      {
-        ts: Date.now(),
-        ...(turnId ? { turnId } : {}),
-        level: 'primary',
-        audience: 'status',
-        durability: 'durable',
-        body: {
-          t: 'request.opened',
-          requestId,
-          kind: 'question',
-          title: `${this.o.kind === 'codex' ? 'Codex' : this.o.kind === 'agy' ? 'Antigravity' : 'Claude Code'} is waiting for an answer in its terminal`,
-          risk: {},
-          questions: [{ id: 'blocked', text }],
-          allowedDecisions: [],
-          allowAlways: false,
-          defaultDeny: false,
-        },
-      } as HarnessEvent,
-    ]);
-  }
-
-  private resolveBlocked(): void {
-    const b = this.blocked;
-    if (!b) return;
-    this.blocked = undefined;
-    this.signal([
-      {
-        ts: Date.now(),
-        ...(b.turnId ? { turnId: b.turnId } : {}),
-        level: 'detail',
-        audience: 'status',
-        durability: 'durable',
-        body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness', where: 'terminal' } },
-      } as HarnessEvent,
-    ]);
-  }
-
-  /** The turn a choiceless request was opened in ended: it is answered (in the terminal). */
-  private unblockIfTurnEnded(): void {
-    if (this.blocked?.turnId !== undefined && this.blocked.turnId !== this.parser.turnId) this.resolveBlocked();
-  }
 }
 
 const notice = (message: string): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });

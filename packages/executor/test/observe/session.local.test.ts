@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } fr
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
+import { fileKeyOf } from '../../src/observe/discover.js';
 import { Observer } from '../../src/observe/observer.js';
 import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
@@ -679,5 +680,90 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await observer.scan();
     await collect(s, () => false, 1000);
     await s.ended;
+  });
+
+  it('ScreenWatch surfaces Claude Code dialogs even when herdr does not report blocked or turnOpen, passes cwd to PaneCards for outside-workspace file_change risk, and includes workspace/tab labels in whereLine #OV-5 #RQ-6', async () => {
+    const base = tmp();
+    const c = claudeDir(base);
+    c.registry(PID, { sessionId: SESSION, cwd: '/workspace/app', procStartSec: T, status: 'idle' });
+    const tPath = c.transcript('/workspace/app', SESSION, JSON.parse('[' + lines.slice(0, cut).concat(lines.slice(cut)).join(',') + ']'));
+    const rule = '─'.repeat(70);
+    const fence = '╌'.repeat(70);
+    let screenText = [rule, ' Create file', ' ../../other/outside.txt', fence, '  1 hi', fence, ' Do you want to create outside.txt?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel'].join('\n');
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: PID, ppid: 200, startSec: T, command: 'claude' },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      // `agent list` omits `blocked` (reports idle, no detected blocked!).
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({ result: { agents: [{ pane_id: 'w1:p5', terminal_id: 't-5', workspace_id: 'ws-1', tab_id: 'tab-1', revision: 1, agent: 'claude', agent_status: 'idle', cwd: '/workspace/app' }] } });
+      }
+      if (args[0] === 'workspace' && args[1] === 'list') return JSON.stringify({ result: { workspaces: [{ workspace_id: 'ws-1', label: 'Backend' }] } });
+      if (args[0] === 'tab' && args[1] === 'list') return JSON.stringify({ result: { tabs: [{ tab_id: 'tab-1', workspace_id: 'ws-1', label: 'API' }] } });
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 200 } } });
+      return undefined;
+    };
+    const paneHerdr = new PaneHerdr({
+      exec: async (_p, args) => {
+        if (args[0] === 'session' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) };
+        if (args[0] === 'agent' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ result: { agents: [{ pane_id: 'w1:p5', agent: 'claude', agent_status: 'idle' }] } }) };
+        if (args[0] === 'pane' && args[1] === 'read') return { ok: true, stdout: screenText };
+        return { ok: true, stdout: '{}' };
+      },
+    });
+    const observer = new Observer({ claudeConfigDirs: [c.dir], ps, herdrExec, scanMs: 25, input: 'pane' });
+    const harness = new ObserveHarness({
+      name: 'observe-claude',
+      kind: 'claude-code',
+      observer,
+      herdr: paneHerdr,
+      pace: { runningMs: 10, idleMs: 12, scanMs: 25 },
+      cardsPace: { readEveryMs: 25, stableMs: 30, quietMs: 40 },
+      alive: () => true,
+    });
+    stops.push(() => harness.dispose());
+    const s = await harness.open({ sessionKey: 'b-cc-watch', generation: 1, cwd: '/', run, resume: SESSION, options: { [INPUT_OPTION]: { step: () => undefined, key: () => undefined, cards: () => true } } });
+    const evs = await collect(s, (e) => e.some((x) => x.body.t === 'request.opened'), 3000);
+    expect(evs[0]!.body).toMatchObject({ t: 'session.bound', observe: { where: 'herdr default w1:p5 (Backend › API)' } });
+    const req = evs.find((e) => e.body.t === 'request.opened')!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    // Outside-workspace file_change detected via `cwd` passed into PaneCards -> elevated: true!
+    expect(req).toMatchObject({ kind: 'file_change', risk: { writes: true, elevated: true }, title: expect.stringContaining('herdr w1:p5 (Backend › API)') });
+
+    // Unrecognized checkbox dialog while idle & herdr not blocked (with idleMs < idleWatchMs!) -> surfaces as choiceless request with whereLine.
+    screenText = ['Question', rule, '', 'Question 1/1: Select modules', '', '❯ 1. [ ] Core', '  2. [ ] CLI', '', '  Enter to confirm · Esc to cancel'].join('\n');
+    const unrec = await collect(s, (e) => e.some((x) => x.body.t === 'request.opened' && x.body.allowedDecisions.length === 0), 2000);
+    const choiceless1 = unrec.find((e) => e.body.t === 'request.opened' && e.body.allowedDecisions.length === 0)!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(choiceless1.questions![0]!.text).toContain('herdr default w1:p5 (Backend › API)');
+
+    // Dismiss to idle, then show a second unrecognized dialog without any transcript growth -> gets a distinct requestId!
+    screenText = [rule, '❯ ', rule, '? for shortcuts'].join('\n');
+    await collect(s, (e) => e.some((x) => x.body.t === 'request.resolved' && x.body.requestId === choiceless1.requestId), 2000);
+    screenText = ['Question', rule, '', 'Question 1/1: Select second', '', '❯ 1. [ ] Alpha', '  2. [ ] Beta', '', '  Enter to confirm · Esc to cancel'].join('\n');
+    const unrec2 = await collect(s, (e) => e.some((x) => x.body.t === 'request.opened' && x.body.allowedDecisions.length === 0), 2000);
+    const choiceless2 = unrec2.find((e) => e.body.t === 'request.opened' && e.body.allowedDecisions.length === 0)!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(choiceless2.requestId).not.toBe(choiceless1.requestId);
+    await s.close('test');
+
+    // Cursor-restored blocked request resolves promptly when !takesCards() and herdr is no longer blocked.
+    screenText = [rule, '❯ ', rule, '? for shortcuts'].join('\n');
+    const sNoCards = await harness.open({
+      sessionKey: 'b-cc-nocards',
+      generation: 1,
+      cwd: '/',
+      run,
+      resume: SESSION,
+      options: {
+        [OBSERVE_CURSOR_OPTION]: { nativeId: SESSION, fileKey: fileKeyOf(SESSION, tPath), turnStart: 0, n: 0, blocked: { requestId: 'b:restored:1' } },
+        [INPUT_OPTION]: { step: () => undefined, key: () => undefined, cards: () => false },
+      },
+    });
+    const resNoCards = await collect(sNoCards, (e) => e.some((x) => x.body.t === 'request.resolved' && x.body.requestId === 'b:restored:1'), 2000);
+    expect(resNoCards.some((e) => e.body.t === 'request.resolved' && e.body.requestId === 'b:restored:1')).toBe(true);
+    await sNoCards.close('test');
   });
 });

@@ -1,7 +1,7 @@
 import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
-import { boxHolds, isCollapsed, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
+import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
 
 /*
  * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
@@ -98,9 +98,15 @@ export interface InputPace {
   resumeMs: number;
   /** Steps 1-2's reads at most this long; past it nothing is typed (the host's `startTurn` deadline is 10 s, the paste up to 3 s). */
   startBudgetMs: number;
+  /** Retries when `readScreen` sees `unknown` (e.g. mid-redraw at turn's end) during `start()`. */
+  unknownRetries: number;
+  /** Delay (ms) between `unknown` screen retries during `start()`. */
+  unknownRetryMs: number;
+  /** Delay (ms) after attempting to dismiss a feedback survey during `start()`. */
+  feedbackDismissMs: number;
 }
 
-export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000 };
+export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000, unknownRetries: 4, unknownRetryMs: 350, feedbackDismissMs: 250 };
 
 export interface PaneInputOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
@@ -120,6 +126,17 @@ export interface PaneInputOptions {
 }
 
 const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+/** Strip ANSI escapes and control chars, returning at most the bottom 20 lines and 2000 chars for local diagnostics (`OV-10`). */
+function formatBoundedScreenLog(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  const ansiStripped = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g, '');
+  // eslint-disable-next-line no-control-regex
+  const clean = ansiStripped.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').replace(/\t/g, ' ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+  const lines = clean.split('\n').map((l) => l.replace(/\s+$/, ''));
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines.slice(-20).join('\n').slice(-2000) || '(empty screen)';
+}
 
 /** The idle box holds exactly our text: what it shows, or (our text looking like the dim suggestion) its raw text. */
 const holdsOurs = (sc: Extract<PaneScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
@@ -266,10 +283,16 @@ export class PaneInput {
     if (!pane || this.closed) throw coded('input_unavailable', 'no way to type into this terminal now');
     if (this.delivery && !this.delivery.done) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
     const text = renderInput(inputs, pane.where(), this.kind);
-    const why = (await this.blockedWhy(pane)) ?? ((await pane.holds()) ? undefined : 'it no longer holds the agent this session follows');
+    const check = await this.checkScreen(pane, { interactive: true, began });
+    if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
+    const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
+    if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     if (why) {
+      if (check?.raw !== undefined && check.logKind) {
+        this.o.log?.('info', `refused ${check.logKind} (${pane.where()}):\n${formatBoundedScreenLog(check.raw)}`);
+      }
       this.armReady();
-      throw coded('agent_blocked', `${pane.where()}: ${why}`);
+      throw coded('agent_blocked', why);
     }
     // The host's deadline, a close or a stop may have come while herdr answered: then nothing is typed (finding: a late paste).
     const late = () => {
@@ -306,21 +329,83 @@ export class PaneInput {
     });
   }
 
-  /** Why the pane would not take a paste now (§5.3 step 2), or undefined. */
-  private async blockedWhy(pane: InputPane): Promise<string | undefined> {
+  /** Attempt to dismiss a CLI feedback survey (`escape`, then literal `'0'` via `dismissFeedback`) within budget and `holds()`. */
+  private async tryDismissFeedback(pane: InputPane, raw: string, withinBudget: () => boolean): Promise<string | undefined> {
+    let cur: string | undefined = raw;
+    if (withinBudget() && (await pane.holds()) && withinBudget()) {
+      await pane.key('escape');
+      await sleep(this.pace.feedbackDismissMs);
+      if (!this.closed) cur = await pane.read(SCREEN_LINES);
+    }
+    if (cur !== undefined && isFeedbackPrompt(this.kind, cur) && pane.dismissFeedback && withinBudget() && (await pane.holds()) && withinBudget()) {
+      await pane.dismissFeedback();
+      await sleep(this.pace.feedbackDismissMs);
+      if (!this.closed) cur = await pane.read(SCREEN_LINES);
+    }
+    return cur;
+  }
+
+  /**
+   * Why the pane would not take a paste now (§5.3 step 2), or undefined.
+   * When `interactive` is true (called from `start()`), attempts to dismiss a feedback survey and
+   * retries transient `unknown` reads within `startBudgetMs`. Background `poll()` passes `interactive: false`.
+   */
+  private async checkScreen(pane: InputPane, opts: { interactive: boolean; began?: number }): Promise<{ why: string; raw?: string; logKind?: 'unknown' | 'feedback' } | undefined> {
     // herdr's state is a hint the screen confirms; `unknown` (herdr says so for a moment around a turn's end) is no
     // hint at all: the screen alone decides then (seen on herdr 0.9.3 with Claude Code 2.1).
     const st = await pane.status();
-    if (st === 'working') return 'it is working';
-    if (st === 'blocked') return 'it is asking a question in its terminal';
-    const raw = await pane.read(SCREEN_LINES);
-    if (raw === undefined) return 'herdr did not show its screen';
-    const sc = readScreen(this.kind, raw);
-    if (sc.kind === 'dialog') return 'it is asking a question in its terminal';
-    if (sc.kind === 'working') return 'it is working';
-    if (sc.kind === 'unknown') return 'its screen does not show the input prompt';
-    if (sc.box !== '') return this.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(this.staleFp.slice(0, 16))) ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal';
+    if (st === 'working') return { why: `${pane.where()}: it is working` };
+    if (st === 'blocked' && this.kind !== 'agy') return { why: `${pane.where()}: it is asking a question in its terminal` };
+    let raw = await pane.read(SCREEN_LINES);
+    if (raw === undefined) return { why: st === 'blocked' ? `${pane.where()}: it is asking a question in its terminal` : `${pane.where()}: herdr did not show its screen` };
+    if (st === 'blocked' && !isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: it is asking a question in its terminal` };
+    const began = opts.began ?? Date.now();
+    const withinBudget = () => !this.closed && Date.now() - began <= this.pace.startBudgetMs;
+    let triedFeedbackDismiss = false;
+    if (isFeedbackPrompt(this.kind, raw)) {
+      if (!opts.interactive) return { why: `${pane.where()}: a feedback survey is showing in its terminal` };
+      triedFeedbackDismiss = true;
+      raw = await this.tryDismissFeedback(pane, raw, withinBudget);
+      if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
+      if (isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
+    }
+    let sc = readScreen(this.kind, raw);
+    if (sc.kind === 'unknown' && opts.interactive) {
+      for (let i = 0; i < this.pace.unknownRetries; i += 1) {
+        if (!withinBudget()) break;
+        await sleep(this.pace.unknownRetryMs);
+        if (!withinBudget()) break;
+        const nextRaw = await pane.read(SCREEN_LINES);
+        if (nextRaw === undefined) {
+          raw = undefined;
+          break;
+        }
+        raw = nextRaw;
+        if (isFeedbackPrompt(this.kind, raw)) {
+          if (!triedFeedbackDismiss) {
+            triedFeedbackDismiss = true;
+            raw = await this.tryDismissFeedback(pane, raw, withinBudget);
+            if (raw === undefined) break;
+          }
+          if (isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
+        }
+        sc = readScreen(this.kind, raw);
+        if (sc.kind !== 'unknown') break;
+      }
+    }
+    if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
+    if (sc.kind === 'dialog') return { why: `${pane.where()}: it is asking a question in its terminal` };
+    if (sc.kind === 'working') return { why: `${pane.where()}: it is working` };
+    if (sc.kind === 'unknown') return { why: `its terminal shows an unrecognised screen; look at ${pane.where()}`, raw, logKind: 'unknown' };
+    if (sc.box !== '') {
+      const stale = this.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(this.staleFp.slice(0, 16)));
+      return { why: `${pane.where()}: ${stale ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal'}` };
+    }
     return undefined;
+  }
+
+  private async blockedWhy(pane: InputPane): Promise<string | undefined> {
+    return (await this.checkScreen(pane, { interactive: false }))?.why;
   }
 
   /** Steps 5 and 7 (the receipt, step 6, comes from `lineEvents`). */
@@ -337,6 +422,9 @@ export class PaneInput {
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `herdr did not confirm the paste into ${pane.where()}; not sent: if our text shows in its input box, press Enter there or clear it`);
     }
     if (sc.kind !== 'idle' || !holdsOurs(sc, text)) {
+      if (raw !== undefined && sc.kind === 'unknown') {
+        this.o.log?.('info', `refused unknown after paste (${pane.where()}):\n${formatBoundedScreenLog(raw)}`);
+      }
       this.staleFp = d.fp;
       const why = sc.kind === 'dialog' ? 'a question showed in its terminal' : sc.kind === 'working' ? 'it started working' : sc.kind === 'unknown' ? 'its screen changed' : 'its input box holds more than our message (someone typing)';
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: ${why}; our text is in its input box: press Enter there or clear it`);
