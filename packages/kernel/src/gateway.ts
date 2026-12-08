@@ -71,9 +71,14 @@ import {
   type DispatchWaiter,
   type DeliveriesListQuery,
   type DispatchedAnswer,
+  type FeedDeliveryCategory,
+  type IoItemDestination,
+  type IoItemRecord,
+  type IoNoticeUpstream,
   type IoRuleDraft,
   type IoRuleStanding,
   type IoRuleTestSample,
+  type ItemsListQuery,
   type RulesListArgs,
   type RulesRemoveResult,
   type DispatchedQuery,
@@ -355,6 +360,7 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { RequestWaitStore, parseGrantScope } from './request-wait.js';
 import { IoRuleEngine, IoRuleStore, type ExecutionInspection, type SessionResolveCmd } from './io-rules.js';
+import { IoItemStore } from './io-items.js';
 import {
   appointmentsAdd as compatAppointmentsAdd,
   appointmentsList as compatAppointmentsList,
@@ -966,8 +972,11 @@ export class Gateway {
   /** Unified IO rules store & runtime engine (feature `io.rules`). */
   readonly ioRules: IoRuleStore;
   readonly ioRuleEngine: IoRuleEngine;
+  /** Unified IO item record (feature `io.items`). */
+  readonly ioItems: IoItemStore;
   private readonly feedDeliverer: FeedDeliverer;
   private readonly pendingTurnNoticeDuration = new Map<string, number>();
+  private readonly pendingNoticeUpstream = new Map<string, IoNoticeUpstream>();
   /** Original `request.opened` seq per `(sessionKey, turnId, requestId)` so wait-state update events preserve `seq`. */
   private readonly openRequestSeq = new Map<string, number>();
   /** Subscribers for `KernelContext.requests.onChange` receiving `{ type: 'opened', updated: true, ... }` updates. */
@@ -1216,6 +1225,7 @@ export class Gateway {
         pinned: (key) => this.records.launchOf(key) !== undefined,
       },
       ...db,
+      onRecord: (e) => this.ioItems?.emitFromExplanation(e),
       log: (level, msg) => this.log(level, `router: ${msg}`),
     });
     const router = this.router;
@@ -1555,16 +1565,8 @@ export class Gateway {
         this.emitAgentEvent({ event: 'agent.needs_you', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `needs_you:${key}:${attention.seq}` });
       }
     });
-    // Emit local turn.completed events into agentEvent watches, and track session_ended for dispatches (EX-9).
+    // Emit local turn.completed events into agentEvent watches.
     this.hub.onEvent((e) => {
-      if (e.body.t === 'notice' && e.body.code === 'session_ended') {
-        try {
-          this.dispatches.markSessionEnded(e.sessionKey, e.ts, (id) => this.isWaitAlive(id));
-        } catch (err) {
-          this.log('warn', `dispatches: markSessionEnded(${e.sessionKey}) failed: ${(err as Error).message}`);
-        }
-        return;
-      }
       if (e.body.t !== 'turn.completed') return;
       const agent = this.agentOfSession(e.sessionKey);
       this.emitAgentEvent({
@@ -1711,6 +1713,31 @@ export class Gateway {
           this.log('warn', `dispatches: markAnswerListenerGone(${sessionKey}) failed: ${(err as Error).message}`);
         }
       },
+      onSessionWaitDelivered: (w, del, summary, outcome, reason) => {
+        if (!('session' in w.waiter)) return;
+        this.ioItems?.recordOutcome({
+          id: `out:${del.eventId}`,
+          kind: 'notice',
+          at: Date.now(),
+          code: del.event,
+          sessionKey: w.child.sessionKey,
+          eventId: del.eventId,
+          summary,
+          from: { sessionKey: w.child.sessionKey },
+          rules: [`wait:${w.id}`],
+          destinations: [
+            {
+              kind: 'agent',
+              sessionKey: w.waiter.session,
+              mode: 'wait',
+              outcome,
+              ...(reason !== undefined ? { reason } : {}),
+            },
+          ],
+          upstream: { kind: 'agent', sessionKey: w.waiter.session, basis: 'wait' },
+          ...(reason !== undefined ? { nobodyReason: reason } : {}),
+        });
+      },
       limits: {
         maxTimersPerTarget: c.policy.timerLimit,
         minTimerDelayMs: Math.round(c.policy.timerMinSeconds * 1000),
@@ -1787,10 +1814,13 @@ export class Gateway {
         if (!this.sessionExists(key)) return undefined;
         if (this.isObservedSession(key)) return true;
         const owners = this.ownerPrincipals();
+        const creator = this.placeRecord(key)?.creator;
+        if (creator !== undefined) return owners.includes(creator);
         const holder = this.sessionHolder(key, owners);
         if (holder !== undefined) return owners.includes(holder);
         return undefined;
       },
+      resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
     });
     this.ioRuleEngine = new IoRuleEngine({
       store: this.ioRules,
@@ -1802,6 +1832,19 @@ export class Gateway {
       isOwnerObservedSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
       isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
+      isSessionOwnerEligible: (key) => {
+        if (this.moduleSessionIsolated.get(key) === true) return false;
+        if (this.isSharedListenSession(key)) return false;
+        if (!this.sessionExists(key)) return undefined;
+        if (this.isObservedSession(key)) return true;
+        const owners = this.ownerPrincipals();
+        const creator = this.placeRecord(key)?.creator;
+        if (creator !== undefined) return owners.includes(creator);
+        const holder = this.sessionHolder(key, owners);
+        if (holder !== undefined) return owners.includes(holder);
+        return undefined;
+      },
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
       isChannelReachable: (target) => {
@@ -1901,6 +1944,48 @@ export class Gateway {
       },
       log: (level, msg, data) => this.log(level, msg, data),
     });
+    this.ioItems = new IoItemStore({
+      recordsDb: this.records.db,
+      routerDb: this.router.explanationDb,
+      waitsDb: this.waits.dispatcher.registry.db,
+      listenDb: this.listen.manager.db,
+      ...(log instanceof SqliteSessionLog ? { logDb: log.db } : {}),
+      authorize: (origin) => this.authorizeOwnerOrHost(origin, 'items.list'),
+    });
+    this.feedDeliverer.onChange(this.localOrigin(''), (d) => this.ioItems.emitFromFeedDelivery(d));
+    this.waits.onNotice((person, notice) => {
+      const owners = new Set(this.ownerPrincipals());
+      const isTell = notice.block.event === 'notice' && notice.block.code === 'tell';
+      const sessionKey = notice.child || (notice.block.event === 'notice' ? notice.block.target : undefined) || undefined;
+      const summary =
+        notice.block.event === 'notice'
+          ? notice.block.text
+          : notice.block.event === 'turn.completed'
+            ? notice.block.lastText ?? notice.block.error?.message ?? `Turn ${notice.block.status}`
+            : notice.block.event === 'agent.needs_you'
+              ? notice.block.lastText ?? notice.block.state
+              : notice.block.event === 'agent.finished'
+                ? notice.block.lastText ?? `Session finished (${notice.block.status ?? 'completed'})`
+                : undefined;
+      const isOwnerPerson = owners.has(person);
+      this.ioItems.recordOutcome({
+        id: `out:${notice.eventId}`,
+        kind: isTell ? 'tell' : 'notice',
+        at: notice.at,
+        code: notice.block.event === 'notice' ? notice.block.code : notice.block.event,
+        ...(sessionKey ? { sessionKey } : {}),
+        eventId: notice.eventId,
+        ...(summary ? { summary } : {}),
+        from: { ...(sessionKey ? { sessionKey } : {}) },
+        rules: notice.wait !== null ? [`wait:${notice.wait}`] : [],
+        destinations: [{ kind: 'inbox', principal: person, outcome: 'delivered', seq: notice.seq }],
+        ...(notice.wait !== null && isOwnerPerson
+          ? { upstream: { kind: 'owner' as const, principal: person, basis: 'wait' as const } }
+          : isTell && isOwnerPerson
+            ? { upstream: { kind: 'owner' as const, principal: person, basis: 'letter' as const } }
+            : {}),
+      });
+    });
     this.hub.onEvent((e) => {
       if (e.visibility === 'internal' || !this.isOurSession(e.sessionKey)) return;
       if (e.body.t === 'request.opened') {
@@ -1937,8 +2022,10 @@ export class Gateway {
     this.onOwnerNotice(this.localOrigin(''), (notice) => {
       const durationMs = this.pendingTurnNoticeDuration.get(notice.eventId);
       if (durationMs !== undefined) this.pendingTurnNoticeDuration.delete(notice.eventId);
+      const upstream = this.pendingNoticeUpstream.get(notice.eventId);
+      if (upstream !== undefined) this.pendingNoticeUpstream.delete(notice.eventId);
       this.feedDeliverer.onOwnerNotice(notice, durationMs !== undefined ? { durationMs } : undefined);
-      this.dispatchRuleNoticeAgentObserve(notice, durationMs);
+      this.dispatchRuleNoticeAgentObserve(notice, durationMs, upstream);
     });
     // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
     this.hub.onEvent((e) => {
@@ -1950,6 +2037,43 @@ export class Gateway {
         this.listen.markTargetDead(e.sessionKey);
         this.liveTurns.delete(e.sessionKey);
         this.recentSessionTurnErrors.delete(e.sessionKey);
+        // Resolve upstream BEFORE markSessionEnded settles orphaned dispatches to 'completed'.
+        let endedUpstream: IoNoticeUpstream | undefined;
+        if (!e.sessionKey.startsWith('run:') && e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
+          endedUpstream = this.resolveSessionUpstream(e.sessionKey);
+        }
+        try {
+          this.dispatches.markSessionEnded(e.sessionKey, e.ts, (id) => this.isWaitAlive(id));
+        } catch (err) {
+          this.log('warn', `dispatches: markSessionEnded(${e.sessionKey}) failed: ${(err as Error).message}`);
+        }
+        if (endedUpstream?.kind === 'agent' && !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'finished')) {
+          this.dispatchSessionNotice({
+            eventId: `ended:${e.sessionKey}:${e.seq}`,
+            category: 'notice',
+            code: 'session.ended',
+            sessionKey: e.sessionKey,
+            text: Gateway.truncateHeadUtf16(b.message ? `Child session ${e.sessionKey} ended: ${b.message}` : `Child session ${e.sessionKey} ended.`, 2000),
+            ts: e.ts,
+            upstream: endedUpstream,
+          });
+        }
+      } else if (
+        b.t === 'session.state' &&
+        b.state === 'stalled' &&
+        e.ts >= this.startedAt &&
+        this.isOurSession(e.sessionKey) &&
+        (this.isObservedSession(e.sessionKey) || e.sessionKey.startsWith('observe:')) &&
+        !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'needs_you')
+      ) {
+        this.dispatchSessionNotice({
+          eventId: `stalled:${e.sessionKey}:${e.seq}`,
+          category: 'stalled',
+          code: 'session.stalled',
+          sessionKey: e.sessionKey,
+          text: `Session ${e.sessionKey} appears stalled.`,
+          ts: e.ts,
+        });
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
@@ -2026,8 +2150,7 @@ export class Gateway {
           b.error?.code === 'executor_restarted' &&
           e.visibility === 'participants' &&
           this.isOurSession(e.sessionKey) &&
-          !this.isSubagentSession(e.sessionKey) &&
-          this.ownerPrincipals().length > 0
+          !e.sessionKey.startsWith('run:')
         ) {
           this.emitTurnCutNotice(e.sessionKey, b.turnId, 'executor_restarted');
         }
@@ -2103,7 +2226,7 @@ export class Gateway {
           this.schedules.pauseAgentTurnSchedulesForSession(key, 'self_wake_limit');
         }
       },
-      onFired: (s, input) => this.onScheduleFired(s, input),
+      onFired: (s, input, scheduledAt) => this.onScheduleFired(s, input, scheduledAt),
       onError: (err, id, retryInMs) => this.log('warn', `schedule ${id}: ${(err as Error).message}${retryInMs !== undefined ? `; tried again in ${Math.round(retryInMs / 1000)} s` : ''}`),
       onFailed: (s, scheduledAt, err, kept) => this.scheduleFailed(s, scheduledAt, err, kept),
     });
@@ -2344,6 +2467,8 @@ export class Gateway {
       onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
       deliveriesList: async (origin, opts) => gw().deliveriesList(opts ?? {}, origin) as Awaited<ReturnType<KernelBackend['deliveriesList']>>,
       onDeliveryChange: (origin, fn) => gw().onDeliveryChange(origin, fn),
+      itemsList: async (origin, opts) => gw().itemsList(opts ?? {}, origin) as Awaited<ReturnType<NonNullable<KernelBackend['itemsList']>>>,
+      onItemChange: (origin, fn) => gw().onItemChange(origin, fn),
       turnNoticeAfterMs: () => gw().turnNoticeThresholdMs(),
       waitsAdd: async (origin, req) => {
         const key = req.child.sessionKey;
@@ -6714,24 +6839,24 @@ ${a.summary}` }],
   }
 
   /**
-   * Harness-agnostic owner feed notice emitted once per cut turn (`eventId = 'turn_cut:' + turnId`)
-   * when a running turn from a prior daemon settles `ambiguous (host_restarted)` without adoption.
+   * Harness-agnostic notice emitted once per cut turn (`eventId = 'turn_cut:' + turnId`)
+   * when a running turn from a prior daemon settles `ambiguous (host_restarted)` without adoption,
+   * routed to the session's direct upstream (or matching rules).
    */
   private emitTurnCutNotice(sessionKey: string, turnId: string, reason: 'host_restarted' | 'executor_restarted' = 'host_restarted'): void {
+    if (sessionKey.startsWith('run:')) return;
     const agentName = this.laneInfo.get(sessionKey)?.agent.name ?? this.records.agentOf(sessionKey) ?? this.o.config.defaultAgent;
     const what = reason === 'executor_restarted' ? 'an executor restart' : 'a daemon restart';
     const raw = `Turn ${turnId} on session ${sessionKey} (agent ${agentName}) was interrupted by ${what} and could not be resumed. Send a follow-up message to continue the session.`;
     const text = Gateway.truncateHeadUtf16(raw, 2000);
-    const target = Gateway.truncateHeadUtf16(sessionKey, 512);
-    this.waits.addOwnerNotice(
-      `turn_cut:${turnId}`,
-      {
-        code: 'turn_cut',
-        text,
-        target,
-      },
+    this.dispatchSessionNotice({
+      eventId: `turn_cut:${turnId}`,
+      category: 'failed',
+      code: 'turn_cut',
       sessionKey,
-    );
+      text,
+      critical: true,
+    });
   }
 
   private async restoreQueued(key: string): Promise<void> {
@@ -6832,6 +6957,24 @@ ${a.summary}` }],
         s.target.sessionKey,
       );
     }
+    this.ioItems.recordOutcome({
+      id: `sched:${s.id}:${scheduledAt}`,
+      kind: 'timer',
+      at: Date.now(),
+      code: 'schedule.failed',
+      ...(s.target?.sessionKey ? { sessionKey: s.target.sessionKey } : {}),
+      summary: cleanOneLine(redactLine(rawReason), 240) || `Schedule ${s.id} failed`,
+      from: {
+        scheduleId: s.id,
+        ...(s.createdBy ? { principal: s.createdBy } : {}),
+        sourceKind: 'timer',
+      },
+      rules: [`schedule:${s.id}`],
+      destinations: s.target?.sessionKey
+        ? [{ kind: 'agent', sessionKey: s.target.sessionKey, mode: 'wake', outcome: 'dropped', reason: cleanOneLine(redactLine(rawReason), 120) }]
+        : [{ kind: 'nobody', reason: cleanOneLine(redactLine(rawReason), 120) || 'schedule_failed' }],
+      nobodyReason: 'schedule_failed',
+    });
   }
 
   /**
@@ -9006,30 +9149,346 @@ ${a.summary}` }],
     return this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 0;
   }
 
-  /** True when `sessionKey` is a durable subagent child or matches an observed subagent child on a machine. */
-  private isSubagentSession(sessionKey: string): boolean {
-    if (sessionKey.startsWith('run:') || sessionKey.startsWith('subagent:')) return true;
-    if (this.dispatches.subagentParents().has(sessionKey)) return true;
+  /** Resolve whether `sessionKey` is a subagent/side-chain and, if known, its direct parent sessionKey (harness-agnostic). */
+  private resolveSubagentParentSession(sessionKey: string): { found: boolean; parentSessionKey?: string } {
     const row = this.index.get(sessionKey);
     const placement = this.placement(sessionKey);
-    const ids = new Set<string>([sessionKey]);
-    const addNative = (v: string | undefined) => {
-      if (!v) return;
-      ids.add(v);
+    const subagentParents = this.dispatches.subagentParents();
+    let rawParent: string | undefined = subagentParents.get(sessionKey) ?? row?.observe?.parent;
+    let isSub = rawParent !== undefined || sessionKey.startsWith('subagent:') || row?.observe?.sessionKind === 'subagent';
+    let machineParentKey: string | undefined;
+
+    if (!rawParent) {
+      const ids = new Set<string>([sessionKey]);
+      const addNative = (v: string | undefined) => {
+        if (!v) return;
+        ids.add(v);
+        const slash = v.indexOf('/');
+        if (slash >= 0 && slash + 1 < v.length) ids.add(v.slice(slash + 1));
+      };
+      addNative(placement?.nativeId);
+      addNative(row?.observeNative);
+      for (const v of Object.values(row?.natives ?? {})) addNative(v);
+      for (const m of this.machines()) {
+        for (const obs of m.observed ?? []) {
+          for (const child of obs.children ?? []) {
+            if (ids.has(child.id)) {
+              isSub = true;
+              rawParent = child.parent;
+              if (obs.sessionKey && obs.sessionKey !== sessionKey) {
+                machineParentKey = obs.sessionKey;
+              }
+              break;
+            }
+          }
+          if (rawParent !== undefined) break;
+        }
+        if (rawParent !== undefined) break;
+      }
+    }
+
+    if (!isSub) return { found: false };
+    if (machineParentKey) return { found: true, parentSessionKey: machineParentKey };
+    if (!rawParent) return { found: true };
+
+    if (
+      rawParent !== sessionKey &&
+      (this.sessionExists(rawParent) || this.knownListenTarget(rawParent) || this.providedOf(rawParent) !== undefined)
+    ) {
+      return { found: true, parentSessionKey: rawParent };
+    }
+
+    // Resolve parent native ID to a tracked sessionKey on observed machines or in SessionIndex.
+    // Match both exact `<machineId>/<nativeId>` and bare `<nativeId>`, preferring the child's machine.
+    const bareOf = (v: string): string => {
       const slash = v.indexOf('/');
-      if (slash >= 0 && slash + 1 < v.length) ids.add(v.slice(slash + 1));
+      return slash >= 0 && slash + 1 < v.length ? v.slice(slash + 1) : v;
     };
-    addNative(placement?.nativeId);
-    addNative(row?.observeNative);
-    for (const v of Object.values(row?.natives ?? {})) addNative(v);
+    const rawParentBare = bareOf(rawParent);
+    const nativeMatches = (v: string | undefined): boolean =>
+      v !== undefined && (v === rawParent || bareOf(v) === rawParentBare);
+    const childMachine = placement?.machine;
+
+    let fallbackObservedKey: string | undefined;
     for (const m of this.machines()) {
       for (const obs of m.observed ?? []) {
-        for (const child of obs.children ?? []) {
-          if (ids.has(child.id)) return true;
+        if (nativeMatches(obs.nativeId) && obs.sessionKey && obs.sessionKey !== sessionKey) {
+          if (!childMachine || m.name === childMachine) {
+            return { found: true, parentSessionKey: obs.sessionKey };
+          }
+          fallbackObservedKey ??= obs.sessionKey;
         }
       }
     }
+    if (fallbackObservedKey) return { found: true, parentSessionKey: fallbackObservedKey };
+
+    let fallbackIndexKey: string | undefined;
+    for (const candidateKey of this.hub.log.sessions()) {
+      if (candidateKey === sessionKey) continue;
+      const candidate = this.index.get(candidateKey);
+      if (!candidate) continue;
+      if (nativeMatches(candidate.observeNative) || Object.values(candidate.natives).some((v) => nativeMatches(v))) {
+        const candMachine = this.placement(candidateKey)?.machine;
+        if (!childMachine || candMachine === childMachine) {
+          return { found: true, parentSessionKey: candidate.sessionKey };
+        }
+        fallbackIndexKey ??= candidate.sessionKey;
+      }
+    }
+    if (fallbackIndexKey) return { found: true, parentSessionKey: fallbackIndexKey };
+    return { found: true };
+  }
+
+  /**
+   * Resolve the direct upstream addressee of a session notice (docs/design/notice-addressee/README.md §3.1):
+   * 1) Active Wait on `sessionKey` (session waiter -> agent; owner person waiter -> owner)
+   * 2) Harness-spawned subagent / side-chain parent (never falls through to owner)
+   * 3) Durable DispatchStore records (respects orphaned state; never resurrects stopped owner waits)
+   * 4) Hosted session starter (merely-followed observed sessions have no upstream -> `none`)
+   */
+  resolveSessionUpstream(sessionKey: string): IoNoticeUpstream {
+    const owners = new Set(this.ownerPrincipals());
+
+    // 1. Active waits
+    const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    for (const w of activeWaits) {
+      if ('session' in w.waiter && w.waiter.session !== sessionKey) {
+        return { kind: 'agent', sessionKey: w.waiter.session, basis: 'wait' };
+      }
+    }
+    for (const w of activeWaits) {
+      if ('person' in w.waiter && owners.has(w.waiter.person)) {
+        return { kind: 'owner', principal: w.waiter.person, basis: 'wait' };
+      }
+    }
+
+    // 2. Subagent / side-chain parent (generic signal; never falls through to owner)
+    const sub = this.resolveSubagentParentSession(sessionKey);
+    if (sub.found) {
+      if (sub.parentSessionKey) {
+        return { kind: 'agent', sessionKey: sub.parentSessionKey, basis: 'subagent_parent' };
+      }
+      return { kind: 'none', reason: 'untracked_parent' };
+    }
+
+    // 3. Durable dispatch records (excluding `kind === 'request'`, which is an ask/review turn)
+    const isWaitAlive = (waitId: string) => {
+      const w = this.waits.dispatcher.registry.get(waitId);
+      return w !== undefined && w.state === 'active';
+    };
+    const isSessionEnded = (key: string) =>
+      this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key));
+    const dispatches = this.dispatches
+      .list({ of: sessionKey, limit: 20 }, isWaitAlive, isSessionEnded)
+      .filter((d) => d.kind !== 'request');
+    const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? dispatches[0];
+    if (chosen) {
+      if (chosen.orphaned || chosen.state === 'orphaned') {
+        return { kind: 'none', reason: 'orphaned' };
+      }
+      if (chosen.by.sessionKey && chosen.by.sessionKey !== sessionKey) {
+        return { kind: 'agent', sessionKey: chosen.by.sessionKey, basis: 'dispatch' };
+      }
+      if (chosen.waiter && 'session' in chosen.waiter && chosen.waiter.session !== sessionKey) {
+        return { kind: 'agent', sessionKey: chosen.waiter.session, basis: 'dispatch' };
+      }
+      if (chosen.waiter && 'person' in chosen.waiter) {
+        return owners.has(chosen.waiter.person)
+          ? { kind: 'owner', principal: chosen.waiter.person, basis: 'dispatch' }
+          : { kind: 'none', reason: 'non_owner_starter' };
+      }
+      if (chosen.by.principal) {
+        return owners.has(chosen.by.principal)
+          ? { kind: 'owner', principal: chosen.by.principal, basis: 'dispatch' }
+          : { kind: 'none', reason: 'non_owner_starter' };
+      }
+    }
+
+    // 4. Hosted starter vs merely-followed observed session (`observe.origin !== 'pane'`)
+    if (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) {
+      return { kind: 'none', reason: 'no_upstream' };
+    }
+    if (sessionKey.startsWith('run:')) {
+      return { kind: 'none', reason: 'no_upstream' };
+    }
+    const creator = this.placeRecord(sessionKey)?.creator;
+    if (creator !== undefined) {
+      return owners.has(creator)
+        ? { kind: 'owner', principal: creator, basis: 'starter' }
+        : { kind: 'none', reason: 'non_owner_starter' };
+    }
+    if (this.moduleSessionIsolated.get(sessionKey) === true || this.isSharedListenSession(sessionKey)) {
+      return { kind: 'none', reason: 'non_owner_starter' };
+    }
+    const holder = this.sessionHolder(sessionKey, [...owners]);
+    if (holder !== undefined && !owners.has(holder)) {
+      return { kind: 'none', reason: 'non_owner_starter' };
+    }
+    return { kind: 'owner', basis: 'starter' };
+  }
+
+  private hasActiveWaitCovering(sessionKey: string, seq: number, event: 'needs_you' | 'finished'): boolean {
+    const owners = new Set(this.ownerPrincipals());
+    const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    for (const w of activeWaits) {
+      if (w.cursor >= seq) continue;
+      // WaitDispatcher delivers `session_ended` (`final: true`) to EVERY active wait regardless of `w.events`.
+      if (event !== 'finished' && !w.events.includes(event)) continue;
+      if ('session' in w.waiter) {
+        if (
+          w.waiter.session !== sessionKey &&
+          ((this.isOurSession(w.waiter.session) && this.sessionExists(w.waiter.session)) ||
+            this.knownListenTarget(w.waiter.session) ||
+            this.providedOf(w.waiter.session) !== undefined)
+        ) {
+          return true;
+        }
+      } else if (owners.has(w.waiter.person)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  /**
+   * Plan and dispatch a session notice through IO Rules once:
+   * - Owner inbox (`wait_notices`) ONLY when `plan.inbox` is true (direct owner upstream or explicit inbox rule)
+   * - Channel steps via `FeedDeliverer` (with `syntheticNoInbox` when `!plan.inbox`)
+   * - Agent observe / upstream steps via `ListenManager` (`enqueueRuleItem`)
+   */
+  private dispatchSessionNotice(args: {
+    eventId: string;
+    category: FeedDeliveryCategory;
+    code: string;
+    sessionKey: string;
+    text: string;
+    ts?: number;
+    durationMs?: number;
+    critical?: boolean;
+    upstream?: IoNoticeUpstream;
+  }): void {
+    if (this.stopped) return;
+    const planned = this.ioRuleEngine.planNotice({
+      category: args.category,
+      sessionKey: args.sessionKey,
+      noticeCode: args.code,
+      ...(args.critical !== undefined ? { critical: args.critical } : {}),
+      ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+      ...(args.upstream !== undefined ? { upstream: args.upstream } : {}),
+    });
+
+    const owners = this.ownerPrincipals();
+    const target = Gateway.truncateHeadUtf16(args.sessionKey, 512);
+    const ts = args.ts ?? Date.now();
+    const shouldWriteInbox = planned.plan.inbox && owners.length > 0;
+    const ruleIds = planned.matched.map((m) => m.ruleId);
+    const destinations: IoItemDestination[] = [];
+    const nobodyReason = planned.upstream.kind === 'none' ? planned.upstream.reason : 'no_addressee';
+
+    if (shouldWriteInbox) {
+      if (args.durationMs !== undefined) {
+        this.pendingTurnNoticeDuration.set(args.eventId, args.durationMs);
+      }
+      this.pendingNoticeUpstream.set(args.eventId, planned.upstream);
+      try {
+        // `waits.onNotice` records exact `(person, seq)` inbox outcomes synchronously for every owner.
+        this.waits.addOwnerNotice(
+          args.eventId,
+          {
+            code: args.code,
+            text: args.text,
+            target,
+          },
+          args.sessionKey,
+        );
+      } finally {
+        this.pendingTurnNoticeDuration.delete(args.eventId);
+        this.pendingNoticeUpstream.delete(args.eventId);
+      }
+      // Merge deciding rule IDs and upstream metadata (real channel receipts are live-enriched from `feed_deliveries`).
+      this.ioItems.recordOutcome({
+        id: `out:${args.eventId}`,
+        kind: 'notice',
+        at: ts,
+        code: args.code,
+        sessionKey: args.sessionKey,
+        eventId: args.eventId,
+        summary: args.text,
+        from: { sessionKey: args.sessionKey },
+        rules: ruleIds,
+        destinations: [],
+        upstream: planned.upstream,
+        nobodyReason,
+      });
+      return;
+    }
+
+    if (planned.channelSteps.length > 0) {
+      const synthetic: WaitNotice = {
+        seq: 0,
+        at: ts,
+        wait: null,
+        source: 'notice',
+        eventId: args.eventId,
+        event: 'notice',
+        child: args.sessionKey,
+        final: false,
+        read: false,
+        block: {
+          event: 'notice',
+          code: args.code,
+          text: args.text,
+          target,
+        },
+      };
+      this.feedDeliverer.onOwnerNotice(synthetic, {
+        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+        syntheticNoInbox: true,
+      });
+    }
+
+    if (planned.plan.agentObserveSteps.length > 0) {
+      const agentOutcomes = this.ioRuleEngine.dispatchAgentObserveForNotice({
+        eventId: args.eventId,
+        category: args.category,
+        sessionKey: args.sessionKey,
+        noticeCode: args.code,
+        text: args.text,
+        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+        upstream: planned.upstream,
+        plannedSteps: planned.plan.agentObserveSteps,
+      });
+      for (const ao of agentOutcomes) {
+        destinations.push({
+          kind: 'agent',
+          sessionKey: ao.sessionKey,
+          mode: 'observe',
+          outcome: ao.outcome,
+          ...(ao.reason !== undefined ? { reason: ao.reason } : {}),
+        });
+      }
+    }
+
+    this.ioItems.recordOutcome({
+      id: `out:${args.eventId}`,
+      kind: 'notice',
+      at: ts,
+      code: args.code,
+      sessionKey: args.sessionKey,
+      eventId: args.eventId,
+      summary: args.text,
+      from: { sessionKey: args.sessionKey },
+      rules: ruleIds,
+      destinations,
+      upstream: planned.upstream,
+      nobodyReason,
+    });
+  }
+
+  /** True when `sessionKey` is a task run, durable subagent child, or matches a harness-spawned subagent signal. */
+  private isSubagentSession(sessionKey: string): boolean {
+    if (sessionKey.startsWith('run:') || sessionKey.startsWith('subagent:')) return true;
+    return this.resolveSubagentParentSession(sessionKey).found;
   }
 
   /** Replace lone UTF-16 surrogates with U+FFFD (target-agnostic equivalent of String.prototype.toWellFormed). */
@@ -9094,6 +9553,10 @@ ${a.summary}` }],
     if (this.stopped) return;
     if (e.visibility !== 'participants') return;
     if (b.status !== 'completed' && b.status !== 'failed') return;
+    if (!this.isOurSession(e.sessionKey)) return;
+    // Task runs (`run:*`) report lifecycle via `WaitDispatcher` (`agent.finished`) and `run.ended`, never wait-free turn notices.
+    if (e.sessionKey.startsWith('run:')) return;
+
     const failed = b.status === 'failed';
     if (
       failed &&
@@ -9105,22 +9568,28 @@ ${a.summary}` }],
       // timer/schedule id and reason (never duplicated with a generic `turn.failed` notice).
       return;
     }
-    let finishedPlan: { writeInbox: boolean; hasChannelDelivery: boolean; hasAgentObserve: boolean } | undefined;
-    let finishedElapsed = 0;
+
+    if (!failed && !this.ioRules.getPlanningRules({ includeAll: false }).some((r) => r.on.includes('finished'))) {
+      // Fast path: no active rule listens to `finished` turns, so skip upstream resolution.
+      return;
+    }
+
+    const upstream = this.resolveSessionUpstream(e.sessionKey);
+    let finishedElapsed: number | undefined;
     if (!failed) {
       const eventElapsed = Math.max(0, e.ts - live.startedAt);
       const wallElapsed = Math.max(0, Date.now() - live.wallAt);
       finishedElapsed = Math.min(eventElapsed, wallElapsed);
-      finishedPlan = this.ioRuleEngine.planFinishedTurn({
+      const finishedPlan = this.ioRuleEngine.planFinishedTurn({
         sessionKey: e.sessionKey,
         durationMs: finishedElapsed,
+        upstream,
       });
+      // Silent completed turns (no matching `finished` rule) are not notices.
       if (!finishedPlan.writeInbox && !finishedPlan.hasChannelDelivery && !finishedPlan.hasAgentObserve) return;
     }
-    if (!this.isOurSession(e.sessionKey) || this.isSubagentSession(e.sessionKey)) return;
-    const owners = new Set(this.ownerPrincipals());
-    if (owners.size === 0) return;
 
+    const owners = new Set(this.ownerPrincipals());
     // Match WaitDispatcher coverage and delivery rules: suppress only when an active wait will deliver THIS turn.
     const activeWaits = this.waits.dispatcher.registry.list({ child: e.sessionKey, state: 'active' });
     for (const w of activeWaits) {
@@ -9156,46 +9625,17 @@ ${a.summary}` }],
     const parts = [failSummary, safeAnswer].filter(Boolean);
     const text = Gateway.truncateHeadUtf16(parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.'), 2000);
     const eventId = `turn-notice:${e.sessionKey}:${b.turnId}`;
-    if (!failed && finishedPlan && !finishedPlan.writeInbox) {
-      // Channel-only `finished` rule (no `inbox` step and `waits.turnNoticeAfterMs === 0`):
-      // dispatch directly to `FeedDeliverer` without writing an unsolicited `WaitNotice` to the inbox.
-      const synthetic: WaitNotice = {
-        seq: 0,
-        at: e.ts || Date.now(),
-        wait: null,
-        source: 'notice',
-        eventId,
-        event: 'notice',
-        child: e.sessionKey,
-        final: false,
-        read: false,
-        block: {
-          event: 'notice',
-          code: 'turn.completed',
-          text,
-          target: e.sessionKey,
-        },
-      };
-      this.feedDeliverer.onOwnerNotice(synthetic, { durationMs: finishedElapsed, syntheticNoInbox: true });
-      this.dispatchRuleNoticeAgentObserve(synthetic, finishedElapsed);
-      return;
-    }
-    if (!failed) {
-      this.pendingTurnNoticeDuration.set(eventId, finishedElapsed);
-    }
-    try {
-      this.waits.addOwnerNotice(
-        eventId,
-        {
-          code: failed ? 'turn.failed' : 'turn.completed',
-          text,
-          target: e.sessionKey,
-        },
-        e.sessionKey,
-      );
-    } finally {
-      this.pendingTurnNoticeDuration.delete(eventId);
-    }
+
+    this.dispatchSessionNotice({
+      eventId,
+      category: failed ? 'failed' : 'finished',
+      code: failed ? 'turn.failed' : 'turn.completed',
+      sessionKey: e.sessionKey,
+      text,
+      ts: e.ts || Date.now(),
+      ...(finishedElapsed !== undefined ? { durationMs: finishedElapsed } : {}),
+      upstream,
+    });
   }
 
   /**
@@ -9459,7 +9899,7 @@ ${a.summary}` }],
       }
     }
     if (opts?.checkEnded) {
-      if (this.index.get(key)?.endedAt !== undefined) {
+      if (this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key))) {
         return { code: 'delegate_unavailable', reason: `delegate session ${key} has ended` };
       }
       if (this.index.archivedAt(key) !== undefined) {
@@ -9558,7 +9998,7 @@ ${a.summary}` }],
     await lane.take((i) => i.inputId === inputId, 'withdrawn');
   }
 
-  private dispatchRuleNoticeAgentObserve(notice: WaitNotice, durationMs?: number): void {
+  private dispatchRuleNoticeAgentObserve(notice: WaitNotice, durationMs?: number, upstream?: IoNoticeUpstream): void {
     const b = notice.block;
     let category: 'failed' | 'finished' | 'letter' | 'stalled' | 'notice' | undefined;
     let noticeCode: string | undefined;
@@ -9569,6 +10009,7 @@ ${a.summary}` }],
       text = b.text;
       if (!sessionKey && b.target) sessionKey = b.target;
       if (b.code === 'tell' || b.code === 'mail') category = 'letter';
+      else if (b.code === 'session.stalled') category = 'stalled';
       else if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') category = 'failed';
       else if (b.code === 'turn.completed') category = 'finished';
       else category = 'notice';
@@ -9582,7 +10023,7 @@ ${a.summary}` }],
     } else {
       return;
     }
-    this.ioRuleEngine.dispatchAgentObserveForNotice({
+    const agentOutcomes = this.ioRuleEngine.dispatchAgentObserveForNotice({
       eventId: notice.eventId,
       category,
       sessionKey,
@@ -9590,7 +10031,29 @@ ${a.summary}` }],
       text,
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(notice.wait !== null ? { fromWait: true } : {}),
+      ...(upstream !== undefined ? { upstream } : {}),
     });
+    if (agentOutcomes.length > 0) {
+      this.ioItems.recordOutcome({
+        id: `out:${notice.eventId}`,
+        kind: category === 'letter' ? 'tell' : 'notice',
+        at: notice.at,
+        code: noticeCode ?? category,
+        ...(sessionKey ? { sessionKey } : {}),
+        eventId: notice.eventId,
+        summary: text,
+        from: { ...(sessionKey ? { sessionKey } : {}) },
+        rules: [...new Set(agentOutcomes.map((ao) => ao.ruleId))],
+        destinations: agentOutcomes.map((ao) => ({
+          kind: 'agent' as const,
+          sessionKey: ao.sessionKey,
+          mode: 'observe' as const,
+          outcome: ao.outcome,
+          ...(ao.reason !== undefined ? { reason: ao.reason } : {}),
+        })),
+        ...(upstream !== undefined ? { upstream } : {}),
+      });
+    }
   }
 
   private inspectExecutionStateForOverturn(
@@ -12033,6 +12496,34 @@ ${a.summary}` }],
     return this.feedDeliverer.onChange(origin, fn);
   }
 
+  private authorizeOwnerOrHost(
+    origin: Origin,
+    op: string,
+  ): { ok: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return { ok: false, code: 'forbidden', message: `backend keys cannot call ${op}`, detail: { reason: 'backend_key' } };
+    }
+    const owners = new Set(this.ownerPrincipals());
+    const isOwner =
+      origin.kind === 'human' &&
+      origin.principal !== null &&
+      (owners.has(origin.principal.id) || (origin.principal.labels ?? []).includes('owner'));
+    if (!isHostOrigin(origin) && !isOwner) {
+      return { ok: false, code: 'forbidden', message: `${op} is restricted to owners and the host`, detail: { reason: 'not_owner' } };
+    }
+    return { ok: true };
+  }
+
+  /** Unified owner/host-only IO item record (feature `io.items`). */
+  itemsList(q: ItemsListQuery, origin: Origin): Outcome {
+    return this.ioItems.list(origin, q);
+  }
+
+  /** Subscribe to live IO item record updates (owner/host only, feature `io.items`). */
+  onItemChange(origin: Origin, fn: (item: IoItemRecord) => void): () => void {
+    return this.ioItems.onChange(origin, fn);
+  }
+
   dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
     if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
     if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > DISPATCH_LIMIT_MAX)) {
@@ -12169,8 +12660,26 @@ ${a.summary}` }],
 
   private onRunEnded(frame: RunEnded, info: { agent: string }): void {
     // Before any cleanup: the run's waits hear `finished` (a person's row is in the feed before run.ended goes out).
-    this.waits.runEnded(frame.sessionKey, `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`);
+    const endedEventId = this.waits.runEnded(frame.sessionKey, `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`);
     this.cleanupSessionWatches(frame.sessionKey, `run ${frame.runId} ${frame.status}`);
+    // Wait deliveries already recorded their exact per-waiter outcomes under `out:${endedEventId}`;
+    // merge `host` (if connected) or record `nobody` under the exact same outcome ID.
+    const eventId = endedEventId ?? `run_ended:${frame.runId}`;
+    const destinations: IoItemDestination[] =
+      this.host.hostName() !== undefined ? [{ kind: 'host', outcome: 'queued' }] : [];
+    this.ioItems.recordOutcome({
+      id: `out:${eventId}`,
+      kind: 'notice',
+      at: Date.now(),
+      code: 'run.ended',
+      sessionKey: frame.sessionKey,
+      eventId,
+      summary: `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`,
+      from: { sessionKey: frame.sessionKey },
+      rules: [],
+      destinations,
+      nobodyReason: 'no_upstream',
+    });
     this.emitAgentEvent({
       event: 'agent.finished',
       sessionKey: frame.sessionKey,
@@ -12245,10 +12754,41 @@ ${a.summary}` }],
   }
 
   /** Forward schedule firings to any matching `schedule` watches (excluding the schedule's own target session). */
-  private onScheduleFired(s: Schedule, input: InputRecord): void {
+  private onScheduleFired(s: Schedule, input: InputRecord, scheduledAt?: number): void {
     if (this.stopped) return;
-    if (!this.watches.registry.list({ sourceKind: 'schedule' }).length) return;
     const at = Date.parse(String(input.channelContext.firedAt)) || Date.now();
+    const idAt = scheduledAt ?? at;
+    const schedDests: IoItemDestination[] = [];
+    if (s.action === 'turn' && s.target?.sessionKey) {
+      schedDests.push({ kind: 'agent', sessionKey: s.target.sessionKey, mode: 'wake', outcome: 'delivered' });
+    } else if (s.action === 'message' && s.route) {
+      schedDests.push({
+        kind: 'channel',
+        channel: s.route.channel,
+        account: s.route.account,
+        conversationId: s.route.conversationId,
+        outcome: 'delivered',
+      });
+    } else if (s.action === 'host') {
+      schedDests.push({ kind: 'host', outcome: 'queued' });
+    }
+    this.ioItems.recordOutcome({
+      id: `sched:${s.id}:${idAt}`,
+      kind: 'timer',
+      at,
+      code: 'schedule.fired',
+      ...(s.target?.sessionKey ? { sessionKey: s.target.sessionKey } : {}),
+      summary: cleanOneLine(s.text, 240),
+      from: {
+        scheduleId: s.id,
+        ...(s.createdBy ? { principal: s.createdBy } : {}),
+        sourceKind: 'timer',
+      },
+      rules: [`schedule:${s.id}`],
+      destinations: schedDests,
+      nobodyReason: 'no_target',
+    });
+    if (!this.watches.registry.list({ sourceKind: 'schedule' }).length) return;
     const env: InboundEnvelope = {
       v: PROTOCOL_VERSION,
       id: input.inputId,

@@ -24,6 +24,8 @@ const names = [
   'DispatchRecord', 'DispatchedQuery', 'DispatchedAnswer',
   // Feed channel deliveries (HOSTS §4.41; FD-1..FD-5)
   'FeedDeliveryStatus', 'FeedDeliveryCategory', 'FeedRouteCategory', 'FeedDelivery', 'DeliveriesListQuery', 'DeliveriesListAnswer',
+  // Unified IO item record (feature io.items)
+  'IoItemKind', 'IoItemFrom', 'IoItemDestination', 'IoItemRecord', 'ItemsListQuery', 'ItemsListAnswer',
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',
@@ -51,7 +53,7 @@ const names = [
   // Two-slot host updates (docs/design/two-slot/README.md; TS-10)
   'SlotId', 'SlotState', 'SlotEntry', 'FailedVersion', 'HandoverOutcome', 'HandoverMetrics', 'ProbationState', 'HostSlotsStatus', 'SlotsChanged', 'KeeperToDaemonMsg', 'DaemonToKeeperMsg',
   // Unified IO Rules (docs/design/io-rules/README.md; feature io.rules)
-  'RuleDuration', 'IoEventKind', 'IoRuleCondition', 'IoRuleTarget', 'IoRuleStanding', 'IoRuleStep', 'IoRuleSource', 'IoRuleDraft', 'IoRule', 'IoRuleTestSample', 'IoRuleSkippedStep', 'IoRuleTestMatch', 'IoRulePlannedStep', 'IoRuleExecutionPlan', 'IoRuleTestResult', 'RulesListArgs', 'RulesListResult', 'RulesAddArgs', 'RulesAddResult', 'RulesRemoveArgs', 'RulesRemoveResult', 'RulesTestArgs', 'RulesTestResult',
+  'RuleDuration', 'IoEventKind', 'IoNoticeUpstream', 'IoRuleCondition', 'IoRuleTarget', 'IoRuleStanding', 'IoRuleStep', 'IoRuleSource', 'IoRuleDraft', 'IoRule', 'IoRuleTestSample', 'IoRuleSkippedStep', 'IoRuleTestMatch', 'IoRulePlannedStep', 'IoRuleExecutionPlan', 'IoRuleTestResult', 'RulesListArgs', 'RulesListResult', 'RulesAddArgs', 'RulesAddResult', 'RulesRemoveArgs', 'RulesRemoveResult', 'RulesTestArgs', 'RulesTestResult',
 ];
 /** Modules whose admin contribution declares schemas, and where they go. */
 const modules = [

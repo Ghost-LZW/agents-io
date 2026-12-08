@@ -41,6 +41,9 @@ import type {
   DispatchedAnswer,
   DispatchedQuery,
   FeedDelivery,
+  IoItemRecord,
+  ItemsListAnswer,
+  ItemsListQuery,
   ExternalCalloutAnswer,
   ExternalCalloutArgs,
   ExternalSender,
@@ -250,7 +253,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'timers', 'slots', 'http', 'release', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'rules',
+  'schedules', 'timers', 'slots', 'http', 'release', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'items', 'rules',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1238,6 +1241,10 @@ export interface KernelBackend {
   deliveriesList(origin: Origin, opts?: DeliveriesListQuery): Promise<{ ok: true; value: DeliveriesListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.deliveries.onChange`: subscribe to live feed channel delivery receipt updates (owner-only). */
   onDeliveryChange(origin: Origin, fn: (receipt: FeedDelivery) => void): () => void;
+  /** `KernelContext.items.list`: list unified IO item records (owner-only). */
+  itemsList?(origin: Origin, opts?: ItemsListQuery): Promise<{ ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.items.onChange`: subscribe to live IO item record updates (owner-only). */
+  onItemChange?(origin: Origin, fn: (item: IoItemRecord) => void): () => void;
   /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
   turnNoticeAfterMs(): number;
   /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
@@ -1801,6 +1808,41 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: deliveries.onChange requires an owner origin`);
         }
         return live().onDeliveryChange(origin, fn);
+      },
+    },
+    items: {
+      list: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: items.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: items.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: items.list requires an owner origin`);
+        }
+        const o = isObject(opts) ? opts : {};
+        if (o.limit !== undefined && (typeof o.limit !== 'number' || !Number.isInteger(o.limit) || o.limit < 1)) {
+          throw new Error(`module ${id}: items.list: limit must be a positive integer`);
+        }
+        if (o.since !== undefined && (typeof o.since !== 'number' || !Number.isInteger(o.since) || o.since < 0)) {
+          throw new Error(`module ${id}: items.list: since must be a non-negative integer`);
+        }
+        if (o.until !== undefined && (typeof o.until !== 'number' || !Number.isInteger(o.until) || o.until < 0)) {
+          throw new Error(`module ${id}: items.list: until must be a non-negative integer`);
+        }
+        const fn = live().itemsList;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'items.list is not supported' };
+        return fn(origin, o as ItemsListQuery);
+      },
+      onChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: items.onChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: items.onChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: items.onChange refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: items.onChange requires an owner origin`);
+        }
+        const sub = live().onItemChange;
+        if (!sub) return () => {};
+        return sub(origin, fn);
       },
     },
     waits: {

@@ -1,0 +1,187 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { IoNoticeUpstream } from './rules.js';
+
+/*
+ * Unified IO item record (feature `io.items`, docs/design/notice-addressee/README.md).
+ * One owner/host-only read model over every item received from outside
+ * (channel message, webhook, tell/ask, fired timer/schedule) or produced by the
+ * host (notice, request, reminder), with where it came from, which rules decided,
+ * and every destination + outcome — including items that went to nobody.
+ */
+
+export const IoItemKind = Type.Union([
+  Type.Literal('channel_message'),
+  Type.Literal('webhook'),
+  Type.Literal('tell'),
+  Type.Literal('ask'),
+  Type.Literal('timer'),
+  Type.Literal('notice'),
+  Type.Literal('request'),
+  Type.Literal('reminder'),
+]);
+export type IoItemKind = Static<typeof IoItemKind>;
+
+export const IO_ITEM_KINDS = [
+  'channel_message',
+  'webhook',
+  'tell',
+  'ask',
+  'timer',
+  'notice',
+  'request',
+  'reminder',
+] as const;
+
+export const IoItemFrom = Type.Object(
+  {
+    channel: Type.Optional(Type.String()),
+    account: Type.Optional(Type.String()),
+    conversationId: Type.Optional(Type.String()),
+    sender: Type.Optional(Type.String()),
+    principal: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    sessionKey: Type.Optional(Type.String()),
+    scheduleId: Type.Optional(Type.String()),
+    timerId: Type.Optional(Type.String()),
+    webhook: Type.Optional(Type.String()),
+    sourceKind: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type IoItemFrom = Static<typeof IoItemFrom>;
+
+export const IoItemDestination = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal('inbox'),
+      principal: Type.Optional(Type.String()),
+      outcome: Type.Union([
+        Type.Literal('delivered'),
+        Type.Literal('skipped'),
+        Type.Literal('folded'),
+      ]),
+      seq: Type.Optional(Type.Integer()),
+      reason: Type.Optional(Type.String()),
+    },
+    { additionalProperties: true },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('channel'),
+      channel: Type.String(),
+      account: Type.String(),
+      conversationId: Type.Optional(Type.String()),
+      target: Type.Optional(Type.String()),
+      outcome: Type.Union([
+        Type.Literal('sending'),
+        Type.Literal('delivered'),
+        Type.Literal('closed'),
+        Type.Literal('failed'),
+        Type.Literal('folded'),
+        Type.Literal('skipped'),
+      ]),
+      deliveryId: Type.Optional(Type.String()),
+      reason: Type.Optional(Type.String()),
+    },
+    { additionalProperties: true },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('agent'),
+      sessionKey: Type.String(),
+      agent: Type.Optional(Type.String()),
+      mode: Type.Optional(
+        Type.Union([
+          Type.Literal('dispatch'),
+          Type.Literal('context'),
+          Type.Literal('digest'),
+          Type.Literal('wake'),
+          Type.Literal('observe'),
+          Type.Literal('answer'),
+          Type.Literal('wait'),
+        ]),
+      ),
+      outcome: Type.Union([
+        Type.Literal('delivered'),
+        Type.Literal('queued'),
+        Type.Literal('rejected'),
+        Type.Literal('dropped'),
+        Type.Literal('skipped'),
+      ]),
+      reason: Type.Optional(Type.String()),
+    },
+    { additionalProperties: true },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('host'),
+      backend: Type.Optional(Type.String()),
+      bindingId: Type.Optional(Type.String()),
+      outcome: Type.Union([
+        Type.Literal('queued'),
+        Type.Literal('deferred'),
+        Type.Literal('redispatched'),
+        Type.Literal('dropped'),
+        Type.Literal('skipped'),
+      ]),
+      reason: Type.Optional(Type.String()),
+    },
+    { additionalProperties: true },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('nobody'),
+      reason: Type.String(),
+    },
+    { additionalProperties: true },
+  ),
+]);
+export type IoItemDestination = Static<typeof IoItemDestination>;
+
+export const IoItemRecord = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    kind: IoItemKind,
+    at: Type.Number(),
+    code: Type.Optional(Type.String()),
+    sessionKey: Type.Optional(Type.String()),
+    requestId: Type.Optional(Type.String()),
+    inputId: Type.Optional(Type.String()),
+    eventId: Type.Optional(Type.String()),
+    summary: Type.Optional(Type.String()),
+    from: IoItemFrom,
+    rules: Type.Array(Type.String()),
+    destinations: Type.Array(IoItemDestination),
+    wentToNobody: Type.Boolean(),
+    upstream: Type.Optional(IoNoticeUpstream),
+  },
+  { additionalProperties: true },
+);
+export type IoItemRecord = Static<typeof IoItemRecord>;
+
+export const ITEMS_LIMIT_DEFAULT = 50;
+export const ITEMS_LIMIT_MAX = 500;
+
+export const ItemsListQueryFields = {
+  since: Type.Optional(Type.Integer({ minimum: 0 })),
+  until: Type.Optional(Type.Integer({ minimum: 0 })),
+  kind: Type.Optional(IoItemKind),
+  kinds: Type.Optional(Type.Array(IoItemKind, { minItems: 1, maxItems: 16 })),
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  addressee: Type.Optional(Type.String({ minLength: 1 })),
+  nobody: Type.Optional(Type.Boolean()),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEMS_LIMIT_MAX })),
+  cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+};
+
+export const ItemsListQuery = Type.Object(ItemsListQueryFields, { additionalProperties: false });
+export type ItemsListQuery = Static<typeof ItemsListQuery>;
+
+export const ItemsListAnswer = Type.Object(
+  {
+    items: Type.Array(IoItemRecord),
+    nextCursor: Type.Optional(Type.String()),
+    hasMore: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type ItemsListAnswer = Static<typeof ItemsListAnswer>;

@@ -2677,6 +2677,7 @@ export class FeedDeliverer {
     const b = notice.block;
     if (b.event === 'notice') {
       if (b.code === 'tell') return 'letter';
+      if (b.code === 'session.stalled') return 'stalled';
       if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') return 'failed';
       if (
         b.code === 'request.expired_parked' ||

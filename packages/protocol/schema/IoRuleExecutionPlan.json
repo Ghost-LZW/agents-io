@@ -89,6 +89,19 @@
                 "additionalProperties": false,
                 "type": "object",
                 "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "upstream",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
                   "kind",
                   "channel"
                 ],
@@ -271,6 +284,19 @@
                 "properties": {
                   "kind": {
                     "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "upstream",
                     "type": "string"
                   }
                 }
@@ -469,6 +495,19 @@
                 "additionalProperties": false,
                 "type": "object",
                 "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "upstream",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
                   "kind",
                   "channel"
                 ],
@@ -657,6 +696,19 @@
               "additionalProperties": false,
               "type": "object",
               "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "upstream",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
                 "kind",
                 "channel"
               ],
@@ -836,6 +888,19 @@
               "properties": {
                 "kind": {
                   "const": "inbox",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "upstream",
                   "type": "string"
                 }
               }
@@ -1033,6 +1098,19 @@
                 "additionalProperties": false,
                 "type": "object",
                 "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "upstream",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
                   "kind",
                   "channel"
                 ],
@@ -1186,6 +1264,19 @@
                 "properties": {
                   "kind": {
                     "const": "inbox",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "upstream",
                     "type": "string"
                   }
                 }

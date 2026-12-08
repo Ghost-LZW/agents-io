@@ -309,6 +309,7 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
+  const meta = target?.entry;
   return {
     input: input ? 'pane' : 'none',
     answers: input && cards ? 'screen' : 'none',
@@ -316,6 +317,8 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
     fidelity: 'transcript',
     where,
     ...(pane ? { pane } : {}),
+    ...(typeof meta?.parent === 'string' && meta.parent ? { parent: meta.parent } : {}),
+    ...(meta?.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
     note: input ? `messages are typed into ${where} as you` : `read only: ${where === 'its terminal' ? 'a terminal' : where}; type in its terminal`,
   };
 }

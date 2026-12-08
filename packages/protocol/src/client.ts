@@ -43,6 +43,7 @@ import {
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
 import { DeliveriesListQueryFields } from './deliveries.js';
+import { ItemsListQueryFields } from './items.js';
 import {
   ExecObservedChild,
   ExecutorUpdatePolicy,
@@ -857,6 +858,11 @@ export const ClientFrame = Type.Union([
    * Owner or host connections only; non-owners and backend keys receive `forbidden`. Value: `DeliveriesListAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('deliveries.list'), id: Type.String(), ...DeliveriesListQueryFields }, { additionalProperties: false }),
+  /**
+   * Unified owner/host-only IO item record (feature `io.items`, docs/design/notice-addressee/README.md).
+   * Owner or host connections only; non-owners, agents, and backend keys receive `forbidden`. Value: `ItemsListAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('items.list'), id: Type.String(), ...ItemsListQueryFields }, { additionalProperties: false }),
   /**
    * The connection's person's feed of notices. Value: `NoticesReadResult`: unread rows (every row
    * with `all`) with `seq > after`, oldest first, at most `limit` (default 100); only those of
@@ -1831,5 +1837,5 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'agents.list', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'items.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'agents.list', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

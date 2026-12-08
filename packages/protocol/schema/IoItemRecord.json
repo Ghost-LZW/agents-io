@@ -1,0 +1,498 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoItemRecord",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "id",
+    "kind",
+    "at",
+    "from",
+    "rules",
+    "destinations",
+    "wentToNobody"
+  ],
+  "properties": {
+    "id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "const": "channel_message",
+          "type": "string"
+        },
+        {
+          "const": "webhook",
+          "type": "string"
+        },
+        {
+          "const": "tell",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "type": "string"
+        },
+        {
+          "const": "timer",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "type": "string"
+        },
+        {
+          "const": "request",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "type": "string"
+        }
+      ]
+    },
+    "at": {
+      "type": "number"
+    },
+    "code": {
+      "type": "string"
+    },
+    "sessionKey": {
+      "type": "string"
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "inputId": {
+      "type": "string"
+    },
+    "eventId": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "from": {
+      "additionalProperties": true,
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionKey": {
+          "type": "string"
+        },
+        "scheduleId": {
+          "type": "string"
+        },
+        "timerId": {
+          "type": "string"
+        },
+        "webhook": {
+          "type": "string"
+        },
+        "sourceKind": {
+          "type": "string"
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "destinations": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "kind",
+              "outcome"
+            ],
+            "properties": {
+              "kind": {
+                "const": "inbox",
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "const": "delivered",
+                    "type": "string"
+                  },
+                  {
+                    "const": "skipped",
+                    "type": "string"
+                  },
+                  {
+                    "const": "folded",
+                    "type": "string"
+                  }
+                ]
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "kind",
+              "channel",
+              "account",
+              "outcome"
+            ],
+            "properties": {
+              "kind": {
+                "const": "channel",
+                "type": "string"
+              },
+              "channel": {
+                "type": "string"
+              },
+              "account": {
+                "type": "string"
+              },
+              "conversationId": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "const": "sending",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivered",
+                    "type": "string"
+                  },
+                  {
+                    "const": "closed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "folded",
+                    "type": "string"
+                  },
+                  {
+                    "const": "skipped",
+                    "type": "string"
+                  }
+                ]
+              },
+              "deliveryId": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "kind",
+              "sessionKey",
+              "outcome"
+            ],
+            "properties": {
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              },
+              "sessionKey": {
+                "type": "string"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "mode": {
+                "anyOf": [
+                  {
+                    "const": "dispatch",
+                    "type": "string"
+                  },
+                  {
+                    "const": "context",
+                    "type": "string"
+                  },
+                  {
+                    "const": "digest",
+                    "type": "string"
+                  },
+                  {
+                    "const": "wake",
+                    "type": "string"
+                  },
+                  {
+                    "const": "observe",
+                    "type": "string"
+                  },
+                  {
+                    "const": "answer",
+                    "type": "string"
+                  },
+                  {
+                    "const": "wait",
+                    "type": "string"
+                  }
+                ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "const": "delivered",
+                    "type": "string"
+                  },
+                  {
+                    "const": "queued",
+                    "type": "string"
+                  },
+                  {
+                    "const": "rejected",
+                    "type": "string"
+                  },
+                  {
+                    "const": "dropped",
+                    "type": "string"
+                  },
+                  {
+                    "const": "skipped",
+                    "type": "string"
+                  }
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "kind",
+              "outcome"
+            ],
+            "properties": {
+              "kind": {
+                "const": "host",
+                "type": "string"
+              },
+              "backend": {
+                "type": "string"
+              },
+              "bindingId": {
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "const": "queued",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deferred",
+                    "type": "string"
+                  },
+                  {
+                    "const": "redispatched",
+                    "type": "string"
+                  },
+                  {
+                    "const": "dropped",
+                    "type": "string"
+                  },
+                  {
+                    "const": "skipped",
+                    "type": "string"
+                  }
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "properties": {
+              "kind": {
+                "const": "nobody",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "wentToNobody": {
+      "type": "boolean"
+    },
+    "upstream": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            },
+            "principal": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "basis": {
+              "anyOf": [
+                {
+                  "const": "wait",
+                  "type": "string"
+                },
+                {
+                  "const": "dispatch",
+                  "type": "string"
+                },
+                {
+                  "const": "starter",
+                  "type": "string"
+                },
+                {
+                  "const": "letter",
+                  "type": "string"
+                },
+                {
+                  "const": "request",
+                  "type": "string"
+                },
+                {
+                  "const": "system",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind",
+            "sessionKey"
+          ],
+          "properties": {
+            "kind": {
+              "const": "agent",
+              "type": "string"
+            },
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "basis": {
+              "anyOf": [
+                {
+                  "const": "wait",
+                  "type": "string"
+                },
+                {
+                  "const": "dispatch",
+                  "type": "string"
+                },
+                {
+                  "const": "subagent_parent",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "const": "no_upstream",
+                  "type": "string"
+                },
+                {
+                  "const": "untracked_parent",
+                  "type": "string"
+                },
+                {
+                  "const": "non_owner_starter",
+                  "type": "string"
+                },
+                {
+                  "const": "orphaned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

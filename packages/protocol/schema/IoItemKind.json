@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoItemKind",
+  "anyOf": [
+    {
+      "const": "channel_message",
+      "type": "string"
+    },
+    {
+      "const": "webhook",
+      "type": "string"
+    },
+    {
+      "const": "tell",
+      "type": "string"
+    },
+    {
+      "const": "ask",
+      "type": "string"
+    },
+    {
+      "const": "timer",
+      "type": "string"
+    },
+    {
+      "const": "notice",
+      "type": "string"
+    },
+    {
+      "const": "request",
+      "type": "string"
+    },
+    {
+      "const": "reminder",
+      "type": "string"
+    }
+  ]
+}

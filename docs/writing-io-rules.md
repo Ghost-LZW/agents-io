@@ -130,10 +130,10 @@ aio rules remove helper-low-risk --json
 
 ## Built-In Defaults & Migrating Legacy Config
 
-When `rules` is omitted, two built-in rules keep existing deployments behaving identically:
+When `rules` is omitted, two built-in rules keep requests intact and route session notices to their direct upstream:
 
 - `default:request-lifecycle`: `0s` inbox (`answer`), `10m` `default_answer` (eligible non-high-risk questions with declared defaults), `24h` `expire`.
-- `default:owner-inbox`: `0s` inbox (`observe`) for owner notices.
+- `default:notice-upstream`: `0s` `upstream` (`observe`) — routes each session notice (`failed`, `stalled`, `notice`, and `finished` when `waits.turnNoticeAfterMs > 0`) to its direct upstream (owner inbox only when the owner is that upstream, upstream agent session when an agent dispatched or spawned it, or nobody when none exists — still recorded in `aio items`). `letter` notices (`tell` to owner) and host operational notices still route to the owner's inbox.
 
 Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requests`), and `policy.appointments` remain supported throughout `v1.x` as `source: "legacy"` lowered rules (deprecated; removal no earlier than `v2.0`):
 
@@ -152,7 +152,7 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 - **No self-answering and no cycles**: an agent can never answer its own session (`self_resolution_forbidden`, exit `77`) and causal/live delegation cycles or `maxDelegationDepth` overflows are blocked.
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
-- **Quiet by default for merely-followed (`observed`) session failures & notice burst folding**:
-  - Failures (`failed`) of merely-followed (`observed`) terminal sessions route to the owner's inbox by default and suppress channel pushes (even under wildcard or legacy `feed.routes` rules) unless a rule explicitly opts in with `"when": { "origin": ["observed"] }`. Use `when.origin` (`["hosted"]` / `["observed"]`) and `when.watched` (`true` / `false`) to scope rules to hosted sessions, observed sessions, or actively watched sessions.
+- **Direct-upstream addressing & quiet defaults for merely-followed (`observed`) sessions & notice burst folding**:
+  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. Merely-followed (`observed`) sessions with no active wait and no explicit rule targeting `inbox` go to nobody (recorded in `aio items --nobody`). Non-critical `failed` notices from `origin: "observed"` sessions also suppress channel pushes unless a rule explicitly opts in with `"when": { "origin": ["observed"] }`. Use `when.origin` (`["hosted"]` / `["observed"]`) and `when.watched` (`true` / `false`) to scope rules.
   - Non-critical notice bursts sent to any channel are automatically folded per `(destination, category)` window (default `3` individual messages per `5m`, configurable per channel step via `burst: { maxPerWindow, window }`). Excess notices remain durable in the owner's inbox and emit one `"+N more"` summary message when the window closes; critical recovery notices and requests are never folded.
 - **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.

@@ -67,6 +67,10 @@
                 "type": "string"
               },
               {
+                "const": "upstream",
+                "type": "string"
+              },
+              {
                 "const": "channel",
                 "type": "string"
               },

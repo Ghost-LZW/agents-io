@@ -1,0 +1,1617 @@
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import {
+  IO_ITEM_KINDS,
+  ITEMS_LIMIT_DEFAULT,
+  ITEMS_LIMIT_MAX,
+  redactLine,
+  type FeedDelivery,
+  type IoItemDestination,
+  type IoItemFrom,
+  type IoItemKind,
+  type IoItemRecord,
+  type IoNoticeUpstream,
+  type ItemsListAnswer,
+  type ItemsListQuery,
+  type Origin,
+  type RouteExplanation,
+  type WaitNotice,
+} from '@agents-io/protocol';
+
+/*
+ * Unified IO item record (`io.items`, docs/design/notice-addressee/README.md §3.4).
+ *
+ * Composes one owner/host-only read model from existing tables:
+ *   - `router_explain`       -> `channel_message` / `webhook` (id prefix `in:`)
+ *   - `listen_items`         -> `tell` / `ask`                (id prefix `li:`)
+ *   - `listen_timers`        -> `timer`                       (id prefix `lt:`)
+ *   - `request_wait_state`   -> `request`                     (id prefix `req:`)
+ *   - `feed_deliveries`      -> `reminder`                    (id prefix `rem:`)
+ *   - `io_item_outcomes`     -> `notice` / `tell` / `timer`   (id prefix `out:` / `sched:`)
+ *   - `wait_notices`         -> pre-upgrade fallback `notice` (id prefix `wn:`)
+ *
+ * Strictly additive schema (`SCHEMA_VERSION` stays 4, `MIN_READER_VERSION = 1`, TS-7).
+ * Never names any harness or channel vendor.
+ */
+
+const DAY = 86_400_000;
+const DEFAULT_RETENTION_MS = 30 * DAY;
+const PRUNE_EVERY = 500;
+
+export interface IoItemOutcomeInput {
+  /** Stable unique id (e.g. `out:<eventId>` or `sched:<scheduleId>:<scheduledAt>`). */
+  id: string;
+  kind: IoItemKind;
+  at: number;
+  code?: string;
+  sessionKey?: string;
+  requestId?: string;
+  eventId?: string;
+  summary?: string;
+  from: IoItemFrom;
+  rules: readonly string[];
+  destinations: readonly IoItemDestination[];
+  upstream?: IoNoticeUpstream;
+  /** Reason used when `destinations` has no positive delivery and no explicit `nobody` entry. */
+  nobodyReason?: string;
+}
+
+export interface IoItemStoreDeps {
+  /** DB holding `io_item_outcomes`, `feed_deliveries`, and `request_wait_state` (typically `records.db`). */
+  recordsDb: DatabaseSync;
+  /** DB holding `router_explain`. */
+  routerDb: DatabaseSync;
+  /** DB holding `wait_notices`. */
+  waitsDb: DatabaseSync;
+  /** DB holding `listen_items` and `listen_timers`. */
+  listenDb: DatabaseSync;
+  /** Optional DB holding `session_requests` (absent when `MemorySessionLog` is used). */
+  logDb?: DatabaseSync;
+  /** Authorization check for `items.list` and `onChange` (owner / host only). */
+  authorize: (origin: Origin) => { ok: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown> };
+  now?: () => number;
+  retentionMs?: number;
+}
+
+interface Cursor {
+  at: number;
+  id: string;
+}
+
+interface RawOutcomeRow {
+  id: string;
+  kind: string;
+  at: number;
+  code: string | null;
+  session_key: string | null;
+  request_id: string | null;
+  event_id: string | null;
+  summary: string | null;
+  from_json: string;
+  rule_ids_json: string;
+  destinations_json: string;
+  went_to_nobody: number;
+  upstream_json: string | null;
+}
+
+interface RawExplainRow {
+  input_id: string;
+  at: number;
+  json: string;
+}
+
+interface RawListenItemRow {
+  id: string;
+  target: string;
+  kind: string;
+  from_id: string;
+  summary: string;
+  child: string | null;
+  event: string | null;
+  request_id: string | null;
+  created_at: number;
+  delivered_at: number | null;
+  state: string;
+  meta_json?: string | null;
+}
+
+interface RawListenTimerRow {
+  id: string;
+  target: string;
+  note: string;
+  state: string;
+  created_at: number;
+  fired_at: number;
+  delivered_at: number | null;
+  delivery_error: string | null;
+  made_by: string;
+}
+
+interface RawRequestWaitRow {
+  session_key: string;
+  turn_key: string;
+  request_id: string;
+  state: string;
+  opened_at: number;
+  agent_session_key: string | null;
+  appointment_id: string | null;
+  request_kind: string | null;
+  request_title: string | null;
+  executed_steps_json: string | null;
+  settled_reason: string | null;
+}
+
+interface RawFeedDeliveryRow {
+  id: string;
+  item_key: string;
+  kind: string;
+  category: string;
+  session_key: string;
+  request_id: string | null;
+  notice_seq: number | null;
+  event_id: string | null;
+  rule_id: string;
+  target: string;
+  channel: string;
+  account: string;
+  conversation_id: string;
+  status: string;
+  sent_at: number;
+  error: string | null;
+  meta_json: string | null;
+}
+
+interface RawWaitNoticeGroupRow {
+  group_key: string;
+  at: number;
+  min_seq: number;
+  wait_id: string | null;
+  source: string;
+  event_id: string;
+  child: string;
+  event: string;
+  block: string;
+  principals: string;
+}
+
+interface SourceStream {
+  name: string;
+  exhausted: boolean;
+  buffer: IoItemRecord[];
+  nextChunk: () => void;
+}
+
+const VALID_KINDS: ReadonlySet<string> = new Set(IO_ITEM_KINDS);
+
+function hasTable(db: DatabaseSync, name: string): boolean {
+  try {
+    const row = db
+      .prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+      .get(name) as { x: number } | undefined;
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+function safeJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function cleanSummary(raw: string | undefined, max = 240): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = redactLine(raw).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
+}
+
+function cleanReason(raw: string | null | undefined, max = 160): string | undefined {
+  if (!raw) return undefined;
+  return cleanSummary(raw, max);
+}
+
+function sanitizeDestination(d: IoItemDestination): IoItemDestination {
+  if (d.kind === 'nobody') {
+    return { ...d, reason: cleanReason(d.reason) ?? 'no_addressee' };
+  }
+  if ('reason' in d && d.reason !== undefined) {
+    const cleaned = cleanReason(d.reason);
+    if (cleaned === undefined) {
+      const { reason: _r, ...rest } = d;
+      return rest as IoItemDestination;
+    }
+    return { ...d, reason: cleaned };
+  }
+  return d;
+}
+
+/** Extract `ruleId` from a `request_wait_state.executed_steps_json` entry (string stepKey or object fallback). */
+function extractRuleIdFromExecutedStep(entry: unknown): string | undefined {
+  if (typeof entry === 'string') {
+    const base = entry.split('@')[0] ?? entry;
+    const m = /^(?:agent|step|expire|default_answer|notice):(.+):\d+$/.exec(base);
+    if (m && m[1]) return m[1];
+    return undefined;
+  }
+  if (entry && typeof entry === 'object' && typeof (entry as { ruleId?: unknown }).ruleId === 'string') {
+    const id = (entry as { ruleId: string }).ruleId;
+    return id || undefined;
+  }
+  return undefined;
+}
+
+function encodeCursor(c: Cursor): string {
+  return Buffer.from(JSON.stringify(c), 'utf8').toString('base64url');
+}
+
+function decodeCursor(raw: string): Cursor | undefined {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    const { at, id } = parsed as { at?: unknown; id?: unknown };
+    if (typeof at !== 'number' || !Number.isFinite(at) || typeof id !== 'string' || !id) return undefined;
+    return { at, id };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Compare two `(at, id)` keys in DESC order: negative means `a` comes BEFORE `b` (is newer). */
+function compareDesc(a: { at: number; id: string }, b: { at: number; id: string }): number {
+  if (a.at !== b.at) return b.at - a.at;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? 1 : -1;
+}
+
+function mapFeedStatus(status: string): Extract<IoItemDestination, { kind: 'channel' }>['outcome'] {
+  if (status === 'sent') return 'delivered';
+  if (status === 'sending' || status === 'closed' || status === 'failed') return status;
+  return 'delivered';
+}
+
+function isPositiveDestination(d: IoItemDestination): boolean {
+  switch (d.kind) {
+    case 'inbox':
+      return d.outcome === 'delivered' || d.outcome === 'folded';
+    case 'channel':
+      return d.outcome === 'sending' || d.outcome === 'delivered' || d.outcome === 'closed' || d.outcome === 'folded';
+    case 'agent':
+      return d.outcome === 'delivered' || d.outcome === 'queued';
+    case 'host':
+      return d.outcome === 'queued' || d.outcome === 'deferred' || d.outcome === 'redispatched';
+    case 'nobody':
+      return false;
+  }
+}
+
+function destinationKey(d: IoItemDestination): string {
+  switch (d.kind) {
+    case 'inbox':
+      return `inbox:${d.principal ?? ''}`;
+    case 'channel':
+      return `channel:${d.deliveryId ?? `${d.channel}:${d.account}:${d.conversationId ?? d.target ?? ''}`}`;
+    case 'agent':
+      return `agent:${d.sessionKey}:${d.mode ?? ''}`;
+    case 'host':
+      return `host:${d.backend ?? ''}:${d.bindingId ?? ''}`;
+    case 'nobody':
+      return `nobody:${d.reason}`;
+  }
+}
+
+function mergeDestinations(
+  existing: readonly IoItemDestination[],
+  incoming: readonly IoItemDestination[],
+  nobodyReason?: string,
+): { destinations: IoItemDestination[]; wentToNobody: boolean } {
+  const byKey = new Map<string, IoItemDestination>();
+  const add = (d: IoItemDestination) => {
+    const k = destinationKey(d);
+    const prev = byKey.get(k);
+    if (!prev) {
+      byKey.set(k, d);
+      return;
+    }
+    // Prefer positive outcomes over skipped/dropped when merging concurrent paths for the same target.
+    if (isPositiveDestination(prev) && !isPositiveDestination(d)) return;
+    byKey.set(k, d);
+  };
+  for (const d of existing) add(d);
+  for (const d of incoming) add(d);
+
+  const all = [...byKey.values()];
+  const hasPositive = all.some(isPositiveDestination);
+  let filtered = hasPositive ? all.filter((d) => d.kind !== 'nobody') : all;
+  if (!hasPositive && !filtered.some((d) => d.kind === 'nobody')) {
+    filtered = [...filtered, { kind: 'nobody', reason: nobodyReason ?? 'no_addressee' }];
+  }
+  return { destinations: filtered, wentToNobody: !hasPositive };
+}
+
+function dedupeStrings(a: readonly string[], b: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const s of [...a, ...b]) {
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+function isReminderDeliveryRow(row: { item_key: string; meta_json?: string | null }): boolean {
+  if (row.item_key.startsWith('burst:')) return false;
+  if (row.item_key.includes(':rem:') || row.item_key.includes(':step:')) return true;
+  if (row.meta_json && row.meta_json.includes('"stage":"reminder"')) return true;
+  return false;
+}
+
+/**
+ * Given a global `(at, id)` DESC cursor and a source stream whose IDs all start with `prefix`,
+ * determine the exact SQL boundary at `curAt`:
+ * - `'exact'`: cursor is inside this stream (`at < curAt OR (at = curAt AND rawId < curRawId)`)
+ * - `'lte'`: every ID in this stream is `< cursor.id`, so `at = curAt` rows still come after cursor (`at <= curAt`)
+ * - `'lt'`: every ID in this stream is `> cursor.id`, so `at = curAt` rows already appeared before cursor (`at < curAt`)
+ */
+function prefixedStreamBoundary(
+  cursor: Cursor | undefined,
+  prefix: string,
+): { curRawId?: string; strictBefore: boolean } {
+  if (!cursor) return { strictBefore: false };
+  if (cursor.id.startsWith(prefix)) {
+    return { curRawId: cursor.id.slice(prefix.length), strictBefore: false };
+  }
+  return { strictBefore: cursor.id < prefix };
+}
+
+/** Convert a persisted `RouteExplanation` into an `IoItemRecord`. */
+export function explanationToIoItem(e: RouteExplanation & { at?: number }): IoItemRecord {
+  const isWebhook = e.source?.kind === 'webhook' || e.source?.webhook !== undefined;
+  const kind: IoItemKind = isWebhook ? 'webhook' : 'channel_message';
+  const at = typeof e.at === 'number' && Number.isFinite(e.at) ? e.at : 0;
+  const deferredBackends = new Set(e.deferred?.backends ?? []);
+
+  const rules: string[] = [];
+  const rawDests: IoItemDestination[] = [];
+  let primarySession: string | undefined;
+
+  for (const m of e.matched ?? []) {
+    if (m.bindingId && !rules.includes(m.bindingId)) rules.push(m.bindingId);
+    if (m.on === 'dispatch' || m.on === 'context' || m.on === 'digest') {
+      if (m.sessionKey && primarySession === undefined && !m.rejected) primarySession = m.sessionKey;
+      rawDests.push({
+        kind: 'agent',
+        sessionKey: m.sessionKey ?? '',
+        ...(m.agent !== undefined ? { agent: m.agent } : {}),
+        mode: m.on,
+        outcome: m.rejected ? 'rejected' : 'delivered',
+        ...(m.rejected?.code !== undefined ? { reason: m.rejected.code } : {}),
+      });
+    } else if (m.on === 'host') {
+      const outcome = m.rejected
+        ? 'dropped'
+        : m.to !== undefined && deferredBackends.has(m.to)
+          ? 'deferred'
+          : 'queued';
+      rawDests.push({
+        kind: 'host',
+        ...(m.to !== undefined ? { backend: m.to } : {}),
+        ...(m.bindingId !== undefined ? { bindingId: m.bindingId } : {}),
+        outcome,
+        ...(m.rejected?.code !== undefined ? { reason: m.rejected.code } : {}),
+      });
+    }
+  }
+
+  for (const r of e.redispatched ?? []) {
+    if (!rules.includes('inbound.redispatch')) rules.push('inbound.redispatch');
+    if (primarySession === undefined) primarySession = r.sessionKey;
+    rawDests.push({
+      kind: 'agent',
+      sessionKey: r.sessionKey,
+      ...(r.agent !== undefined ? { agent: r.agent } : {}),
+      mode: 'dispatch',
+      outcome: 'delivered',
+    });
+  }
+
+  const nobodyReason =
+    e.dropped ??
+    (e.echoOf ? 'own_echo' : e.matched?.some((m) => m.on === 'drop') ? 'drop_rule' : 'no_match');
+  const { destinations, wentToNobody } = mergeDestinations([], rawDests, nobodyReason);
+
+  const from: IoItemFrom = {
+    ...(e.channel !== undefined ? { channel: e.channel } : {}),
+    ...(e.account !== undefined ? { account: e.account } : {}),
+    ...(e.conversationId !== undefined ? { conversationId: e.conversationId } : {}),
+    ...(e.sender !== undefined ? { sender: e.sender } : {}),
+    principal: e.principal,
+    ...(e.source?.webhook !== undefined ? { webhook: e.source.webhook } : {}),
+    ...(e.source?.kind !== undefined ? { sourceKind: e.source.kind } : {}),
+  };
+
+  return {
+    id: `in:${e.inputId}`,
+    kind,
+    at,
+    ...(primarySession !== undefined ? { sessionKey: primarySession } : {}),
+    inputId: e.inputId,
+    ...(e.summary !== undefined ? { summary: e.summary } : {}),
+    from,
+    rules,
+    destinations,
+    wentToNobody,
+  };
+}
+
+function matchesAddressee(item: IoItemRecord, addressee: string): boolean {
+  const raw = addressee.trim();
+  if (!raw) return true;
+  if (raw === 'nobody') {
+    return item.wentToNobody || item.destinations.some((d) => d.kind === 'nobody');
+  }
+  if (raw === 'inbox' || raw === 'owner') {
+    return item.destinations.some((d) => d.kind === 'inbox' && d.outcome !== 'skipped');
+  }
+  if (raw === 'host') {
+    return item.destinations.some((d) => d.kind === 'host');
+  }
+  if (raw.startsWith('host:')) {
+    const backend = raw.slice('host:'.length);
+    return item.destinations.some((d) => d.kind === 'host' && d.backend === backend);
+  }
+  if (raw.startsWith('agent:')) {
+    const target = raw.slice('agent:'.length);
+    return item.destinations.some((d) => d.kind === 'agent' && (d.sessionKey === target || d.agent === target));
+  }
+  if (raw.startsWith('channel:')) {
+    const rest = raw.slice('channel:'.length);
+    return item.destinations.some((d) => {
+      if (d.kind !== 'channel') return false;
+      if (d.channel === rest) return true;
+      if (`${d.channel}:${d.account}` === rest) return true;
+      if (d.target === rest) return true;
+      if (d.conversationId !== undefined && `${d.channel}:${d.account}:${d.conversationId}` === rest) return true;
+      return false;
+    });
+  }
+  return item.destinations.some((d) => {
+    switch (d.kind) {
+      case 'agent':
+        return d.sessionKey === raw || d.agent === raw;
+      case 'inbox':
+        return d.principal === raw;
+      case 'host':
+        return d.backend === raw;
+      case 'channel':
+        return (
+          d.target === raw ||
+          d.channel === raw ||
+          `${d.channel}:${d.account}` === raw ||
+          (d.conversationId !== undefined && `${d.channel}:${d.account}:${d.conversationId}` === raw)
+        );
+      case 'nobody':
+        return d.reason === raw;
+    }
+  });
+}
+
+function matchesSessionFilter(item: IoItemRecord, sessionKey: string): boolean {
+  if (item.sessionKey === sessionKey) return true;
+  if (item.from.sessionKey === sessionKey) return true;
+  return item.destinations.some((d) => d.kind === 'agent' && d.sessionKey === sessionKey);
+}
+
+export class IoItemStore {
+  private readonly now: () => number;
+  private readonly retentionMs: number;
+  private readonly listeners = new Set<(item: IoItemRecord) => void>();
+  private writeCount = 0;
+
+  private readonly q: {
+    getOutcome: StatementSync;
+    upsertOutcome: StatementSync;
+    pruneOutcomes: StatementSync;
+    hasOutcomeEventId: StatementSync;
+    outcomeByEventId: StatementSync;
+    noticeDeliveriesByEvent?: StatementSync;
+  };
+
+  constructor(private readonly d: IoItemStoreDeps) {
+    this.now = d.now ?? Date.now;
+    this.retentionMs = d.retentionMs ?? DEFAULT_RETENTION_MS;
+    this.initSchema();
+    const p = (sql: string) => d.recordsDb.prepare(sql);
+    this.q = {
+      getOutcome: p(`
+        SELECT id, kind, at, code, session_key, request_id, event_id, summary,
+               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+        FROM io_item_outcomes
+        WHERE id = ?
+      `),
+      upsertOutcome: p(`
+        INSERT INTO io_item_outcomes (
+          id, kind, at, code, session_key, request_id, event_id, summary,
+          from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          code = COALESCE(io_item_outcomes.code, excluded.code),
+          session_key = COALESCE(io_item_outcomes.session_key, excluded.session_key),
+          request_id = COALESCE(io_item_outcomes.request_id, excluded.request_id),
+          event_id = COALESCE(io_item_outcomes.event_id, excluded.event_id),
+          summary = COALESCE(io_item_outcomes.summary, excluded.summary),
+          from_json = excluded.from_json,
+          rule_ids_json = excluded.rule_ids_json,
+          destinations_json = excluded.destinations_json,
+          went_to_nobody = excluded.went_to_nobody,
+          upstream_json = COALESCE(excluded.upstream_json, io_item_outcomes.upstream_json)
+      `),
+      pruneOutcomes: p('DELETE FROM io_item_outcomes WHERE at < ?'),
+      hasOutcomeEventId: p('SELECT 1 AS x FROM io_item_outcomes WHERE event_id = ? LIMIT 1'),
+      outcomeByEventId: p(`
+        SELECT id, kind, at, code, session_key, request_id, event_id, summary,
+               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+        FROM io_item_outcomes
+        WHERE event_id = ?
+        LIMIT 1
+      `),
+      ...(hasTable(d.recordsDb, 'feed_deliveries')
+        ? {
+            noticeDeliveriesByEvent: p(`
+              SELECT id, item_key, kind, category, session_key, request_id, notice_seq, event_id,
+                     rule_id, target, channel, account, conversation_id, status, sent_at, error, meta_json
+              FROM feed_deliveries
+              WHERE kind = 'notice' AND event_id = ?
+              ORDER BY sent_at ASC
+            `),
+          }
+        : {}),
+    };
+  }
+
+  private initSchema(): void {
+    this.d.recordsDb.exec(`
+      CREATE TABLE IF NOT EXISTS io_item_outcomes (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        code TEXT,
+        session_key TEXT,
+        request_id TEXT,
+        event_id TEXT,
+        summary TEXT,
+        from_json TEXT NOT NULL,
+        rule_ids_json TEXT NOT NULL,
+        destinations_json TEXT NOT NULL,
+        went_to_nobody INTEGER NOT NULL DEFAULT 0,
+        upstream_json TEXT
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_at ON io_item_outcomes (at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_session ON io_item_outcomes (session_key, at DESC);
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_nobody ON io_item_outcomes (went_to_nobody, at DESC);
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_event ON io_item_outcomes (event_id);
+    `);
+    // Strictly-additive read indexes on composed source tables (TS-7 rollback-safe).
+    if (hasTable(this.d.recordsDb, 'feed_deliveries')) {
+      this.d.recordsDb.exec(`
+        CREATE INDEX IF NOT EXISTS feed_deliveries_kind_sent ON feed_deliveries (kind, sent_at DESC);
+        CREATE INDEX IF NOT EXISTS feed_deliveries_event ON feed_deliveries (event_id);
+      `);
+    }
+    if (hasTable(this.d.recordsDb, 'request_wait_state')) {
+      this.d.recordsDb.exec(`
+        CREATE INDEX IF NOT EXISTS request_wait_state_opened ON request_wait_state (opened_at DESC);
+      `);
+    }
+    if (hasTable(this.d.listenDb, 'listen_items')) {
+      this.d.listenDb.exec(`
+        CREATE INDEX IF NOT EXISTS listen_items_created ON listen_items (created_at DESC);
+        CREATE INDEX IF NOT EXISTS listen_items_request ON listen_items (request_id) WHERE request_id IS NOT NULL;
+      `);
+    }
+    if (hasTable(this.d.listenDb, 'listen_timers')) {
+      this.d.listenDb.exec(`
+        CREATE INDEX IF NOT EXISTS listen_timers_fired ON listen_timers (fired_at DESC) WHERE fired_at IS NOT NULL;
+      `);
+    }
+    if (hasTable(this.d.waitsDb, 'wait_notices')) {
+      this.d.waitsDb.exec(`
+        CREATE INDEX IF NOT EXISTS wait_notices_at ON wait_notices (at DESC);
+      `);
+    }
+    if (hasTable(this.d.routerDb, 'router_explain')) {
+      this.d.routerDb.exec(`
+        CREATE INDEX IF NOT EXISTS router_explain_at_id ON router_explain (at DESC, input_id DESC);
+      `);
+    }
+  }
+
+  /** Subscribe to live item changes (strictly owner / host only). */
+  onChange(origin: Origin, fn: (item: IoItemRecord) => void): () => void {
+    const auth = this.d.authorize(origin);
+    if (!auth.ok) return () => {};
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  /** Notify subscribers of a newly recorded or updated item. */
+  emit(item: IoItemRecord): void {
+    if (this.listeners.size === 0) return;
+    for (const fn of this.listeners) {
+      try {
+        fn(item);
+      } catch {
+        // best effort
+      }
+    }
+  }
+
+  /** Record or merge a durable routing outcome in `io_item_outcomes` (e.g. notices, run ends, schedule firings). */
+  recordOutcome(input: IoItemOutcomeInput): IoItemRecord {
+    const prev = this.q.getOutcome.get(input.id) as RawOutcomeRow | undefined;
+    const prevRules = prev ? safeJson<string[]>(prev.rule_ids_json, []) : [];
+    const prevDests = prev ? safeJson<IoItemDestination[]>(prev.destinations_json, []) : [];
+    const prevFrom = prev ? safeJson<IoItemFrom>(prev.from_json, {}) : {};
+    const mergedRules = dedupeStrings(prevRules, input.rules);
+    const sanitizedIncoming = input.destinations.map(sanitizeDestination);
+    const { destinations, wentToNobody } = mergeDestinations(prevDests, sanitizedIncoming, cleanReason(input.nobodyReason));
+    const mergedFrom: IoItemFrom = { ...prevFrom, ...input.from };
+    const summary = cleanSummary(input.summary) ?? (prev?.summary ?? undefined);
+    const at = prev ? prev.at : input.at;
+    const upstream = input.upstream ?? (prev?.upstream_json ? safeJson<IoNoticeUpstream | undefined>(prev.upstream_json, undefined) : undefined);
+
+    this.q.upsertOutcome.run(
+      input.id,
+      input.kind,
+      at,
+      input.code ?? prev?.code ?? null,
+      input.sessionKey ?? prev?.session_key ?? null,
+      input.requestId ?? prev?.request_id ?? null,
+      input.eventId ?? prev?.event_id ?? null,
+      summary ?? null,
+      JSON.stringify(mergedFrom),
+      JSON.stringify(mergedRules),
+      JSON.stringify(destinations),
+      wentToNobody ? 1 : 0,
+      upstream ? JSON.stringify(upstream) : null,
+    );
+
+    if (++this.writeCount % PRUNE_EVERY === 0) {
+      try {
+        this.q.pruneOutcomes.run(this.now() - this.retentionMs);
+      } catch {
+        // best effort
+      }
+    }
+
+    const record: IoItemRecord = {
+      id: input.id,
+      kind: input.kind,
+      at,
+      ...(input.code ?? prev?.code ? { code: (input.code ?? prev?.code)! } : {}),
+      ...(input.sessionKey ?? prev?.session_key ? { sessionKey: (input.sessionKey ?? prev?.session_key)! } : {}),
+      ...(input.requestId ?? prev?.request_id ? { requestId: (input.requestId ?? prev?.request_id)! } : {}),
+      ...(input.eventId ?? prev?.event_id ? { eventId: (input.eventId ?? prev?.event_id)! } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      from: mergedFrom,
+      rules: mergedRules,
+      destinations,
+      wentToNobody,
+      ...(upstream !== undefined ? { upstream } : {}),
+    };
+    this.emit(record);
+    return record;
+  }
+
+  /** Live emission hook for `Router.record`. */
+  emitFromExplanation(e: RouteExplanation & { at?: number }): void {
+    if (this.listeners.size === 0) return;
+    this.emit(explanationToIoItem(e));
+  }
+
+  /** Live emission hook for `FeedDeliverer.onChange`. */
+  emitFromFeedDelivery(d: FeedDelivery): void {
+    if (this.listeners.size === 0) return;
+    if (d.kind === 'notice' && d.eventId) {
+      const row = this.q.outcomeByEventId.get(d.eventId) as RawOutcomeRow | undefined;
+      if (row) {
+        this.emit(this.hydrateOutcomeRow(row));
+        return;
+      }
+    }
+    const isReminder =
+      d.kind === 'request' &&
+      !d.itemKey.startsWith('burst:') &&
+      (d.stage === 'reminder' || d.itemKey.includes(':rem:') || d.itemKey.includes(':step:'));
+    const dest: IoItemDestination = {
+      kind: 'channel',
+      channel: d.channel,
+      account: d.account,
+      conversationId: d.conversationId,
+      target: d.target,
+      outcome: mapFeedStatus(d.status),
+      deliveryId: d.id,
+      ...(cleanReason(d.error) !== undefined ? { reason: cleanReason(d.error)! } : {}),
+    };
+    const isRequest = !isReminder && d.kind === 'request';
+    const destinations: IoItemDestination[] = isRequest
+      ? [{ kind: 'inbox', outcome: 'delivered' }, dest]
+      : [dest];
+    this.emit({
+      id: isReminder ? `rem:${d.itemKey}` : isRequest && d.requestId ? `req:${d.sessionKey}:${d.requestId}` : `out:${d.eventId ?? d.id}`,
+      kind: isReminder ? 'reminder' : isRequest ? 'request' : 'notice',
+      at: d.sentAt,
+      code: d.category,
+      sessionKey: d.sessionKey,
+      ...(d.requestId !== undefined ? { requestId: d.requestId } : {}),
+      ...(d.eventId !== undefined ? { eventId: d.eventId } : {}),
+      from: { sessionKey: d.sessionKey },
+      rules: d.ruleId ? [d.ruleId] : [],
+      destinations,
+      wentToNobody: isRequest ? false : d.status === 'failed',
+    });
+  }
+
+  /** Live emission hook for direct wait-free `WaitNotice`s (fallback when not already in `io_item_outcomes`). */
+  emitFromWaitNotice(notice: WaitNotice, principal: string): void {
+    if (this.listeners.size === 0) return;
+    if (notice.eventId && this.q.hasOutcomeEventId.get(notice.eventId)) return;
+    const isTell = notice.block.event === 'notice' && notice.block.code === 'tell';
+    const sessionKey = notice.child || (notice.block.event === 'notice' ? notice.block.target : undefined) || undefined;
+    const summary =
+      notice.block.event === 'notice'
+        ? cleanSummary(notice.block.text)
+        : notice.block.event === 'turn.completed'
+          ? cleanSummary(notice.block.lastText ?? notice.block.error?.message ?? `Turn ${notice.block.status}`)
+          : notice.block.event === 'agent.needs_you'
+            ? cleanSummary(notice.block.lastText ?? notice.block.state)
+            : undefined;
+    this.emit({
+      id: `wn:${notice.wait ?? ''}:${notice.eventId}`,
+      kind: isTell ? 'tell' : 'notice',
+      at: notice.at,
+      code: notice.block.event === 'notice' ? notice.block.code : notice.block.event,
+      ...(sessionKey ? { sessionKey } : {}),
+      eventId: notice.eventId,
+      ...(summary !== undefined ? { summary } : {}),
+      from: { ...(sessionKey ? { sessionKey } : {}) },
+      rules: notice.wait ? [`wait:${notice.wait}`] : [],
+      destinations: [{ kind: 'inbox', principal, outcome: 'delivered', seq: notice.seq }],
+      wentToNobody: false,
+    });
+  }
+
+  /**
+   * Composed owner/host-only paginated query (`items.list`, `KernelContext.items.list`, `aio items`).
+   */
+  list(
+    origin: Origin,
+    query: ItemsListQuery = {},
+  ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
+    const auth = this.d.authorize(origin);
+    if (!auth.ok) return auth;
+
+    const limit = query.limit ?? ITEMS_LIMIT_DEFAULT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > ITEMS_LIMIT_MAX) {
+      return { ok: false, code: 'bad_request', message: `limit must be an integer between 1 and ${ITEMS_LIMIT_MAX}` };
+    }
+    if (query.since !== undefined && (!Number.isInteger(query.since) || query.since < 0)) {
+      return { ok: false, code: 'bad_request', message: 'since must be a non-negative integer timestamp' };
+    }
+    if (query.until !== undefined && (!Number.isInteger(query.until) || query.until < 0)) {
+      return { ok: false, code: 'bad_request', message: 'until must be a non-negative integer timestamp' };
+    }
+
+    let cursor: Cursor | undefined;
+    if (query.cursor !== undefined) {
+      cursor = decodeCursor(query.cursor);
+      if (!cursor) {
+        return { ok: false, code: 'bad_request', message: 'invalid cursor' };
+      }
+    }
+
+    const kindSet = new Set<IoItemKind>();
+    if (query.kind !== undefined) {
+      if (!VALID_KINDS.has(query.kind)) {
+        return { ok: false, code: 'bad_request', message: `unknown kind ${JSON.stringify(query.kind)}` };
+      }
+      kindSet.add(query.kind);
+    }
+    if (query.kinds !== undefined) {
+      for (const k of query.kinds) {
+        if (!VALID_KINDS.has(k)) {
+          return { ok: false, code: 'bad_request', message: `unknown kind ${JSON.stringify(k)}` };
+        }
+        kindSet.add(k);
+      }
+    }
+    const wantKind = (k: IoItemKind): boolean => kindSet.size === 0 || kindSet.has(k);
+
+    const since = query.since ?? 0;
+    const until = query.until ?? Number.MAX_SAFE_INTEGER;
+    const effectiveCursor = cursor && cursor.at <= until ? cursor : undefined;
+    const chunkSize = Math.min(Math.max(limit * 2, 64), 250);
+
+    const streams: SourceStream[] = [];
+    if (wantKind('channel_message') || wantKind('webhook')) {
+      streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
+    }
+    if (wantKind('tell') || wantKind('ask')) {
+      streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
+    }
+    if (wantKind('timer')) {
+      streams.push(this.createListenTimersStream(since, until, effectiveCursor, chunkSize));
+    }
+    if (wantKind('request')) {
+      streams.push(this.createRequestsStream(since, until, effectiveCursor, chunkSize));
+    }
+    if (wantKind('reminder')) {
+      streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
+    }
+    if (wantKind('notice') || wantKind('tell') || wantKind('timer')) {
+      streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey));
+    }
+    if (wantKind('notice') || wantKind('tell')) {
+      streams.push(this.createWaitNoticesFallbackStream(since, until, effectiveCursor, chunkSize));
+    }
+
+    const results: IoItemRecord[] = [];
+    const seenIds = new Set<string>();
+
+    while (results.length < limit + 1) {
+      // Refill any empty non-exhausted streams (looping past all-filtered chunks) so global merge order is exact.
+      let bestIdx = -1;
+      for (let i = 0; i < streams.length; i++) {
+        const s = streams[i]!;
+        while (s.buffer.length === 0 && !s.exhausted) {
+          s.nextChunk();
+        }
+        const head = s.buffer[0];
+        if (!head) continue;
+        if (bestIdx === -1 || compareDesc(head, streams[bestIdx]!.buffer[0]!) < 0) {
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+
+      const candidate = streams[bestIdx]!.buffer.shift()!;
+      if (cursor && compareDesc(candidate, cursor) <= 0) continue;
+      if (candidate.at < since || candidate.at > until) continue;
+      if (seenIds.has(candidate.id)) continue;
+      seenIds.add(candidate.id);
+
+      if (!wantKind(candidate.kind)) continue;
+      if (query.nobody === true && !candidate.wentToNobody) continue;
+      if (query.nobody === false && candidate.wentToNobody) continue;
+      if (query.sessionKey !== undefined && !matchesSessionFilter(candidate, query.sessionKey)) continue;
+      if (query.addressee !== undefined && !matchesAddressee(candidate, query.addressee)) continue;
+
+      results.push(candidate);
+    }
+
+    const hasMore = results.length > limit;
+    const items = hasMore ? results.slice(0, limit) : results;
+    const last = items[items.length - 1];
+    const nextCursor = hasMore && last ? encodeCursor({ at: last.at, id: last.id }) : undefined;
+
+    return {
+      ok: true,
+      value: {
+        items,
+        ...(nextCursor !== undefined ? { nextCursor } : {}),
+        hasMore,
+      },
+    };
+  }
+
+  // ---- Per-source chunked streams -----------------------------------------
+
+  private createExplainStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.routerDb, 'router_explain')) {
+      return { name: 'explain', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'in:');
+    const stmt = this.d.routerDb.prepare(`
+      SELECT input_id, at, json
+      FROM router_explain
+      WHERE at >= ? AND (
+        (? = 0 AND at <= ?)
+        OR (? = 1 AND at < ?)
+        OR (? = 2 AND (at < ? OR (at = ? AND input_id < ?)))
+      )
+      ORDER BY at DESC, input_id DESC
+      LIMIT ?
+    `);
+
+    const stream: SourceStream = {
+      name: 'explain',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
+        const rows = stmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curRawId ?? '',
+          chunkSize,
+        ) as unknown as RawExplainRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const row of rows) {
+          const parsed = safeJson<RouteExplanation & { at?: number } | undefined>(row.json, undefined);
+          if (!parsed) continue;
+          stream.buffer.push(explanationToIoItem({ ...parsed, inputId: parsed.inputId || row.input_id, at: row.at }));
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.at;
+          curRawId = last.input_id;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private createListenItemsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.listenDb, 'listen_items')) {
+      return { name: 'listen_items', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'li:');
+    const stmt = this.d.listenDb.prepare(`
+      SELECT id, target, kind, from_id, summary, child, event, request_id, created_at, delivered_at, state
+      FROM listen_items
+      WHERE kind IN ('tell', 'ask') AND created_at >= ? AND (
+        (? = 0 AND created_at <= ?)
+        OR (? = 1 AND created_at < ?)
+        OR (? = 2 AND (created_at < ? OR (created_at = ? AND id < ?)))
+      )
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `);
+
+    const stream: SourceStream = {
+      name: 'listen_items',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
+        const rows = stmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curRawId ?? '',
+          chunkSize,
+        ) as unknown as RawListenItemRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const r of rows) {
+          const outcome: Extract<IoItemDestination, { kind: 'agent' }>['outcome'] =
+            r.state === 'delivered' ? 'delivered' : r.state === 'pending' ? 'queued' : 'dropped';
+          const wentToNobody = r.state === 'dropped';
+          const fromSession = r.from_id.startsWith('session:')
+            ? r.from_id.slice('session:'.length)
+            : r.from_id.includes(':')
+              ? r.from_id
+              : undefined;
+          stream.buffer.push({
+            id: `li:${r.id}`,
+            kind: r.kind === 'ask' ? 'ask' : 'tell',
+            at: r.created_at,
+            code: r.kind,
+            sessionKey: r.target,
+            ...(r.summary ? { summary: cleanSummary(r.summary) } : {}),
+            from: {
+              ...(fromSession ? { sessionKey: fromSession } : {}),
+              sender: r.from_id,
+            },
+            rules: [`reach:${r.kind}`],
+            destinations: [
+              {
+                kind: 'agent',
+                sessionKey: r.target,
+                mode: 'wake',
+                outcome,
+              },
+              ...(wentToNobody ? [{ kind: 'nobody' as const, reason: 'dropped' }] : []),
+            ],
+            wentToNobody,
+          });
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.created_at;
+          curRawId = last.id;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private createListenTimersStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.listenDb, 'listen_timers')) {
+      return { name: 'listen_timers', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    let { curRawId, strictBefore } = prefixedStreamBoundary(initialCursor, 'lt:');
+    const stmt = this.d.listenDb.prepare(`
+      SELECT id, target, note, state, created_at, fired_at, delivered_at, delivery_error, made_by
+      FROM listen_timers
+      WHERE state IN ('fired', 'dropped') AND fired_at IS NOT NULL AND fired_at >= ? AND (
+        (? = 0 AND fired_at <= ?)
+        OR (? = 1 AND fired_at < ?)
+        OR (? = 2 AND (fired_at < ? OR (fired_at = ? AND id < ?)))
+      )
+      ORDER BY fired_at DESC, id DESC
+      LIMIT ?
+    `);
+
+    const stream: SourceStream = {
+      name: 'listen_timers',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curRawId !== undefined ? 2 : strictBefore ? 1 : 0;
+        const rows = stmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curRawId ?? '',
+          chunkSize,
+        ) as unknown as RawListenTimerRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const r of rows) {
+          const dropped = r.state === 'dropped';
+          const outcome: Extract<IoItemDestination, { kind: 'agent' }>['outcome'] = dropped
+            ? 'dropped'
+            : r.delivered_at !== null
+              ? 'delivered'
+              : 'queued';
+          const fromSession = r.made_by.startsWith('session:') ? r.made_by.slice('session:'.length) : undefined;
+          stream.buffer.push({
+            id: `lt:${r.id}`,
+            kind: 'timer',
+            at: r.fired_at,
+            code: 'timer.fired',
+            sessionKey: r.target,
+            ...(r.note ? { summary: cleanSummary(r.note) } : {}),
+            from: {
+              timerId: r.id,
+              ...(fromSession ? { sessionKey: fromSession } : { principal: r.made_by }),
+              sourceKind: 'timer',
+            },
+            rules: [`timer:${r.id}`],
+            destinations: [
+              {
+                kind: 'agent',
+                sessionKey: r.target,
+                mode: 'wake',
+                outcome,
+                ...(cleanReason(r.delivery_error) !== undefined ? { reason: cleanReason(r.delivery_error)! } : {}),
+              },
+              ...(dropped ? [{ kind: 'nobody' as const, reason: cleanReason(r.delivery_error) ?? 'dropped' }] : []),
+            ],
+            wentToNobody: dropped,
+          });
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.fired_at;
+          curRawId = last.id;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private createRequestsStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.recordsDb, 'request_wait_state')) {
+      return { name: 'requests', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    const reqBound = prefixedStreamBoundary(initialCursor, 'req:');
+    let curCompositeId: string | undefined = reqBound.curRawId;
+    let strictBefore = reqBound.strictBefore;
+    const stmt = this.d.recordsDb.prepare(`
+      SELECT session_key, turn_key, request_id, state, opened_at, agent_session_key, appointment_id,
+             request_kind, request_title, executed_steps_json, settled_reason
+      FROM request_wait_state
+      WHERE opened_at >= ? AND (
+        (? = 0 AND opened_at <= ?)
+        OR (? = 1 AND opened_at < ?)
+        OR (? = 2 AND (opened_at < ? OR (opened_at = ? AND (session_key || ':' || turn_key || ':' || request_id) < ?)))
+      )
+      ORDER BY opened_at DESC, (session_key || ':' || turn_key || ':' || request_id) DESC
+      LIMIT ?
+    `);
+    const hasDeliveries = hasTable(this.d.recordsDb, 'feed_deliveries');
+    const delStmt = hasDeliveries
+      ? this.d.recordsDb.prepare(`
+          SELECT id, item_key, kind, category, session_key, request_id, notice_seq, event_id,
+                 rule_id, target, channel, account, conversation_id, status, sent_at, error, meta_json
+          FROM feed_deliveries
+          WHERE kind = 'request' AND session_key = ? AND request_id = ?
+          ORDER BY sent_at ASC
+        `)
+      : undefined;
+    const hasListenItems = hasTable(this.d.listenDb, 'listen_items');
+    const liStmt = hasListenItems
+      ? this.d.listenDb.prepare(`
+          SELECT id, target, kind, from_id, summary, child, event, request_id, created_at, delivered_at, state, meta_json
+          FROM listen_items
+          WHERE kind = 'request' AND request_id = ?
+          ORDER BY created_at ASC
+        `)
+      : undefined;
+    let reqStmt: StatementSync | undefined;
+    if (this.d.logDb !== undefined && hasTable(this.d.logDb, 'session_requests')) {
+      try {
+        reqStmt = this.d.logDb.prepare(`
+          SELECT title, secret
+          FROM session_requests
+          WHERE session_key = ? AND request_id = ?
+          ORDER BY latest_seq DESC
+          LIMIT 1
+        `);
+      } catch {
+        reqStmt = undefined;
+      }
+    }
+
+    const stream: SourceStream = {
+      name: 'requests',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curCompositeId !== undefined ? 2 : strictBefore ? 1 : 0;
+        const rows = stmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curCompositeId ?? '',
+          chunkSize,
+        ) as unknown as RawRequestWaitRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const r of rows) {
+          const rules: string[] = [];
+          const dests: IoItemDestination[] = [{ kind: 'inbox', outcome: 'delivered' }];
+          if (r.appointment_id) rules.push(`appointment:${r.appointment_id}`);
+          const executedSteps = safeJson<unknown[]>(r.executed_steps_json, []);
+          for (const st of executedSteps) {
+            const ruleId = extractRuleIdFromExecutedStep(st);
+            if (ruleId && !rules.includes(ruleId)) {
+              rules.push(ruleId);
+            }
+          }
+          if (r.agent_session_key) {
+            dests.push({
+              kind: 'agent',
+              sessionKey: r.agent_session_key,
+              mode: 'answer',
+              outcome: r.state === 'answered_by_agent' ? 'delivered' : 'queued',
+            });
+          }
+          if (delStmt) {
+            const dels = delStmt.all(r.session_key, r.request_id) as unknown as RawFeedDeliveryRow[];
+            for (const d of dels) {
+              if (isReminderDeliveryRow(d)) continue;
+              if (d.rule_id && !rules.includes(d.rule_id)) rules.push(d.rule_id);
+              dests.push({
+                kind: 'channel',
+                channel: d.channel,
+                account: d.account,
+                conversationId: d.conversation_id,
+                target: d.target,
+                outcome: mapFeedStatus(d.status),
+                deliveryId: d.id,
+                ...(cleanReason(d.error) !== undefined ? { reason: cleanReason(d.error)! } : {}),
+              });
+            }
+          }
+          if (liStmt) {
+            const items = liStmt.all(r.request_id) as unknown as RawListenItemRow[];
+            for (const li of items) {
+              const meta = safeJson<{ standing?: string; delegationChain?: string[] }>(li.meta_json, {});
+              // Scope listen_items to this asking session so same request_id on another session never leaks.
+              const matchesAsking =
+                li.child === r.session_key ||
+                meta.delegationChain?.[0] === r.session_key ||
+                (li.child === null && (!meta.delegationChain || meta.delegationChain.length === 0));
+              if (!matchesAsking) continue;
+              dests.push({
+                kind: 'agent',
+                sessionKey: li.target,
+                mode: meta.standing === 'observe' ? 'observe' : 'answer',
+                outcome: li.state === 'delivered' ? 'delivered' : li.state === 'pending' ? 'queued' : 'dropped',
+              });
+            }
+          }
+          const reqKind = r.request_kind ?? undefined;
+          let reqTitle = r.request_title ?? undefined;
+          if (reqStmt) {
+            try {
+              const sr = reqStmt.get(r.session_key, r.request_id) as { title?: string | null; secret?: number | null } | undefined;
+              if (sr?.secret === 1) {
+                reqTitle = '[redacted secret question]';
+              } else if (!reqTitle && sr?.title) {
+                reqTitle = sr.title;
+              }
+            } catch {
+              // optional enrichment
+            }
+          }
+          const { destinations, wentToNobody } = mergeDestinations([], dests);
+          stream.buffer.push({
+            id: `req:${r.session_key}:${r.turn_key}:${r.request_id}`,
+            kind: 'request',
+            at: r.opened_at,
+            code: reqKind ?? 'approval',
+            sessionKey: r.session_key,
+            requestId: r.request_id,
+            ...(reqTitle ? { summary: cleanSummary(reqTitle) } : {}),
+            from: { sessionKey: r.session_key },
+            rules: rules.length ? rules : ['default:request-lifecycle'],
+            destinations,
+            wentToNobody,
+          });
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.opened_at;
+          curCompositeId = `${last.session_key}:${last.turn_key}:${last.request_id}`;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private createRemindersStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.recordsDb, 'feed_deliveries')) {
+      return { name: 'reminders', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    const remBound = prefixedStreamBoundary(initialCursor, 'rem:');
+    let curItemKey: string | undefined = remBound.curRawId;
+    let strictBefore = remBound.strictBefore;
+    const groupStmt = this.d.recordsDb.prepare(`
+      SELECT item_key, MIN(sent_at) AS at
+      FROM feed_deliveries
+      WHERE kind = 'request'
+        AND item_key NOT LIKE 'burst:%'
+        AND (item_key LIKE '%:rem:%' OR item_key LIKE '%:step:%' OR meta_json LIKE '%"stage":"reminder"%')
+      GROUP BY item_key
+      HAVING MIN(sent_at) >= ? AND (
+        (? = 0 AND MIN(sent_at) <= ?)
+        OR (? = 1 AND MIN(sent_at) < ?)
+        OR (? = 2 AND (MIN(sent_at) < ? OR (MIN(sent_at) = ? AND item_key < ?)))
+      )
+      ORDER BY at DESC, item_key DESC
+      LIMIT ?
+    `);
+    const rowsStmt = this.d.recordsDb.prepare(`
+      SELECT id, item_key, kind, category, session_key, request_id, notice_seq, event_id,
+             rule_id, target, channel, account, conversation_id, status, sent_at, error, meta_json
+      FROM feed_deliveries
+      WHERE item_key = ?
+      ORDER BY sent_at ASC
+    `);
+
+    const stream: SourceStream = {
+      name: 'reminders',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curItemKey !== undefined ? 2 : strictBefore ? 1 : 0;
+        const groups = groupStmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curItemKey ?? '',
+          chunkSize,
+        ) as unknown as { item_key: string; at: number }[];
+        if (groups.length < chunkSize) stream.exhausted = true;
+        for (const g of groups) {
+          const dels = rowsStmt.all(g.item_key) as unknown as RawFeedDeliveryRow[];
+          if (dels.length === 0) continue;
+          const first = dels[0]!;
+          const rules = dedupeStrings([], dels.map((d) => d.rule_id));
+          const rawDests: IoItemDestination[] = dels.map((d) => ({
+            kind: 'channel',
+            channel: d.channel,
+            account: d.account,
+            conversationId: d.conversation_id,
+            target: d.target,
+            outcome: mapFeedStatus(d.status),
+            deliveryId: d.id,
+            ...(cleanReason(d.error) !== undefined ? { reason: cleanReason(d.error)! } : {}),
+          }));
+          const { destinations, wentToNobody } = mergeDestinations([], rawDests, 'delivery_failed');
+          stream.buffer.push({
+            id: `rem:${g.item_key}`,
+            kind: 'reminder',
+            at: g.at,
+            code: first.category,
+            sessionKey: first.session_key,
+            ...(first.request_id ? { requestId: first.request_id } : {}),
+            summary: first.request_id ? `Reminder for request ${first.request_id}` : `Reminder for ${first.session_key}`,
+            from: { sessionKey: first.session_key },
+            rules,
+            destinations,
+            wentToNobody,
+          });
+        }
+        const last = groups[groups.length - 1];
+        if (last) {
+          curAt = last.at;
+          curItemKey = last.item_key;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private hydrateOutcomeRow(r: RawOutcomeRow): IoItemRecord {
+    const from = safeJson<IoItemFrom>(r.from_json, {});
+    let rules = safeJson<string[]>(r.rule_ids_json, []);
+    let rawDests = safeJson<IoItemDestination[]>(r.destinations_json, []);
+    const upstream = r.upstream_json ? safeJson<IoNoticeUpstream | undefined>(r.upstream_json, undefined) : undefined;
+
+    // Live-enrich channel delivery receipts from `feed_deliveries` so status updates (`sent`/`closed`/`failed`) are fresh.
+    if (r.event_id && this.q.noticeDeliveriesByEvent) {
+      const dels = this.q.noticeDeliveriesByEvent.all(r.event_id) as unknown as RawFeedDeliveryRow[];
+      if (dels.length > 0) {
+        const extraRules = dels.map((d) => d.rule_id).filter(Boolean);
+        rules = dedupeStrings(rules, extraRules);
+        const extraDests: IoItemDestination[] = dels.map((d) => ({
+          kind: 'channel',
+          channel: d.channel,
+          account: d.account,
+          conversationId: d.conversation_id,
+          target: d.target,
+          outcome: mapFeedStatus(d.status),
+          deliveryId: d.id,
+          ...(cleanReason(d.error) !== undefined ? { reason: cleanReason(d.error)! } : {}),
+        }));
+        const matchedChannels = new Set(dels.map((d) => `${d.channel}\0${d.account}`));
+        // Replace only matching synthetic channel placeholders (without deliveryId) with real durable receipts.
+        const withoutMatchedPlaceholders = rawDests.filter(
+          (d) => !(d.kind === 'channel' && d.deliveryId === undefined && matchedChannels.has(`${d.channel}\0${d.account}`)),
+        );
+        const merged = mergeDestinations(withoutMatchedPlaceholders, extraDests);
+        rawDests = merged.destinations;
+      }
+    }
+
+    const { destinations, wentToNobody } = mergeDestinations([], rawDests);
+    const kind: IoItemKind = VALID_KINDS.has(r.kind) ? (r.kind as IoItemKind) : 'notice';
+
+    return {
+      id: r.id,
+      kind,
+      at: r.at,
+      ...(r.code ? { code: r.code } : {}),
+      ...(r.session_key ? { sessionKey: r.session_key } : {}),
+      ...(r.request_id ? { requestId: r.request_id } : {}),
+      ...(r.event_id ? { eventId: r.event_id } : {}),
+      ...(r.summary ? { summary: r.summary } : {}),
+      from,
+      rules,
+      destinations,
+      wentToNobody,
+      ...(upstream !== undefined ? { upstream } : {}),
+    };
+  }
+
+  private createOutcomesStream(
+    since: number,
+    until: number,
+    initialCursor: Cursor | undefined,
+    chunkSize: number,
+    sessionKey?: string,
+  ): SourceStream {
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    let curId: string | undefined = initialCursor?.id;
+    const extraSql = sessionKey !== undefined ? 'AND (session_key = ? OR from_json LIKE ? OR destinations_json LIKE ?)' : '';
+    const stmt = this.d.recordsDb.prepare(`
+      SELECT id, kind, at, code, session_key, request_id, event_id, summary,
+             from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+      FROM io_item_outcomes
+      WHERE at >= ? ${extraSql} AND (
+        (? = 0 AND at <= ?)
+        OR (? = 1 AND (at < ? OR (at = ? AND id < ?)))
+      )
+      ORDER BY at DESC, id DESC
+      LIMIT ?
+    `);
+
+    const stream: SourceStream = {
+      name: 'outcomes',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curId !== undefined ? 1 : 0;
+        const params: (string | number)[] = [since];
+        if (sessionKey !== undefined) {
+          const likePattern = `%${sessionKey}%`;
+          params.push(sessionKey, likePattern, likePattern);
+        }
+        params.push(mode, curAt, mode, curAt, curAt, curId ?? '', chunkSize);
+        const rows = stmt.all(...params) as unknown as RawOutcomeRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const row of rows) {
+          stream.buffer.push(this.hydrateOutcomeRow(row));
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.at;
+          curId = last.id;
+        }
+      },
+    };
+    return stream;
+  }
+
+  private createWaitNoticesFallbackStream(since: number, until: number, initialCursor: Cursor | undefined, chunkSize: number): SourceStream {
+    if (!hasTable(this.d.waitsDb, 'wait_notices')) {
+      return { name: 'wait_notices', exhausted: true, buffer: [], nextChunk: () => {} };
+    }
+    let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
+    const wnBound = prefixedStreamBoundary(initialCursor, 'wn:');
+    let curGroupKey: string | undefined = wnBound.curRawId;
+    let strictBefore = wnBound.strictBefore;
+    const stmt = this.d.waitsDb.prepare(`
+      SELECT
+        (IFNULL(wait_id, '') || ':' || event_id) AS group_key,
+        MIN(at) AS at,
+        MIN(seq) AS min_seq,
+        wait_id,
+        source,
+        event_id,
+        child,
+        event,
+        block,
+        GROUP_CONCAT(principal || '=' || seq, CHAR(31)) AS principals
+      FROM wait_notices
+      GROUP BY IFNULL(wait_id, ''), event_id
+      HAVING MIN(at) >= ? AND (
+        (? = 0 AND MIN(at) <= ?)
+        OR (? = 1 AND MIN(at) < ?)
+        OR (? = 2 AND (MIN(at) < ? OR (MIN(at) = ? AND (IFNULL(wait_id, '') || ':' || event_id) < ?)))
+      )
+      ORDER BY at DESC, group_key DESC
+      LIMIT ?
+    `);
+
+    const stream: SourceStream = {
+      name: 'wait_notices',
+      exhausted: false,
+      buffer: [],
+      nextChunk: () => {
+        const mode = curGroupKey !== undefined ? 2 : strictBefore ? 1 : 0;
+        const rows = stmt.all(
+          since,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          mode,
+          curAt,
+          curAt,
+          curGroupKey ?? '',
+          chunkSize,
+        ) as unknown as RawWaitNoticeGroupRow[];
+        if (rows.length < chunkSize) stream.exhausted = true;
+        for (const r of rows) {
+          // Deduplicate against `io_item_outcomes`: if an outcome row already recorded this event, skip fallback.
+          if (r.event_id && this.q.hasOutcomeEventId.get(r.event_id)) continue;
+          const block = safeJson<Record<string, unknown>>(r.block, {});
+          const code = typeof block.code === 'string' ? block.code : r.event;
+          const isTell = block.event === 'notice' && block.code === 'tell';
+          const sessionKey = r.child || (typeof block.target === 'string' && block.target !== 'owner' ? block.target : undefined);
+          const summary =
+            typeof block.text === 'string'
+              ? cleanSummary(block.text)
+              : typeof block.lastText === 'string'
+                ? cleanSummary(block.lastText)
+                : typeof block.state === 'string'
+                  ? cleanSummary(block.state)
+                  : undefined;
+          const dests: IoItemDestination[] = [];
+          for (const pair of (r.principals ?? '').split('\x1f')) {
+            const eq = pair.lastIndexOf('=');
+            if (eq <= 0) continue;
+            const principal = pair.slice(0, eq);
+            const seq = Number(pair.slice(eq + 1));
+            dests.push({
+              kind: 'inbox',
+              principal,
+              outcome: 'delivered',
+              ...(Number.isInteger(seq) ? { seq } : {}),
+            });
+          }
+          if (dests.length === 0) {
+            dests.push({ kind: 'inbox', outcome: 'delivered', seq: r.min_seq });
+          }
+          const rules: string[] = [];
+          if (r.wait_id) rules.push(`wait:${r.wait_id}`);
+
+          // Enrich with channel deliveries for this eventId when present.
+          if (r.event_id && this.q.noticeDeliveriesByEvent) {
+            const dels = this.q.noticeDeliveriesByEvent.all(r.event_id) as unknown as RawFeedDeliveryRow[];
+            for (const d of dels) {
+              if (d.rule_id && !rules.includes(d.rule_id)) rules.push(d.rule_id);
+              dests.push({
+                kind: 'channel',
+                channel: d.channel,
+                account: d.account,
+                conversationId: d.conversation_id,
+                target: d.target,
+                outcome: mapFeedStatus(d.status),
+                deliveryId: d.id,
+                ...(cleanReason(d.error) !== undefined ? { reason: cleanReason(d.error)! } : {}),
+              });
+            }
+          }
+
+          const { destinations, wentToNobody } = mergeDestinations([], dests);
+          stream.buffer.push({
+            id: `wn:${r.group_key}`,
+            kind: isTell ? 'tell' : 'notice',
+            at: r.at,
+            ...(code ? { code } : {}),
+            ...(sessionKey ? { sessionKey } : {}),
+            eventId: r.event_id,
+            ...(summary !== undefined ? { summary } : {}),
+            from: { ...(sessionKey ? { sessionKey } : {}) },
+            rules,
+            destinations,
+            wentToNobody,
+          });
+        }
+        const last = rows[rows.length - 1];
+        if (last) {
+          curAt = last.at;
+          curGroupKey = last.group_key;
+          strictBefore = false;
+        }
+      },
+    };
+    return stream;
+  }
+}

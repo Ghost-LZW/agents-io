@@ -416,6 +416,10 @@ export interface ObservedEntry {
   runningChildren?: number;
   /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
   children?: ExecObservedChild[];
+  /** Optional generic parent conversation id when this entry is itself a subagent/side-chain. */
+  parent?: string;
+  /** Optional generic session kind when this entry is itself a subagent/side-chain. */
+  sessionKind?: 'subagent';
 }
 
 /** What `--follow` needs beside the entry; never sent anywhere. */
@@ -761,11 +765,12 @@ export class Discovery {
         const subInfo = regSub ?? paneSub ?? hintSub;
         // If a live registry file already names a non-subagent session, a transient subagent id from herdr
         // on the same pane belongs to a child — never hide the parent process.
+        // Guard against sticky self-binding: never keep prevBound if prevBound itself is the subagent.
         const keepParentClaude =
           !regSub &&
           subInfo !== undefined &&
-          ((reg?.sessionId !== undefined && SESSION_ID.test(reg.sessionId)) ||
-            (!reg && paneSub !== undefined && prevBound?.kind === 'claude-code' && existsSync(prevBound.path)));
+          ((reg?.sessionId !== undefined && SESSION_ID.test(reg.sessionId) && reg.sessionId !== subInfo.id) ||
+            (!reg && paneSub !== undefined && prevBound?.kind === 'claude-code' && prevBound.nativeId !== subInfo.id && existsSync(prevBound.path)));
         if (subInfo && !keepParentClaude) {
           p.notOurs = 'subagent';
           if (subInfo.parentId) {
@@ -838,7 +843,7 @@ export class Discovery {
               },
             });
           }
-          if (prevBound?.kind === 'agy' && existsSync(prevBound.path)) {
+          if (prevBound?.kind === 'agy' && prevBound.nativeId !== agySub.id && existsSync(prevBound.path)) {
             if (pane?.cwd) {
               p.cwd = pane.cwd;
               try {
@@ -878,7 +883,12 @@ export class Discovery {
         const codexPaneSub = pane?.session ? this.detectCodexSubagent(pane.session, undefined, now) : undefined;
         const codexHintSub = !codexPaneSub && hint ? this.detectCodexSubagent(undefined, hint, now) : undefined;
         const codexSub = codexPaneSub ?? codexHintSub;
-        const keepParentCodex = !codexHintSub && codexPaneSub !== undefined && prevBound?.kind === 'codex' && existsSync(prevBound.path);
+        const keepParentCodex =
+          !codexHintSub &&
+          codexPaneSub !== undefined &&
+          prevBound?.kind === 'codex' &&
+          prevBound.nativeId !== codexPaneSub.id &&
+          existsSync(prevBound.path);
         if (codexSub && !keepParentCodex) {
           p.notOurs = 'subagent';
           if (codexSub.parentId) {
@@ -1918,92 +1928,116 @@ export function agyTranscriptMeta(path: string, mtimeMs?: number, now = Date.now
   } catch {
     return undefined;
   }
-  const firstLine = text.split('\n').find((l) => l.trim().length > 0);
-  if (!firstLine) return undefined;
+  const nonEmptyLines = text.split('\n').filter((l) => l.trim().length > 0).slice(0, 16);
+  if (nonEmptyLines.length === 0) return undefined;
   let subagent = false;
   let parentId: string | undefined;
   let role: string | undefined;
   let startedAt: number | undefined;
   const pickId = (x: unknown) => (typeof x === 'string' && SUBAGENT_ID.test(x) ? x : undefined);
 
-  let parsedOk = false;
-  let v: Record<string, unknown> | undefined;
-  try {
-    const parsed = JSON.parse(firstLine) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      v = parsed as Record<string, unknown>;
-      parsedOk = true;
+  let anyParsed = false;
+  let lastParsed: Record<string, unknown> | undefined;
+  for (let i = 0; i < nonEmptyLines.length; i++) {
+    const line = nonEmptyLines[i]!;
+    let parsedOk = false;
+    let v: Record<string, unknown> | undefined;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        v = parsed as Record<string, unknown>;
+        parsedOk = true;
+        anyParsed = true;
+        lastParsed = v;
+      }
+    } catch {
+      // Line 0 may exceed HEADER_BYTES (e.g. a subagent invoked with a large prompt/diff): fall back to prefix scan.
     }
-  } catch {
-    // Line 0 may exceed HEADER_BYTES (e.g. a subagent invoked with a large prompt/diff): fall back to prefix scan.
-  }
 
-  if (parsedOk && v) {
-    const explicitParent = pickId(v.parentConversationId) ?? pickId(v.parent_conversation_id) ?? pickId(v.parentId) ?? pickId(v.parent_id);
-    if (explicitParent) {
-      subagent = true;
-      parentId = explicitParent;
-    }
-    if (v.isSubagent === true || v.is_subagent === true || v.source === 'SUBAGENT') {
-      subagent = true;
-    }
-    if (v.type === 'SYSTEM_MESSAGE' && typeof v.content === 'string') {
-      const m = AGY_SENDER.exec(v.content);
-      if (m) {
+    if (parsedOk && v) {
+      const explicitParent = pickId(v.parentConversationId) ?? pickId(v.parent_conversation_id) ?? pickId(v.parentId) ?? pickId(v.parent_id);
+      if (explicitParent) {
         subagent = true;
-        parentId ??= m[1];
+        parentId ??= explicitParent;
       }
-    }
-    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
-      const r = v[k];
-      if (typeof r === 'string' && r.trim()) {
-        role = r.trim().slice(0, 128);
-        break;
-      }
-    }
-    const rawTs = typeof v.created_at === 'string' ? v.created_at : typeof v.timestamp === 'string' ? v.timestamp : undefined;
-    if (rawTs !== undefined) {
-      const ms = Date.parse(rawTs);
-      if (Number.isFinite(ms)) startedAt = ms;
-    }
-  } else if (truncated) {
-    const explicitParent =
-      pickId(jsonStringField(firstLine, 'parentConversationId')) ??
-      pickId(jsonStringField(firstLine, 'parent_conversation_id')) ??
-      pickId(jsonStringField(firstLine, 'parentId')) ??
-      pickId(jsonStringField(firstLine, 'parent_id'));
-    if (explicitParent) {
-      subagent = true;
-      parentId = explicitParent;
-    }
-    if (/"isSubagent"\s*:\s*true/.test(firstLine) || /"is_subagent"\s*:\s*true/.test(firstLine) || /"source"\s*:\s*"SUBAGENT"/.test(firstLine)) {
-      subagent = true;
-    }
-    if (jsonStringField(firstLine, 'type') === 'SYSTEM_MESSAGE') {
-      const m = AGY_SENDER.exec(firstLine);
-      if (m) {
+      if (v.isSubagent === true || v.is_subagent === true || v.source === 'SUBAGENT' || v.source === 'WORKFLOW') {
         subagent = true;
-        parentId ??= m[1];
+      }
+      if (v.type === 'SYSTEM_MESSAGE' && typeof v.content === 'string') {
+        const m = AGY_SENDER.exec(v.content);
+        if (m) {
+          subagent = true;
+          parentId ??= m[1];
+        }
+      }
+      if (role === undefined) {
+        for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+          const r = v[k];
+          if (typeof r === 'string' && r.trim()) {
+            role = r.trim().slice(0, 128);
+            break;
+          }
+        }
+      }
+      if (startedAt === undefined) {
+        const rawTs = typeof v.created_at === 'string' ? v.created_at : typeof v.timestamp === 'string' ? v.timestamp : undefined;
+        if (rawTs !== undefined) {
+          const ms = Date.parse(rawTs);
+          if (Number.isFinite(ms)) startedAt = ms;
+        }
+      }
+      // Once we see an interactive user turn on an unflagged transcript, stop scanning further lines.
+      if (v.type === 'USER_INPUT' && v.source === 'USER_EXPLICIT' && !subagent) break;
+    } else if (truncated && i === nonEmptyLines.length - 1) {
+      const explicitParent =
+        pickId(jsonStringField(line, 'parentConversationId')) ??
+        pickId(jsonStringField(line, 'parent_conversation_id')) ??
+        pickId(jsonStringField(line, 'parentId')) ??
+        pickId(jsonStringField(line, 'parent_id'));
+      if (explicitParent) {
+        subagent = true;
+        parentId ??= explicitParent;
+      }
+      if (
+        /"isSubagent"\s*:\s*true/.test(line) ||
+        /"is_subagent"\s*:\s*true/.test(line) ||
+        /"source"\s*:\s*"(?:SUBAGENT|WORKFLOW)"/.test(line)
+      ) {
+        subagent = true;
+      }
+      // On a truncated header line, `"type":"SYSTEM_MESSAGE"` may appear after a huge `"content"` field;
+      // match `[Message] ... sender=<id>` unless the line is already explicitly a user prompt.
+      const lineType = jsonStringField(line, 'type');
+      const lineSource = jsonStringField(line, 'source');
+      if (lineSource !== 'USER_EXPLICIT' && (lineType === undefined || lineType === 'SYSTEM_MESSAGE')) {
+        const m = AGY_SENDER.exec(line);
+        if (m) {
+          subagent = true;
+          parentId ??= m[1];
+        }
+      }
+      if (role === undefined) {
+        for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+          const r = jsonStringField(line, k);
+          if (r && r.trim()) {
+            role = r.trim().slice(0, 128);
+            break;
+          }
+        }
+      }
+      if (startedAt === undefined) {
+        const rawTs = jsonStringField(line, 'created_at') ?? jsonStringField(line, 'timestamp');
+        if (rawTs !== undefined) {
+          const ms = Date.parse(rawTs);
+          if (Number.isFinite(ms)) startedAt = ms;
+        }
       }
     }
-    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
-      const r = jsonStringField(firstLine, k);
-      if (r && r.trim()) {
-        role = r.trim().slice(0, 128);
-        break;
-      }
-    }
-    const rawTs = jsonStringField(firstLine, 'created_at') ?? jsonStringField(firstLine, 'timestamp');
-    if (rawTs !== undefined) {
-      const ms = Date.parse(rawTs);
-      if (Number.isFinite(ms)) startedAt = ms;
-    }
-  } else {
-    return undefined;
   }
+  if (!anyParsed && !truncated) return undefined;
   let state: ExecObservedChild['state'] | undefined;
   if (subagent) {
-    const tail = lastJsonLine(readTailText(path)) ?? v;
+    const tail = lastJsonLine(readTailText(path)) ?? lastParsed;
     const status = typeof tail?.status === 'string' ? tail.status : undefined;
     const type = typeof tail?.type === 'string' ? tail.type : undefined;
     const hasTools = Array.isArray(tail?.tool_calls) && tail.tool_calls.length > 0;
@@ -2041,8 +2075,10 @@ function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?:
   let parentId: string | undefined;
   let role: string | undefined;
   let startedAt: number | undefined;
-  for (const line of text.split('\n').slice(0, HEADER_LINES)) {
-    if (line.startsWith('{"type":"api-request')) continue;
+  let checked = 0;
+  for (const line of text.split('\n')) {
+    if (!line.trim() || line.startsWith('{"type":"api-request')) continue;
+    if (checked++ >= HEADER_LINES) break;
     let v: Record<string, unknown>;
     try {
       v = JSON.parse(line);

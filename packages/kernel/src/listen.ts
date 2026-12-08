@@ -98,6 +98,8 @@ export interface KernelListenDeps {
    * currently open under a stronger fixed profile than the timer's standing (`WN-3`, `ID-6`).
    */
   checkTimerDeliveryProfile?(target: string, timer: ListenTimer): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** Optional callback after a `{ session }` wait delivery is enqueued (`io.items`). */
+  onSessionWaitDelivered?(w: Wait, d: WaitDelivery, summary: string, outcome: 'queued' | 'dropped', reason?: string): void;
   /** Whether `machine` (undefined or `'local'` is always live) currently has a live executor connection. */
   isMachineLive?(machine: string | undefined): boolean;
   /**
@@ -1031,7 +1033,7 @@ export class KernelListen {
             ? 'finished'
             : 'turn';
     const summary = waitNoticeLine({ event: d.event, block: d.block }, 200);
-    this.manager.enqueue({
+    const res = this.manager.enqueue({
       target,
       kind: 'session',
       expect: 'none',
@@ -1042,6 +1044,17 @@ export class KernelListen {
       clientId: `wait:${w.id}:${d.eventId}`,
       skipRateCheck: true,
     });
+    try {
+      this.d.onSessionWaitDelivered?.(
+        w,
+        d,
+        summary,
+        res.ok ? 'queued' : 'dropped',
+        res.ok ? undefined : res.code,
+      );
+    } catch {
+      // best effort
+    }
   }
 
   private async observeDelivery(

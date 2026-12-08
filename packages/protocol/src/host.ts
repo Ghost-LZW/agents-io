@@ -334,6 +334,16 @@ export const RouteExplanation = Type.Object({
   loopGuard: Type.Optional(LoopGuardTrip),
   /** The input of a task run (`run.start`; `matched` names the `host:run` rule and the run's session): its run id and the host's correlation id. */
   run: Type.Optional(RunOfInput),
+  /** Inbound channel id (`env.channel`), recorded additively for `io.items`. */
+  channel: Type.Optional(Type.String()),
+  /** Inbound channel account (`env.account`), recorded additively for `io.items`. */
+  account: Type.Optional(Type.String()),
+  /** Inbound conversation id (`env.conversation.id`), recorded additively for `io.items`. */
+  conversationId: Type.Optional(Type.String()),
+  /** Inbound sender channel user id (`env.sender.channelUserId`), recorded additively for `io.items`. */
+  sender: Type.Optional(Type.String()),
+  /** Short redacted summary of the inbound item (`<= 240` chars), recorded additively for `io.items`. */
+  summary: Type.Optional(Type.String()),
 });
 export type RouteExplanation = Static<typeof RouteExplanation>;
 

@@ -7,6 +7,7 @@ import {
   riskRank,
   type Binding,
   type IoEventKind,
+  type IoNoticeUpstream,
   type IoRule,
   type IoRuleCondition,
   type IoRuleDraft,
@@ -399,6 +400,21 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       continue;
     }
 
+    if (target.kind === 'upstream') {
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
+      if (!hasNoticeEvent) return bad(`${where}: upstream target requires at least one notice event in rule.on`);
+      if (afterMs > 0) return bad(`${where}.after must be 0 for upstream target`);
+      if (rawStep.standing !== undefined && rawStep.standing !== 'observe') {
+        return bad(`${where}.standing must be "observe" for upstream target`);
+      }
+      normalizedSteps.push({
+        after: 0,
+        target: { kind: 'upstream' },
+        standing: 'observe',
+      });
+      continue;
+    }
+
     if (target.kind === 'channel') {
       if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
       const ch = target.channel;
@@ -613,12 +629,12 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
 }
 
 export interface BuildDefaultRulesOptions {
-  /** `waits.turnNoticeAfterMs` (default `0`). When `> 0`, `default:owner-inbox` also matches `'finished'` with `minDurationMs`. */
+  /** `waits.turnNoticeAfterMs` (default `0`). When `> 0`, `default:notice-upstream` also matches `'finished'` with `minDurationMs`. */
   turnNoticeAfterMs?: number;
 }
 
 /**
- * Build the two built-in default rules (`default:request-lifecycle` and `default:owner-inbox`, §1.4).
+ * Build the two built-in default rules (`default:request-lifecycle` and `default:notice-upstream`).
  * Guaranteed to never trigger headless default-deny upgrades (`source: 'default'`).
  */
 export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[] {
@@ -643,20 +659,20 @@ export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[]
     createdAt: 0,
   };
 
-  const ownerInbox: IoRule = {
-    id: 'default:owner-inbox',
-    label: 'Default owner inbox',
+  const noticeUpstream: IoRule = {
+    id: 'default:notice-upstream',
+    label: 'Default notice to direct upstream',
     enabled: true,
     priority: 0,
     on: turnNoticeAfterMs > 0 ? ['failed', 'letter', 'stalled', 'notice', 'finished'] : ['failed', 'letter', 'stalled', 'notice'],
     ...(turnNoticeAfterMs > 0 ? { when: { minDurationMs: turnNoticeAfterMs } } : {}),
-    steps: [{ after: 0, target: { kind: 'inbox' }, standing: 'observe' }],
+    steps: [{ after: 0, target: { kind: 'upstream' }, standing: 'observe' }],
     source: 'default',
     createdBy: 'system:default',
     createdAt: 0,
   };
 
-  return [requestLifecycle, ownerInbox];
+  return [requestLifecycle, noticeUpstream];
 }
 
 /** Minimal config slice accepted by `lowerLegacyRules` (full `Config` satisfies this directly). */
@@ -1078,10 +1094,12 @@ export function planIoEvent(
   let ownerEligible: boolean;
   if (sample.isOwner === false) {
     ownerEligible = false;
-    notes.push('owner-eligibility gate: non-owner event does not match owner IO rules (ID-10)');
-    return { matched: [], plan: emptyPlan(false), notes };
-  }
-  if (sample.isOwner === undefined) {
+    if (isRequest) {
+      notes.push('owner-eligibility gate: non-owner event does not match owner IO rules (ID-10)');
+      return { matched: [], plan: emptyPlan(false), notes };
+    }
+    notes.push('owner-eligibility gate: non-owner notice skips owner-authored rules (ID-10); default upstream routing still applies');
+  } else if (sample.isOwner === undefined) {
     ownerEligible = true;
     notes.push('isOwner omitted; assumed true for dry-run simulation');
   } else {
@@ -1124,8 +1142,33 @@ export function planIoEvent(
   const effectiveOrigin: IoSessionOrigin =
     sample.origin ??
     (isAskingObserved || sample.sessionKey?.startsWith('observe:') ? 'observed' : 'hosted');
-  // By default, turn failures from merely followed (`observed`) sessions stay in the owner's inbox
-  // rather than pushing to chat channels unless a rule explicitly opts into `when.origin: ['observed']`.
+  let effectiveUpstream: IoNoticeUpstream = sample.upstream ?? { kind: 'none', reason: 'no_upstream' };
+  if (!isRequest && sample.upstream === undefined) {
+    const isHostOperational =
+      runtimeChecks.noticeCode === 'delivery_uncertain' ||
+      runtimeChecks.noticeCode === 'schedule.undeliverable' ||
+      runtimeChecks.noticeCode === 'timer.undeliverable' ||
+      runtimeChecks.noticeCode === 'timer.self_wake_limit' ||
+      runtimeChecks.noticeCode === 'request.expired_parked' ||
+      runtimeChecks.noticeCode === 'request.default_assumed' ||
+      runtimeChecks.noticeCode === 'request.answered_by_agent' ||
+      runtimeChecks.noticeCode?.startsWith('listen.consent.') === true;
+    if (sample.event === 'letter' && ownerEligible) {
+      effectiveUpstream = { kind: 'owner', basis: 'letter' };
+    } else if (isHostOperational && ownerEligible) {
+      effectiveUpstream = { kind: 'owner', basis: 'system' };
+    } else if (effectiveOrigin === 'observed') {
+      effectiveUpstream = { kind: 'none', reason: 'no_upstream' };
+      notes.push('upstream omitted for observed session; assumed none for dry-run simulation');
+    } else if (!ownerEligible) {
+      effectiveUpstream = { kind: 'none', reason: 'non_owner_starter' };
+    } else {
+      effectiveUpstream = { kind: 'owner', basis: 'starter' };
+      notes.push('upstream omitted; assumed owner for dry-run simulation');
+    }
+  }
+  // By default, turn failures from merely followed (`observed`) sessions suppress channel pushes
+  // unless a rule explicitly opts into `when.origin: ['observed']`.
   const suppressObservedFailedChannelPush =
     sample.event === 'failed' &&
     effectiveOrigin === 'observed' &&
@@ -1140,6 +1183,7 @@ export function planIoEvent(
     const rule = candidateRules[i]!;
     if (!rule.enabled) continue;
     if (rule.revokedAt !== undefined) continue;
+    if (!ownerEligible && rule.source !== 'default') continue;
     if (runtimeChecks.now !== undefined && rule.expiresAt !== undefined && rule.expiresAt <= runtimeChecks.now) continue;
     if (!eventMatchesRule(rule, sample, runtimeChecks.noticeCode)) continue;
     const cond = matchCondition(rule, sample, effectiveRisk, effectiveOrigin);
@@ -1431,18 +1475,29 @@ export function planIoEvent(
       const push = rule.legacyFeedPush ?? 'immediate';
 
       if (!isRequest) {
+        if (effectiveUpstream.kind !== 'owner') {
+          recordSkip(
+            rule.id,
+            0,
+            target,
+            'observe',
+            'not_owner_upstream',
+            'legacy feed.routes mirrors owner-addressed notices only',
+          );
+          continue;
+        }
         if (suppressObservedFailedChannelPush && !rule.when?.origin?.includes('observed')) {
           recordSkip(
             rule.id,
             0,
             target,
             'observe',
-            'observed_failure_inbox_only',
-            'failures of merely followed (observed) sessions default to inbox only; set when.origin: ["observed"] to push to a channel',
+            'observed_failure_no_channel_push',
+            'failures of merely followed (observed) sessions suppress channel pushes by default; set when.origin: ["observed"] to opt in',
           );
           if (!notedObservedFailureDefault) {
             notedObservedFailureDefault = true;
-            notes.push('observed session failure: channel pushes suppressed by default (routed to inbox; set when.origin: ["observed"] to opt in)');
+            notes.push('observed session failure: channel pushes suppressed by default (set when.origin: ["observed"] to opt in)');
           }
           continue;
         }
@@ -1563,6 +1618,69 @@ export function planIoEvent(
         continue;
       }
 
+      if (step.target.kind === 'upstream') {
+        if (isRequest) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'notice_only_target', 'upstream target applies only to notice events');
+          continue;
+        }
+        if (afterMs > 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
+          continue;
+        }
+        if (effectiveUpstream.kind === 'owner') {
+          if (!ownerEligible) {
+            recordSkip(rule.id, idx, step.target, 'observe', 'not_owner_eligible', 'non-owner notice cannot route to owner inbox');
+            continue;
+          }
+          hasInbox = true;
+          if (!inboxByAfter.has(0)) {
+            inboxByAfter.set(0, {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: idx,
+              stepKey: 'upstream:inbox',
+              afterMs: 0,
+              target: { kind: 'inbox' },
+              standing: 'observe',
+            });
+          }
+          continue;
+        }
+        if (effectiveUpstream.kind === 'agent') {
+          const upstreamKey = effectiveUpstream.sessionKey;
+          if (sample.sessionKey && upstreamKey === sample.sessionKey) {
+            recordSkip(rule.id, idx, step.target, 'observe', 'self_target', 'session cannot deliver a notice to itself');
+            continue;
+          }
+          const delegateCheck = runtimeChecks.checkDelegateSession?.(upstreamKey, 'observe');
+          if (delegateCheck) {
+            recordSkip(rule.id, idx, { kind: 'agent', sessionKey: upstreamKey }, 'observe', delegateCheck.code, delegateCheck.reason);
+            continue;
+          }
+          if (!agentObserveBySession.has(upstreamKey)) {
+            agentObserveBySession.set(upstreamKey, {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: idx,
+              stepKey: `upstream:agent:${upstreamKey}`,
+              afterMs: 0,
+              target: { kind: 'agent', sessionKey: upstreamKey },
+              standing: 'observe',
+            });
+          }
+          continue;
+        }
+        recordSkip(
+          rule.id,
+          idx,
+          step.target,
+          'observe',
+          'no_upstream',
+          `no direct upstream addressee (${effectiveUpstream.reason ?? 'no_upstream'})`,
+        );
+        continue;
+      }
+
       if (step.target.kind === 'channel') {
         const standing: IoRuleStanding = isRequest ? (step.standing ?? 'answer') : 'observe';
         if (!isRequest && afterMs > 0) {
@@ -1575,12 +1693,12 @@ export function planIoEvent(
             idx,
             step.target,
             'observe',
-            'observed_failure_inbox_only',
-            'failures of merely followed (observed) sessions default to inbox only; set when.origin: ["observed"] to push to a channel',
+            'observed_failure_no_channel_push',
+            'failures of merely followed (observed) sessions suppress channel pushes by default; set when.origin: ["observed"] to opt in',
           );
           if (!notedObservedFailureDefault) {
             notedObservedFailureDefault = true;
-            notes.push('observed session failure: channel pushes suppressed by default (routed to inbox; set when.origin: ["observed"] to opt in)');
+            notes.push('observed session failure: channel pushes suppressed by default (set when.origin: ["observed"] to opt in)');
           }
           continue;
         }
@@ -1640,6 +1758,10 @@ export function planIoEvent(
             'after_expire',
             `agent observe step (${afterMs}ms) is at or after effective expire (${effectiveExpireMs}ms)`,
           );
+          continue;
+        }
+        if (sample.sessionKey && step.target.sessionKey === sample.sessionKey) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'self_target', 'session cannot deliver a notice to itself');
           continue;
         }
         const delegateCheck = runtimeChecks.checkDelegateSession?.(step.target.sessionKey, 'observe');

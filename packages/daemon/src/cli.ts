@@ -6,8 +6,8 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemDestination, IoItemKind, IoItemRecord, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -135,6 +135,9 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
+  aio items     [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
+                                                                      (unified owner-only IO item record, newest first, including items that went to nobody;
+                                                                       --json: { items, nextCursor?, hasMore }; 69 older daemon, 77 not allowed)
   aio whoami    [--json]                                              (who this connection is: owner scope, or session key and isolation
                                                                        when running under a session pass)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
@@ -620,6 +623,8 @@ export function parseCli(argv: string[]): CliArgs {
         interrupt: { type: 'boolean' },
         'revoke-appointment': { type: 'boolean' },
         'revoke-rule': { type: 'boolean' },
+        addressee: { type: 'string' },
+        nobody: { type: 'boolean' },
         dir: { type: 'string' },
       },
     });
@@ -2116,7 +2121,7 @@ async function deliveriesCmd(a: CliArgs): Promise<number> {
   }
 }
 
-function parseSinceTimestamp(raw: string): number {
+function parseSinceTimestamp(raw: string, flag = '--since'): number {
   const trimmed = raw.trim();
   if (/^\d+$/.test(trimmed)) {
     const n = Number(trimmed);
@@ -2127,8 +2132,149 @@ function parseSinceTimestamp(raw: string): number {
     return Math.max(0, Date.now() - dur);
   } catch {
     const ms = Date.parse(trimmed);
-    if (Number.isFinite(ms)) return ms;
-    throw new ConfigError(`invalid --since value ${JSON.stringify(raw)} (use e.g. 1h, 24h, 7d, ISO-8601, or epoch ms)`);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+    throw new ConfigError(`invalid ${flag} value ${JSON.stringify(raw)} (use e.g. 1h, 24h, 7d, ISO-8601, or epoch ms)`);
+  }
+}
+
+async function itemsSupported(client: LocalClient): Promise<boolean> {
+  try {
+    const f = await client.features();
+    if (f.includes('io.items')) return true;
+    console.error('aio items: this daemon is older: it has no io.items (upgrade it)');
+    return false;
+  } catch (e) {
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+      console.error('aio items: this daemon is older: it has no io.items (upgrade it)');
+      return false;
+    }
+    throw e;
+  }
+}
+
+function formatItemDestination(d: IoItemDestination): string {
+  switch (d.kind) {
+    case 'inbox':
+      return `inbox${d.principal ? `:${d.principal}` : ''}(${d.outcome}${d.reason ? `:${d.reason}` : ''})`;
+    case 'channel':
+      return `channel:${d.channel}/${d.account}${d.conversationId ? `/${d.conversationId}` : ''}(${d.outcome}${d.reason ? `:${d.reason}` : ''})`;
+    case 'agent':
+      return `agent:${d.sessionKey}${d.mode ? `[${d.mode}]` : ''}(${d.outcome}${d.reason ? `:${d.reason}` : ''})`;
+    case 'host':
+      return `host${d.backend ? `:${d.backend}` : ''}(${d.outcome}${d.reason ? `:${d.reason}` : ''})`;
+    case 'nobody':
+      return `nobody(${d.reason})`;
+  }
+}
+
+/** Human-readable lines for `aio items` (feature `io.items`). */
+export function formatItemLines(r: ItemsListAnswer): string[] {
+  if (r.items.length === 0) return ['(no items)'];
+  const lines = r.items.map((item: IoItemRecord) => {
+    const at = new Date(item.at).toISOString();
+    const kindCode = item.code ? `${item.kind}:${item.code}` : item.kind;
+    const fromParts: string[] = [];
+    if (item.from.channel) fromParts.push(`${item.from.channel}${item.from.account ? `/${item.from.account}` : ''}`);
+    if (item.from.sender) fromParts.push(item.from.sender);
+    else if (item.from.sessionKey) fromParts.push(item.from.sessionKey);
+    else if (item.from.scheduleId) fromParts.push(`schedule:${item.from.scheduleId}`);
+    else if (item.from.timerId) fromParts.push(`timer:${item.from.timerId}`);
+    else if (item.from.webhook) fromParts.push(`webhook:${item.from.webhook}`);
+    const fromStr = fromParts.length ? escapeTerminalPath(fromParts.join(' ')) : '-';
+    const rulesStr = item.rules.length ? escapeTerminalPath(item.rules.join(',')) : '-';
+    const destStr = item.destinations.length
+      ? item.destinations.map((d) => escapeTerminalPath(formatItemDestination(d))).join(', ')
+      : 'nobody';
+    const summaryStr = item.summary ? `\t${escapeTerminalPath(item.summary)}` : '';
+    return `${at}\t${escapeTerminalPath(kindCode)}\t${fromStr}\t[${rulesStr}]\t-> ${destStr}${summaryStr}`;
+  });
+  if (r.hasMore && r.nextCursor) {
+    lines.push(`(more items available; pass --cursor ${r.nextCursor})`);
+  }
+  return lines;
+}
+
+/**
+ * `aio items [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]` (feature `io.items`).
+ * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
+ */
+async function itemsCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length > 0) {
+    throw new ConfigError(
+      'usage: aio items [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
+    );
+  }
+  const rawLimit = str(a, 'limit');
+  const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > ITEMS_LIMIT_MAX)) {
+    throw new ConfigError(`aio items: --limit must be 1 to ${ITEMS_LIMIT_MAX}`);
+  }
+  const sinceRaw = str(a, 'since');
+  const untilRaw = str(a, 'until');
+  const since = sinceRaw !== undefined ? parseSinceTimestamp(sinceRaw, '--since') : undefined;
+  const until = untilRaw !== undefined ? parseSinceTimestamp(untilRaw, '--until') : undefined;
+  const rawKind = str(a, 'kind') ?? str(a, 'kinds');
+  let kind: IoItemKind | undefined;
+  let kinds: IoItemKind[] | undefined;
+  if (rawKind !== undefined) {
+    const parts = [
+      ...new Set(
+        rawKind
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
+    if (parts.length === 0) throw new ConfigError(`aio items: --kind must be one of ${IO_ITEM_KINDS.join(', ')}`);
+    for (const p of parts) {
+      if (!(IO_ITEM_KINDS as readonly string[]).includes(p)) {
+        throw new ConfigError(`aio items: unknown --kind ${JSON.stringify(p)} (valid: ${IO_ITEM_KINDS.join(', ')})`);
+      }
+    }
+    if (parts.length === 1) kind = parts[0] as IoItemKind;
+    else kinds = parts as IoItemKind[];
+  }
+  const sessionKey = str(a, 'session');
+  if (sessionKey !== undefined && sessionKey.length === 0) throw new ConfigError('aio items: --session must be non-empty');
+  const addressee = str(a, 'addressee');
+  if (addressee !== undefined && addressee.length === 0) throw new ConfigError('aio items: --addressee must be non-empty');
+  const cursor = str(a, 'cursor');
+  if (cursor !== undefined && cursor.length === 0) throw new ConfigError('aio items: --cursor must be non-empty');
+  const q: ItemsListQuery = {
+    ...(since !== undefined ? { since } : {}),
+    ...(until !== undefined ? { until } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(kinds !== undefined ? { kinds } : {}),
+    ...(sessionKey !== undefined ? { sessionKey } : {}),
+    ...(addressee !== undefined ? { addressee } : {}),
+    ...(a.values.nobody === true ? { nobody: true } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(cursor !== undefined ? { cursor } : {}),
+  };
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.itemsList(q);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatItemLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await itemsSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'bad_request') return 2;
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      return exitCodeFor(e);
+    }
+  } finally {
+    client.close();
   }
 }
 
@@ -2508,6 +2654,8 @@ function formatRuleTargetBrief(target: IoRuleTarget): string {
   switch (target.kind) {
     case 'inbox':
       return 'inbox';
+    case 'upstream':
+      return 'upstream';
     case 'channel':
       return target.account ? `channel:${target.channel}/${target.account}` : `channel:${target.channel}`;
     case 'agent':
@@ -6712,7 +6860,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

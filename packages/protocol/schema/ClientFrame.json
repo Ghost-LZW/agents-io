@@ -2187,6 +2187,19 @@
                         "additionalProperties": false,
                         "type": "object",
                         "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "upstream",
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "additionalProperties": false,
+                        "type": "object",
+                        "required": [
                           "kind",
                           "channel"
                         ],
@@ -2439,6 +2452,122 @@
             },
             "watched": {
               "type": "boolean"
+            },
+            "upstream": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "owner",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "basis": {
+                      "anyOf": [
+                        {
+                          "const": "wait",
+                          "type": "string"
+                        },
+                        {
+                          "const": "dispatch",
+                          "type": "string"
+                        },
+                        {
+                          "const": "starter",
+                          "type": "string"
+                        },
+                        {
+                          "const": "letter",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request",
+                          "type": "string"
+                        },
+                        {
+                          "const": "system",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "sessionKey"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "agent",
+                      "type": "string"
+                    },
+                    "sessionKey": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "basis": {
+                      "anyOf": [
+                        {
+                          "const": "wait",
+                          "type": "string"
+                        },
+                        {
+                          "const": "dispatch",
+                          "type": "string"
+                        },
+                        {
+                          "const": "subagent_parent",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "none",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "anyOf": [
+                        {
+                          "const": "no_upstream",
+                          "type": "string"
+                        },
+                        {
+                          "const": "untracked_parent",
+                          "type": "string"
+                        },
+                        {
+                          "const": "non_owner_starter",
+                          "type": "string"
+                        },
+                        {
+                          "const": "orphaned",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
             },
             "requestKind": {
               "anyOf": [
@@ -4285,6 +4414,134 @@
           "minimum": 1,
           "maximum": 500,
           "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "items.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "since": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "until": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "const": "channel_message",
+              "type": "string"
+            },
+            {
+              "const": "webhook",
+              "type": "string"
+            },
+            {
+              "const": "tell",
+              "type": "string"
+            },
+            {
+              "const": "ask",
+              "type": "string"
+            },
+            {
+              "const": "timer",
+              "type": "string"
+            },
+            {
+              "const": "notice",
+              "type": "string"
+            },
+            {
+              "const": "request",
+              "type": "string"
+            },
+            {
+              "const": "reminder",
+              "type": "string"
+            }
+          ]
+        },
+        "kinds": {
+          "minItems": 1,
+          "maxItems": 16,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "channel_message",
+                "type": "string"
+              },
+              {
+                "const": "webhook",
+                "type": "string"
+              },
+              {
+                "const": "tell",
+                "type": "string"
+              },
+              {
+                "const": "ask",
+                "type": "string"
+              },
+              {
+                "const": "timer",
+                "type": "string"
+              },
+              {
+                "const": "notice",
+                "type": "string"
+              },
+              {
+                "const": "request",
+                "type": "string"
+              },
+              {
+                "const": "reminder",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "addressee": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "nobody": {
+          "type": "boolean"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
         }
       }
     },

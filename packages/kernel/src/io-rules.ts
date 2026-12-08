@@ -17,6 +17,7 @@ import {
   type FeedDeliveryCategory,
   type HumanResolver,
   type IoEventKind,
+  type IoNoticeUpstream,
   type IoRule,
   type IoRuleCondition,
   type IoRuleDraft,
@@ -25,6 +26,7 @@ import {
   type IoRuleStanding,
   type IoRuleStep,
   type IoRuleTarget,
+  type IoRuleTestMatch,
   type IoRuleTestResult,
   type IoRuleTestSample,
   type IoSessionOrigin,
@@ -131,7 +133,7 @@ export interface IoRuleStoreDeps {
   configRules: () => readonly IoRule[];
   /** Deterministically lowered legacy config rules (`source: 'legacy'`). */
   legacyRules: () => readonly LegacyLoweredIoRule[];
-  /** `waits.turnNoticeAfterMs` for built-in `default:owner-inbox`. */
+  /** `waits.turnNoticeAfterMs` for built-in `default:notice-upstream`. */
   turnNoticeAfterMs?: () => number;
   /** `policy.maxDelegationDepth` (default `3`). */
   maxDelegationDepth?: () => number;
@@ -170,6 +172,8 @@ export interface IoRuleStoreDeps {
   isOwnerPrincipals?: (principals: readonly string[]) => boolean;
   /** Optional read-only owner-eligibility lookup for a live session (`undefined` if unknown). */
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
+  /** Optional read-only direct-upstream resolver for a live session. */
+  resolveSessionUpstream?: (sessionKey: string) => IoNoticeUpstream;
   now?: () => number;
 }
 
@@ -789,6 +793,21 @@ export class IoRuleStore {
         effectiveSample.watched = this.d.isSessionWatched(effectiveSample.sessionKey);
         extraNotes.push(`resolved watched=${effectiveSample.watched} for session ${effectiveSample.sessionKey}`);
       }
+      if (
+        effectiveSample.upstream === undefined &&
+        effectiveSample.event !== 'request' &&
+        effectiveSample.event !== 'approval' &&
+        effectiveSample.event !== 'question'
+      ) {
+        if (effectiveSample.event === 'letter') {
+          effectiveSample.upstream = { kind: 'owner', basis: 'letter' };
+        } else if (this.d.resolveSessionUpstream) {
+          effectiveSample.upstream = this.d.resolveSessionUpstream(effectiveSample.sessionKey);
+          extraNotes.push(
+            `resolved upstream=${effectiveSample.upstream.kind}${effectiveSample.upstream.kind === 'agent' ? `:${effectiveSample.upstream.sessionKey}` : ''} for session ${effectiveSample.sessionKey}`,
+          );
+        }
+      }
     }
 
     if (effectiveSample.isOwner === undefined) {
@@ -876,6 +895,10 @@ export interface IoRuleEngineDeps {
   dispatches?: DispatchStore;
   isObservedSession?: (sessionKey: string) => boolean;
   isSessionWatched?: (sessionKey: string) => boolean;
+  /** Direct-upstream resolver for session notices (shared by live routing, backfill, and rules.test). */
+  resolveSessionUpstream?: (sessionKey: string) => IoNoticeUpstream;
+  /** Optional owner-eligibility check for a session (`undefined` treated as owner-eligible). */
+  isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   enqueueRuleItem?: (input: EnqueueRuleItemInput) => EnqueueItemResult;
   dropPendingListenItem?: (itemId: string) => boolean;
   withdrawQueuedInput?: (targetSessionKey: string, inputId: string) => Promise<void>;
@@ -1727,39 +1750,94 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return plan.allowsHeadlessUpgrade;
   }
 
+  private resolveNoticeUpstream(args: {
+    sessionKey?: string;
+    category: FeedDeliveryCategory;
+    noticeCode?: string;
+    fromWait?: boolean;
+    upstream?: IoNoticeUpstream;
+  }): IoNoticeUpstream {
+    if (args.upstream !== undefined) return args.upstream;
+    if (args.fromWait === true) return { kind: 'owner', basis: 'wait' };
+    if (args.category === 'letter' || args.noticeCode === 'tell' || args.noticeCode === 'mail') {
+      return { kind: 'owner', basis: 'letter' };
+    }
+    if (
+      args.noticeCode === 'request.expired_parked' ||
+      args.noticeCode === 'request.default_assumed' ||
+      args.noticeCode === 'request.answered_by_agent'
+    ) {
+      return { kind: 'owner', basis: 'request' };
+    }
+    if (
+      args.noticeCode === 'delivery_uncertain' ||
+      args.noticeCode === 'schedule.undeliverable' ||
+      args.noticeCode === 'timer.undeliverable' ||
+      args.noticeCode === 'timer.self_wake_limit' ||
+      args.noticeCode?.startsWith('listen.consent.')
+    ) {
+      return { kind: 'owner', basis: 'system' };
+    }
+    if (args.sessionKey && this.d.resolveSessionUpstream) {
+      return this.d.resolveSessionUpstream(args.sessionKey);
+    }
+    return { kind: 'owner', basis: 'system' };
+  }
+
   /**
-   * Evaluate `finished` rules for a live completed turn (`Gateway.maybeWriteTurnFeedNotice`, §1.3).
-   * Distinguishes inbox-writing rules (`waits.turnNoticeAfterMs > 0` or matching rule with an `inbox` step)
-   * from channel-only `finished` rules (which dispatch directly without writing an unsolicited `WaitNotice`).
+   * Evaluate all active IO rules for a session or system notice in one pass, returning the
+   * resolved upstream, matched rules, inbox/agent/channel steps, and skipped steps.
    */
-  planFinishedTurn(args: {
-    sessionKey: string;
-    durationMs: number;
-    ctx?: TurnContext;
-  }): { writeInbox: boolean; hasChannelDelivery: boolean; hasAgentObserve: boolean; plan: IoRuleExecutionPlan } {
+  planNotice(args: {
+    category: FeedDeliveryCategory;
+    sessionKey?: string;
+    noticeCode?: string;
+    critical?: boolean;
+    durationMs?: number;
+    fromWait?: boolean;
+    upstream?: IoNoticeUpstream;
+  }): {
+    upstream: IoNoticeUpstream;
+    matched: IoRuleTestMatch[];
+    plan: IoRuleExecutionPlan;
+    channelSteps: RuleChannelNoticeStep[];
+  } {
     const now = this.now();
     const activeRules = this.d.store.getPlanningRules({ includeAll: false, now });
     const hostBindings = this.d.hostBindings?.();
-    const agent = this.d.agentOfSession(args.sessionKey);
-    const bindingId = this.d.bindingOfSession(args.sessionKey, args.ctx);
-    const turnNoticeAfterMs = this.d.turnNoticeAfterMs?.() ?? 0;
-    const origin = this.sessionOriginOf(args.sessionKey);
-    const watched = this.sessionWatchedOf(args.sessionKey);
+    const ruleById = this.buildRuleLookup(activeRules, hostBindings);
+    const sessionKey = args.sessionKey ?? '';
+    const agent = sessionKey ? this.d.agentOfSession(sessionKey) : undefined;
+    const bindingId = sessionKey ? this.d.bindingOfSession(sessionKey) : undefined;
+    const origin = this.sessionOriginOf(sessionKey);
+    const watched = args.fromWait === true ? true : this.sessionWatchedOf(sessionKey);
+    const upstream = this.resolveNoticeUpstream(args);
+    const ownerEligible =
+      upstream.kind === 'owner'
+        ? true
+        : upstream.kind === 'none' && upstream.reason === 'non_owner_starter'
+          ? false
+          : sessionKey && this.d.isSessionOwnerEligible
+            ? (this.d.isSessionOwnerEligible(sessionKey) ?? true)
+            : true;
 
-    const { plan } = planIoEvent(
+    const { matched, plan } = planIoEvent(
       activeRules,
       {
-        event: 'finished',
-        sessionKey: args.sessionKey,
+        event: args.category,
+        ...(sessionKey ? { sessionKey } : {}),
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
         ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
-        durationMs: args.durationMs,
-        isOwner: true,
+        upstream,
+        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+        isOwner: ownerEligible,
       },
       {
         now,
+        ...(args.noticeCode !== undefined ? { noticeCode: args.noticeCode } : {}),
+        ...(args.critical !== undefined ? { isCriticalNotice: args.critical } : {}),
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
         isAskingSessionObserved: origin === 'observed',
@@ -1767,16 +1845,50 @@ export class IoRuleEngine implements RequestScheduleDriver {
       },
     );
 
-    const eligibleChannels =
-      turnNoticeAfterMs > 0
-        ? plan.channelSteps
-        : plan.channelSteps.filter((s) => s.ruleSource !== 'legacy');
+    const isUnsolicitedTurnCompleted = args.noticeCode === 'turn.completed' && args.fromWait !== true;
+    const turnNoticeAfterMs = this.d.turnNoticeAfterMs?.() ?? 0;
+    const channelSteps: RuleChannelNoticeStep[] = [];
+    for (const step of plan.channelSteps) {
+      if (step.target.kind !== 'channel') continue;
+      if (isUnsolicitedTurnCompleted && turnNoticeAfterMs <= 0 && step.ruleSource === 'legacy') continue;
+      const rule = ruleById.get(step.ruleId);
+      channelSteps.push({
+        ruleId: step.legacyRouteId ?? step.ruleId,
+        target: step.target,
+        ...(rule?.label !== undefined ? { label: rule.label } : {}),
+        ...(step.burst !== undefined ? { burst: step.burst } : {}),
+      });
+    }
+
+    return { upstream, matched, plan, channelSteps };
+  }
+
+  /**
+   * Evaluate `finished` rules for a live completed turn (`Gateway.maybeWriteTurnFeedNotice`, §1.3).
+   * Distinguishes inbox-writing rules (`waits.turnNoticeAfterMs > 0` or matching rule with an `inbox` step)
+   * from channel-only or agent-only `finished` rules.
+   */
+  planFinishedTurn(args: {
+    sessionKey: string;
+    durationMs: number;
+    ctx?: TurnContext;
+    upstream?: IoNoticeUpstream;
+  }): { writeInbox: boolean; hasChannelDelivery: boolean; hasAgentObserve: boolean; plan: IoRuleExecutionPlan; upstream: IoNoticeUpstream; matched: IoRuleTestMatch[] } {
+    const { plan, matched, upstream, channelSteps } = this.planNotice({
+      category: 'finished',
+      sessionKey: args.sessionKey,
+      noticeCode: 'turn.completed',
+      durationMs: args.durationMs,
+      ...(args.upstream !== undefined ? { upstream: args.upstream } : {}),
+    });
 
     return {
       writeInbox: plan.inbox,
-      hasChannelDelivery: eligibleChannels.length > 0,
+      hasChannelDelivery: channelSteps.length > 0,
       hasAgentObserve: plan.agentObserveSteps.length > 0,
       plan,
+      upstream,
+      matched,
     };
   }
 
@@ -1791,11 +1903,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
     sessionKey: string;
     critical: boolean;
     durationMs?: number;
+    upstream?: IoNoticeUpstream;
   }): RuleChannelNoticeStep[] {
     const now = this.now();
     const activeRules = this.d.store.getPlanningRules({ includeAll: false, now });
-    const hostBindings = this.d.hostBindings?.();
-    const ruleById = this.buildRuleLookup(activeRules, hostBindings);
     const agent = args.sessionKey ? this.d.agentOfSession(args.sessionKey) : undefined;
     const bindingId = args.sessionKey ? this.d.bindingOfSession(args.sessionKey) : undefined;
     const origin = this.sessionOriginOf(args.sessionKey);
@@ -1852,45 +1963,16 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return out;
     }
 
-    const isTurnCompletedNotice = args.notice.block.event === 'notice' && args.notice.block.code === 'turn.completed';
-    const turnNoticeAfterMs = this.d.turnNoticeAfterMs?.() ?? 0;
-
-    const { plan } = planIoEvent(
-      activeRules,
-      {
-        event: args.category,
-        ...(args.sessionKey ? { sessionKey: args.sessionKey } : {}),
-        ...(agent !== undefined ? { agent } : {}),
-        ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
-        ...(watched !== undefined ? { watched } : {}),
-        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
-        isOwner: true,
-      },
-      {
-        now,
-        ...(noticeCode !== undefined ? { noticeCode } : {}),
-        isCriticalNotice: args.critical,
-        isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: origin === 'observed',
-        ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
-      },
-    );
-
-    const out: RuleChannelNoticeStep[] = [];
-    for (const step of plan.channelSteps) {
-      if (step.target.kind !== 'channel') continue;
-      // Preserve legacy `feed.routes` silence on unsolicited `turn.completed` when `waits.turnNoticeAfterMs === 0`.
-      if (isTurnCompletedNotice && turnNoticeAfterMs <= 0 && step.ruleSource === 'legacy') continue;
-      const rule = ruleById.get(step.ruleId);
-      out.push({
-        ruleId: step.legacyRouteId ?? step.ruleId,
-        target: step.target,
-        ...(rule?.label !== undefined ? { label: rule.label } : {}),
-        ...(step.burst !== undefined ? { burst: step.burst } : {}),
-      });
-    }
-    return out;
+    const { channelSteps } = this.planNotice({
+      category: args.category,
+      sessionKey: args.sessionKey,
+      ...(noticeCode !== undefined ? { noticeCode } : {}),
+      critical: args.critical,
+      ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+      ...(args.notice.wait !== null ? { fromWait: true } : {}),
+      ...(args.upstream !== undefined ? { upstream: args.upstream } : {}),
+    });
+    return channelSteps;
   }
 
   /* ── Part C: Agent Target Execution, Single-Request Grants, Audit & Overturn ── */
@@ -2730,7 +2812,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return full.length > MAX_RULE_BODY_CHARS ? `${full.slice(0, MAX_RULE_BODY_CHARS - 1)}…` : full;
   }
 
-  /** Dispatch `standing: 'observe'` agent steps for an owner notice (or completed-turn event). */
+  /** Dispatch `standing: 'observe'` agent steps for a notice and report per-target outcomes. */
   dispatchAgentObserveForNotice(args: {
     eventId: string;
     category: FeedDeliveryCategory;
@@ -2739,48 +2821,49 @@ export class IoRuleEngine implements RequestScheduleDriver {
     text: string;
     durationMs?: number;
     fromWait?: boolean;
-  }): void {
-    if (this.stopped || !this.d.enqueueRuleItem) return;
-    if (args.category === 'approval' || args.category === 'question') return;
-    const now = this.now();
-    const activeRules = this.d.store.getPlanningRules({ includeAll: false, now });
-    const hostBindings = this.d.hostBindings?.();
-    const agent = args.sessionKey ? this.d.agentOfSession(args.sessionKey) : undefined;
-    const bindingId = args.sessionKey ? this.d.bindingOfSession(args.sessionKey) : undefined;
-    const origin = this.sessionOriginOf(args.sessionKey);
-    const watched = args.fromWait === true ? true : this.sessionWatchedOf(args.sessionKey);
+    upstream?: IoNoticeUpstream;
+    plannedSteps?: readonly IoRulePlannedStep[];
+  }): Array<{
+    sessionKey: string;
+    ruleId: string;
+    itemId?: string;
+    outcome: 'queued' | 'dropped';
+    reason?: string;
+  }> {
+    const results: Array<{
+      sessionKey: string;
+      ruleId: string;
+      itemId?: string;
+      outcome: 'queued' | 'dropped';
+      reason?: string;
+    }> = [];
+    if (this.stopped || !this.d.enqueueRuleItem) return results;
+    if (args.category === 'approval' || args.category === 'question') return results;
 
-    const { plan } = planIoEvent(
-      activeRules,
-      {
-        event: args.category,
-        ...(args.sessionKey ? { sessionKey: args.sessionKey } : {}),
-        ...(agent !== undefined ? { agent } : {}),
-        ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
-        ...(watched !== undefined ? { watched } : {}),
-        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
-        isOwner: true,
-      },
-      {
-        now,
+    const steps =
+      args.plannedSteps ??
+      this.planNotice({
+        category: args.category,
+        sessionKey: args.sessionKey,
         ...(args.noticeCode !== undefined ? { noticeCode: args.noticeCode } : {}),
-        ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
-        isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: origin === 'observed',
-        ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
-      },
-    );
+        ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+        ...(args.fromWait !== undefined ? { fromWait: args.fromWait } : {}),
+        ...(args.upstream !== undefined ? { upstream: args.upstream } : {}),
+      }).plan.agentObserveSteps;
 
     const hop = args.sessionKey ? (this.d.turnHopOfSession?.(args.sessionKey) ?? 0) : 0;
-    for (const step of plan.agentObserveSteps) {
+    for (const step of steps) {
       if (step.target.kind !== 'agent' || step.afterMs > 0) continue;
       const targetKey = step.target.sessionKey;
-      if (this.d.checkDelegateSession?.(targetKey, 'observe') !== undefined) continue;
+      const check = this.d.checkDelegateSession?.(targetKey, 'observe');
+      if (check !== undefined) {
+        results.push({ sessionKey: targetKey, ruleId: step.ruleId, outcome: 'dropped', reason: check.code });
+        continue;
+      }
       const hashPart = sha256Hex(`${args.eventId}/${step.ruleId}/${step.stepIndex}`).slice(0, 20);
       const inputId = `rule:obs:${step.ruleId}:${step.stepIndex}:${hashPart}`;
       const safeText = sanitizeNote(args.text, MAX_RULE_BODY_CHARS) ?? args.category;
-      this.d.enqueueRuleItem({
+      const enq = this.d.enqueueRuleItem({
         target: targetKey,
         expect: 'none',
         from: `rule:${step.ruleId}`,
@@ -2795,7 +2878,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
           standing: 'observe',
         },
       });
+      if (enq.ok) {
+        results.push({ sessionKey: targetKey, ruleId: step.ruleId, itemId: enq.item.id, outcome: 'queued' });
+      } else {
+        results.push({ sessionKey: targetKey, ruleId: step.ruleId, outcome: 'dropped', reason: enq.code });
+      }
     }
+    return results;
   }
 
   private handleHubEvent(e: SessionEvent): void {

@@ -231,6 +231,19 @@
                     "additionalProperties": false,
                     "type": "object",
                     "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "upstream",
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
                       "kind",
                       "channel"
                     ],

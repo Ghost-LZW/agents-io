@@ -2022,6 +2022,14 @@
                 },
                 "starting": {
                   "type": "boolean"
+                },
+                "parent": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sessionKind": {
+                  "const": "subagent",
+                  "type": "string"
                 }
               }
             }

@@ -8,6 +8,7 @@ import {
   SessionScope,
   errors,
   normalizeSourceKind,
+  redactLine,
   routeKey,
   type AgentScope,
   type AgentScopeChannel,
@@ -227,6 +228,8 @@ export interface RouterOptions {
   launches?: RouterLaunches;
   /** The configured backends a rule's `to` may name (none: every `to` is `unknown_backend`). */
   backends?: readonly string[];
+  /** Optional listener invoked synchronously after an explanation is persisted (`io.items`). */
+  onRecord?: (e: Explanation) => void;
 }
 
 const DAY = 86_400_000;
@@ -549,6 +552,7 @@ export class Router {
     const echoOf = new Set(isClick ? [] : (o.echoOf ?? []));
     // The echo is routed as what it is, also when the caller did not stamp it.
     if (echoOf.size && !origin.self) origin = { ...origin, self: true };
+    const summary = explainSummary(env, input.source);
     const explanation: Explanation = {
       inputId: input.inputId,
       tableVersions: this.versions(),
@@ -556,6 +560,11 @@ export class Router {
       principal: origin.principal?.id ?? null,
       evidence: origin.evidence,
       ...(input.source ? { source: input.source } : {}),
+      channel: env.channel,
+      account: env.account,
+      conversationId: env.conversation.id,
+      sender: env.sender.channelUserId,
+      ...(summary !== undefined ? { summary } : {}),
       at: this.now(),
     };
     if (echoOf.size) explanation.echoOf = { backends: [...echoOf] };
@@ -676,12 +685,19 @@ export class Router {
       delivery.launch = c.launch;
       entry.launch = { ...(o.launch.cwd !== undefined ? { cwd: o.launch.cwd } : {}), envKeys: Object.keys(o.launch.env ?? {}).sort(), outcome: c.outcome };
     }
+    const summary = explainSummary(env, env.source);
     const explanation: Explanation = {
       inputId: o.inputId,
       tableVersions: this.versions(),
       matched: [entry],
       principal: origin.principal?.id ?? null,
       evidence: origin.evidence,
+      ...(env.source ? { source: env.source } : {}),
+      channel: env.channel,
+      account: env.account,
+      conversationId: env.conversation.id,
+      sender: env.sender.channelUserId,
+      ...(summary !== undefined ? { summary } : {}),
       at: this.now(),
       redispatchOf: o.redispatchOf,
     };
@@ -1063,10 +1079,22 @@ export class Router {
 
   // ---- explanations -------------------------------------------------------
 
+  /** Underlying SQLite handle for composed read models (`io.items`). */
+  get explanationDb(): DatabaseSync {
+    return this.db;
+  }
+
   /** Persist an explanation (`explain` finds it after a restart too). */
   record(e: Explanation): void {
     this.q.explainPut.run(e.inputId, e.at, JSON.stringify(e));
     if (++this.records % 1000 === 0) this.q.explainPrune.run(this.now() - (this.o.explainTtlMs ?? 7 * DAY));
+    if (this.o.onRecord) {
+      try {
+        this.o.onRecord(e);
+      } catch {
+        // best effort
+      }
+    }
   }
 
   /** Why an input went where it went (`aio explain <inputId>`). */
@@ -1392,4 +1420,27 @@ export function ownersTable(o: OwnersTableOptions): BindingTable {
     bindings: defaultBindings(o),
     identities: ownerIdentities(o.owners, o.ownerEvidence),
   };
+}
+
+/** Short redacted single-line summary of an inbound envelope (`<= 240` chars, control chars stripped). */
+function explainSummary(env: InboundEnvelope, source?: InputRecord['source']): string | undefined {
+  const clean = (s: string, max: number): string => {
+    const out = redactLine(s).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return out.length > max ? `${out.slice(0, max - 1)}…` : out;
+  };
+  const rawText = contentText(env.content, 512);
+  const cleaned = clean(rawText, 240);
+  if (cleaned) return cleaned;
+  const clickId = actionIdOf(env);
+  if (clickId) return `[action:${clean(clickId, 80)}]`;
+  for (const b of env.content) {
+    if (b.type === 'image') return '[image]';
+    if (b.type === 'file') return b.name ? `[file:${clean(b.name, 80)}]` : '[file]';
+    if (b.type === 'audio') return '[audio]';
+    if (b.type === 'event') return b.name ? `[event:${clean(b.name, 80)}]` : '[event]';
+  }
+  if (source?.kind === 'webhook' || source?.webhook !== undefined) {
+    return source.webhook ? `[webhook:${clean(source.webhook, 80)}]` : '[webhook]';
+  }
+  return undefined;
 }
