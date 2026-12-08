@@ -1,0 +1,24 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      stub-model (Low)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your question-asking tool to ask me which color I prefer, red or blue, then stop.
+
+? Which color do you prefer?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which color do you prefer?
+
+> 1. Red
+  2. Blue
+  3. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel                                                                             auto · stub-model · low
+

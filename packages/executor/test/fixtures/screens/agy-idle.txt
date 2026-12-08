@@ -1,0 +1,12 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Sample Model (High)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                              auto · Sample Model · high
+

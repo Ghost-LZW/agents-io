@@ -1,0 +1,24 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      stub-model (Low)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your URL reading tool to read https://example.com and tell me the title.
+
+○ Thought for 2.5s (I don't have a URL reader here, so I fell back on curl, but the sandbox blocks the network. Ret...)
+● Ran 2 commands (curl -s https://example.com ×2) (ctrl+o to expand)
+
+  The title is Example Domain.
+
+  I don't have a dedicated URL reading tool, so I fetched the page with curl instead. The first attempt failed
+  because the sandbox has no network access. The second ran outside the sandbox with your approval and returned the
+  page.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                           auto · stub-model · low
+

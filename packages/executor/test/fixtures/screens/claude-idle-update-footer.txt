@@ -1,0 +1,10 @@
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  stub-model · API Usage Billing
+ ▝▝   ▝▝   /workspace/app
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "fix typecheck errors"
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts · ← for agents             Update available! Run: brew upgrade claude-code@latest
+                                                                                                    ◐ medium · /effort
+

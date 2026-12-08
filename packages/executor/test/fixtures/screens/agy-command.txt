@@ -1,0 +1,19 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      stub-model (Low)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your run_command tool to run exactly: ls /etc/hosts . Do nothing else.
+
+● Ran (ls /etc/hosts) (ctrl+o to expand)
+
+  The command printed /etc/hosts, so the file exists.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                           auto · stub-model · low
+

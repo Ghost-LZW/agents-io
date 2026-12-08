@@ -1,0 +1,23 @@
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  stub-model · API Usage Billing
+ ▝▝   ▝▝   /workspace/app
+
+❯ do bash
+
+⏺ ok
+
+✻ Cooked for 0s · done 1:45 PM
+
+❯ do bash
+
+  Listed 1 directory (ctrl+o to expand)
+  ⎿  Interrupted · What should Claude do instead?
+
+✻ Baked for 0s · done 1:46 PM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts                            Update available! Run: brew upgrade claude-code@latest
+                                                                                                    ◐ medium · /effort
+

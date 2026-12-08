@@ -1,0 +1,17 @@
+
+  >_ OpenAI Codex (v0.174.0)
+     /workspace/app
+
+• Model changed to stub-model medium for Plan mode.
+
+› do ask
+
+  Question 1/1 (1 unanswered)
+  Which color?
+
+  › 1. Red                warm
+    2. Blue               calm
+    3. None of the above  Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit answer | esc to interrupt
+

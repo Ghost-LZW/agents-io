@@ -1,0 +1,19 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      stub-model (Low)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Create the file /workspace/outside-agy.txt containing the word hi. Nothing else.
+
+● Edited 1 file (outside-agy.txt) (ctrl+o to expand)
+
+  I created /workspace/outside-agy.txt, and it contains only the word "hi".
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                           auto · stub-model · low
+
