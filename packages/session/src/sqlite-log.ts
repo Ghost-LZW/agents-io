@@ -567,8 +567,10 @@ function isSystemTempDir(dir: string): boolean {
  */
 /**
  * Take a consistent online SQLite snapshot of `srcPath` into `destPath` using a read-only
- * connection (`node:sqlite` `backup()` with `rate: -1`, i.e., a single MVCC read snapshot on
- * WAL-mode DBs so concurrent writers never block and backup never restarts).
+ * connection (`node:sqlite` `backup()` with `rate: 0x7fffffff`, i.e., max positive 32-bit int
+ * pages per step so SQLite copies the entire DB under a single MVCC read snapshot on WAL-mode
+ * DBs without blocking concurrent writers or restarting, while satisfying Node 24's positive-int
+ * validation on `options.rate`).
  *
  * When no `-wal` / `-shm` sidecar files exist, opens via `file:...?mode=ro&immutable=1` so
  * SQLite never creates `-wal`/`-shm` sidecar files in the live directory. Leaves `srcPath`'s
@@ -609,7 +611,7 @@ export async function snapshotSqliteFile(
     if (hasWalSidecars) {
       db.exec('PRAGMA busy_timeout = 5000;');
     }
-    await sqliteBackup(db, tmpTarget, { rate: -1 });
+    await sqliteBackup(db, tmpTarget, { rate: 0x7fffffff });
     chmodSync(tmpTarget, 0o600);
     renameSync(tmpTarget, target);
     const bytes = statSync(target).size;
