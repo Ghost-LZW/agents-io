@@ -41,13 +41,13 @@ import {
 import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_REQUEST_WAIT_POLICY, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownerPrincipalsOf, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
-import { CORE_CHANNEL_IDS, type ChannelRegistry } from './channel-registry.js';
+import { CORE_CHANNEL_IDS, tenantChannelModuleMeta, type ChannelRegistry } from './channel-registry.js';
 import { BACKEND_ID } from './backends.js';
 import { ConfigError } from './config-error.js';
 import { loadEnvFile } from './env-file.js';
 import { lowerLegacyRules, validateRuleDraft, type LegacyLoweredIoRule } from './io-rules-plan.js';
 import type { HarnessRegistry } from './harness-registry.js';
-import { setChannelResolveSlotDir } from './module-channel.js';
+import { setChannelResolveSlotDir, validateAccountFieldNames } from './module-channel.js';
 import { resolveModuleFile } from './module-loader.js';
 import type { ModuleEntryRef, ModuleRegistry, RegisteredModule, ResolvedModule } from './modules.js';
 import { NamedRuns, type NamedRun, type RunDefaultsProvider } from './run-defaults.js';
@@ -796,6 +796,23 @@ const KernelFile = Type.Object(
           dir: Type.Optional(Type.String({ minLength: 1 })),
           local: Type.Optional(Type.Array(Type.String({ pattern: TENANT_NAME.source }))),
           console: Type.Optional(Type.Object({ ...ConsoleServerKeys }, Closed)),
+          channelModules: Type.Optional(
+            Type.Array(
+              Type.Object(
+                {
+                  module: Type.String({ minLength: 1 }),
+                  export: Type.Optional(Type.String({ minLength: 1 })),
+                  type: Type.Optional(Type.String({ minLength: 1 })),
+                  tenantSafe: Type.Optional(Type.Boolean()),
+                  defaultEvidence: Type.Optional(Type.Union([Type.Literal('caps'), Type.Literal('ungranted')])),
+                  allowAdmin: Type.Optional(Type.Boolean()),
+                  accountFields: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+                  allowUnclaimed: Type.Optional(Type.Boolean()),
+                },
+                Closed,
+              ),
+            ),
+          ),
         },
         Closed,
       ),
@@ -1117,6 +1134,18 @@ export interface TenantContext {
 }
 
 
+/** One deployment-declared module channel entry (`tenants.channelModules[]`, §15.3). */
+export interface TenantChannelModuleEntry {
+  module: string;
+  export?: string;
+  type?: string;
+  tenantSafe?: boolean;
+  defaultEvidence?: 'caps' | 'ungranted';
+  allowAdmin?: boolean;
+  accountFields?: string[];
+  allowUnclaimed?: boolean;
+}
+
 /** `tenants` resolved (docs/design/tenants §2.3). */
 export interface TenantsSettings {
   /** The tenants directory (default `<dataDir>/tenants`; relative: to the config file). */
@@ -1125,6 +1154,8 @@ export interface TenantsSettings {
   local: string[];
   /** Shared console listener config for named tenants (`tenants.console`, §15.2). */
   console?: ConsoleConfig;
+  /** Deployment-declared module channels for non-local tenants (`tenants.channelModules`, §15.3). */
+  channelModules?: TenantChannelModuleEntry[];
 }
 
 /** Request waiting policy (`policy.requests`, `agents.<name>.requests`, `bindings[].requests`, `RQ-7`). */
@@ -1471,7 +1502,9 @@ export function tenantRefusals(raw: unknown, tenant: TenantContext, regs: Partia
   if (raw.console !== undefined) refuse('console', 'the host sets a tenant\'s console');
   if (Array.isArray(raw.channels)) {
     raw.channels.forEach((e, i) => {
-      const type = isRecord(e) ? e.type : undefined;
+      if (!isRecord(e)) return;
+      if (e.evidence !== undefined) refuse(`channels[${i}].evidence`, 'a tenant cannot grant channel evidence (ID-3/ID-4)');
+      const type = e.type;
       if (typeof type !== 'string') return;
       const m = channels.get(type);
       if (type === 'module' || (m && m.tenantSafe !== true)) refuse(`channels[${i}].type`, `channel type${quotable(type)} is not tenantSafe (it spawns a process, binds a listener or loads code on the host)`);
@@ -1513,7 +1546,25 @@ export function tenantsSettings(raw: unknown, baseDir: string): TenantsSettings 
   const path = configPath(baseDir);
   const dataDir = path(typeof raw.dataDir === 'string' ? raw.dataDir : join(homedir(), '.agents-io', 'aio'));
   const t = raw.tenants;
-  return { dir: typeof t.dir === 'string' ? path(t.dir) : join(dataDir, 'tenants'), local: Array.isArray(t.local) ? t.local.filter((x): x is string => typeof x === 'string') : [] };
+  const channelModules = Array.isArray(t.channelModules)
+    ? t.channelModules
+        .filter((e): e is Record<string, unknown> => isRecord(e) && typeof e.module === 'string' && e.module.length > 0)
+        .map((e): TenantChannelModuleEntry => ({
+          module: e.module as string,
+          ...(typeof e.export === 'string' ? { export: e.export } : {}),
+          ...(typeof e.type === 'string' ? { type: e.type } : {}),
+          ...(typeof e.tenantSafe === 'boolean' ? { tenantSafe: e.tenantSafe } : {}),
+          ...(e.defaultEvidence === 'caps' || e.defaultEvidence === 'ungranted' ? { defaultEvidence: e.defaultEvidence } : {}),
+          ...(typeof e.allowAdmin === 'boolean' ? { allowAdmin: e.allowAdmin } : {}),
+          ...(Array.isArray(e.accountFields) ? { accountFields: e.accountFields.filter((f): f is string => typeof f === 'string') } : {}),
+          ...(typeof e.allowUnclaimed === 'boolean' ? { allowUnclaimed: e.allowUnclaimed } : {}),
+        }))
+    : undefined;
+  return {
+    dir: typeof t.dir === 'string' ? path(t.dir) : join(dataDir, 'tenants'),
+    local: Array.isArray(t.local) ? t.local.filter((x): x is string => typeof x === 'string') : [],
+    ...(channelModules !== undefined ? { channelModules } : {}),
+  };
 }
 
 /** A path a tenant not trusted like the operator writes: refused (TN-3), naming where. */
@@ -1655,6 +1706,11 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       : undefined;
 
   const tenants = c.tenants && !tenant ? tenantsSettings(raw, ctx.baseDir)! : undefined;
+  if (tenants && c.tenants?.channelModules) {
+    for (const [i, cm] of c.tenants.channelModules.entries()) {
+      if (cm.accountFields) validateAccountFieldNames(cm.accountFields, `tenants.channelModules[${i}].accountFields`);
+    }
+  }
   if (tenants && c.tenants?.console) {
     tenants.console = resolveConsole(c.tenants.console, NO_REGISTRIES.harnessRegistry, NO_REGISTRIES.channelRegistry, 'tenants.console', DEFAULT_TENANT_CONSOLE_PORT);
   }
@@ -2628,6 +2684,15 @@ function resolveChannels(written: readonly ChannelEntry[], env: Record<string, s
   for (const m of registry.modules) {
     if (!m.validateAll) continue;
     m.validateAll(entries.flatMap((entry, index) => (entry.type === m.type ? [{ index, entry, resolved: out[index]! }] : [])), vctx);
+  }
+  if (tenant && !tenant.local) {
+    for (let index = 0; index < written.length; index++) {
+      const ch = out[index]!;
+      const meta = tenantChannelModuleMeta(registry.get(ch.type));
+      if (meta && !meta.allowUnclaimed && !registry.platformAccount(ch)) {
+        fail(`channels[${index}]: deployment-installed module channel ${JSON.stringify(ch.type)} has no platformAccount (TN-6: configure platformAccount/accountFields or set allowUnclaimed: true)`);
+      }
+    }
   }
   for (const c of out.slice(written.length)) IMPLICIT.add(c);
   return out;

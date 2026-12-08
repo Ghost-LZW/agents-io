@@ -8,13 +8,17 @@ import {
   checkHarnessModule,
   isImplicitChannel,
   isLoopbackHost,
+  loadTenantChannelModules,
   readConfigFile,
   tenantsSettings,
+  withModuleAccountMatchers,
   type ChannelRegistry,
   type ConsoleConfig,
   type GatewayOptions,
   type GatewayStopOptions,
+  type LoadedTenantChannelModules,
   type LogFn,
+  type ModuleAccountMatcher,
   type ModuleLaunch,
   type Outcome,
   type Registries,
@@ -322,6 +326,9 @@ export class Tenants implements TenantFrames {
   private stopping = false;
   /** The last `tenants` section seen: kernels still running after it went from the host config can still be listed, stopped and removed. */
   private known: TenantsSettings | undefined;
+  private tenantChannelCache:
+    | { key: string; loaded: LoadedTenantChannelModules; nonLocalRegistry: ChannelRegistry }
+    | undefined;
 
   constructor(private readonly o: TenantsOptions) {
     this.refresh();
@@ -348,8 +355,37 @@ export class Tenants implements TenantFrames {
       mkdirSync(next.dir, { recursive: true, mode: 0o700 });
       this.registry = new AccountRegistry(join(next.dir, ACCOUNTS_FILE));
       // Turned on while the host ran: its own channels' accounts are claimed before any tenant's (§7).
-      if (this.host) this.registry.claim('', accountsOf(this.host, this.host.config.channels));
+      if (this.host) this.registry.claim('', accountsOf(this.host, this.host.config.channels, this.tenantChannelCache?.loaded.defaultMatchers));
     }
+  }
+
+  /**
+   * Load host `tenants.channelModules` once per config/slot revision for non-local tenants and
+   * default-tenant `type: "module"` matchers (never registering them into default's `ChannelRegistry`, Round 2 P0-1).
+   */
+  private async ensureTenantChannelModules(): Promise<{ loaded: LoadedTenantChannelModules; nonLocalRegistry: ChannelRegistry }> {
+    const specs = this.settings?.channelModules ?? [];
+    const slotDir = process.env.AIO_SLOT_DIR?.trim() || undefined;
+    const baseDir = dirname(this.o.configPath);
+    const key = canonical({ baseDir, slotDir, specs });
+    const prevKey = this.tenantChannelCache?.key;
+    if (prevKey === key) {
+      return { loaded: this.tenantChannelCache!.loaded, nonLocalRegistry: this.tenantChannelCache!.nonLocalRegistry };
+    }
+    const loaded = await loadTenantChannelModules(specs, { baseDir, ...(slotDir ? { slotDir } : {}) });
+    let nonLocalRegistry: ChannelRegistry = builtinChannels;
+    if (loaded.modules.length) {
+      try {
+        nonLocalRegistry = builtinChannels.with({ add: loaded.modules, defaultEvidence: loaded.defaultEvidence });
+      } catch (e) {
+        throw new ConfigError(`tenants.channelModules: ${(e as Error).message}`);
+      }
+    }
+    this.tenantChannelCache = { key, loaded, nonLocalRegistry };
+    if (this.host && this.registry && (loaded.defaultMatchers.length > 0 || prevKey !== undefined)) {
+      this.registry.claim('', accountsOf(this.host, this.host.config.channels, loaded.defaultMatchers));
+    }
+    return { loaded, nonLocalRegistry };
   }
 
   /** The host serves tenants (its config has a `tenants` section). */
@@ -481,6 +517,7 @@ export class Tenants implements TenantFrames {
     this.refresh();
     const s = this.settings;
     if (!s) return { tenants: [], failed: [] };
+    await this.ensureTenantChannelModules();
     const names = tenantNames(s);
     const enabled: string[] = [];
     for (const name of names) {
@@ -512,6 +549,7 @@ export class Tenants implements TenantFrames {
   private async attachNow(): Promise<void> {
     const s = this.settings;
     if (!s) return;
+    await this.ensureTenantChannelModules();
     const names = tenantNames(s);
     const toStart: string[] = [];
     for (const name of names) {
@@ -594,8 +632,21 @@ export class Tenants implements TenantFrames {
     const path = tenantConfigPath(s, name);
     if (!existsSync(path)) throw new ConfigError(`no tenant ${name} (${path} is missing)`);
     const shape = shapeOf(readConfigFile({ path }).raw);
-    // TN-3: a tenant not trusted like the operator gets the built-in modules only; one in tenants.local imports its config's like the host does.
-    const registries = tenant.local ? await loadConfigModules({ path, tenant }) : {};
+    // TN-3: a tenant not trusted like the operator gets the built-in modules + host-declared tenantSafe channel modules only; one in tenants.local imports its config's like the host does.
+    let registries: Partial<Awaited<ReturnType<typeof loadConfigModules>>>;
+    if (tenant.local) {
+      const loadedMods = await loadConfigModules({ path, tenant });
+      const { loaded } = await this.ensureTenantChannelModules();
+      registries = {
+        ...loadedMods,
+        ...(loaded.defaultMatchers.length
+          ? { channelRegistry: withModuleAccountMatchers(loadedMods.channelRegistry, loaded.defaultMatchers) }
+          : {}),
+      };
+    } else {
+      const { nonLocalRegistry } = await this.ensureTenantChannelModules();
+      registries = { channelRegistry: nonLocalRegistry };
+    }
     const config: Config = loadConfig({ path, tenant, ...registries });
     if (tenant.local) {
       for (const [hName, inst] of Object.entries(config.harnesses)) {
@@ -770,8 +821,12 @@ export class Tenants implements TenantFrames {
     } catch (e) {
       throw new ConfigError(`tenant ${name}: not applied, it runs as before: ${(e as Error).message}`);
     }
-    // The trust it runs with changed (tenants.local), or more than its channels: a restart of this tenant only.
-    if (next.shape !== k.shape || k.gw.config.tenant?.local !== this.tenantOf(name).local) {
+    // The trust it runs with changed (tenants.local), the non-local channel registry changed, or more than its channels: a restart of this tenant only.
+    if (
+      next.shape !== k.shape ||
+      k.gw.config.tenant?.local !== this.tenantOf(name).local ||
+      (!this.tenantOf(name).local && next.registries.channelRegistry !== k.gw.channelRegistry)
+    ) {
       await this.stopKernel(name);
       return { tenant: this.viewOfKernel(await this.startKernel(name, next)), action: 'restarted' };
     }
@@ -848,16 +903,18 @@ export class Tenants implements TenantFrames {
   }
 }
 
-/** The platform accounts of a gateway's channels (`ChannelModule.platformAccount`), for the registry. */
-function accountsOf(gw: Gateway, channels: Config['channels']): ({ type: string; account: string } | undefined)[] {
-  return accountsOfConfig(gw.channelRegistry, channels);
+/** The platform accounts of a gateway's channels (`ChannelRegistry.platformAccount`), for the registry. */
+function accountsOf(gw: Gateway, channels: Config['channels'], defaultMatchers?: readonly ModuleAccountMatcher[]): ({ type: string; account: string } | undefined)[] {
+  return accountsOfConfig(gw.channelRegistry, channels, defaultMatchers);
 }
 
-function accountsOfConfig(registry: ChannelRegistry, channels: Config['channels']): ({ type: string; account: string } | undefined)[] {
-  return channels.map((ch) => {
-    const account = registry.get(ch.type)?.platformAccount?.(ch);
-    return account !== undefined ? { type: ch.type, account } : undefined;
-  });
+function accountsOfConfig(
+  registry: ChannelRegistry,
+  channels: Config['channels'],
+  defaultMatchers?: readonly ModuleAccountMatcher[],
+): ({ type: string; account: string } | undefined)[] {
+  const effective = defaultMatchers?.length ? withModuleAccountMatchers(registry, defaultMatchers) : registry;
+  return channels.map((ch) => effective.platformAccount(ch));
 }
 
 async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {

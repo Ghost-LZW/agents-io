@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { Type, type TObject, type TSchema } from '@sinclair/typebox';
 import { errors, type AdminContribution, type ChannelModule, type ChannelResolveContext } from '@agents-io/protocol';
-import type { ChannelRegistry } from './channel-registry.js';
+import { setModuleAccountResolver, type ChannelRegistry } from './channel-registry.js';
 import { ConfigError } from './config-error.js';
 import { badChannelAdapter, loadChannelModule, resolveModuleFile } from './module-loader.js';
-import { credentialMark } from './schema-marks.js';
+import { credentialMark, isSecretKey } from './schema-marks.js';
 
 /*
  * The `module` channel type: an in-process channel plugin, an ES module outside this repo
@@ -75,6 +75,7 @@ const descriptorKey = (file: string, exp: string | undefined) => fileKey(resolve
  */
 export class ChannelModuleFiles {
   private readonly resolved = new Map<string, ChannelModule>();
+  private readonly exports = new Map<string, unknown>();
   /** `module` as entries write it (`specOf`) → the file it resolved to (only ones that resolved). */
   private readonly files = new Map<string, string>();
 
@@ -87,6 +88,17 @@ export class ChannelModuleFiles {
   addDescriptor(spec: string, file: string, exp: string | undefined, d: ChannelModule): void {
     this.files.set(this.specOf(spec), file);
     this.resolved.set(descriptorKey(file, exp), d);
+    this.exports.set(descriptorKey(file, exp), d);
+  }
+
+  /** Record the loaded export value (factory or descriptor) for `(file, exp)`. */
+  addLoadedExport(file: string, exp: string | undefined, value: unknown): void {
+    this.exports.set(descriptorKey(file, exp), value);
+  }
+
+  /** Previously loaded export value for `(file, exp)`, if recorded. */
+  loadedExport(file: string, exp: string | undefined): unknown {
+    return this.exports.get(descriptorKey(file, exp));
   }
 
   /** The descriptor of an entry as the document has it (`module` as written: the file it resolved to when imported, else now). */
@@ -151,6 +163,117 @@ function configSchema(d: ChannelModule): TObject {
 
 const asObject = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
+/** Host `tenants.channelModules` metadata for matching default-tenant `type: "module"` entries (TN-6). */
+export interface ModuleAccountMatcher {
+  readonly file: string;
+  readonly export?: string;
+  readonly type?: string;
+  readonly accountFields?: readonly string[];
+  readonly value?: unknown;
+}
+
+/** Reject `accountFields` entries whose key segments are empty or match the free-form secret-key matcher (SE-1). */
+export function validateAccountFieldNames(fields: readonly string[], where: string): void {
+  for (const [i, field] of fields.entries()) {
+    const segs = field.split('.');
+    if (segs.some((s) => !s || isSecretKey(s))) {
+      throw new ConfigError(`${where}[${i}]: field ${JSON.stringify(field)} cannot be used in accountFields (matches secret-key rule SE-1)`);
+    }
+  }
+}
+
+/** Whether `field` on descriptor `d` is marked `x-credential` (or `isCredential`) in its schema. */
+export function isDescriptorCredentialField(d: ChannelModule, field: string, entry?: Record<string, unknown>): boolean {
+  const segs = field.split('.');
+  if (segs.some((s) => !s || isSecretKey(s))) return true;
+  const top = Object.hasOwn(d.entry, segs[0]!) ? d.entry[segs[0]!] : undefined;
+  if (top && credentialMark(top, segs.slice(1))) return true;
+  if (!top && Object.hasOwn(d.entry, 'config') && credentialMark(d.entry.config, segs)) return true;
+  if (d.isCredential) {
+    const target = entry ?? {};
+    try {
+      if (d.isCredential(segs, target) === true) return true;
+      if (!top && Object.hasOwn(d.entry, 'config') && d.isCredential(['config', ...segs], target) === true) return true;
+    } catch {
+      // ignore descriptors whose isCredential assumes populated entry fields
+    }
+  }
+  return false;
+}
+
+function readConfigField(obj: Record<string, unknown>, field: string): unknown {
+  if (Object.hasOwn(obj, field)) return obj[field];
+  if (!field.includes('.')) return undefined;
+  let cur: unknown = obj;
+  for (const s of field.split('.')) {
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, s)) return undefined;
+    cur = (cur as Record<string, unknown>)[s];
+  }
+  return cur;
+}
+
+/** Join non-empty scalar values from resolved config in `fields` order (`undefined` if none). */
+export function accountFromFields(resolved: Record<string, unknown>, fields: readonly string[]): string | undefined {
+  const parts: string[] = [];
+  for (const field of fields) {
+    const val = readConfigField(resolved, field);
+    if (typeof val === 'string') {
+      const s = val.trim();
+      if (s.length > 0) parts.push(s);
+    } else if ((typeof val === 'number' && Number.isFinite(val)) || typeof val === 'boolean') {
+      parts.push(String(val));
+    }
+  }
+  return parts.length > 0 ? parts.join(':') : undefined;
+}
+
+function findAccountMatcher(
+  matchers: readonly ModuleAccountMatcher[] | undefined,
+  files: ChannelModuleFiles | undefined,
+  modFile: string,
+  modExport: string | undefined,
+): ModuleAccountMatcher | undefined {
+  if (!matchers?.length) return undefined;
+  const target = resolvePath(modFile);
+  const exact = matchers.find((m) => resolvePath(m.file) === target && m.export === modExport);
+  if (exact) return exact;
+  const loaded = files?.loadedExport(modFile, modExport);
+  if (loaded !== undefined) {
+    const byVal = matchers.find((m) => resolvePath(m.file) === target && m.value !== undefined && m.value === loaded);
+    if (byVal) return byVal;
+  }
+  return undefined;
+}
+
+function resolveModulePlatformAccount(
+  entry: Record<string, unknown>,
+  files?: ChannelModuleFiles,
+  matchers?: readonly ModuleAccountMatcher[],
+): { type: string; account: string } | undefined {
+  const modFile = typeof entry.module === 'string' ? entry.module : undefined;
+  if (!modFile) return undefined;
+  const modExport = typeof entry.export === 'string' ? entry.export : undefined;
+  const cfgObj = asObject(entry.config);
+  const account = typeof entry.account === 'string' ? entry.account : 'default';
+  const d = files?.ofFile({ module: modFile, ...(modExport !== undefined ? { export: modExport } : {}) });
+  const matcher = findAccountMatcher(matchers, files, modFile, modExport);
+  if (d) {
+    const fullEntry = { ...cfgObj, account, type: d.type };
+    const fromDesc = d.platformAccount?.(fullEntry);
+    if (typeof fromDesc === 'string' && fromDesc.length > 0) return { type: d.type, account: fromDesc };
+    if (matcher?.accountFields?.length && !matcher.accountFields.some((f) => isDescriptorCredentialField(d, f, fullEntry))) {
+      const acc = accountFromFields(fullEntry, matcher.accountFields);
+      if (acc !== undefined) return { type: d.type, account: acc };
+    }
+    return undefined;
+  }
+  if (matcher?.type && matcher.accountFields?.length && !matcher.accountFields.some((f) => f.split('.').some((s) => !s || isSecretKey(s)))) {
+    const acc = accountFromFields(cfgObj, matcher.accountFields);
+    if (acc !== undefined) return { type: matcher.type, account: acc };
+  }
+  return undefined;
+}
+
 /**
  * The `module` channel type, reading the descriptors in `files` (none: the bundle's, which builds
  * from a factory only). For an entry whose file exports a descriptor: its `entry` checks the
@@ -161,7 +284,10 @@ const asObject = (v: unknown): Record<string, unknown> => (v && typeof v === 'ob
  * export (`descriptorStateDir`; the resolved entry keeps that as `spec`). The entry's own keys
  * (`type`, `account`, `evidence`, …) stay the host's whatever it returns (`config.ts` `resolveChannels`).
  */
-export function moduleChannelType(files?: ChannelModuleFiles): ChannelModule<ModuleChannelEntry, ModuleChannelSettings> {
+export function moduleChannelType(
+  files?: ChannelModuleFiles,
+  matchers?: readonly ModuleAccountMatcher[],
+): ChannelModule<ModuleChannelEntry, ModuleChannelSettings> {
   const m: ChannelModule<ModuleChannelEntry, ModuleChannelSettings> = {
     type: 'module',
     entry: {
@@ -173,6 +299,8 @@ export function moduleChannelType(files?: ChannelModuleFiles): ChannelModule<Mod
 
     // One module file and export is one adapter (channel-stamping F4).
     owner: (entry) => fileKey(entry.module, entry.export),
+
+    platformAccount: (entry) => resolveModulePlatformAccount(entry as Record<string, unknown>, files, matchers)?.account,
 
     isCredential(path, entry) {
       const d = files?.ofWritten(entry);
@@ -250,8 +378,24 @@ export function moduleChannelType(files?: ChannelModuleFiles): ChannelModule<Mod
     },
   };
   moduleTypes.set(m, files);
+  setModuleAccountResolver(m, (entry) => resolveModulePlatformAccount(entry, files, matchers));
   return m;
 }
 
 /** The bundle's `module` type: a factory, imported when the channel is built (no module files read before the config). */
 export const moduleChannelModule: ChannelModule<ModuleChannelEntry, ModuleChannelSettings> = moduleChannelType();
+
+/**
+ * Derive a registry with `matchers` attached to its `module` type while preserving any existing
+ * `ChannelModuleFiles` (descriptors, `isCredential`, and `loadedExport` values).
+ */
+export function withModuleAccountMatchers(
+  registry: ChannelRegistry,
+  matchers: readonly ModuleAccountMatcher[],
+): ChannelRegistry {
+  if (!matchers.length) return registry;
+  const mod = registry.get('module');
+  if (!mod || !isModuleChannelType(mod)) return registry;
+  const existingFiles = moduleTypes.get(mod);
+  return registry.with({ replace: moduleChannelType(existingFiles, matchers) });
+}

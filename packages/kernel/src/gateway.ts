@@ -326,7 +326,7 @@ import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, ag
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
-import type { ChannelRegistry, DefaultEvidence } from './channel-registry.js';
+import { tenantChannelModuleMeta, type ChannelRegistry, type DefaultEvidence } from './channel-registry.js';
 import type { HarnessRegistry } from './harness-registry.js';
 import type { ImportConfigModules } from './config-modules.js';
 import { NamedRuns, type NamedRun } from './run-defaults.js';
@@ -5861,6 +5861,7 @@ ${a.summary}` }],
           this.log('error', `channel ${ch.type} (${ch.account}) not started: ${why}`);
           continue;
         }
+        this.assertTenantChannelClaimable(ch, index, this.channelRegistry);
         all.push(await this.buildConfigChannel(ch, index));
       }
       // The embedder's own adapters: as trusted as the daemon's code, so their caps are their evidence (ID-3 boundary 2).
@@ -6132,6 +6133,7 @@ ${a.summary}` }],
           this.accountRefused.set(`${w.c.type}\0${w.c.account}`, w.refused);
           throw new ConfigError(w.refused);
         }
+        this.assertTenantChannelClaimable(w.c, w.index, registry);
         const admin = descriptorAdmin(registry, w.c);
         if (admin && !mounted.has(admin))
           throw new ConfigError(`channels[${w.index}]: its module file's descriptor adds admin routes, which the console mounts when the daemon starts: restart the daemon to run it`);
@@ -6171,6 +6173,15 @@ ${a.summary}` }],
     return { applied: store.appliedOf(cur.raw), channels: out };
   }
 
+  private assertTenantChannelClaimable(ch: ResolvedChannel, index: number, registry: ChannelRegistry): void {
+    const tenant = this.o.config.tenant;
+    if (!tenant || tenant.local) return;
+    const meta = tenantChannelModuleMeta(registry.get(ch.type));
+    if (meta && !meta.allowUnclaimed && !registry.platformAccount(ch)) {
+      throw new ConfigError(`channels[${index}]: deployment-installed module channel ${JSON.stringify(ch.type)} has no platformAccount (TN-6: configure platformAccount/accountFields or set allowUnclaimed: true)`);
+    }
+  }
+
   /**
    * TN-6: claim the platform accounts of `channels` (`GatewayOptions.claimAccounts`); per channel,
    * why it may not start (undefined: it may). A kept channel whose account was claimed before is
@@ -6179,10 +6190,7 @@ ${a.summary}` }],
   private claimAccounts(channels: readonly ResolvedChannel[], registry: ChannelRegistry): (string | undefined)[] {
     const claim = this.o.claimAccounts;
     if (!claim) return channels.map(() => undefined);
-    const accounts = channels.map((ch) => {
-      const account = registry.get(ch.type)?.platformAccount?.(ch);
-      return account !== undefined ? { type: ch.type, account } : undefined;
-    });
+    const accounts = channels.map((ch) => registry.platformAccount(ch));
     const answers = claim(accounts);
     return channels.map((_, i) => answers[i]);
   }
