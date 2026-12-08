@@ -66,7 +66,7 @@ import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
-import { sessionTokenPath, sessionTokensDir } from './paths.js';
+import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
@@ -146,8 +146,6 @@ import { readObservedItemDiff } from './observe/item-diff.js';
  * message starts the agent again with `--resume` in a new tab (step 1c). `pane.tabs` lists the
  * journal's tabs with their state now, read only.
  */
-
-export const EXEC_IMPL_VERSION = '0.1.0';
 
 export type ExecLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
 
@@ -1669,7 +1667,7 @@ export class HostRuntime {
       // `pane.close`: it closes the tabs it opened itself (`paneClose`, `pane.tabs`, §5.7).
       exec: {
         impl: 'aio-exec',
-        version: EXEC_IMPL_VERSION,
+        version: readExecutorVersion(),
         features: [
           EXEC_FEATURES.query,
           ...(this.paneDeps ? [EXEC_FEATURES.pane] : []),

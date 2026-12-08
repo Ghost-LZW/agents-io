@@ -8,7 +8,7 @@ import { readConfigFile, splitCommand, writeModelsSource, writePaneDefault } fro
 import { runExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
-import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
+import { defaultConfigPath, defaultSlotsDir, defaultStateDir, tokenPath } from './paths.js';
 import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 
 /*
@@ -47,29 +47,53 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json]   [--state <dir>] [--config <file>] [--verbose]
-exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 75 the executor runs here (panes clean: stop it, or aio panes clean on the host)`;
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json]   [--state <dir>] [--config <file>] [--verbose]
+exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
+
+const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload']);
+const TIMEOUT_COMMANDS = new Set(['models', 'update', 'rollback', 'keeper-reload']);
+const SLOTS_COMMANDS = new Set(['keep', 'status', 'update', 'rollback', 'keeper-reload']);
+const WAIT_COMMANDS = new Set(['update', 'rollback']);
+const LINK_COMMANDS = new Set(['keep', 'update']);
+const PROBATION_COMMANDS = new Set(['keep', 'update']);
+const NO_EXTRA_POSITIONAL_COMMANDS = new Set(['version', 'check', 'keep', 'rollback', 'keeper-reload', 'observe', 'status', 'run']);
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
   const USAGE = usage(prog);
-  const { values, positionals } = parseArgs({
-    args: [...argv],
-    allowPositionals: true,
-    options: {
-      state: { type: 'string' },
-      config: { type: 'string' },
-      'no-run': { type: 'boolean' },
-      verbose: { type: 'boolean' },
-      help: { type: 'boolean', short: 'h' },
-      follow: { type: 'string' },
-      json: { type: 'boolean' },
-      socket: { type: 'string' },
-      list: { type: 'string' },
-      resolve: { type: 'string' },
-      timeout: { type: 'string' },
-      'dry-run': { type: 'boolean' },
-    },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      options: {
+        state: { type: 'string' },
+        config: { type: 'string' },
+        'slots-dir': { type: 'string' },
+        seed: { type: 'string' },
+        link: { type: 'boolean' },
+        probation: { type: 'string' },
+        sha256: { type: 'string' },
+        force: { type: 'boolean' },
+        retry: { type: 'boolean' },
+        wait: { type: 'boolean' },
+        'wait-probation': { type: 'boolean' },
+        'no-run': { type: 'boolean' },
+        verbose: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        follow: { type: 'string' },
+        json: { type: 'boolean' },
+        socket: { type: 'string' },
+        list: { type: 'string' },
+        resolve: { type: 'string' },
+        timeout: { type: 'string' },
+        'dry-run': { type: 'boolean' },
+      },
+    });
+  } catch (e) {
+    process.stderr.write(`${prog}: ${e instanceof Error ? e.message : String(e)}\n${USAGE}\n`);
+    return 2;
+  }
+  const { values, positionals } = parsed;
   const [cmd, ...rest] = positionals;
   if (cmd === 'pane-launch') {
     // The launcher in a new herdr tab: it reaches the executor's socket, then becomes the agent (or says why not, and waits for Enter).
@@ -81,15 +105,95 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
+  if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
-  if (values.json && cmd !== 'observe' && cmd !== 'status' && cmd !== 'panes') return (process.stderr.write(`${prog}: --json is an option of observe, status and panes clean\n${USAGE}\n`), 2);
-  if (cmd === 'observe' && rest.length) return (process.stderr.write(`${prog} observe: unexpected "${rest[0]}" (follow one with --follow <ref>)\n`), 2);
+  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status and panes clean (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
+  if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
+  if (!SLOTS_COMMANDS.has(cmd) && values['slots-dir'] !== undefined) return (process.stderr.write(`${prog}: --slots-dir is an option of keep, status, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
+  if (!WAIT_COMMANDS.has(cmd) && (values.wait || values['wait-probation'])) return (process.stderr.write(`${prog}: --wait and --wait-probation are options of update and rollback\n${USAGE}\n`), 2);
+  if (cmd !== 'panes' && values['dry-run']) return (process.stderr.write(`${prog}: --dry-run is an option of panes clean\n${USAGE}\n`), 2);
+  if (cmd !== 'keep' && values.seed !== undefined) return (process.stderr.write(`${prog}: --seed is an option of keep\n${USAGE}\n`), 2);
+  if (!LINK_COMMANDS.has(cmd) && values.link) return (process.stderr.write(`${prog}: --link is an option of keep and update\n${USAGE}\n`), 2);
+  if (!PROBATION_COMMANDS.has(cmd) && values.probation !== undefined) return (process.stderr.write(`${prog}: --probation is an option of keep and update\n${USAGE}\n`), 2);
+  if (cmd !== 'update' && (values.sha256 !== undefined || values.force || values.retry)) return (process.stderr.write(`${prog}: --sha256, --force and --retry are options of update\n${USAGE}\n`), 2);
+  if (cmd !== 'join' && values['no-run']) return (process.stderr.write(`${prog}: --no-run is an option of join\n${USAGE}\n`), 2);
+  if (NO_EXTRA_POSITIONAL_COMMANDS.has(cmd) && rest.length > 0) {
+    const extraMsg = cmd === 'observe' ? `unexpected "${rest[0]}" (follow one with --follow <ref>)` : `unexpected argument ${JSON.stringify(rest[0])}`;
+    return (process.stderr.write(`${prog} ${cmd}: ${extraMsg}\n`), 2);
+  }
+  if ((cmd === 'update' || cmd === 'join') && rest.length > 1) {
+    return (process.stderr.write(`${prog} ${cmd}: unexpected argument ${JSON.stringify(rest[1])}\n`), 2);
+  }
   const stateDir = values.state ?? defaultStateDir(env);
   const configPath = values.config ?? defaultConfigPath(env);
   const log: ExecLog = (level, msg) => {
     if (level === 'debug' && !values.verbose) return;
     process.stderr.write(`${prog} ${level}: ${msg}\n`);
   };
+
+  if (cmd === 'version') {
+    const { runVersionCommand } = await import('./keep.js');
+    return runVersionCommand({ json: values.json === true, env, prog });
+  }
+  if (cmd === 'check') {
+    const { runCheckCommand } = await import('./keep.js');
+    return runCheckCommand({ configPath, stateDir, json: values.json === true, env, prog });
+  }
+  if (cmd === 'keep') {
+    const { runKeepCommand } = await import('./keep.js');
+    return runKeepCommand({
+      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
+      stateDir,
+      configPath,
+      ...(values.seed !== undefined ? { seedDir: values.seed } : {}),
+      ...(values.link ? { link: true } : {}),
+      ...(values.probation !== undefined ? { probation: values.probation } : {}),
+      ...(values.verbose ? { verbose: true } : {}),
+      env,
+      prog,
+    });
+  }
+  if (cmd === 'update') {
+    const { runUpdateCommand } = await import('./keep.js');
+    return runUpdateCommand({
+      ...(rest[0] !== undefined ? { source: rest[0] } : {}),
+      ...(values.sha256 !== undefined ? { sha256: values.sha256 } : {}),
+      ...(values.force ? { force: true } : {}),
+      ...(values.retry ? { retry: true } : {}),
+      ...(values.wait ? { wait: true } : {}),
+      ...(values['wait-probation'] ? { waitProbation: true } : {}),
+      ...(values.link ? { link: true } : {}),
+      ...(values.probation !== undefined ? { probation: values.probation } : {}),
+      ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
+      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
+      stateDir,
+      json: values.json === true,
+      prog,
+    });
+  }
+  if (cmd === 'rollback') {
+    const { runRollbackCommand } = await import('./keep.js');
+    return runRollbackCommand({
+      ...(values.wait ? { wait: true } : {}),
+      ...(values['wait-probation'] ? { waitProbation: true } : {}),
+      ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
+      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
+      stateDir,
+      json: values.json === true,
+      prog,
+    });
+  }
+  if (cmd === 'keeper-reload') {
+    const { runKeeperReloadCommand } = await import('./keep.js');
+    return runKeeperReloadCommand({
+      ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
+      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
+      stateDir,
+      json: values.json === true,
+      prog,
+    });
+  }
 
   if (cmd === 'join') {
     const link = rest[0];
@@ -111,9 +215,14 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       return 0;
     }
   }
-  if (cmd === 'run') return serve(stateDir, configPath, log, env);
-  if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined || values.timeout !== undefined)) return (process.stderr.write(`${prog}: --list, --resolve and --timeout are options of models set\n${USAGE}\n`), 2);
-  if (cmd !== 'panes' && values['dry-run']) return (process.stderr.write(`${prog}: --dry-run is an option of panes clean\n${USAGE}\n`), 2);
+  if (cmd === 'run') {
+    if (env.AIO_KEEPER_CONTROL === '1') {
+      const { serveUnderKeeper } = await import('./serve-keeper.js');
+      const hooks = observeTestHooks(env);
+      return serveUnderKeeper({ stateDir, configPath, log, env, ...(hooks ? { observe: hooks } : {}) });
+    }
+    return serve(stateDir, configPath, log, env);
+  }
   if (cmd === 'pane') return paneCommand(prog, configPath, rest);
   if (cmd === 'panes') return panesCommand(prog, stateDir, configPath, rest, values['dry-run'] === true, values.json === true);
   if (cmd === 'models') return modelsCommand(prog, configPath, rest, values);
@@ -125,20 +234,59 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     return observeCommand({ configPath, signal: stop.signal, ...(values.follow !== undefined ? { follow: values.follow } : {}), ...(values.json ? { json: true } : {}) });
   }
   if (cmd === 'status') {
+    const explicitSlotsDir = values['slots-dir'];
+    const slotsDir = explicitSlotsDir ?? defaultSlotsDir(stateDir);
+    const { formatHumanKeeperStatus, queryKeeperStatus } = await import('./keep.js');
+    const keeperRes = await queryKeeperStatus(slotsDir);
+    if (explicitSlotsDir && !keeperRes.ok) {
+      if (values.json) {
+        process.stdout.write(JSON.stringify({ ok: false, code: keeperRes.err.code, error: keeperRes.err.message, ...(keeperRes.err.hint ? { hint: keeperRes.err.hint } : {}) }, null, 2) + '\n');
+      } else {
+        process.stderr.write(`${prog} status: ${keeperRes.err.message}\n`);
+        if (keeperRes.err.hint) process.stderr.write(`hint: ${keeperRes.err.hint}\n`);
+      }
+      return keeperRes.err.exitCode;
+    }
+
+    const hasConfig = existsSync(configPath);
+    const cfg = hasConfig ? readConfigFile(configPath) : undefined;
+    const hosts = cfg ? Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(stateDir, id)) })) : [];
+    const harnesses = cfg ? Object.keys(cfg.harnesses) : [];
+
+    if (keeperRes.ok) {
+      if (values.json) {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              ...keeperRes.status,
+              ...(hasConfig ? { config: configPath, joined: true, hosts, harnesses } : {}),
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+        return 0;
+      }
+      if (hasConfig) {
+        for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
+        process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n`);
+      }
+      process.stdout.write(formatHumanKeeperStatus(keeperRes.status) + '\n');
+      return 0;
+    }
+
     // --json: `{ config, joined, hosts: [{ id, url, token }], harnesses }` (`joined: false` and exit 1 with no config here).
-    if (!existsSync(configPath)) {
+    if (!hasConfig) {
       if (values.json) process.stdout.write(JSON.stringify({ config: configPath, joined: false, hosts: [], harnesses: [] }) + '\n');
       else process.stdout.write(`no executor config at ${configPath}\n`);
       return 1;
     }
-    const cfg = readConfigFile(configPath);
-    const hosts = Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(stateDir, id)) }));
     if (values.json) {
-      process.stdout.write(JSON.stringify({ config: configPath, joined: true, hosts, harnesses: Object.keys(cfg.harnesses) }) + '\n');
+      process.stdout.write(JSON.stringify({ config: configPath, joined: true, hosts, harnesses }) + '\n');
       return 0;
     }
     for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
-    process.stdout.write(`harnesses: ${Object.keys(cfg.harnesses).join(', ') || 'none'}\n`);
+    process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n`);
     return 0;
   }
   process.stderr.write(USAGE + '\n');
@@ -321,7 +469,17 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
 
   aio exec join <invite link> [--no-run]       join a host (its owner approves), then serve it
   aio exec run                                 serve the hosts this machine joined
-  aio exec status [--json]                     which hosts, and whether this machine has their token
+  aio exec keep [--slots-dir <dir>] [--state <dir>] [--config <file>] [--seed <dir>] [--link] [--probation <dur>]
+                                               run under the two-slot keeper supervisor for zero-gap updates
+  aio exec version [--json]                    print executor release version
+  aio exec check [--config <file>] [--state <dir>] [--json]
+                                               read-only config and harness module check
+  aio exec update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation]
+                                               stage and switch the supervised executor to a new release
+  aio exec rollback [--wait] [--wait-probation]
+                                               roll back to the standby slot
+  aio exec keeper-reload                       reload the keeper supervisor in place without cutting the executor
+  aio exec status [--slots-dir <dir>] [--json] which hosts, token state, and keeper slot status
   aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
   aio exec pane default [pane|headless]        whether a session created here without --pane or
                                                --headless opens in a new herdr tab (default headless)

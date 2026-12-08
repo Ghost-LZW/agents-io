@@ -1,14 +1,18 @@
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import type { HostSlotsStatus, SlotId, SlotState } from '@agents-io/protocol';
-import { ensureSlotsDir } from './slots.js';
+import {
+  ensurePrivateSocketDir,
+  MAX_UNIX_SOCKET_PATH_BYTES,
+  resolveKeeperSocketPath,
+  type KeeperSocketPathOptions,
+} from './slots.js';
 
-/** OS `sun_path` limit (macOS: 103 bytes + NUL; Linux: 107 bytes + NUL). */
-export const MAX_UNIX_SOCKET_PATH_BYTES = process.platform === 'darwin' ? 103 : 107;
+export { MAX_UNIX_SOCKET_PATH_BYTES, type KeeperSocketPathOptions };
 
-export function keeperSocketPath(slotsDir: string): string {
-  return join(slotsDir, 'keeper.sock');
+export function keeperSocketPath(slotsDir: string, opts?: KeeperSocketPathOptions): string {
+  return resolveKeeperSocketPath(slotsDir, 'keeper.sock', opts);
 }
 
 export class KeeperControlError extends Error {
@@ -47,6 +51,7 @@ export type KeeperControlRequest =
       sha256?: string;
       link?: boolean;
       retry?: boolean;
+      force?: boolean;
       probationMs?: number;
       allowIrreversibleMigration?: boolean;
       wait?: boolean;
@@ -195,14 +200,20 @@ const MAX_LINE_BYTES = 256 * 1024;
 export class KeeperControlServer {
   readonly socketPath: string;
   private readonly handler: KeeperControlHandler;
+  private readonly commandHintPrefix: string;
   private server: Server | null = null;
   private ino: number | null = null;
   private readonly sockets = new Set<Socket>();
   private closed = false;
 
-  constructor(socketPath: string, handler: KeeperControlHandler) {
+  constructor(
+    socketPath: string,
+    handler: KeeperControlHandler,
+    opts?: { commandHintPrefix?: string },
+  ) {
     this.socketPath = socketPath;
     this.handler = handler;
+    this.commandHintPrefix = opts?.commandHintPrefix ?? 'aio host';
   }
 
   /**
@@ -211,7 +222,7 @@ export class KeeperControlServer {
    */
   async listen(): Promise<void> {
     assertSocketPathFits(this.socketPath);
-    ensureSlotsDir(dirname(this.socketPath));
+    ensurePrivateSocketDir(dirname(this.socketPath));
 
     let staleIno: number | null = null;
     try {
@@ -222,7 +233,7 @@ export class KeeperControlServer {
           'keeper_already_running',
           `keeper is already running and listening at ${this.socketPath}`,
           75,
-          `inspect the running keeper with: aio host status --json`,
+          `inspect the running keeper with: ${this.commandHintPrefix} status --json`,
         );
       }
       if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
@@ -419,28 +430,58 @@ export class KeeperControlServer {
     }
   }
 
-  /** Close the server, destroy active connections, and inode-verified unlink `keeper.sock`. */
-  async close(): Promise<void> {
+  /**
+   * Unlink `keeper.sock`, optionally wait up to `drainMs` for active connections to finish
+   * flushing and close, then destroy any remaining connections and close the server.
+   */
+  async close(opts?: { drainMs?: number }): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+
+    if (this.ino !== null) {
+      unlinkIfSameInode(this.socketPath, this.ino);
+      this.ino = null;
+    }
+
+    const server = this.server;
+    this.server = null;
+    const serverClosed = server
+      ? new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        })
+      : Promise.resolve();
+
+    const drainMs = opts?.drainMs ?? 0;
+    if (drainMs > 0 && this.sockets.size > 0) {
+      await new Promise<void>((resolveDrain) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          for (const sock of this.sockets) {
+            sock.removeListener('close', onSockClose);
+          }
+          resolveDrain();
+        };
+        const onSockClose = () => {
+          if (this.sockets.size === 0) finish();
+        };
+        const timer = setTimeout(finish, drainMs);
+        timer.unref?.();
+        for (const sock of this.sockets) {
+          sock.once('close', onSockClose);
+        }
+        if (this.sockets.size === 0) finish();
+      });
+    }
 
     for (const sock of this.sockets) {
       sock.destroy();
     }
     this.sockets.clear();
 
-    const server = this.server;
-    this.server = null;
-    if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    }
-
-    if (this.ino !== null) {
-      unlinkIfSameInode(this.socketPath, this.ino);
-      this.ino = null;
-    }
+    await serverClosed;
   }
 }
 
@@ -453,9 +494,11 @@ export interface KeeperClientRequestOptions {
 
 export class KeeperControlClient {
   readonly socketPath: string;
+  private readonly commandHintPrefix: string;
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, opts?: { commandHintPrefix?: string }) {
     this.socketPath = socketPath;
+    this.commandHintPrefix = opts?.commandHintPrefix ?? 'aio host';
   }
 
   request(req: KeeperControlRequest, opts: KeeperClientRequestOptions = {}): Promise<KeeperControlResponse> {
@@ -507,7 +550,7 @@ export class KeeperControlClient {
               'no_keeper',
               `no keeper listening at ${this.socketPath}`,
               69,
-              `start the host under \`aio host keep\` (or pass --slots-dir)`,
+              `start under \`${this.commandHintPrefix} keep\` (or pass --slots-dir)`,
             ),
           );
           return;

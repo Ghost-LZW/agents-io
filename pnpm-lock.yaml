@@ -385,6 +385,9 @@ importers:
       '@agents-io/harness-jsonl-bridge':
         specifier: workspace:*
         version: link:../../harness/jsonl-bridge
+      '@agents-io/keeper':
+        specifier: workspace:*
+        version: link:../keeper
       '@agents-io/protocol':
         specifier: workspace:*
         version: link:../protocol

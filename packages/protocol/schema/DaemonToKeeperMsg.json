@@ -231,6 +231,12 @@
         "tenantsFailed": {
           "minimum": 0,
           "type": "integer"
+        },
+        "connectedChannelKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },

@@ -1,13 +1,29 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { SlotId } from '@agents-io/protocol';
-
-const OWN_KEEPER_PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+import { resolvePackageRoot } from './release.js';
 
 const RUNTIME_JS_RE = /\.(?:m?js|cjs)$/;
 const RUNTIME_TS_RE = /\.ts$/;
+
+export interface FingerprintCompanions {
+  dist: readonly string[];
+  src: readonly string[];
+}
+
+export const DEFAULT_HOST_FINGERPRINT_COMPANIONS: FingerprintCompanions = {
+  dist: [
+    'packages/protocol/dist/slots.js',
+    'packages/daemon/dist/host-cmd.js',
+    'packages/daemon/dist/release.js',
+  ],
+  src: [
+    'packages/protocol/src/slots.ts',
+    'packages/daemon/src/host-cmd.ts',
+    'packages/daemon/src/release.ts',
+  ],
+};
 
 function collectMatchingFiles(
   rootDir: string,
@@ -60,11 +76,22 @@ function addIfFile(out: Array<{ key: string; path: string }>, key: string, absPa
   }
 }
 
+function companionPathInScopedDir(scopeDir: string, relKey: string): string | undefined {
+  const parts = relKey.split('/');
+  if (parts[0] === 'packages' && parts.length >= 3) {
+    return join(scopeDir, parts[1]!, ...parts.slice(2));
+  }
+  if (parts[0] === 'harness' && parts.length >= 3) {
+    return join(scopeDir, `harness-${parts[1]!}`, ...parts.slice(2));
+  }
+  return undefined;
+}
+
 /**
  * Compute a deterministic SHA-256 fingerprint of the code executed by the keeper process itself:
  * - `packages/keeper/package.json` and `packages/keeper/dist/**\/*.js` (or `src/**\/*.ts` if unbuilt)
- * - `packages/protocol/dist/slots.js` (keeper/slot protocol constants and schemas)
- * - `packages/daemon/dist/host-cmd.js` and `packages/daemon/dist/release.js` (`aio host keep` entry wiring)
+ * - `companions` relative paths under the release root (defaults to host keeper companions:
+ *   `packages/protocol/dist/slots.js`, `packages/daemon/dist/host-cmd.js`, `packages/daemon/dist/release.js`)
  *
  * Files outside the keeper (release.json version stamp, plugins, kernel, session, channels,
  * harnesses, and non-keeper CLI commands) are excluded so releases that do not change keeper code
@@ -73,6 +100,7 @@ function addIfFile(out: Array<{ key: string; path: string }>, key: string, absPa
 export function computeKeeperFingerprintForRoot(
   keeperPkgRoot: string,
   releaseRoot?: string,
+  companions: FingerprintCompanions = DEFAULT_HOST_FINGERPRINT_COMPANIONS,
 ): string | undefined {
   const pkgRoot = resolve(keeperPkgRoot);
   const codeFiles: Array<{ key: string; path: string }> = [];
@@ -96,36 +124,16 @@ export function computeKeeperFingerprintForRoot(
   const parentDir = dirname(pkgRoot);
   const parentName = basename(parentDir);
   const inferredRoot = releaseRoot ?? (parentName === 'packages' ? resolve(pkgRoot, '..', '..') : undefined);
+  const companionRels = useDist ? companions.dist : companions.src;
 
   if (inferredRoot) {
-    const companions: Array<[string, string]> = useDist
-      ? [
-          ['packages/protocol/dist/slots.js', join(inferredRoot, 'packages', 'protocol', 'dist', 'slots.js')],
-          ['packages/daemon/dist/host-cmd.js', join(inferredRoot, 'packages', 'daemon', 'dist', 'host-cmd.js')],
-          ['packages/daemon/dist/release.js', join(inferredRoot, 'packages', 'daemon', 'dist', 'release.js')],
-        ]
-      : [
-          ['packages/protocol/src/slots.ts', join(inferredRoot, 'packages', 'protocol', 'src', 'slots.ts')],
-          ['packages/daemon/src/host-cmd.ts', join(inferredRoot, 'packages', 'daemon', 'src', 'host-cmd.ts')],
-          ['packages/daemon/src/release.ts', join(inferredRoot, 'packages', 'daemon', 'src', 'release.ts')],
-        ];
-    for (const [key, absPath] of companions) {
-      addIfFile(files, key, absPath);
+    for (const relKey of companionRels) {
+      addIfFile(files, relKey, join(inferredRoot, ...relKey.split('/')));
     }
   } else if (parentName === '@agents-io') {
-    const companions: Array<[string, string]> = useDist
-      ? [
-          ['packages/protocol/dist/slots.js', join(parentDir, 'protocol', 'dist', 'slots.js')],
-          ['packages/daemon/dist/host-cmd.js', join(parentDir, 'daemon', 'dist', 'host-cmd.js')],
-          ['packages/daemon/dist/release.js', join(parentDir, 'daemon', 'dist', 'release.js')],
-        ]
-      : [
-          ['packages/protocol/src/slots.ts', join(parentDir, 'protocol', 'src', 'slots.ts')],
-          ['packages/daemon/src/host-cmd.ts', join(parentDir, 'daemon', 'src', 'host-cmd.ts')],
-          ['packages/daemon/src/release.ts', join(parentDir, 'daemon', 'src', 'release.ts')],
-        ];
-    for (const [key, absPath] of companions) {
-      addIfFile(files, key, absPath);
+    for (const relKey of companionRels) {
+      const absPath = companionPathInScopedDir(parentDir, relKey);
+      if (absPath) addIfFile(files, relKey, absPath);
     }
   }
 
@@ -141,13 +149,40 @@ export function computeKeeperFingerprintForRoot(
   return `sha256:${hash.digest('hex')}`;
 }
 
-let cachedOwnFingerprint: string | undefined | null = null;
+const ownFingerprintCache = new Map<string, string | undefined>();
 
-/** Compute (and cache) the fingerprint of the currently running keeper's own runtime files. */
-export function computeOwnKeeperFingerprint(): string | undefined {
-  if (cachedOwnFingerprint !== null) return cachedOwnFingerprint;
-  cachedOwnFingerprint = computeKeeperFingerprintForRoot(OWN_KEEPER_PKG_ROOT);
-  return cachedOwnFingerprint;
+export interface OwnFingerprintOptions {
+  ownRoot?: string;
+  companions?: FingerprintCompanions;
+  env?: NodeJS.ProcessEnv;
+  entryFile?: string;
+}
+
+/**
+ * Compute (and cache) the fingerprint of the currently running keeper's own runtime files,
+ * resolving the keeper root via `ownRoot` / `AIO_SLOT_DIR` / `process.argv[1]` / cwd.
+ */
+export function computeOwnKeeperFingerprint(opts: OwnFingerprintOptions = {}): string | undefined {
+  const companions = opts.companions ?? DEFAULT_HOST_FINGERPRINT_COMPANIONS;
+  const pkgRoot = resolvePackageRoot('packages/keeper', {
+    ...(opts.ownRoot ? { ownRoot: opts.ownRoot } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+    ...(opts.entryFile ? { entryFile: opts.entryFile } : {}),
+    packageName: '@agents-io/keeper',
+  });
+  if (!pkgRoot) return undefined;
+
+  const effectiveEnv = opts.env ?? process.env;
+  const slotDirEnv = effectiveEnv.AIO_SLOT_DIR?.trim();
+  const inferredRoot =
+    opts.ownRoot ? resolve(opts.ownRoot) : slotDirEnv ? resolve(slotDirEnv) : undefined;
+  const cacheKey = `${pkgRoot}|${inferredRoot ?? ''}|${companions.dist.join(',')}|${companions.src.join(',')}`;
+  if (ownFingerprintCache.has(cacheKey)) {
+    return ownFingerprintCache.get(cacheKey);
+  }
+  const fp = computeKeeperFingerprintForRoot(pkgRoot, inferredRoot, companions);
+  ownFingerprintCache.set(cacheKey, fp);
+  return fp;
 }
 
 /**
@@ -156,23 +191,26 @@ export function computeOwnKeeperFingerprint(): string | undefined {
  * (`<slot>/agents-io/packages/keeper`), and `node_modules/@agents-io/keeper`.
  * Returns `undefined` for synthetic or unrecognizable directories that carry no keeper package.
  */
-export function computeSlotKeeperFingerprint(slotRoot: string): string | undefined {
+export function computeSlotKeeperFingerprint(
+  slotRoot: string,
+  companions: FingerprintCompanions = DEFAULT_HOST_FINGERPRINT_COMPANIONS,
+): string | undefined {
   const root = resolve(slotRoot);
   const directPkg = join(root, 'packages', 'keeper');
   if (existsSync(join(directPkg, 'package.json'))) {
-    return computeKeeperFingerprintForRoot(directPkg, root);
+    return computeKeeperFingerprintForRoot(directPkg, root, companions);
   }
   const nestedRoot = join(root, 'agents-io');
   const nestedPkg = join(nestedRoot, 'packages', 'keeper');
   if (existsSync(join(nestedPkg, 'package.json'))) {
-    return computeKeeperFingerprintForRoot(nestedPkg, nestedRoot);
+    return computeKeeperFingerprintForRoot(nestedPkg, nestedRoot, companions);
   }
   const nmPkg = join(root, 'node_modules', '@agents-io', 'keeper');
   if (existsSync(join(nmPkg, 'package.json'))) {
     try {
-      return computeKeeperFingerprintForRoot(realpathSync(nmPkg));
+      return computeKeeperFingerprintForRoot(realpathSync(nmPkg), undefined, companions);
     } catch {
-      return computeKeeperFingerprintForRoot(nmPkg);
+      return computeKeeperFingerprintForRoot(nmPkg, undefined, companions);
     }
   }
   return undefined;

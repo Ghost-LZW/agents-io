@@ -22,12 +22,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { once } from 'node:events';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import type { SlotId } from '@agents-io/protocol';
 import { computeSlotKeeperFingerprint } from './fingerprint.js';
+import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
   ensureSlotsDir,
   readCurrentSlot,
@@ -75,9 +75,13 @@ export type CommandRunner = (
 ) => Promise<CommandRunResult>;
 
 /** Injectable fetch function for downloading `https://` tarballs and manifests. */
-export type FetchFn = (url: string) => Promise<{
+export type FetchFn = (
+  url: string,
+  init?: RequestInit,
+) => Promise<{
   ok: boolean;
   status: number;
+  headers?: { get(name: string): string | null } | Headers;
   body?: ReadableStream<Uint8Array> | null;
   arrayBuffer(): Promise<ArrayBuffer>;
   text(): Promise<string>;
@@ -107,15 +111,23 @@ export interface StageSlotOptions {
   fetch?: FetchFn;
   /** Timeout for probing version (default 15_000 ms). */
   probeTimeoutMs?: number;
+  /** Maximum archive download size in bytes (default 128 MiB). */
+  maxBytes?: number;
+  /** Connect + per-chunk idle timeout in ms for remote fetches (default 15_000 ms). */
+  idleTimeoutMs?: number;
+  /** Program profile (`HOST_SLOT_PROFILE` by default). */
+  profile?: SlotProgramProfile;
 }
 
 export interface PreflightCheckOptions {
   configPath?: string;
   envFile?: string;
+  stateDir?: string;
   againstSchema: number;
   timeoutMs?: number;
   runCommand?: CommandRunner;
   env?: NodeJS.ProcessEnv;
+  profile?: SlotProgramProfile;
 }
 
 export interface PreflightCheckResult {
@@ -186,8 +198,8 @@ export function defaultCommandRunner(
   });
 }
 
-function defaultFetch(url: string): Promise<{ ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> }> {
-  return globalThis.fetch(url);
+function defaultFetch(url: string, init?: RequestInit) {
+  return globalThis.fetch(url, init);
 }
 
 // ---- Semver comparison ----------------------------------------------------
@@ -251,14 +263,12 @@ export function compareSemver(a: string, b: string): number {
 // ---- Entrypoint discovery & command invocation ----------------------------
 
 /**
- * Resolve the daemon CLI entrypoint relative to `dir`:
- * 1. `packages/daemon/dist/cli.js`
- * 2. `bin/aio`
- * 3. `package.json` `bin.aio` (or string `bin`)
+ * Resolve the program CLI entrypoint relative to `dir` using `entryCandidates`
+ * (defaults to `HOST_SLOT_PROFILE.entryCandidates`, then `package.json` `bin`).
  */
-export function resolveSlotEntry(dir: string): string {
+export function resolveSlotEntry(dir: string, entryCandidates?: readonly string[]): string {
   const root = resolve(dir);
-  const candidates: string[] = ['packages/daemon/dist/cli.js', 'bin/aio'];
+  const candidates: string[] = [...(entryCandidates ?? HOST_SLOT_PROFILE.entryCandidates)];
 
   const pkgPath = join(root, 'package.json');
   if (existsSync(pkgPath)) {
@@ -269,9 +279,12 @@ export function resolveSlotEntry(dir: string): string {
         if (typeof bin === 'string' && bin.length > 0) {
           candidates.push(bin);
         } else if (bin && typeof bin === 'object' && !Array.isArray(bin)) {
-          const aioBin = (bin as Record<string, unknown>).aio;
-          if (typeof aioBin === 'string' && aioBin.length > 0) {
-            candidates.push(aioBin);
+          const binObj = bin as Record<string, unknown>;
+          for (const key of ['aio', 'aio-exec']) {
+            const val = binObj[key];
+            if (typeof val === 'string' && val.length > 0) {
+              candidates.push(val);
+            }
           }
         }
       }
@@ -294,7 +307,7 @@ export function resolveSlotEntry(dir: string): string {
 
   throw new StageError(
     'invalid_source',
-    `no valid daemon entrypoint found in ${dir} (expected packages/daemon/dist/cli.js, bin/aio, or package.json bin.aio)`,
+    `no valid slot entrypoint found in ${dir} (tried ${candidates.join(', ')})`,
     2,
   );
 }
@@ -338,18 +351,28 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-/** Probe a staged slot directory via `host version --json`. */
+/** Probe a staged slot directory via the profile's `versionArgs` (default `host version --json`). */
 export async function probeSlotVersion(
   slotRoot: string,
   entryRel: string,
-  opts: { runCommand?: CommandRunner; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    runCommand?: CommandRunner;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+    versionArgs?: readonly string[];
+    defaultSchemaVersion?: number;
+    defaultMinReaderVersion?: number;
+    profile?: SlotProgramProfile;
+  } = {},
 ): Promise<VersionProbeResult> {
   const run = opts.runCommand ?? defaultCommandRunner;
   const resolvedRoot = resolve(slotRoot);
   const { command, prefixArgs } = buildEntryInvocation(resolvedRoot, entryRel);
+  const versionArgs = opts.versionArgs ?? opts.profile?.versionArgs ?? HOST_SLOT_PROFILE.versionArgs;
+  const cmdLabel = versionArgs.join(' ');
   let res: CommandRunResult;
   try {
-    res = await run(command, [...prefixArgs, 'host', 'version', '--json'], {
+    res = await run(command, [...prefixArgs, ...versionArgs], {
       cwd: resolvedRoot,
       timeoutMs: opts.timeoutMs ?? 15_000,
       env: { ...process.env, ...opts.env, AIO_SLOT_DIR: resolvedRoot },
@@ -357,35 +380,44 @@ export async function probeSlotVersion(
   } catch (err) {
     throw new StageError(
       'version_probe_failed',
-      `failed to run host version --json for ${slotRoot}: ${(err as Error).message}`,
+      `failed to run ${cmdLabel} for ${slotRoot}: ${(err as Error).message}`,
       1,
     );
   }
   if (res.exitCode !== 0) {
     throw new StageError(
       'version_probe_failed',
-      `host version --json exited ${res.exitCode}: ${(res.stderr || res.stdout).trim()}`,
+      `${cmdLabel} exited ${res.exitCode}: ${(res.stderr || res.stdout).trim()}`,
       1,
     );
   }
   const obj = parseJsonObject(res.stdout);
   if (!obj) {
-    throw new StageError('version_probe_failed', `host version --json returned invalid JSON`, 1);
+    throw new StageError('version_probe_failed', `${cmdLabel} returned invalid JSON`, 1);
   }
   const version = typeof obj.version === 'string' && obj.version.length > 0 ? obj.version : null;
+  const rawSchema = obj.schemaVersion;
+  const rawMinReader = obj.minReaderVersion;
+  const defaultSchema = opts.defaultSchemaVersion ?? opts.profile?.defaultSchemaVersion;
+  const defaultMinReader = opts.defaultMinReaderVersion ?? opts.profile?.defaultMinReaderVersion;
+
   const schemaVersion =
-    typeof obj.schemaVersion === 'number' && Number.isInteger(obj.schemaVersion) && obj.schemaVersion >= 1
-      ? obj.schemaVersion
-      : null;
+    typeof rawSchema === 'number' && Number.isInteger(rawSchema) && rawSchema >= 1
+      ? rawSchema
+      : rawSchema === undefined && defaultSchema !== undefined
+        ? defaultSchema
+        : null;
   const minReaderVersion =
-    typeof obj.minReaderVersion === 'number' && Number.isInteger(obj.minReaderVersion) && obj.minReaderVersion >= 1
-      ? obj.minReaderVersion
-      : null;
+    typeof rawMinReader === 'number' && Number.isInteger(rawMinReader) && rawMinReader >= 1
+      ? rawMinReader
+      : rawMinReader === undefined && defaultMinReader !== undefined
+        ? defaultMinReader
+        : null;
 
   if (!version || schemaVersion === null || minReaderVersion === null) {
     throw new StageError(
       'version_probe_failed',
-      `host version --json missing required fields (version, schemaVersion, minReaderVersion)`,
+      `${cmdLabel} missing required fields (version, schemaVersion, minReaderVersion)`,
       1,
     );
   }
@@ -909,9 +941,9 @@ async function extractTarballSafely(
  * If an archive unpacks to a single top-level wrapper folder (e.g. `release-0.2.0/...`)
  * and the entrypoint lives inside it, unwrap it so the slot root has the entrypoint directly.
  */
-function maybeUnwrapSingleTopDir(extractDir: string): string {
+function maybeUnwrapSingleTopDir(extractDir: string, entryCandidates?: readonly string[]): string {
   try {
-    resolveSlotEntry(extractDir);
+    resolveSlotEntry(extractDir, entryCandidates);
     return extractDir;
   } catch {
     // Check if there is exactly one non-hidden subdirectory containing the entrypoint.
@@ -920,36 +952,294 @@ function maybeUnwrapSingleTopDir(extractDir: string): string {
   if (items.length === 1) {
     const inner = join(extractDir, items[0]!);
     if (statSync(inner).isDirectory()) {
-      resolveSlotEntry(inner);
+      resolveSlotEntry(inner, entryCandidates);
       return inner;
     }
   }
   // Re-run to throw the standard invalid_source error.
-  resolveSlotEntry(extractDir);
+  resolveSlotEntry(extractDir, entryCandidates);
   return extractDir;
 }
 
-async function downloadToFile(url: string, destFile: string, fetchFn: FetchFn): Promise<void> {
-  let resp: Awaited<ReturnType<FetchFn>>;
+export const DEFAULT_MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 15_000;
+export const MAX_DOWNLOAD_REDIRECTS = 5;
+export const MAX_MANIFEST_BYTES = 1024 * 1024;
+
+export interface DownloadToFileOptions {
+  allowInsecureHttp?: boolean;
+  maxBytes?: number;
+  idleTimeoutMs?: number;
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
   try {
-    resp = await fetchFn(url);
-  } catch (err) {
-    throw new StageError('download_failed', `failed to fetch ${url}: ${(err as Error).message}`, 2);
+    const value = await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`${label} timed out after ${ms}ms`));
+          onTimeout?.();
+        }, ms);
+      }),
+    ]);
+    if (timedOut) {
+      throw new Error(`${label} timed out after ${ms}ms`);
+    }
+    return value;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!resp.ok) {
-    throw new StageError('download_failed', `HTTP ${resp.status} while fetching ${url}`, 2);
+}
+
+async function fetchFollowingRedirects(
+  initialUrl: string,
+  allowInsecureHttp: boolean,
+  fetchFn: FetchFn,
+  idleTimeoutMs: number,
+): Promise<{ resp: Awaited<ReturnType<FetchFn>>; controller: AbortController }> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; ; hop++) {
+    assertAllowedUrl(currentUrl, allowInsecureHttp);
+    const controller = new AbortController();
+    let resp: Awaited<ReturnType<FetchFn>>;
+    try {
+      resp = await withTimeout(
+        fetchFn(currentUrl, { redirect: 'manual', signal: controller.signal }),
+        idleTimeoutMs,
+        `connect to ${currentUrl}`,
+        () => controller.abort(new Error(`connect timed out after ${idleTimeoutMs}ms`)),
+      );
+    } catch (err) {
+      if (err instanceof StageError) throw err;
+      throw new StageError('download_failed', `failed to fetch ${currentUrl}: ${(err as Error).message}`, 2);
+    }
+
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel?.().catch(() => {});
+      if (hop >= MAX_DOWNLOAD_REDIRECTS) {
+        throw new StageError(
+          'download_failed',
+          `too many redirects (> ${MAX_DOWNLOAD_REDIRECTS}) while fetching ${initialUrl}`,
+          2,
+        );
+      }
+      const location = resp.headers?.get('location');
+      if (!location) {
+        throw new StageError(
+          'download_failed',
+          `redirect (${resp.status}) missing Location header from ${currentUrl}`,
+          2,
+        );
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new StageError(
+          'download_failed',
+          `invalid redirect Location header ${JSON.stringify(location)} from ${currentUrl}`,
+          2,
+        );
+      }
+      if (/^https:\/\//i.test(currentUrl) && /^http:\/\//i.test(nextUrl)) {
+        throw new StageError(
+          'invalid_source',
+          `refusing https -> http redirect downgrade: ${currentUrl} -> ${nextUrl}`,
+          2,
+        );
+      }
+      assertAllowedUrl(nextUrl, allowInsecureHttp);
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return { resp, controller };
   }
+}
+
+async function readBoundedText(
+  resp: Awaited<ReturnType<FetchFn>>,
+  controller: AbortController,
+  url: string,
+  maxBytes: number,
+  idleTimeoutMs: number,
+): Promise<string> {
+  const contentLengthHeader = resp.headers?.get('content-length');
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await resp.body?.cancel?.().catch(() => {});
+      controller.abort(new Error('maxBytes exceeded'));
+      throw new StageError(
+        'download_failed',
+        `manifest ${url} exceeds maxBytes (${contentLength} > ${maxBytes})`,
+        2,
+      );
+    }
+  }
+
   try {
     if (resp.body) {
-      await pipeline(
-        Readable.fromWeb(resp.body as unknown as import('node:stream/web').ReadableStream),
-        createWriteStream(destFile, { mode: 0o600 }),
+      const reader = resp.body.getReader();
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      for (;;) {
+        const result = await withTimeout(
+          reader.read(),
+          idleTimeoutMs,
+          `manifest idle from ${url}`,
+          () => {
+            controller.abort(new Error('idle timeout'));
+            void reader.cancel(new Error('idle timeout')).catch(() => {});
+          },
+        );
+        if (result.done) break;
+        const chunk = result.value;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          controller.abort(new Error('maxBytes exceeded'));
+          await reader.cancel(new Error('maxBytes exceeded')).catch(() => {});
+          throw new StageError(
+            'download_failed',
+            `manifest ${url} exceeded maxBytes (${totalBytes} > ${maxBytes})`,
+            2,
+          );
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks, totalBytes).toString('utf8');
+    }
+
+    const text = await withTimeout(
+      resp.text(),
+      idleTimeoutMs,
+      `manifest body from ${url}`,
+      () => controller.abort(new Error(`manifest body timed out after ${idleTimeoutMs}ms`)),
+    );
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes > maxBytes) {
+      throw new StageError(
+        'download_failed',
+        `manifest ${url} exceeded maxBytes (${bytes} > ${maxBytes})`,
+        2,
       );
+    }
+    return text;
+  } catch (err) {
+    if (err instanceof StageError) throw err;
+    throw new StageError('download_failed', `failed to read manifest ${url}: ${(err as Error).message}`, 2);
+  }
+}
+
+/**
+ * Download `url` to `destFile` (`0600`) with bounded `maxBytes`, manual redirect loop
+ * re-validating every `Location` via `assertAllowedUrl()` (rejecting `https -> http`
+ * downgrade), and connect + per-chunk idle timeout.
+ */
+export async function downloadToFile(
+  url: string,
+  destFile: string,
+  fetchFn: FetchFn,
+  opts: DownloadToFileOptions = {},
+): Promise<void> {
+  const allowInsecureHttp = opts.allowInsecureHttp === true;
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS;
+
+  const { resp, controller } = await fetchFollowingRedirects(url, allowInsecureHttp, fetchFn, idleTimeoutMs);
+  if (!resp.ok) {
+    await resp.body?.cancel?.().catch(() => {});
+    throw new StageError('download_failed', `HTTP ${resp.status} while fetching ${url}`, 2);
+  }
+
+  const contentLengthHeader = resp.headers?.get('content-length');
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await resp.body?.cancel?.().catch(() => {});
+      controller.abort(new Error('maxBytes exceeded'));
+      throw new StageError(
+        'download_failed',
+        `download from ${url} exceeds maxBytes (${contentLength} > ${maxBytes})`,
+        2,
+      );
+    }
+  }
+
+  try {
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      const ws = createWriteStream(destFile, { mode: 0o600 });
+      let streamErr: Error | null = null;
+      ws.once('error', (err) => {
+        streamErr = err;
+      });
+      let totalBytes = 0;
+      try {
+        for (;;) {
+          if (streamErr) throw streamErr;
+          const result = await withTimeout(
+            reader.read(),
+            idleTimeoutMs,
+            `download idle from ${url}`,
+            () => {
+              controller.abort(new Error('idle timeout'));
+              void reader.cancel(new Error('idle timeout')).catch(() => {});
+            },
+          );
+          if (result.done) break;
+          const chunk = result.value;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            controller.abort(new Error('maxBytes exceeded'));
+            await reader.cancel(new Error('maxBytes exceeded')).catch(() => {});
+            throw new StageError(
+              'download_failed',
+              `download from ${url} exceeded maxBytes (${totalBytes} > ${maxBytes})`,
+              2,
+            );
+          }
+          if (streamErr) throw streamErr;
+          if (!ws.write(chunk)) {
+            await once(ws, 'drain');
+          }
+        }
+        if (streamErr) throw streamErr;
+        await new Promise<void>((resolveWrite, rejectWrite) => {
+          ws.once('error', rejectWrite);
+          ws.end(() => resolveWrite());
+        });
+      } catch (err) {
+        ws.destroy();
+        rmSync(destFile, { force: true });
+        throw err;
+      }
       return;
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
+
+    const buf = Buffer.from(
+      await withTimeout(
+        resp.arrayBuffer(),
+        idleTimeoutMs,
+        `download body from ${url}`,
+        () => controller.abort(new Error(`download body timed out after ${idleTimeoutMs}ms`)),
+      ),
+    );
+    if (buf.byteLength > maxBytes) {
+      throw new StageError(
+        'download_failed',
+        `download from ${url} exceeded maxBytes (${buf.byteLength} > ${maxBytes})`,
+        2,
+      );
+    }
     writeFileSync(destFile, buf, { mode: 0o600 });
   } catch (err) {
+    rmSync(destFile, { force: true });
+    if (err instanceof StageError) throw err;
     throw new StageError('download_failed', `failed to download ${url}: ${(err as Error).message}`, 2);
   }
 }
@@ -964,20 +1254,16 @@ async function loadManifest(
   source: string,
   allowInsecureHttp: boolean,
   fetchFn: FetchFn,
+  idleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
 ): Promise<ParsedManifest> {
   let rawText: string;
   if (isRemoteUrl(source)) {
-    assertAllowedUrl(source, allowInsecureHttp);
-    let resp: Awaited<ReturnType<FetchFn>>;
-    try {
-      resp = await fetchFn(source);
-    } catch (err) {
-      throw new StageError('download_failed', `failed to fetch manifest ${source}: ${(err as Error).message}`, 2);
-    }
+    const { resp, controller } = await fetchFollowingRedirects(source, allowInsecureHttp, fetchFn, idleTimeoutMs);
     if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => {});
       throw new StageError('download_failed', `HTTP ${resp.status} while fetching manifest ${source}`, 2);
     }
-    rawText = await resp.text();
+    rawText = await readBoundedText(resp, controller, source, MAX_MANIFEST_BYTES, idleTimeoutMs);
   } else {
     try {
       rawText = readFileSync(source, 'utf8');
@@ -1066,10 +1352,12 @@ export async function stageSlot(
   opts: StageSlotOptions = {},
 ): Promise<SlotMetadata> {
   ensureSlotsDir(slotsDir);
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
   const nowFn = opts.now ?? Date.now;
   const run = opts.runCommand ?? defaultCommandRunner;
   const fetchFn = opts.fetch ?? defaultFetch;
   const allowInsecureHttp = opts.allowInsecureHttp === true;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS;
 
   let expectedSha = opts.sha256 ? opts.sha256.toLowerCase() : undefined;
   if (expectedSha && !/^[0-9a-f]{64}$/.test(expectedSha)) {
@@ -1080,7 +1368,7 @@ export async function stageSlot(
   let manifestVersion: string | undefined;
 
   if (isManifestPath(source)) {
-    const manifest = await loadManifest(source, allowInsecureHttp, fetchFn);
+    const manifest = await loadManifest(source, allowInsecureHttp, fetchFn, idleTimeoutMs);
     manifestVersion = manifest.version;
     effectiveSource = manifest.url;
     if (manifest.sha256) {
@@ -1107,7 +1395,11 @@ export async function stageSlot(
       if (isRemoteUrl(effectiveSource)) {
         assertAllowedUrl(effectiveSource, allowInsecureHttp);
         tarballPath = join(workDir, 'release.tar.gz');
-        await downloadToFile(effectiveSource, tarballPath, fetchFn);
+        await downloadToFile(effectiveSource, tarballPath, fetchFn, {
+          allowInsecureHttp,
+          maxBytes: opts.maxBytes,
+          idleTimeoutMs,
+        });
       } else {
         tarballPath = resolve(effectiveSource);
         if (!existsSync(tarballPath) || !statSync(tarballPath).isFile()) {
@@ -1127,7 +1419,7 @@ export async function stageSlot(
       const extractDir = join(workDir, 'unpacked');
       // Always use real `tar` command for safe extraction; probeSlotVersion uses `run`.
       await extractTarballSafely(tarballPath, extractDir, defaultCommandRunner);
-      contentDir = maybeUnwrapSingleTopDir(extractDir);
+      contentDir = maybeUnwrapSingleTopDir(extractDir, profile.entryCandidates);
       // Verify symlinks (iteratively) and file types against the FINAL unwrapped slot root!
       verifyExtractedTree(contentDir);
     } else {
@@ -1136,7 +1428,7 @@ export async function stageSlot(
         throw new StageError('invalid_source', `source directory not found: ${effectiveSource}`, 2);
       }
       // Verify entrypoint on source before copying/linking.
-      resolveSlotEntry(localDir);
+      resolveSlotEntry(localDir, profile.entryCandidates);
       contentDir = join(workDir, 'content');
       if (opts.link) {
         linkDirectoryEntries(localDir, contentDir);
@@ -1146,10 +1438,11 @@ export async function stageSlot(
       }
     }
 
-    const entry = resolveSlotEntry(contentDir);
+    const entry = resolveSlotEntry(contentDir, profile.entryCandidates);
     const probed = await probeSlotVersion(contentDir, entry, {
       runCommand: run,
       timeoutMs: opts.probeTimeoutMs,
+      profile,
     });
 
     if (manifestVersion && probed.version !== manifestVersion) {
@@ -1160,7 +1453,8 @@ export async function stageSlot(
       );
     }
 
-    const keeperFingerprint = probed.keeperFingerprint ?? computeSlotKeeperFingerprint(contentDir);
+    const keeperFingerprint =
+      probed.keeperFingerprint ?? computeSlotKeeperFingerprint(contentDir, profile.fingerprintCompanions);
     const meta: SlotMetadata = {
       version: probed.version,
       schemaVersion: probed.schemaVersion,
@@ -1201,10 +1495,12 @@ export async function seedSlot(
   if (!existsSync(resolvedSeed) || !statSync(resolvedSeed).isDirectory()) {
     throw new StageError('invalid_source', `seed directory not found: ${seedDir}`, 2);
   }
-  const seedEntry = resolveSlotEntry(resolvedSeed);
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
+  const seedEntry = resolveSlotEntry(resolvedSeed, profile.entryCandidates);
   const seedProbe = await probeSlotVersion(resolvedSeed, seedEntry, {
     runCommand: opts.runCommand,
     timeoutMs: opts.probeTimeoutMs,
+    profile,
   });
 
   const currentSlot = readCurrentSlot(slotsDir);
@@ -1271,20 +1567,20 @@ export async function runPreflightCheck(
   slot: SlotId,
   opts: PreflightCheckOptions,
 ): Promise<PreflightCheckResult> {
+  const profile = opts.profile ?? HOST_SLOT_PROFILE;
   const dir = resolve(slotDir(slotsDir, slot));
   const meta = readSlotMeta(slotsDir, slot);
-  const entry = meta?.entry ?? resolveSlotEntry(dir);
+  const entry = meta?.entry ?? resolveSlotEntry(dir, profile.entryCandidates);
   const run = opts.runCommand ?? defaultCommandRunner;
   const { command, prefixArgs } = buildEntryInvocation(dir, entry);
 
-  const args = [...prefixArgs, 'host', 'check'];
-  if (opts.configPath) {
-    args.push('--config', opts.configPath);
-  }
-  if (opts.envFile) {
-    args.push('--env-file', opts.envFile);
-  }
-  args.push('--against-schema', String(opts.againstSchema), '--json');
+  const checkArgs = profile.checkArgs({
+    configPath: opts.configPath,
+    envFile: opts.envFile,
+    againstSchema: opts.againstSchema,
+    stateDir: opts.stateDir,
+  });
+  const args = [...prefixArgs, ...checkArgs];
 
   let res: CommandRunResult;
   try {
