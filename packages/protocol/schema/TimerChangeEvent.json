@@ -1,0 +1,459 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/TimerChangeEvent",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "kind",
+        "action",
+        "timerId",
+        "sessionKey",
+        "ts"
+      ],
+      "properties": {
+        "kind": {
+          "const": "timer",
+          "type": "string"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "const": "added",
+              "type": "string"
+            },
+            {
+              "const": "paused",
+              "type": "string"
+            },
+            {
+              "const": "resumed",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "type": "string"
+            },
+            {
+              "const": "fired",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "type": "string"
+            }
+          ]
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "timer": {
+          "type": "object",
+          "required": [
+            "id",
+            "target",
+            "fireAt",
+            "note",
+            "state",
+            "createdAt",
+            "madeBy"
+          ],
+          "properties": {
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "target": {
+              "minLength": 1,
+              "maxLength": 512,
+              "type": "string"
+            },
+            "fireAt": {
+              "type": "number"
+            },
+            "note": {
+              "minLength": 1,
+              "maxLength": 200,
+              "type": "string"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "const": "armed",
+                  "type": "string"
+                },
+                {
+                  "const": "paused",
+                  "type": "string"
+                },
+                {
+                  "const": "fired",
+                  "type": "string"
+                },
+                {
+                  "const": "cancelled",
+                  "type": "string"
+                }
+              ]
+            },
+            "createdAt": {
+              "type": "number"
+            },
+            "firedAt": {
+              "type": "number"
+            },
+            "cancelledAt": {
+              "type": "number"
+            },
+            "pausedAt": {
+              "type": "number"
+            },
+            "pauseReason": {
+              "anyOf": [
+                {
+                  "const": "owner",
+                  "type": "string"
+                },
+                {
+                  "const": "self_wake_limit",
+                  "type": "string"
+                }
+              ]
+            },
+            "deliveredAt": {
+              "type": "number"
+            },
+            "deliveryError": {
+              "type": "string"
+            },
+            "wakeStanding": {
+              "anyOf": [
+                {
+                  "const": "owner",
+                  "type": "string"
+                },
+                {
+                  "const": "self",
+                  "type": "string"
+                },
+                {
+                  "const": "other",
+                  "type": "string"
+                }
+              ]
+            },
+            "wakeProfile": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "madeBy": {
+              "type": "string"
+            },
+            "clientId": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        },
+        "ts": {
+          "type": "number"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "kind",
+        "action",
+        "scheduleId",
+        "ts"
+      ],
+      "properties": {
+        "kind": {
+          "const": "schedule",
+          "type": "string"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "const": "put",
+              "type": "string"
+            },
+            {
+              "const": "paused",
+              "type": "string"
+            },
+            {
+              "const": "resumed",
+              "type": "string"
+            },
+            {
+              "const": "removed",
+              "type": "string"
+            },
+            {
+              "const": "fired",
+              "type": "string"
+            },
+            {
+              "const": "updated",
+              "type": "string"
+            }
+          ]
+        },
+        "scheduleId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "schedule": {
+          "type": "object",
+          "required": [
+            "id",
+            "when",
+            "action",
+            "text",
+            "createdBy",
+            "createdAt",
+            "nextAt"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "cron"
+                  ],
+                  "properties": {
+                    "cron": {
+                      "type": "string"
+                    },
+                    "tz": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "at"
+                  ],
+                  "properties": {
+                    "at": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "everyMinutes"
+                  ],
+                  "properties": {
+                    "everyMinutes": {
+                      "minimum": 1,
+                      "type": "number"
+                    }
+                  }
+                }
+              ]
+            },
+            "action": {
+              "type": "string"
+            },
+            "target": {
+              "type": "object",
+              "required": [
+                "sessionKey"
+              ],
+              "properties": {
+                "sessionKey": {
+                  "type": "string"
+                }
+              }
+            },
+            "route": {
+              "type": "object",
+              "required": [
+                "channel",
+                "account",
+                "conversationId"
+              ],
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "account": {
+                  "type": "string"
+                },
+                "conversationId": {
+                  "type": "string"
+                },
+                "threadId": {
+                  "type": "string"
+                },
+                "replyToMessageId": {
+                  "type": "string"
+                }
+              }
+            },
+            "text": {
+              "type": "string"
+            },
+            "missed": {
+              "anyOf": [
+                {
+                  "const": "once",
+                  "type": "string"
+                },
+                {
+                  "const": "skip",
+                  "type": "string"
+                }
+              ]
+            },
+            "until": {
+              "type": "number"
+            },
+            "note": {
+              "type": "string"
+            },
+            "meta": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {
+                  "type": "string"
+                }
+              }
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "module": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "number"
+            },
+            "nextAt": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lastFiredAt": {
+              "type": "number"
+            },
+            "lastFailure": {
+              "type": "object",
+              "required": [
+                "scheduledAt",
+                "at",
+                "reason"
+              ],
+              "properties": {
+                "scheduledAt": {
+                  "type": "number"
+                },
+                "at": {
+                  "type": "number"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            },
+            "paused": {
+              "type": "boolean"
+            },
+            "pausedAt": {
+              "type": "number"
+            },
+            "pauseReason": {
+              "anyOf": [
+                {
+                  "const": "owner",
+                  "type": "string"
+                },
+                {
+                  "const": "self_wake_limit",
+                  "type": "string"
+                }
+              ]
+            },
+            "wakeStanding": {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "anyOf": [
+                    {
+                      "const": "owner",
+                      "type": "string"
+                    },
+                    {
+                      "const": "self",
+                      "type": "string"
+                    },
+                    {
+                      "const": "other",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "profile": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "timerId": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "scheduleId": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "ts": {
+          "type": "number"
+        }
+      }
+    }
+  ]
+}

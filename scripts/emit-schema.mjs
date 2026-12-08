@@ -27,7 +27,7 @@ const names = [
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',
-  'ResolveCalloutAnswer', 'ReviewCalloutAnswer', 'OutboundCalloutAnswer', 'TurnContextView', 'InboundRedispatchResult', 'SessionCompactResult', 'DeliverUpdateResult', 'ConversationCreateResult', 'MessageAckResult', 'ScheduleDraft', 'ScheduleView', 'SchedulePutResult', 'ScheduleRemoveResult', 'ScheduleListResult', 'SchedulePauseResult', 'ScheduleResumeResult', 'TimersListAnswer', 'TimerPauseResult', 'TimerResumeResult', 'TimerCancelResult', 'HistoryReadResult',
+  'ResolveCalloutAnswer', 'ReviewCalloutAnswer', 'OutboundCalloutAnswer', 'TurnContextView', 'InboundRedispatchResult', 'SessionCompactResult', 'DeliverUpdateResult', 'ConversationCreateResult', 'MessageAckResult', 'ScheduleDraft', 'ScheduleView', 'SchedulePutResult', 'ScheduleRemoveResult', 'ScheduleListResult', 'SchedulePauseResult', 'ScheduleResumeResult', 'TimersListAnswer', 'TimerPauseResult', 'TimerResumeResult', 'TimerCancelResult', 'TimerChangeEvent', 'TimersChanged', 'HistoryReadResult',
   // Test hooks (AIO_TEST_HOOKS=1 only; HOSTS §4.3)
   'TestReplayResult', 'TestFaultResult',
   // U20: the exit check of an outbound.scoped host

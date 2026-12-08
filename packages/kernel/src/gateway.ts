@@ -177,8 +177,10 @@ import {
   type SessionCreateArgs,
   type KernelSendResult,
   type KernelSessionRun,
+  type KernelSlots,
   type RunSpec,
   type ScheduleView,
+  type TimerChangeEvent,
   type SessionLaunch,
   type SessionPrepare,
   type SessionPrepareResult,
@@ -1019,6 +1021,8 @@ export class Gateway {
   private storesClosed = false;
   private hostLock: HostLock | undefined;
   private latestSlotsStatus: HostSlotsStatus | undefined;
+  private readonly timerChangeSubs = new Set<(ev: TimerChangeEvent) => void>();
+  private readonly slotChangeSubs = new Set<(status: HostSlotsStatus) => void>();
   /** Feature `feed.turns`: start timestamp (ms) of live turns seen since daemon startup (`sessionKey\0turnId -> ts`). */
   /** Live active turns observed in this daemon process (`sessionKey` -> turn tracking for feature `feed.turns`). */
   private readonly liveTurns = new Map<
@@ -1573,6 +1577,15 @@ export class Gateway {
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
       onSelfWakeLimit: (target) => this.schedules.pauseAgentTurnSchedulesForSession(target, 'self_wake_limit').length,
+      onTimerChange: (ev) =>
+        this.emitTimerChange({
+          kind: 'timer',
+          action: ev.action,
+          timerId: ev.timerId,
+          sessionKey: ev.sessionKey,
+          ...(ev.timer !== undefined ? { timer: structuredClone(ev.timer) } : {}),
+          ts: ev.ts,
+        }),
       onAskDispatched: (info) => {
         this.dispatches.record({
           kind: 'request',
@@ -1796,7 +1809,19 @@ export class Gateway {
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
     this.schedules = new ScheduleDispatcher({
-      registry: new ScheduleRegistry({ ...(log instanceof SqliteSessionLog ? { db: log.db } : {}), timeZone: c.timeZone }),
+      registry: new ScheduleRegistry({
+        ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
+        timeZone: c.timeZone,
+        onScheduleChange: (ev) =>
+          this.emitTimerChange({
+            kind: 'schedule',
+            action: ev.action,
+            scheduleId: ev.scheduleId,
+            ...(ev.sessionKey ? { sessionKey: ev.sessionKey } : {}),
+            ...(ev.schedule !== undefined ? { schedule: toScheduleView(ev.schedule) } : {}),
+            ts: ev.ts,
+          }),
+      }),
       lanes: (key) => this.laneAfterClose(key),
       replyRoute: (key) => this.homeRoute(key),
       send: (s, operationId) => this.sendScheduled(s, operationId),
@@ -2179,7 +2204,16 @@ export class Gateway {
           if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
           return { kind: 'schedule', scheduleId: id, removed: r.removed };
         },
+        onChange: (origin, fn) => gw().onTimerChange(origin, fn),
       } satisfies KernelTimers,
+      // Read-only two-slot keeper status and change notifications (`KernelContext.slots`, feature `host.slots`, TS-10).
+      slots: {
+        status: () => {
+          const s = gw().currentSlotsStatus();
+          return s ? structuredClone(s) : undefined;
+        },
+        onChange: (fn) => gw().onSlotsChange(fn),
+      } satisfies KernelSlots,
       // Decision 6: the agent decides when a conversation moves to another topic (the handover is the kernel's, TP-1).
       rotateTopic: (key, turnId, a) => gw().handOverTurn(key, turnId, a.operationId, (turn) => gw().rotateTopic(key, turn, a)),
       switchTopic: (key, turnId, a) => gw().handOverTurn(key, turnId, a.operationId, (turn) => gw().switchTopicFor(key, turn, a.topicId)),
@@ -2463,14 +2497,61 @@ export class Gateway {
     return this.hub.log instanceof SqliteSessionLog ? this.hub.log.getSchemaMeta().minReaderVersion : MIN_READER_VERSION;
   }
 
+  private emitTimerChange(ev: TimerChangeEvent): void {
+    if (this.stopped) return;
+    this.host.timersChanged(ev);
+    if (this.timerChangeSubs.size === 0) return;
+    for (const fn of [...this.timerChangeSubs]) {
+      try {
+        fn(structuredClone(ev));
+      } catch {
+        // subscriber failure must not break timer/schedule state progression or other listeners
+      }
+    }
+  }
+
+  /** Subscribe to post-commit timer and schedule lifecycle changes (`KernelContext.timers.onChange`). */
+  onTimerChange(origin: Origin, fn: (ev: TimerChangeEvent) => void): () => void {
+    if (
+      isBackendOrigin(origin) ||
+      (origin as { kind?: string }).kind === 'backend' ||
+      origin.kind === 'agent' ||
+      origin.kind === 'peer' ||
+      !this.ownerOrHost(origin, this.ownerPrincipals())
+    ) {
+      return () => undefined;
+    }
+    this.timerChangeSubs.add(fn);
+    return () => {
+      this.timerChangeSubs.delete(fn);
+    };
+  }
+
   private currentSlotsStatus(): HostSlotsStatus | undefined {
     return this.latestSlotsStatus ?? this.o.slotsStatus?.();
   }
 
-  /** Push a fresh keeper slot status snapshot (TS-10) to `AdminStatus.slots`, `host.slots.status`, and opted-in host connections. */
+  /** Subscribe to keeper slot status transitions (`KernelContext.slots.onChange`, TS-10). */
+  onSlotsChange(fn: (status: HostSlotsStatus) => void): () => void {
+    this.slotChangeSubs.add(fn);
+    return () => {
+      this.slotChangeSubs.delete(fn);
+    };
+  }
+
+  /** Push a fresh keeper slot status snapshot (TS-10) to `AdminStatus.slots`, `host.slots.status`, `KernelContext.slots.onChange`, and opted-in host connections. */
   updateSlotsStatus(status: HostSlotsStatus): void {
-    this.latestSlotsStatus = status;
-    this.host.slotsChanged(status);
+    const copy = structuredClone(status);
+    this.latestSlotsStatus = copy;
+    this.host.slotsChanged(copy);
+    if (this.slotChangeSubs.size === 0) return;
+    for (const fn of [...this.slotChangeSubs]) {
+      try {
+        fn(structuredClone(copy));
+      } catch {
+        // subscriber failure must not break slot status updates or other listeners
+      }
+    }
   }
 
   /**
@@ -9092,6 +9173,16 @@ ${a.summary}` }],
         const request = this.buildOpenRequest(e.sessionKey, b, { openedAt, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) }, origin, owners);
         fn({ type: 'opened', sessionKey: e.sessionKey, seq: e.seq, ts: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}), request });
       } else {
+        const isExpired = b.reason === 'expired_parked' || b.reason === 'expired_unparkable';
+        const resumeHint = isExpired
+          ? full
+            ? (this.requestWait.lookupExpired({
+                sessionKey: e.sessionKey,
+                requestId: b.requestId,
+                ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+              })?.resumeHint ?? buildResumeHint(e.sessionKey, undefined, b.reason === 'expired_unparkable'))
+            : buildResumeHint(e.sessionKey, undefined, b.reason === 'expired_unparkable')
+          : undefined;
         fn({
           type: 'resolved',
           sessionKey: e.sessionKey,
@@ -9102,6 +9193,7 @@ ${a.summary}` }],
           decision: b.decision,
           by: b.by,
           ...(b.reason !== undefined ? { reason: b.reason } : {}),
+          ...(resumeHint !== undefined ? { resumeHint } : {}),
         });
       }
     });
@@ -14748,4 +14840,30 @@ function agentSessionKeyOf(origin: Origin): string | undefined {
     return origin.via.slice('session:'.length);
   }
   return undefined;
+}
+
+/** Map an internal `Schedule` to a defensively cloned protocol `ScheduleView`. */
+function toScheduleView(s: Schedule): ScheduleView {
+  return structuredClone({
+    id: s.id,
+    when: s.when,
+    action: s.action,
+    ...(s.target !== undefined ? { target: s.target } : {}),
+    ...(s.route !== undefined ? { route: s.route } : {}),
+    text: s.text,
+    ...(s.missed !== undefined ? { missed: s.missed } : {}),
+    ...(s.until !== undefined ? { until: s.until } : {}),
+    ...(s.note !== undefined ? { note: s.note } : {}),
+    ...(s.meta !== undefined ? { meta: s.meta } : {}),
+    createdBy: s.createdBy,
+    ...(s.module !== undefined ? { module: s.module } : {}),
+    createdAt: s.createdAt,
+    nextAt: s.nextAt,
+    ...(s.lastFiredAt !== undefined ? { lastFiredAt: s.lastFiredAt } : {}),
+    ...(s.lastFailure !== undefined ? { lastFailure: s.lastFailure } : {}),
+    ...(s.paused !== undefined ? { paused: s.paused } : {}),
+    ...(s.pausedAt !== undefined ? { pausedAt: s.pausedAt } : {}),
+    ...(s.pauseReason !== undefined ? { pauseReason: s.pauseReason } : {}),
+    ...(s.wakeStanding !== undefined ? { wakeStanding: s.wakeStanding } : {}),
+  });
 }

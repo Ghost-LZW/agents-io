@@ -93,6 +93,16 @@ export interface WakeStreak {
   pausedByLimit: boolean;
 }
 
+export type ListenTimerChangeAction = 'added' | 'paused' | 'resumed' | 'cancelled' | 'fired' | 'expired';
+
+export interface ListenTimerChange {
+  action: ListenTimerChangeAction;
+  timerId: string;
+  sessionKey: string;
+  timer?: ListenTimer;
+  ts: number;
+}
+
 export interface ListenManagerOptions {
   /** SQLite file, or `:memory:` (default). Ignored when `db` is given. */
   path?: string;
@@ -124,6 +134,12 @@ export interface ListenManagerOptions {
   onTimerFired?: (item: ListenItem, timer: ListenTimer) => void;
   /** Called once when `maxConsecutiveSelfWakes` trips for `target` and remaining self-set timers are auto-paused. */
   onSelfWakeLimit?: (target: string, count: number, pausedCount: number, trippedAt: number) => void;
+  /**
+   * Called strictly post-commit whenever a durable follow-up timer transitions state
+   * (`added`, `paused`, `resumed`, `cancelled`, `fired`, `expired`). Never invoked inside
+   * `markDelivered` while an enclosing SQLite transaction (`Hub.batch`) is uncommitted.
+   */
+  onTimerChange?: (ev: ListenTimerChange) => void;
   /** Called whenever a listener transitions to `stopped`, `expired`, or `dead`. */
   onListenerEnded?: (listener: Listener) => void;
   onError?: (err: unknown, context: string) => void;
@@ -380,6 +396,8 @@ export class ListenManager {
   private readonly activeDeliveries = new Map<string, Promise<void>>();
   /** Long-poll pull waiters per target. */
   private readonly pullWaiters = new Map<string, Set<() => void>>();
+  /** Timer IDs that have already emitted a post-commit `'fired'` change notification. */
+  private readonly emittedFiredTimers = new Set<string>();
 
   private timerHandle: ReturnType<typeof setTimeout> | undefined;
   private sweepHandle: ReturnType<typeof setInterval> | undefined;
@@ -524,6 +542,7 @@ export class ListenManager {
       iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
       iPending: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq ASC LIMIT ?"),
       iPendingTimers: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
+      iPendingTimersByTarget: p("SELECT id, timer_id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' AND timer_id IS NOT NULL"),
       iPendingSelfTimers: p(
         "SELECT li.id AS item_id, li.timer_id AS timer_id FROM listen_items li JOIN listen_timers lt ON lt.id = li.timer_id WHERE li.target = ? AND li.state = 'pending' AND li.kind = 'timer' AND lt.made_by = ?",
       ),
@@ -549,6 +568,7 @@ export class ListenManager {
       tCancel: p("UPDATE listen_timers SET state = 'cancelled', cancelled_at = ?, paused_at = NULL, pause_reason = NULL WHERE id = ? AND state IN ('armed', 'paused')"),
       tPause: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE id = ? AND state = 'armed'"),
       tPauseForLimit: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ?, fired_at = NULL, delivery_error = NULL WHERE id = ? AND state IN ('armed', 'fired')"),
+      tArmedSelfByTarget: p("SELECT id FROM listen_timers WHERE target = ? AND made_by = ? AND state = 'armed'"),
       tPauseSelfByTarget: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE target = ? AND made_by = ? AND state = 'armed'"),
       tResume: p("UPDATE listen_timers SET state = 'armed', paused_at = NULL, pause_reason = NULL, delivery_error = NULL WHERE id = ? AND state = 'paused'"),
       tMarkDelivered: p('UPDATE listen_timers SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND delivery_error IS NULL'),
@@ -759,8 +779,8 @@ export class ListenManager {
     return updated;
   }
 
-  /** Mark all active listeners for `target` dead (e.g. target session ended/gone). */
-  markTargetDead(target: string): Listener[] {
+  /** Mark all active listeners for `target` dead (e.g. target session ended/gone) and expire any pending fired timer items for `target`. */
+  markTargetDead(target: string, onExpiredTimer?: (timer: ListenTimer) => void): Listener[] {
     this.sweepExpired();
     const now = this.now();
     const active = this.listenersForTarget(target).filter((l) => l.state === 'active' || l.state === 'stale');
@@ -770,6 +790,31 @@ export class ListenManager {
       const u: Listener = { ...l, state: 'dead', stoppedAt: now };
       ended.push(u);
       this.notifyEnded(u);
+    }
+    const expiredTimerIds: string[] = [];
+    this.tx(() => {
+      const pendingTimers = this.q.iPendingTimersByTarget!.all(target) as { id: string; timer_id: string }[];
+      for (const row of pendingTimers) {
+        if (this.inFlightItems.has(row.id)) continue;
+        const dropped = this.q.iDropPending!.run(row.id);
+        if (Number(dropped.changes) > 0) {
+          this.q.tSetDeliveryError!.run('session_ended', row.timer_id);
+          expiredTimerIds.push(row.timer_id);
+        }
+      }
+    });
+    for (const timerId of expiredTimerIds) {
+      const timer = this.getTimer(timerId);
+      if (timer) {
+        if (onExpiredTimer) {
+          try {
+            onExpiredTimer(timer);
+          } catch (err) {
+            this.o.onError?.(err, `markTargetDead:${timer.id}`);
+          }
+        }
+        this.emitTimerChange('expired', timer, now);
+      }
     }
     return ended;
   }
@@ -863,6 +908,37 @@ export class ListenManager {
     } catch (err) {
       this.o.onError?.(err, `listenerEnded:${l.id}`);
     }
+  }
+
+  private emitTimerChange(action: ListenTimerChangeAction, timer: ListenTimer, ts = this.now()): void {
+    if (!this.o.onTimerChange) return;
+    try {
+      this.o.onTimerChange({
+        action,
+        timerId: timer.id,
+        sessionKey: timer.target,
+        timer,
+        ts,
+      });
+    } catch (err) {
+      this.o.onError?.(err, `timerChange:${action}:${timer.id}`);
+    }
+  }
+
+  private emitTimerFiredOnce(timer: ListenTimer, ts = this.now()): void {
+    if (this.emittedFiredTimers.has(timer.id)) return;
+    this.emittedFiredTimers.add(timer.id);
+    if (this.emittedFiredTimers.size > 10_000) {
+      const oldest = this.emittedFiredTimers.values().next().value;
+      if (oldest !== undefined) this.emittedFiredTimers.delete(oldest);
+    }
+    this.emitTimerChange('fired', timer, ts);
+  }
+
+  private willDeliverTimerInPhase2(target: string): boolean {
+    if (this.o.onDeliverTimer && this.isHosted(target)) return true;
+    if (this.o.onDeliver && this.activeListeners(target, 'timer').some((l) => PUSH_CHANNELS.has(l.channel.via))) return true;
+    return false;
   }
 
   // ---- Items, queueing, rate/loop guards ----------------------------------
@@ -1070,10 +1146,17 @@ export class ListenManager {
 
   /** Settle a pending timer item as `'dropped'` and record `delivery_error` on its timer row atomically. */
   settleTimerDropped(itemId: string, timerId: string, reason: string): void {
+    const now = this.now();
+    let changed = false;
     this.tx(() => {
-      this.q.iDropPending!.run(itemId);
-      this.q.tSetDeliveryError!.run(reason, timerId);
+      const itemRes = this.q.iDropPending!.run(itemId);
+      const timerRes = this.q.tSetDeliveryError!.run(reason, timerId);
+      changed = Number(itemRes.changes) > 0 || Number(timerRes.changes) > 0;
     });
+    if (changed) {
+      const timer = this.getTimer(timerId);
+      if (timer) this.emitTimerChange('expired', timer, now);
+    }
   }
 
   /**
@@ -1082,6 +1165,7 @@ export class ListenManager {
    * corresponding `listen_items` row `'dropped'`. Returns `true` iff this call recorded the failure.
    */
   recordTimerStartFailure(timerId: string, reason: string): boolean {
+    const now = this.now();
     let recorded = false;
     this.tx(() => {
       const res = this.q.tRecordStartFailure!.run(reason, timerId);
@@ -1090,6 +1174,10 @@ export class ListenManager {
         recorded = true;
       }
     });
+    if (recorded) {
+      const timer = this.getTimer(timerId);
+      if (timer) this.emitTimerChange('expired', timer, now);
+    }
     return recorded;
   }
 
@@ -1113,6 +1201,12 @@ export class ListenManager {
         }
       }
     });
+    for (const item of claimed) {
+      if (item.kind === 'timer' && item.timerId) {
+        const timer = this.getTimer(item.timerId);
+        if (timer) this.emitTimerFiredOnce(timer, now);
+      }
+    }
     return { items: claimed, remaining: this.pendingCount(target) };
   }
 
@@ -1235,6 +1329,8 @@ export class ListenManager {
           if (outcome === 'delivered') {
             // Conditional no-op when `decided` already committed; also closes Crash Point E duplicates.
             this.markTimerDelivered(item.id, timer.id, target, isSelf, false);
+            const latest = this.getTimer(timer.id);
+            if (latest) this.emitTimerFiredOnce(latest, latest.deliveredAt ?? this.now());
           } else if (typeof outcome === 'object' && 'settled' in outcome) {
             this.settleTimerDropped(item.id, timer.id, outcome.reason);
           } else if (typeof outcome === 'object' && 'paused' in outcome) {
@@ -1290,6 +1386,12 @@ export class ListenManager {
         if (outcome === 'delivered') {
           // Conditional no-op when `onDeliver` already marked items delivered atomically (`WHERE state = 'pending'`).
           this.markDelivered(batchIds, this.now(), false);
+          for (const item of batch) {
+            if (item.kind === 'timer' && item.timerId) {
+              const latest = this.getTimer(item.timerId);
+              if (latest) this.emitTimerFiredOnce(latest, latest.deliveredAt ?? this.now());
+            }
+          }
         } else if (outcome === 'paused_limit') {
           this.tripSelfWakeLimit(target, singleTimer?.id, singleTimerItem?.id);
         } else if (outcome === 'dead') {
@@ -1396,6 +1498,7 @@ export class ListenManager {
     let pausedCount = 0;
     let trippedAt = now;
     let newlyTripped = false;
+    const pausedIds = new Set<string>();
     this.tx(() => {
       const cur = toStreak(target, this.q.sGet!.get(target) as RawStreak | undefined);
       count = cur.count;
@@ -1407,19 +1510,39 @@ export class ListenManager {
         this.q.iDropPendingForPause!.run(pendingItemId);
       }
       if (triggerTimerId !== undefined) {
-        pausedCount += Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', triggerTimerId).changes);
+        const ch = Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', triggerTimerId).changes);
+        if (ch > 0) {
+          pausedCount += ch;
+          pausedIds.add(triggerTimerId);
+        }
       }
       // Pause ALL excess pending `'fired'` self-set timer items for `target` in the same transaction
       // so simultaneous pre-armed batches report an exact `pausedCount` in the single WN-9 notice.
       const pendingSelf = this.q.iPendingSelfTimers!.all(target, `session:${target}`) as { item_id: string; timer_id: string }[];
       for (const row of pendingSelf) {
         this.q.iDropPendingForPause!.run(row.item_id);
-        pausedCount += Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', row.timer_id).changes);
+        const ch = Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', row.timer_id).changes);
+        if (ch > 0) {
+          pausedCount += ch;
+          pausedIds.add(row.timer_id);
+        }
       }
-      pausedCount += Number(this.q.tPauseSelfByTarget!.run(now, 'self_wake_limit', target, `session:${target}`).changes);
+      const armedSelf = this.q.tArmedSelfByTarget!.all(target, `session:${target}`) as { id: string }[];
+      if (armedSelf.length > 0) {
+        const ch = Number(this.q.tPauseSelfByTarget!.run(now, 'self_wake_limit', target, `session:${target}`).changes);
+        pausedCount += ch;
+        if (ch > 0) {
+          for (const row of armedSelf) pausedIds.add(row.id);
+        }
+      }
       this.q.sUpsert!.run(target, cur.count, cur.lastWakeAt || now, trippedAt, 1);
     });
     if (this.started) this.scheduleNextTimer();
+    for (const id of pausedIds) {
+      this.emittedFiredTimers.delete(id);
+      const t = this.getTimer(id);
+      if (t) this.emitTimerChange('paused', t, now);
+    }
     if (newlyTripped) {
       try {
         this.o.onSelfWakeLimit?.(target, count, pausedCount, trippedAt);
@@ -1432,10 +1555,21 @@ export class ListenManager {
 
   pauseSelfTimersForTarget(target: string, reason: TimerPauseReason = 'self_wake_limit'): number {
     const now = this.now();
-    const res = this.q.tPauseSelfByTarget!.run(now, reason, target, `session:${target}`);
-    const changed = Number(res.changes);
-    if (changed > 0 && this.started) this.scheduleNextTimer();
-    return changed;
+    let pausedIds: string[] = [];
+    this.tx(() => {
+      const armedSelf = this.q.tArmedSelfByTarget!.all(target, `session:${target}`) as { id: string }[];
+      if (armedSelf.length > 0) {
+        const res = this.q.tPauseSelfByTarget!.run(now, reason, target, `session:${target}`);
+        if (Number(res.changes) > 0) pausedIds = armedSelf.map((r) => r.id);
+      }
+    });
+    if (pausedIds.length > 0 && this.started) this.scheduleNextTimer();
+    for (const id of pausedIds) {
+      this.emittedFiredTimers.delete(id);
+      const t = this.getTimer(id);
+      if (t) this.emitTimerChange('paused', t, now);
+    }
+    return pausedIds.length;
   }
 
   addTimer(o: {
@@ -1527,6 +1661,7 @@ export class ListenManager {
       timer.madeBy,
       timer.clientId ?? null,
     );
+    this.emitTimerChange('added', timer, now);
     if (fireAt <= now) {
       this.fireDueTimers();
     } else if (this.started) {
@@ -1552,7 +1687,9 @@ export class ListenManager {
     const now = this.now();
     this.q.tCancel!.run(now, id);
     if (this.started) this.scheduleNextTimer();
-    return this.getTimer(id);
+    const updated = this.getTimer(id);
+    if (updated) this.emitTimerChange('cancelled', updated, now);
+    return updated;
   }
 
   pauseTimer(id: string, reason: TimerPauseReason = 'owner'): ListenTimer | undefined {
@@ -1562,19 +1699,25 @@ export class ListenManager {
     const now = this.now();
     this.q.tPause!.run(now, reason, id);
     if (this.started) this.scheduleNextTimer();
-    return this.getTimer(id);
+    const updated = this.getTimer(id);
+    if (updated) this.emitTimerChange('paused', updated, now);
+    return updated;
   }
 
   resumeTimer(id: string, o: { resetStreak?: boolean } = {}): ListenTimer | undefined {
     const cur = this.getTimer(id);
     if (!cur) return undefined;
     if (cur.state !== 'paused') return cur;
+    const now = this.now();
     this.tx(() => {
       this.q.tResume!.run(id);
       if (o.resetStreak) {
         this.q.sReset!.run(cur.target);
       }
     });
+    this.emittedFiredTimers.delete(id);
+    const resumed = this.getTimer(id);
+    if (resumed) this.emitTimerChange('resumed', resumed, now);
     if (cur.fireAt <= this.now()) {
       this.fireDueTimers();
     } else if (this.started) {
@@ -1640,6 +1783,10 @@ export class ListenManager {
             this.o.onTimerFired?.(item, timer);
           } catch (err) {
             this.o.onError?.(err, `timerFired:${r.id}`);
+          }
+          const afterHook = this.getTimer(r.id);
+          if (afterHook && afterHook.deliveryError === undefined && !this.willDeliverTimerInPhase2(r.target)) {
+            this.emitTimerFiredOnce(afterHook, afterHook.firedAt ?? now);
           }
         }
         targets.add(r.target);
