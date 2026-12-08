@@ -34,16 +34,19 @@ import { RpcClient, spawnTransport, type Transport } from './rpc.js';
 import { CodexSession, type CodexOpenOptions, type SessionHost, type TurnSnapshot } from './session.js';
 import {
   assertPrivateSocket,
+  canConnect,
   connectUnix,
   defaultCodexSocket,
   defaultStateDir,
   ensureOwnServer,
   ensurePrivateDir,
+  pidAlive,
   readJson,
   removeFile,
   startDaemon,
   stopOwnServer,
   writeJson,
+  type OwnServerState,
 } from './unix.js';
 import { isApprovalMethod } from './approvals.js';
 import { checkCodexVersion, versionFromUserAgent } from './version.js';
@@ -648,6 +651,29 @@ export class CodexHarness implements HarnessAdapter {
       resolveMedia: options.resolveMedia ?? this.opts.resolveMedia,
       live: !!this.opts.live && options.live !== false,
     };
+    if (opts.adoptOnly) {
+      if (!this.adopts || !args.resume) {
+        throw Object.assign(new Error('adoptOnly requires unix transport and a resume threadId'), { code: 'adopt_unavailable' });
+      }
+      if (this.connector.turnsDir && !readJson<TurnSnapshot>(join(this.connector.turnsDir, `${args.resume}.json`))) {
+        throw Object.assign(new Error(`adoptOnly: no running codex turn snapshot for ${args.resume}`), { code: 'adopt_unavailable' });
+      }
+      if (!this.server && typeof this.opts.transport === 'object' && this.opts.transport.kind === 'unix') {
+        const t = this.opts.transport;
+        if (t.spawn === 'own') {
+          const stateDir = t.stateDir ?? defaultStateDir();
+          const rec = readJson<OwnServerState>(join(stateDir, 'server.json'));
+          if (!rec || !pidAlive(rec.pid) || !(await canConnect(rec.socket))) {
+            throw Object.assign(new Error('adoptOnly: codex own app-server is not running'), { code: 'adopt_unavailable' });
+          }
+        } else if (t.spawn === 'daemon') {
+          const sock = t.path ?? defaultCodexSocket(codexEnv(this.opts));
+          if (!(await canConnect(sock))) {
+            throw Object.assign(new Error('adoptOnly: codex daemon app-server is not running'), { code: 'adopt_unavailable' });
+          }
+        }
+      }
+    }
     this.opening++;
     try {
       return await this.openOn(await this.connect(), args, opts);
@@ -729,6 +755,10 @@ export class CodexHarness implements HarnessAdapter {
       throw e;
     }
     const adopt = args.resume ? server.loadTurn(res.thread.id) : undefined;
+    if (opts.adoptOnly && !adopt) {
+      this.stop(server);
+      throw Object.assign(new Error(`adoptOnly: no running codex turn snapshot for ${res.thread.id}`), { code: 'adopt_unavailable' });
+    }
     const threadCreatedSec = typeof res.thread.createdAt === 'number' && Number.isFinite(res.thread.createdAt) ? res.thread.createdAt : undefined;
     const threadCliVersion = typeof res.thread.cliVersion === 'string' && res.thread.cliVersion ? res.thread.cliVersion : undefined;
     const started = {
@@ -755,7 +785,17 @@ export class CodexHarness implements HarnessAdapter {
       this.warnings.noticed.add(server.version);
       session.notice(server.warning);
     }
-    if (adopt) await session.afterResume(res.thread.status);
+    if (adopt) {
+      const adoptedOk = await session.afterResume(res.thread.status);
+      // Allow any pending server requests replayed around thread/resume + thread/turns/list to enter session.events.
+      await new Promise<void>((r) => setImmediate(r));
+      if (opts.adoptOnly && !adoptedOk) {
+        session.detachFromServer();
+        server.detach(session);
+        this.stop(server);
+        throw Object.assign(new Error(`adoptOnly: codex turn for ${res.thread.id} is no longer live`), { code: 'adopt_unavailable' });
+      }
+    }
     return session;
   }
 

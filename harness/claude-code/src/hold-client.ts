@@ -1,12 +1,11 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import net, { type Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { PassThrough, Writable, type Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import {
   HOLD_PROTOCOL_VERSION,
@@ -36,8 +35,22 @@ export function defaultHoldSocketPath(stateDir: string): string {
   return join(stateDir, 'hold.sock');
 }
 
+function assertNotSymlinkDir(dir: string): void {
+  try {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`aio-hold directory ${dir} must be a real directory, not a symlink`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+}
+
 export function ensurePrivateHoldDir(dir: string): void {
+  assertNotSymlinkDir(dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlinkDir(dir);
   chmodSync(dir, 0o700);
 }
 
@@ -48,7 +61,10 @@ export function assertPrivateHoldSocket(socketPath: string): void {
     [socketPath, 'socket'],
     [dirname(socketPath), 'socket directory'],
   ] as const) {
-    const st = statSync(p);
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) {
+      throw new Error(`aio-hold ${what} ${p} must not be a symlink`);
+    }
     if (uid !== undefined && st.uid !== uid) {
       throw new Error(`aio-hold ${what} ${p} is owned by uid ${st.uid}, not ${uid}`);
     }
@@ -234,6 +250,34 @@ export class HoldConnection {
     }
   }
 
+  /** Gracefully end the socket and await write flush, bounded to `timeoutMs`. */
+  async endAsync(timeoutMs = 250): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.rejectAllPending(new Error('aio-hold connection closed'));
+    await new Promise<void>((resolveEnd) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!this.socket.destroyed) this.socket.destroy();
+        resolveEnd();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      try {
+        if (this.socket.destroyed) {
+          done();
+          return;
+        }
+        this.socket.end(() => done());
+      } catch {
+        done();
+      }
+    });
+  }
+
   destroy(): void {
     if (this.closed) return;
     this.closed = true;
@@ -301,22 +345,73 @@ export class HoldConnection {
 
 const daemonRecordFile = (stateDir: string) => join(stateDir, 'hold.json');
 
-function resolveHoldDaemonCommand(daemonArgs: string[]): { command: string; args: string[] } {
-  const here = fileURLToPath(import.meta.url);
-  if (here.endsWith('.ts')) {
-    const tsEntry = fileURLToPath(new URL('./hold-daemon.ts', import.meta.url));
-    const sourceLoader = join(dirname(here), '..', '..', '..', 'scripts', 'source-loader.mjs');
-    if (existsSync(sourceLoader)) {
+function candidateRoots(): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addAncestors = (start: string, depth: number) => {
+    let cur = start;
+    for (let i = 0; i <= depth; i++) {
+      if (!seen.has(cur)) {
+        seen.add(cur);
+        roots.push(cur);
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  };
+  const entry = process.argv[1];
+  if (entry) {
+    try {
+      if (statSync(entry).isFile()) addAncestors(dirname(realpathSync(entry)), 6);
+    } catch {
+      // Ignore non-file entry paths (e.g. compiled single-file binaries).
+    }
+  }
+  addAncestors(resolve(process.cwd()), 4);
+  return roots;
+}
+
+export function resolveHoldDaemonCommand(
+  daemonArgs: string[],
+  daemonCommand?: { command: string; args: string[] },
+): { command: string; args: string[] } {
+  if (daemonCommand) {
+    return {
+      command: daemonCommand.command,
+      args: [...daemonCommand.args, ...daemonArgs],
+    };
+  }
+  for (const dir of candidateRoots()) {
+    const monorepoTs = join(dir, 'harness', 'claude-code', 'src', 'hold-daemon.ts');
+    const monorepoLoader = join(dir, 'scripts', 'source-loader.mjs');
+    if (existsSync(monorepoTs) && existsSync(monorepoLoader)) {
       return {
         command: process.execPath,
-        args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', sourceLoader, tsEntry, ...daemonArgs],
+        args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', monorepoLoader, monorepoTs, ...daemonArgs],
       };
     }
-    const distEntry = join(dirname(here), '..', 'dist', 'hold-daemon.js');
-    return { command: process.execPath, args: [distEntry, ...daemonArgs] };
+    const pkgTs = join(dir, 'src', 'hold-daemon.ts');
+    const pkgLoader = join(dir, '..', '..', 'scripts', 'source-loader.mjs');
+    if (existsSync(pkgTs) && existsSync(pkgLoader)) {
+      return {
+        command: process.execPath,
+        args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', pkgLoader, pkgTs, ...daemonArgs],
+      };
+    }
   }
-  const jsEntry = fileURLToPath(new URL('./hold-daemon.js', import.meta.url));
-  return { command: process.execPath, args: [jsEntry, ...daemonArgs] };
+  for (const dir of candidateRoots()) {
+    for (const jsEntry of [
+      join(dir, 'dist', 'hold-daemon.js'),
+      join(dir, 'harness', 'claude-code', 'dist', 'hold-daemon.js'),
+      join(dir, 'node_modules', '@agents-io', 'harness-claude-code', 'dist', 'hold-daemon.js'),
+    ]) {
+      if (existsSync(jsEntry)) {
+        return { command: process.execPath, args: [jsEntry, ...daemonArgs] };
+      }
+    }
+  }
+  throw new Error('cannot resolve aio-hold daemon command (provide HoldOptions.daemonCommand)');
 }
 
 async function probeHoldDaemonPid(socketPath: string): Promise<number | undefined> {
@@ -356,7 +451,7 @@ export async function ensureOwnHoldDaemon(opts: HoldOptions & { startTimeoutMs?:
   if (opts.ringMaxLines !== undefined) daemonArgs.push('--ring-max-lines', String(opts.ringMaxLines));
   if (opts.exitGraceMs !== undefined) daemonArgs.push('--exit-grace-ms', String(opts.exitGraceMs));
 
-  const { command, args } = resolveHoldDaemonCommand(daemonArgs);
+  const { command, args } = resolveHoldDaemonCommand(daemonArgs, opts.daemonCommand);
   const child = spawn(command, args, {
     detached: true,
     stdio: 'ignore',
@@ -723,6 +818,10 @@ export class HoldProcessClient extends EventEmitter implements SpawnedProcess {
     return this._committedSeq;
   }
 
+  get remoteAlive(): boolean {
+    return this._remoteAlive;
+  }
+
   get detached(): boolean {
     return this._detached;
   }
@@ -752,13 +851,23 @@ export class HoldProcessClient extends EventEmitter implements SpawnedProcess {
     return true;
   }
 
-  /**
-   * Invariant 1: cleanly detach from `aio-hold` without disturbing the held CLI process.
-   * Sends `{ t: 'detach', holdId, epoch }`, closes the socket, flips into detached mode
-   * (`killed === true`, `stdin.write`/`stdin.end`/`kill`/`signal` are all no-ops), and ends local stdout.
-   */
-  detach(): void {
-    if (this._detached) return;
+  /** Send `kill` and await `kill.ok` from `aio-hold` (bounded to `timeoutMs`). */
+  async killAsync(signal: NodeJS.Signals = 'SIGTERM', timeoutMs = 500): Promise<boolean> {
+    if (this._detached) return true;
+    this._killed = true;
+    this._pendingKillSignal = signal;
+    if (!this._remoteAlive) return false;
+    if (this._spawnReady && this._epoch > 0) {
+      await Promise.race([
+        this.conn.request({ t: 'kill', holdId: this.holdId, epoch: this._epoch, signal }, timeoutMs).catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, timeoutMs).unref?.()),
+      ]);
+    }
+    return true;
+  }
+
+  private flipDetachedSync(killed: boolean): void {
+    if (killed) this._killed = true;
     this._detached = true;
     this.abortCleanup?.();
     this.abortCleanup = undefined;
@@ -767,15 +876,43 @@ export class HoldProcessClient extends EventEmitter implements SpawnedProcess {
     this.unsubClose?.();
     this.unsubClose = undefined;
     this.pendingStdin.length = 0;
-
-    if (this._spawnReady && this._epoch > 0) {
-      this.conn.sendRaw({ t: 'detach', holdId: this.holdId, epoch: this._epoch });
-    }
-    this.conn.end();
     // End local stdout so SDK `ProcessTransport.readMessages()` exits immediately without waiting.
     if (!this.outStream.writableEnded) {
       this.outStream.end();
     }
+  }
+
+  /**
+   * Invariant 1: cleanly detach from `aio-hold` without disturbing the held CLI process.
+   * Sends `{ t: 'detach', holdId, epoch }`, closes the socket, flips into detached mode
+   * (`killed === true`, `stdin.write`/`stdin.end`/`kill`/`signal` are all no-ops), and ends local stdout.
+   */
+  detach(): void {
+    if (this._detached) return;
+    const canSend = this._spawnReady && this._epoch > 0;
+    this.flipDetachedSync(false);
+    if (canSend) {
+      this.conn.sendRaw({ t: 'detach', holdId: this.holdId, epoch: this._epoch });
+    }
+    this.conn.end();
+  }
+
+  /**
+   * Detach and await `{ t: 'detach' }` acknowledgment / socket flush (bounded to `timeoutMs`)
+   * so an immediate `process.exit(0)` after handover never drops the detach frame.
+   */
+  async detachAsync(timeoutMs = 500): Promise<void> {
+    if (this._detached) return;
+    const canSend = this._spawnReady && this._epoch > 0;
+    const epoch = this._epoch;
+    this.flipDetachedSync(false);
+    if (canSend) {
+      await Promise.race([
+        this.conn.request({ t: 'detach', holdId: this.holdId, epoch }, timeoutMs).catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, timeoutMs).unref?.()),
+      ]);
+    }
+    await this.conn.endAsync(Math.min(250, timeoutMs));
   }
 
   /**
@@ -784,22 +921,30 @@ export class HoldProcessClient extends EventEmitter implements SpawnedProcess {
    */
   killAndDetach(signal: NodeJS.Signals = 'SIGTERM'): void {
     if (this._detached) return;
-    if (this._remoteAlive && this._spawnReady && this._epoch > 0) {
-      this.conn.sendRaw({ t: 'kill', holdId: this.holdId, epoch: this._epoch, signal });
+    const canSend = this._remoteAlive && this._spawnReady && this._epoch > 0;
+    const epoch = this._epoch;
+    this.flipDetachedSync(true);
+    if (canSend) {
+      this.conn.sendRaw({ t: 'kill', holdId: this.holdId, epoch, signal });
     }
-    this._killed = true;
-    this._detached = true;
-    this.abortCleanup?.();
-    this.abortCleanup = undefined;
-    this.unsubPush?.();
-    this.unsubPush = undefined;
-    this.unsubClose?.();
-    this.unsubClose = undefined;
-    this.pendingStdin.length = 0;
     this.conn.end();
-    if (!this.outStream.writableEnded) {
-      this.outStream.end();
+  }
+
+  /**
+   * Terminate an idle held worker and await `{ t: 'kill' }` acknowledgment / socket flush (bounded to `timeoutMs`).
+   */
+  async killAndDetachAsync(signal: NodeJS.Signals = 'SIGTERM', timeoutMs = 500): Promise<void> {
+    if (this._detached) return;
+    const canSend = this._remoteAlive && this._spawnReady && this._epoch > 0;
+    const epoch = this._epoch;
+    this.flipDetachedSync(true);
+    if (canSend) {
+      await Promise.race([
+        this.conn.request({ t: 'kill', holdId: this.holdId, epoch, signal }, timeoutMs).catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, timeoutMs).unref?.()),
+      ]);
     }
+    await this.conn.endAsync(Math.min(250, timeoutMs));
   }
 
   private trackReceivedLine(seq: number, data: string): void {

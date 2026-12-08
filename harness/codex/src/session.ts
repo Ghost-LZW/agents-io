@@ -97,6 +97,11 @@ export interface CodexOpenOptions {
    * (default; the host checks destinations itself), `auto`, `prompt`, `writes`, or null to leave Codex's default.
    */
   mcpApprovalMode?: 'auto' | 'prompt' | 'writes' | 'approve' | null;
+  /**
+   * Internal: when true, `open()` only adopts a running turn on an already-running Unix
+   * `app-server` and fails fast instead of spawning a new server or non-adopted session.
+   */
+  adoptOnly?: boolean;
 }
 
 interface Turn {
@@ -444,26 +449,28 @@ export class CodexSession implements HarnessSession {
     }, 2000).unref();
   }
 
-  /** Called once the thread is (re)joined. Settles an adopted or gapped turn if Codex no longer runs it. */
-  async afterResume(status: ThreadStatus): Promise<void> {
+  /** Called once the thread is (re)joined. Settles an adopted or gapped turn if Codex no longer runs it. Returns false if the turn was lost. */
+  async afterResume(status: ThreadStatus): Promise<boolean> {
     const t = this.active;
-    if (!t || t.done || !t.codexTurnId) return;
+    if (!t || t.done || !t.codexTurnId) return false;
     this.emit({ t: 'notice', code: 'continuity', message: `reattached to codex turn ${t.codexTurnId}; events during the gap were not replayed` }, { turnId: t.turnId, level: 'detail' });
     const list = await this.host.rpc
       .request<ThreadTurnsListResponse>('thread/turns/list', { threadId: this.threadId, limit: 20, sortDirection: 'desc' } satisfies ThreadTurnsListParams)
       .catch(() => undefined);
-    if (t.done) return;
+    if (t.done) return true;
     const turn = list?.data.find((x) => x.id === t.codexTurnId);
-    if (turn && turn.status === 'inProgress') return;
+    if (turn && turn.status === 'inProgress') return true;
     if (!turn) {
       // Active with a turn we cannot see: keep ours unless Codex shows another one running.
-      if (status.type === 'active' && !list?.data.some((x) => x.status === 'inProgress')) return;
-      return this.finishTurn(t, 'ambiguous', { code: 'turn_lost', retryable: false, message: 'codex no longer knows this turn' });
+      if (status.type === 'active' && !list?.data.some((x) => x.status === 'inProgress')) return true;
+      this.finishTurn(t, 'ambiguous', { code: 'turn_lost', retryable: false, message: 'codex no longer knows this turn' });
+      return false;
     }
     let st = turnStatus(turn.status);
     if (st === 'completed' && turn.error) st = 'failed';
     for (const item of turn.items) if (item.type === 'agentMessage' && item.phase !== 'commentary') t.lastAnswer = { itemId: item.id, text: item.text };
     this.finishTurn(t, st, turn.error && st !== 'completed' ? turnError(turn.error) : undefined);
+    return true;
   }
 
   /** The app-server went away. Whatever was running has an unknown outcome. */

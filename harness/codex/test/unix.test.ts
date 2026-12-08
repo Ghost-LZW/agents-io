@@ -216,4 +216,40 @@ describe('launch settings (named instances)', () => {
     await expect(new CodexHarness({ ...opts, config: { model: 'other' } }).probe()).rejects.toThrow(/started with other settings/);
     await expect(new CodexHarness({ ...opts, codexHome: join(dir, 'home2') }).probe()).rejects.toThrow(/started with other settings/);
   }, 20_000);
+
+  it('adoptOnly fails fast on unix transport without spawning when server or turn snapshot is absent #RS-2', async () => {
+    const dir = privDir();
+    const sock = join(dir, 'missing.sock');
+    const hDaemon = new CodexHarness({ transport: { kind: 'unix', spawn: 'daemon', path: sock, stateDir: dir } });
+    cleanups.push(() => hDaemon.dispose());
+    await expect(
+      hDaemon.open({
+        sessionKey: 's:adopt-miss',
+        generation: 1,
+        cwd: dir,
+        resume: 'thr-missing',
+        run,
+        options: { adoptOnly: true },
+      }),
+    ).rejects.toMatchObject({ code: 'adopt_unavailable' });
+
+    const marker = join(dir, 'own-spawned.txt');
+    const hOwn = new CodexHarness({
+      bin: process.execPath,
+      env: { SPAWN_MARKER: marker },
+      transport: { kind: 'unix', spawn: 'own', stateDir: join(dir, 'own-state') },
+    });
+    cleanups.push(() => hOwn.dispose());
+    await expect(
+      hOwn.open({
+        sessionKey: 's:adopt-miss-own',
+        generation: 1,
+        cwd: dir,
+        resume: 'thr-missing',
+        run,
+        options: { adoptOnly: true },
+      }),
+    ).rejects.toMatchObject({ code: 'adopt_unavailable' });
+    expect(existsSync(marker)).toBe(false);
+  });
 });

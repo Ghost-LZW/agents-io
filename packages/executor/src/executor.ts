@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
+import { basename } from 'node:path';
 import { ensurePrivateDir, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { loadConfig } from './config.js';
@@ -12,7 +13,7 @@ import type { Observer } from './observe/observer.js';
 import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
-import { journalDir, reachSocketPath, tokenPath } from './paths.js';
+import { journalDir, reachSocketPath, selfCommand, tokenPath } from './paths.js';
 import { ReachServer } from './reach-server.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
@@ -61,14 +62,7 @@ export interface RunOptions {
   };
 }
 
-/** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
-export function selfCommand(p: { execPath: string; execArgv: readonly string[]; argv: readonly string[] } = process): string[] {
-  const script = p.argv[1];
-  try {
-    if (script && statSync(script).isFile()) return [p.execPath, ...p.execArgv, script];
-  } catch {}
-  return [p.execPath];
-}
+export { selfCommand };
 
 export interface RunningExecutor {
   runtimes: Map<string, HostRuntime>;
@@ -80,17 +74,19 @@ export interface RunningExecutor {
     socketPath: string;
     status: () => HostSlotsStatus | undefined;
   };
-  stop(): Promise<void>;
+  stop(opts?: { handover?: boolean }): Promise<void>;
 }
 
 export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   ensurePrivateDir(o.stateDir, 'state directory');
   const release = acquireLock(o.stateDir);
-  // Session files (a resolved model's settings overlays, PL-2): only while their session is open; what a previous process left is removed now, under the lock.
+  // Session files (a resolved model's settings overlays, PL-2): ensure 0700 dir now, then defer cleanup
+  // until after `adoptHeldSessions()` and `reopenObserved()` so adopted held CLIs and live panes keep theirs.
   const sessionFiles = sessionFilesDir(o.stateDir);
   try {
-    const n = resetSessionFiles(sessionFiles);
-    if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
+    mkdirSync(sessionFiles, { recursive: true, mode: 0o700 });
+    if (!lstatSync(sessionFiles).isDirectory()) throw new Error(`${sessionFiles} is not a directory`);
+    chmodSync(sessionFiles, 0o700);
   } catch (e) {
     release();
     throw e;
@@ -103,7 +99,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const reach = reachSocketPath(o.stateDir);
   const reachServer = new ReachServer(reach.path, dialers, o.log);
   try {
-    const config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir });
+    const config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
     for (const w of config.warnings ?? []) o.log('warn', w);
     // The sessions agents-io drives here itself are never listed as terminal agents (§3.5).
     const driven = function* () {
@@ -195,7 +191,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       const token = () => readToken(o.stateDir, hostId);
       const journal = Journal.open(journalDir(o.stateDir, hostId));
       const runtime = new HostRuntime({ hostId, journal, config, log: o.log, stateDir: o.stateDir, reachSocket: reach.path, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
-      runtime.settleOrphans();
+      const adoptedBids = await runtime.adoptHeldSessions();
+      runtime.settleOrphans(adoptedBids);
       // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
       runtime.resumeCloses();
       const dialer = new Dialer({ url, token, runtime, log: o.log, onRevoked: () => runtime.revokeAllTokens(), ...(o.timers ? { timers: o.timers } : {}) });
@@ -203,9 +200,11 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       dialers.set(hostId, dialer);
     }
     if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
-    await reachServer.start();
   } catch (e) {
-    for (const r of runtimes.values()) r.journal.close();
+    for (const r of runtimes.values()) {
+      await r.stop({ handover: true }).catch(() => undefined);
+      r.journal.close();
+    }
     await reachServer.stop();
     reach.cleanup();
     await launcher.stop();
@@ -220,6 +219,34 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor; and
   // pane sessions whose terminal UI outlived the previous process are followed again (session-placement §5.6 step 1c).
   for (const r of runtimes.values()) await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
+  // Deferred `session-files/` cleanup: preserve overlays of adopted held sessions and live panes.
+  const kept = new Set<string>();
+  for (const r of runtimes.values()) {
+    for (const file of r.keptSessionFiles()) {
+      kept.add(file);
+      kept.add(basename(file));
+    }
+  }
+  try {
+    const n = resetSessionFiles(sessionFiles, kept);
+    if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
+  } catch (e) {
+    o.log('warn', `cleaning session files: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  try {
+    await reachServer.start();
+  } catch (e) {
+    for (const r of runtimes.values()) {
+      await r.stop({ handover: true }).catch(() => undefined);
+      r.journal.close();
+    }
+    await reachServer.stop();
+    reach.cleanup();
+    await launcher.stop();
+    sock.cleanup();
+    release();
+    throw e;
+  }
   for (const d of dialers.values()) d.start();
   let stopping: Promise<void> | undefined;
   return {
@@ -228,13 +255,13 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     ...(observer ? { observer } : {}),
     reachSocket: reach.path,
     ...(o.keeper ? { keeper: o.keeper } : {}),
-    stop: () =>
+    stop: (opts?: { handover?: boolean }) =>
       (stopping ??= (async () => {
         observer?.stop();
+        await Promise.all([...dialers.values()].map((d) => d.stop()));
+        await Promise.all([...runtimes.values()].map((r) => r.stop(opts)));
         await reachServer.stop();
         reach.cleanup();
-        await Promise.all([...dialers.values()].map((d) => d.stop()));
-        await Promise.all([...runtimes.values()].map((r) => r.stop()));
         for (const r of runtimes.values()) r.journal.close();
         await launcher.stop();
         sock.cleanup();

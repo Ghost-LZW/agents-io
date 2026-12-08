@@ -18,7 +18,7 @@ import {
   type HarnessModule,
   type HarnessResolveContext,
 } from '@agents-io/protocol';
-import { defaultStateDir, expandHome } from './paths.js';
+import { defaultStateDir, expandHome, holdSocketPath, selfCommand } from './paths.js';
 
 /*
  * The executor config (docs/design/host-executor §4.7): what runs on this machine. The host only
@@ -298,7 +298,11 @@ export function readConfigFile(path: string): ExecutorConfigFile {
 }
 
 /** Read the config and resolve every instance (kinds load here). `env` is the executor's own environment. */
-export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env, o: { sessionFiles?: string; stateDir?: string } = {}): Promise<ExecutorConfig> {
+export async function loadConfig(
+  path: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  o: { sessionFiles?: string; stateDir?: string; self?: string[] } = {},
+): Promise<ExecutorConfig> {
   const file = readConfigFile(path);
   const base = dirname(path);
   const fromConfig = (p: string) => {
@@ -313,7 +317,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
       warnings.push(`harnesses.${name}: names starting "${OBSERVE_PREFIX}" are this executor's observe instances; this one is skipped`);
       continue;
     }
-    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles, fallbackSecretsDir));
+    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles, fallbackSecretsDir, o.stateDir, o.self));
   }
   const observe = observeSettings(file, env, fromConfig);
   const pane = paneSettings(file, fromConfig);
@@ -474,6 +478,21 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
   };
 }
 
+function resolvedSelf(explicit?: string[]): string[] | undefined {
+  if (explicit && explicit.length > 0) return explicit;
+  const script = process.argv[1];
+  if (!script) return selfCommand();
+  try {
+    if (!statSync(script).isFile()) return selfCommand();
+  } catch {
+    return selfCommand();
+  }
+  if (/(?:^|[\\/])(?:main\.(?:[mc]?js|tsx?)|aio-exec(?:\.(?:[mc]?js|tsx?))?|aio)$/.test(script)) {
+    return selfCommand();
+  }
+  return undefined;
+}
+
 async function resolveInstance(
   name: string,
   entry: Record<string, unknown>,
@@ -482,6 +501,8 @@ async function resolveInstance(
   path: (p: string) => string,
   sessionFiles?: string,
   fallbackSecretsDir?: string,
+  stateDir?: string,
+  self?: string[],
 ): Promise<Instance> {
   const where = `harnesses.${name}`;
   const fail = (msg: string): never => {
@@ -555,6 +576,35 @@ async function resolveInstance(
     fail,
   };
   const resolved = module.resolve ? module.resolve(own, ctx) : { launch: own };
+  // Default `hold` on for driven headless `claude-code` instances on executors when not explicitly disabled.
+  if (common.use === 'claude-code' && common.mode !== 'pane' && stateDir && resolved.launch && typeof resolved.launch === 'object') {
+    const launchObj = resolved.launch as {
+      hold?: {
+        enabled?: boolean;
+        spawn?: 'own' | 'daemon' | 'none';
+        stateDir?: string;
+        socketPath?: string;
+        daemonCommand?: { command: string; args: string[] };
+      };
+    };
+    const configured = launchObj.hold;
+    if (configured?.enabled !== false && configured?.spawn !== 'none') {
+      const cmdSelf = resolvedSelf(self);
+      const daemonCommand =
+        configured?.daemonCommand ??
+        (cmdSelf ? { command: cmdSelf[0]!, args: [...cmdSelf.slice(1), 'hold-daemon'] } : undefined);
+      const holdState = configured?.stateDir ?? join(stateDir, 'claude-hold');
+      const holdSocket = configured?.socketPath ?? holdSocketPath(stateDir, holdState);
+      launchObj.hold = {
+        ...configured,
+        enabled: true,
+        spawn: configured?.spawn ?? 'own',
+        stateDir: holdState,
+        socketPath: holdSocket,
+        ...(daemonCommand ? { daemonCommand } : {}),
+      };
+    }
+  }
   const unavailable = resolved.unavailable ?? (missing.length ? `missing: ${missing.join(', ')}` : undefined);
   const profiles = common.profiles ?? {};
   let adapter: HarnessAdapter | undefined;

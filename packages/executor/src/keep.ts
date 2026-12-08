@@ -221,6 +221,7 @@ export async function runCheckCommand(opts: {
     info = getExecutorBuildInfo(env);
     const cfg = await loadConfig(opts.configPath, env, {
       sessionFiles: sessionFilesDir(opts.stateDir),
+      stateDir: opts.stateDir,
     });
 
     if (opts.json) {

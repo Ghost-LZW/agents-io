@@ -105,6 +105,11 @@ export class HarnessServer {
     return this.isDetached;
   }
 
+  /** Internal: return the live `HarnessSession` for `key` if open (never exposed on the wire). */
+  sessionOf(key: string): HarnessSession | undefined {
+    return this.sessions.get(key)?.session;
+  }
+
   /** Answer a request; rejects with the adapter's error (its `code` and `retryable` when it has them). */
   async dispatch(f: HarnessServerRequest): Promise<unknown> {
     if (f.type === 'probe') {
@@ -125,6 +130,10 @@ export class HarnessServer {
       return hello;
     }
     if (!this.adapter) throw Object.assign(new Error('probe must come first'), { code: 'no_probe', retryable: true });
+    if (this.isDetached) {
+      if (f.type === 'detach') return undefined;
+      throw Object.assign(new Error('harness server is detached'), { code: 'detached' });
+    }
     const a = await this.adapter;
     switch (f.type) {
       case 'open': {
@@ -190,6 +199,12 @@ export class HarnessServer {
     }
   }
 
+  /** Close all active sessions cleanly before adapter teardown/disposal. */
+  async closeAllSessions(): Promise<void> {
+    if (this.isDetached || !this.adapter) return;
+    await Promise.all([...this.sessions.values()].map((s) => ((s.closing = true), s.session.close('shutdown').catch(() => undefined))));
+  }
+
   /**
    * The connection ended. Detached: what it runs carries on for the next host. Otherwise it stops:
    * every open session is closed (`shutdown`, no `closed` sent) and the adapter disposed.
@@ -199,6 +214,13 @@ export class HarnessServer {
     const a = await this.adapter.catch(() => undefined);
     await Promise.all([...this.sessions.values()].map((s) => ((s.closing = true), s.session.close('shutdown').catch(() => undefined))));
     if (a && typeof a.dispose === 'function') await a.dispose().catch(() => undefined);
+  }
+
+  /** Stop an instance-owned external server if the adapter exposes `shutdownOwnServer` (executor shutdown). */
+  async shutdownOwn(): Promise<void> {
+    if (this.isDetached || !this.adapter) return;
+    const a = (await this.adapter.catch(() => undefined)) as { shutdownOwnServer?: () => Promise<unknown> } | undefined;
+    if (a && typeof a.shutdownOwnServer === 'function') await a.shutdownOwnServer().catch(() => undefined);
   }
 
   private readonly log = (level: HarnessServerLogLevel, msg: string, data?: unknown): void => this.sink.log(level, msg, data);

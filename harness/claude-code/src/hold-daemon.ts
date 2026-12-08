@@ -1,8 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs';
 import net, { type Server, type Socket } from 'node:net';
-import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname } from 'node:path';
 import {
   DEFAULT_HOLD_EXIT_GRACE_MS,
   DEFAULT_HOLD_RING_MAX_BYTES,
@@ -48,6 +47,9 @@ interface HeldWorker {
   killTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
+/** CLI subcommand name registered on `claudeCodeHarnessModule.cli` and `aio-exec`. */
+export const HOLD_DAEMON_COMMAND = 'hold-daemon';
+
 export interface HoldDaemonOptions {
   socketPath: string;
   ringMaxBytes?: number;
@@ -85,7 +87,9 @@ export class HoldDaemon {
   async start(): Promise<void> {
     if (this.server) return;
     const dir = dirname(this.socketPath);
+    assertRealPrivateDir(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    assertRealPrivateDir(dir);
     chmodSync(dir, 0o700);
 
     // If a stale socket file exists and nothing is accepting connections on it, remove it.
@@ -188,6 +192,14 @@ export class HoldDaemon {
       unlinkSync(this.socketPath);
     } catch {
       // already gone
+    }
+    const sockDir = dirname(this.socketPath);
+    if (/^aio-h-\d+-[0-9a-f]{12}$/.test(basename(sockDir))) {
+      try {
+        rmdirSync(sockDir);
+      } catch {
+        // Leave dir if non-empty or already gone.
+      }
     }
   }
 
@@ -601,7 +613,19 @@ function probeSocket(socketPath: string): Promise<boolean> {
 
 // ---- Standalone CLI entrypoint (`spawn: 'own'` or external supervisor) --------
 
-function parseCliArgs(argv: string[]): HoldDaemonOptions {
+function assertRealPrivateDir(dir: string): void {
+  try {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`aio-hold directory ${dir} must be a real directory, not a symlink`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function parseCliArgs(argv: readonly string[]): HoldDaemonOptions {
   let socketPath = '';
   let ringMaxBytes: number | undefined;
   let ringMaxLines: number | undefined;
@@ -636,26 +660,40 @@ function parseCliArgs(argv: string[]): HoldDaemonOptions {
   };
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
+/** Run the `aio-hold` Unix-socket daemon CLI until `SIGTERM`/`SIGINT` stops it. */
+export async function runHoldDaemonCli(argv: readonly string[]): Promise<number> {
+  let opts: HoldDaemonOptions;
   try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
+    opts = parseCliArgs(argv);
+  } catch (err: unknown) {
+    process.stderr.write(`aio-hold failed to start: ${(err as Error).message}\n`);
+    return 2;
   }
+  const daemon = new HoldDaemon(opts);
+  try {
+    await daemon.start();
+  } catch (err: unknown) {
+    process.stderr.write(`aio-hold failed to start: ${(err as Error).message}\n`);
+    return 1;
+  }
+  await new Promise<void>((resolve) => {
+    let stopping = false;
+    const shutdown = () => {
+      if (stopping) return;
+      stopping = true;
+      void daemon.stop({ killWorkers: true }).finally(resolve);
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+  });
+  return 0;
 }
 
-if (isMainModule()) {
-  const opts = parseCliArgs(process.argv.slice(2));
-  const daemon = new HoldDaemon(opts);
-  const shutdown = () => {
-    void daemon.stop({ killWorkers: true }).finally(() => process.exit(0));
-  };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
-  void daemon.start().catch((err: unknown) => {
-    process.stderr.write(`aio-hold failed to start: ${(err as Error).message}\n`);
-    process.exit(1);
-  });
+const directEntry = process.argv[1];
+const isDirectMain =
+  (import.meta as { main?: boolean }).main ??
+  (typeof directEntry === 'string' && /(?:^|[\\/])hold-daemon\.(?:[mc]?js|tsx?)$/.test(directEntry));
+
+if (isDirectMain) {
+  void runHoldDaemonCli(process.argv.slice(2)).then((code) => process.exit(code));
 }

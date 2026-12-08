@@ -60,6 +60,10 @@ const PROBATION_COMMANDS = new Set(['keep', 'update']);
 const NO_EXTRA_POSITIONAL_COMMANDS = new Set(['version', 'check', 'keep', 'rollback', 'keeper-reload', 'observe', 'status', 'run']);
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
+  if (argv[0] === 'hold-daemon') {
+    const { runHoldDaemonCli } = await import('@agents-io/harness-claude-code');
+    return runHoldDaemonCli(argv.slice(1));
+  }
   const USAGE = usage(prog);
   let parsed;
   try {
@@ -568,6 +572,7 @@ export function shadowedAio(path: string | undefined, self: string): string | un
 export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
   if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
   if (argv[0] === 'secret') return main(argv, env, 'aio');
+  if (argv[0] === 'hold-daemon') return main(argv, env, 'aio');
   if (argv[0] && REACH_CLI_COMMANDS.has(argv[0])) return runReachCli(argv, env);
   const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);
   const write = help ? (o.out ?? ((s) => void process.stdout.write(s))) : (o.err ?? ((s) => void process.stderr.write(s)));

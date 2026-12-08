@@ -267,7 +267,7 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
   });
 
   const performDrain = async (
-    _reason: KeeperDrainReason,
+    reason: KeeperDrainReason,
     _outboxDrainMs: number | undefined,
     sendReleased: boolean,
   ): Promise<void> => {
@@ -278,9 +278,10 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
       const t0 = Date.now();
       let clean = true;
       const timedOut: string[] = [];
+      const handover = reason === 'handover' || reason === 'rollback';
       if (exec) {
         try {
-          await exec.stop();
+          await exec.stop({ handover });
         } catch (err) {
           clean = false;
           timedOut.push(`executor:${(err as Error).message}`);
@@ -590,6 +591,7 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
     try {
       const prewarmConfig = await loadConfig(opts.configPath, env, {
         sessionFiles: sessionFilesDir(opts.stateDir),
+        stateDir: opts.stateDir,
       });
       await sendIpc({
         t: 'prewarmed',

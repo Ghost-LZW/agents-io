@@ -258,6 +258,7 @@ export class HostRuntime {
   private replayWaiters: Array<{ bid: string; done: () => void }> = [];
   private readonly outQ: ExecExecutorFrame[] = [];
   private flushScheduled = false;
+  private draining = false;
   private stopped = false;
   /**
    * The last host's `welcome.features` (kept while the link is down): pane sessions declare cards and
@@ -1489,19 +1490,189 @@ export class HostRuntime {
   }
 
   /**
+   * Reattach to held sessions that outlived a previous executor slot (`adopts === true`) BEFORE
+   * `settleOrphans()` and BEFORE dialing, preserving `(bid, esid)` and open requests.
+   */
+  async adoptHeldSessions(): Promise<Set<string>> {
+    const adoptedBids = new Set<string>();
+    for (const b of [...this.journal.bindings.values()]) {
+      if (b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
+      if (this.isObserve(b.harness) || b.open.pane !== undefined || this.journal.panes.has(b.bid)) continue;
+      if (b.nativeId === undefined) continue;
+      const hasOpenTurn = [...b.turns.values()].some(isOpen);
+      if (!hasOpenTurn && b.openRequests.size === 0) continue;
+
+      const body: OpenBody = { ...b.open, resume: b.nativeId };
+      const plan = planOpen(body, this.cfg);
+      if (!plan.ok) continue;
+      const baseInst = plan.value.instance;
+      if (baseInst.mode === 'observe') continue;
+
+      let declares: HarnessDeclares;
+      try {
+        declares = await this.declaresOf(baseInst);
+      } catch {
+        continue;
+      }
+      if (declares.adopts !== true) continue;
+
+      let inst = baseInst;
+      let args = plan.value.args;
+      let resolution: Resolution | undefined;
+      if (body.namedModel !== undefined) {
+        const r = await this.resolveFor(body.namedModel, inst);
+        if (!r.ok) {
+          this.log('warn', `adoptHeldSessions ${b.bid}: model ${body.namedModel} failed (${r.error.message})`);
+          continue;
+        }
+        resolution = r.value;
+        const w = await this.withModel(b.bid, inst, args, body.run, r.value, false);
+        if (!w.ok) {
+          this.log('warn', `adoptHeldSessions ${b.bid}: withModel failed (${w.error.message})`);
+          continue;
+        }
+        ({ instance: inst, args } = w);
+      }
+
+      const reachTok = this.loadSessionToken(b.bid);
+      const reached = await this.withSessionEnv(b.bid, baseInst, inst, args, false, resolution, reachTok, { skipCredProxy: true });
+      if (!reached.ok) {
+        if (inst !== baseInst) await this.dropModelInstance(inst.name);
+        this.log('warn', `adoptHeldSessions ${b.bid}: session env failed (${reached.error.message})`);
+        continue;
+      }
+      inst = reached.instance;
+      args = reached.args;
+      args = {
+        ...args,
+        options: {
+          ...(args.options ?? {}),
+          adoptOnly: true,
+          reattachTimeoutMs: this.deadlines.open,
+        },
+      };
+
+      const opened = await this.openSession(b.bid, b.gen, inst, args);
+      if (!opened.ok) {
+        if (inst !== baseInst) await this.dropModelInstance(inst.name);
+        this.log('info', `binding ${b.bid}: held session not adopted (${opened.error.message})`);
+        continue;
+      }
+
+      const held = this.opening.get(b.bid) ?? [];
+      const adoptedEv = held.find((ev) => ev.body.t === 'turn.adopted');
+      const turnId = adoptedEv ? (adoptedEv.body as { turnId: string }).turnId : undefined;
+      const adoptedTurn = turnId !== undefined ? b.turns.get(turnId) : undefined;
+      if (!adoptedEv || !adoptedTurn || !isOpen(adoptedTurn)) {
+        // Adapter did not confirm adoption of an open journaled turn: close without marking turns 'lost' so settleOrphans() settles them.
+        this.opening.delete(b.bid);
+        this.endedWhileOpening.delete(b.bid);
+        const live = this.live.get(b.bid);
+        this.live.delete(b.bid);
+        if (live) {
+          await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: b.bid, reason: 'not_adopted' }), this.deadlines.other).catch(() => undefined);
+          if (this.modelInstances.has(live.instance)) {
+            await this.dropModelInstance(live.instance);
+            if (this.ownServed.get(b.bid) === live.instance) this.ownServed.delete(b.bid);
+          }
+        }
+        this.log(
+          'info',
+          `binding ${b.bid}: ${adoptedEv ? `adopted turn ${turnId} is not open in journal` : 'session opened without turn.adopted'}; settling as restarted`,
+        );
+        continue;
+      }
+
+      if (inst === baseInst) this.ownServed.delete(b.bid);
+      if (resolution) this.resolved.set(b.bid, resolution);
+      else this.resolved.delete(b.bid);
+      if (opened.nativeId !== undefined && opened.nativeId !== b.nativeId) {
+        this.journal.append({ k: 'native', bid: b.bid, nativeId: opened.nativeId });
+      }
+
+      this.journal.append({ k: 'turn.adopt', bid: b.bid, turnId: turnId!, inst: this.instanceId }, true);
+
+      // Replay opening events under the SAME (bid, esid), absorbing duplicate internal events.
+      this.opening.delete(b.bid);
+      const live = this.live.get(b.bid);
+      for (const ev of held) {
+        if (ev.body.t === 'session.bound') {
+          if (ev.body.nativeId !== undefined && ev.body.nativeId !== b.nativeId) {
+            this.journal.append({ k: 'native', bid: b.bid, nativeId: ev.body.nativeId });
+          }
+          continue;
+        }
+        if (ev.body.t === 'turn.adopted') {
+          continue;
+        }
+        if (ev.body.t === 'request.opened' && b.openRequests.has(ev.body.requestId)) {
+          if (live) {
+            const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => isOpen(t))?.turnId;
+            live.openRequests.set(
+              ev.body.requestId,
+              activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev,
+            );
+            live.answeredRequests.delete(ev.body.requestId);
+          }
+          continue;
+        }
+        if (ev.body.t === 'request.resolved' && !b.openRequests.has(ev.body.requestId) && !live?.openRequests.has(ev.body.requestId)) {
+          continue;
+        }
+        this.onEvent(live?.instance ?? inst.name, b.bid, ev);
+      }
+      const ended = this.endedWhileOpening.get(b.bid);
+      this.endedWhileOpening.delete(b.bid);
+      if (ended !== undefined) {
+        this.onClosed(ended, b.bid);
+      } else {
+        // Reconcile any journaled open requests that were not re-offered into `live.openRequests`
+        // (e.g., Codex `unix` answered or dropped requests while no executor was connected).
+        for (const req of [...b.openRequests.values()]) {
+          if (live?.openRequests.has(req.requestId)) continue;
+          this.emit(b, {
+            ts: Date.now(),
+            ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+            level: 'detail',
+            audience: req.audience ?? 'approval',
+            durability: 'durable',
+            body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+          });
+        }
+      }
+
+      adoptedBids.add(b.bid);
+    }
+    if (adoptedBids.size > 0) this.flushNow();
+    return adoptedBids;
+  }
+
+  /** Active `--settings` overlay paths held by adopted sessions and live panes (for deferred `session-files/` cleanup). */
+  keptSessionFiles(): Set<string> {
+    const kept = new Set<string>();
+    for (const [bid, live] of this.live) {
+      const s = this.servers.get(live.instance)?.server.sessionOf(bid) as { settingsFile?: string } | undefined;
+      if (s?.settingsFile) kept.add(s.settingsFile);
+      const ps = this.paneAdapters.get(live.instance)?.sessionFor(bid);
+      if (ps?.activeSettingsFile) kept.add(ps.activeSettingsFile);
+    }
+    return kept;
+  }
+
+  /**
    * At start after a crash or an upgrade (§7.2): the harness sessions died with the process, so
    * every turn the journal shows started (an intent) and not ended gets `turn.completed ambiguous
-   * executor_restarted`, journaled as class A. Its binding is rebuilt with `resume` on the next
-   * command. Nothing is ever started again.
+   * executor_restarted`, journaled as class A, plus a durable status `notice`. Adopted turns
+   * (`t.inst === this.instanceId`), observed bindings, and followed panes are skipped.
    */
-  settleOrphans(): void {
+  settleOrphans(adoptedBids: ReadonlySet<string> = new Set()): void {
     for (const b of this.journal.bindings.values()) {
       // An observe binding that is reopened: its typed inputs' turns end by their receipts (observe-only §5.4).
       // So is a pane binding followed again (step 1c), whose first message is such a delivery too.
       const pane = this.paneDeps !== undefined && b.open.pane !== undefined && this.journal.panes.get(b.bid)?.step === 'launch';
       const reopened = (this.isObserve(b.harness) || pane) && !b.ended && (b.nativeId !== undefined || pane) ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
       if (!b.ended) {
-        const driven = !this.isObserve(b.harness) && !pane && b.open.pane === undefined;
+        const driven = !adoptedBids.has(b.bid) && !this.isObserve(b.harness) && !pane && b.open.pane === undefined;
         for (const req of [...b.openRequests.values()]) {
           if (!driven && req.proxy !== true) continue;
           this.emit(b, {
@@ -1514,10 +1685,12 @@ export class HostRuntime {
           });
         }
       }
+      let settledAny = false;
       for (const t of b.turns.values()) {
         if (t.state !== 'intent' && t.state !== 'accepted' && t.state !== 'running') continue;
         if (t.inst === this.instanceId) continue;
         if (reopened.has(t.turnId)) continue;
+        settledAny = true;
         this.emit(b, {
           ts: Date.now(),
           turnId: t.turnId,
@@ -1529,6 +1702,19 @@ export class HostRuntime {
             turnId: t.turnId,
             status: 'ambiguous',
             error: { code: 'executor_restarted', retryable: false, message: 'the executor restarted while this turn was running; it may have done part of the work; it is not rerun' },
+          },
+        });
+      }
+      if (settledAny) {
+        this.emit(b, {
+          ts: Date.now(),
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: {
+            t: 'notice',
+            code: 'other',
+            message: 'the turn was cut by an executor restart; send a follow-up message to continue',
           },
         });
       }
@@ -1632,6 +1818,7 @@ export class HostRuntime {
 
   /** A host command: answered through the link once its result is journaled and fsynced. */
   command(c: ExecCmd): void {
+    if (this.draining || this.stopped) return;
     const prev = this.chains.get(c.bid) ?? Promise.resolve();
     const next = prev
       .then(() => this.replayed(c.bid))
@@ -1685,14 +1872,55 @@ export class HostRuntime {
     this.answer({ t: 'res', cid, ok: false, error: execError('bad_command', message) });
   }
 
-  /** Stop: close every session (their turns end; the next start settles any left open). */
-  async stop(): Promise<void> {
+  /**
+   * Stop:
+   * - `handover: true`: detach adopting adapters (`probe.declares.adopts && probe.methods.includes('detach')`),
+   *   stop non-adopting adapters, flush/fsync journals, and preserve persisted session tokens.
+   * - `handover: false` (default): stop all adapters (killing held workers cleanly) and flush journals.
+   */
+  async stop(opts?: { handover?: boolean }): Promise<void> {
+    this.draining = true;
+    for (const w of this.replayWaiters.splice(0)) w.done();
     for (const t of this.closeTimers.values()) clearTimeout(t);
     this.closeTimers.clear();
     this.unwatch?.();
     clearTimeout(this.observedTimer);
+    // Drain already-queued binding command chains before detaching/stopping adapters so an in-flight
+    // `respond`/`startTurn` finishes before detached mode flips or the socket closes, bounded so a
+    // slow adapter call cannot starve detach/flush past the keeper drain timeout.
+    const chains = [...this.chains.values()];
+    if (chains.length > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(chains),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 1500);
+            drainTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+      }
+    }
     await Promise.all([...this.live.values()].map((l) => l.credProxy?.close().catch(() => undefined)));
-    await Promise.all([...this.servers.values()].map((s) => s.server.stop().catch(() => undefined)));
+    const handover = opts?.handover === true;
+    if (!handover) {
+      await Promise.all([...this.servers.values()].map((s) => s.server.closeAllSessions().catch(() => undefined)));
+    }
+    await Promise.all(
+      [...this.servers.values()].map(async (s) => {
+        if (handover) {
+          const probe = await s.probe.catch(() => undefined);
+          if (probe?.declares?.adopts === true && probe.methods?.includes('detach')) {
+            await s.server.dispatch({ type: 'detach' }).catch(() => undefined);
+            return;
+          }
+        }
+        await s.server.stop().catch(() => undefined);
+        if (!handover) await s.server.shutdownOwn().catch(() => undefined);
+      }),
+    );
     // What the sessions said as they closed is journaled; anything later is not.
     await new Promise((r) => setImmediate(r));
     this.stopped = true;
@@ -1810,6 +2038,7 @@ export class HostRuntime {
   // ---- commands -----------------------------------------------------------
 
   private async run(c: ExecCmd): Promise<ExecRes | undefined> {
+    if (this.draining || this.stopped) return undefined;
     const b = this.journal.bindings.get(c.bid);
     // (1) A result already journaled answers every copy of the command (§5.3).
     const stored = b?.results.get(c.cid);
@@ -2764,7 +2993,7 @@ export class HostRuntime {
 
   /** Resolves when this link's replay of the binding reached the `lastX` its `hello` reported (§5.2). */
   private replayed(bid: string): Promise<void> {
-    if (this.replayCaughtUp(bid)) return Promise.resolve();
+    if (this.draining || this.stopped || this.replayCaughtUp(bid)) return Promise.resolve();
     return new Promise((done) => this.replayWaiters.push({ bid, done }));
   }
 

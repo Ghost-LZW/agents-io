@@ -49,6 +49,7 @@ class ReachCliError extends Error {
     message: string,
     readonly exitCode: number,
     readonly retryable = false,
+    readonly connectCode?: string,
   ) {
     super(message);
     this.name = 'ReachCliError';
@@ -211,6 +212,39 @@ interface ReachResultFrame {
   error?: { code?: string; message?: string; retryable?: boolean };
 }
 
+function connectReachSocketOnce(socketPath: string, timeoutMs: number): Promise<Socket> {
+  return new Promise<Socket>((ok, fail) => {
+    const s = createConnection(socketPath);
+    const timer = setTimeout(() => {
+      s.destroy();
+      fail(new ReachCliError('unavailable', `timed out connecting to ${socketPath}`, 69, false, 'ETIMEDOUT'));
+    }, timeoutMs);
+    timer.unref();
+    const onErr = (err: Error) => {
+      clearTimeout(timer);
+      const errno = (err as NodeJS.ErrnoException).code;
+      fail(
+        new ReachCliError(
+          'unavailable',
+          `cannot connect to ${socketPath}: ${errno ?? err.message}`,
+          69,
+          false,
+          errno,
+        ),
+      );
+    };
+    s.once('error', onErr);
+    s.once('connect', () => {
+      clearTimeout(timer);
+      s.off('error', onErr);
+      ok(s);
+    });
+  });
+}
+
+const REACH_CONNECT_RETRY_MS = 2500;
+const TRANSIENT_HELLO_CODES = new Set(['host_unreachable', 'executor_disconnected', 'link_dropped']);
+
 class ReachSocketClient {
   private readonly pending = new Map<string, { resolve: (r: ReachResultFrame) => void; timer: NodeJS.Timeout }>();
   private closedReason: string | undefined;
@@ -249,41 +283,45 @@ class ReachSocketClient {
   }
 
   static async connect(socketPath: string, token?: string): Promise<ReachSocketClient> {
-    const socket = await new Promise<Socket>((ok, fail) => {
-      const s = createConnection(socketPath);
-      const timer = setTimeout(() => {
-        s.destroy();
-        fail(new ReachCliError('unavailable', `timed out connecting to ${socketPath}`, 69));
-      }, EXEC_RPC_LIMITS.clientConnectTimeoutMs);
-      timer.unref();
-      const onErr = (err: Error) => {
-        clearTimeout(timer);
-        fail(
-          new ReachCliError(
-            'unavailable',
-            `cannot connect to ${socketPath}: ${(err as NodeJS.ErrnoException).code ?? err.message}`,
-            69,
-          ),
-        );
-      };
-      s.once('error', onErr);
-      s.once('connect', () => {
-        clearTimeout(timer);
-        s.off('error', onErr);
-        ok(s);
-      });
-    });
+    const connectTimeoutMs = EXEC_RPC_LIMITS.clientConnectTimeoutMs;
+    const retryBudgetMs = Math.min(REACH_CONNECT_RETRY_MS, connectTimeoutMs);
+    const retryDeadline = Date.now() + Math.max(0, retryBudgetMs);
+    const overallDeadline = Date.now() + Math.max(1, connectTimeoutMs);
+    let backoffMs = 50;
 
-    const client = new ReachSocketClient(socket);
-    if (token !== undefined) {
+    for (;;) {
+      const attemptTimeoutMs = Math.max(1, overallDeadline - Date.now());
+      let socket: Socket;
+      try {
+        socket = await connectReachSocketOnce(socketPath, attemptTimeoutMs);
+      } catch (err) {
+        const errno = err instanceof ReachCliError ? err.connectCode : (err as NodeJS.ErrnoException).code;
+        const transient = errno === 'ENOENT' || errno === 'ECONNREFUSED';
+        const remaining = retryDeadline - Date.now();
+        if (transient && remaining > 0) {
+          await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
+          backoffMs = Math.min(400, backoffMs * 2);
+          continue;
+        }
+        throw err;
+      }
+
+      const client = new ReachSocketClient(socket);
+      if (token === undefined) return client;
       try {
         await client.call<CallerWhoamiAnswer>('session.hello', { token });
+        return client;
       } catch (e) {
         client.close();
+        const remaining = retryDeadline - Date.now();
+        if (e instanceof ReachCliError && TRANSIENT_HELLO_CODES.has(e.code) && remaining > 0) {
+          await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
+          backoffMs = Math.min(400, backoffMs * 2);
+          continue;
+        }
         throw e;
       }
     }
-    return client;
   }
 
   async call<T = unknown>(type: string, body: Record<string, unknown> = {}): Promise<T> {

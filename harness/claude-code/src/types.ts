@@ -112,6 +112,13 @@ export interface ClaudeCodeOptions {
    * given its inputs (HC-8).
    */
   idleWithdrawWaitMs?: number;
+  /**
+   * Internal: when true, `open()` only reattaches to an already-running held session
+   * and fails fast instead of spawning a fresh idle CLI if reattach is unavailable.
+   */
+  adoptOnly?: boolean;
+  /** Internal: upper bound (ms) for awaiting the reattach-ready barrier in `open()`. */
+  reattachTimeoutMs?: number;
 }
 
 /** What the adapter needs from a `Query`; `cancelAsyncMessage` exists at runtime but is untyped in 0.3.x. */

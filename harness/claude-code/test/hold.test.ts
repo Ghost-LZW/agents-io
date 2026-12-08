@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -911,4 +911,97 @@ describe('aio-hold Unix-socket supervisor & HoldProcessClient (#RS-3)', () => {
     expect(daemon.listWorkers().filter((w) => w.alive)).toHaveLength(1);
     await s2.close('done');
   }, 20_000);
+
+  it('adoptOnly fails fast without spawning a fresh CLI when aio-hold or snapshot is unavailable #RS-3', async () => {
+    const dir = makePrivDir('aio-ha-');
+    const stateDir = makePrivDir('aio-has-');
+    const sock = join(stateDir, 'hold.sock');
+    const spawnMarker = join(dir, 'spawn-count.txt');
+    const cli = join(dir, 'fake-claude-count.mjs');
+    const baseCli = readFileSync(makeFakeCliScript(dir), 'utf8');
+    writeFileSync(
+      cli,
+      `${baseCli}\nimport { appendFileSync } from 'node:fs';\nif (!process.argv.includes('--version')) appendFileSync(${JSON.stringify(spawnMarker)}, 'spawn\\n');\n`,
+      { mode: 0o755 },
+    );
+    const h = new ClaudeCodeHarness({
+      claudePath: cli,
+      hold: { enabled: true, spawn: 'own', socketPath: sock, stateDir },
+    });
+    cleanups.push(() => stopOwnHoldDaemon(stateDir));
+    await h.probe();
+    await expect(
+      h.open({
+        sessionKey: 's:adopt-only-miss',
+        generation: 1,
+        cwd: dir,
+        resume: 'sess-missing',
+        run: { model: 'haiku', profile: 'default' },
+        options: { adoptOnly: true },
+      }),
+    ).rejects.toMatchObject({ code: 'adopt_unavailable' });
+    expect(existsSync(spawnMarker)).toBe(false);
+  });
+
+  it('rejects startTurn/steer/interrupt/respond once detached and preserves HoldTurnSnapshot on adoptOnly barrier timeout #RS-3', async () => {
+    const dir = makePrivDir('aio-hd3-');
+    const stateDir = makePrivDir('aio-hds3-');
+    const sock = join(stateDir, 'hold.sock');
+    const cli = join(dir, 'fake-claude-slow-reinit.mjs');
+    const userMarker = join(dir, 'user-seen');
+    const baseCli = readFileSync(makeFakeCliScript(dir), 'utf8');
+    // Write userMarker on first `user` message, keep turn running until killed, and delay reattach `initialize` response by 400ms.
+    const patchedCli = baseCli
+      .replace(
+        "if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {",
+        "if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {\n    if (initialized) { setTimeout(() => write({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands: [], output_style: 'default', available_output_styles: ['default'], models: [], account: {}, pending_permission_requests: [], pending_user_dialog_requests: [] } } }), 400); return; }",
+      )
+      .replace(
+        "if (msg.type === 'user') {",
+        `if (msg.type === 'user') {\n    writeFileSync(${JSON.stringify(userMarker)}, '1');`,
+      )
+      .replace('const delayMs = text.includes(\'HOLD_SLOW\') ? 400 : 10;', 'const delayMs = text.includes(\'HOLD_SLOW\') ? 5000 : 10;')
+      .replace("import readline from 'node:readline';", "import { writeFileSync } from 'node:fs';\nimport readline from 'node:readline';");
+    writeFileSync(cli, patchedCli, { mode: 0o755 });
+
+    const h1 = new ClaudeCodeHarness({
+      claudePath: cli,
+      hold: { enabled: true, spawn: 'own', socketPath: sock, stateDir },
+    });
+    cleanups.push(() => stopOwnHoldDaemon(stateDir));
+    const s1 = await h1.open({
+      sessionKey: 's:det-fence',
+      generation: 1,
+      cwd: dir,
+      run: { model: 'haiku', profile: 'default' },
+    });
+    const nativeId = s1.nativeId()!;
+    await s1.startTurn('t-det-1', [input('in-1', 'HOLD_SLOW hi')]);
+    await waitFor('fake-claude initialized and started turn', () => existsSync(userMarker));
+    await h1.detach!();
+
+    await expect(s1.startTurn('t-after', [input('in-2', 'x')])).rejects.toMatchObject({ code: 'detached' });
+    await expect(s1.steer([input('in-3', 'x')], 't-det-1')).rejects.toMatchObject({ code: 'detached' });
+    await expect(s1.interrupt('t-det-1')).rejects.toMatchObject({ code: 'detached' });
+    await expect(s1.respond('req-x', { kind: 'allow_once' })).rejects.toMatchObject({ code: 'detached' });
+    expect(loadHoldTurnSnapshot(stateDir, nativeId)).toBeDefined();
+
+    const h2 = new ClaudeCodeHarness({
+      claudePath: cli,
+      hold: { enabled: true, spawn: 'daemon', socketPath: sock, stateDir },
+    });
+    await expect(
+      h2.open({
+        sessionKey: 's:det-fence',
+        generation: 2,
+        cwd: dir,
+        resume: nativeId,
+        run: { model: 'haiku', profile: 'default' },
+        options: { adoptOnly: true, reattachTimeoutMs: 40 },
+      }),
+    ).rejects.toThrow(/reattach barrier timed out/);
+
+    // HoldTurnSnapshot must NOT be wiped by the adoptOnly timeout!
+    expect(loadHoldTurnSnapshot(stateDir, nativeId)).toBeDefined();
+  }, 15_000);
 });
