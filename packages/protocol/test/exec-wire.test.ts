@@ -104,8 +104,8 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
-    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'ping', 'pong', 'bye']);
+    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
     expect(EXEC_CLOSE).toEqual({ handover: 1012, protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
@@ -208,9 +208,11 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     for (const state of ['closed', 'not_running', 'closing']) expect(check(wire.ExecPaneCloseValue, { state, pane: 'w1:p3', server: 'default' })).toBe(true);
     expect(check(wire.ExecPaneCloseValue, { state: 'pending' })).toBe(false);
     expect(check(wire.ExecPaneTab, { bid, cid: 'x', server: 'default', pane: 'w1:p3', state: 'exited', closable: true, current: false })).toBe(true);
+    expect(check(wire.ExecPaneTab, { bid, cid: 'x', server: 'default', pane: 'w1:p3', state: 'running', closable: false, current: true, humanTyped: true })).toBe(true);
     for (const code of ['session_busy', 'input_pending', 'close_failed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 3, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: 'u1' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p3' } } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);
+    expect(errors(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, why: 'idle' } } })).toEqual([]);
     expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, why: 'whim' } } })).toBe(false);
   });
 
@@ -228,7 +230,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);
@@ -427,5 +429,55 @@ describe('enrollment: invite link, join, machine token (docs/design/host-executo
       clientConnectTimeoutMs: 5_000,
       clientRpcMarginMs: 5_000,
     });
+  });
+
+  it('pane-kinds additions: blob.chunk.get / blob.chunk frames, EXEC_BLOB_LIMITS, and ObserveDeclaration.paneCaps validate cleanly #PR-1', () => {
+    expect(wire.EXEC_BLOB_LIMITS).toEqual({
+      maxChunkBytes: 256 * 1024,
+      chunkTimeoutMs: 15_000,
+      maxBlobBytes: 64 * 1024 * 1024,
+    });
+    const ref = `sha256:${'a'.repeat(64)}`;
+    expect(errors(ExecExecutorFrame, { t: 'blob.chunk.get', reqId: 'b1', ref, offset: 0, length: 256 * 1024 })).toEqual([]);
+    expect(check(ExecExecutorFrame, { t: 'blob.chunk.get', reqId: 'b1', ref, offset: 0, length: 256 * 1024 + 1 })).toBe(false);
+    expect(check(ExecExecutorFrame, { t: 'blob.chunk.get', reqId: 'b1', ref, offset: -1, length: 1 })).toBe(false);
+    expect(check(ExecHostFrame, { t: 'blob.chunk.get', reqId: 'b1', ref, offset: 0, length: 10 })).toBe(false);
+
+    expect(errors(ExecHostFrame, { t: 'blob.chunk', reqId: 'b1', ref, offset: 0, totalSize: 4, mime: 'image/png', name: 'shot.png', dataBase64: 'YWJjZA==', eof: true })).toEqual([]);
+    expect(errors(ExecHostFrame, { t: 'blob.chunk', reqId: 'b1', ref, error: { code: 'forbidden', message: 'not granted' } })).toEqual([]);
+    expect(check(ExecExecutorFrame, { t: 'blob.chunk', reqId: 'b1', ref, offset: 0, totalSize: 4, mime: 'image/png', dataBase64: 'YWJjZA==', eof: true })).toBe(false);
+
+    const boundPaneCaps = {
+      t: 'ev',
+      bid,
+      esid,
+      gen: 8,
+      x: 5,
+      e: {
+        ts: 1,
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          t: 'session.bound',
+          nativeId: 'n1',
+          observe: {
+            input: 'pane',
+            answers: 'screen',
+            interrupt: 'keys',
+            fidelity: 'transcript',
+            origin: 'pane',
+            paneCaps: {
+              modelSwitch: 'turn',
+              effortSwitch: 'turn',
+              efforts: ['low', 'medium', 'high'],
+              compact: '/compact',
+              plan: true,
+            },
+          },
+        },
+      },
+    };
+    expect(errors(ExecExecutorFrame, boundPaneCaps)).toEqual([]);
   });
 });

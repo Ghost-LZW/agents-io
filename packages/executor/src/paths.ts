@@ -47,6 +47,7 @@ export const journalDir = (state: string, hostId: string): string => join(hostDi
 export const sessionTokensDir = (state: string, hostId: string): string => join(hostDir(state, hostId), 'session-tokens');
 export const sessionTokenPath = (state: string, hostId: string, bid: string): string => join(sessionTokensDir(state, hostId), assertPathSegment('bid', bid));
 export const joinsDir = (state: string): string => join(state, 'joins');
+export const blobsDir = (state: string): string => join(resolve(state), 'blobs');
 export const defaultSlotsDir = (state: string): string => join(resolve(state), 'slots');
 
 /**

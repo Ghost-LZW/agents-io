@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, link, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BlobStore } from '@agents-io/protocol';
 
@@ -144,6 +144,43 @@ export class FsBlobStore implements BlobStore {
       return undefined;
     }
     return { path, mime: m.mime, ...(m.name ? { name: m.name } : {}), size: m.size };
+  }
+
+  /** Bounded range-read of a stored blob (`fh.read(offset, length)` without reading the whole file into RAM). */
+  async readChunk(ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined> {
+    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length < 0) return undefined;
+    const info = await this.stat(ref);
+    if (!info || offset > info.size) return undefined;
+    const toRead = Math.min(length, info.size - offset);
+    if (toRead === 0) {
+      return { bytes: new Uint8Array(0), totalSize: info.size, mime: info.mime, ...(info.name ? { name: info.name } : {}) };
+    }
+    let fh;
+    try {
+      fh = await open(info.path, 'r');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw e;
+    }
+    try {
+      const buf = Buffer.allocUnsafe(toRead);
+      let read = 0;
+      while (read < toRead) {
+        const r = await fh.read(buf, read, toRead - read, offset + read);
+        if (r.bytesRead === 0) break;
+        read += r.bytesRead;
+      }
+      // Fail closed if the file on disk was truncated below metadata size (prevents non-terminating eof: false loops).
+      if (read < toRead) return undefined;
+      return {
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, read),
+        totalSize: info.size,
+        mime: info.mime,
+        ...(info.name ? { name: info.name } : {}),
+      };
+    } finally {
+      await fh.close();
+    }
   }
 
   private async readMeta(hex: string): Promise<BlobMeta | undefined> {

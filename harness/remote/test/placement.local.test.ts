@@ -162,7 +162,14 @@ describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9',
         },
       },
     );
-    expect(resolved.local).toEqual({ dir: join(dir, 'local-exec'), instances: { cc: { use: 'claude-code', mode: 'pane', executable: '/cfg/bin/claude', configDir: '/c', env: { K: 'env:KEY' }, run: { model: 'm1' } } }, pane: { default: 'pane' } });
+    expect(resolved.local).toEqual({
+      dir: join(dir, 'local-exec'),
+      instances: {
+        cc: { use: 'claude-code', mode: 'pane', executable: '/cfg/bin/claude', configDir: '/c', env: { K: 'env:KEY' }, run: { model: 'm1' } },
+        cx: { use: 'codex', mode: 'pane' },
+      },
+      pane: { default: 'pane' },
+    });
     // Launch material (PL-12): the daemon's section is the child's too, its file's path as the config resolves it; without one, nothing (above).
     const withLaunch = executorsModule.config!.resolve(
       { local: {} },
@@ -267,7 +274,93 @@ describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9',
     expect(legacy.childEnv).toEqual({ ANTHROPIC_BASE_URL_AIO_T: 'https://gw' });
     // No block at all: Claude Code is the default kind.
     expect(resolve({ names: ['claude-code'], env: {} }).instances).toEqual({ 'claude-code': { use: 'claude-code', mode: 'pane' } });
-    expect(resolve({ harness: { use: 'codex' }, names: ['codex'], env: {} }).instances).toEqual({});
+    // Legacy codex block emits pane-only codex instance and forwards OPENAI_/CODEX_ env-file vars.
+    const legacyCodex = resolve({ harness: { use: 'codex', codex: { bin: 'bin/codex', run: { model: 'm-cx', effort: 'high' } } }, names: ['codex'], env: { OPENAI_API_KEY_AIO_T: 'sk-test', CODEX_HOME_AIO_T: '/tmp/cx', OTHER_AIO_T: 'x' } });
+    expect(legacyCodex.instances).toEqual({ codex: { use: 'codex', mode: 'pane', executable: '/cfg/bin/codex', run: { model: 'm-cx', effort: 'high' } } });
+    expect(legacyCodex.childEnv).toEqual({ OPENAI_API_KEY_AIO_T: 'sk-test', CODEX_HOME_AIO_T: '/tmp/cx' });
+  });
+
+  it('executors.local emits mode: pane for claude-code, codex, and acp with their respective fields and resolves closeIdleMs / maxOpenTabs', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-local-kinds-'));
+    const resolved = executorsModule.config!.resolve(
+      { local: { pane: { default: 'pane', closeIdleMs: 120_000, maxOpenTabs: 8 } } },
+      {
+        where: 'executors',
+        env: { CODEX_ENV_KEY: 'cx-secret', ACP_ENV_KEY: 'acp-secret', ...(process.env.PATH ? { PATH: process.env.PATH } : {}) },
+        substitute: (v: unknown) => v,
+        path: (p: string) => (p.startsWith('/') ? p : join('/cfg', p)),
+        valueAt: (d: string) =>
+          d === 'dataDir'
+            ? dir
+            : d === 'harnesses'
+              ? {
+                  cc: { use: 'claude-code', executable: 'claude' },
+                  cx: {
+                    use: 'codex',
+                    executable: 'bin/codex',
+                    home: 'cx-home',
+                    config: { model_provider: 'custom', key: 'env:CODEX_ENV_KEY' },
+                    enable: ['web_search'],
+                    disable: ['shell'],
+                    env: { CX_E: '1', K: null },
+                    credentials: { storeDir: 'creds/cx' },
+                    run: { model: 'gpt-5', effort: 'high' },
+                    profiles: { fast: { model: 'gpt-5-mini' } },
+                  },
+                  ag: {
+                    use: 'acp',
+                    command: 'bin/agy',
+                    args: ['--stdio'],
+                    flavor: 'agy',
+                    displayName: 'Agy',
+                    planMode: 'plan',
+                    compact: '/compact',
+                    env: { AGY_TOKEN: 'env:ACP_ENV_KEY', K: null },
+                    credentials: {},
+                    run: { model: 'gemini-a' },
+                    profiles: { p1: { mode: 'plan' } },
+                  },
+                  br: { use: 'jsonl-bridge' },
+                }
+              : undefined,
+        harnesses: ['cc', 'cx', 'ag', 'br'],
+        fail: (m: string) => {
+          throw new Error(m);
+        },
+      },
+    );
+    expect(resolved.local!.pane).toEqual({ default: 'pane', closeIdleMs: 120_000, maxOpenTabs: 8 });
+    expect(resolved.local!.instances).toEqual({
+      cc: { use: 'claude-code', mode: 'pane', executable: 'claude' },
+      cx: {
+        use: 'codex',
+        mode: 'pane',
+        executable: '/cfg/bin/codex',
+        home: '/cfg/cx-home',
+        config: { model_provider: 'custom', key: 'env:CODEX_ENV_KEY' },
+        enable: ['web_search'],
+        disable: ['shell'],
+        env: { CX_E: '1', K: null },
+        credentials: { storeDir: '/cfg/creds/cx' },
+        run: { model: 'gpt-5', effort: 'high' },
+        profiles: { fast: { model: 'gpt-5-mini' } },
+      },
+      ag: {
+        use: 'acp',
+        mode: 'pane',
+        command: '/cfg/bin/agy',
+        args: ['--stdio'],
+        flavor: 'agy',
+        displayName: 'Agy',
+        planMode: 'plan',
+        compact: '/compact',
+        env: { AGY_TOKEN: 'env:ACP_ENV_KEY', K: null },
+        credentials: { storeDir: join(dir, 'secrets') },
+        run: { model: 'gemini-a' },
+        profiles: { p1: { mode: 'plan' } },
+      },
+    });
+    expect(resolved.local!.childEnv).toEqual({ CODEX_ENV_KEY: 'cx-secret', ACP_ENV_KEY: 'acp-secret' });
   });
 
   it('the local child: started with its env-file variables and a stdin pipe it stops with; quick exits double the delay, a run that lasted starts it over; another aio-exec holding its state is not raced #PL-9', async () => {

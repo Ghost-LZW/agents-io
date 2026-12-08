@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { LaunchMaterialSource, prepareLaunch, type RunSpec } from '@agents-io/protocol';
 import { loadConfig, writePaneDefault, type Instance } from '../src/config.js';
 import { CLAUDE_CODE_LAUNCH_MATERIAL, CREDENTIAL_HELPERS } from '@agents-io/harness-claude-code';
-import { claudePaneCommand } from '../src/pane/command.js';
+import { claudePaneCommand, codexPaneCommand, acpPaneCommand } from '../src/pane/command.js';
+import { paneDriverFor, paneDriverKinds } from '../src/pane/drivers.js';
 
 /*
  * The terminal UI's command line in a pane (docs/design/session-placement §5.2): what it is given
@@ -150,5 +151,160 @@ describe('pane: the Claude Code command line', () => {
     // 6. permissionMode reflects profile and isolatedPosture.
     expect(claudePaneCommand(inst, { uuid: 'u-bp', run: run({ profile: 'bypass' }) }, {}).permissionMode).toBe('bypassPermissions');
     expect(claudePaneCommand(inst, { uuid: 'u-iso', run: run({ profile: 'bypass' }), isolatedPosture: true }, {}).permissionMode).toBe('default');
+  });
+
+  it('honours run.mode=plan unless isolatedPosture, and always includes attachmentsDir via --add-dir even in isolatedPosture #PL-9', () => {
+    const withExtra = { ...inst, launch: { claudePath: '/opt/stub/claude', additionalDirectories: ['/extra'] } } as unknown as Instance;
+    const planCmd = claudePaneCommand(withExtra, { uuid: 'u-plan', run: run({ mode: 'plan' }), attachmentsDir: '/tmp/attach/b_1' }, {});
+    expect(planCmd.permissionMode).toBe('plan');
+    expect(planCmd.argv).toContain('--permission-mode');
+    expect(planCmd.argv[planCmd.argv.indexOf('--permission-mode') + 1]).toBe('plan');
+    expect(planCmd.argv).toContain('/extra');
+    expect(planCmd.argv).toContain('/tmp/attach/b_1');
+
+    const isoPlan = claudePaneCommand(withExtra, { uuid: 'u-iso-plan', run: run({ mode: 'plan' }), isolatedPosture: true, attachmentsDir: '/tmp/attach/b_1' }, {});
+    expect(isoPlan.permissionMode).toBe('default');
+    expect(isoPlan.argv).not.toContain('/extra');
+    expect(isoPlan.argv).toContain('--add-dir');
+    expect(isoPlan.argv[isoPlan.argv.indexOf('--add-dir') + 1]).toBe('/tmp/attach/b_1');
+  });
+});
+
+describe('pane: Codex and ACP/agy command lines & drivers', () => {
+  const codexInst = {
+    name: 'codex-main',
+    kind: 'codex',
+    env: { OPENAI_API_KEY: 'sk-codex' },
+    profiles: {
+      restricted: { approvalPolicy: 'untrusted', sandbox: 'workspace-write' },
+      bypass: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
+      onfail: { approvalPolicy: 'on-failure', sandbox: 'workspace-write' },
+    },
+    options: {},
+    run: {},
+    launch: { bin: '/opt/stub/codex', codexHome: '/tmp/codex-home', config: { 'mcp_servers.foo.enabled': false }, enable: ['shell_tool'], disable: ['legacy_mode'] },
+  } as unknown as Instance;
+
+  it('builds initial and resume codex invocations with clamped approvals, -- before positionals, images, modelLaunchArgs, and plan note #PL-9 #PL-8', () => {
+    const init = codexPaneCommand(
+      codexInst,
+      {
+        run: run({ profile: 'restricted', model: 'gpt-5', effort: 'high' }),
+        instructions: 'Follow repo style',
+        attachmentsDir: '/tmp/attach/b_1',
+        imagePaths: ['/tmp/attach/b_1/1-a.png', '/tmp/attach/b_1/2-b.png'],
+        modelLaunchArgs: ['-c', 'model_provider="custom"'],
+        prompt: '-start-with-dash',
+      },
+      {},
+    );
+    expect(init.env.CODEX_HOME).toBe('/tmp/codex-home');
+    expect(init.argv[0]).toBe('/opt/stub/codex');
+    expect(init.argv.slice(-2)).toEqual(['--', '-start-with-dash']);
+    expect(init.argv).toContain('-m');
+    expect(init.argv[init.argv.indexOf('-m') + 1]).toBe('gpt-5');
+    expect(init.argv).toContain('model_reasoning_effort="high"');
+    // untrusted is clamped to on-request
+    expect(init.argv[init.argv.indexOf('-a') + 1]).toBe('on-request');
+    expect(init.argv[init.argv.indexOf('-s') + 1]).toBe('workspace-write');
+    expect(init.argv).toContain('mcp_servers.foo.enabled=false');
+    expect(init.argv).toContain('--enable');
+    expect(init.argv).toContain('--disable');
+    expect(init.argv).toContain('--add-dir');
+    expect(init.argv[init.argv.indexOf('--add-dir') + 1]).toBe('/tmp/attach/b_1');
+    expect(init.argv).toContain('developer_instructions="Follow repo style"');
+    expect(init.argv.filter((a) => a === '-i')).toHaveLength(2);
+    expect(init.argv.slice(-4)).toEqual(['-c', 'model_provider="custom"', '--', '-start-with-dash']);
+
+    // Subcommand-like initial prompt stays after -- so it cannot invoke `codex review`
+    const subLike = codexPaneCommand(codexInst, { run: run({ profile: 'onfail' }), prompt: 'review' }, {});
+    expect(subLike.argv.slice(-2)).toEqual(['--', 'review']);
+    expect(subLike.argv[subLike.argv.indexOf('-a') + 1]).toBe('on-request');
+
+    // Resume puts `resume` before options and `-- <nativeId> [prompt]` at the end
+    const res = codexPaneCommand(codexInst, { resume: true, uuid: 'th_123', run: run({ profile: 'bypass' }), prompt: 'continue' }, {});
+    expect(res.argv.slice(0, 2)).toEqual(['/opt/stub/codex', 'resume']);
+    expect(res.argv).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(res.argv).not.toContain('-a');
+    expect(res.argv.slice(-3)).toEqual(['--', 'th_123', 'continue']);
+
+    // isolatedPosture overrides bypass -> -a on-request -s read-only
+    const iso = codexPaneCommand(codexInst, { run: run({ profile: 'bypass' }), isolatedPosture: true, attachmentsDir: '/tmp/attach/b_1' }, {});
+    expect(iso.argv).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(iso.argv[iso.argv.indexOf('-a') + 1]).toBe('on-request');
+    expect(iso.argv[iso.argv.indexOf('-s') + 1]).toBe('read-only');
+
+    // mode: 'plan' applies -s read-only and notes lack of native plan flag without passing collaboration_mode="plan"
+    const planCmd = codexPaneCommand(codexInst, { run: run({ profile: 'bypass', mode: 'plan' }) }, {});
+    expect(planCmd.argv).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(planCmd.argv[planCmd.argv.indexOf('-s') + 1]).toBe('read-only');
+    expect(planCmd.argv.join(' ')).not.toContain('collaboration_mode');
+    expect(planCmd.note).toMatch(/native plan flag/i);
+  });
+
+  it('builds agy-flavored ACP invocations and rejects generic stdio ACP servers #PL-9 #PL-8', () => {
+    const agyInst = {
+      name: 'agy-main',
+      kind: 'acp',
+      env: {},
+      profiles: { bypass: 'bypass' },
+      options: {},
+      run: {},
+      launch: { command: '/opt/stub/agy', args: ['acp', '--extra'] },
+    } as unknown as Instance;
+    const genericAcp = {
+      name: 'claude-acp',
+      kind: 'acp',
+      env: {},
+      profiles: {},
+      options: {},
+      run: {},
+      launch: { command: '/opt/stub/claude-agent-acp', args: [] },
+    } as unknown as Instance;
+
+    expect(paneDriverKinds()).toEqual(['claude-code', 'codex', 'acp']);
+    expect(paneDriverFor('acp')!.supports(agyInst)).toEqual({ ok: true });
+    expect(paneDriverFor('acp')!.supports(genericAcp)).toEqual({
+      ok: false,
+      reason: 'ACP server /opt/stub/claude-agent-acp has no interactive terminal UI; runs headless',
+    });
+    expect(() => acpPaneCommand(genericAcp, { run: run() }, {})).toThrow(/has no interactive terminal UI/);
+
+    const cmd = acpPaneCommand(
+      agyInst,
+      {
+        resume: true,
+        uuid: 'conv_99',
+        run: run({ profile: 'restricted', model: 'gemini-3', effort: 'high', mode: 'plan' }),
+        attachmentsDir: '/tmp/attach/b_2',
+        prompt: 'hello agy',
+        instructions: 'Be brief',
+      },
+      {},
+    );
+    expect(cmd.argv).toEqual([
+      '/opt/stub/agy',
+      '--extra',
+      '--conversation',
+      'conv_99',
+      '--model',
+      'gemini-3',
+      '--effort',
+      'high',
+      '--mode',
+      'plan',
+      '--add-dir',
+      '/tmp/attach/b_2',
+      '--prompt-interactive',
+      'hello agy',
+    ]);
+    expect(cmd.note).toMatch(/--append-system-prompt/);
+
+    const isoAgy = acpPaneCommand(agyInst, { run: run({ profile: 'bypass', mode: 'plan' }), isolatedPosture: true }, {});
+    expect(isoAgy.argv).toContain('--sandbox');
+    expect(isoAgy.argv).not.toContain('--mode');
+    expect(isoAgy.argv).not.toContain('--dangerously-skip-permissions');
+
+    expect(() => acpPaneCommand(agyInst, { run: run(), modelLaunchArgs: ['--model-arg'] }, {})).toThrow(/resolved model launch arguments/);
   });
 });

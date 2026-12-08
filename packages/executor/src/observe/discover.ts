@@ -256,6 +256,7 @@ export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agent
 }
 
 const SESSION_FLAGS = new Set(['--resume', '-r', '--session-id']);
+const AGY_SESSION_FLAGS = new Set(['--conversation', '--resume', '-r']);
 const CODEX_VALUE_FLAGS = new Set([
   '-m',
   '--model',
@@ -281,10 +282,29 @@ const CODEX_VALUE_FLAGS = new Set([
 ]);
 const BAD_VALUE = /^-|[/*?[]/;
 
-/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; or Codex `resume [flags] <id>` subcommand). */
+/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; `agy --conversation X`; or Codex `resume [flags] <id>` subcommand). */
 export function argvSessionId(command: string, kind: ObservedKind = 'claude-code'): string | undefined {
-  if (kind === 'agy') return undefined;
   const argv = command.split(/\s+/);
+  if (kind === 'agy') {
+    let start = 1;
+    if (WRAPPERS.test(programOf(command))) {
+      const s = scriptOf(argv);
+      const sIdx = s ? argv.indexOf(s, 1) : -1;
+      if (sIdx < 0) return undefined;
+      start = sIdx + 1;
+    }
+    if (AGY_NON_INTERACTIVE.has(argv[start] ?? '')) return undefined;
+    for (let i = start; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === '--') break;
+      const eq = a.indexOf('=');
+      let v: string | undefined;
+      if (eq > 0 && AGY_SESSION_FLAGS.has(a.slice(0, eq))) v = a.slice(eq + 1);
+      else if (AGY_SESSION_FLAGS.has(a)) v = argv[i + 1];
+      if (v !== undefined) return v && !BAD_VALUE.test(v) && SESSION_ID.test(v) ? v : undefined;
+    }
+    return undefined;
+  }
   if (kind === 'codex') {
     // Only treat `resume` as the subcommand when it is the first positional argument (after any global flags
     // and, for node/bun/tsx wrappers, after the codex script path): never match the word `resume` inside a prompt.
@@ -580,18 +600,8 @@ export class Discovery {
   findTranscript(nativeId: string, kind?: ObservedKind): string | undefined {
     if (!SESSION_ID.test(nativeId)) return undefined;
     if (!kind || kind === 'claude-code') {
-      if (!nativeId.startsWith('agent-')) {
-        for (const dir of this.dirs) {
-          let names: string[] = [];
-          try {
-            names = readdirSync(join(dir, 'projects'));
-          } catch {}
-          for (const s of names) {
-            const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
-            if (f && !isClaudeSubagentPath(f, nativeId) && !safeClaudeHeader(f)?.sidechain) return f;
-          }
-        }
-      }
+      const f = findClaudeTranscriptInDirs(this.dirs, nativeId);
+      if (f) return f;
     }
     if (!kind || kind === 'codex') {
       const f = this.findCodexRollout(nativeId);
@@ -1536,21 +1546,12 @@ export class Discovery {
 
   /** Locate `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` without filtering subagents. */
   private findAgyTranscriptRaw(id: string): string | undefined {
-    for (const dir of this.getAgyDirs()) {
-      const logs = join(dir, 'brain', id, '.system_generated', 'logs');
-      const primary = realFile(join(logs, 'transcript.jsonl'));
-      if (primary) return primary;
-      const full = realFile(join(logs, 'transcript_full.jsonl'));
-      if (full) return full;
-    }
-    return undefined;
+    return findAgyTranscriptRawInDirs(this.getAgyDirs(), id);
   }
 
   /** Locate a non-subagent `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). */
   private findAgyTranscript(id: string): string | undefined {
-    const f = this.findAgyTranscriptRaw(id);
-    if (!f || agyTranscriptMeta(f)?.subagent) return undefined;
-    return f;
+    return findAgyTranscriptInDirs(this.getAgyDirs(), id);
   }
 
   /** Locate the newest Codex rollout (including subagents, for subagent detection) whose id equals `id`. */
@@ -1595,69 +1596,12 @@ export class Discovery {
 
   /** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
   private findCodexRollout(id: string): string | undefined {
-    let best: { path: string; mtimeMs: number } | undefined;
-    for (const f of this.walkCodexRollouts(false)) {
-      // Fast filter: filename usually contains the thread id; fall back to session_meta check on match.
-      if (!basename(f.path).includes(id)) continue;
-      const meta = codexRolloutMeta(f.path);
-      if (meta?.id === id && !meta.subagent) {
-        if (!best || f.mtimeMs > best.mtimeMs) best = { path: f.path, mtimeMs: f.mtimeMs };
-      }
-    }
-    return best?.path;
+    return findCodexRolloutInDirs(this.getCodexDirs(), id);
   }
 
   /** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl`; when `recentOnly`, keep only files modified within 14 days. */
   private walkCodexRollouts(recentOnly: boolean): { path: string; mtimeMs: number; birthMs: number }[] {
-    const out: { path: string; mtimeMs: number; birthMs: number }[] = [];
-    const cutoffMs = recentOnly ? (this.o.now ?? Date.now)() - 14 * 24 * 3600 * 1000 : 0;
-    for (const home of this.getCodexDirs()) {
-      const root = join(home, 'sessions');
-      let years: string[] = [];
-      try {
-        years = readdirSync(root);
-      } catch {
-        continue;
-      }
-      for (const y of years) {
-        if (!/^\d{4}$/.test(y)) continue;
-        let months: string[] = [];
-        try {
-          months = readdirSync(join(root, y));
-        } catch {
-          continue;
-        }
-        for (const mo of months) {
-          if (!/^\d{2}$/.test(mo)) continue;
-          let days: string[] = [];
-          try {
-            days = readdirSync(join(root, y, mo));
-          } catch {
-            continue;
-          }
-          for (const d of days) {
-            if (!/^\d{2}$/.test(d)) continue;
-            const folder = join(root, y, mo, d);
-            let names: string[] = [];
-            try {
-              names = readdirSync(folder);
-            } catch {
-              continue;
-            }
-            for (const n of names) {
-              if (!n.startsWith('rollout-') || !n.endsWith('.jsonl')) continue;
-              const p = join(folder, n);
-              try {
-                const st = statSync(p);
-                if (!st.isFile() || (recentOnly && st.mtimeMs < cutoffMs)) continue;
-                out.push({ path: realpathSync(p), mtimeMs: st.mtimeMs, birthMs: st.birthtimeMs || st.mtimeMs });
-              } catch {}
-            }
-          }
-        }
-      }
-    }
-    return out;
+    return walkCodexRolloutsInDirs(this.getCodexDirs(), recentOnly, this.o.now);
   }
 
   private inRoots(cwd: string, real: string | undefined): boolean {
@@ -2144,8 +2088,149 @@ function claudeSubagentState(path: string, mtimeMs: number, now: number): ExecOb
   return now - mtimeMs <= CHILD_ACTIVE_WINDOW_MS ? 'running' : 'ended';
 }
 
+/** Locate a non-subagent Claude Code transcript `<dir>/projects/<slug>/<id>.jsonl`. */
+export function findClaudeTranscriptInDirs(claudeDirs: readonly string[], id: string, cwd?: string): string | undefined {
+  if (!SESSION_ID.test(id) || id.startsWith('agent-')) return undefined;
+  const slugs: string[] = [];
+  if (cwd) {
+    slugs.push(claudeSlug(cwd));
+    try {
+      const real = realpathSync(cwd);
+      const s = claudeSlug(real);
+      if (!slugs.includes(s)) slugs.push(s);
+    } catch {}
+  }
+  for (const dir of claudeDirs) {
+    for (const s of slugs) {
+      const f = realFile(join(dir, 'projects', s, `${id}.jsonl`));
+      if (f && !isClaudeSubagentPath(f, id) && !safeClaudeHeader(f)?.sidechain) return f;
+    }
+    let names: string[] = [];
+    try {
+      names = readdirSync(join(dir, 'projects'));
+    } catch {}
+    for (const s of names) {
+      const f = realFile(join(dir, 'projects', s, `${id}.jsonl`));
+      if (f && !isClaudeSubagentPath(f, id) && !safeClaudeHeader(f)?.sidechain) return f;
+    }
+  }
+  return undefined;
+}
+
+function findAgyTranscriptRawInDirs(agyDirs: readonly string[], id: string): string | undefined {
+  for (const dir of agyDirs) {
+    const logs = join(dir, 'brain', id, '.system_generated', 'logs');
+    const primary = realFile(join(logs, 'transcript.jsonl'));
+    if (primary) return primary;
+    const full = realFile(join(logs, 'transcript_full.jsonl'));
+    if (full) return full;
+  }
+  return undefined;
+}
+
+/** Locate a non-subagent `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). */
+export function findAgyTranscriptInDirs(agyDirs: readonly string[], id: string): string | undefined {
+  if (!SESSION_ID.test(id)) return undefined;
+  const f = findAgyTranscriptRawInDirs(agyDirs, id);
+  if (!f || agyTranscriptMeta(f)?.subagent) return undefined;
+  return f;
+}
+
+/** Extract a non-subagent `agy` session id from a transcript path under `agyDirs`. */
+export function agySessionIdFromPath(agyDirs: readonly string[], path: string): string | undefined {
+  const real = realFile(path);
+  if (!real || !real.endsWith('.jsonl')) return undefined;
+  for (const dir of agyDirs) {
+    const bases = new Set<string>([join(dir, 'brain') + sep]);
+    try {
+      bases.add(join(realpathSync(dir), 'brain') + sep);
+    } catch {}
+    for (const brain of bases) {
+      if (!real.startsWith(brain)) continue;
+      const parts = real.slice(brain.length).split(sep);
+      const id = parts[0];
+      if (id && SESSION_ID.test(id) && parts[1] === '.system_generated' && parts[2] === 'logs') {
+        if (agyTranscriptMeta(real)?.subagent) return undefined;
+        return id;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl`; when `recentOnly`, keep only files modified within 14 days. */
+function walkCodexRolloutsInDirs(
+  codexDirs: readonly string[],
+  recentOnly: boolean,
+  now?: () => number,
+): { path: string; mtimeMs: number; birthMs: number }[] {
+  const out: { path: string; mtimeMs: number; birthMs: number }[] = [];
+  const cutoffMs = recentOnly ? (now ?? Date.now)() - 14 * 24 * 3600 * 1000 : 0;
+  for (const home of codexDirs) {
+    const root = join(home, 'sessions');
+    let years: string[] = [];
+    try {
+      years = readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const y of years) {
+      if (!/^\d{4}$/.test(y)) continue;
+      let months: string[] = [];
+      try {
+        months = readdirSync(join(root, y));
+      } catch {
+        continue;
+      }
+      for (const mo of months) {
+        if (!/^\d{2}$/.test(mo)) continue;
+        let days: string[] = [];
+        try {
+          days = readdirSync(join(root, y, mo));
+        } catch {
+          continue;
+        }
+        for (const d of days) {
+          if (!/^\d{2}$/.test(d)) continue;
+          const folder = join(root, y, mo, d);
+          let names: string[] = [];
+          try {
+            names = readdirSync(folder);
+          } catch {
+            continue;
+          }
+          for (const n of names) {
+            if (!n.startsWith('rollout-') || !n.endsWith('.jsonl')) continue;
+            const p = join(folder, n);
+            try {
+              const st = statSync(p);
+              if (!st.isFile() || (recentOnly && st.mtimeMs < cutoffMs)) continue;
+              out.push({ path: realpathSync(p), mtimeMs: st.mtimeMs, birthMs: st.birthtimeMs || st.mtimeMs });
+            } catch {}
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
+export function findCodexRolloutInDirs(codexDirs: readonly string[], id: string): string | undefined {
+  if (!SESSION_ID.test(id)) return undefined;
+  let best: { path: string; mtimeMs: number } | undefined;
+  for (const f of walkCodexRolloutsInDirs(codexDirs, false)) {
+    if (!basename(f.path).includes(id)) continue;
+    const meta = codexRolloutMeta(f.path);
+    if (meta?.id === id && !meta.subagent) {
+      if (!best || f.mtimeMs > best.mtimeMs) best = { path: f.path, mtimeMs: f.mtimeMs };
+    }
+  }
+  return best?.path;
+}
+
 /** All canonical `<codexHome>/sessions/` prefixes (including resolved symlink targets of `sessions/` itself). */
-function codexSessionRoots(codexDirs: readonly string[]): string[] {
+export function codexSessionRoots(codexDirs: readonly string[]): string[] {
   const roots = new Set<string>();
   for (const d of codexDirs) {
     const s = join(d, 'sessions');
@@ -2187,7 +2272,7 @@ export async function readProcOpenCodexFilesBatch(pids: readonly number[], codex
   return (await readProcOpenCodexFilesBatchWithStatus(pids, codexDirs)).map;
 }
 
-async function readProcOpenCodexFilesBatchWithStatus(
+export async function readProcOpenCodexFilesBatchWithStatus(
   pids: readonly number[],
   codexDirs: readonly string[],
 ): Promise<{ map: Map<number, OpenProcessFiles>; unavailable: boolean }> {

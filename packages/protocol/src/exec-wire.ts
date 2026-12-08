@@ -317,6 +317,12 @@ export const EXEC_UPDATE_LIMITS = {
   chunkTimeoutMs: 15_000,
 } as const;
 
+export const EXEC_BLOB_LIMITS = {
+  maxChunkBytes: 256 * 1024,
+  chunkTimeoutMs: 15_000,
+  maxBlobBytes: 64 * 1024 * 1024,
+} as const;
+
 export const ExecutorVersionRelation = Type.Union([
   Type.Literal('current'),
   Type.Literal('behind'),
@@ -1048,6 +1054,7 @@ export const ExecPaneTab = Type.Object({
   current: Type.Boolean(),
   why: Type.Optional(Type.String()),
   since: Type.Optional(Type.Number()),
+  humanTyped: Type.Optional(Type.Boolean()),
 });
 export type ExecPaneTab = Static<typeof ExecPaneTab>;
 
@@ -1098,7 +1105,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1395,17 +1402,51 @@ export const ExecUpdateStatus = Type.Object({
 });
 export type ExecUpdateStatus = Static<typeof ExecUpdateStatus>;
 
+// ---- Pull-based blob transfer over the link (feature `blobs`) ------------
+
+/** Executor -> Host: pull one bounded blob chunk (<= 256 KiB raw). */
+export const ExecBlobChunkGet = Type.Object({
+  t: Type.Literal('blob.chunk.get'),
+  reqId: Type.String({ minLength: 1, maxLength: 128 }),
+  ref: Type.String({ minLength: 1, maxLength: 256 }),
+  offset: Count,
+  length: Type.Integer({ minimum: 1, maximum: EXEC_BLOB_LIMITS.maxChunkBytes }),
+});
+export type ExecBlobChunkGet = Static<typeof ExecBlobChunkGet>;
+
+/** Host -> Executor: bounded blob chunk payload or error (`forbidden`, `not_found`, `bad_request`, `too_large`, `read_failed`, `busy`). */
+export const ExecBlobChunk = Type.Union([
+  Type.Object({
+    t: Type.Literal('blob.chunk'),
+    reqId: Type.String({ minLength: 1, maxLength: 128 }),
+    ref: Type.String({ minLength: 1, maxLength: 256 }),
+    offset: Count,
+    totalSize: Count,
+    mime: Type.String({ minLength: 1 }),
+    name: Type.Optional(Type.String()),
+    dataBase64: Type.String(),
+    eof: Type.Boolean(),
+  }),
+  Type.Object({
+    t: Type.Literal('blob.chunk'),
+    reqId: Type.String({ minLength: 1, maxLength: 128 }),
+    ref: Type.String({ minLength: 1, maxLength: 256 }),
+    error: Type.Object({ code: Type.String({ minLength: 1 }), message: Type.String() }),
+  }),
+]);
+export type ExecBlobChunk = Static<typeof ExecBlobChunk>;
+
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

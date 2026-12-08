@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
-import { answerQuery, placeCheck, shortenHome } from '../src/query.js';
+import { PaneHerdr } from '../src/pane/herdr.js';
+import { answerQuery, paneCheck, placeCheck, shortenHome } from '../src/query.js';
 import { setup } from './helpers.js';
 
 /*
@@ -50,5 +51,32 @@ describe('place.check', () => {
     expect(shortenHome(join(homedir(), 'src', 'app'))).toBe('~/src/app');
     expect(shortenHome('/srv/x')).toBe('/srv/x');
     expect(shortenHome('/home/someone-else/x', '/home/someone')).toBe('/home/someone-else/x');
+  });
+
+  it('paneCheck accepts codex and agy-flavored acp, and refuses generic stdio acp servers', async () => {
+    const { cfg } = await config({
+      harnesses: {
+        codex: { use: 'codex', executable: '/opt/stub/codex' },
+        agy: { use: 'acp', command: '/opt/stub/agy', args: ['acp'] },
+        stdioAcp: { use: 'acp', command: '/opt/stub/claude-agent-acp', args: [] },
+        fake: { use: 'bridge', command: process.execPath, args: [] },
+      },
+    });
+    const herdrUp = new PaneHerdr({
+      exec: async () => ({
+        ok: true,
+        stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }),
+      }),
+    });
+    expect(await paneCheck({}, 'codex', cfg, herdrUp, 'codex')).toEqual({ ok: true, value: { state: 'ready', server: 'default' } });
+    expect(await paneCheck({}, 'acp', cfg, herdrUp, 'agy')).toEqual({ ok: true, value: { state: 'ready', server: 'default' } });
+    expect(await paneCheck({}, 'acp', cfg, herdrUp, 'stdioAcp')).toMatchObject({
+      ok: false,
+      error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'acp' } },
+    });
+    expect(await paneCheck({}, 'bridge', cfg, herdrUp, 'fake')).toMatchObject({
+      ok: false,
+      error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'bridge' } },
+    });
   });
 });

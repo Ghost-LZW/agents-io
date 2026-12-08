@@ -405,12 +405,14 @@ async function panesCommand(prog: string, stateDir: string, configPath: string, 
   try {
     const { loadConfig } = await import('./config.js');
     const { cleanPanes } = await import('./pane/clean.js');
+    const { paneDriverFor } = await import('./pane/drivers.js');
     const { PaneHerdr } = await import('./pane/herdr.js');
     const { defaultClaudeConfigDirs } = await import('./observe/discover.js');
     const cfg = await loadConfig(configPath);
     if (!cfg.pane || cfg.pane.herdr === 'off') return (process.stdout.write(json ? JSON.stringify({ dryRun, herdr: false, tabs: [] }) + '\n' : 'herdr is off here: no tabs to clean\n'), 0);
     const dirs = [...new Set([...(cfg.pane.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...cfg.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
-    const lines = await cleanPanes({ stateDir, hosts: Object.keys(cfg.hosts), herdr: new PaneHerdr({ ...(cfg.pane.herdrPath ? { path: cfg.pane.herdrPath } : {}) }), claudeConfigDirs: dirs, dryRun });
+    const executables = [...new Set([...cfg.instances.values()].map((i) => paneDriverFor(i.kind)?.executablePath(i)).filter((x): x is string => Boolean(x)))];
+    const lines = await cleanPanes({ stateDir, hosts: Object.keys(cfg.hosts), herdr: new PaneHerdr({ ...(cfg.pane.herdrPath ? { path: cfg.pane.herdrPath } : {}) }), claudeConfigDirs: dirs, executables, dryRun });
     // --json: one object, each tab as cleanPanes said it (`where`, `label`, `state`, `why`).
     if (json) return (process.stdout.write(JSON.stringify({ dryRun, herdr: true, tabs: lines }) + '\n'), 0);
     if (!lines.length) process.stdout.write('no tabs agents-io opened are left here\n');

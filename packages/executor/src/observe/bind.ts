@@ -133,7 +133,7 @@ export class Binder {
       if (hidden.has(p.owner)) continue;
       const pid = pidOf(p.owner);
       const ids = [p.argvId, p.explicitId].filter((i): i is string => i !== undefined).map((i) => key(p.kind, i));
-      if (!mine.some((l) => l.pid === pid && ids.includes(l.id))) continue;
+      if (!mine.some((l) => l.pid === pid && ((l.startSec !== undefined && Math.abs(l.startSec - p.startSec) <= 1) || (l.id !== '' && ids.includes(l.id))))) continue;
       hidden.add(p.owner);
       out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io started it in a pane' });
     }

@@ -207,7 +207,11 @@ describe('closing what agents-io opened in herdr (session-placement §5.7)', () 
     const again = await cli(['input', '--config', join(dir, 'aio.config.json'), '--session', key, '--wait', '--timeout', '60s', 'again']);
     expect(again.code, again.out + again.err + logs()).toBe(0);
     expect(again.out).toContain('echo: again');
-    expect(starts()[1]!.argv).toEqual(['--resume', uuid, '--model', 'claude-e2e-model', '--permission-mode', 'bypassPermissions', '--', 'again']);
+    const resumeArgv = starts()[1]!.argv;
+    const addDirAt = resumeArgv.indexOf('--add-dir');
+    expect(addDirAt).toBeGreaterThan(-1);
+    expect(resumeArgv[addDirAt + 1]).toContain('/session-files/attachments/');
+    expect(resumeArgv).toEqual(['--resume', uuid, '--model', 'claude-e2e-model', '--permission-mode', 'bypassPermissions', '--add-dir', resumeArgv[addDirAt + 1]!, '--', 'again']);
     expect(herdr().panes!.map((p) => p.pane)).toEqual(['w1:p3']);
 
     const closed = await cli(['close', key]);

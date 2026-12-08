@@ -2,10 +2,10 @@ import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
-import { EXEC_CLOSE, EXEC_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
+import { EXEC_BLOB_LIMITS, EXEC_CLOSE, EXEC_FEATURES, EXEC_HOST_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
 import { ExecutorHost } from '../src/host.js';
 import { HostLink } from '../src/link.js';
-import { RemoteHarness } from '../src/session.js';
+import { RemoteHarness, RemoteSession } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
 
 /*
@@ -273,7 +273,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     b.connect(hello());
     expect(a.link.closed).toEqual({ code: EXEC_CLOSE.superseded, reason: 'superseded' });
     expect(a.host.isLive(a.machineId)).toBe(true);
-    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'respond.driven', 'launch.material', 'observed.512', 'session.compacted', 'agent.rpc', 'agent.rpc.as', 'update'] });
+    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'respond.driven', 'launch.material', 'observed.512', 'session.compacted', 'agent.rpc', 'agent.rpc.as', 'update', 'closing.idle'] });
   });
 
   it('sync returns close for already-ended (fully applied and settled) or forgotten observe bindings, and keeps ones with unapplied events or unracked command results', async () => {
@@ -916,5 +916,350 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     a.log.append(KEY, { ...ev3.e, src: execSrc(JID, a.bid, 3) });
     a.host.handled(a.bid);
     expect(a.host.replayProgress()).toEqual({ eventsApplied: 3, queuedEvents: 0, unackedBytes: 0 });
+  });
+
+  it('blob.chunk.get / blob.chunk: streams granted refs in chunks, refuses ungranted refs with forbidden, rehydrates grants from queued/sent outbox rows, and advertises blobs feature only when internalBlobs is wired', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new FakeLog();
+    const payload = Buffer.from('hello-pane-blob-stream-payload');
+    const refA = 'sha256:' + 'a'.repeat(64);
+    const refB = 'sha256:' + 'b'.repeat(64);
+    const store = new Map<string, { bytes: Buffer; mime: string; name?: string }>([
+      [refA, { bytes: payload, mime: 'image/png', name: 'shot.png' }],
+      [refB, { bytes: Buffer.from('secret'), mime: 'text/plain' }],
+    ]);
+    const internalBlobs = {
+      async stat(ref: string) {
+        const entry = store.get(ref);
+        return entry ? { size: entry.bytes.byteLength, mime: entry.mime, ...(entry.name ? { name: entry.name } : {}) } : undefined;
+      },
+      async readChunk(ref: string, offset: number, length: number) {
+        const entry = store.get(ref);
+        if (!entry || offset > entry.bytes.byteLength) return undefined;
+        const slice = entry.bytes.subarray(offset, offset + length);
+        return { bytes: new Uint8Array(slice), totalSize: entry.bytes.byteLength, mime: entry.mime, ...(entry.name ? { name: entry.name } : {}) };
+      },
+    };
+    const host = ExecutorHost.of(db, { events: log.events, internalBlobs });
+    host.publicUrl = 'http://h';
+    const { machineId } = await enrolled(host, 'box-blobs', 'blobs-machine-1234567890');
+    const m = host.machine('box-blobs')!;
+    const bid = host.pin('chat:blobs', 'claude-a', m).bid;
+    const link = new FakeLink(host, machineId);
+    link.connect(hello());
+    expect(link.frames('welcome')[0]!.features).toContain(EXEC_HOST_FEATURES.blobs);
+    expect(link.frames('welcome')[0]!.features).toContain(EXEC_HOST_FEATURES.closingIdle);
+
+    // Ungranted ref is refused `forbidden`.
+    expect(await host.handleBlobChunkGet(machineId, { t: 'blob.chunk.get', reqId: 'r0', ref: refB, offset: 0, length: 64 })).toEqual({
+      t: 'blob.chunk',
+      reqId: 'r0',
+      ref: refB,
+      error: { code: 'forbidden', message: 'blob ref is not granted to this machine' },
+    });
+
+    // Enqueue startTurn with mediaBlocks -> grants refA to machineId.
+    host.enqueue(
+      bid,
+      'startTurn',
+      execCid.startTurn('t_blob_1'),
+      {
+        gen: 1,
+        turnId: 't_blob_1',
+        inputs: [
+          {
+            id: 'in_1',
+            source: { channel: 'cli', account: 'default', conversationId: 'c1' },
+            at: 1,
+            content: [{ type: 'image', ref: refA, mime: 'image/png', name: 'shot.png' }],
+          },
+        ],
+      },
+      't_blob_1',
+    );
+
+    // Stream in 10-byte chunks.
+    const c1 = await host.handleBlobChunkGet(machineId, { t: 'blob.chunk.get', reqId: 'r1', ref: refA, offset: 0, length: 10 });
+    expect(c1).toEqual({
+      t: 'blob.chunk',
+      reqId: 'r1',
+      ref: refA,
+      offset: 0,
+      totalSize: payload.byteLength,
+      mime: 'image/png',
+      name: 'shot.png',
+      dataBase64: payload.subarray(0, 10).toString('base64'),
+      eof: false,
+    });
+    const c2 = await host.handleBlobChunkGet(machineId, { t: 'blob.chunk.get', reqId: 'r2', ref: refA, offset: 10, length: 64 });
+    expect(c2).toEqual({
+      t: 'blob.chunk',
+      reqId: 'r2',
+      ref: refA,
+      offset: 10,
+      totalSize: payload.byteLength,
+      mime: 'image/png',
+      name: 'shot.png',
+      dataBase64: payload.subarray(10).toString('base64'),
+      eof: true,
+    });
+    // Out-of-range offset returns bad_request.
+    const badOff = await host.handleBlobChunkGet(machineId, { t: 'blob.chunk.get', reqId: 'r3', ref: refA, offset: payload.byteLength, length: 10 });
+    expect(badOff).toMatchObject({ t: 'blob.chunk', reqId: 'r3', ref: refA, error: { code: 'bad_request' } });
+
+    // Simulate sending the outbox row (`state = 'sent'`) and restarting host on a fresh DB wrapper (new WeakMap entry via a copied db or separate test):
+    // Move row to 'sent' and open a fresh SQLite DB / host? Wait: ExecutorHost.of caches per DatabaseSync instance, so test rehydration via a second DatabaseSync or file DB:
+    const dir = tmp();
+    const dbPath = join(dir, 'rehydrate.db');
+    const db1 = new DatabaseSync(dbPath);
+    const h1 = ExecutorHost.of(db1, { events: () => [], internalBlobs });
+    h1.publicUrl = 'http://h';
+    const m1 = await enrolled(h1, 'box-r', 'rehydrate-machine-1234');
+    const mRow = h1.machine('box-r')!;
+    const bid1 = h1.pin('chat:r', 'claude-a', mRow).bid;
+    h1.enqueue(
+      bid1,
+      'startTurn',
+      execCid.startTurn('t_r1'),
+      {
+        gen: 1,
+        turnId: 't_r1',
+        inputs: [{ id: 'i1', source: { channel: 'cli', account: 'default', conversationId: 'c1' }, at: 1, content: [{ type: 'file', ref: refA, mime: 'image/png' }] }],
+      },
+      't_r1',
+    );
+    db1.prepare("UPDATE module_executors_outbox SET state = 'sent' WHERE bid = ?").run(bid1);
+    db1.close();
+
+    const db2 = new DatabaseSync(dbPath);
+    const h2 = ExecutorHost.of(db2, { events: () => [], internalBlobs });
+    const rehydrated = await h2.handleBlobChunkGet(m1.machineId, { t: 'blob.chunk.get', reqId: 'r4', ref: refA, offset: 0, length: 100 });
+    expect(rehydrated).toMatchObject({ t: 'blob.chunk', reqId: 'r4', ref: refA, totalSize: payload.byteLength, eof: true });
+    expect(await h2.handleBlobChunkGet(m1.machineId, { t: 'blob.chunk.get', reqId: 'r5', ref: refB, offset: 0, length: 100 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'r5',
+      ref: refB,
+      error: { code: 'forbidden' },
+    });
+    db2.close();
+
+    // HostLink handles blob.chunk.get frame over WebSocket events.
+    const sentFrames: string[] = [];
+    const fakeWs = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      CLOSED: 3,
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (d: string) => sentFrames.push(d),
+      ping: () => {},
+      close: () => {
+        fakeWs.readyState = 3;
+        fakeWs.emit('close');
+      },
+      terminate: () => {},
+    });
+    const wsLink = new HostLink(fakeWs as never, machineId, host, '127.0.0.1');
+    fakeWs.emit('message', Buffer.from(JSON.stringify(hello())), false);
+    fakeWs.emit('message', Buffer.from(JSON.stringify({ t: 'blob.chunk.get', reqId: 'ws1', ref: refA, offset: 0, length: 10 })), false);
+    await new Promise((r) => setTimeout(r, 20));
+    const parsedSent = sentFrames.map((s) => JSON.parse(s) as { t: string; reqId?: string; eof?: boolean });
+    expect(parsedSent.some((f) => f.t === 'blob.chunk' && f.reqId === 'ws1' && f.eof === false)).toBe(true);
+    wsLink.close(1000, 'done');
+  });
+
+  it('enforces cross-machine blob isolation, revoke grant cleanup, 0-byte & too_large handling, HostLink concurrency cap, and queued-only grant rehydration', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new FakeLog();
+    const refA = 'sha256:' + 'c'.repeat(64);
+    const refEmpty = 'sha256:' + 'd'.repeat(64);
+    const refHuge = 'sha256:' + 'e'.repeat(64);
+    const refQueued = 'sha256:' + '1'.repeat(64);
+    const refDone = 'sha256:' + '2'.repeat(64);
+    const refAbandoned = 'sha256:' + '3'.repeat(64);
+    let pauseRead: (() => void) | undefined;
+    const internalBlobs = {
+      async stat(ref: string) {
+        if (ref === refEmpty) return { size: 0, mime: 'application/octet-stream', name: 'empty.bin' };
+        if (ref === refHuge) return { size: EXEC_BLOB_LIMITS.maxBlobBytes + 1, mime: 'application/octet-stream' };
+        return { size: 5, mime: 'text/plain', name: 'ok.txt' };
+      },
+      async readChunk(ref: string, offset: number, length: number) {
+        if (ref === refA && pauseRead) {
+          await new Promise<void>((resolve) => {
+            const prev = pauseRead!;
+            pauseRead = () => {
+              prev();
+              resolve();
+            };
+          });
+        }
+        if (ref === refEmpty) return { bytes: new Uint8Array(0), totalSize: 0, mime: 'application/octet-stream', name: 'empty.bin' };
+        const buf = Buffer.from('hello').subarray(offset, offset + length);
+        return { bytes: new Uint8Array(buf), totalSize: 5, mime: 'text/plain', name: 'ok.txt' };
+      },
+    };
+    const host = ExecutorHost.of(db, { events: log.events, internalBlobs });
+    host.publicUrl = 'http://h';
+    const m1 = await enrolled(host, 'box-m1', 'm1-machine-123456789012');
+    const m2 = await enrolled(host, 'box-m2', 'm2-machine-123456789012');
+    const bid1 = host.pin('chat:m1', 'claude-a', host.machine('box-m1')!).bid;
+    const grantBody = (turnId: string, ref: string) => ({
+      gen: 1,
+      turnId,
+      inputs: [{ id: `in_${turnId}`, source: { channel: 'cli', account: 'default', conversationId: 'c1' }, at: 1, content: [{ type: 'file', ref, mime: 'application/octet-stream' }] }],
+    });
+    host.enqueue(bid1, 'startTurn', execCid.startTurn('t_m1_a'), grantBody('t_m1_a', refA), 't_m1_a');
+    host.enqueue(bid1, 'startTurn', execCid.startTurn('t_m1_e'), grantBody('t_m1_e', refEmpty), 't_m1_e');
+    host.enqueue(bid1, 'startTurn', execCid.startTurn('t_m1_h'), grantBody('t_m1_h', refHuge), 't_m1_h');
+
+    // Cross-machine forbidden isolation: m2 cannot read m1's granted ref.
+    expect(await host.handleBlobChunkGet(m2.machineId, { t: 'blob.chunk.get', reqId: 'x1', ref: refA, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'x1',
+      ref: refA,
+      error: { code: 'forbidden' },
+    });
+
+    // 0-byte blob chunk returns eof: true and dataBase64: ''.
+    expect(await host.handleBlobChunkGet(m1.machineId, { t: 'blob.chunk.get', reqId: 'z1', ref: refEmpty, offset: 0, length: 64 })).toEqual({
+      t: 'blob.chunk',
+      reqId: 'z1',
+      ref: refEmpty,
+      offset: 0,
+      totalSize: 0,
+      mime: 'application/octet-stream',
+      name: 'empty.bin',
+      dataBase64: '',
+      eof: true,
+    });
+
+    // Over-limit blob returns too_large.
+    expect(await host.handleBlobChunkGet(m1.machineId, { t: 'blob.chunk.get', reqId: 'h1', ref: refHuge, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'h1',
+      ref: refHuge,
+      error: { code: 'too_large' },
+    });
+
+    // HostLink concurrency cap (MAX_BLOB_CHUNKS_IN_FLIGHT = 2) returns busy on 3rd concurrent request.
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const ws = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      CLOSED: 3,
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => sentFrames.push(JSON.parse(raw) as Record<string, unknown>),
+      ping: () => {},
+      close: () => {
+        ws.readyState = 3;
+        ws.emit('close');
+      },
+      terminate: () => {},
+    });
+    const waiters: Array<() => void> = [];
+    (internalBlobs as { readChunk: typeof internalBlobs.readChunk }).readChunk = async (ref, offset, length) => {
+      if (ref === refA) await new Promise<void>((r) => waiters.push(r));
+      const buf = Buffer.from('hello').subarray(offset, offset + length);
+      return { bytes: new Uint8Array(buf), totalSize: 5, mime: 'text/plain', name: 'ok.txt' };
+    };
+    const link = new HostLink(ws as never, m1.machineId, host, '127.0.0.1');
+    ws.emit('message', Buffer.from(JSON.stringify(hello())), false);
+    ws.emit('message', Buffer.from(JSON.stringify({ t: 'blob.chunk.get', reqId: 'c1', ref: refA, offset: 0, length: 4 })), false);
+    ws.emit('message', Buffer.from(JSON.stringify({ t: 'blob.chunk.get', reqId: 'c2', ref: refA, offset: 0, length: 4 })), false);
+    ws.emit('message', Buffer.from(JSON.stringify({ t: 'blob.chunk.get', reqId: 'c3', ref: refA, offset: 0, length: 4 })), false);
+    expect(sentFrames.find((f) => f.t === 'blob.chunk' && f.reqId === 'c3')).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'c3',
+      ref: refA,
+      error: { code: 'busy' },
+    });
+    while (waiters.length < 2) await new Promise((r) => setTimeout(r, 5));
+    waiters.splice(0).forEach((w) => w());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sentFrames.find((f) => f.t === 'blob.chunk' && f.reqId === 'c1')).toMatchObject({ t: 'blob.chunk', reqId: 'c1', eof: false });
+    expect(sentFrames.find((f) => f.t === 'blob.chunk' && f.reqId === 'c2')).toMatchObject({ t: 'blob.chunk', reqId: 'c2', eof: false });
+    link.close(1000, 'done');
+
+    // host.revoke() clears blob grants for that machine.
+    host.revoke('box-m1', 'owner');
+    expect(await host.handleBlobChunkGet(m1.machineId, { t: 'blob.chunk.get', reqId: 'rv1', ref: refA, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'rv1',
+      ref: refA,
+      error: { code: 'forbidden' },
+    });
+
+    // Rehydration grants only 'queued' / 'sent' rows, never 'done' or 'abandoned'.
+    const dbPath = join(tmp(), 'rehydrate-states.db');
+    const db1 = new DatabaseSync(dbPath);
+    const h1 = ExecutorHost.of(db1, { events: () => [], internalBlobs });
+    h1.publicUrl = 'http://h';
+    const mr = await enrolled(h1, 'box-rs', 'rehydrate-states-123456');
+    const bidR = h1.pin('chat:rs', 'claude-a', h1.machine('box-rs')!).bid;
+    h1.enqueue(bidR, 'startTurn', execCid.startTurn('t_q'), grantBody('t_q', refQueued), 't_q');
+    h1.enqueue(bidR, 'startTurn', execCid.startTurn('t_d'), grantBody('t_d', refDone), 't_d');
+    h1.enqueue(bidR, 'startTurn', execCid.startTurn('t_ab'), grantBody('t_ab', refAbandoned), 't_ab');
+    db1.prepare("UPDATE module_executors_outbox SET state = 'done' WHERE turn_id = 't_d'").run();
+    db1.prepare("UPDATE module_executors_outbox SET state = 'abandoned' WHERE turn_id = 't_ab'").run();
+    db1.close();
+
+    const db2 = new DatabaseSync(dbPath);
+    const h2 = ExecutorHost.of(db2, { events: () => [], internalBlobs });
+    expect(await h2.handleBlobChunkGet(mr.machineId, { t: 'blob.chunk.get', reqId: 'rq', ref: refQueued, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'rq',
+      ref: refQueued,
+      eof: true,
+    });
+    expect(await h2.handleBlobChunkGet(mr.machineId, { t: 'blob.chunk.get', reqId: 'rd', ref: refDone, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'rd',
+      ref: refDone,
+      error: { code: 'forbidden' },
+    });
+    expect(await h2.handleBlobChunkGet(mr.machineId, { t: 'blob.chunk.get', reqId: 'rab', ref: refAbandoned, offset: 0, length: 64 })).toMatchObject({
+      t: 'blob.chunk',
+      reqId: 'rab',
+      ref: refAbandoned,
+      error: { code: 'forbidden' },
+    });
+    db2.close();
+  });
+
+  it('pending: sentinel nativeId on session.bound is not persisted into host.setBinding / route.nativeId', async () => {
+    const a = await machine();
+    a.link.connect(hello());
+    a.host.setBinding(a.bid, { esid: `e_${'e'.repeat(26)}`, nativeId: 'pending:launch-1' });
+    expect(a.host.route(a.bid)?.nativeId).toBeUndefined();
+
+    // RemoteSession stream receiving session.bound with pending: does not persist it on route.
+    const kernel = { db: a.db, events: a.log.events } as never;
+    const session = new RemoteSession(a.host, a.bid, a.m, KEY, 1, kernel, () => {});
+    const it = session.events[Symbol.asyncIterator]();
+    a.host.event(
+      a.link,
+      ev(a.bid, 1, {
+        t: 'session.bound',
+        nativeId: 'pending:launch-1',
+        observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', origin: 'pane', starting: true },
+      }),
+    );
+    const first = await it.next();
+    expect((first.value as { body: { nativeId: string } }).body.nativeId).toBe('pending:launch-1');
+    expect(a.host.route(a.bid)?.nativeId).toBeUndefined();
+
+    // Once real nativeId arrives, it IS persisted.
+    a.host.event(
+      a.link,
+      ev(a.bid, 2, {
+        t: 'session.bound',
+        nativeId: 'real-session-1',
+        observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane' },
+      }),
+    );
+    const second = await it.next();
+    expect((second.value as { body: { nativeId: string } }).body.nativeId).toBe(`${a.machineId}/real-session-1`);
+    expect(a.host.route(a.bid)?.nativeId).toBe('real-session-1');
+    session.end();
   });
 });

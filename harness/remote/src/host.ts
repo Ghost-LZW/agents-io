@@ -1,5 +1,6 @@
 import {
   compareSemver,
+  EXEC_BLOB_LIMITS,
   EXEC_CLOSE,
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
@@ -8,8 +9,12 @@ import {
   EXEC_VERSION,
   execCid,
   hasValidExecRpcAuth,
+  mediaBlocks,
   parseExecSrc,
   parseSemver,
+  type ContentBlock,
+  type ExecBlobChunk,
+  type ExecBlobChunkGet,
   type ExecEv,
   type ExecHello,
   type ExecHostFrame,
@@ -33,6 +38,7 @@ import {
   type HarnessTurnView,
   type KernelAgentRpcRequest,
   type KernelAgentRpcResult,
+  type KernelContext,
   type KernelDatabase,
   type PlacementMachineUpdate,
   type ReplayProgress,
@@ -172,6 +178,8 @@ export interface ExecutorHostOptions {
   head?: (sessionKey: string) => number;
   /** Optional O(1) indexed turn/request view (`HarnessKernel.turnView`). */
   turnView?: (sessionKey: string) => HarnessTurnView;
+  /** Builtin-only bounded range-read access to the host's blob store. */
+  internalBlobs?: KernelContext['internalBlobs'];
 }
 
 /** An error the host's harness kind throws, with a code the session layer reports. */
@@ -207,6 +215,7 @@ export class ExecutorHost {
     if (o.events && !h.events) h.events = o.events;
     if (o.head && !h.head) h.head = o.head;
     if (o.turnView && !h.turnView) h.turnView = o.turnView;
+    if (o.internalBlobs && !h.internalBlobs) h.internalBlobs = o.internalBlobs;
     if (o.log && h.log === noLog) h.log = o.log;
     return h;
   }
@@ -233,6 +242,8 @@ export class ExecutorHost {
   private events: ExecutorHostOptions['events'];
   private head: ExecutorHostOptions['head'];
   private turnView: ExecutorHostOptions['turnView'];
+  private internalBlobs: KernelContext['internalBlobs'];
+  private readonly blobGrants = new Map<string, Set<string>>();
   private readonly links = new Map<string, LinkHandle>();
   private readonly routes = new Map<string, Route>();
   /** Recent automatic follow/adopt refusals per `<machineId>/<nativeId>`, surfaced so refusals are never silent. */
@@ -304,7 +315,9 @@ export class ExecutorHost {
     this.events = o.events;
     this.head = o.head;
     this.turnView = o.turnView;
+    this.internalBlobs = o.internalBlobs;
     ensureTables(db);
+    this.rehydrateBlobGrants();
     this.hostId = this.hostIdentity();
     this.hostEpoch = this.raiseEpoch();
     this.enroll = new Enrollment(db, { hostId: () => this.hostId, publicUrl: () => this.publicUrl, audit: (m, w, d) => this.audit(m, w, d), onWaiting: (j) => this.joinWaiting(j) });
@@ -548,6 +561,7 @@ export class ExecutorHost {
    */
   revoke(name: string, by?: string): { machineId: string } {
     const m = this.enroll.revoke(name, by);
+    this.blobGrants.delete(m.machineId);
     // HX-3 / HX-12: revoke all machine session tokens BEFORE closing the link (4403).
     this.sessionTokens?.revokeMachineTokens(m.machineId);
     const link = this.links.get(m.machineId);
@@ -702,9 +716,88 @@ export class ExecutorHost {
   setBinding(bid: string, o: { esid?: string; nativeId?: string }): void {
     const r = this.route(bid);
     if (!r) return;
+    const nativeId = o.nativeId !== undefined && !o.nativeId.startsWith('pending:') ? o.nativeId : undefined;
     if (o.esid !== undefined) r.esid = o.esid;
-    if (o.nativeId !== undefined) r.nativeId = o.nativeId;
-    this.db.prepare('UPDATE module_executors_sessions SET esid = COALESCE(?, esid), native_id = COALESCE(?, native_id) WHERE bid = ?').run(o.esid ?? null, o.nativeId ?? null, bid);
+    if (nativeId !== undefined) r.nativeId = nativeId;
+    this.db.prepare('UPDATE module_executors_sessions SET esid = COALESCE(?, esid), native_id = COALESCE(?, native_id) WHERE bid = ?').run(o.esid ?? null, nativeId ?? null, bid);
+  }
+
+  private grantBlobsFromBody(machineId: string, body: Record<string, unknown>): void {
+    const inputs = body.inputs;
+    if (!Array.isArray(inputs)) return;
+    let set = this.blobGrants.get(machineId);
+    for (const inp of inputs) {
+      if (!inp || typeof inp !== 'object') continue;
+      const content = (inp as { content?: unknown }).content;
+      if (!Array.isArray(content)) continue;
+      for (const block of mediaBlocks(content as readonly ContentBlock[])) {
+        if (typeof block.ref === 'string' && block.ref.length > 0) {
+          if (!set) this.blobGrants.set(machineId, (set = new Set()));
+          set.add(block.ref);
+        }
+      }
+    }
+  }
+
+  private rehydrateBlobGrants(): void {
+    const rows = this.db
+      .prepare("SELECT s.machine_id, o.body_json FROM module_executors_outbox o JOIN module_executors_sessions s ON s.bid = o.bid WHERE o.op = 'startTurn' AND o.state IN ('queued', 'sent')")
+      .all() as Array<{ machine_id: string; body_json: string }>;
+    for (const row of rows) {
+      try {
+        const body = JSON.parse(row.body_json) as Record<string, unknown>;
+        this.grantBlobsFromBody(row.machine_id, body);
+      } catch {
+        // Ignore malformed outbox JSON during rehydration.
+      }
+    }
+  }
+
+  /** Serve one bounded range-read of a blob granted to `machineId` (`blob.chunk.get`). */
+  async handleBlobChunkGet(machineId: string, req: ExecBlobChunkGet): Promise<ExecBlobChunk> {
+    const err = (code: string, message: string): ExecBlobChunk => ({ t: 'blob.chunk', reqId: req.reqId, ref: req.ref, error: { code, message } });
+    if (!this.blobGrants.get(machineId)?.has(req.ref)) {
+      return err('forbidden', 'blob ref is not granted to this machine');
+    }
+    if (!this.internalBlobs) {
+      return err('not_found', 'blob store unavailable');
+    }
+    if (
+      !Number.isInteger(req.offset) ||
+      req.offset < 0 ||
+      !Number.isInteger(req.length) ||
+      req.length < 1 ||
+      req.length > EXEC_BLOB_LIMITS.maxChunkBytes
+    ) {
+      return err('bad_request', 'invalid chunk offset or length');
+    }
+    try {
+      const info = await this.internalBlobs.stat(req.ref);
+      if (!info) return err('not_found', 'blob not found');
+      if (info.size > EXEC_BLOB_LIMITS.maxBlobBytes) return err('too_large', 'blob exceeds maxBlobBytes');
+      if (req.offset > info.size || (info.size > 0 && req.offset >= info.size)) {
+        return err('bad_request', 'chunk offset out of range');
+      }
+      const readLen = Math.min(req.length, EXEC_BLOB_LIMITS.maxChunkBytes);
+      const chunk = await this.internalBlobs.readChunk(req.ref, req.offset, readLen);
+      if (!chunk) return err('not_found', 'blob not found');
+      const dataBase64 = Buffer.from(chunk.bytes.buffer, chunk.bytes.byteOffset, chunk.bytes.byteLength).toString('base64');
+      const eof = req.offset + chunk.bytes.byteLength >= chunk.totalSize;
+      return {
+        t: 'blob.chunk',
+        reqId: req.reqId,
+        ref: req.ref,
+        offset: req.offset,
+        totalSize: chunk.totalSize,
+        mime: chunk.mime,
+        ...(chunk.name !== undefined ? { name: chunk.name } : {}),
+        dataBase64,
+        eof,
+      };
+    } catch (e) {
+      this.log('warn', `blob.chunk.get failed for ${machineId} ${req.ref}: ${e instanceof Error ? e.message : String(e)}`);
+      return err('read_failed', 'blob read failed');
+    }
   }
 
   // ---- the outbox (§5.3, §7.1) ---------------------------------------------------
@@ -714,6 +807,10 @@ export class ExecutorHost {
    * The same `cid` again is the same command: nothing new is recorded. Sent by `pump`.
    */
   enqueue(bid: string, op: string, cid: string, body: Record<string, unknown>, turnId?: string): void {
+    if (op === 'startTurn') {
+      const machineId = this.routes.get(bid)?.machineId ?? this.sessionByBid(bid)?.machine_id;
+      if (machineId) this.grantBlobsFromBody(machineId, body);
+    }
     if (this.db.prepare('SELECT 1 FROM module_executors_outbox WHERE bid = ? AND cid = ?').get(bid, cid)) return;
     const n = ((this.db.prepare('SELECT MAX(n) AS n FROM module_executors_outbox WHERE bid = ?').get(bid) as { n: number | null }).n ?? 0) + 1;
     this.db
@@ -1090,7 +1187,18 @@ export class ExecutorHost {
       hostEpoch: this.hostEpoch,
       linkEpoch,
       limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } },
-      features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc, EXEC_HOST_FEATURES.agentRpcAs, EXEC_HOST_FEATURES.update],
+      features: [
+        EXEC_HOST_FEATURES.respond,
+        EXEC_HOST_FEATURES.respondDriven,
+        EXEC_HOST_FEATURES.launchMaterial,
+        EXEC_HOST_FEATURES.observed512,
+        EXEC_HOST_FEATURES.compacted,
+        EXEC_HOST_FEATURES.agentRpc,
+        EXEC_HOST_FEATURES.agentRpcAs,
+        EXEC_HOST_FEATURES.update,
+        ...(this.internalBlobs ? [EXEC_HOST_FEATURES.blobs] : []),
+        EXEC_HOST_FEATURES.closingIdle,
+      ],
       ...(release ? { release } : {}),
     };
   }

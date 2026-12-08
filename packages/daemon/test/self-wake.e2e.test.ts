@@ -285,12 +285,12 @@ describe('Self-Wake Timers E2E (Part A)', () => {
 
     // Zero `input.rejected` events for the trusted system wakes on the hosted pane!
     expect(of(w.gw.hub.log.read('s:pane', 0), 'input.rejected')).toEqual([]);
-    // Prove `Lane.observedRefusal` IS genuinely active on `s:pane`: a non-owner guest input MUST be rejected `terminal_owner_only`!
+    // Hosted pane (`origin: 'pane'`) delegates input authorization to `policy.admit` (no `terminal_owner_only`), while a hand-opened terminal enforces `terminal_owner_only`.
     const guestRes = await w.gw.command(
-      { type: 'input', sessionKey: 's:pane', mode: 'queue', input: { content: [{ type: 'text', text: 'untrusted guest' }] } },
+      { type: 'input', sessionKey: 's:pane', mode: 'queue', input: { content: [{ type: 'text', text: 'admitted guest' }] } },
       { kind: 'human', principal: { id: 'fake:guest', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
     );
-    expect(guestRes).toMatchObject({ ok: false, code: 'terminal_owner_only' });
+    expect(guestRes).toMatchObject({ ok: true });
     expect(w.gw.listen.manager.getTimer(selfTimer.id)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
     expect(w.gw.listen.manager.getTimer(paneTimer.id)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
   });

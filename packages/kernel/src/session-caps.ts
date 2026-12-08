@@ -28,10 +28,25 @@ const INPUT: Record<string, SessionCaps['input']> = { none: 'none', pane: 'limit
 
 export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
   const o = s.observe;
+  const isPaneHosted = o?.origin === 'pane';
   // An observed session's input as it declares it (an unknown value: left out); any other session takes input.
   const input = o ? INPUT[o.input] : 'full';
   const readOnly = input === undefined ? undefined : input === 'none';
+  // Hand-opened observed sessions remain frozen; host-launched pane sessions are unfrozen unless readOnly or taken over.
+  const frozen = (o !== undefined && !isPaneHosted) || readOnly === true || s.takeover === true;
   const p = s.probed;
+  const compact =
+    isPaneHosted && o.paneCaps?.compact !== undefined
+      ? readOnly !== true
+      : s.compact !== undefined
+        ? s.compact && readOnly !== true
+        : undefined;
+  const plan =
+    isPaneHosted && o.paneCaps?.plan !== undefined
+      ? o.paneCaps.plan && readOnly !== true
+      : s.plan !== undefined
+        ? s.plan && readOnly !== true
+        : undefined;
   const caps: SessionCaps = {
     ...(input !== undefined ? { input } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
@@ -44,11 +59,11 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
     approvals: p.approvals && (!o || o.answers !== 'none'),
     questions: p.questions && (!o || o.answers !== 'none'),
     resume: p.resume,
-    ...(s.compact !== undefined ? { compact: s.compact && readOnly !== true } : {}),
-    ...(s.plan !== undefined ? { plan: s.plan && readOnly !== true } : {}),
+    ...(compact !== undefined ? { compact } : {}),
+    ...(plan !== undefined ? { plan } : {}),
     ...(s.tui !== undefined ? { tui: s.tui } : {}),
     ...(s.available !== undefined ? { available: s.available } : {}),
-    ...runConfigCaps(s, o !== undefined || readOnly === true || s.takeover === true),
+    ...runConfigCaps(s, frozen),
   };
   return caps;
 }
@@ -56,11 +71,25 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
 /**
  * How a model or effort change applies (feature `session.config`, PL-4): `turn` where the harness
  * switches in-process, `reopen` where it resumes and the daemon can reopen it, else `none`; an
- * observed, read-only or taken-over session `none`. Effort: as the harness says (`turn`, or `none`
- * when it says it has none); a harness that does not say goes with its model where that reopens
- * (`reopen`: the reopen takes the effort too), else it is left out. `efforts` as declared.
+ * observed, read-only or taken-over session `none`. Pane-hosted sessions report `paneCaps` directly
+ * (falling back to `'none'` / `'none'` when an older executor omits `paneCaps`). Effort: as the
+ * harness says (`turn`, or `none` when it says it has none); a harness that does not say goes with
+ * its model where that reopens (`reopen`: the reopen takes the effort too), else it is left out.
+ * `efforts` as declared.
  */
 function runConfigCaps(s: SessionCapsSources, frozen: boolean): Pick<SessionCaps, 'modelSwitch' | 'effortSwitch' | 'efforts'> {
+  const o = s.observe;
+  if (o?.origin === 'pane') {
+    if (frozen || o.paneCaps === undefined) {
+      return { modelSwitch: 'none', effortSwitch: 'none' };
+    }
+    const pc = o.paneCaps;
+    return {
+      modelSwitch: pc.modelSwitch ?? 'none',
+      effortSwitch: pc.effortSwitch ?? 'none',
+      ...(pc.efforts !== undefined ? { efforts: [...pc.efforts] } : {}),
+    };
+  }
   const p = s.probed;
   const modelSwitch = frozen ? 'none' : p.switchModelMidSession ? 'turn' : s.reopen === true && p.resume ? 'reopen' : 'none';
   const effortSwitch = frozen ? 'none' : p.switchEffortMidSession === true ? 'turn' : p.switchEffortMidSession === false ? 'none' : modelSwitch === 'reopen' ? 'reopen' : undefined;

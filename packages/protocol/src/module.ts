@@ -1075,6 +1075,14 @@ export interface KernelContext {
     put(bytes: Uint8Array, meta: { mime: string; name?: string }): Promise<string>;
   };
   /**
+   * Builtin-only bounded range-read access to the host's blob store (populated only when
+   * `origin === 'builtin'`). Undefined for non-builtin modules; `blobs` stays write-only.
+   */
+  readonly internalBlobs?: {
+    stat(ref: string): Promise<{ size: number; mime: string; name?: string } | undefined>;
+    readChunk(ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
+  };
+  /**
    * Append a durable native event (`body: { t: "native", name }`, `native` its payload) to a log of
    * the module's own: what it did that no session's log records (the external MCP endpoint's
    * sends, in `external:<client>`). Only native events: every other kind is the kernel's to write.

@@ -132,6 +132,30 @@ export class RemoteHarness implements HarnessAdapter {
     return this.o.observe === undefined;
   }
 
+  /** Static compact command declared by the remote instance's inventory (when known). */
+  get compact(): { command: string } | undefined {
+    if (this.o.observe || !this.o.kernel) return undefined;
+    try {
+      const m = this.host.machine(this.o.launch.machine);
+      const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
+      return inv?.declares?.compact;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Modes declared by the remote instance's inventory (when known, e.g. `['plan']`). */
+  get modes(): HarnessAdapter['modes'] {
+    if (this.o.observe || !this.o.kernel) return undefined;
+    try {
+      const m = this.host.machine(this.o.launch.machine);
+      const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
+      return inv?.declares?.modes as HarnessAdapter['modes'];
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * `away` while the instance's machine is approved and not connected and this daemon serves
    * executors (§9.3); a machine that is unknown, pending or revoked, or a daemon without an
@@ -290,7 +314,7 @@ export class RemoteHarness implements HarnessAdapter {
       throw new RemoteError('model_unavailable', `${name}'s executor is too old to resolve model names (${named}); update it`);
     const row = host.pin(args.sessionKey, this.id, m);
     let resume: string | undefined;
-    if (args.resume !== undefined) {
+    if (args.resume !== undefined && !args.resume.startsWith('pending:')) {
       const slash = args.resume.indexOf('/');
       if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
       resume = args.resume.slice(slash + 1);
@@ -618,7 +642,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
           return;
         }
       }
-      if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
+      const nativeId = fx.nativeId !== undefined && !fx.nativeId.startsWith('pending:') ? fx.nativeId : undefined;
+      if (fx.esid !== undefined || nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(nativeId !== undefined ? { nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
       if (((!this.observe && !this.pane) || isRequireHumanOpen) && out.event?.body.t === 'request.opened') {
         const reqTurnId = out.event.turnId ?? this.turns.activeTurn?.();

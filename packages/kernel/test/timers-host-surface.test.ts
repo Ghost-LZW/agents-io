@@ -364,6 +364,29 @@ describe('KernelContext.timers ID-10 gating and ambiguous tie-breaking', () => {
     expect(builtinCtx.timers!.listAll(localOwner)).toEqual({ timers: [], schedules: [] });
   });
 
+  it('exposes internalBlobs only when builtin is true and keeps public blobs write-only #ID-10 #PB-6', async () => {
+    const backend = {
+      ready: () => true,
+      log: () => {},
+      statBlob: async () => ({ size: 5, mime: 'text/plain', name: 'x.txt' }),
+      readBlobChunk: async () => ({ bytes: new Uint8Array([1, 2]), totalSize: 5, mime: 'text/plain', name: 'x.txt' }),
+    } as unknown as KernelBackend;
+    const thirdParty = kernelContext('third-party', backend, undefined, false);
+    expect(thirdParty.internalBlobs).toBeUndefined();
+    expect(Object.keys(thirdParty.blobs)).toEqual(['put']);
+
+    const builtin = kernelContext('executors', backend, undefined, true);
+    expect(builtin.internalBlobs).toBeDefined();
+    expect(Object.keys(builtin.blobs)).toEqual(['put']);
+    expect(await builtin.internalBlobs!.stat('sha256:' + 'a'.repeat(64))).toEqual({ size: 5, mime: 'text/plain', name: 'x.txt' });
+    expect(await builtin.internalBlobs!.readChunk('sha256:' + 'a'.repeat(64), 0, 2)).toEqual({
+      bytes: new Uint8Array([1, 2]),
+      totalSize: 5,
+      mime: 'text/plain',
+      name: 'x.txt',
+    });
+  });
+
   it('strictly enforces ID-10 and human owner standing on listAll, pause, resume, cancelAs #ID-10', async () => {
     const calls: string[] = [];
     const t1 = makeTimer({ id: 'shared_id' });

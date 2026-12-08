@@ -71,9 +71,9 @@ export type JournalRecord =
    * herdr is asked for a tab (fsynced), `tab.done` with what it opened, `launch` before the launch
    * line (fsynced; the uuid is then excluded from the observe scan). Kept across `forget`.
    */
-  | { k: 'tab'; bid: string; cid: string }
+  | { k: 'tab'; bid: string; cid: string; kind?: string }
   /** `label` and `at` (§5.7: the clean-up's listing), `serverId` herdr's identity of that server then, when it says one. */
-  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number }
+  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number; kind?: string }
   /** §5.7: the tab of that start found again (its process, after a herdr restart that renumbered): its pane and terminal now. */
   | { k: 'tab.moved'; bid: string; cid: string; pane: string; terminal?: string }
   /**
@@ -87,7 +87,7 @@ export type JournalRecord =
    * before any signal or herdr write. `pid` / `start` the process it ends (the `launch`'s); `at`
    * (an exit's) when the pane closes.
    */
-  | { k: 'close'; bid: string; cid: string; tab: string; why: 'archive' | 'close' | 'clean' | 'exited'; by?: string; pid?: number; start?: number; at?: number; force?: true }
+  | { k: 'close'; bid: string; cid: string; tab: string; why: 'archive' | 'close' | 'clean' | 'exited' | 'idle'; by?: string; pid?: number; start?: number; at?: number; force?: true }
   /** §5.7: fsynced right before each signal of a close: a restart goes on only from one (a close without it is given up). */
   | { k: 'close.sig'; bid: string; cid: string; sig: 'SIGTERM' | 'SIGKILL' }
   /** §5.7: how a close ended: `closed` (the pane closed), `gone` (herdr had removed it), `kept` (not ours by then), `abandoned` (a restart before its signal), `failed` (`step`). */
@@ -98,7 +98,11 @@ export type JournalRecord =
    * pid and start match); `resume` a start again after an exit (`--resume <uuid>`, step 1c), whose
    * `cid` is the `startTurn`'s that opened its tab.
    */
-  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; start?: number; resume?: true; launchId: string }
+  | { k: 'launch'; bid: string; cid: string; uuid?: string; server: string; pane: string; terminal?: string; pid?: number; start?: number; resume?: true; launchId: string; kind?: string }
+  /** Native session id proved post-launch (`preassignsId: false` kinds). */
+  | { k: 'pane.native'; bid: string; cid?: string; uuid: string }
+  /** A person typed directly in this host-opened tab (`initiator: 'foreign'`). */
+  | { k: 'tab.human'; bid: string; cid: string }
   /** A step of typed input into a pane (observe-only §5.3): keyed by the host turn. */
   | ({ k: 'input'; bid: string } & (InputStep | InputRes))
   /** A key into a pane (observe-only §6, §5.7), fsynced before it, under the command it answers (`r:<requestId>`, `i:<turnId>`). */
@@ -114,6 +118,8 @@ export interface PaneRecord {
   bid: string;
   cid: string;
   step: 'tab' | 'tab.done' | 'launch';
+  kind?: string;
+  humanTyped?: boolean;
   server?: string;
   tab?: string;
   pane?: string;
@@ -133,6 +139,8 @@ export interface TabRecord {
   bid: string;
   /** The `tab.done`'s cid: the open's, or a start again's `startTurn`'s. */
   cid: string;
+  kind?: string;
+  humanTyped?: boolean;
   server: string;
   serverId?: string;
   tab: string;
@@ -446,7 +454,7 @@ export class Journal {
         return;
       }
       case 'tab':
-        this.panes.set(rec.bid, { bid: rec.bid, cid: rec.cid, step: 'tab' });
+        this.panes.set(rec.bid, { bid: rec.bid, cid: rec.cid, step: 'tab', ...(rec.kind !== undefined ? { kind: rec.kind } : {}) });
         return;
       case 'tab.done':
       case 'launch': {
@@ -460,8 +468,34 @@ export class Journal {
           this.tabs.set(key, t);
         } else {
           const t = this.tabs.get(key);
-          if (t) Object.assign(t, { ...(rec.pid !== undefined ? { pid: rec.pid } : {}), ...(rec.start !== undefined ? { start: rec.start } : {}), uuid: rec.uuid });
+          if (t) {
+            Object.assign(t, {
+              ...(rec.pid !== undefined ? { pid: rec.pid } : {}),
+              ...(rec.start !== undefined ? { start: rec.start } : {}),
+              ...(rec.uuid !== undefined ? { uuid: rec.uuid } : {}),
+              ...(rec.kind !== undefined ? { kind: rec.kind } : {}),
+            });
+          }
         }
+        return;
+      }
+      case 'pane.native': {
+        const p = this.panes.get(rec.bid);
+        if (p && (rec.cid === undefined || p.cid === rec.cid)) p.uuid = rec.uuid;
+        const tabCid = rec.cid ?? p?.cid;
+        if (tabCid !== undefined) {
+          const t = this.tabs.get(tabKey(rec.bid, tabCid));
+          if (t) t.uuid = rec.uuid;
+        }
+        const b = this.bindings.get(rec.bid);
+        if (b) b.nativeId = rec.uuid;
+        return;
+      }
+      case 'tab.human': {
+        const p = this.panes.get(rec.bid);
+        if (p && p.cid === rec.cid) p.humanTyped = true;
+        const t = this.tabs.get(tabKey(rec.bid, rec.cid));
+        if (t) t.humanTyped = true;
         return;
       }
       case 'tab.moved': {

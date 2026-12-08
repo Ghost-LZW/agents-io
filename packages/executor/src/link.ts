@@ -3,6 +3,7 @@ import WebSocket from 'ws';
 import {
   check,
   describeTlsError,
+  EXEC_BLOB_LIMITS,
   EXEC_CLOSE,
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
@@ -10,6 +11,7 @@ import {
   EXEC_UPDATE_LIMITS,
   EXEC_UPGRADE_STATUS,
   ExecAck,
+  ExecBlobChunk,
   ExecBye,
   ExecCmd,
   ExecPing,
@@ -21,6 +23,7 @@ import {
   ExecUpdateOffer,
   ExecWelcome,
   parseExecRpcResult,
+  type ExecBlobChunkGet,
   type ExecExecutorFrame,
   type ExecReleaseOffer,
   type ExecRpc,
@@ -104,6 +107,7 @@ export class Dialer {
   private said: string | undefined;
   private readonly inFlight = new Map<string, PendingRpc>();
   private readonly pendingChunks = new Map<string, { timer: NodeJS.Timeout; settle: (chunk: ExecUpdateChunk) => void }>();
+  private readonly pendingBlobChunks = new Map<string, { ref: string; timer: NodeJS.Timeout; settle: (chunk: ExecBlobChunk) => void }>();
   private welcomeRelease: ExecReleaseOffer | undefined;
   hostId: string | undefined;
   latestRelease: ExecReleaseOffer | undefined;
@@ -138,6 +142,7 @@ export class Dialer {
     clearTimeout(this.retry);
     this.failInFlight('link_dropped', 'executor link stopping', true);
     this.failPendingChunks('executor link stopping');
+    this.failPendingBlobChunks('executor link stopping');
     const ws = this.ws;
     if (!ws) return;
     if (ws.readyState === WebSocket.OPEN) {
@@ -185,6 +190,54 @@ export class Dialer {
         },
       });
       ws.send(JSON.stringify(req));
+    });
+  }
+
+  /** Pull one bounded blob chunk from the host (`blob.chunk.get` / `blob.chunk`). */
+  requestBlobChunk(req: ExecBlobChunkGet, timeoutMs = EXEC_BLOB_LIMITS.chunkTimeoutMs): Promise<ExecBlobChunk> {
+    const ws = this.ws;
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        t: 'blob.chunk',
+        reqId: req.reqId,
+        ref: req.ref,
+        error: { code: 'link_dropped', message: 'host link is disconnected' },
+      });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingBlobChunks.get(req.reqId);
+        if (!pending) return;
+        this.pendingBlobChunks.delete(req.reqId);
+        resolve({
+          t: 'blob.chunk',
+          reqId: req.reqId,
+          ref: req.ref,
+          error: { code: 'timeout', message: `blob chunk ${req.reqId} timed out after ${timeoutMs} ms` },
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingBlobChunks.set(req.reqId, {
+        ref: req.ref,
+        timer,
+        settle: (chunk) => {
+          clearTimeout(timer);
+          this.pendingBlobChunks.delete(req.reqId);
+          resolve(chunk);
+        },
+      });
+      try {
+        ws.send(JSON.stringify(req));
+      } catch (e) {
+        clearTimeout(timer);
+        this.pendingBlobChunks.delete(req.reqId);
+        resolve({
+          t: 'blob.chunk',
+          reqId: req.reqId,
+          ref: req.ref,
+          error: { code: 'link_dropped', message: e instanceof Error ? e.message : String(e) },
+        });
+      }
     });
   }
 
@@ -288,6 +341,19 @@ export class Dialer {
     this.pendingChunks.clear();
   }
 
+  private failPendingBlobChunks(message: string): void {
+    for (const [reqId, entry] of [...this.pendingBlobChunks.entries()]) {
+      entry.settle({ t: 'blob.chunk', reqId, ref: entry.ref, error: { code: 'link_dropped', message } });
+    }
+    this.pendingBlobChunks.clear();
+  }
+
+  private onBlobChunkFrame(ws: WebSocket, f: unknown): void {
+    if (this.ws !== ws || this.state !== 'live') return;
+    if (!check(ExecBlobChunk, f)) return;
+    this.pendingBlobChunks.get(f.reqId)?.settle(f);
+  }
+
   private onUpdateFrame(ws: WebSocket, f: unknown): void {
     if (this.ws !== ws || this.state === 'auth' || this.state === 'offline' || this.state === 'stopped') return;
     const t = (f as { t?: unknown }).t;
@@ -385,6 +451,10 @@ export class Dialer {
         return void ws.close(EXEC_CLOSE.protocol, 'not JSON');
       }
       const frameType = typeof f === 'object' && f !== null ? (f as { t?: unknown }).t : undefined;
+      if (frameType === 'blob.chunk') {
+        this.onBlobChunkFrame(ws, f);
+        return;
+      }
       if (frameType === 'update.chunk' || frameType === 'update.offer' || frameType === 'update.apply') {
         // Dispatch off the serial `inbox` chain so downloads and keeper IPC never block `cmd`/`ack`/`ping`/`rpc.res`.
         this.onUpdateFrame(ws, f);
@@ -410,6 +480,7 @@ export class Dialer {
       clearInterval(appPing);
       this.failInFlight('link_dropped', 'host link closed mid-call', true);
       this.failPendingChunks('host link closed mid-transfer');
+      this.failPendingBlobChunks('host link closed mid-transfer');
       this.o.runtime.detach(port);
       if (this.ws === ws) this.ws = undefined;
       wentLive = wentLive || this.state === 'live';

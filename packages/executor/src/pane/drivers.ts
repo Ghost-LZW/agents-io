@@ -1,0 +1,362 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { HarnessEvent } from '@agents-io/protocol';
+import type { Instance, PaneSettings } from '../config.js';
+import {
+  agySessionIdFromPath,
+  codexRolloutMeta,
+  defaultAgyHomes,
+  defaultClaudeConfigDirs,
+  defaultCodexHomes,
+  findAgyTranscriptInDirs,
+  findClaudeTranscriptInDirs,
+  findCodexRolloutInDirs,
+  harnessOf,
+  procStartOf,
+  readProcOpenCodexFilesBatchWithStatus,
+} from '../observe/discover.js';
+import { AgyTranscriptParser, agyInputLine, agyKey, agyOpensTurn } from '../observe/parse-agy.js';
+import { ClaudeTranscriptParser, claudeInputLine, claudeOpensTurn, type ClaudeInputLine } from '../observe/parse-claude.js';
+import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from '../observe/parse-codex.js';
+import type { ScreenKind } from '../observe/screen.js';
+import { CLAUDE_SKIP_PREFIXES, claudeKey } from '../observe/tail.js';
+import { acpPaneCommand, claudePaneCommand, codexPaneCommand, resolveAcpFlavor, type PaneCommand, type PaneCommandArgs } from './command.js';
+import type { PaneHerdr, PaneServer } from './herdr.js';
+
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+
+export interface TranscriptParser {
+  readonly turnOpen: boolean;
+  readonly turnStartPending?: boolean;
+  readonly turnId: string | undefined;
+  readonly toolResults: number;
+  readonly modelId: string | undefined;
+  line(value: unknown): HarnessEvent[];
+  prime(value: unknown): void;
+  plan(value: unknown): HarnessEvent[];
+  idle(): HarnessEvent[];
+  end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[];
+}
+
+export interface PaneProcessProof {
+  nativeId?: string;
+  status?: 'busy' | 'idle';
+  transcriptPath?: string;
+}
+
+export interface PaneTerminalCaps {
+  modelSwitch: 'turn' | 'none';
+  effortSwitch: 'turn' | 'none';
+  efforts?: string[];
+  compact?: string;
+  plan: boolean;
+}
+
+export interface PaneControlCommands {
+  modelCommand?: (model: string) => string;
+  effortCommand?: (effort: string) => string;
+  planEnterCommand?: string;
+  planExitCommand?: string;
+}
+
+export interface PaneDriver {
+  readonly kind: string;
+  screenKind(inst?: Instance): ScreenKind;
+  readonly preassignsId: boolean;
+  supports(inst: Instance): { ok: true } | { ok: false; reason: string };
+  buildCommand(inst: Instance, args: PaneCommandArgs, baseEnv: Readonly<Record<string, string | undefined>>): PaneCommand;
+  dataDirs(inst: Instance | undefined, env: Readonly<Record<string, string | undefined>>, settings: PaneSettings): string[];
+  legacyStartSec?(pid: number, dirs: readonly string[]): number | undefined;
+  executablePath(inst: Instance): string | undefined;
+  proveProcess(ctx: {
+    pid: number;
+    startSec?: number;
+    knownNativeId?: string;
+    dirs: readonly string[];
+    inst: Instance;
+    herdr?: PaneHerdr;
+    server?: PaneServer;
+    paneId?: string;
+  }): Promise<PaneProcessProof | undefined>;
+  matchesLaunched(command: string, pid: number, startSec: number, dirs: readonly string[], inst?: Instance): boolean;
+  exitedCleanly(ctx: { pid: number; dirs: readonly string[]; transcriptPath?: string; hadOpenTurn: boolean }): boolean;
+  findTranscript(dirs: readonly string[], nativeId: string, cwd?: string): string | undefined;
+  createTranscriptReader(opts: { fileKey: string; cwd?: string }): {
+    parser: TranscriptParser;
+    inputLine: (value: unknown) => ClaudeInputLine | undefined;
+    keyOf: (value: unknown) => string | undefined;
+    skipPrefixes: readonly string[];
+    opensTurn: (value: unknown) => boolean;
+    verifyTail?: boolean;
+    rewritesInPlace?: boolean;
+  };
+  resumeHint(nativeId: string): string;
+  terminalCaps(inst?: Instance): PaneTerminalCaps;
+  controlCommands?: PaneControlCommands;
+}
+
+function mergedInstEnv(inst: Instance, env: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
+  return {
+    ...env,
+    ...Object.fromEntries(Object.entries(inst.env).filter(([, v]) => v !== undefined)),
+  };
+}
+
+function readClaudeRegistry(dirs: readonly string[], pid: number): Record<string, unknown> | undefined {
+  for (const dir of dirs) {
+    try {
+      return JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
+    } catch {}
+  }
+  return undefined;
+}
+
+function mapHerdrStatus(s: string | undefined): 'busy' | 'idle' | undefined {
+  if (s === 'working') return 'busy';
+  if (s === 'idle' || s === 'done') return 'idle';
+  return undefined;
+}
+
+const claudeDriver: PaneDriver = {
+  kind: 'claude-code',
+  screenKind: () => 'claude-code',
+  preassignsId: true,
+  supports: () => ({ ok: true }),
+  buildCommand: claudePaneCommand,
+  dataDirs(inst, env, settings) {
+    const merged = inst ? mergedInstEnv(inst, env) : env;
+    const own = (inst?.launch as { configDir?: string } | undefined)?.configDir ?? merged.CLAUDE_CONFIG_DIR;
+    return [...new Set([...(own ? [own] : []), ...(settings.claudeConfigDirs ?? defaultClaudeConfigDirs(merged))])];
+  },
+  legacyStartSec(pid, dirs) {
+    return procStartOf(readClaudeRegistry(dirs, pid)?.procStart);
+  },
+  executablePath(inst) {
+    return (inst.launch as { claudePath?: string } | undefined)?.claudePath;
+  },
+  async proveProcess({ pid, startSec, knownNativeId, dirs }) {
+    for (const dir of dirs) {
+      let raw: Record<string, unknown>;
+      try {
+        raw = JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const regStart = procStartOf(raw.procStart);
+      if (regStart !== undefined && startSec !== undefined && Math.abs(regStart - startSec) > 1) {
+        continue;
+      }
+      const sessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;
+      if (!sessionId) continue;
+      if (knownNativeId !== undefined && sessionId !== knownNativeId) return undefined;
+      const status = raw.status === 'busy' || raw.status === 'idle' ? raw.status : undefined;
+      return { nativeId: sessionId, ...(status ? { status } : {}) };
+    }
+    return undefined;
+  },
+  matchesLaunched(command, pid, startSec, dirs, inst) {
+    if (harnessOf(command) === 'claude-code') return true;
+    const exe = inst ? claudeDriver.executablePath(inst) : undefined;
+    if (exe !== undefined && command.startsWith(exe)) return true;
+    const reg = readClaudeRegistry(dirs, pid);
+    const regStart = procStartOf(reg?.procStart);
+    return regStart !== undefined && Math.abs(regStart - startSec) <= 1;
+  },
+  exitedCleanly({ pid, dirs }) {
+    return !dirs.some((d) => existsSync(join(d, 'sessions', `${pid}.json`)));
+  },
+  findTranscript(dirs, nativeId, cwd) {
+    return findClaudeTranscriptInDirs(dirs, nativeId, cwd);
+  },
+  createTranscriptReader({ fileKey, cwd }) {
+    return {
+      parser: new ClaudeTranscriptParser({ fileKey, ...(cwd ? { cwd } : {}) }),
+      inputLine: claudeInputLine,
+      keyOf: claudeKey,
+      skipPrefixes: CLAUDE_SKIP_PREFIXES,
+      opensTurn: claudeOpensTurn,
+    };
+  },
+  resumeHint: (id) => `claude --resume ${id}`,
+  terminalCaps: () => ({
+    modelSwitch: 'turn',
+    effortSwitch: 'turn',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    compact: '/compact',
+    plan: true,
+  }),
+  controlCommands: {
+    modelCommand: (m) => `/model ${m}`,
+    effortCommand: (e) => `/effort ${e}`,
+    planEnterCommand: '/plan',
+  },
+};
+
+const codexDriver: PaneDriver = {
+  kind: 'codex',
+  screenKind: () => 'codex',
+  preassignsId: false,
+  supports: () => ({ ok: true }),
+  buildCommand: codexPaneCommand,
+  dataDirs(inst, env, settings) {
+    const merged = inst ? mergedInstEnv(inst, env) : env;
+    const own = (inst?.launch as { codexHome?: string } | undefined)?.codexHome ?? merged.CODEX_HOME;
+    return [...new Set([...(own ? [own] : []), ...(settings.codexHomes ?? defaultCodexHomes(merged))])];
+  },
+  executablePath(inst) {
+    return (inst.launch as { bin?: string } | undefined)?.bin;
+  },
+  async proveProcess({ pid, knownNativeId, dirs, herdr, server, paneId }) {
+    const info = herdr && server && paneId ? await herdr.agentInfo(server, paneId) : undefined;
+    const status = mapHerdrStatus(info?.status);
+    const session = info?.session;
+    if (session && (!session.agent || session.agent === 'codex')) {
+      if (session.kind === 'path') {
+        const meta = codexRolloutMeta(session.value);
+        if (meta?.id && !meta.subagent && SESSION_ID_RE.test(meta.id) && (knownNativeId === undefined || meta.id === knownNativeId)) {
+          return { nativeId: meta.id, transcriptPath: session.value, ...(status ? { status } : {}) };
+        }
+      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value) && (knownNativeId === undefined || session.value === knownNativeId)) {
+        const t = findCodexRolloutInDirs(dirs, session.value);
+        return { nativeId: session.value, ...(t ? { transcriptPath: t } : {}), ...(status ? { status } : {}) };
+      }
+    }
+    try {
+      const open = await readProcOpenCodexFilesBatchWithStatus([pid], dirs);
+      const files = open.map.get(pid)?.files ?? [];
+      const found = new Map<string, string>();
+      for (const f of files) {
+        const meta = codexRolloutMeta(f);
+        if (!meta?.id || meta.subagent || !SESSION_ID_RE.test(meta.id)) continue;
+        if (!found.has(meta.id)) found.set(meta.id, f);
+      }
+      if (knownNativeId !== undefined && found.has(knownNativeId)) {
+        return { nativeId: knownNativeId, transcriptPath: found.get(knownNativeId)!, ...(status ? { status } : {}) };
+      }
+      if (knownNativeId === undefined && found.size === 1) {
+        const [id, path] = [...found.entries()][0]!;
+        return { nativeId: id, transcriptPath: path, ...(status ? { status } : {}) };
+      }
+    } catch {
+      // Ignore FD lookup failure and fall back to knownNativeId / herdr status.
+    }
+    if (knownNativeId !== undefined) {
+      const t = findCodexRolloutInDirs(dirs, knownNativeId);
+      if (t) return { nativeId: knownNativeId, transcriptPath: t, ...(status ? { status } : {}) };
+    }
+    return status ? { status } : undefined;
+  },
+  matchesLaunched(command, _pid, _startSec, _dirs, inst) {
+    if (harnessOf(command) === 'codex') return true;
+    const exe = inst ? codexDriver.executablePath(inst) : undefined;
+    return exe !== undefined && command.startsWith(exe);
+  },
+  exitedCleanly({ transcriptPath, hadOpenTurn }) {
+    return transcriptPath !== undefined && !hadOpenTurn;
+  },
+  findTranscript(dirs, nativeId) {
+    return findCodexRolloutInDirs(dirs, nativeId);
+  },
+  createTranscriptReader({ fileKey, cwd }) {
+    return {
+      parser: new CodexTranscriptParser({ fileKey, ...(cwd ? { cwd } : {}) }),
+      inputLine: codexInputLine,
+      keyOf: codexKey,
+      skipPrefixes: [],
+      opensTurn: codexOpensTurn,
+    };
+  },
+  resumeHint: (id) => `codex resume ${id}`,
+  terminalCaps: () => ({
+    modelSwitch: 'none',
+    effortSwitch: 'none',
+    compact: '/compact',
+    plan: false,
+  }),
+};
+
+const acpDriver: PaneDriver = {
+  kind: 'acp',
+  screenKind: () => 'agy',
+  preassignsId: false,
+  supports(inst) {
+    if (resolveAcpFlavor(inst) === 'agy') return { ok: true };
+    const cmd = ((inst.launch as { command?: string } | undefined)?.command) ?? inst.name;
+    return { ok: false, reason: `ACP server ${cmd} has no interactive terminal UI; runs headless` };
+  },
+  buildCommand: acpPaneCommand,
+  dataDirs(inst, env, settings) {
+    const merged = inst ? mergedInstEnv(inst, env) : env;
+    const own = merged.ANTIGRAVITY_CLI_CONFIG_DIR;
+    return [...new Set([...(own ? [own] : []), ...(settings.agyHomes ?? defaultAgyHomes(merged))])];
+  },
+  executablePath(inst) {
+    return (inst.launch as { command?: string } | undefined)?.command;
+  },
+  async proveProcess({ knownNativeId, dirs, herdr, server, paneId }) {
+    const info = herdr && server && paneId ? await herdr.agentInfo(server, paneId) : undefined;
+    const status = mapHerdrStatus(info?.status);
+    const session = info?.session;
+    if (session && (!session.agent || session.agent === 'agy')) {
+      if (session.kind === 'path') {
+        const id = agySessionIdFromPath(dirs, session.value);
+        if (id && (knownNativeId === undefined || id === knownNativeId)) {
+          return { nativeId: id, transcriptPath: session.value, ...(status ? { status } : {}) };
+        }
+      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value) && (knownNativeId === undefined || session.value === knownNativeId)) {
+        const t = findAgyTranscriptInDirs(dirs, session.value);
+        return { nativeId: session.value, ...(t ? { transcriptPath: t } : {}), ...(status ? { status } : {}) };
+      }
+    }
+    if (knownNativeId !== undefined) {
+      const t = findAgyTranscriptInDirs(dirs, knownNativeId);
+      if (t) return { nativeId: knownNativeId, transcriptPath: t, ...(status ? { status } : {}) };
+    }
+    return status ? { status } : undefined;
+  },
+  matchesLaunched(command, _pid, _startSec, _dirs, inst) {
+    if (harnessOf(command) === 'agy') return true;
+    const exe = inst ? acpDriver.executablePath(inst) : undefined;
+    return exe !== undefined && command.startsWith(exe);
+  },
+  exitedCleanly({ transcriptPath, hadOpenTurn }) {
+    return transcriptPath !== undefined && !hadOpenTurn;
+  },
+  findTranscript(dirs, nativeId) {
+    return findAgyTranscriptInDirs(dirs, nativeId);
+  },
+  createTranscriptReader({ fileKey, cwd }) {
+    return {
+      parser: new AgyTranscriptParser({ fileKey, ...(cwd ? { cwd } : {}) }),
+      inputLine: agyInputLine,
+      keyOf: agyKey,
+      skipPrefixes: [],
+      opensTurn: agyOpensTurn,
+      verifyTail: true,
+      rewritesInPlace: true,
+    };
+  },
+  resumeHint: (id) => `agy --conversation ${id}`,
+  terminalCaps: () => ({
+    modelSwitch: 'none',
+    effortSwitch: 'none',
+    compact: '/compact',
+    plan: false,
+  }),
+};
+
+export type PaneDriverKind = 'claude-code' | 'codex' | 'acp';
+
+export const PANE_DRIVERS: Readonly<Record<PaneDriverKind, PaneDriver>> = {
+  'claude-code': claudeDriver,
+  codex: codexDriver,
+  acp: acpDriver,
+};
+
+export function paneDriverFor(kind: string): PaneDriver | undefined {
+  return (PANE_DRIVERS as Readonly<Record<string, PaneDriver | undefined>>)[kind];
+}
+
+export function paneDriverKinds(): PaneDriverKind[] {
+  return Object.keys(PANE_DRIVERS) as PaneDriverKind[];
+}

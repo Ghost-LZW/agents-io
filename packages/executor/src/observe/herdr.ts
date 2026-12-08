@@ -112,7 +112,7 @@ function resultOf(text: string | undefined): Json | undefined {
   return r && typeof r === 'object' && !Array.isArray(r) ? (r as Json) : (v as Json);
 }
 
-function sessionOf(v: unknown): HerdrAgentSession | undefined {
+export function sessionOf(v: unknown): HerdrAgentSession | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const o = v as Json;
   const value = str(o.value);

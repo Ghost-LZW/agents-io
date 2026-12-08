@@ -1,4 +1,6 @@
+import { basename } from 'node:path';
 import { defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
 import type { RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
@@ -56,7 +58,7 @@ export interface PaneCommand {
 }
 
 export interface PaneCommandArgs {
-  uuid: string;
+  uuid?: string;
   /** Step 1c: start the conversation `uuid` again (`--resume <uuid>`) instead of a new one (`--session-id`). */
   resume?: boolean;
   run: RunSpec;
@@ -80,6 +82,10 @@ export interface PaneCommandArgs {
   disallowedTools?: readonly string[];
   isolatedPosture?: boolean;
   prompt?: string;
+  /** Per-session private attachments directory (`--add-dir <attachmentsDir>`). */
+  attachmentsDir?: string;
+  /** Staged initial image paths for Turn 1 (used by Codex `-i`). */
+  imagePaths?: readonly string[];
 }
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
@@ -93,14 +99,12 @@ function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneC
   const host = a.sessionFiles?.host;
   // The terminal UI loads the user, project and local settings unless `--setting-sources` (given outside the isolated posture) leaves them out.
   const lowerLayers = isolated || sources === undefined || sources.length > 0;
-  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid, isolated, stable: true, lowerLayers });
+  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers });
   if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch', reason: 'settings_overlay' });
   return { argv: l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)], ...(l.file ? { file: l.file } : {}) };
 }
 
-/** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
-export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
-  const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string; settings?: string | Record<string, unknown>; settingSources?: string[]; plugins?: string[]; additionalDirectories?: string[] };
+function mergeBaseEnv(inst: Instance, base: Readonly<Record<string, string | undefined>>, a: PaneCommandArgs): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) if (v !== undefined) env[k] = v;
   // The instance's `env` over it; a variable it sets to `null` is removed, as the headless adapter removes it.
@@ -110,6 +114,13 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   }
   // A resolved model's env over the instance's (feature `models`).
   for (const [k, v] of Object.entries(a.modelEnv ?? {})) env[k] = v;
+  return env;
+}
+
+/** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
+export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
+  const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string; settings?: string | Record<string, unknown>; settingSources?: string[]; plugins?: string[]; additionalDirectories?: string[] };
+  const env = mergeBaseEnv(inst, base, a);
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
   for (const k of a.modelUnset ?? []) delete env[k];
   const explicitApiKey =
@@ -127,25 +138,30 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
   const raw = (inst.profiles[a.run.profile] as ClaudeProfile | undefined) ?? defaultProfile(a.run.profile);
   const model = a.run.model || undefined;
-  const mode = isolated ? 'default' : permissionModeFor(raw, model);
+  const mode = isolated ? 'default' : a.run.mode === 'plan' ? 'plan' : permissionModeFor(raw, model);
   const disallowed = [...new Set([...(raw.disallowedTools ?? []), ...(a.disallowedTools ?? []), ...(isolated ? ISOLATED_DISALLOWED_TOOLS : [])])];
   // The instance's flag-layer settings, setting sources, plugin and extra directories, as the headless
   // adapter gives them (none in the isolated posture); its `"env:NAME"` settings are already in `env`.
-  const dirs = isolated ? [] : [...new Set([...(launch.additionalDirectories ?? []), ...((raw as { additionalDirectories?: string[] }).additionalDirectories ?? [])])];
+  // `<attachmentsDir>` is per-session private dir containing only this session's staged attachments, so
+  // it is always passed via `--add-dir` (including in isolated posture) to avoid outside-workspace prompts.
+  const instanceDirs = isolated ? [] : [...new Set([...(launch.additionalDirectories ?? []), ...((raw as { additionalDirectories?: string[] }).additionalDirectories ?? [])])];
+  const dirs = a.attachmentsDir ? [...new Set([...instanceDirs, a.attachmentsDir])] : instanceDirs;
   // Last: it may write the overlay, and nothing after it throws.
   const settings = settingsArg(launch.settings, a, isolated, launch.settingSources);
   const layered = isolated
-    ? settings.argv
+    ? [...settings.argv, ...dirs.flatMap((d) => ['--add-dir', d])]
     : [
         ...settings.argv,
         ...(launch.settingSources ? ['--setting-sources', launch.settingSources.join(',')] : []),
         ...(launch.plugins ?? []).flatMap((p) => ['--plugin-dir', p]),
         ...dirs.flatMap((d) => ['--add-dir', d]),
       ];
+  const uuid = a.uuid;
+  if (!uuid) throw coded('pane_start_failed', 'claude-code pane launch requires a session uuid', { step: 'launch' });
   const argv = [
     file,
     a.resume ? '--resume' : '--session-id',
-    a.uuid,
+    uuid,
     ...(model ? ['--model', model] : []),
     ...(isEffort(a.run.effort) ? ['--effort', a.run.effort] : []),
     '--permission-mode',
@@ -164,6 +180,133 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     permissionMode: mode,
     ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}),
     ...(settings.file ? { settingsFile: settings.file } : {}),
+  };
+}
+
+/** The launch of a Codex instance in a pane; throws `pane_start_failed` (step `launch`) when `codex` is missing. */
+export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
+  const launch = (inst.launch ?? {}) as { bin?: string; codexHome?: string; config?: Record<string, unknown>; enable?: string[]; disable?: string[] };
+  const env = mergeBaseEnv(inst, base, a);
+  if (launch.codexHome) env.CODEX_HOME = launch.codexHome;
+  for (const k of a.modelUnset ?? []) delete env[k];
+  const configured = launch.bin ?? 'codex';
+  const file = configured.includes('/') ? configured : findOnPath(configured, env.PATH);
+  if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
+
+  const isolated = a.isolatedPosture === true;
+  const raw = (inst.profiles[a.run.profile] as CodexProfile | undefined) ?? DEFAULT_PROFILES[a.run.profile] ?? FALLBACK_PROFILE;
+  const rawSandbox =
+    raw.sandbox ??
+    (raw.sandboxPolicy?.type === 'dangerFullAccess'
+      ? 'danger-full-access'
+      : raw.sandboxPolicy?.type === 'readOnly'
+        ? 'read-only'
+        : raw.sandboxPolicy?.type === 'workspaceWrite'
+          ? 'workspace-write'
+          : 'workspace-write');
+  const isBypassProfile = raw.approvalPolicy === 'never' && rawSandbox === 'danger-full-access';
+  const isPlan = a.run.mode === 'plan';
+  // Clamp `-a` strictly to `'on-request' | 'never'` (Codex CLI does not take `'untrusted'` / `'on-failure'` as `-a` values).
+  const clampedApproval: 'on-request' | 'never' = isolated ? 'on-request' : raw.approvalPolicy === 'never' ? 'never' : 'on-request';
+  const effectiveSandbox = isolated || isPlan ? 'read-only' : rawSandbox;
+  const useBypassFlag = !isolated && !isPlan && isBypassProfile;
+
+  const opts: string[] = [];
+  if (a.run.model) opts.push('-m', a.run.model);
+  if (a.run.effort) opts.push('-c', `model_reasoning_effort=${JSON.stringify(a.run.effort)}`);
+  if (useBypassFlag) {
+    opts.push('--dangerously-bypass-approvals-and-sandbox');
+  } else {
+    opts.push('-a', clampedApproval, '-s', effectiveSandbox);
+  }
+  for (const [k, v] of Object.entries(launch.config ?? {})) {
+    opts.push('-c', `${k}=${tomlValue(v, `config.${k}`)}`);
+  }
+  for (const feat of launch.enable ?? []) opts.push('--enable', feat);
+  for (const feat of launch.disable ?? []) opts.push('--disable', feat);
+  if (a.attachmentsDir) opts.push('--add-dir', a.attachmentsDir);
+  if (a.instructions) opts.push('-c', `developer_instructions=${JSON.stringify(a.instructions)}`);
+  for (const imgPath of a.imagePaths ?? []) opts.push('-i', imgPath);
+  if (a.modelLaunchArgs?.length) opts.push(...a.modelLaunchArgs);
+
+  let argv: string[];
+  if (a.resume) {
+    if (!a.uuid) throw coded('pane_start_failed', 'codex resume requires a native session id', { step: 'launch' });
+    argv = [file, 'resume', ...opts, '--', a.uuid, ...(a.prompt ? [a.prompt] : [])];
+  } else {
+    argv = [file, ...opts, ...(a.prompt ? ['--', a.prompt] : [])];
+  }
+
+  const notes: string[] = [];
+  if (isPlan) notes.push('Codex terminal mode does not have a native plan flag');
+  return {
+    argv,
+    env,
+    unset: [...new Set(a.modelUnset ?? [])],
+    permissionMode: useBypassFlag ? 'bypass' : clampedApproval,
+    ...(notes.length ? { note: notes.join('; ') } : {}),
+  };
+}
+
+const AGY_MODES = new Set(['accept-edits', 'auto', 'plan']);
+
+/** Resolve the interactive terminal flavor of an ACP instance (`'agy'` or undefined). */
+export function resolveAcpFlavor(inst: Instance): 'agy' | undefined {
+  const launch = (inst.launch ?? {}) as { flavor?: string; command?: string };
+  if (launch.flavor === 'agy') return 'agy';
+  if (launch.flavor !== undefined) return undefined;
+  const cmd = launch.command;
+  if (!cmd) return undefined;
+  const base = basename(cmd).replace(/\.[cm]?js$/i, '');
+  return base === 'agy' || base === 'antigravity-cli' ? 'agy' : undefined;
+}
+
+/** The launch of an ACP (`agy` flavor) instance in a pane; throws `pane_start_failed` when binary is missing. */
+export function acpPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
+  if (resolveAcpFlavor(inst) !== 'agy') {
+    const cmd = ((inst.launch as { command?: string } | undefined)?.command) ?? inst.name;
+    throw coded('pane_unsupported', `ACP server ${cmd} has no interactive terminal UI; runs headless`, { reason: 'kind', kind: inst.kind });
+  }
+  if (a.modelLaunchArgs?.length) {
+    throw coded('model_unavailable', 'ACP terminal UI does not support resolved model launch arguments', { step: 'launch', reason: 'model_launch_args' });
+  }
+  const launch = (inst.launch ?? {}) as { command?: string; args?: string[]; flavor?: string };
+  const env = mergeBaseEnv(inst, base, a);
+  for (const k of a.modelUnset ?? []) delete env[k];
+  const configured = launch.command ?? 'agy';
+  const file = configured.includes('/') ? configured : findOnPath(configured, env.PATH);
+  if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
+
+  const baseArgs = (launch.args ?? [])[0] === 'acp' ? (launch.args ?? []).slice(1) : [...(launch.args ?? [])];
+  const isolated = a.isolatedPosture === true;
+  const raw = inst.profiles[a.run.profile] as { mode?: unknown } | undefined;
+  const profileMode = typeof raw?.mode === 'string' && AGY_MODES.has(raw.mode) ? raw.mode : undefined;
+  const notes: string[] = [];
+
+  const argv: string[] = [file, ...baseArgs];
+  if (a.resume && a.uuid) argv.push('--conversation', a.uuid);
+  if (a.run.model) argv.push('--model', a.run.model);
+  if (a.run.effort) {
+    if (isEffort(a.run.effort)) argv.push('--effort', a.run.effort);
+    else notes.push(`the terminal UI does not take effort ${a.run.effort}`);
+  }
+  if (isolated) {
+    argv.push('--sandbox');
+  } else if (a.run.mode === 'plan') {
+    argv.push('--mode', 'plan');
+  } else {
+    if (profileMode) argv.push('--mode', profileMode);
+    if (a.run.profile === 'bypass') argv.push('--dangerously-skip-permissions');
+  }
+  if (a.attachmentsDir) argv.push('--add-dir', a.attachmentsDir);
+  if (a.prompt) argv.push('--prompt-interactive', a.prompt);
+  if (a.instructions) notes.push('agy interactive CLI does not support --append-system-prompt');
+
+  return {
+    argv,
+    env,
+    unset: [...new Set(a.modelUnset ?? [])],
+    ...(notes.length ? { note: notes.join('; ') } : {}),
   };
 }
 

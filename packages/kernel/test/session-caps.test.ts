@@ -92,4 +92,76 @@ describe('session caps derivation', () => {
     expect(capsColumn(c)).toBe('can stop,queue (away)');
     expect(capsLine(c)).toBe('can: stop, approvals, questions; cannot: steer (queued instead); its machine is away (inputs wait)');
   });
+
+  it('a host-launched pane session (origin: pane) uses paneCaps when interactive, falls back to none/none without paneCaps, and stays frozen while readOnly or taken over #CL-1 #PL-9', () => {
+    const withCaps = deriveSessionCaps({
+      probed: observeProbe,
+      observe: decl({
+        input: 'pane',
+        answers: 'screen',
+        interrupt: 'keys',
+        origin: 'pane',
+        paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true },
+      }),
+      compact: false,
+      plan: false,
+    });
+    expect(withCaps).toMatchObject({
+      input: 'limited',
+      readOnly: false,
+      observed: true,
+      compact: true,
+      plan: true,
+      modelSwitch: 'turn',
+      effortSwitch: 'turn',
+      efforts: ['low', 'medium', 'high'],
+    });
+    expect(errors(SessionCaps, withCaps)).toEqual([]);
+
+    const codexPane = deriveSessionCaps({
+      probed: observeProbe,
+      observe: decl({
+        input: 'pane',
+        origin: 'pane',
+        paneCaps: { modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false },
+      }),
+      compact: false,
+      plan: true,
+    });
+    expect(codexPane).toMatchObject({
+      compact: true,
+      plan: false,
+      modelSwitch: 'none',
+      effortSwitch: 'none',
+    });
+
+    // Older executor omitting paneCaps: falls back conservatively to none/none.
+    const olderExec = deriveSessionCaps({
+      probed: { ...observeProbe, switchModelMidSession: true, switchEffortMidSession: true, efforts: ['low'] },
+      observe: decl({ input: 'pane', origin: 'pane' }),
+      compact: false,
+      plan: false,
+    });
+    expect(olderExec).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none', compact: false, plan: false });
+    expect(olderExec).not.toHaveProperty('efforts');
+
+    // Startup screen (input: 'none') stays readOnly & frozen even with paneCaps.
+    const startup = deriveSessionCaps({
+      probed: observeProbe,
+      observe: decl({
+        input: 'none',
+        origin: 'pane',
+        starting: true,
+        paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low'], compact: '/compact', plan: true },
+      }),
+    });
+    expect(startup).toMatchObject({
+      readOnly: true,
+      compact: false,
+      plan: false,
+      modelSwitch: 'none',
+      effortSwitch: 'none',
+    });
+    expect(startup).not.toHaveProperty('efforts');
+  });
 });

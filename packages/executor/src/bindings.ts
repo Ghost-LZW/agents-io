@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
@@ -66,6 +66,7 @@ import {
   sameModelProcess,
   writePrivateFile,
 } from '@agents-io/protocol';
+import type { ExecutorBlobClient } from './blobs.js';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
@@ -78,7 +79,8 @@ import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption } from './observe/session.js';
-import { claudeSlug, defaultClaudeConfigDirs, harnessOf, procStartOf, procStat, procState } from './observe/discover.js';
+import { harnessOf, procStat, procState } from './observe/discover.js';
+import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
@@ -225,6 +227,12 @@ export interface HostRuntimeOptions {
   stateDir?: string;
   /** Deterministic AF_UNIX path to inject as `AIO_SOCKET` for hosted sessions. */
   reachSocket?: string;
+  /** Pull-based blob client wired into headless adapters and pane sessions. */
+  blobs?: ExecutorBlobClient;
+  /** Total open non-closing pane tabs across all host runtimes (for `pane.maxOpenTabs`). */
+  totalOpenTabs?: () => number;
+  /** Evict the oldest eligible idle tab across all host runtimes; returns whether one was closed. */
+  evictOldestIdleTab?: () => Promise<boolean>;
 }
 
 export class HostRuntime {
@@ -293,9 +301,13 @@ export class HostRuntime {
   /** `pane:<instance>` → its pane harness once made: a close (§5.7) asks a binding's live session. */
   private readonly paneAdapters = new Map<string, PaneHarness>();
   /** How a pane binding's session ended by itself (§5.7): `exited` after it was up, for the exit's grace close. */
-  private readonly paneEnded = new Map<string, 'exited' | 'failed'>();
+  private readonly paneEnded = new Map<string, { how: 'exited' | 'failed'; transcriptPath?: string; hadOpenTurn?: boolean }>();
   /** Armed exit graces and pending closes' watches (§5.7), by close cid. */
   private readonly closeTimers = new Map<string, NodeJS.Timeout>();
+  private readonly idleSweepTimer: NodeJS.Timeout | undefined;
+  private readonly blobs: ExecutorBlobClient | undefined;
+  private readonly totalOpenTabsCb: (() => number) | undefined;
+  private readonly evictOldestIdleTabCb: (() => Promise<boolean>) | undefined;
   /** Feature `models` (session-placement §2.3): this machine's resolver. */
   readonly models: ModelSource;
   /** Launch material (PL-12): absent without the config's section (every launch as before). */
@@ -331,8 +343,18 @@ export class HostRuntime {
     for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
     this.observer = o.observer;
     this.unwatch = this.observer?.onChange(() => this.sendObserved());
+    this.blobs = o.blobs;
+    this.totalOpenTabsCb = o.totalOpenTabs;
+    this.evictOldestIdleTabCb = o.evictOldestIdleTab;
     // Its pane sessions' settings overlays are named by this host too: every host's runtime shares the session files directory, and a binding id is the host's.
-    this.paneDeps = o.pane && o.config.pane ? { ...o.pane, settings: o.config.pane, sessionFilesHost: o.hostId } : undefined;
+    this.paneDeps = o.pane && o.config.pane ? { ...o.pane, ...(o.blobs ? { blobs: o.blobs } : {}), settings: o.config.pane, sessionFilesHost: o.hostId } : undefined;
+    if (this.paneDeps && this.paneDeps.settings.closeIdleMs !== false) {
+      const interval = Math.min(30_000, Math.max(100, Math.floor(this.paneDeps.settings.closeIdleMs / 4)));
+      this.idleSweepTimer = setInterval(() => {
+        void this.sweepIdleTabs().catch((e: unknown) => this.log('warn', `idle tab sweep: ${e instanceof Error ? e.message : String(e)}`));
+      }, interval);
+      this.idleSweepTimer.unref();
+    }
     this.models = o.models ?? new ModelSource(o.config, o.log);
     const lm = o.config.launchMaterial;
     this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
@@ -482,7 +504,7 @@ export class HostRuntime {
       }
 
       if (declares.sessionEnv === 'own-process') {
-        const base = baseInst.adapter(this.log);
+        const base = baseInst.adapter(this.log, this.blobs);
         if (typeof base.ownProcess === 'function') {
           if (inst !== baseInst) await this.dropModelInstance(inst.name);
           const s = resolution?.settings;
@@ -591,7 +613,7 @@ export class HostRuntime {
     // What its harness could not do with these settings is refused here, at the create's check, not at the first message.
     let why: string | undefined;
     try {
-      why = inst.adapter(this.log).modelLaunchRefused?.({ launchArgs: r.value.settings.launchArgs, unsetEnv: r.value.settings.unset, options: inst.options });
+      why = inst.adapter(this.log, this.blobs).modelLaunchRefused?.({ launchArgs: r.value.settings.launchArgs, unsetEnv: r.value.settings.unset, options: inst.options });
     } catch (err) {
       why = `${inst.name} cannot start on this machine: ${err instanceof Error ? err.message : String(err)}`;
     }
@@ -666,7 +688,7 @@ export class HostRuntime {
     };
     const declares = await this.declaresOf(inst);
     if (pane || declares.modelLaunch === 'open' || !hasProcessSettings(s)) return { ok: true, instance: inst, args: perOpen };
-    const base = inst.adapter(this.log);
+    const base = inst.adapter(this.log, this.blobs);
     // Its settings would reach no process: refused rather than run on the instance's own endpoint.
     if (declares.modelLaunch !== 'own-process' || typeof base.ownProcess !== 'function')
       return { ok: false, error: execError('model_unavailable', `${inst.kind} on this machine (${inst.name}) cannot take a resolved model's settings`, { model: r.name, kind: inst.kind, reason: 'model_launch' }) };
@@ -729,83 +751,70 @@ export class HostRuntime {
   }
 
   /** A pane start's journal hooks for a binding: each step under the command's cid (the open's, or a start again's `startTurn`). */
-  private paneHooks(bid: string, openCid: string): PaneOpenOption['hooks'] {
+  private paneHooks(bid: string, openCid: string, kind?: string): PaneOpenOption['hooks'] {
     return {
-      tab: (cid = openCid) => this.journal.append({ k: 'tab', bid, cid }, true),
+      tab: (cid = openCid) => this.journal.append({ k: 'tab', bid, cid, ...(kind !== undefined ? { kind } : {}) }, true),
       tabDone: (t, cid = openCid) => this.journal.append({ k: 'tab.done', bid, cid, ...t }, true),
-      launch: (l, cid = openCid) => this.journal.append({ k: 'launch', bid, cid, ...l }, true),
+      launch: (l, cid = openCid) => this.journal.append({ k: 'launch', bid, cid, ...l, ...(kind !== undefined ? { kind } : {}) }, true),
+      nativeId: (uuid) => {
+        const p = this.journal.panes.get(bid);
+        if (p !== undefined && p.uuid !== uuid) this.journal.append({ k: 'pane.native', bid, cid: p.cid, uuid }, true);
+        const b = this.journal.bindings.get(bid);
+        if (b && !this.opening.has(bid) && b.nativeId !== uuid) this.journal.append({ k: 'native', bid, nativeId: uuid });
+      },
+      humanTyped: () => {
+        const cid = this.journal.panes.get(bid)?.cid;
+        if (cid !== undefined) this.journal.append({ k: 'tab.human', bid, cid }, true);
+      },
       started: () => this.paneHere.set(bid, true),
       moved: (pane, terminal) => {
         const cid = this.journal.panes.get(bid)?.cid;
         if (cid !== undefined && this.journal.tabs.has(tabKey(bid, cid))) this.journal.append({ k: 'tab.moved', bid, cid, pane, ...(terminal !== undefined ? { terminal } : {}) }, true);
       },
-      ended: (how) => this.paneEnded.set(bid, how),
+      ended: (how, info) => this.paneEnded.set(bid, { how, ...(info?.transcriptPath ? { transcriptPath: info.transcriptPath } : {}), ...(info?.hadOpenTurn !== undefined ? { hadOpenTurn: info.hadOpenTurn } : {}) }),
     };
   }
 
-  /** Where a pane instance's Claude Code keeps its registry files and transcripts. */
-  private paneDirs(inst: Instance): string[] {
-    const env = { ...this.paneDeps!.env, ...Object.fromEntries(Object.entries(inst.env).filter(([, v]) => v !== undefined)) } as Record<string, string | undefined>;
-    const own = (inst.launch as { configDir?: string } | undefined)?.configDir ?? env.CLAUDE_CONFIG_DIR;
-    return [...new Set([...(own ? [own] : []), ...(this.paneDeps!.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(env))])];
+  private paneDriver(inst: Instance): PaneDriver {
+    return paneDriverFor(inst.kind) ?? paneDriverFor('claude-code')!;
   }
 
-  /** The registry file Claude Code keeps for `pid` in `dirs`, if any. */
-  private static registryOf(dirs: readonly string[], pid: number): Record<string, unknown> | undefined {
-    for (const dir of dirs) {
-      try {
-        return JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
-      } catch {}
-    }
-    return undefined;
+  private driverForTab(t: TabRecord, inst?: Instance): PaneDriver | undefined {
+    const b = this.journal.bindings.get(t.bid);
+    const resolved = inst ?? (b ? this.cfg.instances.get(b.harness) : undefined);
+    return paneDriverFor(t.kind ?? resolved?.kind ?? 'claude-code');
   }
 
-  /** Whether `nativeId` has a transcript in `dirs` (Claude Code wrote some of it: it can be resumed). */
-  private static hasTranscript(dirs: readonly string[], nativeId: string, cwd: string): boolean {
-    return HostRuntime.transcriptOf(dirs, nativeId, cwd) !== undefined;
-  }
-
-  /** The path of a native id's transcript in `dirs` (under `cwd`'s project first, then any project), if Claude Code wrote one. */
-  private static transcriptOf(dirs: readonly string[], nativeId: string, cwd?: string): string | undefined {
-    const name = `${nativeId}.jsonl`;
-    for (const dir of dirs) {
-      if (cwd !== undefined && existsSync(join(dir, 'projects', claudeSlug(cwd), name))) return join(dir, 'projects', claudeSlug(cwd), name);
-      let names: string[] = [];
-      try {
-        names = readdirSync(join(dir, 'projects'));
-      } catch {}
-      const hit = names.find((n) => existsSync(join(dir, 'projects', n, name)));
-      if (hit !== undefined) return join(dir, 'projects', hit, name);
-    }
-    return undefined;
+  /** Where a pane instance's harness keeps its registry files / transcripts. */
+  private paneDirs(inst: Instance | undefined, driver: PaneDriver): string[] {
+    return driver.dataDirs(inst, this.paneDeps!.env, this.paneDeps!.settings);
   }
 
   /**
    * What a pane binding's journaled launch runs now (step 1c): `alive` the same terminal UI (its pid
-   * alive with the journaled start time, or, journaled before start times were, with the start time
-   * of the registry file Claude Code keeps for that pid; and running the harness, not the shell or a
-   * launcher that failed before its `exec`); `gone` otherwise; `unknown` when that cannot be told
-   * (`ps` did not answer, or a launch journaled before start times with no registry start to compare:
-   * never taken for an exit, the held check decides); `never` when no launch is journaled.
+   * alive with the journaled start time, or, journaled before start times were, via the driver's
+   * `legacyStartSec` check; and running the harness, not the shell or a launcher that failed before its `exec`);
+   * `gone` otherwise; `unknown` when that cannot be told (`ps` did not answer, or a launch journaled
+   * before start times with no legacy start time to compare); `never` when no launch is journaled.
    */
   private paneProcess(p: PaneRecord, inst: Instance): { state: 'alive'; pid: number; startSec: number } | { state: 'gone' } | { state: 'unknown' } | { state: 'never' } {
-    if (p.step !== 'launch' || p.pid === undefined || p.uuid === undefined) return { state: 'never' };
+    if (p.step !== 'launch' || p.pid === undefined) return { state: 'never' };
+    const driver = this.paneDriver(inst);
+    if (driver.preassignsId && p.uuid === undefined) return { state: 'never' };
     const d = this.paneDeps!;
     if (!(d.alive ?? pidAlive)(p.pid)) return { state: 'gone' };
     const stat = (d.proc ?? procStat)(p.pid);
     if (!stat) return { state: 'unknown' };
-    const reg = HostRuntime.registryOf(this.paneDirs(inst), p.pid);
-    // The registry file's `procStart` is `ps lstart` text in UTC (or a number): read as `Discovery` reads it.
-    const regStart = procStartOf(reg?.procStart);
-    const regLive = regStart !== undefined && Math.abs(regStart - stat.startSec) <= 1;
+    const dirs = this.paneDirs(inst, driver);
+    const matched = driver.matchesLaunched(stat.command, p.pid, stat.startSec, dirs, inst);
     if (p.start !== undefined) {
       if (Math.abs(stat.startSec - p.start) > 1) return { state: 'gone' };
-    } else if (regStart === undefined) return { state: 'unknown' };
-    else if (!regLive) return { state: 'gone' };
-    const exe = (inst.launch as { claudePath?: string } | undefined)?.claudePath;
-    // A registry file counts only when it is this process's (its start matches), never a stale one of an earlier pid.
-    const harness = regLive || harnessOf(stat.command) === 'claude-code' || (exe !== undefined && stat.command.startsWith(exe));
-    return harness ? { state: 'alive', pid: p.pid, startSec: stat.startSec } : { state: 'gone' };
+    } else {
+      const legacy = driver.legacyStartSec?.(p.pid, dirs);
+      if (legacy === undefined) return { state: 'unknown' };
+      if (Math.abs(legacy - stat.startSec) > 1) return { state: 'gone' };
+    }
+    return matched ? { state: 'alive', pid: p.pid, startSec: stat.startSec } : { state: 'gone' };
   }
 
   /**
@@ -822,24 +831,39 @@ export class HostRuntime {
   private async paneHow(bid: string, b: BindingState | undefined, inst: Instance, cwd: string, o: { atStart?: boolean; maxAgeMs?: number } = {}): Promise<{ ok: true; follow?: PaneFollow; again?: { nativeId: string } } | { ok: false; error: ExecError }> {
     const p = this.journal.panes.get(bid)!;
     const where = this.paneWhere(bid);
+    const driver = this.paneDriver(inst);
     const native = b?.nativeId ?? p.uuid;
     const detail = { step: 'tab', ...(p.pane ? { pane: p.pane } : {}) };
     const proc = this.paneProcess(p, inst);
     const never = `the agent of this session did not start in ${where}${p.step !== 'launch' ? ' (a tab may have opened there: close it if it is empty)' : ''}; this session cannot start again: create a new one`;
     const unknown = (what: string) => execError('held_unknown', `whether ${what} could not be checked; nothing was started: try again`, native !== undefined ? { nativeId: native } : {});
-    if (native === undefined || (proc.state === 'never' && o.atStart)) return { ok: false, error: execError('pane_start_failed', never, detail) };
+    if ((proc.state === 'never' && (o.atStart || native === undefined)) || (driver.preassignsId && native === undefined)) {
+      return { ok: false, error: execError('pane_start_failed', never, detail) };
+    }
     const cursor = b?.obs && isObsCursor(b.obs) ? { cursor: b.obs } : {};
-    const same = (pid: number, startSec?: number): PaneFollow => ({ nativeId: native, pid, ...(startSec !== undefined ? { startSec } : {}), server: p.server ?? 'default', pane: p.pane!, ...(p.terminal ? { terminal: p.terminal } : {}), ...cursor });
+    const tabRec = this.journal.tabs.get(tabKey(bid, p.cid));
+    const humanTyped = Boolean(b?.open && (p.humanTyped || tabRec?.humanTyped));
+    const same = (pid: number, startSec?: number): PaneFollow => ({
+      ...(native !== undefined ? { nativeId: native } : {}),
+      pid,
+      ...(startSec !== undefined ? { startSec } : {}),
+      server: p.server ?? 'default',
+      pane: p.pane!,
+      ...(p.terminal ? { terminal: p.terminal } : {}),
+      ...(humanTyped ? { humanTyped: true } : {}),
+      ...cursor,
+    });
     if (proc.state === 'alive') return { ok: true, follow: same(proc.pid, proc.startSec) };
     // Not known whether its process still runs (never an exit): left to the host's reopen, where the held check decides.
     if (o.atStart && proc.state === 'unknown') return { ok: false, error: unknown(`the agent in ${where} still runs`) };
     // The executor's own reopen of one gone meanwhile (or whose pid now runs something else): what it wrote is read, then it ends.
     if (o.atStart) return { ok: true, follow: { ...same(p.pid!, p.start), gone: true } };
-    // Gone (or a start again interrupted before its launch): it can start again only on a conversation Claude Code wrote.
-    const resumable = HostRuntime.hasTranscript(this.paneDirs(inst), native, cwd);
+    if (native === undefined) return { ok: false, error: execError('pane_start_failed', never, detail) };
+    // Gone (or a start again interrupted before its launch): it can start again only on a conversation the harness wrote.
+    const resumable = driver.findTranscript(this.paneDirs(inst, driver), native, cwd) !== undefined;
     if (!resumable && proc.state !== 'unknown') return { ok: false, error: execError('pane_start_failed', never, detail) };
     // The held check (PL-7, PL-9): never a second process on a native id a live process holds.
-    const held = await this.paneDeps!.held?.(native, o.maxAgeMs !== undefined ? { maxAgeMs: o.maxAgeMs } : {});
+    const held = await this.paneDeps!.held?.(native, { ...(o.maxAgeMs !== undefined ? { maxAgeMs: o.maxAgeMs } : {}), kind: inst.kind });
     if (held === undefined) return { ok: false, error: unknown(`a process on this machine holds conversation ${native}`) };
     // The launched process itself (its start time could not be confirmed above): followed, never a second one; by pid and, when journaled, start.
     const ours = p.step === 'launch' && p.pane ? held.find((h) => h.pid === p.pid && (p.start === undefined || Math.abs(h.startSec - p.start) <= 1)) : undefined;
@@ -890,14 +914,15 @@ export class HostRuntime {
         ({ instance: inst, args } = w);
       }
     }
+    const driver = this.paneDriver(inst);
     const how = await this.paneHow(bid, b, inst, args.cwd, { ...(o.atStart ? { atStart: true } : {}), ...(o.noTab ? {} : { maxAgeMs: o.defer || o.atStart ? 3000 : 0 }) });
     if (!how.ok) return how;
     const p = this.journal.panes.get(bid)!;
     if (how.again && o.noTab) {
       const where = this.paneWhere(bid);
-      return { ok: false, error: execError('pane_start_failed', `this session asked herdr for a new tab once since it was opened (${where}: close it if it is empty), and asks at most once per open; nothing was started: run claude --resume ${how.again.nativeId} in that tab (it is followed), or open the session again`, { step: 'tab', ...(p.pane ? { pane: p.pane } : {}) }) };
+      return { ok: false, error: execError('pane_start_failed', `this session asked herdr for a new tab once since it was opened (${where}: close it if it is empty), and asks at most once per open; nothing was started: run ${driver.resumeHint(how.again.nativeId)} in that tab (it is followed), or open the session again`, { step: 'tab', ...(p.pane ? { pane: p.pane } : {}) }) };
     }
-    const nativeId = how.follow?.nativeId ?? how.again!.nativeId;
+    const nativeId = how.follow?.nativeId ?? how.again?.nativeId;
     if (how.again && o.defer) {
       if (o.reachToken) this.saveSessionToken(bid, o.reachToken);
       // No session until its `startTurn` (no harness slot held by one that is not running).
@@ -905,7 +930,7 @@ export class HostRuntime {
       if (resolution) this.resolved.set(bid, resolution);
       this.paneShown.delete(bid);
       this.panePlaced.delete(bid);
-      this.journal.append({ k: 'bind', bid, esid: randomId('e'), gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, nativeId, paneAgain: true });
+      this.journal.append({ k: 'bind', bid, esid: randomId('e'), gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, ...(nativeId !== undefined ? { nativeId } : {}), paneAgain: true });
       const nb = this.journal.bindings.get(bid)!;
       if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
       if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
@@ -914,13 +939,14 @@ export class HostRuntime {
     // A start again launches: with this machine's launch material (a follow launches nothing, and gets none).
     let launch: LaunchMaterialOutcome | undefined;
     if (how.again) {
+      await this.evictIdleTabsIfNeeded();
       const lm = await this.withLaunchMaterial(inst, args, 'pane');
       if (!lm.ok) return lm;
       args = lm.args;
       launch = lm.outcome;
     }
     const pending = how.follow && b ? this.openInputs(b) : [];
-    const hooks = this.paneHooks(bid, p.cid);
+    const hooks = this.paneHooks(bid, p.cid, inst.kind);
     const opt: PaneOpenOption = {
       pane: body.pane ?? { start: 'turn' },
       instance: inst,
@@ -950,13 +976,14 @@ export class HostRuntime {
     this.panePlaced.delete(bid);
     // Its esid kept when it follows the same process, or starts again on the binding an open answered with no session.
     const esid = (how.follow !== undefined || p.again === true) && b ? b.esid : randomId('e');
-    this.journal.append({ k: 'bind', bid, esid, gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, nativeId });
+    const finalNative = nativeId ?? (opened.nativeId && !opened.nativeId.startsWith('pending:') ? opened.nativeId : undefined);
+    this.journal.append({ k: 'bind', bid, esid, gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, ...(finalNative !== undefined ? { nativeId: finalNative } : {}) });
     const nb = this.journal.bindings.get(bid)!;
     if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
     if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
     this.opened(nb);
     this.launchOutcome(nb, launch);
-    if (how.follow?.hand) this.log('info', `pane binding ${bid}: following conversation ${nativeId} in herdr ${how.follow.pane}, started there by another hand`);
+    if (how.follow?.hand && finalNative !== undefined) this.log('info', `pane binding ${bid}: following conversation ${finalNative} in herdr ${how.follow.pane}, started there by another hand`);
     return { ok: true, how: how.follow ? 'follow' : 'again', ...(how.follow ? { pane: { server: how.follow.server, pane: how.follow.pane } } : {}) };
   }
 
@@ -1017,14 +1044,12 @@ export class HostRuntime {
    */
   private launchedIn(t: TabRecord, pid: number, command: string, startSec: number): boolean {
     if (/(^|\s)pane-launch(\s|$)/.test(command)) return true;
-    if (harnessOf(command) === 'claude-code') return true;
     const b = this.journal.bindings.get(t.bid);
     const inst = b ? this.cfg.instances.get(b.harness) : undefined;
-    const exe = (inst?.launch as { claudePath?: string } | undefined)?.claudePath;
-    if (exe !== undefined && command.startsWith(exe)) return true;
-    const dirs = inst ? this.paneDirs(inst) : (this.paneDeps!.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(this.paneDeps!.env));
-    const regStart = procStartOf(HostRuntime.registryOf(dirs, pid)?.procStart);
-    return regStart !== undefined && Math.abs(regStart - startSec) <= 1;
+    const driver = this.driverForTab(t, inst);
+    if (!driver) return harnessOf(command) !== undefined;
+    const dirs = driver.dataDirs(inst, this.paneDeps!.env, this.paneDeps!.settings);
+    return driver.matchesLaunched(command, pid, startSec, dirs, inst);
   }
 
   /** The live pane session of a binding, if this process follows one. */
@@ -1068,10 +1093,12 @@ export class HostRuntime {
     if (session) return () => session.transcriptQuiet();
     const b = this.journal.bindings.get(t.bid);
     const inst = b ? this.cfg.instances.get(b.harness) : undefined;
-    const dirs = inst ? this.paneDirs(inst) : (this.paneDeps!.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(this.paneDeps!.env));
+    const driver = this.driverForTab(t, inst);
+    const dirs = driver ? driver.dataDirs(inst, this.paneDeps!.env, this.paneDeps!.settings) : [];
     let last = { size: -1, at: 0 };
     return () => {
-      const path = t.uuid !== undefined ? HostRuntime.transcriptOf(dirs, t.uuid, b?.open.cwd) : undefined;
+      const native = t.uuid ?? b?.nativeId;
+      const path = native !== undefined && driver ? driver.findTranscript(dirs, native, b?.open.cwd) : undefined;
       let size = 0;
       try {
         size = path !== undefined ? statSync(path).size : 0;
@@ -1087,7 +1114,7 @@ export class HostRuntime {
   }
 
   /** The hook point (§5.7): `session.closing`, class A, before any signal; names only (PL-1). */
-  private emitClosing(b: BindingState, t: TabRecord, pane: string, why: 'archive' | 'close' | 'clean' | 'exited', by?: string): void {
+  private emitClosing(b: BindingState, t: TabRecord, pane: string, why: 'archive' | 'close' | 'clean' | 'exited' | 'idle', by?: string): void {
     const nativeId = t.uuid ?? b.nativeId;
     this.emit(b, {
       ts: Date.now(),
@@ -1181,9 +1208,25 @@ export class HostRuntime {
     if (stat && /(^|\s)pane-launch(\s|$)/.test(stat.command)) return undefined;
     const where = HostRuntime.tabWhere(t, own.pane);
     const inst = this.cfg.instances.get(b.harness);
-    if (inst && HostRuntime.registryOf(this.paneDirs(inst), t.pid)?.status === 'busy') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
+    const driver = this.driverForTab(t, inst);
+    if (inst && driver) {
+      const native = t.uuid ?? b.nativeId;
+      const proof = await driver
+        .proveProcess({
+          pid: t.pid,
+          ...(t.start !== undefined ? { startSec: t.start } : {}),
+          ...(native !== undefined ? { knownNativeId: native } : {}),
+          dirs: this.paneDirs(inst, driver),
+          inst,
+          herdr: this.paneDeps!.herdr,
+          server: own.server,
+          paneId: own.pane,
+        })
+        .catch(() => undefined);
+      if (proof?.status === 'busy') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
+    }
     const text = await this.paneDeps!.herdr.read(own.server, own.pane);
-    const screenKind = inst?.kind === 'agy' ? 'agy' : inst?.kind === 'codex' ? 'codex' : 'claude-code';
+    const screenKind = driver ? driver.screenKind(inst) : 'claude-code';
     const sc = text === undefined ? undefined : readScreen(screenKind, text);
     if (sc?.kind === 'idle' && sc.box === '') return undefined;
     if (sc?.kind === 'working') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
@@ -1243,11 +1286,10 @@ export class HostRuntime {
   }
 
   /**
-   * It exited by itself after it was up (§5.7): when it ended cleanly (Claude Code removed the
-   * registry file of its pid; a crash leaves it, and its screen says why), `close` with `why:
-   * "exited"` and `at`, `session.closing`, and its pane closes after `pane.closeExitedMs`.
+   * It exited by itself after it was up (§5.7): when it ended cleanly (determined via `driver.exitedCleanly`),
+   * `close` with `why: "exited"` and `at`, `session.closing`, and its pane closes after `pane.closeExitedMs`.
    */
-  private exitClose(b: BindingState): void {
+  private exitClose(b: BindingState, ended?: { how: 'exited' | 'failed'; transcriptPath?: string; hadOpenTurn?: boolean }): void {
     const grace = this.paneDeps?.settings.closeExitedMs;
     if (grace === undefined || grace === false) return;
     const p = this.journal.panes.get(b.bid);
@@ -1256,10 +1298,138 @@ export class HostRuntime {
     const cid = `e:${t.cid}`;
     if (this.journal.closes.has(cid)) return;
     const inst = this.cfg.instances.get(b.harness);
-    if (!inst || HostRuntime.registryOf(this.paneDirs(inst), t.pid) !== undefined) return;
+    const driver = this.driverForTab(t, inst);
+    if (!inst || !driver) return;
+    const dirs = this.paneDirs(inst, driver);
+    const native = t.uuid ?? b.nativeId;
+    const transcriptPath = ended?.transcriptPath ?? (native !== undefined ? driver.findTranscript(dirs, native, b.open.cwd) : undefined);
+    const hadOpenTurn = ended?.hadOpenTurn ?? false;
+    if (!driver.exitedCleanly({ pid: t.pid, dirs, ...(transcriptPath ? { transcriptPath } : {}), hadOpenTurn })) return;
     this.journal.append({ k: 'close', bid: b.bid, cid, tab: t.cid, why: 'exited', pid: t.pid, start: t.start, at: Date.now() + grace }, true);
     this.emitClosing(b, t, t.pane, 'exited');
     this.armExitClose(this.journal.closes.get(cid)!);
+  }
+
+  /** Number of non-closing pane tabs open for this host (used by `pane.maxOpenTabs`). */
+  openTabCount(): number {
+    let n = 0;
+    for (const t of this.journal.tabs.values()) {
+      if (!this.pendingClose(t.bid, t.cid)) n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * Candidate host-opened tabs eligible for idle auto-close or LRU eviction, sorted oldest activity first.
+   * Excludes `humanTyped` tabs, hand-started tabs, tabs with active turns or open requests, and tabs already closing.
+   */
+  eligibleIdleTabs(now = Date.now(), minIdleMs = 0): Array<{ bid: string; lastActivityAt: number }> {
+    if (!this.paneDeps) return [];
+    const out: Array<{ bid: string; lastActivityAt: number }> = [];
+    for (const p of this.journal.panes.values()) {
+      const b = this.journal.bindings.get(p.bid);
+      if (!b || b.ended || !b.open.pane || this.paneShown.has(b.bid)) continue;
+      const t = this.journal.tabs.get(tabKey(b.bid, p.cid));
+      if (!t || t.humanTyped || p.humanTyped) continue;
+      if (this.pendingClose(b.bid, t.cid)) continue;
+      if ([...b.turns.values()].some(isOpen) || b.openRequests.size > 0) continue;
+      const session = this.paneSessionOf(b.bid);
+      if (session?.isHumanTyped || session?.hasOpenTurn) continue;
+      const last = session?.lastActivity ?? t.at ?? 0;
+      if (minIdleMs > 0 && now - last < minIdleMs) continue;
+      out.push({ bid: b.bid, lastActivityAt: last });
+    }
+    out.sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+    return out;
+  }
+
+  /**
+   * Close one eligible idle tab on its binding's command chain, re-checking idle age (when requested),
+   * `humanTyped`, open turns/requests, `ownCheck`, and `closeRefusal(false)`.
+   */
+  async tryAutoCloseIdleTab(bid: string, checkIdleAge: boolean): Promise<boolean> {
+    if (!this.paneDeps || this.draining || this.stopped) return false;
+    return this.onChain(bid, async () => {
+      if (!this.paneDeps || this.draining || this.stopped) return false;
+      const b = this.journal.bindings.get(bid);
+      if (!b || b.ended || !b.open.pane || this.paneShown.has(bid)) return false;
+      const p = this.journal.panes.get(bid);
+      const t = p ? this.journal.tabs.get(tabKey(bid, p.cid)) : undefined;
+      if (!t || t.humanTyped || p?.humanTyped) return false;
+      if (this.pendingClose(bid, t.cid)) return false;
+      if ([...b.turns.values()].some(isOpen) || b.openRequests.size > 0) return false;
+      const session = this.paneSessionOf(bid);
+      if (session?.isHumanTyped || session?.hasOpenTurn) return false;
+      const idleMs = this.paneDeps.settings.closeIdleMs;
+      const last = session?.lastActivity ?? t.at ?? 0;
+      if (checkIdleAge) {
+        if (idleMs === false || Date.now() - last < idleMs) return false;
+      }
+      const deps = this.closeDeps();
+      const own = await ownCheck(deps, t);
+      if (own.ours === 'gone') {
+        this.journal.append({ k: 'tab.gone', bid: t.bid, cid: t.cid });
+        return false;
+      }
+      if (own.ours === 'unknown' || own.ours === 'no') return false;
+      if (own.ours === 'live') {
+        const refusal = session
+          ? await session.closeRefusal(false, `idle:${t.cid}:${Date.now()}`)
+          : await this.unfollowedRefusal(b, t, own, false);
+        if (refusal) return false;
+      }
+      const cid = `idle:${t.cid}:${Date.now()}`;
+      const pane = own.ours === 'live' || own.ours === 'exited' ? own.pane : t.pane;
+      this.journal.append(
+        {
+          k: 'close',
+          bid,
+          cid,
+          tab: t.cid,
+          why: 'idle',
+          ...(t.pid !== undefined ? { pid: t.pid } : {}),
+          ...(t.start !== undefined ? { start: t.start } : {}),
+        },
+        true,
+      );
+      this.deleteSessionToken(bid);
+      this.emitClosing(b, t, pane, 'idle');
+      const r = await this.runClose(this.journal.closes.get(cid)!, t, false);
+      return r.ok;
+    });
+  }
+
+  private async sweepIdleTabs(): Promise<void> {
+    const idleMs = this.paneDeps?.settings.closeIdleMs;
+    if (!this.paneDeps || idleMs === false || this.draining || this.stopped) return;
+    const candidates = this.eligibleIdleTabs(Date.now(), idleMs);
+    for (const c of candidates) {
+      if (this.draining || this.stopped) break;
+      await this.tryAutoCloseIdleTab(c.bid, true);
+    }
+  }
+
+  private async evictIdleTabsIfNeeded(): Promise<void> {
+    const max = this.paneDeps?.settings.maxOpenTabs;
+    if (max === undefined || max === false) return;
+    const count = () => (this.totalOpenTabsCb ? this.totalOpenTabsCb() : this.openTabCount());
+    const evictOne = async (triedLocal: Set<string>): Promise<boolean> => {
+      if (this.evictOldestIdleTabCb) return this.evictOldestIdleTabCb();
+      for (const c of this.eligibleIdleTabs()) {
+        if (triedLocal.has(c.bid)) continue;
+        triedLocal.add(c.bid);
+        if (await this.tryAutoCloseIdleTab(c.bid, false)) return true;
+      }
+      return false;
+    };
+    const triedLocal = new Set<string>();
+    while (count() >= max) {
+      const evicted = await evictOne(triedLocal);
+      if (!evicted) {
+        this.log('warn', `open tabs (${count()}) reached pane.maxOpenTabs (${max}), but no eligible idle tab can be closed`);
+        break;
+      }
+    }
   }
 
   private armExitClose(rec: CloseRecord): void {
@@ -1317,7 +1487,17 @@ export class HostRuntime {
       const b = this.journal.bindings.get(t.bid);
       const current = b !== undefined && !b.ended && this.journal.panes.get(t.bid)?.cid === t.cid;
       const pane = own.ours === 'live' || own.ours === 'exited' ? own.pane : own.ours === 'no' ? (own.pane ?? t.pane) : t.pane;
-      const base = { bid: t.bid, cid: t.cid, server: t.server, pane, ...(t.label !== undefined ? { label: t.label } : {}), current, ...(t.at !== undefined ? { since: t.at } : {}) };
+      const humanTyped = Boolean(t.humanTyped || (b && this.paneSessionOf(t.bid)?.isHumanTyped));
+      const base = {
+        bid: t.bid,
+        cid: t.cid,
+        server: t.server,
+        pane,
+        ...(t.label !== undefined ? { label: t.label } : {}),
+        current,
+        ...(t.at !== undefined ? { since: t.at } : {}),
+        ...(humanTyped ? { humanTyped: true } : {}),
+      };
       if (pending) out.push({ ...base, state: 'closing', closable: false });
       // A live agent: closed only by its session's close (`current`); an earlier start's launcher (no agent yet) by the clean-up's `tab`.
       else if (own.ours === 'live')
@@ -1692,6 +1872,16 @@ export class HostRuntime {
     return kept;
   }
 
+  /** Active per-session attachment staging dirs held by live pane sessions (preserved across startup cleanup). */
+  keptAttachDirs(): Set<string> {
+    const kept = new Set<string>();
+    for (const [bid, live] of this.live) {
+      const ps = this.paneAdapters.get(live.instance)?.sessionFor(bid);
+      if (ps?.activeAttachDir) kept.add(ps.activeAttachDir);
+    }
+    return kept;
+  }
+
   /**
    * At start after a crash or an upgrade (§7.2): the harness sessions died with the process, so
    * every turn the journal shows started (an intent) and not ended gets `turn.completed ambiguous
@@ -1916,6 +2106,7 @@ export class HostRuntime {
     for (const w of this.replayWaiters.splice(0)) w.done();
     for (const t of this.closeTimers.values()) clearTimeout(t);
     this.closeTimers.clear();
+    clearInterval(this.idleSweepTimer);
     this.unwatch?.();
     clearTimeout(this.observedTimer);
     // Drain already-queued binding command chains before detaching/stopping adapters so an in-flight
@@ -2442,7 +2633,10 @@ export class HostRuntime {
     let args = planned;
     const d = this.paneDeps;
     if (!d) return fail(execError('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }));
-    if (inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
+    const driver = paneDriverFor(inst.kind);
+    if (!driver || inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
+    const sup = driver.supports(inst);
+    if (!sup.ok) return fail(execError('pane_unsupported', sup.reason, { reason: 'kind', kind: inst.kind }));
     const prior = this.journal.panes.get(c.bid);
     if (prior) {
       const where = this.paneWhere(c.bid);
@@ -2492,6 +2686,7 @@ export class HostRuntime {
     }
     // A conversation to resume in a first tab (not this binding's own) is not taken yet.
     if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming another conversation in a new tab is not built; nothing was opened', { reason: 'resume' }));
+    await this.evictIdleTabsIfNeeded();
     // Its first launch (now, or at the first startTurn): with this machine's launch material.
     const lm = await this.withLaunchMaterial(inst, args, 'pane');
     if (!lm.ok) return fail(lm.error);
@@ -2503,10 +2698,10 @@ export class HostRuntime {
       pane: c.pane!,
       instance: inst,
       hooks: {
-        ...this.paneHooks(c.bid, c.cid),
+        ...this.paneHooks(c.bid, c.cid, inst.kind),
         launch: (l, cid = c.cid) => {
           launched = true;
-          this.journal.append({ k: 'launch', bid: c.bid, cid, ...l }, true);
+          this.journal.append({ k: 'launch', bid: c.bid, cid, ...l, kind: inst.kind }, true);
         },
       },
       input: this.inputPort(c.bid),
@@ -2521,7 +2716,8 @@ export class HostRuntime {
     // A resolved model's settings reach the terminal UI through the launcher only (its local socket, PL-2, PL-9).
     if (resolution) this.resolved.set(c.bid, resolution);
     const esid = randomId('e');
-    this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: inst.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
+    const realNativeId = opened.nativeId !== undefined && !opened.nativeId.startsWith('pending:') ? opened.nativeId : undefined;
+    this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: inst.name, open: openBodyOf(c), ...(realNativeId !== undefined ? { nativeId: realNativeId } : {}) });
     const nb = this.journal.bindings.get(c.bid)!;
     if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
     if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
@@ -2537,7 +2733,7 @@ export class HostRuntime {
       value: {
         esid,
         mode: b ? 'rebuilt' : 'opened',
-        ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
+        ...(realNativeId !== undefined ? { nativeId: realNativeId } : {}),
         hosting: 'pane',
         ...(p?.pane ? { pane: { mux: 'herdr', ...(p.server ? { server: p.server } : {}), id: p.pane } } : {}),
         ...(p?.tab
@@ -2848,7 +3044,7 @@ export class HostRuntime {
   private served(inst: Instance): Served {
     let s = this.servers.get(inst.name);
     if (s) return s;
-    const server = new HarnessServer(inst.adapter(this.log), {
+    const server = new HarnessServer(inst.adapter(this.log, this.blobs), {
       event: (key, _gen, ev) => this.onEvent(inst.name, key, ev),
       nativeId: (key, nativeId) => {
         // While a binding opens, its native id comes with the open's answer (the `bind` record).
@@ -2981,7 +3177,7 @@ export class HostRuntime {
           ? `the agent in ${this.paneWhere(bid)} ${this.paneHere.get(bid) ? 'exited' : 'did not start'}`
           : undefined;
     // It exited by itself after it was up (§5.7): its tab closes after the grace, when it ended cleanly.
-    if (pane && !closed && ended === 'exited') this.exitClose(b);
+    if (pane && !closed && ended?.how === 'exited') this.exitClose(b, ended);
     for (const req of [...b.openRequests.values()]) {
       if ((this.isObserve(instance) || pane) && req.proxy !== true) continue;
       this.emit(b, {
@@ -3195,7 +3391,7 @@ export class HostRuntime {
       if (inst.kind !== kind) continue;
       let a;
       try {
-        a = inst.adapter(this.log);
+        a = inst.adapter(this.log, this.blobs);
       } catch {
         continue;
       }
@@ -3410,7 +3606,10 @@ export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv 
  * coded `other`). Its place in the binding's sequence is kept.
  */
 function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEvent {
-  const body = e.body as { t: string; code?: string; state?: string; status?: string; rev?: string; reason?: string; error?: string };
+  const body = e.body as { t: string; code?: string; state?: string; status?: string; rev?: string; reason?: string; error?: string; why?: string };
+  if (body.t === 'session.closing' && body.why === 'idle' && !hostFeatures.has(EXEC_HOST_FEATURES.closingIdle)) {
+    return { ...e, body: { ...(e.body as Record<string, unknown>), why: 'clean' } } as HarnessEvent;
+  }
   if (!hostFeatures.has(EXEC_HOST_FEATURES.compacted) && body.t === 'session.compacted') {
     const msg = body.status === 'running' ? 'compacting context' : body.status === 'failed' ? `compaction failed${body.error ? `: ${body.error}` : ''}` : 'the conversation was compacted';
     return { ...e, level: 'detail', audience: 'status', body: { t: 'notice', code: body.status === 'failed' ? 'other' : 'compacting', message: msg } };

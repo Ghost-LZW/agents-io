@@ -1228,12 +1228,16 @@ export class SessionIndex {
         break;
       case 'session.bound': {
         const row = this.raw(key);
-        const natives = parse<Record<string, string>>(row?.natives_json) ?? {};
-        natives[e.harness] = b.nativeId;
-        const sets: Record<string, string | null> = { natives_json: JSON.stringify(natives) };
+        const pending = b.nativeId.startsWith('pending:');
+        const sets: Record<string, string | null> = {};
+        if (!pending) {
+          const natives = parse<Record<string, string>>(row?.natives_json) ?? {};
+          natives[e.harness] = b.nativeId;
+          sets.natives_json = JSON.stringify(natives);
+        }
         if (b.observe) {
           sets.observe_json = JSON.stringify(b.observe);
-          sets.observe_native = b.nativeId;
+          if (!pending) sets.observe_native = b.nativeId;
           sets.pane_json = b.observe.pane ? JSON.stringify(b.observe.pane) : null;
           const cwd = (b.observe as { cwd?: unknown }).cwd;
           if (typeof cwd === 'string' && cwd) sets.cwd = cwd;
@@ -1245,7 +1249,7 @@ export class SessionIndex {
             }
           }
         }
-        this.update(key, sets);
+        if (Object.keys(sets).length) this.update(key, sets);
         break;
       }
       // What the harness reports running: the latest report wins (and confirms the wire model id).
@@ -1308,9 +1312,11 @@ export class SessionIndex {
       this.update(key, sets);
       this.learnFromRow(this.raw(key));
     } else if (b.t === 'session.bound') {
-      // Kept, never replaced: an earlier native id of the session is still its own.
-      const bound = parse<string[]>(this.raw(key)?.bound_json) ?? [];
-      if (!bound.includes(b.nativeId)) this.update(key, { bound_json: JSON.stringify([...bound, b.nativeId]) });
+      if (!b.nativeId.startsWith('pending:')) {
+        // Kept, never replaced: an earlier native id of the session is still its own.
+        const bound = parse<string[]>(this.raw(key)?.bound_json) ?? [];
+        if (!bound.includes(b.nativeId)) this.update(key, { bound_json: JSON.stringify([...bound, b.nativeId]) });
+      }
     } else {
       const line = promptFirstLine(e);
       if (line !== undefined) {
