@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/IoItemFrom",
+  "additionalProperties": true,
+  "type": "object",
+  "properties": {
+    "channel": {
+      "type": "string"
+    },
+    "account": {
+      "type": "string"
+    },
+    "conversationId": {
+      "type": "string"
+    },
+    "sender": {
+      "type": "string"
+    },
+    "principal": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sessionKey": {
+      "type": "string"
+    },
+    "scheduleId": {
+      "type": "string"
+    },
+    "timerId": {
+      "type": "string"
+    },
+    "webhook": {
+      "type": "string"
+    },
+    "sourceKind": {
+      "type": "string"
+    }
+  }
+}

@@ -130,6 +130,11 @@ export type IoRuleCondition = Static<typeof IoRuleCondition>;
 export const IoRuleTarget = Type.Union([
   /** Owner's durable inbox (`requests.list` / `notices.read` / northbound display surfaces). */
   Type.Object({ kind: Type.Literal('inbox') }, { additionalProperties: false }),
+  /**
+   * Direct upstream of the event (notice-only, `standing: 'observe'`): resolves to the
+   * dispatching/waiting agent session, the owner's inbox (when owner is upstream), or nobody.
+   */
+  Type.Object({ kind: Type.Literal('upstream') }, { additionalProperties: false }),
   /** Out-of-band channel destination delivered via `FeedDeliverer` + `Outbox`. */
   Type.Object(
     {
@@ -232,6 +237,55 @@ export const IoRule = Type.Object(
 );
 export type IoRule = Static<typeof IoRule>;
 
+export const IoNoticeUpstream = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal('owner'),
+      principal: Type.Optional(Type.String({ minLength: 1 })),
+      basis: Type.Optional(
+        Type.Union([
+          Type.Literal('wait'),
+          Type.Literal('dispatch'),
+          Type.Literal('starter'),
+          Type.Literal('letter'),
+          Type.Literal('request'),
+          Type.Literal('system'),
+        ]),
+      ),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('agent'),
+      sessionKey: Type.String({ minLength: 1 }),
+      basis: Type.Optional(
+        Type.Union([
+          Type.Literal('wait'),
+          Type.Literal('dispatch'),
+          Type.Literal('subagent_parent'),
+        ]),
+      ),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('none'),
+      reason: Type.Optional(
+        Type.Union([
+          Type.Literal('no_upstream'),
+          Type.Literal('untracked_parent'),
+          Type.Literal('non_owner_starter'),
+          Type.Literal('orphaned'),
+        ]),
+      ),
+    },
+    { additionalProperties: false },
+  ),
+]);
+export type IoNoticeUpstream = Static<typeof IoNoticeUpstream>;
+
 export const IoRuleTestSample = Type.Object(
   {
     event: IoEventKind,
@@ -240,6 +294,7 @@ export const IoRuleTestSample = Type.Object(
     bindingId: Type.Optional(Type.String({ minLength: 1 })),
     origin: Type.Optional(IoSessionOrigin),
     watched: Type.Optional(Type.Boolean()),
+    upstream: Type.Optional(IoNoticeUpstream),
     requestKind: Type.Optional(RequestKind),
     riskLevel: Type.Optional(RequestRiskLevel),
     hasSecretQuestion: Type.Optional(Type.Boolean()),
@@ -281,6 +336,7 @@ export const IoRuleTestMatch = Type.Object(
             stepIndex: Type.Integer({ minimum: 0 }),
             targetKind: Type.Union([
               Type.Literal('inbox'),
+              Type.Literal('upstream'),
               Type.Literal('channel'),
               Type.Literal('agent'),
               Type.Literal('default_answer'),

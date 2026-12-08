@@ -56,6 +56,8 @@ import {
   type RulesListResult,
   type RulesRemoveResult,
   type RulesTestResult,
+  type ItemsListAnswer,
+  type ItemsListQuery,
   type SessionGitStatusAnswer,
   type SessionGitStatusQuery,
   type SessionGitDiffAnswer,
@@ -822,6 +824,13 @@ export class LocalClient {
     const r = (await this.request({ type: 'deliveries.list', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as DeliveriesListAnswer;
+  }
+
+  /** Unified owner/host-only IO item record (`items.list`, feature `io.items`). */
+  async itemsList(q: ItemsListQuery = {}): Promise<ItemsListAnswer> {
+    const r = (await this.request({ type: 'items.list', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ItemsListAnswer;
   }
 
   /** Live working-tree git status (`session.git.status`, feature `session.git`, SI-10). */

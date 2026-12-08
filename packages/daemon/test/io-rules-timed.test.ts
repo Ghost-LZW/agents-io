@@ -1255,11 +1255,11 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
 
     const c = await w.client();
 
-    // 1. Dry-run `rules.test` reflects observed-failure inbox default and `when.origin`/`when.watched`
+    // 1. Dry-run `rules.test` reflects observed-failure channel suppression (explicit `owner-failures` names inbox) and `when.origin`/`when.watched`
     const dryObs = await c.rulesTest({ event: 'failed', sessionKey: 'observe:term-1' });
     expect(dryObs.plan.inbox).toBe(true);
     expect(dryObs.plan.channelSteps).toEqual([]);
-    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_inbox_only')).toBe(true);
+    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(true);
 
     // SQLite round-trip of `when.origin`, `when.watched`, and `step.burst` via `rules.add` -> `rules.list`
     await c.rulesAdd({
@@ -1320,7 +1320,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     // Pane-hosted session (`observe.origin === 'pane'`) is treated as `hosted` and DOES push!
     const dryPane = await c.rulesTest({ event: 'failed', sessionKey: 'pane-hosted:1' });
     expect(dryPane.plan.channelSteps).toHaveLength(1);
-    expect(dryPane.plan.skipped.some((s) => s.code === 'observed_failure_inbox_only')).toBe(false);
+    expect(dryPane.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
 
     // 3. Explicit opt-in rule with `when.origin: ['observed']` pushes observed failures to channel
     await c.rulesAdd({

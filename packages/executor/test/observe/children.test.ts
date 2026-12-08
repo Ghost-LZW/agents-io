@@ -583,4 +583,109 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
     expect(second[0]!.entry).toMatchObject({ kind: 'agy', nativeId: parentId, bound: true, runningChildren: 1 });
     expect(second[0]!.entry.children).toEqual([expect.objectContaining({ id: childId, parent: parentId, state: 'running' })]);
   });
+
+  it('agyTranscriptMeta handles multi-line WORKFLOW metadata, truncated later lines, and avoids false-positive on large USER_EXPLICIT prompts #EX-9', () => {
+    const base = workDir();
+    const agyHome = join(base, 'agy-meta');
+    const parentId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+    // Multi-line header with metadata on line 2 and source: WORKFLOW
+    const wfPath = writeJsonl(
+      join(agyHome, 'brain', 'wf-child', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, type: 'SYSTEM_INIT', status: 'DONE', created_at: new Date(T * 1000).toISOString() },
+        { step_index: 1, source: 'WORKFLOW', type: 'SYSTEM_MESSAGE', parentConversationId: parentId, content: 'run step' },
+      ],
+      T + 5,
+    );
+    expect(agyTranscriptMeta(wfPath, (T + 5) * 1000, (T + 10) * 1000)).toMatchObject({
+      subagent: true,
+      parentId,
+    });
+
+    // Truncated line 1 (> 64 KiB) with SYSTEM_MESSAGE sender=<parentId>
+    const bigPayload = 'x'.repeat(70_000);
+    const truncPath = writeJsonl(
+      join(agyHome, 'brain', 'trunc-child', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, type: 'SYSTEM_INIT', status: 'DONE' },
+        {
+          step_index: 1,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          content: `[Message] timestamp=2026-12-08T00:00:00Z sender=${parentId} content=${bigPayload}`,
+        },
+      ],
+      T + 6,
+    );
+    expect(agyTranscriptMeta(truncPath, (T + 6) * 1000, (T + 10) * 1000)).toMatchObject({
+      subagent: true,
+      parentId,
+    });
+
+    // Large (> 64 KiB) interactive USER_EXPLICIT prompt quoting `[Message] sender=...` MUST NOT false-positive
+    const userPath = writeJsonl(
+      join(agyHome, 'brain', 'user-big', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          content: `Please inspect this log line: [Message] timestamp=2026-12-08T00:00:00Z sender=${parentId} ${bigPayload}`,
+        },
+      ],
+      T + 7,
+    );
+    expect(agyTranscriptMeta(userPath, (T + 7) * 1000, (T + 10) * 1000)?.subagent).toBeUndefined();
+  });
+
+  it('claude-code: skips >24 leading api-request lines before detecting isSidechain sidechain #EX-9', async () => {
+    const base = workDir();
+    const claude = claudeDir(base);
+    const parentId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const childId = 'agent-many-api-lines';
+    claude.transcript(
+      CWD,
+      parentId,
+      [{ type: 'user', sessionId: parentId, cwd: CWD, timestamp: new Date((T + 1) * 1000).toISOString(), message: { content: 'Main work' } }],
+      T + 5,
+    );
+    const apiNoise = Array.from({ length: 30 }, (_, i) => ({ type: 'api-request', seq: i }));
+    claude.transcript(
+      CWD,
+      childId,
+      [
+        ...apiNoise,
+        {
+          type: 'user',
+          isSidechain: true,
+          parentSessionId: parentId,
+          sessionId: parentId,
+          cwd: CWD,
+          timestamp: new Date((T + 3) * 1000).toISOString(),
+          message: { content: 'Subagent task' },
+        },
+      ],
+      T + 8,
+    );
+    claude.registry(200, { sessionId: parentId, cwd: CWD, procStartSec: T + 1, status: 'busy' });
+    const observer = new Observer({
+      claudeConfigDirs: [claude.dir],
+      codexHomes: [],
+      agyHomes: [],
+      ps: () =>
+        psText([
+          { pid: 100, ppid: 1, tty: null, startSec: T - 50, command: 'herdr' },
+          { pid: 101, ppid: 100, tty: 'ttys001', startSec: T - 10, command: '-zsh' },
+          { pid: 200, ppid: 101, tty: 'ttys001', startSec: T + 1, command: 'claude' },
+        ]),
+      uid: 501,
+      herdr: 'off',
+      now: () => (T + 10) * 1000,
+    });
+    const list = await observer.scan();
+    expect(list).toHaveLength(1);
+    expect(list[0]!.entry.nativeId).toBe(parentId);
+    expect(list[0]!.entry.children).toEqual([expect.objectContaining({ id: childId, parent: parentId })]);
+  });
 });

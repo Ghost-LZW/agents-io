@@ -653,6 +653,21 @@
           "type": "string"
         }
       }
+    },
+    "channel": {
+      "type": "string"
+    },
+    "account": {
+      "type": "string"
+    },
+    "conversationId": {
+      "type": "string"
+    },
+    "sender": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
     }
   }
 }

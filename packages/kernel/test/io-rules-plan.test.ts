@@ -249,7 +249,7 @@ describe('io-rules-plan', () => {
 
   it('buildDefaultRules creates schema-valid default rules that never trigger headless upgrade #IR-1 #RQ-7', () => {
     const defaults0 = buildDefaultRules({ turnNoticeAfterMs: 0 });
-    expect(defaults0.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:owner-inbox']);
+    expect(defaults0.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream']);
     for (const r of defaults0) expect(errors(IoRule, r)).toEqual([]);
     expect(defaults0[1]!.on).not.toContain('finished');
 
@@ -274,7 +274,7 @@ describe('io-rules-plan', () => {
     expect(reqPlan.plan.channelSteps).toEqual([]);
     expect(reqPlan.plan.allowsHeadlessUpgrade).toBe(false);
 
-    // `minDurationMs` on `default:owner-inbox` gates `finished` without blocking `failed`
+    // `minDurationMs` on `default:notice-upstream` gates `finished` without blocking `failed`
     const failedPlan = planIoEvent(defaults5m, { event: 'failed', sessionKey: 'worker:1', isOwner: true });
     expect(failedPlan.plan.inbox).toBe(true);
     const shortFinished = planIoEvent(defaults5m, { event: 'finished', sessionKey: 'worker:1', durationMs: 10_000, isOwner: true });
@@ -1203,7 +1203,18 @@ describe('io-rules-plan', () => {
     expect(hostedFail.plan.channelSteps).toHaveLength(2);
     expect(hostedFail.plan.channelSteps[0]!.burst).toEqual({ maxPerWindow: 2, windowMs: 15_000 });
 
-    // Observed session failure (via `origin: 'observed'` OR `observe:*` key) suppresses channel pushes by default
+    // Observed session failure (via `origin: 'observed'` OR `observe:*` key):
+    // - With only built-in defaults (`default:notice-upstream`), no upstream -> inbox: false (`no_upstream`).
+    const obsDefaultOnly = planIoEvent(buildDefaultRules(), {
+      event: 'failed',
+      sessionKey: 'observe:terminal-1',
+      isOwner: true,
+    });
+    expect(obsDefaultOnly.plan.inbox).toBe(false);
+    expect(obsDefaultOnly.plan.channelSteps).toEqual([]);
+    expect(obsDefaultOnly.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(true);
+
+    // - With an explicit operator inbox+channel rule (`wildcardFail`), inbox matches while channel push is suppressed by default.
     const obsFail = planIoEvent(rules, {
       event: 'failed',
       sessionKey: 'observe:terminal-1',
@@ -1211,7 +1222,9 @@ describe('io-rules-plan', () => {
     });
     expect(obsFail.plan.inbox).toBe(true);
     expect(obsFail.plan.channelSteps).toEqual([]);
-    expect(obsFail.plan.skipped.filter((s) => s.code === 'observed_failure_inbox_only')).toHaveLength(2);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(true);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'not_owner_upstream')).toBe(true);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(true);
     expect(obsFail.notes?.some((n) => n.includes('observed session failure'))).toBe(true);
 
     // Critical recovery notice (`delivery_uncertain`) on observed session is NOT suppressed
@@ -1269,5 +1282,144 @@ describe('io-rules-plan', () => {
       planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'observe:1', origin: 'observed', watched: true, isOwner: true }).plan
         .channelSteps,
     ).toHaveLength(0);
+  });
+
+  it('direct-upstream target { kind: "upstream" } validates, routes to owner/agent/nobody, blocks self-target, and respects legacy/non-owner gates #IR-1 #ID-10', () => {
+    // 1. Validation: allowed on notice rules, rejected on request-only / after > 0 / standing: answer
+    expect(
+      validateRuleDraft({
+        id: 'ok-upstream',
+        on: ['failed', 'stalled', 'notice'],
+        steps: [{ after: '0s', target: { kind: 'upstream' }, standing: 'observe' }],
+      }).ok,
+    ).toBe(true);
+    expect(
+      validateRuleDraft({
+        id: 'bad-req-upstream',
+        on: ['request'],
+        steps: [{ after: '0s', target: { kind: 'upstream' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'bad-delayed-upstream',
+        on: ['failed'],
+        steps: [{ after: '10s', target: { kind: 'upstream' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'bad-answer-upstream',
+        on: ['failed'],
+        steps: [{ after: '0s', target: { kind: 'upstream' }, standing: 'answer' }],
+      }).ok,
+    ).toBe(false);
+
+    const defaults = buildDefaultRules();
+
+    // 2. Owner upstream -> inbox
+    const ownerPlan = planIoEvent(defaults, {
+      event: 'failed',
+      sessionKey: 'worker:1',
+      origin: 'hosted',
+      upstream: { kind: 'owner', basis: 'starter' },
+      isOwner: true,
+    });
+    expect(ownerPlan.plan.inbox).toBe(true);
+    expect(ownerPlan.plan.agentObserveSteps).toHaveLength(0);
+
+    // 3. Agent upstream -> agent observe step, NO owner inbox
+    const agentPlan = planIoEvent(defaults, {
+      event: 'failed',
+      sessionKey: 'worker:child',
+      origin: 'hosted',
+      upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'subagent_parent' },
+      isOwner: true,
+    });
+    expect(agentPlan.plan.inbox).toBe(false);
+    expect(agentPlan.plan.agentObserveSteps.map((s) => (s.target.kind === 'agent' ? s.target.sessionKey : undefined))).toEqual(['parent:main']);
+
+    // 4. Self-target upstream -> skipped with self_target, NEVER falls back to owner inbox
+    const selfPlan = planIoEvent(defaults, {
+      event: 'failed',
+      sessionKey: 'parent:main',
+      origin: 'hosted',
+      upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'dispatch' },
+      isOwner: true,
+    });
+    expect(selfPlan.plan.inbox).toBe(false);
+    expect(selfPlan.plan.agentObserveSteps).toHaveLength(0);
+    expect(selfPlan.matched[0]!.skippedSteps).toEqual([
+      expect.objectContaining({ targetKind: 'upstream', code: 'self_target' }),
+    ]);
+
+    // 5. No upstream (observed / orphaned / untracked_parent) -> skipped with no_upstream, goes to nobody
+    const nonePlan = planIoEvent(defaults, {
+      event: 'failed',
+      sessionKey: 'observe:term-1',
+      origin: 'observed',
+      upstream: { kind: 'none', reason: 'no_upstream' },
+      isOwner: true,
+    });
+    expect(nonePlan.plan.inbox).toBe(false);
+    expect(nonePlan.plan.agentObserveSteps).toHaveLength(0);
+    expect(nonePlan.matched[0]!.skippedSteps).toEqual([
+      expect.objectContaining({ targetKind: 'upstream', code: 'no_upstream' }),
+    ]);
+
+    // 6. Letter event defaults to owner inbox even when sessionKey is observed
+    const letterPlan = planIoEvent(defaults, {
+      event: 'letter',
+      sessionKey: 'observe:term-1',
+      origin: 'observed',
+      isOwner: true,
+    });
+    expect(letterPlan.plan.inbox).toBe(true);
+
+    // 7. Non-owner session (`isOwner: false`): owner-authored rules skipped, default:notice-upstream still routes to agent upstream (never inbox)
+    const ownerInboxRule: LegacyLoweredIoRule = {
+      id: 'owner-custom-inbox',
+      enabled: true,
+      priority: 50,
+      on: ['failed'],
+      steps: [{ after: '0s', target: { kind: 'inbox' }, standing: 'observe' }],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const nonOwnerAgent = planIoEvent([ownerInboxRule, ...defaults], {
+      event: 'failed',
+      sessionKey: 'shared:child',
+      upstream: { kind: 'agent', sessionKey: 'shared:parent', basis: 'dispatch' },
+      isOwner: false,
+    });
+    expect(nonOwnerAgent.plan.inbox).toBe(false);
+    expect(nonOwnerAgent.plan.agentObserveSteps.map((s) => (s.target.kind === 'agent' ? s.target.sessionKey : undefined))).toEqual(['shared:parent']);
+
+    // 8. Legacy feed.routes skipped with `not_owner_upstream` when notice upstream is not owner
+    const legacy = lowerLegacyRules({
+      feed: {
+        routes: [
+          {
+            id: 'legacy-dm',
+            when: ['failed'],
+            to: { channel: 'chat-channel', account: 'default', conversationId: 'dm-1' },
+            push: 'immediate',
+            enabled: true,
+          },
+        ],
+      },
+    });
+    const legacySub = planIoEvent([...legacy, ...defaults], {
+      event: 'failed',
+      sessionKey: 'worker:sub',
+      origin: 'hosted',
+      upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'subagent_parent' },
+      isOwner: true,
+    });
+    expect(legacySub.plan.channelSteps).toHaveLength(0);
+    expect(legacySub.matched.find((m) => m.source === 'legacy')?.skippedSteps).toEqual([
+      expect.objectContaining({ code: 'not_owner_upstream' }),
+    ]);
   });
 });

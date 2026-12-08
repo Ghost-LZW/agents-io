@@ -70,6 +70,122 @@
     "watched": {
       "type": "boolean"
     },
+    "upstream": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            },
+            "principal": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "basis": {
+              "anyOf": [
+                {
+                  "const": "wait",
+                  "type": "string"
+                },
+                {
+                  "const": "dispatch",
+                  "type": "string"
+                },
+                {
+                  "const": "starter",
+                  "type": "string"
+                },
+                {
+                  "const": "letter",
+                  "type": "string"
+                },
+                {
+                  "const": "request",
+                  "type": "string"
+                },
+                {
+                  "const": "system",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind",
+            "sessionKey"
+          ],
+          "properties": {
+            "kind": {
+              "const": "agent",
+              "type": "string"
+            },
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "basis": {
+              "anyOf": [
+                {
+                  "const": "wait",
+                  "type": "string"
+                },
+                {
+                  "const": "dispatch",
+                  "type": "string"
+                },
+                {
+                  "const": "subagent_parent",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "const": "no_upstream",
+                  "type": "string"
+                },
+                {
+                  "const": "untracked_parent",
+                  "type": "string"
+                },
+                {
+                  "const": "non_owner_starter",
+                  "type": "string"
+                },
+                {
+                  "const": "orphaned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
     "requestKind": {
       "anyOf": [
         {

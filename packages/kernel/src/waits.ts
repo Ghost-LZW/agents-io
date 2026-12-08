@@ -176,15 +176,18 @@ export class KernelWaits {
    * A task run ended: `notice { code: "session_ended" }` in its log, before any cleanup, then its
    * waits are told at once (a person waiter's row is in the feed before `run.ended` goes out).
    */
-  runEnded(sessionKey: string, message: string): void {
+  runEnded(sessionKey: string, message: string): string | undefined {
+    let eventId: string | undefined;
     try {
-      this.d.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', body: { t: 'notice', code: 'session_ended', message } });
+      const ev = this.d.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', body: { t: 'notice', code: 'session_ended', message } });
+      eventId = `ended:${sessionKey}:${ev.seq}`;
     } catch (e) {
       // The log closed first (a daemon stop that outwaited its bound): the next start settles it.
       this.d.log('warn', `${sessionKey}: session_ended not written: ${(e as Error).message}`);
-      return;
+      return undefined;
     }
     this.dispatcher.pumpChild(sessionKey);
+    return eventId;
   }
 
   /** `run.start.upstream`: the run's wait, registered before its lane opens (WN-1). */

@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ItemsListQuery",
+  "additionalProperties": false,
+  "type": "object",
+  "properties": {
+    "since": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "until": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "const": "channel_message",
+          "type": "string"
+        },
+        {
+          "const": "webhook",
+          "type": "string"
+        },
+        {
+          "const": "tell",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "type": "string"
+        },
+        {
+          "const": "timer",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "type": "string"
+        },
+        {
+          "const": "request",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "type": "string"
+        }
+      ]
+    },
+    "kinds": {
+      "minItems": 1,
+      "maxItems": 16,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "channel_message",
+            "type": "string"
+          },
+          {
+            "const": "webhook",
+            "type": "string"
+          },
+          {
+            "const": "tell",
+            "type": "string"
+          },
+          {
+            "const": "ask",
+            "type": "string"
+          },
+          {
+            "const": "timer",
+            "type": "string"
+          },
+          {
+            "const": "notice",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "type": "string"
+          },
+          {
+            "const": "reminder",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "sessionKey": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "addressee": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "nobody": {
+      "type": "boolean"
+    },
+    "limit": {
+      "minimum": 1,
+      "maximum": 500,
+      "type": "integer"
+    },
+    "cursor": {
+      "minLength": 1,
+      "maxLength": 512,
+      "type": "string"
+    }
+  }
+}

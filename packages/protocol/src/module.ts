@@ -9,6 +9,7 @@ import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMach
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
+import type { IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope, TimerChangeEvent } from './host.js';
@@ -1237,6 +1238,15 @@ export interface KernelContext {
   readonly deliveries?: {
     list(origin: Origin, opts?: DeliveriesListQuery): Promise<{ ok: true; value: DeliveriesListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (receipt: FeedDelivery) => void): () => void;
+  };
+  /**
+   * Unified IO item record (feature `io.items`): every item received from outside or produced
+   * by the host, with where it came from, which rules decided, and each destination + outcome.
+   * Enforces ID-10 origin checks and strict owner-only standing (`origin.kind === 'human'` and owner principal).
+   */
+  readonly items?: {
+    list(origin: Origin, opts?: ItemsListQuery): Promise<{ ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    onChange(origin: Origin, fn: (item: IoItemRecord) => void): () => void;
   };
   /**
    * Durable waits (feature `waits`): register, stop, or list waits for a session.

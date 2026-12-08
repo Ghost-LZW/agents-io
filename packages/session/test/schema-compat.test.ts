@@ -193,6 +193,65 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
     }
   });
 
+  it('rollback compatibility: additive io_item_outcomes table keeps SCHEMA_VERSION=4 / MIN_READER_VERSION=1 and opens cleanly in v1 readers #TS-7', () => {
+    const dbPath = join(root, 'v4-rollback-io-items.sqlite');
+    const v1 = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    v1.append('s1', draft({ t: 'headline', text: 'pre-items' }));
+    v1.close();
+
+    const v4 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:4.1.0' });
+    expect(v4.getSchemaMeta()).toMatchObject({ schemaVersion: 4, minReaderVersion: 1 });
+    v4.db.exec(`
+      CREATE TABLE IF NOT EXISTS io_item_outcomes (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        code TEXT,
+        session_key TEXT,
+        request_id TEXT,
+        event_id TEXT,
+        summary TEXT,
+        from_json TEXT NOT NULL,
+        rule_ids_json TEXT NOT NULL,
+        destinations_json TEXT NOT NULL,
+        went_to_nobody INTEGER NOT NULL DEFAULT 0,
+        upstream_json TEXT
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS io_item_outcomes_at ON io_item_outcomes (at DESC, id DESC);
+    `);
+    v4.db
+      .prepare(
+        `INSERT INTO io_item_outcomes (id, kind, at, code, session_key, event_id, from_json, rule_ids_json, destinations_json, went_to_nobody)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'out:ev-1',
+        'notice',
+        123456,
+        'turn.failed',
+        'observe:term-1',
+        'ev-1',
+        '{"sessionKey":"observe:term-1"}',
+        '["default:notice-upstream"]',
+        '[{"kind":"nobody","reason":"no_upstream"}]',
+        1,
+      );
+    v4.append('s1', draft({ t: 'headline', text: 'with-items' }));
+    v4.close();
+
+    const back = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    try {
+      expect(back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['pre-items', 'with-items']);
+      expect(back.getSchemaMeta()).toMatchObject({ schemaVersion: 4, minReaderVersion: 1 });
+      const row = back.db.prepare('SELECT id, went_to_nobody FROM io_item_outcomes WHERE id = ?').get('out:ev-1') as
+        | { id: string; went_to_nobody: number }
+        | undefined;
+      expect(row).toEqual({ id: 'out:ev-1', went_to_nobody: 1 });
+    } finally {
+      back.close();
+    }
+  });
+
   it('rollback compatibility: additive io_rules table keeps MIN_READER_VERSION = 1 and opens cleanly in v1 readers #TS-7', () => {
     const dbPath = join(root, 'v4-rollback-io-rules.sqlite');
     const v1 = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });

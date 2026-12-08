@@ -256,7 +256,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(initialIds).toContain('cfg-ch');
     expect(initialIds).toContain('legacy:appoint:legacy-apt');
     expect(initialIds).toContain('default:request-lifecycle');
-    expect(initialIds).toContain('default:owner-inbox');
+    expect(initialIds).toContain('default:notice-upstream');
 
     // 2) Add a runtime rule
     const added = await c1.rulesAdd({
@@ -282,7 +282,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     await expect(c1.rulesRemove('default:request-lifecycle')).rejects.toMatchObject({
       code: 'forbidden',
     });
-    await expect(c1.rulesRemove('default:owner-inbox')).rejects.toMatchObject({
+    await expect(c1.rulesRemove('default:notice-upstream')).rejects.toMatchObject({
       code: 'forbidden',
     });
 
@@ -590,7 +590,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     const list1 = await cli(['rules', 'list', '--json', ...sock]);
     expect(list1.code).toBe(0);
     const list1Json = JSON.parse(list1.out) as RulesListResult;
-    expect(list1Json.rules.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:owner-inbox']);
+    expect(list1Json.rules.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream']);
 
     const listText = await cli(['rules', ...sock]);
     expect(listText.code).toBe(0);

@@ -175,6 +175,10 @@ export const ObserveDeclaration = Type.Object(
     origin: Type.Optional(Type.String()),
     /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
     starting: Type.Optional(Type.Boolean()),
+    /** Direct parent conversation identifier when this observed session was spawned by a harness as a subagent/side-chain. */
+    parent: Type.Optional(Type.String({ minLength: 1 })),
+    /** General session classification reported by the observer (e.g. `'subagent'`). */
+    sessionKind: Type.Optional(Type.Literal('subagent')),
   },
   { additionalProperties: true },
 );
