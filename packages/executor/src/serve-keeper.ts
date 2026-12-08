@@ -187,6 +187,7 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
 
   let exec: RunningExecutor | undefined;
   let latestSlotsStatus: HostSlotsStatus | undefined;
+  const slotsListeners = new Set<(status: HostSlotsStatus) => void>();
 
   let activeAdoptSocket: Socket | null = null;
   let adoptServer: Server | null = null;
@@ -321,6 +322,13 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
       }
       case 'slots.sync': {
         latestSlotsStatus = msg.status;
+        for (const fn of [...slotsListeners]) {
+          try {
+            fn(msg.status);
+          } catch {
+            // Listener error must not disrupt keeper IPC loop.
+          }
+        }
         break;
       }
       case 'health': {
@@ -642,6 +650,10 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
         slotsDir,
         socketPath: keeperSock,
         status: () => latestSlotsStatus,
+        subscribeStatus: (fn) => {
+          slotsListeners.add(fn);
+          return () => slotsListeners.delete(fn);
+        },
       },
     });
 

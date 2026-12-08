@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TObject } from '@sinclair/typebox';
 import type { BlobAccess, HarnessAdapter } from '@agents-io/protocol';
@@ -37,7 +39,7 @@ import {
 import { builtinChannels, builtinHarnesses, builtinModules, type BuiltinChannelEntry, type BuiltinChannelSettings, type BuiltinModuleSections } from './bundle.js';
 import type { ExternalMcpConfig } from './external-mcp.js';
 import type { PresetConfig } from './presets.js';
-import { resolveReleaseRoot } from './release.js';
+import { DAEMON_REPO_ROOT, readReleaseVersion, resolveReleaseRoot } from './release.js';
 
 /*
  * The kernel's API (`@agents-io/kernel`) and the console's (`@agents-io/console`) as
@@ -146,6 +148,26 @@ export function unredact(next: unknown, stored: unknown, channels: CredentialMar
   return consoleUnredact(next, stored, channels);
 }
 
+function defaultDaemonRelease(dataDir?: string): { version: string; root?: string; dataDir?: string } {
+  let version = readReleaseVersion();
+  if (!version) {
+    try {
+      const raw = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+      version = typeof raw.version === 'string' && raw.version.length > 0 ? raw.version : '0.1.0';
+    } catch {
+      version = '0.1.0';
+    }
+  }
+  const root =
+    resolveReleaseRoot() ??
+    (existsSync(join(DAEMON_REPO_ROOT, 'packages', 'daemon', 'package.json')) ? DAEMON_REPO_ROOT : undefined);
+  return {
+    version,
+    ...(root ? { root } : {}),
+    ...(dataDir ? { dataDir } : {}),
+  };
+}
+
 /**
  * The kernel's `Gateway`: `start` takes the built-in registries where `o` gives none, the console
  * package's console (`GatewayOptions.consoleFactory`: its `ConsoleServer` and `ConfigStore`), and
@@ -164,6 +186,7 @@ export class Gateway extends KernelGateway {
       resumeCommand: o.resumeCommand ?? defaultResume,
       consoleFactory: o.consoleFactory ?? consoleFactory,
       cli: o.cli ?? fileURLToPath(new URL('./cli.js', import.meta.url)),
+      release: o.release ?? defaultDaemonRelease(o.config.dataDir),
     }) as Promise<Gateway>;
   }
 

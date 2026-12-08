@@ -418,3 +418,128 @@ If a release bumps `MIN_READER_VERSION > active.SCHEMA_VERSION`, `aio host updat
    aio host restore-backup /var/lib/agents-io/backups/pre-0.3.0-1733600000000 --to-slot a --yes
    ```
    `restore-backup` drains any running daemon, atomically replaces the SQLite files (`0600`, removing stale `-wal`/`-shm` sidecars), resets `slots/current` to `--to-slot`, and boots the restored slot.
+
+---
+
+## 5. Remote Executor Two-Slot Updates (`aio exec keep`)
+
+Remote executor machines (`@agents-io/executor`) support in-place, air-gapped two-slot updates controlled by the host (`executors.update` and `aio executor update`) using the same `@agents-io/keeper` two-slot state machine (`slots/a`, `slots/b`, `slots/current`, `keeper.json`, `keeper.sock`).
+
+### 5.1 Prerequisites on Executor Machines
+
+- **Node.js `>=24`** (provides `process.execve`, `node:crypto`, and native ESM; zero native `.node` addons are bundled).
+- **`tar`** on `PATH` (for archive extraction).
+- **Harnesses** (`claude`, `codex`, `herdr`, etc.) installed and managed independently on `PATH`.
+- **Portable JS payload**: Remote self-update v1 standardizes on one platform-independent portable JS tarball (`aio-exec-portable-<version>.tar.gz`, ~2–3 MiB) across macOS and Linux. Standalone compiled `aio-exec` binaries remain out of scope for remote auto-update (`aio exec run` reports `unmanaged`).
+
+### 5.2 Service Manager Deployment (`systemd` & `launchd`)
+
+**Linux (`systemd`)**: create `/etc/systemd/system/aio-exec.service`:
+
+```ini
+[Unit]
+Description=agents-io Remote Executor Keeper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aio
+Group=aio
+WorkingDirectory=/var/lib/aio-exec
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /var/lib/aio-exec/slots/current/packages/executor/dist/main.js \
+  keep \
+  --slots-dir /var/lib/aio-exec/slots \
+  --state /var/lib/aio-exec \
+  --config /etc/aio-exec/config.json \
+  --probation 60s
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> [!IMPORTANT]
+> Set `KillMode=process` on `systemd` so detached `aio-hold` turn-holding workers and `herdr` panes are **not** `SIGKILL`ed during an in-place handover. On intentional `systemctl stop`, `aio exec keep` sends `drain { reason: 'shutdown' }` which terminates held workers cleanly with zero orphans.
+
+**macOS (`launchd`)**: create `~/Library/LaunchAgents/io.agents-io.exec.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.agents-io.exec</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/var/lib/aio-exec/slots/current/packages/executor/dist/main.js</string>
+    <string>keep</string>
+    <string>--slots-dir</string><string>/var/lib/aio-exec/slots</string>
+    <string>--state</string><string>/var/lib/aio-exec</string>
+    <string>--config</string><string>/etc/aio-exec/config.json</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+Initialize slot `a` on first install with `--seed /opt/aio-exec-seed` (auto-seeding without `--seed` is permitted only when the running root carries `release.json`; dev checkouts require explicit `--seed <dir> --link`).
+
+### 5.3 Supervised Container Deployment
+
+Run `aio exec keep` as the container entrypoint with an RWO volume mounted at `/data`:
+
+```dockerfile
+FROM node:24-slim
+RUN apt-get update && apt-get install -y --no-install-recommends tar ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY aio-exec-portable /app
+ENTRYPOINT ["node", "/app/packages/executor/dist/main.js", "keep", \
+  "--slots-dir", "/data/slots", "--state", "/data/state", "--config", "/data/config.json", "--seed", "/app"]
+```
+
+Container image upgrades automatically seed newer `--seed /app` versions (`TS-5`), while host-triggered updates install in-place into `/data/slots/{a,b}` between image rebuilds.
+
+### 5.4 Host Configuration & Operations (`executors.update`)
+
+Configure per-machine policy and optional bundle/HTTPS mirror paths in `aio.config.json`:
+
+```json
+{
+  "executors": {
+    "update": {
+      "policy": { "*": "offered", "workstation-1": "automatic", "lab-box": "pinned" },
+      "bundle": "/optional/path/to/aio-exec-portable.tar.gz",
+      "url": "https://optional.mirror/aio-exec-portable.tar.gz"
+    }
+  }
+}
+```
+
+- **Policies**: `offered` (default — displays `behind`, waits for operator), `automatic` (stages, switches, and confirms automatically; never auto-downgrades and skips quarantined versions), `pinned` (skipped by `--all`, requires `--force`).
+- **Bundle resolution order**: explicit `executors.update.bundle` -> `<releaseRoot>/executor-bundle/aio-exec-portable.tar.gz` -> on-demand cached build `<dataDir>/exec-bundles/aio-exec-portable-<version>.tar.gz` (dev/monorepo) -> omitted (`no_bundle`).
+- **Air-gapped transfer**: If `url` (`https://`) is unreachable or unset, the executor pulls bounded 256 KiB chunks (`update.chunk.get` / `update.chunk`) directly over the authenticated WebSocket link (`1` in-flight chunk per link, max `4` concurrent host reads, `ws.bufferedAmount <= 1 MiB` backpressure).
+- **CLI & Console**:
+  ```bash
+  aio executor list --json
+  aio executor update box-1 --wait
+  aio executor update --all --wait --json
+  aio executor update lab-box --force --wait
+  aio executor update box-1 --retry --wait
+  ```
+  Console endpoints: `GET /api/executors`, `POST /api/executors/:machine/update`, and `POST /api/executors/update`.
+
+### 5.5 Turn Continuity Across Executor Handover
+
+| Harness / Session Mode | Across Executor Update | Open Requests (`respond`) | Notes |
+|---|---|---|---|
+| Claude Code driven headless (`hold.enabled: true`, executor default) | **Kept** (adopted via `aio-hold`, same `bid`/`esid`) | **Kept & answerable** before, during, and after handover gap | Settings overlays & `session-tokens/<bid>` preserved |
+| Claude Code driven headless (`hold.enabled: false`) | **Cut honestly** (`ambiguous: executor_restarted` + durable `notice` + host `turn_cut`) | Withdrawn (`runtime_cancelled`) | Next turn resumes via `--resume` |
+| Codex driven headless (`transport.kind: "unix"`) | **Kept** (detached `app-server` reattached) | **Kept & answerable** | Opt-in in executor config |
+| Codex driven headless (`transport.kind: "stdio"`, default) | **Cut honestly** (`ambiguous: executor_restarted` + durable `notice` + host `turn_cut`) | Withdrawn (`runtime_cancelled`) | Preserves named-model `ownProcess` |
+| Pane-hosted (`herdr`) & observed terminals | **Kept** (`reopenPanes` / `reopenObserved`) | **Kept** (screen cards preserved) | Cursors resume from `ObsRecordCursor` |

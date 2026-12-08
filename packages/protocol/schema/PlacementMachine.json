@@ -318,6 +318,126 @@
           }
         }
       }
+    },
+    "version": {
+      "type": "string"
+    },
+    "versionRelation": {
+      "anyOf": [
+        {
+          "const": "current",
+          "type": "string"
+        },
+        {
+          "const": "behind",
+          "type": "string"
+        },
+        {
+          "const": "ahead",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "update": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "policy",
+        "state",
+        "managed"
+      ],
+      "properties": {
+        "policy": {
+          "anyOf": [
+            {
+              "const": "automatic",
+              "type": "string"
+            },
+            {
+              "const": "offered",
+              "type": "string"
+            },
+            {
+              "const": "pinned",
+              "type": "string"
+            }
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "idle",
+              "type": "string"
+            },
+            {
+              "const": "offered",
+              "type": "string"
+            },
+            {
+              "const": "staging",
+              "type": "string"
+            },
+            {
+              "const": "switching",
+              "type": "string"
+            },
+            {
+              "const": "probation",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "type": "string"
+            },
+            {
+              "const": "rolled_back",
+              "type": "string"
+            },
+            {
+              "const": "unmanaged",
+              "type": "string"
+            },
+            {
+              "const": "unsupported",
+              "type": "string"
+            }
+          ]
+        },
+        "managed": {
+          "type": "boolean"
+        },
+        "targetVersion": {
+          "type": "string"
+        },
+        "activeSlot": {
+          "anyOf": [
+            {
+              "const": "a",
+              "type": "string"
+            },
+            {
+              "const": "b",
+              "type": "string"
+            }
+          ]
+        },
+        "keeperRestartNeeded": {
+          "type": "boolean"
+        },
+        "quarantinedVersion": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      }
     }
   }
 }

@@ -43,7 +43,13 @@ import {
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
 import { DeliveriesListQueryFields } from './deliveries.js';
-import { ExecObservedChild } from './exec-wire.js';
+import {
+  ExecObservedChild,
+  ExecutorUpdatePolicy,
+  ExecutorUpdateState,
+  ExecutorVersionRelation,
+} from './exec-wire.js';
+export { ExecutorUpdatePolicy, ExecutorUpdateState, ExecutorVersionRelation };
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
@@ -1177,6 +1183,22 @@ export const PlacementPane = Type.Object(
 );
 export type PlacementPane = Static<typeof PlacementPane>;
 
+export const PlacementMachineUpdate = Type.Object(
+  {
+    policy: ExecutorUpdatePolicy,
+    state: ExecutorUpdateState,
+    managed: Type.Boolean(),
+    targetVersion: Type.Optional(Type.String()),
+    activeSlot: Type.Optional(Type.Union([Type.Literal('a'), Type.Literal('b')])),
+    keeperRestartNeeded: Type.Optional(Type.Boolean()),
+    quarantinedVersion: Type.Optional(Type.String()),
+    error: Type.Optional(Type.String()),
+    updatedAt: Type.Optional(Type.Number()),
+  },
+  { additionalProperties: true },
+);
+export type PlacementMachineUpdate = Static<typeof PlacementMachineUpdate>;
+
 /**
  * One machine a session can run on (the `machines` answer): `local` (the daemon's own, always
  * first) and each approved executor machine. `kinds`: the harness kinds it can drive; `instances`:
@@ -1197,6 +1219,12 @@ export const PlacementMachine = Type.Object(
     /** Feature `session.pane`: it can start an agent in a new herdr tab (absent: it cannot). */
     pane: Type.Optional(PlacementPane),
     observed: Type.Optional(Type.Array(PlacementObserved)),
+    /** Executor release SemVer (or host release SemVer on `local` / `self: true`). */
+    version: Type.Optional(Type.String()),
+    /** Executor version relative to the host's own release version. */
+    versionRelation: Type.Optional(ExecutorVersionRelation),
+    /** Executor update policy, live status, active slot, quarantine, and error summary. */
+    update: Type.Optional(PlacementMachineUpdate),
   },
   { additionalProperties: true },
 );

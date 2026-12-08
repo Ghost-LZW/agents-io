@@ -13,13 +13,14 @@ import type { Observer } from './observe/observer.js';
 import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
-import { journalDir, reachSocketPath, selfCommand, tokenPath } from './paths.js';
+import { journalDir, reachSocketPath, readExecutorVersion, selfCommand, tokenPath } from './paths.js';
 import { ReachServer } from './reach-server.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultClaudeConfigDirs, Discovery } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
+import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
 /*
  * `aio-exec run`: one link and one journal per host in the config (phase 2 serves one host; the
@@ -55,11 +56,7 @@ export interface RunOptions {
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
   pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
   /** Keeper control context when running under `aio exec keep`. */
-  keeper?: {
-    slotsDir: string;
-    socketPath: string;
-    status: () => HostSlotsStatus | undefined;
-  };
+  keeper?: ExecutorKeeperContext;
 }
 
 export { selfCommand };
@@ -69,11 +66,7 @@ export interface RunningExecutor {
   dialers: Map<string, Dialer>;
   observer?: Observer;
   reachSocket: string;
-  keeper?: {
-    slotsDir: string;
-    socketPath: string;
-    status: () => HostSlotsStatus | undefined;
-  };
+  keeper?: ExecutorKeeperContext;
   stop(opts?: { handover?: boolean }): Promise<void>;
 }
 
@@ -93,6 +86,14 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   }
   const runtimes = new Map<string, HostRuntime>();
   const dialers = new Map<string, Dialer>();
+  const updateClient = new ExecutorUpdateClient({
+    stateDir: o.stateDir,
+    log: o.log,
+    activeVersion: readExecutorVersion(),
+    ...(o.keeper ? { keeper: o.keeper } : {}),
+    dialers,
+  });
+  updateClient.pruneStale();
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
   const launcher = new LaunchServer(sock.path, o.log);
@@ -190,17 +191,28 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
       const token = () => readToken(o.stateDir, hostId);
       const journal = Journal.open(journalDir(o.stateDir, hostId));
-      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, stateDir: o.stateDir, reachSocket: reach.path, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
+      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, stateDir: o.stateDir, reachSocket: reach.path, getUpdateReport: () => updateClient.buildReport(), ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
       const adoptedBids = await runtime.adoptHeldSessions();
       runtime.settleOrphans(adoptedBids);
       // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
       runtime.resumeCloses();
-      const dialer = new Dialer({ url, token, runtime, log: o.log, onRevoked: () => runtime.revokeAllTokens(), ...(o.timers ? { timers: o.timers } : {}) });
+      const dialer = new Dialer({
+        url,
+        token,
+        runtime,
+        log: o.log,
+        onRevoked: () => runtime.revokeAllTokens(),
+        onLive: (d, rel) => void updateClient.onLive(d, rel),
+        onUpdateOffer: (d, rel) => void updateClient.onOffer(d, rel),
+        onUpdateApply: (d, req) => void updateClient.onApply(d, req),
+        ...(o.timers ? { timers: o.timers } : {}),
+      });
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);
     }
     if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
   } catch (e) {
+    updateClient.close();
     for (const r of runtimes.values()) {
       await r.stop({ handover: true }).catch(() => undefined);
       r.journal.close();
@@ -258,7 +270,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     stop: (opts?: { handover?: boolean }) =>
       (stopping ??= (async () => {
         observer?.stop();
-        await Promise.all([...dialers.values()].map((d) => d.stop()));
+        if (opts?.handover) await updateClient.emitSwitching();
+        updateClient.close();
+        await Promise.all([...dialers.values()].map((d) => d.stop(opts)));
         await Promise.all([...runtimes.values()].map((r) => r.stop(opts)));
         await reachServer.stop();
         reach.cleanup();

@@ -2171,6 +2171,47 @@
 
 ---
 
+## 14g. Executor Auto-Update (EU)
+
+方案见 `docs/design/executor-update/README.md`，部署与运维见 `docs/DEPLOY.md` §5。
+
+### EU-1 Portable bundle integrity & bounded WS transfer
+
+- **承诺**：The portable JS executor bundle carries zero native `.node` addons (excluding `ws` optional native peers and SDK optional platform packages), includes internal relative symlinks under `node_modules/@agents-io/*` so it runs standalone on Node.js `>=24` outside any monorepo, and is verified by an out-of-repo smoke test. Transfers over the executor WebSocket are pull-based (`update.chunk.get` / `update.chunk`), dispatched off the serial WS `inbox`, capped at 256 KiB raw per chunk, 1 chunk in flight per link, 4 concurrent transfers per host, and `ws.bufferedAmount <= 1 MiB`. Direct `https://` URL fetches enforce `maxBytes === release.size`, reject `https -> http` redirects, and use connect/idle timeouts. Archives are SHA-256 verified before staging and streaming-inspected (64 KiB chunks, 1 MiB meta cap) via `@agents-io/keeper` `stageSlot()`.
+- **实现**：`scripts/build-exec-bundle.mjs`; `packages/keeper/src/stage.ts` (`downloadToFile`, `stageSlot`, `inspectGzipTarHeaders`); `harness/remote/src/update-bundle.ts` (`ExecutorBundleResolver`, `ExecutorChunkServer`); `harness/remote/src/link.ts` (`HostLink.dispatchUpdateChunk`); `packages/executor/src/link.ts` (`Dialer.onUpdateFrame`, `sendUpdateChunkGet`); `packages/executor/src/update-client.ts` (`ExecutorUpdateClient`).
+- **测试**：标签 `#EU-1`；`packages/protocol/test/exec-wire.test.ts`; `packages/keeper/test/profile.test.ts`; `packages/executor/test/keep.e2e.test.ts` (out-of-repo portable tarball smoke test); `harness/remote/test/executor-update.e2e.test.ts`.
+- **状态**：已覆盖。
+
+### EU-2 Two-slot executor handover, per-host reconnect probation, step-back & quarantine
+
+- **承诺**：Under `aio exec keep`, the executor reuses `@agents-io/keeper` (`KEEPER_PROTOCOL_VERSION = 1`) via `SlotProgramProfile`, uses short-path fallback sockets when `<slotsDir>` exceeds OS `sun_path`, maps host link sync (`Dialer.state === 'live'`) onto `DaemonServingChannel`/`DaemonHealthyMsg.connectedChannelKeys` (so offline unrelated hosts never cause false rollbacks), holds a strict old-PID-exit-before-activate fence, commits `<slotsDir>/current` only after probation confirms previously-connected hosts reconnect, automatically steps back and quarantines failing versions in `keeper.json` `failed[]`, and automatically performs zero-gap `keeper-reload` via `adopt.sock` + `process.execve` when `keeperRestartNeeded` is true after confirmation.
+- **实现**：`packages/keeper/src/profile.ts`; `packages/keeper/src/supervisor.ts` (`KeeperSupervisor`); `packages/keeper/src/control.ts` (`keeperSocketPath`); `packages/executor/src/keep.ts` (`EXECUTOR_SLOT_PROFILE`, `runKeepCommand`); `packages/executor/src/serve-keeper.ts` (`serveUnderKeeper`, `connectedChannelKeys`); `packages/executor/src/update-client.ts`.
+- **测试**：标签 `#EU-2`；`packages/keeper/test/profile.test.ts`; `packages/executor/test/keep.e2e.test.ts`; `harness/remote/test/executor-update.e2e.test.ts`.
+- **状态**：已覆盖。
+
+### EU-3 Policy enforcement & honest skew handling
+
+- **承诺**：Per-executor policy (`automatic` | `offered` | `pinned`, default `offered`) is enforced strictly: `automatic` never auto-downgrades; `offered` never auto-restarts; `pinned` is skipped by `--all` and refused without `--force`; `local` is skipped as host-managed; older executors lacking `EXEC_FEATURES.update` and unmanaged `aio exec run` processes are never sent update frames and fail fast with exit `65`.
+- **实现**：`harness/remote/src/host.ts` (`ExecutorHost.policyFor`, `releaseOfferFor`, `machineUpdateView`); `harness/remote/src/feature.ts` (`updateCommand`, `executorCli`, `POST /api/executors/:machine/update`, `POST /api/executors/update`); `packages/executor/src/update-client.ts` (`ExecutorUpdateClient`).
+- **测试**：标签 `#EU-3`；`harness/remote/test/executor-update.e2e.test.ts`.
+- **状态**：已覆盖。
+
+### EU-4 Turn & open-request continuity across executor handover
+
+- **承诺**：Planned handover (`drain { reason: 'handover' | 'rollback' }`) detaches adopting adapters (`probe.declares.adopts && probe.methods.includes('detach')`), awaits `aio-hold` detach flush, preserves active `--settings` overlays, and reattaches under the same `(bid, esid)` with `adoptOnly: true`, hydrated `namedModel`, and an awaited reattach-ready barrier before `settleOrphans()` and before dialing — advancing confirmed adopted turns to `running` (never `intent-inflight`) and keeping open `respond.driven` (`HX-11`) requests answerable once across the handover gap. Intentional `drain { reason: 'shutdown' }` closes sessions and terminates held workers cleanly. Non-adopting stdio harnesses settle honestly as `ambiguous (executor_restarted)` with `runtime_cancelled` withdrawal, a durable session `notice`, and host owner-feed `turn_cut` notice (`RS-5`). Pane-hosted (`herdr`) and observed sessions resume from `ObsRecordCursor`. `reach.sock` rebinds deterministically with persisted `session-tokens/<bid>` and transient connect retry in `reach-cli.ts`.
+- **实现**：`packages/executor/src/executor.ts` (`stop({ handover })`); `packages/executor/src/bindings.ts` (`HostRuntime.stop`, `adoptHeldSessions`, `settleOrphans`); `packages/executor/src/journal.ts` (`turn.adopt`); `packages/executor/src/reach-cli.ts`; `packages/kernel/src/gateway.ts` (`emitTurnCutNotice` on remote `executor_restarted`); `harness/claude-code/src/{hold-protocol,hold-client,hold-daemon,adapter,session,module}.ts`; `harness/codex/src/{harness,session}.ts`.
+- **测试**：标签 `#EU-4`；`packages/executor/test/handover-turns.e2e.test.ts`; `harness/remote/test/executor-update.e2e.test.ts`.
+- **状态**：已覆盖。
+
+### EU-5 Single-source version & update visibility
+
+- **承诺**：`hello.exec.version` (from `release.json` -> `package.json`) is persisted in `module_executors_machines.exec_json`; `PlacementMachine`, `aio executor list --json`, `GET /api/executors`, and `KernelContext.placement.machines()` expose `version`, `versionRelation`, and `update` identically with zero special-case host frames (`machines[0].version` carries the host's own release version).
+- **实现**：`packages/protocol/src/{client,exec-wire,module}.ts`; `packages/kernel/src/{gateway,modules}.ts`; `packages/daemon/src/{defaults,serve-keeper}.ts`; `harness/remote/src/{host,feature}.ts`; `packages/executor/src/paths.ts` (`readExecutorVersion`).
+- **测试**：标签 `#EU-5`；`packages/protocol/test/exec-wire.test.ts`; `harness/remote/test/executor-update.e2e.test.ts`.
+- **状态**：已覆盖。
+
+---
+
 ## 14c. Credential Proxy & Named-Secret Store（CP）
 
 ### CP-1 Named-secret store & executor-owned credential proxy: secrets never enter session env, matched rules inject fail-closed, approvals use ordinary requests, and every use is audited

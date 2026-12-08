@@ -140,7 +140,7 @@ afterEach(async () => {
 });
 
 describe('aio exec keep, update, rollback, and portable bundle', () => {
-  it('builds a zero-.node portable tarball that runs version and read-only check outside any monorepo #TS-5', async () => {
+  it('builds a zero-.node portable tarball that runs version and read-only check outside any monorepo #TS-5 #EU-1', async () => {
     const base = makeTmpDir('aioek-bundle-');
     const outDir = join(base, 'dist-exec');
     const bundle = await buildExecBundle({ root, outDir, version: '0.2.0-smoke.1' });
@@ -219,7 +219,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     expect(JSON.parse(badChk.stdout)).toMatchObject({ ok: false, code: 'check_failed' });
   }, 30_000);
 
-  it('supervises executor across auto-seed, tarball update, probation commit, and rollback with real FakeHost #TS-5 #TS-6', async () => {
+  it('supervises executor across auto-seed, tarball update, probation commit, and rollback with real FakeHost #TS-5 #TS-6 #EU-2', async () => {
     const base = makeTmpDir('aioek-e2e-');
     const bundleOut = join(base, 'bundles');
     const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });
@@ -331,7 +331,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     await stopKeepProcess(proc);
   }, 45_000);
 
-  it('refuses dev keep without --seed, steps back & quarantines candidate failing reconnect, and enforces force/retry #TS-6 #TS-8', async () => {
+  it('refuses dev keep without --seed, steps back & quarantines candidate failing reconnect, and enforces force/retry #TS-6 #TS-8 #EU-2', async () => {
     const base = makeTmpDir('aioek-sb-');
 
     // Dev checkout without `release.json` and without `--seed` must refuse rather than copying repo!
@@ -480,7 +480,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     await stopKeepProcess(proc);
   }, 45_000);
 
-  it('auto-reloads keeper via process.execve + adopt.sock with explicit --slots-dir and supports manual keeper-reload with zero FakeHost gap #TS-6 #TS-8', async () => {
+  it('auto-reloads keeper via process.execve + adopt.sock with explicit --slots-dir and supports manual keeper-reload with zero FakeHost gap #TS-6 #TS-8 #EU-2', async () => {
     const base = makeTmpDir('aioek-adopt-');
     const bundleOut = join(base, 'bundles');
     const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });

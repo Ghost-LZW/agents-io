@@ -308,6 +308,66 @@ export const ExecLimits = Type.Object({
 });
 export type ExecLimits = Static<typeof ExecLimits>;
 
+export const EXEC_UPDATE_LIMITS = {
+  maxBundleBytes: 64 * 1024 * 1024,
+  maxChunkBytes: 262_144,
+  maxConcurrentHostTransfers: 4,
+  wsBackpressureBytes: 1_048_576,
+  httpsIdleTimeoutMs: 15_000,
+  chunkTimeoutMs: 15_000,
+} as const;
+
+export const ExecutorVersionRelation = Type.Union([
+  Type.Literal('current'),
+  Type.Literal('behind'),
+  Type.Literal('ahead'),
+  Type.Literal('unknown'),
+]);
+export type ExecutorVersionRelation = Static<typeof ExecutorVersionRelation>;
+
+export const ExecutorUpdatePolicy = Type.Union([
+  Type.Literal('automatic'),
+  Type.Literal('offered'),
+  Type.Literal('pinned'),
+]);
+export type ExecutorUpdatePolicy = Static<typeof ExecutorUpdatePolicy>;
+
+export const ExecutorUpdateState = Type.Union([
+  Type.Literal('idle'),
+  Type.Literal('offered'),
+  Type.Literal('staging'),
+  Type.Literal('switching'),
+  Type.Literal('probation'),
+  Type.Literal('failed'),
+  Type.Literal('rolled_back'),
+  Type.Literal('unmanaged'),
+  Type.Literal('unsupported'),
+]);
+export type ExecutorUpdateState = Static<typeof ExecutorUpdateState>;
+
+/** Host release offer carried on `welcome.release` and `update.offer` / `update.apply` (feature `update`, EU-1/EU-3). */
+export const ExecReleaseOffer = Type.Object({
+  version: Type.String({ minLength: 1, maxLength: 64 }),
+  format: Type.Literal('portable-js'),
+  sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+  size: Type.Integer({ minimum: 1, maximum: EXEC_UPDATE_LIMITS.maxBundleBytes }),
+  url: Type.Optional(Type.String({ pattern: '^https://[^\\s]+$' })),
+  policy: ExecutorUpdatePolicy,
+});
+export type ExecReleaseOffer = Static<typeof ExecReleaseOffer>;
+
+/** Executor update & keeper status reported in `hello.update` and `update.status` (feature `update`, EU-2/EU-5). */
+export const ExecUpdateReport = Type.Object({
+  managed: Type.Boolean(),
+  state: ExecutorUpdateState,
+  targetVersion: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  activeSlot: Type.Optional(Type.Union([Type.Literal('a'), Type.Literal('b')])),
+  keeperRestartNeeded: Type.Optional(Type.Boolean()),
+  quarantinedVersion: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  error: Type.Optional(Type.String()),
+});
+export type ExecUpdateReport = Static<typeof ExecUpdateReport>;
+
 /**
  * Host → executor, the first frame after the upgrade. The executor checks that `hostId` is the host
  * it joined and sends nothing before this. The host has committed `hostEpoch` durably before it
@@ -321,6 +381,8 @@ export const ExecWelcome = Type.Object({
   linkEpoch: Pos,
   limits: ExecLimits,
   features: Type.Array(Type.String({ minLength: 1 })),
+  /** Feature `update`: matching host release offer when a portable bundle is available. */
+  release: Type.Optional(ExecReleaseOffer),
 });
 export type ExecWelcome = Static<typeof ExecWelcome>;
 
@@ -331,7 +393,7 @@ export const ExecPong = Type.Object({ t: Type.Literal('pong'), ts: Count });
 export type ExecPong = Static<typeof ExecPong>;
 
 /** Why a side ends the link (`host_handover` pairs with `EXEC_CLOSE.handover` = 1012). A reason a side does not know is a plain close. */
-export const EXEC_BYE_REASONS = ['host_stopping', 'host_handover', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch'] as const;
+export const EXEC_BYE_REASONS = ['host_stopping', 'host_handover', 'executor_stopping', 'executor_handover', 'revoked', 'superseded', 'stale_host_epoch'] as const;
 export type ExecByeReason = (typeof EXEC_BYE_REASONS)[number];
 
 /** Either side, before it closes. `seen`: with `stale_host_epoch`, the highest `hostEpoch` the executor has seen. */
@@ -527,6 +589,8 @@ export const ExecHello = Type.Object({
   observedRev: Type.Optional(Count),
   /** Feature `pane`: whether it can start an agent in a new herdr tab now (`ExecPaneInfo`); absent from an executor without the feature. */
   pane: Type.Optional(ExecPaneInfo),
+  /** Feature `update`: keeper-managed / update status at connect time. */
+  update: Type.Optional(ExecUpdateReport),
 });
 export type ExecHello = Static<typeof ExecHello>;
 
@@ -1017,7 +1081,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1034,7 +1098,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', update: 'update' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1257,17 +1321,73 @@ export function parseExecRpcResult(raw: unknown): ParsedExecFrame<ExecRpcResult>
   return { ok: false, error: errors(ExecRpcResult, raw).slice(0, 3).join('; ') || 'invalid rpc.res frame' };
 }
 
+// ---- Executor self-update over the link (feature `update`) ----------------
+
+/** Host -> Executor: announce or refresh an offered release / policy. */
+export const ExecUpdateOffer = Type.Object({
+  t: Type.Literal('update.offer'),
+  release: ExecReleaseOffer,
+});
+export type ExecUpdateOffer = Static<typeof ExecUpdateOffer>;
+
+/** Host -> Executor: trigger staging and handover to `release`. */
+export const ExecUpdateApply = Type.Object({
+  t: Type.Literal('update.apply'),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  release: ExecReleaseOffer,
+  retry: Type.Optional(Type.Boolean()),
+  force: Type.Optional(Type.Boolean()),
+});
+export type ExecUpdateApply = Static<typeof ExecUpdateApply>;
+
+/** Executor -> Host: pull one bounded bundle chunk (<= 256 KiB raw). */
+export const ExecUpdateChunkGet = Type.Object({
+  t: Type.Literal('update.chunk.get'),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+  offset: Count,
+  length: Type.Integer({ minimum: 1, maximum: EXEC_UPDATE_LIMITS.maxChunkBytes }),
+});
+export type ExecUpdateChunkGet = Static<typeof ExecUpdateChunkGet>;
+
+/** Host -> Executor: bounded chunk payload or error (`bundle_changed`, `bad_request`). */
+export const ExecUpdateChunk = Type.Union([
+  Type.Object({
+    t: Type.Literal('update.chunk'),
+    id: Type.String({ minLength: 1, maxLength: 128 }),
+    ok: Type.Literal(true),
+    offset: Count,
+    size: Type.Integer({ minimum: 0, maximum: EXEC_UPDATE_LIMITS.maxChunkBytes }),
+    base64: Type.String(),
+    eof: Type.Boolean(),
+  }),
+  Type.Object({
+    t: Type.Literal('update.chunk'),
+    id: Type.String({ minLength: 1, maxLength: 128 }),
+    ok: Type.Literal(false),
+    error: Type.Object({ code: Type.String(), message: Type.String() }),
+  }),
+]);
+export type ExecUpdateChunk = Static<typeof ExecUpdateChunk>;
+
+/** Executor -> Host: live update state transition report. */
+export const ExecUpdateStatus = Type.Object({
+  t: Type.Literal('update.status'),
+  report: ExecUpdateReport,
+});
+export type ExecUpdateStatus = Static<typeof ExecUpdateStatus>;
+
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;
