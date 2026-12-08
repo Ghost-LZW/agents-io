@@ -89,6 +89,14 @@ export interface ObservedView extends ExecObserved {
   session?: string;
   /** Last automatic follow/adopt refusal for this terminal agent, cleared on adoption or exit. */
   adoptError?: { code: string; message: string };
+  /** Whether this machine's executor is trusted for exact terminal observation. */
+  trusted?: boolean;
+  /** Whether the owner ran `aio observe forget` on this conversation (`nativeId`). */
+  forgotten?: boolean;
+  /** Host-driven session key that already owns this `nativeId` (RS-10), if any. */
+  drivenSession?: string;
+  /** Whether `drivenSession` is currently live on its machine. */
+  drivenLive?: boolean;
   /** Warning when this machine's executor is behind and lacks `observe.reliable` (omitted when trusted). */
   observeWarning?: string;
 }
@@ -1790,13 +1798,34 @@ export class ExecutorHost {
    *  flips without a cache invalidation (e.g. during SYNC, before `becameLive`) is still current. */
   observedLists(machineName?: string): ObservedView[] {
     const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
-    // Copy per read: callers may keep/mutate the view, and live/trust state must not be cached.
+    // Preload forgotten native ids once per call (avoids per-entry SQLite/JSON scans).
+    const forgottenByMachine = new Map<string, Set<string>>();
+    for (const r of this.db
+      .prepare('SELECT machine_id, native_ids FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NOT NULL')
+      .all(TENANT) as { machine_id: string; native_ids: string }[]) {
+      let set = forgottenByMachine.get(r.machine_id);
+      if (!set) {
+        set = new Set<string>();
+        forgottenByMachine.set(r.machine_id, set);
+      }
+      try {
+        for (const id of JSON.parse(r.native_ids) as string[]) set.add(id);
+      } catch {
+        // ignore malformed row
+      }
+    }
+    // Copy per read: callers may keep/mutate the view, and live/trust/driven/forgotten state must not be cached.
     const all = snapshot.map((e) => {
       const machineLive = this.isLive(e.machineId);
       const trusted = this.isObserveTrusted(e.machineId);
+      const forgotten = e.nativeId !== undefined ? forgottenByMachine.get(e.machineId)?.has(e.nativeId) === true : false;
+      const driven = e.session === undefined && e.bound && e.nativeId !== undefined ? this.drivenSessionForNative(e.machineId, e.nativeId) : undefined;
       return {
         ...e,
         machineLive,
+        trusted,
+        forgotten,
+        ...(driven ? { drivenSession: driven.sessionKey, drivenLive: driven.live } : {}),
         ...(!trusted ? { observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
       };
     });
@@ -1841,7 +1870,9 @@ export class ExecutorHost {
       } catch {}
       for (const e of list) {
         if (isObservedSubagent(e)) continue;
-        const key = e.nativeId !== undefined ? `${m.machine_id}/${e.nativeId}` : undefined;
+        // Only bound entries own a conversation key; unbound duplicate panes sharing a nativeId must
+        // never inherit a bound sibling's adopted `session` or `adoptError`.
+        const key = e.bound && e.nativeId !== undefined ? `${m.machine_id}/${e.nativeId}` : undefined;
         const session = key !== undefined ? adopted.get(key) : undefined;
         const err = session === undefined && key !== undefined ? this.adoptErrors.get(key) : undefined;
         out.push({

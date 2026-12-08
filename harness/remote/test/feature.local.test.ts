@@ -126,6 +126,50 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(out).toContain('box-a\tconnected\tbox-a.lan\twss://host.example:7443/executor');
   });
 
+  it('aio executor list prints actionable fix hints for pane no_workspace and not_running states', async () => {
+    const path = join(tmp(), 'aio.sock');
+    const server: Server = createServer((s) => {
+      s.on('data', () =>
+        void s.write(
+          `${JSON.stringify({
+            v: 1,
+            type: 'result',
+            id: 'executor',
+            ok: true,
+            value: [
+              {
+                name: 'box-no-ws',
+                machineId: 'm_nows',
+                state: 'approved',
+                live: true,
+                hostname: 'box-no-ws.lan',
+                pane: { tool: 'herdr', state: 'no_workspace', default: 'headless', detail: 'no workspace on server' },
+              },
+              {
+                name: 'box-stopped',
+                machineId: 'm_stop',
+                state: 'approved',
+                live: true,
+                hostname: 'box-stopped.lan',
+                pane: { tool: 'herdr', state: 'not_running', default: 'headless', detail: 'herdr server is not running' },
+              },
+            ],
+          })}\n`,
+        ),
+      );
+    });
+    await new Promise<void>((r) => server.listen(path, () => r()));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    let out = '';
+    const w = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    cleanup.push(() => w.mockRestore());
+    const a: ModuleCliArgs = { options: {}, positionals: ['list'], env: {}, socket: () => path };
+    expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
+    w.mockRestore();
+    expect(out).toContain('pane: herdr no workspace (default headless; fix: herdr workspace create)');
+    expect(out).toContain('pane: herdr not running (default headless; fix: herdr server)');
+  });
+
   it('invite, join over HTTP, approve and list through the commands aio executor sends', async () => {
     const { k, audit } = kernel();
     const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });

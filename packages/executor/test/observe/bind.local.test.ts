@@ -1079,4 +1079,192 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(byPid.get(806)).toMatchObject({ bound: true, nativeId: ccLaterParent, cwd: '~/work/proj' });
     expect(byPid.has(807)).toBe(false);
   });
+
+  it('agy: explicit --conversation=<id> pins each pane to its own conversation even when herdr reports a colliding sibling id, while true duplicate panes bind earlier and mark second duplicate', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy');
+    const proj = join(base, 'work', 'proj');
+    mkdirSync(proj, { recursive: true });
+    const idA = '11111111-1111-4111-8111-111111111111';
+    const idB = '22222222-2222-4222-8222-222222222222';
+    const idSub = '33333333-3333-4333-8333-333333333333';
+    for (const id of [idA, idB]) {
+      const logDir = join(agyHome, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(join(logDir, 'transcript.jsonl'), '{"step_index":0,"source":"USER","type":"USER_INPUT","content":"hi"}\n');
+    }
+    const subDir = join(agyHome, 'brain', idSub, '.system_generated', 'logs');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, 'transcript.jsonl'), JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: `[Message] sender=${idA} role=Reviewer` }) + '\n');
+
+    const T = Math.floor(Date.now() / 1000) - 600;
+    const fakes = [
+      { pid: 100, ppid: 1, startSec: T - 100, tty: null, command: 'herdr server' },
+      { pid: 201, ppid: 100, startSec: T - 50, tty: 'pts/1', command: '-zsh' },
+      { pid: 202, ppid: 100, startSec: T - 40, tty: 'pts/2', command: '-zsh' },
+      { pid: 203, ppid: 100, startSec: T - 30, tty: 'pts/3', command: '-zsh' },
+      { pid: 204, ppid: 100, startSec: T - 20, tty: 'pts/4', command: '-zsh' },
+      // Two distinct explicit-conversation panes in the same cwd where herdr mistakenly reports idB on BOTH:
+      { pid: 301, ppid: 201, startSec: T, tty: 'pts/1', command: `agy --conversation=${idA}` },
+      { pid: 302, ppid: 202, startSec: T + 10, tty: 'pts/2', command: `agy --conversation=${idB}` },
+      // A third pane genuinely holding the SAME conversation idB:
+      { pid: 303, ppid: 203, startSec: T + 20, tty: 'pts/3', command: `agy --conversation=${idB}` },
+      // A subagent launched explicitly via argv must still be excluded:
+      { pid: 304, ppid: 204, startSec: T + 30, tty: 'pts/4', command: `agy --conversation=${idSub}` },
+    ];
+    const shellByPane: Record<string, number> = { 'w1:p1': 201, 'w1:p2': 202, 'w1:p3': 203, 'w1:p4': 204 };
+    const herdrExec: HerdrExec = async (_bin, args) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'pane' && args[1] === 'list') {
+        return JSON.stringify({
+          panes: Object.keys(shellByPane).map((pane_id) => ({ pane_id, terminal_id: `t_${pane_id}` })),
+        });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              // Both p1 and p2 get colliding idB from herdr's workspace heuristic!
+              { pane_id: 'w1:p1', terminal_id: 't_w1:p1', revision: 1, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idB, agent: 'agy' } },
+              { pane_id: 'w1:p2', terminal_id: 't_w1:p2', revision: 1, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idB, agent: 'agy' } },
+              { pane_id: 'w1:p3', terminal_id: 't_w1:p3', revision: 1, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idB, agent: 'agy' } },
+              { pane_id: 'w1:p4', terminal_id: 't_w1:p4', revision: 1, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idSub, agent: 'agy' } },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const idx = args.indexOf('--pane');
+        const pid = idx >= 0 ? shellByPane[args[idx + 1]!] : undefined;
+        return pid ? JSON.stringify({ result: { process_info: { shell_pid: pid } } }) : undefined;
+      }
+      return undefined;
+    };
+
+    const d = new Discovery({
+      claudeConfigDirs: [],
+      codexHomes: [],
+      agyHomes: [agyHome],
+      ps: () => psText(fakes),
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      herdrExec,
+      now: () => (T + 60) * 1000,
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((e) => [e.pid, e.entry]));
+    expect(byPid.get(301)).toMatchObject({ bound: true, nativeId: idA, cwd: '~/work/proj' });
+    expect(byPid.get(302)).toMatchObject({ bound: true, nativeId: idB, cwd: '~/work/proj' });
+    expect(byPid.get(303)).toMatchObject({
+      bound: false,
+      nativeId: idB,
+      note: 'the same conversation is open in another terminal',
+    });
+    expect(byPid.has(304)).toBe(false);
+
+    // /clear or /new inside pane 301: herdr switches to a brand-new non-colliding conversation idC
+    // born after process start -> Discovery follows idC instead of staying frozen on argv idA.
+    const idC = '55555555-5555-4555-8555-555555555555';
+    const cDir = join(agyHome, 'brain', idC, '.system_generated', 'logs');
+    mkdirSync(cDir, { recursive: true });
+    writeFileSync(join(cDir, 'transcript.jsonl'), '{"step_index":0,"source":"USER","type":"USER_INPUT","content":"new"}\n');
+    const switchedHerdrExec: HerdrExec = async (bin, args) => {
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 't_w1:p1', revision: 2, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idC, agent: 'agy' } },
+              { pane_id: 'w1:p2', terminal_id: 't_w1:p2', revision: 2, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idB, agent: 'agy' } },
+              { pane_id: 'w1:p3', terminal_id: 't_w1:p3', revision: 2, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { kind: 'id', value: idB, agent: 'agy' } },
+            ],
+          },
+        });
+      }
+      return herdrExec(bin, args, 1000);
+    };
+    const fakesWithOutside = [
+      ...fakes,
+      // agy --conversation outside herdr must remain unbound and never bypass cwdRoots.
+      { pid: 305, ppid: 1, startSec: T + 40, tty: 'pts/5', command: `agy --conversation=${idA}` },
+    ];
+    const d2 = new Discovery({
+      claudeConfigDirs: [],
+      codexHomes: [],
+      agyHomes: [agyHome],
+      ps: () => psText(fakesWithOutside),
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      herdrExec: switchedHerdrExec,
+      now: () => (T + 120) * 1000,
+    });
+    const list2 = await d2.scan();
+    const byPid2 = new Map(list2.map((e) => [e.pid, e.entry]));
+    expect(byPid2.get(301)).toMatchObject({ bound: true, nativeId: idC });
+    expect(byPid2.get(305)).toMatchObject({ bound: false, note: expect.stringContaining('agy outside herdr') });
+  });
+
+  it('tmux: binds Codex holding an open rollout FD in archived_sessions/, while leaving Codex without rollout and Claude without transcript cleanly unbound', async () => {
+    const base = tmp();
+    const codexHome = join(base, '.codex');
+    const c = claudeDir(base);
+    const archivedDir = join(codexHome, 'archived_sessions');
+    const projA = join(base, 'work', 'repo-a');
+    const projB = join(base, 'work', 'repo-b');
+    mkdirSync(archivedDir, { recursive: true });
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+
+    const cxArchId = '01900000-0000-7000-8000-000000000001';
+    const cxArchPath = join(archivedDir, `rollout-2026-07-22T21-30-29-${cxArchId}.jsonl`);
+    writeFileSync(
+      cxArchPath,
+      JSON.stringify({ timestamp: '2026-07-22T21:30:29.000Z', type: 'session_meta', payload: { id: cxArchId, cwd: projA, originator: 'codex_cli_rs', source: 'cli' } }) + '\n',
+    );
+    const ccUnwrittenId = '44444444-4444-4444-8444-444444444444';
+
+    const T = Math.floor(Date.now() / 1000) - 3600;
+    c.registry(903, { sessionId: ccUnwrittenId, cwd: projB, procStartSec: T + 20 });
+    const fakes = [
+      { pid: 100, ppid: 1, startSec: T - 100, tty: null, command: 'tmux: server' },
+      { pid: 201, ppid: 100, startSec: T - 50, tty: 'pts/1', command: '-bash' },
+      { pid: 202, ppid: 100, startSec: T - 50, tty: 'pts/2', command: '-bash' },
+      { pid: 203, ppid: 100, startSec: T - 50, tty: 'pts/3', command: '-bash' },
+      // Codex holding an open FD in archived_sessions/
+      { pid: 901, ppid: 201, startSec: T, tty: 'pts/1', command: 'codex' },
+      // Codex with no open rollout FD and no matching rollout
+      { pid: 902, ppid: 202, startSec: T + 10, tty: 'pts/2', command: 'codex' },
+      // Claude with registry file but no transcript file written yet
+      { pid: 903, ppid: 203, startSec: T + 20, tty: 'pts/3', command: 'claude' },
+    ];
+
+    const d = new Discovery({
+      claudeConfigDirs: [c.dir],
+      codexHomes: [codexHome],
+      agyHomes: [],
+      herdr: 'off',
+      ps: () => psText(fakes),
+      openFiles: (pid) => {
+        if (pid === 901) return { cwd: projA, files: [cxArchPath] };
+        if (pid === 902) return { cwd: projA, files: [] };
+        return { files: [] };
+      },
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      now: () => (T + 3600) * 1000,
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((e) => [e.pid, e.entry]));
+    expect(byPid.get(901)).toMatchObject({ bound: true, nativeId: cxArchId, where: { mux: 'tmux' }, cwd: '~/work/repo-a' });
+    expect(byPid.get(902)).toMatchObject({
+      bound: false,
+      where: { mux: 'tmux' },
+      note: 'no conversation of its own yet (Codex writes its rollout after the first message)',
+    });
+    expect(byPid.get(903)).toMatchObject({
+      bound: false,
+      nativeId: ccUnwrittenId,
+      where: { mux: 'tmux' },
+      note: 'starting: no transcript yet',
+    });
+  });
 });

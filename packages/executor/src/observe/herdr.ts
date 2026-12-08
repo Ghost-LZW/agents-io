@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { resolveExecutableWithEnv } from '../shell-path.js';
 
 /*
  * The machine's herdr, read directly (docs/design/observe-only §3.2 step 2a, increment 1c, OV-9): the
@@ -61,15 +62,24 @@ export interface HerdrServer {
 /** Runs the binary; `undefined` when it is missing, fails or times out. Tests replace it. */
 export type HerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<string | undefined>;
 
-export const execHerdr: HerdrExec = (path, args, timeoutMs) =>
-  new Promise((done) => {
+export const execHerdr: HerdrExec = async (path, args, timeoutMs) => {
+  const resolved = await resolveExecutableWithEnv(path);
+  const bin = resolved?.path ?? path;
+  const env = resolved?.envPath ? { ...process.env, PATH: resolved.envPath } : undefined;
+  return new Promise((done) => {
     try {
-      const child = execFile(path, [...args], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => done(err ? undefined : stdout));
+      const child = execFile(
+        bin,
+        [...args],
+        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) },
+        (err, stdout) => done(err ? undefined : stdout),
+      );
       child.stdin?.end();
     } catch {
       done(undefined);
     }
   });
+};
 
 const STATUSES = new Set<HerdrStatus>(['idle', 'working', 'blocked', 'done', 'unknown']);
 const FORWARDING = new Set(['--machine', '--remote']);

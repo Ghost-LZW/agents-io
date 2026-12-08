@@ -4373,7 +4373,12 @@ export class Gateway {
         if (parsePlacedInstance(name)) return placedAdapter(name);
         return !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run);
       },
-      resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
+      // For observed sessions, an explicit `lanes.open(..., { resume })` from `adoptObservedSession` / `reopenAdopted`
+      // is authoritative over any stale `session.bound` recorded during a prior ended life of that session.
+      resumeFor: (id) =>
+        id === 'observe'
+          ? this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id)
+          : this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
@@ -4394,7 +4399,12 @@ export class Gateway {
       ...this.requestWaitHooks(sessionKey),
       onHarnessEvent: (e) => {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
-        if (e.body.t === 'session.bound' && !e.body.nativeId.startsWith('pending:')) this.topics.setNativeId(sessionKey, e.body.nativeId);
+        if (e.body.t === 'session.bound' && !e.body.nativeId.startsWith('pending:')) {
+          this.topics.setNativeId(sessionKey, e.body.nativeId);
+          if (this.isObservedSession(sessionKey) && this.moduleResume.has(sessionKey)) {
+            this.moduleResume.set(sessionKey, e.body.nativeId);
+          }
+        }
         this.o.onHarnessEvent?.(sessionKey, e);
       },
       onHarnessClosed: () => {

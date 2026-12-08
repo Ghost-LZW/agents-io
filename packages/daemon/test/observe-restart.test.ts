@@ -404,4 +404,60 @@ describe('observed sessions across daemon restarts', () => {
     await until(() => w.gw.sessions().find((s) => s.sessionKey === key)?.firstLine === 'Investigate startup prompt');
     expect(w.gw.sessions().find((s) => s.sessionKey === key)).toMatchObject({ sessionKey: key, firstLine: 'Investigate startup prompt' });
   });
+
+  it('reviving an ended observed session honors the explicit resume id over a stale session.bound in its prior log #OV-6', async () => {
+    const dir = tmp();
+    const key = 'observe:m_machine001/conv-current';
+    const staleId = 'm_machine001/conv-stale-prior';
+    const currentId = 'm_machine001/conv-current';
+    const decl: ObserveDeclaration = {
+      input: 'pane',
+      answers: 'screen',
+      interrupt: 'keys',
+      fidelity: 'transcript',
+      where: 'herdr default w1:p1',
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+    };
+
+    const obs = controllableObserve('observe');
+    const mod = observeModule(obs, []);
+    const w = await daemon({
+      dir,
+      raw: baseRaw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod.manifest]),
+    });
+
+    // Seed an ended observed session whose last durable session.bound recorded a stale id
+    // (as happens when a pane's earlier life collided with a sibling conversation id).
+    w.gw.hub.append(key, {
+      ts: Date.now(),
+      harness: 'observe',
+      generation: 1,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: staleId, observe: decl },
+    });
+    w.gw.hub.append(key, {
+      ts: Date.now(),
+      harness: 'observe',
+      generation: 1,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.ended', reason: 'exited' },
+    });
+
+    // Re-adopting with the current id must send currentId, never the stale session.bound id.
+    await mod.kernel().lanes.open(key, 'observe', { eager: true, resume: currentId });
+    expect(obs.opens).toHaveLength(1);
+    expect(obs.opens[0]!.resume).toBe(currentId);
+
+    obs.push({ body: { t: 'session.bound', nativeId: currentId, observe: decl } });
+    obs.push({ turnId: 'o:revive-1', body: { t: 'turn.started', turnId: 'o:revive-1', inputIds: [], replyRoute: null, initiator: 'foreign' } });
+    obs.push({ turnId: 'o:revive-1', body: { t: 'turn.completed', turnId: 'o:revive-1', status: 'completed' } });
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed' && e.body.turnId === 'o:revive-1'));
+    expect(w.gw.hub.snapshot(key).harness).toBe('observe');
+    expect(w.harness.sessions).toHaveLength(0);
+  });
 });

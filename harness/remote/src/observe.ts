@@ -122,14 +122,120 @@ export function classifyUnboundReason(note: string | undefined): string {
   return 'unbound';
 }
 
+/** Single adoptability verdict shared by `adoptObservedSession`, `chatAvailabilityOf`, `renderObserved`, `placementMachines`, `reconcileAutoAdopt`, and `aio observe --json`. */
+export type AdoptabilityVerdict =
+  | { ok: true; status: 'adopted'; session: string }
+  | { ok: true; status: 'adoptable'; nativeId: string }
+  | {
+      ok: false;
+      status: 'not_readable';
+      code: string;
+      reason: string;
+      /** Detailed refusal message returned by `adoptObservedSession`. */
+      message: string;
+      /** Concise explanation shown in `aio observe`, `chatAvailabilityOf`, and `PlacementObserved`. */
+      displayMessage: string;
+      detail?: Record<string, unknown>;
+    };
+
+/**
+ * Evaluate whether an observed entry is currently followed or adoptable.
+ * Both list display (`bound` / `whyNot`) and `adoptObservedSession` use this single predicate so
+ * "bound yes" is never shown for an entry that cannot be adopted.
+ */
+export function adoptabilityOf(
+  e: ObservedView,
+  opts: { ignoreAdoptError?: boolean; forAdopt?: boolean; host?: ExecutorHost } = {},
+): AdoptabilityVerdict {
+  if (isObservedSubagent(e)) {
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: 'refused',
+      reason: 'subagent',
+      message: `${e.ref} is a subagent, not a standalone terminal agent`,
+      displayMessage: 'subagent, not a standalone terminal agent',
+      detail: { reason: 'subagent' },
+    };
+  }
+  const trusted = e.trusted ?? (opts.host ? opts.host.isObserveTrusted(e.machineId) : e.observeWarning === undefined);
+  if (!trusted) {
+    const warn = e.observeWarning ?? UNTRUSTED_OBSERVE_WARNING;
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: 'untrusted',
+      reason: 'untrusted_executor',
+      message: warn,
+      displayMessage: warn,
+      detail: { machine: e.machine, reason: 'untrusted_executor' },
+    };
+  }
+  if (e.session !== undefined && !opts.forAdopt) {
+    return { ok: true, status: 'adopted', session: e.session };
+  }
+  if (!e.machineLive) {
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: 'away',
+      reason: 'machine_away',
+      message: `machine ${e.machine} is away; its list is from ${new Date(e.at).toISOString()}`,
+      displayMessage: 'machine is away',
+      detail: { machine: e.machine, reason: 'machine_away' },
+    };
+  }
+  if (!e.bound || e.nativeId === undefined) {
+    const reason = classifyUnboundReason(e.note);
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: 'unbound',
+      reason,
+      message: `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`,
+      displayMessage: e.note ?? 'not bound to a transcript',
+      detail: { machine: e.machine, ref: e.ref, reason },
+    };
+  }
+  const driven =
+    opts.host
+      ? opts.host.drivenSessionForNative(e.machineId, e.nativeId)
+      : e.drivenSession !== undefined
+        ? { sessionKey: e.drivenSession, ...(e.drivenLive !== undefined ? { live: e.drivenLive } : {}) }
+        : undefined;
+  if (driven) {
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: 'native_in_use',
+      reason: 'native_in_use',
+      message: `conversation ${e.nativeId} belongs to driven session ${driven.sessionKey}; use that session instead`,
+      displayMessage: `belongs to driven session ${driven.sessionKey}`,
+      detail: { sessionKey: driven.sessionKey, nativeId: e.nativeId, ...('live' in driven && driven.live !== undefined ? { live: driven.live } : {}) },
+    };
+  }
+  if (e.session !== undefined) {
+    return { ok: true, status: 'adopted', session: e.session };
+  }
+  if (!opts.ignoreAdoptError && e.adoptError !== undefined) {
+    return {
+      ok: false,
+      status: 'not_readable',
+      code: e.adoptError.code,
+      reason: e.adoptError.code,
+      message: `not followed: ${e.adoptError.message}`,
+      displayMessage: `not followed: ${e.adoptError.message}`,
+      detail: { machine: e.machine, ref: e.ref, reason: e.adoptError.code },
+    };
+  }
+  return { ok: true, status: 'adoptable', nativeId: e.nativeId };
+}
+
 /** Chat availability for one `ObservedView` entry (observe-only §15.5). */
 export function chatAvailabilityOf(e: ObservedView): ChatAvailability {
-  if (e.session !== undefined) return { status: 'adopted' };
-  if (!e.machineLive) return { status: 'not_readable', reason: 'machine_away', message: 'machine is away' };
-  if (e.adoptError !== undefined) return { status: 'not_readable', reason: e.adoptError.code, message: `not followed: ${e.adoptError.message}` };
-  if (e.bound && e.nativeId !== undefined) return { status: 'adoptable' };
-  const reason = classifyUnboundReason(e.note);
-  return { status: 'not_readable', reason, ...(e.note ? { message: e.note } : { message: 'not bound to a transcript' }) };
+  const v = adoptabilityOf(e);
+  if (v.ok) return { status: v.status };
+  return { status: 'not_readable', reason: v.reason, message: v.displayMessage };
 }
 
 /** Coalesced in-flight adoptions per kernel+sessionKey so concurrent opens share one `lanes.open`. */
@@ -157,13 +263,10 @@ const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
 function shouldAutoAdopt(host: ExecutorHost, policy: ObserveAdoptPolicy, e: ObservedView): boolean {
   const mode = policy.perMachine[e.machine] ?? policy.default;
   if (mode === 'ask') return false;
-  if (isObservedSubagent(e)) return false;
-  if (!host.isObserveTrusted(e.machineId)) return false;
-  if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) return false;
-  if (e.adoptError !== undefined) return false;
   if (mode === 'mux' && e.where.mux === 'none') return false;
-  if (host.isForgottenNative(e.machineId, e.nativeId)) return false;
-  if (host.drivenSessionForNative(e.machineId, e.nativeId) !== undefined) return false;
+  const v = adoptabilityOf(e, { host });
+  if (!v.ok || v.status !== 'adoptable') return false;
+  if (host.isForgottenNative(e.machineId, v.nativeId)) return false;
   return true;
 }
 
@@ -354,46 +457,20 @@ export async function adoptObservedSession(
   if (!e) {
     return { ok: false, code: 'not_found', message: 'no matching terminal agent is listed now' };
   }
-  if (isObservedSubagent(e)) {
-    return {
-      ok: false,
-      code: 'refused',
-      message: `${e.ref} is a subagent, not a standalone terminal agent`,
-      detail: { reason: 'subagent' },
-    };
+  const verdict = adoptabilityOf(e, { host, ignoreAdoptError: true, forAdopt: true });
+  if (!verdict.ok) {
+    return { ok: false, code: verdict.code, message: verdict.message, ...(verdict.detail ? { detail: verdict.detail } : {}) };
   }
-  if (!e.machineLive) {
-    return { ok: false, code: 'away', message: `machine ${e.machine} is away; its list is from ${new Date(e.at).toISOString()}`, detail: { machine: e.machine, reason: 'machine_away' } };
-  }
-  if (!e.bound || e.nativeId === undefined) {
-    const avail = chatAvailabilityOf(e);
-    return {
-      ok: false,
-      code: 'unbound',
-      message: `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`,
-      detail: { machine: e.machine, ref: e.ref, reason: avail.reason ?? 'unbound' },
-    };
-  }
-  // A host-driven session stays host-driven when a person resumes its conversation by hand:
-  // never split it into a second `observe:` session / second writer.
-  const driven = host.drivenSessionForNative(e.machineId, e.nativeId);
-  if (driven) {
-    return {
-      ok: false,
-      code: 'native_in_use',
-      message: `conversation ${e.nativeId} belongs to driven session ${driven.sessionKey}; use that session instead`,
-      detail: { sessionKey: driven.sessionKey, nativeId: e.nativeId, live: driven.live },
-    };
-  }
+  const nativeId = e.nativeId!;
   // Prefer the durable adoption row that already owns this native id. `e.session` is derived from
   // the same native-id map and can be ambiguous if stale rows cross-contain ids; the ownership
   // lookup is the authoritative key (and is unique once the write guard keeps ids exclusive).
-  const ownedKey = host.observeSessionForNative(e.machineId, e.nativeId);
-  const sessionKey = ownedKey ?? e.session ?? observeSessionKey(e.machineId, e.nativeId);
+  const ownedKey = host.observeSessionForNative(e.machineId, nativeId);
+  const sessionKey = ownedKey ?? e.session ?? observeSessionKey(e.machineId, nativeId);
   const alreadyLive = e.session !== undefined && kernel.lanes?.has?.(sessionKey) === true;
   if (alreadyLive) {
     const placement = kernel.placement?.of?.(sessionKey);
-    return { ok: true, value: { sessionKey, machine: e.machine, nativeId: e.nativeId, alreadyAdopted: true, ...(placement ? { placement } : {}) } };
+    return { ok: true, value: { sessionKey, machine: e.machine, nativeId, alreadyAdopted: true, ...(placement ? { placement } : {}) } };
   }
 
   let map = inFlightAdoptions.get(kernel);
@@ -495,6 +572,112 @@ const time = (ms: number) => {
 
 const whereOf = (e: ObservedView) => [e.where.mux !== 'none' ? [e.where.mux, e.where.server, e.where.pane].filter(Boolean).join(' ') : '', e.where.terminal ?? ''].filter(Boolean).join(' · ') || '-';
 
+/** One entry in `aio observe --json` output: every table column plus all adoptability predicate inputs. */
+export interface ObservedJsonEntry {
+  /** 1-based list index matching `aio observe adopt <#>` (null for untrusted-machine entries omitted from `#` lookup). */
+  index: number | null;
+  machine: string;
+  machineId: string;
+  machineLive: boolean;
+  ref: string;
+  harness: string;
+  kind: ObservedView['kind'];
+  where: ObservedView['where'];
+  whereText: string;
+  cwd: string | null;
+  startedAt: number;
+  at: number;
+  rev: number;
+  state: ObservedView['state'];
+  input: ObservedView['input'];
+  /** Unified predicate result: true only when followed or adoptable right now. */
+  bound: boolean;
+  /** Raw executor binding flag before host-side adoptability checks. */
+  executorBound: boolean;
+  /** True when the entry is not yet followed and can be adopted right now. */
+  adoptable: boolean;
+  /** Machine-readable reason when `!bound`, else null. */
+  whyNot: string | null;
+  /** Human-readable explanation when `!bound`, else null. */
+  whyNotMessage: string | null;
+  session: string | null;
+  hasNativeId: boolean;
+  nativeId: string | null;
+  trusted: boolean;
+  forgotten: boolean;
+  drivenSession: string | null;
+  adoptError: { code: string; message: string } | null;
+  note: string | null;
+  observeWarning: string | null;
+}
+
+/** Structured JSON payload printed by `aio observe [--machine <m>] --json`. */
+export interface ObservedJsonOutput {
+  entries: ObservedJsonEntry[];
+  warnings: Array<{ machine: string; warning: string }>;
+}
+
+/** Build the structured JSON list for `aio observe --json`. */
+export function formatObservedJson(
+  list: ObservedView[],
+  untrustedMachines?: ReadonlyArray<{ machine: string; warning?: string }> | ReadonlyMap<string, string>,
+): ObservedJsonOutput {
+  const warnings = new Map<string, string>();
+  if (untrustedMachines instanceof Map) {
+    for (const [m, w] of untrustedMachines) warnings.set(m, w);
+  } else if (Array.isArray(untrustedMachines)) {
+    for (const entry of untrustedMachines) {
+      warnings.set(entry.machine, entry.warning ?? UNTRUSTED_OBSERVE_WARNING);
+    }
+  }
+  for (const e of list) {
+    if (e.observeWarning && !warnings.has(e.machine)) warnings.set(e.machine, e.observeWarning);
+  }
+  let trustedIndex = 0;
+  const entries: ObservedJsonEntry[] = list.map((e) => {
+    const warning = e.observeWarning ?? warnings.get(e.machine);
+    const trusted = (e.trusted ?? true) && warning === undefined;
+    const view: ObservedView = { ...e, trusted, ...(warning ? { observeWarning: warning } : {}) };
+    const v = adoptabilityOf(view);
+    const index = trusted ? ++trustedIndex : null;
+    return {
+      index,
+      machine: e.machine,
+      machineId: e.machineId,
+      machineLive: e.machineLive,
+      ref: e.ref,
+      harness: e.harness,
+      kind: e.kind,
+      where: e.where,
+      whereText: whereOf(e),
+      cwd: e.cwd ?? null,
+      startedAt: e.startedAt,
+      at: e.at,
+      rev: e.rev,
+      state: e.state,
+      input: e.input,
+      bound: v.ok,
+      executorBound: e.bound,
+      adoptable: v.ok && v.status === 'adoptable',
+      whyNot: v.ok ? null : v.reason,
+      whyNotMessage: v.ok ? null : v.displayMessage,
+      session: e.session ?? null,
+      hasNativeId: e.nativeId !== undefined,
+      nativeId: e.nativeId ?? null,
+      trusted,
+      forgotten: e.forgotten === true,
+      drivenSession: e.drivenSession ?? null,
+      adoptError: e.adoptError ? { code: e.adoptError.code, message: e.adoptError.message } : null,
+      note: e.note ?? null,
+      observeWarning: warning ?? null,
+    };
+  });
+  return {
+    entries,
+    warnings: [...warnings.entries()].map(([machine, warning]) => ({ machine, warning })),
+  };
+}
+
 export function renderObserved(
   list: ObservedView[],
   untrustedMachines?: ReadonlyArray<{ machine: string; warning?: string }> | ReadonlyMap<string, string>,
@@ -518,23 +701,26 @@ export function renderObserved(
   if (!trusted.length) {
     if (warningBlock) return warningBlock;
     return (
-      'no terminal agents seen: an executor lists the claude sessions started by hand on its machine.\n' +
+      'no terminal agents seen: an executor lists the terminal agents started by hand on its machine.\n' +
       'On that machine (this one too): aio exec join <invite link>   (invite it here: aio executor invite <name>)\n'
     );
   }
   const head = ['#', 'machine', 'ref', 'harness', 'where', 'cwd', 'started', 'state', 'input', 'bound'];
-  const rows = trusted.map((e, i) => [
-    String(i + 1),
-    e.machine + (e.machineLive ? '' : ` (away, last seen ${time(e.at)})`),
-    e.ref,
-    e.kind === 'claude-code' ? 'claude' : e.kind,
-    whereOf(e),
-    e.cwd ?? '-',
-    time(e.startedAt),
-    e.state,
-    e.input,
-    e.session ? `yes  → ${e.session}` : e.adoptError ? `no  (not followed: ${e.adoptError.message})` : e.bound ? 'yes' : `no  (${e.note ?? 'unknown'})`,
-  ]);
+  const rows = trusted.map((e, i) => {
+    const v = adoptabilityOf(e);
+    return [
+      String(i + 1),
+      e.machine + (e.machineLive ? '' : ` (away, last seen ${time(e.at)})`),
+      e.ref,
+      e.kind === 'claude-code' ? 'claude' : e.kind,
+      whereOf(e),
+      e.cwd ?? '-',
+      time(e.startedAt),
+      e.state,
+      e.input,
+      v.ok ? (v.status === 'adopted' ? `yes  → ${v.session}` : 'yes') : `no  (${v.displayMessage})`,
+    ];
+  });
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => (c === head.length - 1 ? 0 : r[c]!.length))));
   const fmt = (r: string[]) => '  ' + r.map((s, c) => (c === r.length - 1 ? s : s.padEnd(widths[c]!))).join('  ');
   return [fmt(head), ...rows.map(fmt)].join('\n') + '\nfollow one: aio observe follow <#|ref>   (adopt without attaching: aio observe adopt <#|ref>)\n' + warningBlock;
@@ -545,9 +731,18 @@ type Ask = (socket: string, cmd: ObserveCommand) => Promise<{ ok: true; value: u
 /** `aio observe …`: 0 done, 1 refused, 2 usage, 69 no daemon. */
 export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
   const [op, arg, ...more] = a.positionals;
-  const usage = () => (process.stderr.write('usage: aio observe [--machine <m>] | follow <#|ref> | adopt <#|ref> | forget <session>\n'), 2);
+  const usage = () => (process.stderr.write('usage: aio observe [--machine <m>] [--json] | follow <#|ref> | adopt <#|ref> [--json] | forget <session> [--json]\n'), 2);
   const machine = typeof a.options.machine === 'string' ? a.options.machine : undefined;
+  const json = a.options.json === true;
   if (more.length) return usage();
+  const isList = op === undefined || op === 'list';
+  const isFollow = op === 'follow';
+  const isAdopt = op === 'adopt';
+  const isForget = op === 'forget';
+  if (isList && arg !== undefined) return usage();
+  if ((isFollow || isAdopt || isForget) && !arg) return usage();
+  if (isFollow && json) return usage();
+  if (!isList && !isFollow && !isAdopt && !isForget) return usage();
   let socket: string;
   try {
     socket = a.socket();
@@ -559,7 +754,7 @@ export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
     process.stderr.write(`aio observe: ${r.code === 'unsupported' ? 'this daemon does not run executors (the executors section of its config)' : r.message}\n`);
     return r.code === 'unreachable' ? 69 : r.code === 'unsupported' ? 2 : 1;
   };
-  if (op === undefined || op === 'list') {
+  if (isList) {
     const r = await ask(socket, { op: 'observed', ...(machine ? { machine } : {}) });
     if (!r.ok) return refused(r);
     const list = r.value as ObservedView[];
@@ -573,10 +768,15 @@ export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
     const untrusted = new Set(warnings.map((w) => w.machine));
     for (const e of list) if (e.observeWarning) untrusted.add(e.machine);
     remember(list.filter((e) => !untrusted.has(e.machine)));
+    if (json) {
+      process.stdout.write(`${JSON.stringify(formatObservedJson(list, warnings), null, 2)}\n`);
+      return 0;
+    }
     process.stdout.write(renderObserved(list, warnings));
     return 0;
   }
   if ((op === 'follow' || op === 'adopt') && arg) {
+    if (op === 'follow' && json) return usage();
     let ref = arg;
     let m = machine;
     if (/^\d{1,3}$/.test(arg)) {
@@ -587,9 +787,12 @@ export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
     }
     const r = await ask(socket, { op: 'adopt', ref, ...(m ? { machine: m } : {}) });
     if (!r.ok) return refused(r.code === 'gone' && ref !== arg ? { code: 'gone', message: 'list changed: run aio observe again' } : r);
-    const v = r.value as { sessionKey: string; machine: string };
+    const v = r.value as { sessionKey: string; machine: string; nativeId?: string };
+    if (op === 'adopt') {
+      process.stdout.write(json ? `${JSON.stringify(v, null, 2)}\n` : `following ${v.sessionKey} (on ${v.machine}); read only: type in its terminal\n`);
+      return 0;
+    }
     process.stdout.write(`following ${v.sessionKey} (on ${v.machine}); read only: type in its terminal\n`);
-    if (op === 'adopt') return 0;
     // `aio attach` to it, in this terminal.
     return new Promise((done) => {
       const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, 'attach', '--session', v.sessionKey, '--socket', socket], { stdio: 'inherit' });
@@ -600,7 +803,7 @@ export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
   if (op === 'forget' && arg) {
     const r = await ask(socket, { op: 'forget', session: arg });
     if (!r.ok) return refused(r);
-    process.stdout.write(`forgot ${arg}; its log stays (aio attach --session ${arg})\n`);
+    process.stdout.write(json ? `${JSON.stringify(r.value, null, 2)}\n` : `forgot ${arg}; its log stays (aio attach --session ${arg})\n`);
     return 0;
   }
   return usage();

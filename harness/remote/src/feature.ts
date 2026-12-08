@@ -42,7 +42,7 @@ import {
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
-import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, clearAutoAdopt, observeAdapter, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
+import { OBSERVE_AGENT, adoptObservedSession, adoptabilityOf, chatAvailabilityOf, clearAutoAdopt, observeAdapter, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
@@ -449,8 +449,8 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
       run: (a) => panesCli(a),
     },
     observe: {
-      usage: "[--machine <m>] | follow <#|ref> | adopt <#|ref> | forget <session>   (claude sessions started by hand on an executor's machine: list them, follow one read only)",
-      options: { machine: 'string' },
+      usage: "[--machine <m>] [--json] | follow <#|ref> | adopt <#|ref> [--json] | forget <session> [--json]   (terminal agents started by hand on an executor's machine: list them (--json prints { entries, warnings } with bound/adoptability predicate fields), follow or adopt one)",
+      options: { machine: 'string', json: 'boolean' },
       run: (a) => observeCli(a, (socket, cmd) => ask(socket, cmd)),
     },
   },
@@ -1144,6 +1144,7 @@ function observedEntry(e: ObservedView): PlacementObserved {
           ...(typeof w.tabLabel === 'string' && w.tabLabel ? { label: w.tabLabel } : {}),
         }
       : undefined;
+  const v = adoptabilityOf(e);
   return {
     ref: e.ref,
     kind: e.kind,
@@ -1163,13 +1164,13 @@ function observedEntry(e: ObservedView): PlacementObserved {
     ...(tab ? { tab } : {}),
     hosting: 'terminal',
     chat: chatAvailabilityOf(e),
-    ...(e.bound && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
+    ...(v.ok && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
     ...(typeof modelId === 'string' && modelId ? { modelId } : {}),
     state: e.state,
     input: e.input,
-    bound: e.bound,
+    bound: v.ok,
     ...(e.session ? { sessionKey: e.session } : {}),
-    ...(e.note !== undefined ? { note: e.note } : e.session === undefined && e.adoptError ? { note: `not followed: ${e.adoptError.message}` } : {}),
+    ...(v.ok ? (e.note !== undefined ? { note: e.note } : {}) : { note: v.displayMessage }),
     ...(typeof (e as { version?: unknown }).version === 'string' ? { version: (e as { version: string }).version } : {}),
     ...(typeof (e as { client?: unknown }).client === 'string' ? { client: (e as { client: string }).client } : {}),
     ...observedChildrenMeta(e),
@@ -1752,8 +1753,14 @@ function render(cmd: ExecutorCommand, v: unknown): string {
           const drives = m.kinds?.length ? `\t${m.kinds.join(',')}${m.defaultCwd !== undefined ? ` in ${m.defaultCwd}` : ''}` : '';
           // A join waits (a new machine, or a re-join of an approved one): say how to let it in.
           const waits = m.pendingSince !== undefined ? `\t(join waiting: aio executor approve ${m.name})` : '';
-          // Feature `session.pane`: `pane: herdr ready (default headless)`.
-          const pane = m.pane ? `\tpane: herdr ${m.pane.state.replaceAll('_', ' ')} (default ${m.pane.default})` : '';
+          // Feature `session.pane`: `pane: herdr ready (default headless)` with actionable fix hint when unavailable.
+          const paneFix =
+            m.pane?.state === 'no_workspace'
+              ? '; fix: herdr workspace create'
+              : m.pane?.state === 'not_running'
+                ? '; fix: herdr server'
+                : '';
+          const pane = m.pane ? `\tpane: herdr ${m.pane.state.replaceAll('_', ' ')} (default ${m.pane.default}${paneFix})` : '';
           // Executor update status: `v0.1.0 (behind, offered)` or `v0.2.0 (current, automatic)`.
           let ver = '';
           if (m.version) {
