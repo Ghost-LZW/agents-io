@@ -1332,7 +1332,7 @@ export class HostRuntime {
       const t = this.journal.tabs.get(tabKey(b.bid, p.cid));
       if (!t || t.humanTyped || p.humanTyped) continue;
       if (this.pendingClose(b.bid, t.cid)) continue;
-      if ([...b.turns.values()].some(isOpen) || b.openRequests.size > 0) continue;
+      if (this.journal.hasOpenTurn(b) || b.openRequests.size > 0) continue;
       const session = this.paneSessionOf(b.bid);
       if (session?.isHumanTyped || session?.hasOpenTurn) continue;
       const last = session?.lastActivity ?? t.at ?? 0;
@@ -1357,7 +1357,7 @@ export class HostRuntime {
       const t = p ? this.journal.tabs.get(tabKey(bid, p.cid)) : undefined;
       if (!t || t.humanTyped || p?.humanTyped) return false;
       if (this.pendingClose(bid, t.cid)) return false;
-      if ([...b.turns.values()].some(isOpen) || b.openRequests.size > 0) return false;
+      if (this.journal.hasOpenTurn(b) || b.openRequests.size > 0) return false;
       const session = this.paneSessionOf(bid);
       if (session?.isHumanTyped || session?.hasOpenTurn) return false;
       const idleMs = this.paneDeps.settings.closeIdleMs;
@@ -1699,6 +1699,7 @@ export class HostRuntime {
     if (forgotten) {
       if (sync) this.journal.sync();
       else this.scheduleFlush();
+      void this.journal.maybeCompact();
     }
   }
 
@@ -1712,7 +1713,7 @@ export class HostRuntime {
       if (b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
       if (this.isObserve(b.harness) || b.open.pane !== undefined || this.journal.panes.get(b.bid)?.pane !== undefined) continue;
       if (b.nativeId === undefined) continue;
-      const hasOpenTurn = [...b.turns.values()].some(isOpen);
+      const hasOpenTurn = this.journal.hasOpenTurn(b);
       if (!hasOpenTurn && b.openRequests.size === 0) continue;
 
       const body: OpenBody = { ...b.open, resume: b.nativeId };
@@ -1820,7 +1821,7 @@ export class HostRuntime {
         }
         if (ev.body.t === 'request.opened' && b.openRequests.has(ev.body.requestId)) {
           if (live) {
-            const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => isOpen(t))?.turnId;
+            const activeTurn = ev.turnId ?? this.journal.firstOpenTurn(b)?.turnId;
             live.openRequests.set(
               ev.body.requestId,
               activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev,
@@ -1991,11 +1992,12 @@ export class HostRuntime {
     }
     for (const b of this.journal.bindings.values()) {
       const acked = r.acks[b.bid] ?? 0;
-      if (acked > b.ackX) this.journal.append({ k: 'ack', bid: b.bid, x: acked });
       if (acked > b.lastX) {
         // The host has more of this binding than the journal (it was rolled back): new events continue above the host's.
         this.log('warn', `binding ${b.bid}: the host has events up to ${acked}, this journal only to ${b.lastX}`);
-        b.lastX = acked;
+        this.journal.append({ k: 'ack', bid: b.bid, x: acked, floor: true });
+      } else if (acked > b.ackX) {
+        this.journal.append({ k: 'ack', bid: b.bid, x: acked });
       }
       if (acked < b.ackX) this.log('warn', `binding ${b.bid}: the host asks for events from ${acked + 1}, already trimmed to ${b.ackX}`);
       this.sentX.set(b.bid, Math.max(acked, b.ackX));
@@ -2003,6 +2005,7 @@ export class HostRuntime {
       if (rack !== undefined && rack > b.rackN) this.journal.append({ k: 'rack', bid: b.bid, n: rack });
     }
     this.pruneEndedBindings(true);
+    void this.journal.maybeCompact();
     this.synced = true;
     this.pump();
     this.sendObserved();
@@ -2015,6 +2018,7 @@ export class HostRuntime {
       if (b && x > b.ackX) this.journal.append({ k: 'ack', bid, x: Math.min(x, b.lastX) });
     }
     this.pruneEndedBindings();
+    void this.journal.maybeCompact();
     this.pump();
   }
 
@@ -2024,6 +2028,7 @@ export class HostRuntime {
       if (b && n > b.rackN) this.journal.append({ k: 'rack', bid, n });
     }
     this.pruneEndedBindings();
+    void this.journal.maybeCompact();
   }
 
   /** Run `fn` on a binding's command chain (after its earlier commands, before its later ones). */
@@ -2148,6 +2153,7 @@ export class HostRuntime {
       this.stopped = true;
       await Promise.all(nonAdopting.map((s) => s.server.stop().catch(() => undefined)));
       this.flushNow();
+      await this.journal.closeAsync();
       return;
     }
     await Promise.all([...this.servers.values()].map((s) => s.server.closeAllSessions().catch(() => undefined)));
@@ -2161,6 +2167,7 @@ export class HostRuntime {
     await new Promise((r) => setImmediate(r));
     this.stopped = true;
     this.flushNow();
+    await this.journal.closeAsync();
   }
 
   /** Feature `past`: the native ids this host's bindings hold (`past.list` leaves them out: the host lists them as hosted). */
@@ -2286,7 +2293,7 @@ export class HostRuntime {
       // An intent with no result: an earlier process's, or this one's whose result could not be
       // journaled (a binding's commands run one at a time, so a copy never overlaps its first run).
       // It may have run; never again.
-      const orphan = [...b.turns.values()].find((t) => t.cid === c.cid);
+      const orphan = this.journal.turnByCid(b.bid, c.cid);
       if (orphan) return this.result(b, c, c.op === 'startTurn' ? { ok: true, value: { state: 'unknown' } } : { ok: false, error: execError('unknown', 'this command was started before and its result is not known; it is not run again') });
       if (b.respondIntents.has(c.cid)) return this.result(b, c, { ok: false, error: execError('unknown', 'this respond was started before and its result is not known; it is not sent again') });
       if (c.n <= b.floorN) return this.result(b, c, { ok: false, error: execError('unknown', `command ${c.n} is below this journal's floor ${b.floorN}`) });
@@ -3110,7 +3117,7 @@ export class HostRuntime {
       ((ev.body.t === 'request.opened' || ev.body.t === 'request.resolved') && (live?.credProxy?.ownsRequest(ev.body.requestId) ?? false));
     if (live && (isDriven || isProxyReq)) {
       if (ev.body.t === 'request.opened') {
-        const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => t.state === 'running' || t.state === 'accepted' || t.state === 'intent')?.turnId;
+        const activeTurn = ev.turnId ?? this.journal.firstOpenTurn(b)?.turnId;
         live.openRequests.set(ev.body.requestId, activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev);
         live.answeredRequests.delete(ev.body.requestId);
       } else if (ev.body.t === 'request.resolved') {
@@ -3241,26 +3248,28 @@ export class HostRuntime {
       bInflightEv: number;
       bInflightBytes: number;
       nextIdx: number;
+      evCount: number;
     }
     const active: BindingPumpState[] = [];
     for (const b of this.journal.bindings.values()) {
       const sent = Math.max(this.sentX.get(b.bid) ?? b.ackX, b.ackX);
       if (this.sentX.get(b.bid) !== sent) this.sentX.set(b.bid, sent);
       const durable = this.durableX.get(b.bid) ?? 0;
+      const evCount = this.journal.unackedCount(b);
       let bInflightEv = 0;
       let bInflightBytes = 0;
       let nextIdx = 0;
-      for (; nextIdx < b.events.length; nextIdx++) {
-        const e = b.events[nextIdx]!;
+      for (; nextIdx < evCount; nextIdx++) {
+        const e = this.journal.unackedAt(b, nextIdx)!;
         if (e.x > sent) break;
         bInflightEv += 1;
         bInflightBytes += eventBytes(e);
       }
       totalEv += bInflightEv;
       totalBytes += bInflightBytes;
-      const hasUnsent = nextIdx < b.events.length && b.events[nextIdx]!.x <= durable;
+      const hasUnsent = nextIdx < evCount && this.journal.unackedAt(b, nextIdx)!.x <= durable;
       if (bInflightEv > 0 || hasUnsent) {
-        active.push({ b, sent, durable, bInflightEv, bInflightBytes, nextIdx });
+        active.push({ b, sent, durable, bInflightEv, bInflightBytes, nextIdx, evCount });
       }
     }
     const activeCount = active.length;
@@ -3273,7 +3282,7 @@ export class HostRuntime {
     const start = this.pumpCursor % activeCount;
     this.pumpCursor = (start + 1) % activeCount;
 
-    const hasNext = (s: BindingPumpState): boolean => s.nextIdx < s.b.events.length && s.b.events[s.nextIdx]!.x <= s.durable;
+    const hasNext = (s: BindingPumpState): boolean => s.nextIdx < s.evCount && this.journal.unackedAt(s.b, s.nextIdx)!.x <= s.durable;
     const sendOne = (s: BindingPumpState, e: EvRecord, bytes: number): void => {
       link.send(evFrame(e, this.hostFeatures));
       s.sent = e.x;
@@ -3288,7 +3297,7 @@ export class HostRuntime {
     for (let i = 0; i < activeCount; i++) {
       const s = active[(start + i) % activeCount]!;
       while (hasNext(s)) {
-        const e = s.b.events[s.nextIdx]!;
+        const e = this.journal.unackedAt(s.b, s.nextIdx)!;
         const bytes = eventBytes(e);
         if (s.bInflightEv >= fairEv || (s.bInflightBytes + bytes > fairBytes && s.bInflightEv > 0)) break;
         const withinOvershoot =
@@ -3306,7 +3315,7 @@ export class HostRuntime {
       for (let i = 0; i < activeCount && totalEv < this.window.events; i++) {
         const s = active[(start + i) % activeCount]!;
         if (!hasNext(s)) continue;
-        const e = s.b.events[s.nextIdx]!;
+        const e = this.journal.unackedAt(s.b, s.nextIdx)!;
         const bytes = eventBytes(e);
         if (totalBytes + bytes > this.window.bytes && totalEv > 0) continue;
         if (activeCount > 1) {
