@@ -24,6 +24,7 @@ import {
   type HostBlobStatResult,
   type HostSlotsStatus,
   type SlotsChanged,
+  type TimersChanged,
   type BindingTable,
   type ClientResultFrame,
   type ContentBlock,
@@ -197,6 +198,7 @@ export class LocalClient {
   private readonly runWaiters = new Map<string, ((e: RunEnded) => void)[]>();
   private readonly attentionCbs: ((f: AttentionChanged) => void)[] = [];
   private readonly slotsCbs: ((f: SlotsChanged) => void)[] = [];
+  private readonly timersCbs: ((f: TimersChanged) => void)[] = [];
 
   private constructor(
     private readonly socket: Socket,
@@ -314,6 +316,11 @@ export class LocalClient {
     this.slotsCbs.push(cb);
   }
 
+  /** `timers.changed` frames (feature `timers.wake`): sent to a host whose `hello` asked `optIn: ["timers"]`. */
+  onTimersChanged(cb: (f: TimersChanged) => void): void {
+    this.timersCbs.push(cb);
+  }
+
   /** `host.slots.status`: query the keeper slot status snapshot (feature `host.slots`, TS-10). */
   async hostSlotsStatus(): Promise<HostSlotsStatus> {
     return this.call<HostSlotsStatus>('host.slots.status', {});
@@ -335,6 +342,10 @@ export class LocalClient {
     }
     if (raw.type === 'slots.changed') {
       for (const cb of this.slotsCbs) cb(raw as unknown as SlotsChanged);
+      return;
+    }
+    if (raw.type === 'timers.changed') {
+      for (const cb of this.timersCbs) cb(raw as unknown as TimersChanged);
       return;
     }
     if (raw.type === 'run.ended') {

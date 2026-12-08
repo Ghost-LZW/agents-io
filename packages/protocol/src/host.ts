@@ -409,9 +409,11 @@ export const HostHello = Type.Object({
    * (HC-7), and nothing else changes. `attention` (feature `attention`, LN-11): this connection gets
    * an `attention.changed` frame whenever a session's attention changes, while it is the host
    * (nothing is kept for it while it is away: list `sessions` again on reconnect). `slots`
-   * (feature `host.slots`, TS-10): this connection gets a `slots.changed` frame whenever the
-   * two-slot keeper status changes, while it is the host. Unknown names are
-   * ignored; the result's `optIn` lists what was granted.
+   * `slots` (feature `host.slots`, TS-10): this connection gets a `slots.changed` frame whenever
+   * the two-slot keeper status changes, while it is the host. `timers` (feature `timers.wake`):
+   * this connection gets a `timers.changed` frame whenever a durable follow-up timer or schedule
+   * changes state, while it is the host (nothing is kept while it is away: call `timers.list`
+   * again on reconnect). Unknown names are ignored; the result's `optIn` lists what was granted.
    */
   optIn: Type.Optional(Type.Array(Type.String())),
   /**
@@ -1083,12 +1085,86 @@ export const FrontCalloutAnswer = Type.Union([
 ]);
 export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 
-/** `attention.changed` (`AttentionChanged`): only to a host whose hello asked `optIn: ["attention"]`; `slots.changed` (`SlotsChanged`): only to a host whose hello asked `optIn: ["slots"]`. */
-export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, ResultFrame]);
+/**
+ * A schedule as the daemon keeps it: the draft, who set it, and when it fires next (Unix ms; null:
+ * never again; a time already past with `lastFailure` at it: a peer's that could not go out then,
+ * kept for the next start, SC-3).
+ */
+export const ScheduleView = Type.Object({
+  ...ScheduleDraft.properties,
+  id: Type.String(),
+  action: Type.String(),
+  createdBy: Type.String(),
+  /** A peer's (an external MCP client's): the module it was set through, which alone fires it, as the peer (SC-3). */
+  module: Type.Optional(Type.String()),
+  createdAt: Type.Number(),
+  nextAt: Type.Union([Type.Number(), Type.Null()]),
+  lastFiredAt: Type.Optional(Type.Number()),
+  /** Its latest firing failed for good and did not go out (SC-1): when it was due, when it failed (Unix ms), why. Gone once a firing is delivered. */
+  lastFailure: Type.Optional(Type.Object({ scheduledAt: Type.Number(), at: Type.Number(), reason: Type.String() })),
+  /** Feature `timers.wake`: schedule is paused and will not fire until resumed. */
+  paused: Type.Optional(Type.Boolean()),
+  pausedAt: Type.Optional(Type.Number()),
+  pauseReason: Type.Optional(TimerPauseReason),
+  wakeStanding: Type.Optional(WakeStanding),
+});
+export type ScheduleView = Static<typeof ScheduleView>;
+
+const TimerChangeTimer = Type.Object({
+  kind: Type.Literal('timer'),
+  action: Type.Union([
+    Type.Literal('added'),
+    Type.Literal('paused'),
+    Type.Literal('resumed'),
+    Type.Literal('cancelled'),
+    Type.Literal('fired'),
+    Type.Literal('expired'),
+  ]),
+  timerId: Type.String({ minLength: 1 }),
+  sessionKey: Type.String({ minLength: 1 }),
+  timer: Type.Optional(ListenTimer),
+  ts: Type.Number(),
+});
+
+const TimerChangeSchedule = Type.Object({
+  kind: Type.Literal('schedule'),
+  action: Type.Union([
+    Type.Literal('put'),
+    Type.Literal('paused'),
+    Type.Literal('resumed'),
+    Type.Literal('removed'),
+    Type.Literal('fired'),
+    Type.Literal('updated'),
+  ]),
+  scheduleId: Type.String({ minLength: 1 }),
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  schedule: Type.Optional(ScheduleView),
+  ts: Type.Number(),
+});
+
+/**
+ * Post-commit follow-up timer or schedule lifecycle notification (`KernelContext.timers.onChange`,
+ * `timers.changed` host opt-in event; feature `timers.wake`).
+ */
+export const TimerChangeEvent = Type.Union([TimerChangeTimer, TimerChangeSchedule]);
+export type TimerChangeEvent = Static<typeof TimerChangeEvent>;
+
+/**
+ * Daemon → host opt-in event (feature `timers.wake`, `HostHello.optIn: ["timers"]`):
+ * emitted to the host-role connection whenever a durable follow-up timer or schedule changes state.
+ */
+export const TimersChanged = Type.Union([
+  Type.Object({ v: V, type: Type.Literal('timers.changed'), ...TimerChangeTimer.properties }),
+  Type.Object({ v: V, type: Type.Literal('timers.changed'), ...TimerChangeSchedule.properties }),
+]);
+export type TimersChanged = Static<typeof TimersChanged>;
+
+/** `attention.changed` (`AttentionChanged`): only to a host whose hello asked `optIn: ["attention"]`; `slots.changed` (`SlotsChanged`): only to a host whose hello asked `optIn: ["slots"]`; `timers.changed` (`TimersChanged`): only to a host whose hello asked `optIn: ["timers"]`. */
+export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, TimersChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
 export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
-export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'result'] as const;
+export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'timers.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
 // The `value` of the `result` frame that answers each host request, and of the
@@ -1213,30 +1289,6 @@ export const DeliverUpdateResult = Type.Object({
 });
 export type DeliverUpdateResult = Static<typeof DeliverUpdateResult>;
 
-/**
- * A schedule as the daemon keeps it: the draft, who set it, and when it fires next (Unix ms; null:
- * never again; a time already past with `lastFailure` at it: a peer's that could not go out then,
- * kept for the next start, SC-3).
- */
-export const ScheduleView = Type.Object({
-  ...ScheduleDraft.properties,
-  id: Type.String(),
-  action: Type.String(),
-  createdBy: Type.String(),
-  /** A peer's (an external MCP client's): the module it was set through, which alone fires it, as the peer (SC-3). */
-  module: Type.Optional(Type.String()),
-  createdAt: Type.Number(),
-  nextAt: Type.Union([Type.Number(), Type.Null()]),
-  lastFiredAt: Type.Optional(Type.Number()),
-  /** Its latest firing failed for good and did not go out (SC-1): when it was due, when it failed (Unix ms), why. Gone once a firing is delivered. */
-  lastFailure: Type.Optional(Type.Object({ scheduledAt: Type.Number(), at: Type.Number(), reason: Type.String() })),
-  /** Feature `timers.wake`: schedule is paused and will not fire until resumed. */
-  paused: Type.Optional(Type.Boolean()),
-  pausedAt: Type.Optional(Type.Number()),
-  pauseReason: Type.Optional(TimerPauseReason),
-  wakeStanding: Type.Optional(WakeStanding),
-});
-export type ScheduleView = Static<typeof ScheduleView>;
 /** `schedule.put`. */
 export const SchedulePutResult = Type.Object({ schedule: ScheduleView });
 /** `schedule.remove`. */

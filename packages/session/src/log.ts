@@ -1,13 +1,196 @@
+import { createHash } from 'node:crypto';
 import {
   PROTOCOL_VERSION,
   type Attention,
   type BodyOf,
+  type Decision,
+  type InputRecord,
   type ItemSummary,
+  type ObserveDeclaration,
   type ReplyRoute,
   type RunSpec,
   type SessionEvent,
 } from '@agents-io/protocol';
 import { attentionFromSnapshot, emptyAttention, foldAttention } from './attention.js';
+
+/** Bounds of the context handed to one turn. */
+export const CONTEXT_DEFAULTS = { maxItems: 50, maxChars: 20_000 } as const;
+
+/** How many distinct senders a session remembers for `Lane.participants` (most recent kept). */
+export const PARTICIPANTS_MAX = 50;
+
+/** Conversation kinds counted as group contexts for provenance tracking. */
+const GROUPISH_KINDS: ReadonlySet<string> = new Set(['group', 'thread', 'meeting', 'call']);
+
+/**
+ * Someone who wrote in this session's conversations (a dispatched or context input from a
+ * channel message): what the output tools offer as people to @ (`get_channel_context`, `mention`).
+ */
+export interface Participant {
+  /** Channel id (`origin.adapter`). */
+  channel: string;
+  /** The sender's id on the channel (`channelContext.senderId`): what an adapter turns into a platform mention. */
+  userId: string;
+  name?: string;
+  /** Principal id the gateway stamped, when it recognised the sender. */
+  principal?: string;
+  isBot?: boolean;
+  /** Conversation the message was in (`channelContext.conversationId`). */
+  conversationId?: string;
+}
+
+/** Content fingerprint of a `request.opened` body used to confirm a re-offer is the very same request (RQ-1, RS-7). */
+export interface RequestFingerprint {
+  kind: BodyOf<'request.opened'>['kind'];
+  title: string;
+  inputPreview?: string;
+  questionsJson?: string;
+  allowedDecisionsJson: string;
+  allowAlways: boolean;
+  itemId?: string;
+}
+
+export function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): RequestFingerprint {
+  return {
+    kind: b.kind,
+    title: b.title,
+    ...(b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
+    ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
+    allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
+    allowAlways: b.allowAlways === true,
+    ...(itemId !== undefined ? { itemId } : {}),
+  };
+}
+
+/** Concrete resume instruction returned when an expired request is parked or answered late. */
+export function buildResumeHint(sessionKey: string, title?: string, unparkable = false): string {
+  if (sessionKey.startsWith('run:')) {
+    return 'This task run timed out waiting for a response and cannot be resumed in place. Start a new run to try again.';
+  }
+  if (unparkable) {
+    return 'Request expired and the session was closed. Send a new message to continue.';
+  }
+  return title
+    ? `Request "${title}" expired unanswered and the turn was parked. Send a message in this conversation to resume.`
+    : 'Request expired unanswered and the turn was parked. Send a message in this conversation to resume.';
+}
+
+/** SHA-256 content hash used to detect observe-only redeliveries without loading full records. */
+export function observeContentHash(input: InputRecord): string {
+  return createHash('sha256')
+    .update(JSON.stringify([input.content, input.replyRoute, input.channelContext]))
+    .digest('hex');
+}
+
+const carriedFlag = (i: InputRecord, k: 'external' | 'watched' | 'group') => i.cause?.carried?.[k] === true;
+
+/** Arrived through a watch (context, trigger), is a digest of watched items, or relays a watched turn. */
+export const isWatchedInput = (i: InputRecord): boolean => i.channelContext.watch !== undefined || carriedFlag(i, 'watched');
+
+/** From a sender without a principal (a digest carries its senders' content), or relays an external turn. */
+export const isExternalInput = (i: InputRecord): boolean =>
+  (i.origin.principal === null && (i.origin.kind !== 'system' || i.origin.adapter === 'watch')) || carriedFlag(i, 'external');
+
+/** From a group/thread/meeting/call conversation or watched group. */
+export const isGroupInput = (i: InputRecord): boolean => {
+  const k = i.channelContext.conversationKind;
+  return (typeof k === 'string' && GROUPISH_KINDS.has(k)) || i.channelContext.watchGroup === true || carriedFlag(i, 'group');
+};
+
+/** Compact per-input metadata stored in v4 `session_inputs`. */
+export interface SessionInputMeta {
+  inputId: string;
+  hasDispatched: boolean;
+  queueFirstSeq: number | null;
+  queueFirstTs: number | null;
+  queueRecordSeq: number | null;
+  queueAdmissions: number;
+  hasObserve: boolean;
+  observeFirstSeq: number | null;
+  observeLastSeq: number | null;
+  observeContentHash: string | null;
+  observeIsHistory: boolean;
+  wasHanded: boolean;
+  isWatched: boolean;
+  isExternal: boolean;
+  isGroup: boolean;
+}
+
+/** Ordered observe-only input pointer returned by `observedInputs()`. */
+export interface ObservedInputEntry {
+  inputId: string;
+  observeFirstSeq: number;
+  observeLastSeq: number;
+}
+
+export type SessionRequestState = 'open' | 'resolved' | 'expired_parked' | 'expired_unparkable' | 'closed';
+
+/** Turn-scoped request index row stored in v4 `session_requests`. */
+export interface SessionRequestRecord {
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  state: SessionRequestState;
+  openedSeq: number;
+  resolvedSeq: number | null;
+  latestSeq: number;
+  audience: SessionEvent['audience'] | null;
+  decision: Decision | null;
+  by: BodyOf<'request.resolved'>['by'] | null;
+  reason: string | null;
+  allowSessionAs: 'allow_once' | null;
+  secret: boolean;
+  title: string | null;
+  fingerprintJson: string | null;
+  resumeHint: string | null;
+  resolvedTs: number | null;
+}
+
+/** Open request summary returned by `openSessionRequests()`. */
+export interface OpenSessionRequest {
+  requestId: string;
+  turnId?: string;
+  audience?: SessionEvent['audience'];
+  seq: number;
+}
+
+/** Compact pending context pointer stored in `session_heads.lane_ctx_json`. */
+export interface PendingContextMeta {
+  inputId: string;
+  seq: number;
+  handId: string;
+  revised: boolean;
+  sentAt?: number;
+  isExternal?: boolean;
+  isGroup?: boolean;
+}
+
+/** Bounded per-session lane hydration context stored in `session_heads.lane_ctx_json`. */
+export interface LaneContextSnapshot {
+  hasDispatched: boolean;
+  pendingCtx: PendingContextMeta[];
+  ctxDropped: number;
+  ctxSeen: { any: boolean; external: boolean; group: boolean };
+  people: Participant[];
+  awayToldBefore: boolean;
+  observeDecl: ObserveDeclaration | null;
+  turnStart: { turnId: string; seq: number } | null;
+  lastTurnStartSeq: number;
+}
+
+/** Compact turn index row stored in v4 `session_turns`. */
+export interface TurnIndexInfo {
+  turnId: string;
+  openedSeq: number;
+  status: string | null;
+  nativeTurnId: string | null;
+}
+
+/** Active session entry returned by `activeSessions()`. */
+export interface ActiveSessionEntry {
+  sessionKey: string;
+  snapshot: SessionSnapshot;
+}
 
 export type SessionState = BodyOf<'session.state'>['state'];
 export type Visibility = SessionEvent['visibility'];
@@ -264,6 +447,30 @@ export interface SessionLog {
    * (`SqliteSessionLog`); `Hub.batch` uses it.
    */
   transaction?<T>(fn: () => T): T;
+  /** Optional v4 fast-start index: sessions with an active turn, pending request, or queued input. */
+  activeSessions?(prefix?: string): ActiveSessionEntry[];
+  /** Optional v4 fast-start index: O(1) lookup of one input's admission/observe/handed metadata. */
+  hasInput?(sessionKey: string, inputId: string): SessionInputMeta | undefined;
+  /** Optional v4 fast-start index: batched PK lookup of input metadata for a set of ids. */
+  inputMeta?(sessionKey: string, inputIds: readonly string[]): Map<string, SessionInputMeta>;
+  /** Optional v4 fast-start index: observe-only inputs of a session in first-seen order. */
+  observedInputs?(sessionKey: string): ObservedInputEntry[];
+  /** Optional v4 fast-start index: up to 2 distinct session keys matching `requestId`. */
+  locateRequestSessions?(requestId: string, opts?: { openOnly?: boolean }): string[];
+  /** Optional v4 fast-start index: turn-scoped or latest-by-seq request lookup (PR #138). */
+  lookupRequest?(ref: { sessionKey: string; requestId: string; turnKey?: string; resolvedOnly?: boolean }): SessionRequestRecord | undefined;
+  /** Optional v4 fast-start index: all request rows for a given `(sessionKey, turnKey)`. */
+  turnRequests?(sessionKey: string, turnKey: string, opts?: { resolvedAfterSeq?: number }): SessionRequestRecord[];
+  /** Optional v4 fast-start index: currently open requests for a session. */
+  openSessionRequests?(sessionKey: string): OpenSessionRequest[];
+  /** Optional v4 fast-start index: status and earliest opened seq of a turn. */
+  turnStatus?(sessionKey: string, turnId: string): TurnIndexInfo | undefined;
+  /** Optional v4 fast-start index: whether a non-`o:` turn recorded `nativeTurnId`. */
+  hasNativeTurn?(sessionKey: string, nativeTurnId: string): boolean;
+  /** Optional v4 fast-start index: compact bounded lane hydration context. */
+  laneContext?(sessionKey: string): LaneContextSnapshot;
+  /** Optional v4 fast-start index: point-fetch specific durable events by seq (PK lookup). */
+  readBySeqs?(sessionKey: string, seqs: readonly number[]): SessionEvent[];
   close?(): void;
 }
 

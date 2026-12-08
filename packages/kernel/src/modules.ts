@@ -65,6 +65,7 @@ import type {
   KernelSendResult,
   KernelSessionRun,
   KernelSettledSend,
+  KernelSlots,
   KernelSubscription,
   KernelTimers,
   KernelUnscheduleResult,
@@ -235,7 +236,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'timers', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
+  'schedules', 'timers', 'slots', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1232,6 +1233,8 @@ export interface KernelBackend {
   listSchedulesAs(origin: Origin): ScheduleView[];
   /** Durable follow-up timers and unified owner-scoped timer/schedule controls (`KernelContext.timers`, feature `timers.wake`). */
   timers?: KernelTimers;
+  /** Read-only two-slot keeper status and change notifications (`KernelContext.slots`, feature `host.slots`, TS-10). */
+  slots?: KernelSlots;
   /** The kernel's handover of the running turn `turnId` under TP-1 (`KernelContext.topics.rotate` / `switch`). */
   rotateTopic(sessionKey: string, turnId: string, a: { title: string; summary: string; operationId: string }): Promise<ModuleTopicHandover>;
   switchTopic(sessionKey: string, turnId: string, a: { topicId: string; operationId: string }): Promise<ModuleTopicHandover>;
@@ -1900,8 +1903,29 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           const resolved = resolveKind(t, origin, cleanId, kind, 'cancelAs');
           return t.cancelAs(origin, cleanId, resolved);
         },
+        onChange: (origin, fn) => {
+          requireTimerOwner('onChange', origin);
+          if (typeof fn !== 'function') throw new Error(`module ${id}: timers.onChange takes a listener function`);
+          const t = requireTimers();
+          if (!t.onChange) {
+            throw Object.assign(new Error(`module ${id}: timers.onChange is not implemented by this kernel`), { code: 'not_implemented' });
+          }
+          return t.onChange(origin, fn);
+        },
       };
     })(),
+    slots: {
+      status: () => {
+        const s = live().slots?.status();
+        return s ? structuredClone(s) : undefined;
+      },
+      onChange: (fn) => {
+        if (typeof fn !== 'function') throw new Error(`module ${id}: slots.onChange takes a listener function`);
+        const s = live().slots;
+        if (!s) return () => undefined;
+        return s.onChange(fn);
+      },
+    },
     live: {
       join: async (sessionKey, turnId, a) => {
         const opt = (k: 'channel' | 'instructions' | 'voice') => (typeof a?.[k] === 'string' ? { [k]: a[k] } : {});

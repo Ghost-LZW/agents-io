@@ -340,7 +340,7 @@ export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
  */
 export type RequestChangeEvent =
   | { type: 'opened'; updated?: boolean; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
-  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string };
+  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; resumeHint?: string };
 
 /** Regex pattern for valid appointment identifiers (`RQ-8`). */
 export const APPOINTMENT_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';

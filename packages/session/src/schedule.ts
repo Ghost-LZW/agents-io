@@ -263,12 +263,28 @@ export function shortestMinutes(when: ScheduleWhen, defaultTz: string, now: numb
 
 // ---- registry ---------------------------------------------------------------------------------
 
+export type ScheduleChangeAction = 'put' | 'paused' | 'resumed' | 'removed' | 'fired' | 'updated';
+
+export interface ScheduleChange {
+  action: ScheduleChangeAction;
+  scheduleId: string;
+  sessionKey?: string;
+  schedule?: Schedule;
+  ts: number;
+}
+
 export interface ScheduleRegistryOptions {
   path?: string;
   db?: DatabaseSync;
   now?: () => number;
   /** For cron schedules without `tz` (default: the process's). */
   timeZone?: string;
+  /**
+   * Called strictly post-commit whenever a schedule is created/replaced (`put`), paused (`paused`),
+   * resumed (`resumed`), removed (`removed`), fired (`fired`), or updated (`updated`, e.g. `lastFailure`
+   * or skipped firing).
+   */
+  onScheduleChange?: (ev: ScheduleChange) => void;
 }
 
 export class ScheduleRegistry {
@@ -276,12 +292,14 @@ export class ScheduleRegistry {
   readonly timeZone: string;
   private readonly owned: boolean;
   private readonly now: () => number;
+  private readonly onScheduleChange?: (ev: ScheduleChange) => void;
 
   constructor(o: ScheduleRegistryOptions = {}) {
     this.owned = !o.db;
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.now = o.now ?? Date.now;
     this.timeZone = o.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    this.onScheduleChange = o.onScheduleChange;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, def TEXT NOT NULL, next_at INTEGER, last_fired_at INTEGER);
       CREATE INDEX IF NOT EXISTS schedules_next ON schedules(next_at);
@@ -291,6 +309,21 @@ export class ScheduleRegistry {
 
   close(): void {
     if (this.owned) this.db.close();
+  }
+
+  private emitChange(action: ScheduleChangeAction, scheduleId: string, sessionKey: string | undefined, schedule: Schedule | undefined, ts: number): void {
+    if (!this.onScheduleChange) return;
+    try {
+      this.onScheduleChange({
+        action,
+        scheduleId,
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(schedule !== undefined ? { schedule } : {}),
+        ts,
+      });
+    } catch {
+      // listener failure must not break schedule persistence
+    }
   }
 
   private row(r: Record<string, unknown> | undefined): Schedule | undefined {
@@ -332,12 +365,18 @@ export class ScheduleRegistry {
     };
     s.nextAt = this.upcoming(s, now);
     this.db.prepare('INSERT OR REPLACE INTO schedules (id, def, next_at, last_fired_at) VALUES (?, ?, ?, NULL)').run(s.id, definition(s), s.nextAt);
+    this.emitChange('put', s.id, s.target?.sessionKey, s, now);
     return s;
   }
 
   remove(id: string): boolean {
+    const existing = this.get(id);
     this.db.prepare('DELETE FROM schedule_firing WHERE id = ?').run(id);
-    return Number(this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id).changes) > 0;
+    const removed = Number(this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id).changes) > 0;
+    if (removed) {
+      this.emitChange('removed', id, existing?.target?.sessionKey, undefined, this.now());
+    }
+    return removed;
   }
 
   /** The next firing after `after`, or null (past `until`, a fired one-shot). */
@@ -370,6 +409,8 @@ export class ScheduleRegistry {
    */
   pause(id: string, reason: TimerPauseReason = 'owner'): Schedule {
     this.db.exec('SAVEPOINT sc_pause');
+    let transitioned = false;
+    let out: Schedule;
     try {
       const s = this.get(id);
       if (!s) throw new ScheduleError('not_found', `no schedule ${id}`);
@@ -378,10 +419,10 @@ export class ScheduleRegistry {
         const now = this.now();
         const updated: Schedule = { ...s, paused: true, pausedAt: now, pauseReason: reason };
         this.db.prepare('UPDATE schedules SET def = ? WHERE id = ?').run(definition(updated), id);
+        transitioned = true;
       }
-      const out = this.get(id)!;
+      out = this.get(id)!;
       this.db.exec('RELEASE sc_pause');
-      return out;
     } catch (e) {
       try {
         this.db.exec('ROLLBACK TO sc_pause');
@@ -389,6 +430,10 @@ export class ScheduleRegistry {
       } catch {}
       throw e;
     }
+    if (transitioned) {
+      this.emitChange('paused', out.id, out.target?.sessionKey, out, out.pausedAt ?? this.now());
+    }
+    return out;
   }
 
   /**
@@ -398,6 +443,8 @@ export class ScheduleRegistry {
    */
   resume(id: string): Schedule {
     this.db.exec('SAVEPOINT sc_resume');
+    let out: Schedule;
+    let resumedAt: number | undefined;
     try {
       const s = this.get(id);
       if (!s) throw new ScheduleError('not_found', `no schedule ${id}`);
@@ -413,9 +460,9 @@ export class ScheduleRegistry {
       const { paused: _p, pausedAt: _pa, pauseReason: _pr, ...rest } = s;
       const updated: Schedule = { ...rest, nextAt: next };
       this.db.prepare('UPDATE schedules SET def = ?, next_at = ? WHERE id = ?').run(definition(updated), next, id);
-      const out = this.get(id)!;
+      out = this.get(id)!;
+      resumedAt = now;
       this.db.exec('RELEASE sc_resume');
-      return out;
     } catch (e) {
       try {
         this.db.exec('ROLLBACK TO sc_resume');
@@ -423,6 +470,8 @@ export class ScheduleRegistry {
       } catch {}
       throw e;
     }
+    this.emitChange('resumed', out.id, out.target?.sessionKey, out, resumedAt);
+    return out;
   }
 
   /** Pause all active agent-created self-turn schedules targeting `sessionKey`. */
@@ -467,18 +516,24 @@ export class ScheduleRegistry {
   /** Ends the firing; true when the schedule stayed at its time (failed, `keep`, no next time). */
   private over(id: string, scheduledAt: number, at: number, fired: boolean, reason?: string, keep = false): boolean {
     let stays = false;
+    let prev: Schedule | undefined;
+    let deleted = false;
+    let updated: Schedule | undefined;
     this.db.exec('SAVEPOINT sc_end');
     try {
       this.db.prepare('DELETE FROM schedule_firing WHERE id = ? AND scheduled_at = ?').run(id, scheduledAt);
       const s = this.get(id);
+      prev = s;
       if (s) {
         let next = this.upcoming(s, Math.max(scheduledAt, at));
         if (next === null && !fired && keep) {
           next = scheduledAt;
           stays = true;
         }
-        if (next === null) this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
-        else if (fired) {
+        if (next === null) {
+          this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
+          deleted = true;
+        } else if (fired) {
           // Preserve a post-admission wake start failure (`recordWakeFailure`) recorded synchronously for this same `scheduledAt`.
           const preserveFailure = s.lastFailure !== undefined && s.lastFailure.scheduledAt === scheduledAt;
           const nextDef = preserveFailure ? s : (({ lastFailure: _f, ...rest }) => rest)(s);
@@ -488,15 +543,35 @@ export class ScheduleRegistry {
             definition(nextDef),
             id,
           );
+          updated = this.get(id);
         } else if (reason !== undefined) {
           this.db.prepare('UPDATE schedules SET next_at = ?, def = ? WHERE id = ?').run(next, definition({ ...s, lastFailure: { scheduledAt, at, reason } }), id);
-        } else this.db.prepare('UPDATE schedules SET next_at = ? WHERE id = ?').run(next, id);
+          updated = this.get(id);
+        } else {
+          this.db.prepare('UPDATE schedules SET next_at = ? WHERE id = ?').run(next, id);
+          updated = this.get(id);
+        }
       }
       this.db.exec('RELEASE sc_end');
     } catch (e) {
       this.db.exec('ROLLBACK TO sc_end');
       this.db.exec('RELEASE sc_end');
       throw e;
+    }
+    if (prev) {
+      const sessionKey = prev.target?.sessionKey;
+      if (fired) {
+        const { lastFailure: _f, ...prevClean } = prev;
+        const firedView: Schedule = updated ?? { ...prevClean, nextAt: null, lastFiredAt: at };
+        this.emitChange('fired', id, sessionKey, firedView, at);
+        if (deleted) {
+          this.emitChange('removed', id, sessionKey, undefined, at);
+        }
+      } else if (deleted) {
+        this.emitChange('removed', id, sessionKey, undefined, at);
+      } else if (updated) {
+        this.emitChange('updated', id, sessionKey, updated, at);
+      }
     }
     return stays;
   }
@@ -510,6 +585,10 @@ export class ScheduleRegistry {
     if (!s) return false;
     if (s.lastFailure && s.lastFailure.scheduledAt === scheduledAt) return false;
     this.db.prepare('UPDATE schedules SET def = ? WHERE id = ?').run(definition({ ...s, lastFailure: { scheduledAt, at, reason } }), id);
+    const updated = this.get(id);
+    if (updated) {
+      this.emitChange('updated', id, updated.target?.sessionKey, updated, at);
+    }
     return true;
   }
 
@@ -519,7 +598,11 @@ export class ScheduleRegistry {
     if (!s) return;
     const next = this.upcoming(s, now);
     if (next === null) this.remove(id);
-    else this.db.prepare('UPDATE schedules SET next_at = ? WHERE id = ?').run(next, id);
+    else {
+      this.db.prepare('UPDATE schedules SET next_at = ? WHERE id = ?').run(next, id);
+      const updated = this.get(id);
+      if (updated) this.emitChange('updated', id, updated.target?.sessionKey, updated, now);
+    }
   }
 }
 

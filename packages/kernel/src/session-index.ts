@@ -175,6 +175,9 @@ const FILES_COLUMNS = ['files_seq INTEGER', 'files_turn_json TEXT', 'files_trunc
 /** Column added for durable learned context windows (SI-8): last harness-confirmed wire model id (distinct from unconfirmed `model_planned`). */
 const MODEL_CONFIRMED_COLUMNS = ['model_confirmed TEXT'] as const;
 
+/** Watermark for observed `first_line` backfill so observed sessions without a `user_message` are never re-scanned on restart. */
+const FIRST_LINE_COLUMNS = ['first_line_seq INTEGER'] as const;
+
 const FILES_DDL = `CREATE TABLE IF NOT EXISTS session_files (
   session_key TEXT NOT NULL,
   path TEXT NOT NULL,
@@ -683,6 +686,9 @@ export class SessionIndex {
     | 'countsExted'
     | 'filesSeq'
     | 'filesOutsideSeq'
+    | 'firstLineSeq'
+    | 'observedKeys'
+    | 'paneKeys'
     | 'upsertFileChange'
     | 'upsertFileRead'
     | 'addOutside'
@@ -756,6 +762,13 @@ export class SessionIndex {
              OR json_extract(start_json, '$.modelFrom') = 'reported')`,
       );
     }
+    const firstLineMissing = FIRST_LINE_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
+    for (const c of firstLineMissing) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    if (existed && firstLineMissing.length) {
+      this.db.exec(
+        "UPDATE session_index SET first_line_seq = seq WHERE first_line IS NOT NULL OR observe_json IS NULL OR COALESCE(json_extract(observe_json, '$.origin'), '') = 'pane'",
+      );
+    }
     const fileCols = new Set((this.db.prepare('PRAGMA table_info(session_files)').all() as { name: string }[]).map((c) => c.name));
     if (!fileCols.has('outside')) this.db.exec('ALTER TABLE session_files ADD COLUMN outside INTEGER NOT NULL DEFAULT 0');
     // The listing's order (`page`), without a scan and sort of the whole table.
@@ -764,10 +777,10 @@ export class SessionIndex {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
       // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq), first_line_seq = CASE WHEN session_index.first_line IS NULL THEN MAX(COALESCE(session_index.first_line_seq, 0), excluded.seq) ELSE NULL END',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -787,6 +800,13 @@ export class SessionIndex {
       countsExted: this.db.prepare('UPDATE session_index SET counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), ?1) WHERE session_key = ?2'),
       filesSeq: this.db.prepare('UPDATE session_index SET files_seq = MAX(COALESCE(files_seq, 0), ?1) WHERE session_key = ?2'),
       filesOutsideSeq: this.db.prepare('UPDATE session_index SET files_outside_seq = MAX(COALESCE(files_outside_seq, 0), ?1) WHERE session_key = ?2'),
+      firstLineSeq: this.db.prepare('UPDATE session_index SET first_line_seq = MAX(COALESCE(first_line_seq, 0), ?1) WHERE session_key = ?2'),
+      observedKeys: this.db.prepare(
+        "SELECT session_key FROM session_index WHERE observe_json IS NOT NULL AND COALESCE(json_extract(observe_json, '$.origin'), '') != 'pane'",
+      ),
+      paneKeys: this.db.prepare(
+        "SELECT session_key FROM session_index WHERE (pane_json IS NOT NULL OR json_extract(observe_json, '$.origin') = 'pane') AND archived_at IS NULL",
+      ),
       upsertFileChange: this.db.prepare(
         `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id, outside)
          VALUES (?1, ?2, 1, MIN(9007199254740991, MAX(0, ?3)), MIN(9007199254740991, MAX(0, ?4)), 0, ?5, ?6, ?7)
@@ -885,7 +905,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; files_outside_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; files_outside_seq: number | null; first_line_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -978,18 +998,24 @@ export class SessionIndex {
               }
               this.q.filesOutsideSeq.run(row.seq, key);
             }
-            if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
-            // Backfill `first_line` for observed rows folded before `user_message` items populated it.
-            if (observedRow && this.raw(key)?.first_line == null) {
-              for (const e of this.src.read(key, 0)) {
+            // Backfill `first_line` for observed rows folded before `user_message` items populated it,
+            // bounded by `first_line_seq` and run before tail catch-up so `(row.seq, head]` is never read twice.
+            const firstLineTo = row.first_line_seq ?? 0;
+            if (observedRow && row.first_line == null && firstLineTo < row.seq) {
+              let foundLine: string | undefined;
+              for (const e of this.src.read(key, firstLineTo)) {
+                if (e.seq > row.seq) break;
                 if (e.durability === 'ephemeral') continue;
                 const line = promptFirstLine(e);
                 if (line !== undefined) {
-                  this.update(key, { first_line: line });
+                  foundLine = line;
+                  this.update(key, { first_line: line, first_line_seq: null });
                   break;
                 }
               }
+              if (foundLine === undefined) this.q.firstLineSeq.run(row.seq, key);
             }
+            if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
           }
         } else this.buildRow(key);
         this.db.exec('RELEASE session_index_row');
@@ -1289,7 +1315,7 @@ export class SessionIndex {
       const line = promptFirstLine(e);
       if (line !== undefined) {
         const r = this.raw(key);
-        if (r?.first_line === null || r?.first_line === undefined) this.update(key, { first_line: line });
+        if (r?.first_line === null || r?.first_line === undefined) this.update(key, { first_line: line, first_line_seq: null });
       }
     }
   }
@@ -1862,6 +1888,16 @@ export class SessionIndex {
   archivedAt(key: string): number | undefined {
     const v = (this.q.archivedAt.get(key) as { archived_at: number | null } | undefined)?.archived_at;
     return typeof v === 'number' ? v : undefined;
+  }
+
+  /** Session keys of hand-opened observed terminal sessions (excluding pane-hosted sessions). */
+  observedKeys(): string[] {
+    return (this.q.observedKeys.all() as { session_key: string }[]).map((r) => r.session_key);
+  }
+
+  /** Non-archived session keys that ran in a pane (`pane_json` or `observe.origin === 'pane'`). */
+  paneKeys(): string[] {
+    return (this.q.paneKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
   get(key: string): IndexRow | undefined {

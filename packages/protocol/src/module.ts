@@ -9,7 +9,7 @@ import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
-import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
+import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope, TimerChangeEvent } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
 import type { IdentifyArgs, Identity, Policy, TurnContext, TurnDraft } from './policy.js';
 import type {
@@ -27,6 +27,7 @@ import type {
 import type { ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
+import type { HostSlotsStatus } from './slots.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
 import type { NoticesReadResult, Wait, WaitAddRequest, WaitNotice } from './wait.js';
@@ -891,6 +892,18 @@ export interface KernelTimers {
   pause(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; schedule: ScheduleView }>;
   resume(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; schedule: ScheduleView }>;
   cancelAs(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; scheduleId: string; removed: boolean }>;
+  /** Subscribe to post-commit timer and schedule lifecycle changes (owner-only, enforces ID-10 + `origin.kind === 'human'`). */
+  onChange?(origin: Origin, fn: (ev: TimerChangeEvent) => void): () => void;
+}
+
+/**
+ * Read-only view of two-slot keeper status (`KernelContext.slots`, feature `host.slots`, TS-10).
+ * Always exposed on `KernelContext` so modules can subscribe before the first `slots.sync` arrives;
+ * `status()` returns `undefined` outside a keeper or before the first sync.
+ */
+export interface KernelSlots {
+  status(): HostSlotsStatus | undefined;
+  onChange(fn: (status: HostSlotsStatus) => void): () => void;
 }
 
 /**
@@ -1252,6 +1265,11 @@ export interface KernelContext {
    * Exposed to modules declaring `needs: ['kernel:timers']`.
    */
   readonly timers?: KernelTimers;
+  /**
+   * Read-only two-slot keeper status and change notifications (feature `host.slots`, TS-10).
+   * Always exposed on `KernelContext` so modules can subscribe before the first `slots.sync` arrives.
+   */
+  readonly slots?: KernelSlots;
   /**
    * The live (realtime voice) mechanism of a session's harness (decision 11): its protocol, events
    * and LN invariants are the kernel's; the module only asks. Errors the model should read are named

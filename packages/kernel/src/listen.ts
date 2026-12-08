@@ -33,6 +33,7 @@ import {
   waitNoticeLine,
   type Hub,
   type ListenLimits,
+  type ListenTimerChange,
   type PushDeliveryOutcome,
   type TimerDeliveryOutcome,
   type WaitDelivery,
@@ -122,6 +123,8 @@ export interface KernelListenDeps {
    * agent self-turn schedules for `target` and return how many extra schedules were paused.
    */
   onSelfWakeLimit?(target: string, count: number, pausedTimers: number, trippedAt: number): number;
+  /** Called strictly post-commit whenever a durable follow-up timer transitions state (`timers.wake`). */
+  onTimerChange?(ev: ListenTimerChange): void;
   /** Feature `dispatches` (EX-9): called when a new `session.ask` request is enqueued. */
   onAskDispatched?(info: {
     requestId: string;
@@ -166,6 +169,7 @@ export class KernelListen {
       ...(d.deliverTimerInput ? { onDeliverTimer: (item, timer, markDelivered) => this.handleDeliverTimer(item, timer, markDelivered) } : {}),
       onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
       onSelfWakeLimit: (target, count, pausedCount, trippedAt) => this.handleSelfWakeLimit(target, count, pausedCount, trippedAt),
+      ...(d.onTimerChange ? { onTimerChange: (ev) => d.onTimerChange!(ev) } : {}),
       onListenerEnded: (listener) => this.handleListenerEnded(listener),
       onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),
     });
@@ -189,9 +193,11 @@ export class KernelListen {
     return this.manager.idle();
   }
 
-  /** Mark listeners on `target` dead (e.g. session ended/closed) and stop their backing waits. */
+  /** Mark listeners on `target` dead (e.g. session ended/closed), stop their backing waits, and notify the owner for any dropped pending timers (`WN-9`). */
   markTargetDead(target: string): Listener[] {
-    return this.manager.markTargetDead(target);
+    return this.manager.markTargetDead(target, (timer) => {
+      this.emitUndeliverableNotice(timer, 'session_ended');
+    });
   }
 
   /** Reset consecutive self-wake streak for `target` (e.g. human input, external event, or owner resume). */

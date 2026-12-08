@@ -1707,7 +1707,7 @@ export class FeedDeliverer {
                OR event_id LIKE 'agent_answered:%'
              )
              AND at >= ?
-           ORDER BY seq ASC`,
+           ORDER BY +seq ASC`,
         )
         .all(cutoff) as typeof rows;
     } catch {
@@ -1782,6 +1782,32 @@ export class FeedDeliverer {
     const cached = this.resolvedOutcomes.get(this.outcomeKey(sessionKey, requestId, turnId));
     if (cached) return cached;
     try {
+      if (this.d.hub.log.lookupRequest) {
+        const rec = this.d.hub.log.lookupRequest({
+          sessionKey,
+          requestId,
+          ...(legacyUnscoped && turnId === undefined ? {} : { turnKey: turnId ?? '' }),
+        });
+        if (rec && rec.resolvedSeq !== null && rec.by !== null) {
+          const { summary, closedWhere, withdrawn, header } = outcomeSummary(
+            rec.decision,
+            rec.by,
+            isSecret || rec.decision === null,
+            rec.reason ?? undefined,
+          );
+          return {
+            summary,
+            ...(closedWhere ? { closedWhere } : {}),
+            closedAt: rec.resolvedTs ?? this.now(),
+            isSecret: isSecret || rec.decision === null,
+            ...(withdrawn ? { withdrawn: true } : {}),
+            ...(header ? { header } : {}),
+            ...(rec.reason !== null ? { settledReason: rec.reason } : {}),
+            answeredBy: rec.by,
+          };
+        }
+        return { summary: 'Withdrawn', withdrawn: true, closedAt: this.now(), isSecret };
+      }
       const events = this.d.hub.log.read(sessionKey, 0);
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;

@@ -17,7 +17,7 @@ import {
   type SteerResult,
   type Decision,
 } from '@agents-io/protocol';
-import { filterExecutorEvent, LogTurns, turnReqKey } from './filter.js';
+import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
@@ -189,7 +189,13 @@ export class RemoteHarness implements HarnessAdapter {
   /** The host of the daemon's log database. */
   get host(): ExecutorHost {
     if (!this.o.kernel) throw new RemoteError('unavailable', `harness instance ${this.id}: a remote harness needs the host's records (it is built by the daemon)`);
-    return ExecutorHost.of(this.o.kernel.db, { events: (k, from) => this.o.kernel!.events(k, from), log: this.o.log });
+    const k = this.o.kernel;
+    return ExecutorHost.of(k.db, {
+      events: (key, from) => k.events(key, from),
+      ...(k.head ? { head: (key) => k.head!(key) } : {}),
+      ...(k.turnView ? { turnView: (key) => k.turnView!(key) } : {}),
+      log: this.o.log,
+    });
   }
 
   /**
@@ -336,7 +342,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   started: HarnessSession['started'];
   private readonly route: Route;
   private readonly initialEsid: string | undefined;
-  private readonly turns: LogTurns;
+  private readonly turns: TurnView;
   private readonly fenced = new Set<string>();
   private waiter: (() => void) | undefined;
   private ended = false;
@@ -362,7 +368,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   ) {
     this.route = host.attach(bid, this);
     this.initialEsid = this.route.esid;
-    this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
+    this.turns = kernel.turnView?.(sessionKey) ?? host.turnViewFor(sessionKey) ?? new LogTurns((k, from) => kernel.events(k, from), sessionKey);
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
   }
 
@@ -408,7 +414,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   private respondCid(requestId: string, turnId?: string, esid?: string): string {
     if (this.observe || this.pane) return execCid.respond(requestId);
     const meta = this.requestMeta.get(requestId);
-    const openReq = this.turns.refresh().openRequests().find((r) => r.requestId === requestId);
+    const openReq = (refreshTurnView(this.turns).openRequests?.() ?? []).find((r) => r.requestId === requestId);
     const openTurnId = turnId ?? meta?.turnId ?? openReq?.turnId;
     const scope =
       openTurnId ??
@@ -512,9 +518,9 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if ('own' in item) {
         const t = item.own.body.t === 'turn.completed' ? item.own.body.turnId : undefined;
         // The proxy's own ending of a turn the log already settled (the executor's replay got there first).
-        if (t !== undefined && this.turns.refresh().settled(t) !== undefined) continue;
+        if (t !== undefined && refreshTurnView(this.turns).settled(t) !== undefined) continue;
         // The proxy's own withdrawal of a request the log already resolved in that turn (RQ-1).
-        if (item.own.body.t === 'request.resolved' && this.turns.refresh().resolvedRequest(item.own.body.requestId, item.own.turnId) !== undefined) continue;
+        if (item.own.body.t === 'request.resolved' && refreshTurnView(this.turns).resolvedRequest?.(item.own.body.requestId, item.own.turnId) !== undefined) continue;
         if (t !== undefined) this.host.turnDone(this.bid, t);
         yield item.own;
         continue;
@@ -530,7 +536,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       const out = filterExecutorEvent(ev, jid, {
         machineId: this.machine.machine_id,
         machineName: this.machine.name,
-        turns: this.turns.refresh(),
+        turns: refreshTurnView(this.turns),
         dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
         fenced: this.fenced,
         resolvedEsid: (turnId, requestId) => this.resolvedEsids.get(turnReqKey(turnId, requestId)) ?? this.initialEsid,
@@ -541,7 +547,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
       if (!this.observe && !this.pane && out.event?.body.t === 'request.opened') {
-        const reqTurnId = out.event.turnId ?? this.turns.activeTurn();
+        const reqTurnId = out.event.turnId ?? this.turns.activeTurn?.();
         this.requestMeta.set(out.event.body.requestId, { esid: ev.esid, ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}), evX: ev.x });
         this.resolvedEsids.set(turnReqKey(reqTurnId, out.event.body.requestId), ev.esid);
         if (this.requestMeta.size > 1024) {
@@ -555,7 +561,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       } else if (out.event?.body.t === 'request.resolved') {
         this.requestMeta.delete(out.event.body.requestId);
       }
-      const evTurnId = ev.e.turnId ?? this.turns.activeTurn();
+      const evTurnId = ev.e.turnId ?? this.turns.activeTurn?.();
       if (fx.resendRespond !== undefined && !this.observe && !this.pane && this.supportsRespond()) {
         const cid = this.respondCid(fx.resendRespond.requestId, evTurnId, ev.esid);
         if (!this.host.hasCommand(this.bid, cid)) {
@@ -586,13 +592,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
         // Re-offered `request.opened` for a request already open in the log: Lane confirms
         // the hydrated entry without appending a duplicate log row carrying `ev.x`, so mark
         // `ev.x` via `droppedX` after yield to advance `appliedX` and `ack` cleanly.
-        const refreshedTurns = out.event.body.t === 'request.opened' ? this.turns.refresh() : undefined;
-        const openedTurnId = out.event.turnId ?? refreshedTurns?.activeTurn();
+        const refreshedTurns = out.event.body.t === 'request.opened' ? refreshTurnView(this.turns) : undefined;
+        const openedTurnId = out.event.turnId ?? refreshedTurns?.activeTurn?.();
         const reofferedOpen =
           refreshedTurns !== undefined &&
-          refreshedTurns
-            .openRequests()
-            .some((req) => req.requestId === (out.event!.body as { requestId: string }).requestId && req.turnId === openedTurnId);
+          (refreshedTurns.openRequests?.() ?? []).some(
+            (req) => req.requestId === (out.event!.body as { requestId: string }).requestId && req.turnId === openedTurnId,
+          );
         yield out.event;
         if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);

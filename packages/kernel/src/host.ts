@@ -29,6 +29,8 @@ import {
   type RenderedMessage,
   type ReplyRoute,
   type SlotsChanged,
+  type TimerChangeEvent,
+  type TimersChanged,
   type TurnContext,
 } from '@agents-io/protocol';
 import { RouterError, type CalloutAnswer, type FrontAnswer, type FrontRequest, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
@@ -191,7 +193,7 @@ export const isHostOrigin = (o: Origin) => o.kind === 'system' && o.adapter === 
 const TAKEOVER_FLAP_MS = 60_000;
 
 export class HostService implements HostFrames {
-  private host: { peer: Peer; name: string; consumer?: string; hooks: Set<CalloutHook>; push?: PushSubscription; attention?: true; slots?: true } | undefined;
+  private host: { peer: Peer; name: string; consumer?: string; hooks: Set<CalloutHook>; push?: PushSubscription; attention?: true; slots?: true; timers?: true } | undefined;
   private scopeCache: { raw: string; scope: StoredScope } | undefined;
   /** When the last host takeover happened (repeated ones within TAKEOVER_FLAP_MS are logged as errors). */
   private lastTakeover: number | undefined;
@@ -775,6 +777,7 @@ export class HostService implements HostFrames {
         ...(f.consumer !== undefined ? { consumer: f.consumer } : {}),
         ...(optIn.has('attention') ? { attention: true as const } : {}),
         ...(optIn.has('slots') ? { slots: true as const } : {}),
+        ...(optIn.has('timers') ? { timers: true as const } : {}),
       };
       this.d.records.setFlag(OUTBOUND_FLAG, hooks.has('outbound') ? name : undefined);
       this.d.records.setFlag(CONTENT_FLAG, hooks.has('outbound') && hooks.has('outbound.content') ? name : undefined);
@@ -821,6 +824,22 @@ export class HostService implements HostFrames {
     const h = this.host;
     if (!h?.slots || h.peer.signal.aborted) return;
     h.peer.send({ v: PROTOCOL_VERSION, type: 'slots.changed', status } satisfies SlotsChanged);
+  }
+
+  /**
+   * Durable follow-up timer or schedule changed (feature `timers.wake`): a `timers.changed` frame
+   * to the host-role connection when its hello asked `optIn: ["timers"]`. Never sent to backend
+   * keys, read-only observers, or non-host connections (PB-1, PB-7). No answer; nothing kept while
+   * no host listens.
+   */
+  timersChanged(ev: TimerChangeEvent): void {
+    const h = this.host;
+    if (!h?.timers || h.peer.signal.aborted) return;
+    const frame: TimersChanged =
+      ev.kind === 'timer'
+        ? { v: PROTOCOL_VERSION, type: 'timers.changed', ...ev }
+        : { v: PROTOCOL_VERSION, type: 'timers.changed', ...ev };
+    h.peer.send(frame);
   }
 
   /** Push-consume: one `inbound` at a time; the cursor moves when the host answers `{ accepted: true }`. */
@@ -1200,7 +1219,7 @@ const CONTENT_FLAG = 'host.outbound.content';
 const ITEM_TOOL_FLAG = 'host.item.tool';
 
 /** `host.hello.optIn` names a host may ask for. */
-const OPT_INS = ['item.tool', 'attention', 'slots'] as const;
+const OPT_INS = ['item.tool', 'attention', 'slots', 'timers'] as const;
 
 /** The stored scope of an `outbound.scoped` host. */
 export interface StoredScope {

@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import type { HostSlotsStatus, SlotsChanged } from '@agents-io/protocol';
-import { readSchemaMeta } from '@agents-io/session';
+import { MIN_READER_VERSION, SCHEMA_VERSION, readSchemaMeta } from '@agents-io/session';
 
 /*
  * Multi-process E2E verification suite for two-slot host updates (docs/design/two-slot/README.md §6.4;
@@ -1649,8 +1649,8 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     expect(vJson.exitCode).toBe(0);
     expect(parseJsonStdout(vJson)).toMatchObject({
       version: '0.1.0',
-      schemaVersion: 1,
-      minReaderVersion: 1,
+      schemaVersion: SCHEMA_VERSION,
+      minReaderVersion: MIN_READER_VERSION,
       keeperProtocol: 1,
     });
 

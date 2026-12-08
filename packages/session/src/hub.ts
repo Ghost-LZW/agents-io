@@ -280,6 +280,16 @@ export class Hub {
    */
   rebuildIndex(): void {
     this.openReqSessions.clear();
+    if (this.log.activeSessions) {
+      for (const { sessionKey, snapshot: snap } of this.log.activeSessions()) {
+        if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
+        for (const req of snap.pendingRequests) {
+          this.setWhere(`req:${req.requestId}`, sessionKey);
+          this.addOpenReq(req.requestId, sessionKey);
+        }
+      }
+      return;
+    }
     for (const sessionKey of this.log.sessions()) {
       const snap = this.log.snapshot(sessionKey);
       if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
@@ -306,6 +316,15 @@ export class Hub {
       if (hit !== undefined) return hit;
       // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
       if (this.frame) return undefined;
+      if (this.log.activeSessions) {
+        for (const { sessionKey, snapshot: snap } of this.log.activeSessions()) {
+          if (snap.turn?.turnId === ref.turnId) {
+            this.setWhere(k, sessionKey);
+            return sessionKey;
+          }
+        }
+        return undefined;
+      }
       for (const sessionKey of this.log.sessions()) {
         const snap = this.log.snapshot(sessionKey);
         if (snap.turn?.turnId === ref.turnId) {
@@ -320,6 +339,29 @@ export class Hub {
     if (open && open.size === 1) return open.values().next().value;
     // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
     if (!this.frame) {
+      if (this.log.locateRequestSessions) {
+        const openMatches = this.log.locateRequestSessions(ref.requestId, { openOnly: true });
+        if (openMatches.length > 1) {
+          // Do not cache a truncated LIMIT 2 query into `openReqSessions`: when 3+ sessions hold
+          // the same bare requestId open, resolving one cached session would shrink the set to 1
+          // and misroute subsequent lookups instead of returning `undefined`.
+          return undefined;
+        }
+        if (openMatches.length === 1) {
+          this.addOpenReq(ref.requestId, openMatches[0]!);
+          this.setWhere(`req:${ref.requestId}`, openMatches[0]!);
+          return openMatches[0]!;
+        }
+        const cached = this.where.get(`req:${ref.requestId}`);
+        if (cached !== undefined) return cached;
+        // Historical lookup across distinct sessions (LIMIT 2; never compares per-session seq cross-session).
+        const histMatches = this.log.locateRequestSessions(ref.requestId);
+        if (histMatches.length === 1) {
+          this.setWhere(`req:${ref.requestId}`, histMatches[0]!);
+          return histMatches[0]!;
+        }
+        return undefined;
+      }
       const matches: string[] = [];
       for (const sessionKey of this.log.sessions()) {
         const snap = this.log.snapshot(sessionKey);
