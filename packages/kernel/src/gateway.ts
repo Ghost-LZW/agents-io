@@ -2408,6 +2408,13 @@ export class Gateway {
       events: (key, fromSeq) => gw().hub.log.read(key, fromSeq),
       head: (key) => gw().hub.log.head(key),
       hasChecked: (key) => gw().hub.log.hasChecked?.(key) ?? true,
+      readBefore: (key, beforeSeq, limit) => {
+        const log = gw().hub.log;
+        if (log.readBefore) return log.readBefore(key, beforeSeq, limit);
+        const all = log.read(key, 0).filter((e) => e.seq < beforeSeq);
+        if (all.length <= limit) return { events: all, more: false };
+        return { events: all.slice(all.length - limit), more: true };
+      },
       subscribe: (key, fromSeq) => moduleSubscription(gw().hub.subscribe({ sessionKey: key, tier: 'full', ...(fromSeq !== undefined ? { fromSeq } : {}) })),
       historyExternal: (key, o) => gw().sessionHistoryExternal(key, o),
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),
@@ -7424,9 +7431,14 @@ ${a.summary}` }],
    * that kind (the session's own when the kind is the same), so a later preset or name never moves
    * the session to another machine (PL-3). Undefined: the agent's plan (with a preset over it) as before.
    */
-  private chosenRun(sessionKey: string, o: RunOverride, set: ReturnType<Gateway['overridePreset']>): { run: Omit<RunSpec, 'profile'>; kind: string } | undefined {
+  private chosenRun(
+    sessionKey: string,
+    o: RunOverride,
+    set: ReturnType<Gateway['overridePreset']>,
+    prePlace?: { value: PlaceRecord | undefined },
+  ): { run: Omit<RunSpec, 'profile'>; kind: string } | undefined {
     const c = this.o.config;
-    const place = this.placeRecord(sessionKey);
+    const place = prePlace ? prePlace.value : this.placeRecord(sessionKey);
     const named = namedInstance(o);
     // Feature `models`: a catalog name runs on an instance (another machine: a target) of the kind its resolver listed it for.
     const catalog = o.named?.source === 'catalog' ? o.named : undefined;
@@ -7657,7 +7669,11 @@ ${a.summary}` }],
    * also while it is unavailable for now), and the run with what is set for the session over the agent's. `preset` is the one set here,
    * else the agent's; `stalePreset` one set here that is no longer given (not configured, or no module provides presets now).
    */
-  private sessionRun(key: string, o: RunOverride = this.runOverride(key)): KernelSessionRun {
+  private sessionRun(
+    key: string,
+    o: RunOverride = this.runOverride(key),
+    pre?: { boundHarness?: string; row?: IndexRow | undefined; hasRow?: boolean; place?: { value: PlaceRecord | undefined } },
+  ): KernelSessionRun {
     const c = this.o.config;
     const agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
     const provided = this.moduleAgents.get(agent.name);
@@ -7676,7 +7692,7 @@ ${a.summary}` }],
     const set = this.overridePreset(o);
     const inst = set?.inst ?? c.harnesses[agent.harness] ?? c.harnesses[c.defaultHarness]!;
     // Feature `session.create.place`: where it was created, an `instance:` name.
-    const chosen = this.chosenRun(key, o, set);
+    const chosen = this.chosenRun(key, o, set, pre?.place);
     const base = chosen?.run ?? agentRun(set?.preset ?? agent, inst);
     const harness = chosen?.run.harness ?? inst.name;
     const useAgentDefaults = !set && namedInstance(o) === undefined && o.named?.source !== 'catalog';
@@ -7694,8 +7710,8 @@ ${a.summary}` }],
     const launch = chosen?.kind === undefined ? remoteLaunchOf(inst) : undefined;
     const kind = chosen?.kind ?? (launch ? (this.machines().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
     const a = this.runDeclarations(harness);
-    const bound = this.hub.snapshot(key).harness || undefined;
-    const obs = !bound || bound === harness ? this.index.get(key)?.observe : undefined;
+    const bound = (pre?.boundHarness !== undefined ? pre.boundHarness : this.hub.snapshot(key).harness) || undefined;
+    const obs = !bound || bound === harness ? (pre?.hasRow ? pre.row : this.index.get(key))?.observe : undefined;
     const paneCaps = obs?.origin === 'pane' ? obs.paneCaps : undefined;
     const compact = paneCaps?.compact ?? a?.compact?.command;
     const plan = paneCaps?.plan !== undefined ? paneCaps.plan : a?.modes?.includes('plan') === true;
@@ -13313,9 +13329,11 @@ ${a.summary}` }],
   private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined): Placement {
     // A task run's session: what it was bound to (its agent and overrides are the run's, not what `sessionRun` would pick).
     const taskRun = sessionKey.startsWith('run:');
+    const placeBox = { value: this.placeRecord(sessionKey) };
+    const runOverride = taskRun ? undefined : this.runOverride(sessionKey);
     let run: KernelSessionRun | undefined;
     try {
-      run = taskRun ? undefined : this.sessionRun(sessionKey);
+      run = taskRun ? undefined : this.sessionRun(sessionKey, runOverride, { boundHarness, row, hasRow: true, place: placeBox });
     } catch {
       run = undefined;
     }
@@ -13331,7 +13349,7 @@ ${a.summary}` }],
     // because the executors module is down or its machine was un-enrolled. `local` only when nothing
     // names another: for a session agents-io's own lanes run that is a fact (PL-1), and for a module
     // agent's whose module is gone and that left no record it is PL-1's one known limit.
-    const named = place?.machine ?? this.placeRecord(sessionKey)?.machine ?? (instance !== undefined ? parsePlacedInstance(instance)?.machine : undefined) ?? row?.machine;
+    const named = place?.machine ?? placeBox.value?.machine ?? (instance !== undefined ? parsePlacedInstance(instance)?.machine : undefined) ?? row?.machine;
     const machine = named ?? LOCAL_MACHINE;
     // A fallback names it, so nothing of that machine can be read now: it is not this host's, and its state is unknown.
     const fallback = place === undefined && named !== undefined && named !== LOCAL_MACHINE;
@@ -13340,7 +13358,7 @@ ${a.summary}` }],
     let cwd: string | undefined;
     // A session created on another machine: the directory as that machine checked it (home shortened), else as sent.
     if (place) {
-      const rec = this.placeRecord(sessionKey);
+      const rec = placeBox.value;
       cwd = (rec && !inProcess(rec) ? rec.shown : undefined) ?? place.cwd ?? row?.cwd;
     }
     else {
@@ -13349,7 +13367,7 @@ ${a.summary}` }],
     }
     const kind = place ? place.kind : provided ? undefined : (run?.kind ?? (instance !== undefined ? this.o.config.harnesses[instance]?.kind : undefined));
     const state = fallback ? undefined : this.availableOf(sessionKey, run, !!provided);
-    const o = observed || taskRun ? undefined : this.runOverride(sessionKey);
+    const o = observed || taskRun ? undefined : runOverride;
     const set = o ? this.overridePreset(o) : undefined;
     const chosen = o ? runPlacement(o, set !== undefined, set?.preset.profile) : {};
     let nativeId = (observed ? row?.observeNative : undefined) ?? (instance !== undefined ? row?.natives[instance] : undefined);
@@ -13357,17 +13375,18 @@ ${a.summary}` }],
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
     // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
     // a session whose terminal UI `aio tui` holds now runs in a person's terminal.
-    const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && this.placeRecord(sessionKey)?.pane !== undefined));
+    const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
     const hosting: Placement['hosting'] = observed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
     // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
     // started is not shown (herdr may have given its id to another tab since).
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
-    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt });
+    const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machines() : undefined;
+    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt, machines: machinesList });
     let tabShown: Placement['tab'];
     if (running === true) {
       if (observed) {
-        const obsEntry = this.machines()
+        const obsEntry = (machinesList ?? this.machines())
           .find((x) => x.name === machine)
           ?.observed?.find((e) => e.sessionKey === sessionKey || (row?.observeNative !== undefined && e.nativeId === row.observeNative));
         // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
@@ -13415,7 +13434,7 @@ ${a.summary}` }],
    *    (§1.2: nothing of that machine can be read now);
    *  - an adopted terminal agent whose machine sends no `observed` list at all (no observe there).
    */
-  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined; endedAt?: number }): boolean | undefined {
+  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined; endedAt?: number; machines?: PlacementMachine[] }): boolean | undefined {
     // Once an observed session has recorded `session_ended` (and not been re-bound since), it is known not running even if its machine is now away.
     if (o.observed && o.endedAt !== undefined) return false;
     if (o.fallback || o.state === 'away') return undefined;
@@ -13425,7 +13444,7 @@ ${a.summary}` }],
       // An adopted agent runs while its machine's latest `observed` list still has it, whatever its
       // `state` (an idle adopted terminal runs); the executor lists only live ones. Matched by the key
       // it was adopted under, else by the native id its binding carries.
-      const m = this.machines().find((x) => x.name === o.machine);
+      const m = (o.machines ?? this.machines()).find((x) => x.name === o.machine);
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
       return m.observed.some((e) => e.sessionKey === sessionKey || (o.observeNative !== undefined && e.nativeId === o.observeNative));
     }

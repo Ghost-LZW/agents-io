@@ -512,8 +512,10 @@ class Sub implements Subscription {
     if (this.closed) return false;
     const o = this.o;
     const log = this.log;
+    const head = log.head(o.sessionKey);
     // Ahead of the head is not "nothing missed": the log this cursor came from is not this one.
-    if (o.fromSeq === undefined || o.fromSeq < log.floor(o.sessionKey) || o.fromSeq > log.head(o.sessionKey)) {
+    // When `fromSeq === head`, `fromSeq < floor` is impossible (`floor <= head`) so avoid a `floor` lookup.
+    if (o.fromSeq === undefined || o.fromSeq > head || (o.fromSeq < head && o.fromSeq < log.floor(o.sessionKey))) {
       const snap = log.snapshot(o.sessionKey);
       this.queue.push(snapshotEvent(projectSnapshot(snap, this.o.tier)));
       this.cursor = snap.seq;
@@ -558,6 +560,11 @@ class Sub implements Subscription {
 
   private catchUp(): void {
     const key = this.o.sessionKey;
+    const head = this.log.head(key);
+    if (this.cursor >= head) {
+      this.lagging = false;
+      return;
+    }
     if (this.cursor < this.log.floor(key)) {
       const snap = this.log.snapshot(key);
       this.queue.push(snapshotEvent(projectSnapshot(snap, this.o.tier)));

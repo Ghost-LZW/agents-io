@@ -1175,6 +1175,8 @@ export interface KernelBackend {
   head(sessionKey: string): number;
   /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). */
   hasChecked?(sessionKey: string): boolean;
+  /** Optional bounded backward log read (`SessionLog.readBefore`) for O(tail) replay on unchecked sessions. */
+  readBefore?(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean };
   /** The hub's subscription at tier `full` (`KernelContext.subscribe`). */
   subscribe(sessionKey: string, fromSeq: number | undefined): KernelSubscription;
   /** Backward durable event paging through the U20 external gate (`KernelContext.historyExternal`). */
@@ -1416,15 +1418,20 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       const key = text(sessionKey, 'subscribeExternal: sessionKey');
       const fromSeq = o?.fromSeq ?? 0;
       if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw new Error(`module ${id}: subscribeExternal: fromSeq must be a seq (an integer, 0 or more)`);
+      const tail = o?.tail;
+      if (tail !== undefined && (typeof tail !== 'number' || !Number.isInteger(tail) || tail < 1)) {
+        throw new Error(`module ${id}: subscribeExternal: tail must be a positive integer`);
+      }
       const k = live();
       const source: ExternalSource = {
         events: (s, from) => k.events(s, from ?? 0),
         head: (s) => k.head(s),
         ...(k.hasChecked ? { hasChecked: (s) => k.hasChecked!(s) } : {}),
+        ...(k.readBefore ? { readBefore: (s, beforeSeq, limit) => k.readBefore!(s, beforeSeq, limit) } : {}),
         subscribe: (s, a) => k.subscribe(s, a?.fromSeq),
       };
       // The log is read and the subscription opened with nothing in between: every event after `fromSeq`, once.
-      const r = replayWithFold(source, key, fromSeq);
+      const r = replayWithFold(source, key, fromSeq, tail);
       const view = new ExternalView(source, key, {
         fromSeq: r.head,
         waiting: r.waiting,
@@ -1433,6 +1440,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       return {
         head: r.head,
         replayed: r.shown,
+        ...(r.truncated ? { truncated: true } : {}),
         get dropped() {
           return view.dropped;
         },

@@ -24,6 +24,8 @@ export type ExternalSource = Pick<KernelContext, 'events' | 'subscribe'> & {
   head?(sessionKey: string): number;
   /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). When `false`, no durable event in the log so far is checked. */
   hasChecked?(sessionKey: string): boolean;
+  /** Optional bounded backward log read (`SessionLog.readBefore`) for O(tail) replay on unchecked sessions. */
+  readBefore?(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean };
 };
 
 /** Pre-folded withholding state produced by `replayWithFold` so `ExternalView` never scans a checked session twice. */
@@ -85,21 +87,73 @@ function replayEvents(all: readonly SessionEvent[], fromSeq: number): { shown: S
  * Like `replay`, and when a checked session had to be folded from seq 0 also returns `preFold` so
  * an immediately following `ExternalView` reuses it instead of scanning the log a second time.
  *
- * When `k` provides O(1) `head` and `hasChecked` and the session has no U20 exit-check markers,
- * reads only events with `seq > fromSeq` (O(window) instead of O(session length)).
+ * When `k` provides O(1) `head` and `hasChecked` and the session has no U20 exit-check markers:
+ * - If `fromSeq >= head`, returns immediately with 0 log reads.
+ * - If `tail` is given and `head - fromSeq > tail` and `k.readBefore` is available, pages backward
+ *   from `head + 1` in bounded chunks instead of scanning from `fromSeq` (O(tail) independent of
+ *   session length), setting `truncated: true` iff earlier eligible events in `(fromSeq, head]`
+ *   were omitted.
+ * - Otherwise reads only `k.events(sessionKey, fromSeq)` (O(window)).
  */
 export function replayWithFold(
   k: ExternalSource,
   sessionKey: string,
   fromSeq: number,
-): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number; preFold?: ExternalPreFold } {
+  tail?: number,
+): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number; preFold?: ExternalPreFold; truncated?: boolean } {
   if (typeof k.head === 'function' && !sourceHasChecked(k, sessionKey)) {
-    const tail = k.events(sessionKey, fromSeq);
-    const head = tail.at(-1)?.seq ?? k.head(sessionKey);
-    const shown = tail.filter((e) => passes(e, 'full'));
-    return { shown, waiting: [], head };
+    const head = k.head(sessionKey);
+    if (fromSeq >= head) {
+      return { shown: [], waiting: [], head, ...(tail !== undefined ? { truncated: false } : {}) };
+    }
+    if (tail !== undefined && typeof k.readBefore === 'function' && head - fromSeq > tail) {
+      const chunkSize = Math.min(Math.max(tail + 64, 128), 2048);
+      let cursor = head + 1;
+      const chunks: SessionEvent[][] = [];
+      let totalKept = 0;
+      for (;;) {
+        const chunk = k.readBefore(sessionKey, cursor, chunkSize);
+        if (!chunk.events.length) break;
+        const kept: SessionEvent[] = [];
+        let hitFloor = false;
+        for (const e of chunk.events) {
+          if (e.seq <= fromSeq) {
+            hitFloor = true;
+            continue;
+          }
+          if (passes(e, 'full')) kept.push(e);
+        }
+        if (kept.length) {
+          chunks.push(kept);
+          totalKept += kept.length;
+        }
+        cursor = chunk.events[0]!.seq;
+        if (totalKept > tail || hitFloor || !chunk.more || cursor <= fromSeq + 1) break;
+      }
+      chunks.reverse();
+      const collected = chunks.length === 1 ? chunks[0]! : chunks.flat();
+      if (collected.length <= tail) {
+        return { shown: collected, waiting: [], head, truncated: false };
+      }
+      return { shown: collected.slice(collected.length - tail), waiting: [], head, truncated: true };
+    }
+    const range = k.events(sessionKey, fromSeq);
+    const actualHead = range.at(-1)?.seq ?? head;
+    const shown = range.filter((e) => passes(e, 'full'));
+    if (tail !== undefined) {
+      if (shown.length > tail) return { shown: shown.slice(shown.length - tail), waiting: [], head: actualHead, truncated: true };
+      return { shown, waiting: [], head: actualHead, truncated: false };
+    }
+    return { shown, waiting: [], head: actualHead };
   }
-  return replayEventsWithFold(k.events(sessionKey, 0), fromSeq);
+  const full = replayEventsWithFold(k.events(sessionKey, 0), fromSeq);
+  if (tail !== undefined) {
+    if (full.shown.length > tail) {
+      return { shown: full.shown.slice(full.shown.length - tail), waiting: full.waiting, head: full.head, preFold: full.preFold, truncated: true };
+    }
+    return { ...full, truncated: false };
+  }
+  return full;
 }
 
 /**

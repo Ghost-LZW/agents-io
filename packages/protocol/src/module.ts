@@ -898,6 +898,8 @@ export interface KernelExternalSubscription extends KernelSubscription {
   readonly head: number;
   /** With `fromSeq`: the durable events after it that the reader may read now, in seq order (none withheld, held or `internal`). */
   readonly replayed: readonly SessionEvent[];
+  /** Present and `true` only when `tail` capped `replayed` (eligible durable events exist in `(fromSeq, head]` before `replayed[0]`). */
+  readonly truncated?: boolean;
 }
 
 /** Durable dispatch records view (`KernelContext.dispatches`, feature `dispatches`, EX-9). */
@@ -1052,12 +1054,15 @@ export interface KernelContext {
    * held for good never comes; a checked turn's text deltas are dropped (its final text says it all).
    * `replayed` holds the durable events after `fromSeq` (default 0: the whole log) the reader may
    * read now, and the iteration gives the ones still waiting once released, then what is logged
-   * after `head`, with nothing lost or given twice in between. The gate decides when an event may
+   * after `head`, with nothing lost or given twice in between. When `tail` (a positive integer) is
+   * set, `replayed` is capped to at most the last `tail` eligible events in `(fromSeq, head]` (using
+   * bounded backward reads on unchecked sessions instead of scanning from seq 0) and `truncated: true`
+   * is set when earlier eligible events were omitted. The gate decides when an event may
    * leave, never what of it: which audiences and which fields a reader gets is still the module's
    * to decide, and a `session.snapshot` the iteration may give (LN-10: the reader fell behind) is
    * the kernel's fold of the whole log, not gated, so never a reader's to see. Close it when done.
    */
-  subscribeExternal(sessionKey: string, o?: { fromSeq?: number }): KernelExternalSubscription;
+  subscribeExternal(sessionKey: string, o?: { fromSeq?: number; tail?: number }): KernelExternalSubscription;
   /**
    * Page backwards through a session's durable event log as someone outside the daemon may read it
    * (feature `session.history`, U20, INVARIANTS DL-7): durable events with `seq < before` (default:

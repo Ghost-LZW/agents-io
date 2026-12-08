@@ -121,6 +121,7 @@ function makeBackend(
   log: SqliteSessionLog | MemorySessionLog,
   hub: Hub,
   onRead?: (sessionKey: string, fromSeq: number, count: number) => void,
+  onReadBefore?: (sessionKey: string, beforeSeq: number, limit: number, count: number) => void,
 ): KernelBackend {
   return {
     ready: () => true,
@@ -129,6 +130,11 @@ function makeBackend(
       const evs = log.read(key, fromSeq);
       onRead?.(key, fromSeq, evs.length);
       return evs;
+    },
+    readBefore: (key, beforeSeq, limit) => {
+      const page = log.readBefore(key, beforeSeq, limit);
+      onReadBefore?.(key, beforeSeq, limit, page.events.length);
+      return page;
     },
     head: (key) => log.head(key),
     hasChecked: (key) => log.hasChecked(key),
@@ -356,5 +362,164 @@ describe('external subscription replay on large sessions (length-independent bou
     } finally {
       log.close();
     }
+  });
+
+  it('subscribeExternal with tail on fromSeq=0 bounds 10,000 vs 100,000 SQLite events to O(tail) reads and length-independent latency #DL-7 #LN-10', () => {
+    const key = 'observe:large/tail';
+    const tail = 500;
+
+    const measure = (totalEvents: number) => {
+      const dbPath = join(tmpDir(), `log-tail-${totalEvents}.sqlite`);
+      seedLargeSqliteSession(dbPath, key, totalEvents, { includeInternalEvery: 20 });
+
+      const log = new SqliteSessionLog({ path: dbPath });
+      try {
+        const hub = new Hub(log);
+        const head = log.head(key);
+        expect(head).toBe(totalEvents);
+
+        let forwardReads = 0;
+        let backwardReads = 0;
+        let backwardRows = 0;
+        // Also spy on log.read directly to confirm Hub.subscribe catchUp makes 0 reads at head.
+        const origLogRead = log.read.bind(log);
+        let rawLogReads = 0;
+        log.read = ((...args: Parameters<typeof log.read>) => {
+          rawLogReads++;
+          return origLogRead(...args);
+        }) as typeof log.read;
+
+        const ctx = kernelContext(
+          'probe',
+          makeBackend(
+            log,
+            hub,
+            () => {
+              forwardReads++;
+            },
+            (_k, _before, _limit, count) => {
+              backwardReads++;
+              backwardRows += count;
+            },
+          ),
+        );
+
+        const times: number[] = [];
+        let firstReplayed: readonly SessionEvent[] = [];
+        let firstHead = 0;
+        let firstTruncated: boolean | undefined;
+        for (let i = 0; i < 5; i++) {
+          forwardReads = 0;
+          backwardReads = 0;
+          backwardRows = 0;
+          rawLogReads = 0;
+          const t0 = performance.now();
+          const sub = ctx.subscribeExternal(key, { fromSeq: 0, tail });
+          const elapsed = performance.now() - t0;
+          if (i === 0) {
+            firstReplayed = sub.replayed;
+            firstHead = sub.head;
+            firstTruncated = sub.truncated;
+          }
+          expect(forwardReads).toBe(0);
+          expect(rawLogReads).toBe(0);
+          expect(backwardReads).toBe(1);
+          expect(backwardRows).toBeLessThanOrEqual(tail + 100);
+          expect(sub.truncated).toBe(true);
+          sub.close();
+          times.push(elapsed);
+        }
+
+        // Bit-for-bit parity with full-scan tail.
+        const all = origLogRead(key, 0);
+        const expected = all.filter((e) => passes(e, 'full')).slice(-tail);
+        expect(firstHead).toBe(head);
+        expect(firstTruncated).toBe(true);
+        expect(firstReplayed).toEqual(expected);
+
+        // Subscribing at head with or without tail performs 0 log reads (including Sub.catchUp).
+        forwardReads = 0;
+        backwardReads = 0;
+        rawLogReads = 0;
+        const atHead = ctx.subscribeExternal(key, { fromSeq: head, tail });
+        expect(atHead.replayed).toEqual([]);
+        expect(atHead.head).toBe(head);
+        expect(atHead.truncated).toBeUndefined();
+        expect(forwardReads).toBe(0);
+        expect(backwardReads).toBe(0);
+        expect(rawLogReads).toBe(0);
+        atHead.close();
+
+        return { medianMs: median(times), coldMs: times[0]! };
+      } finally {
+        log.close();
+      }
+    };
+
+    const m10k = measure(10_000);
+    const m100k = measure(100_000);
+
+    expect(m10k.medianMs).toBeLessThan(100);
+    expect(m100k.medianMs).toBeLessThan(100);
+    expect(m100k.coldMs).toBeLessThan(150);
+    expect(m100k.medianMs / Math.max(m10k.medianMs, 10)).toBeLessThan(2.5);
+  }, 30_000);
+
+  it('subscribeExternal with tail validates arguments, omits truncated when nothing was cut, and preserves checked waiting release #DL-7', async () => {
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const key = 's:tail-edge';
+    const route = { channel: 'fake', account: 'default', conversationId: 'g1' };
+    const add = (turnId: string, body: SessionEvent['body'], extra: Partial<EventDraft> = {}) =>
+      hub.append(key, {
+        ts: 0,
+        level: 'primary',
+        audience: body.t.startsWith('text.') ? 'answer' : 'status',
+        durability: 'durable',
+        turnId,
+        body,
+        ...extra,
+      } as EventDraft);
+
+    for (let i = 1; i <= 30; i++) {
+      const tid = `t${i}`;
+      add(tid, { t: 'turn.started', turnId: tid, inputIds: [`in_${i}`], replyRoute: route });
+      add(tid, { t: 'text.snapshot', text: `msg-${i}`, final: true });
+      add(tid, { t: 'turn.completed', turnId: tid, status: 'completed' });
+    }
+
+    const ctx = kernelContext('probe', makeBackend(log, hub));
+    expect(() => ctx.subscribeExternal(key, { fromSeq: 0, tail: 0 })).toThrow(/tail/);
+    expect(() => ctx.subscribeExternal(key, { fromSeq: 0, tail: -5 })).toThrow(/tail/);
+    expect(() => ctx.subscribeExternal(key, { fromSeq: 0, tail: 1.5 })).toThrow(/tail/);
+
+    // tail >= total eligible: truncated omitted, all events returned.
+    const full = ctx.subscribeExternal(key, { fromSeq: 0, tail: 90 });
+    expect(full.replayed).toHaveLength(90);
+    expect(full.truncated).toBeUndefined();
+    full.close();
+
+    // Checked session with an in-flight withheld turn at the end: tail caps replayed, waiting still releases live.
+    add('chk', { t: 'turn.started', turnId: 'chk', inputIds: ['in_c'], replyRoute: route, checked: true });
+    add('chk', { t: 'text.snapshot', text: 'held-until-settled', final: true });
+    add('chk', { t: 'turn.completed', turnId: 'chk', status: 'completed' });
+
+    const sub = ctx.subscribeExternal(key, { fromSeq: 0, tail: 10 });
+    expect(sub.replayed).toHaveLength(10);
+    expect(sub.truncated).toBe(true);
+    // All events of the unchecked turns up to t30 are shown; the in-flight checked turn waits.
+    expect(sub.replayed.at(-1)!.body.t).toBe('turn.completed');
+    expect(sub.replayed.at(-1)!.turnId).toBe('t30');
+
+    const iter = sub[Symbol.asyncIterator]();
+    add('chk', { t: 'delivery.settled', operationId: 'op_c', route, result: 'delivered', kind: 'reply', turnId: 'chk' });
+    const released: SessionEvent[] = [];
+    for (let i = 0; i < 4; i++) {
+      const n = await iter.next();
+      expect(n.done).toBe(false);
+      released.push(n.value);
+    }
+    expect(released.map((e) => e.body.t)).toEqual(['turn.started', 'text.snapshot', 'turn.completed', 'delivery.settled']);
+    sub.close();
   });
 });
