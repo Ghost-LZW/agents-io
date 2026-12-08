@@ -1,12 +1,29 @@
 import { dirname } from 'node:path';
-import type { AdminContribution } from '@agents-io/protocol';
+import { Type } from '@sinclair/typebox';
+import type { AdminContribution, ChannelAdapter, ChannelModule } from '@agents-io/protocol';
 import { adminContributions } from './admin-contributions.js';
 import { NO_REGISTRIES } from './core.js';
-import { badChannelModule, type ChannelAdminContribution, type ChannelRegistry } from './channel-registry.js';
-import { ConfigError, configPath, readConfigFile, resolveModuleEntry, type LoadOptions, type ModuleFileEntry } from './config.js';
+import {
+  badChannelModule,
+  markTenantChannelModule,
+  type ChannelAdminContribution,
+  type ChannelRegistry,
+  type DefaultEvidence,
+} from './channel-registry.js';
+import { ConfigError, configPath, readConfigFile, resolveModuleEntry, type LoadOptions, type ModuleFileEntry, type TenantChannelModuleEntry } from './config.js';
 import type { HarnessRegistry } from './harness-registry.js';
-import { ChannelModuleFiles, isModuleChannelType, isModulePath, moduleChannelType, moduleSpec } from './module-channel.js';
-import { loadChannelFile, loadFeatureModule, resolveModuleFile } from './module-loader.js';
+import {
+  ChannelModuleFiles,
+  accountFromFields,
+  isDescriptorCredentialField,
+  isModuleChannelType,
+  isModulePath,
+  moduleChannelType,
+  moduleSpec,
+  validateAccountFieldNames,
+  type ModuleAccountMatcher,
+} from './module-channel.js';
+import { badChannelAdapter, loadChannelFile, loadFeatureModule, resolveModuleFile } from './module-loader.js';
 import type { ModuleRegistry, RegisteredModule } from './modules.js';
 
 /*
@@ -136,6 +153,7 @@ export async function importConfigModules(raw: unknown, o: { baseDir: string; sl
       if ('other' in loaded) {
         throw new ConfigError(`${where}: ${loaded.what} is not a function`);
       }
+      files.addLoadedExport(r.file, e.export, 'descriptor' in loaded ? loaded.descriptor : loaded.factory);
       if (!('descriptor' in loaded)) continue;
       const d = loaded.descriptor;
       const bad = badChannelModule(d as unknown as Partial<Record<string, unknown>>);
@@ -157,9 +175,202 @@ export async function importConfigModules(raw: unknown, o: { baseDir: string; sl
         admins.push({ type: 'module', admin });
       }
     }
-    if (files.size) channelRegistry = channelRegistry.with({ replace: moduleChannelType(files), admins });
+    const matchers = await collectDefaultChannelMatchers(file, fileOf);
+    if (files.size || matchers.length) channelRegistry = channelRegistry.with({ replace: moduleChannelType(files, matchers), admins });
   }
   return { moduleRegistry, channelRegistry, importModules };
+}
+
+/** Loaded deployment-declared channel modules for non-local tenants and default-tenant `type: "module"` matchers. */
+export interface LoadedTenantChannelModules {
+  /** Wrapped `ChannelModule`s (`tenantSafe: true`) for non-local tenants' `ChannelRegistry` only (Round 2 P0-1). */
+  readonly modules: readonly ChannelModule[];
+  /** Per-type defaultEvidence (`'caps' | 'ungranted'`, defaulting to `'ungranted'`). */
+  readonly defaultEvidence: Readonly<Record<string, DefaultEvidence>>;
+  /** Matchers for default-tenant `type: "module"` channels sharing a platform account namespace (TN-6). */
+  readonly defaultMatchers: readonly ModuleAccountMatcher[];
+}
+
+const asObj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+
+/**
+ * Load host-declared `tenants.channelModules` entries via `loadChannelFile`, stamping
+ * `tenantSafe: true`, stripping `admin` unless `allowAdmin: true`, applying `defaultEvidence`,
+ * validating `accountFields` against `SE-1` and `x-credential`, and tagging each wrapped module
+ * with `allowUnclaimed`. Never registers these modules into the default tenant's `ChannelRegistry`.
+ */
+export async function loadTenantChannelModules(
+  specs: readonly TenantChannelModuleEntry[],
+  o: { baseDir: string; slotDir?: string },
+): Promise<LoadedTenantChannelModules> {
+  if (!specs.length) return { modules: [], defaultEvidence: {}, defaultMatchers: [] };
+  const path = configPath(o.baseDir);
+  const modules: ChannelModule[] = [];
+  const defaultEvidence: Record<string, DefaultEvidence> = {};
+  const defaultMatchers: ModuleAccountMatcher[] = [];
+  const seenTypes = new Set<string>();
+
+  for (const [index, entry] of specs.entries()) {
+    const where = `tenants.channelModules[${index}]`;
+    if (entry.accountFields) {
+      validateAccountFieldNames(entry.accountFields, `${where}.accountFields`);
+    }
+    const r = resolveModuleFile(entry.module, isModulePath(entry.module) ? path(entry.module) : undefined, path('.'), o.slotDir);
+    if (entry.tenantSafe !== true) continue;
+    if ('error' in r) throw new ConfigError(`${where}.module: ${r.error}`);
+    const modWhere = `${where} (module ${r.file})`;
+    const loaded = await loadChannelFile({
+      file: r.file,
+      ...(entry.export !== undefined ? { export: entry.export } : {}),
+      where: modWhere,
+    }).catch((err: Error) => {
+      throw new ConfigError(err.message);
+    });
+    if ('other' in loaded) {
+      throw new ConfigError(`${modWhere}: ${loaded.what} is not a function or ChannelModule descriptor`);
+    }
+
+    let wrapped: ChannelModule;
+    let exportValue: unknown;
+    if ('descriptor' in loaded) {
+      const d = loaded.descriptor;
+      const bad = badChannelModule(d as unknown as Partial<Record<string, unknown>>);
+      if (bad) throw new ConfigError(`${modWhere}: the export is not a ChannelModule descriptor (bad ${bad})`);
+      if (entry.type !== undefined && entry.type !== d.type) {
+        throw new ConfigError(`${where}: type ${JSON.stringify(entry.type)} does not match descriptor type ${JSON.stringify(d.type)}`);
+      }
+      if (entry.allowAdmin === true && d.admin?.console !== undefined) {
+        throw new ConfigError(`${modWhere}: bad admin.console (a module file's descriptor adds no console settings)`);
+      }
+      if (entry.accountFields?.length) {
+        for (const [fi, f] of entry.accountFields.entries()) {
+          if (isDescriptorCredentialField(d, f)) {
+            throw new ConfigError(`${where}.accountFields[${fi}]: field ${JSON.stringify(f)} is marked as a credential (SE-1)`);
+          }
+        }
+      }
+      const { admin: rawAdmin, ...rest } = d;
+      wrapped = {
+        ...(rest as ChannelModule<Record<string, unknown>, Record<string, unknown>>),
+        tenantSafe: true,
+        ...(entry.allowAdmin === true && rawAdmin !== undefined ? { admin: rawAdmin } : {}),
+        platformAccount: (resolved) => {
+          const fromDesc = d.platformAccount?.(resolved);
+          if (typeof fromDesc === 'string' && fromDesc.length > 0) return fromDesc;
+          if (entry.accountFields?.length && !entry.accountFields.some((f) => isDescriptorCredentialField(d, f, resolved))) {
+            return accountFromFields(resolved, entry.accountFields);
+          }
+          return undefined;
+        },
+      } as ChannelModule;
+      exportValue = d;
+    } else {
+      const factory = loaded.factory;
+      if (typeof entry.type !== 'string' || !entry.type.trim()) {
+        throw new ConfigError(`${modWhere}: factory channel module requires an explicit "type"`);
+      }
+      const type = entry.type;
+      wrapped = {
+        type,
+        tenantSafe: true,
+        entry: {
+          config: Type.Optional(Type.Unknown()),
+        },
+        resolve(ch, ctx) {
+          return ch.config !== undefined ? { ...ch, config: ctx.substitute(ch.config, `${ctx.where}.config`) } : ch;
+        },
+        platformAccount: (resolved) => {
+          if (!entry.accountFields?.length) return undefined;
+          return accountFromFields(asObj(resolved.config), entry.accountFields);
+        },
+        async create(ch, init) {
+          const log = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) =>
+            init.log(level, `channel ${type} (${r.file}): ${msg}`, data);
+          let adapter: ChannelAdapter;
+          try {
+            adapter = await factory({ account: ch.account, config: ch.config, log });
+          } catch (e) {
+            throw new ConfigError(`channels[${init.index}] (${type}): factory failed: ${(e as Error).message}`);
+          }
+          const bad = badChannelAdapter(adapter);
+          if (bad) throw new ConfigError(`channels[${init.index}] (${type}): the factory did not return a ChannelAdapter (bad ${bad})`);
+          return { adapter, config: ch.config, ...(adapter.close ? { close: () => adapter.close!() } : {}) };
+        },
+      };
+      exportValue = factory;
+    }
+
+    if (seenTypes.has(wrapped.type)) {
+      throw new ConfigError(`${where}: channel type ${JSON.stringify(wrapped.type)} is declared twice in tenants.channelModules`);
+    }
+    seenTypes.add(wrapped.type);
+    markTenantChannelModule(wrapped, { allowUnclaimed: entry.allowUnclaimed === true });
+    modules.push(wrapped);
+    defaultEvidence[wrapped.type] = entry.defaultEvidence ?? 'ungranted';
+    defaultMatchers.push({
+      file: r.file,
+      ...(entry.export !== undefined ? { export: entry.export } : {}),
+      type: wrapped.type,
+      value: exportValue,
+      ...(entry.accountFields ? { accountFields: entry.accountFields } : {}),
+    });
+  }
+
+  return { modules, defaultEvidence, defaultMatchers };
+}
+
+/** Collect `tenants.channelModules` matchers for default-tenant `type: "module"` entries without adding types to default's registry. */
+async function collectDefaultChannelMatchers(
+  file: Record<string, unknown>,
+  fileOf: (spec: string) => { file: string } | { error: string },
+): Promise<ModuleAccountMatcher[]> {
+  const tenantsRaw = file.tenants;
+  if (!tenantsRaw || typeof tenantsRaw !== 'object' || Array.isArray(tenantsRaw)) return [];
+  const specs = (tenantsRaw as { channelModules?: unknown }).channelModules;
+  if (!Array.isArray(specs)) return [];
+  const out: ModuleAccountMatcher[] = [];
+  for (const rawSpec of specs) {
+    if (!isTenantChannelModuleSpec(rawSpec) || rawSpec.tenantSafe !== true) continue;
+    const r = fileOf(rawSpec.module);
+    if ('error' in r) continue;
+    let value: unknown;
+    let resolvedType = rawSpec.type;
+    try {
+      const loaded = await loadChannelFile({
+        file: r.file,
+        ...(rawSpec.export !== undefined ? { export: rawSpec.export } : {}),
+        where: `tenants.channelModules (module ${r.file})`,
+      });
+      if ('descriptor' in loaded) {
+        value = loaded.descriptor;
+        resolvedType ??= loaded.descriptor.type;
+      } else if ('factory' in loaded) {
+        value = loaded.factory;
+      }
+    } catch {
+      // Errors on host-declared tenant channel modules are reported by loadTenantChannelModules.
+    }
+    out.push({
+      file: r.file,
+      ...(rawSpec.export !== undefined ? { export: rawSpec.export } : {}),
+      ...(resolvedType !== undefined ? { type: resolvedType } : {}),
+      ...(rawSpec.accountFields ? { accountFields: rawSpec.accountFields } : {}),
+      ...(value !== undefined ? { value } : {}),
+    });
+  }
+  return out;
+}
+
+function isTenantChannelModuleSpec(e: unknown): e is TenantChannelModuleEntry {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+  const x = e as Record<string, unknown>;
+  return (
+    typeof x.module === 'string' &&
+    x.module.length > 0 &&
+    (x.export === undefined || typeof x.export === 'string') &&
+    (x.type === undefined || typeof x.type === 'string') &&
+    (x.accountFields === undefined || (Array.isArray(x.accountFields) && x.accountFields.every((f) => typeof f === 'string')))
+  );
 }
 
 /** A `modules` entry of the file schema's shape (anything else is the resolution's to report). */

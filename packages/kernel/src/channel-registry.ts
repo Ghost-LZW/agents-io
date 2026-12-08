@@ -44,6 +44,34 @@ export interface ChannelRegistryOptions {
 /** A resolved `channels[]` entry, as far as the registry reads it. */
 type Entry = { type: string } & Record<string, unknown>;
 
+const moduleAccountResolvers = new WeakMap<ChannelModule, (entry: Entry) => { type: string; account: string } | undefined>();
+
+/** Metadata stamped onto wrapped deployment-installed channel modules (`tenants.channelModules`). */
+export interface TenantChannelModuleMeta {
+  readonly allowUnclaimed: boolean;
+}
+
+const tenantChannelMeta = new WeakMap<ChannelModule, TenantChannelModuleMeta>();
+
+/** Tag a wrapped `ChannelModule` as deployment-installed (`tenants.channelModules`). */
+export function markTenantChannelModule(m: ChannelModule, meta: TenantChannelModuleMeta): void {
+  tenantChannelMeta.set(m, meta);
+}
+
+/** Whether `m` is a deployment-installed module channel (`tenants.channelModules`) and its host flags. */
+export function tenantChannelModuleMeta(m: ChannelModule | undefined): TenantChannelModuleMeta | undefined {
+  return m ? tenantChannelMeta.get(m) : undefined;
+}
+
+/**
+ * Register a canonical `(type, account)` resolver for a channel type (used by `moduleChannelType` so
+ * default-tenant `type: "module"` entries resolve to their underlying descriptor/module's canonical
+ * `type` rather than `'module'`).
+ */
+export function setModuleAccountResolver(m: ChannelModule, fn: (entry: Entry) => { type: string; account: string } | undefined): void {
+  moduleAccountResolvers.set(m, fn);
+}
+
 /**
  * A channel type's name: ASCII letters, digits, `-` and `_`, starting with a letter or digit. The
  * type names its entries' owners (`<type>:<owner>`) and state directories (`<type>.<account>`):
@@ -156,13 +184,32 @@ export class ChannelRegistry {
 
   /**
    * A registry of the same types and options, `replace` in the place of the type of its name
-   * (registered here) and `admins` after the contributions this one has; checked as a new one is.
+   * (registered here), `add` appended after them, `defaultEvidence` merged (a single value applies
+   * to the added modules, or to `replace` when `add` is absent), and `admins` after the
+   * contributions this one has; checked as a new one is.
    */
-  with(o: { replace?: ChannelModule; admins?: readonly ChannelAdminContribution[] }): ChannelRegistry {
+  with(o: {
+    replace?: ChannelModule;
+    add?: readonly ChannelModule[];
+    defaultEvidence?: DefaultEvidence | Readonly<Record<string, DefaultEvidence>>;
+    admins?: readonly ChannelAdminContribution[];
+  }): ChannelRegistry {
     const r = o.replace;
     if (r && !this.byType.has(r.type)) throw new Error(`channel type ${JSON.stringify(r.type)} is not registered`);
-    const modules = this.modules.map((m) => (r && m.type === r.type ? r : m));
-    return new ChannelRegistry(modules, { ...this.options, admins: [...(this.options.admins ?? []), ...(o.admins ?? [])] });
+    const modules = [...this.modules.map((m) => (r && m.type === r.type ? r : m)), ...(o.add ?? [])];
+    let defaultEvidence = this.options.defaultEvidence ? { ...this.options.defaultEvidence } : undefined;
+    if (typeof o.defaultEvidence === 'string') {
+      defaultEvidence ??= {};
+      for (const m of o.add ?? []) defaultEvidence[m.type] = o.defaultEvidence;
+      if (!o.add?.length && r) defaultEvidence[r.type] = o.defaultEvidence;
+    } else if (o.defaultEvidence) {
+      defaultEvidence = { ...(defaultEvidence ?? {}), ...o.defaultEvidence };
+    }
+    return new ChannelRegistry(modules, {
+      ...this.options,
+      ...(defaultEvidence !== undefined ? { defaultEvidence } : {}),
+      admins: [...(this.options.admins ?? []), ...(o.admins ?? [])],
+    });
   }
 
   /** In registration order. */
@@ -201,6 +248,20 @@ export class ChannelRegistry {
     if (!m) return undefined;
     if (m.idOf) return m.idOf(entry);
     return m.ids?.length === 1 ? m.ids[0] : undefined;
+  }
+
+  /**
+   * The canonical `(type, account)` a resolved `channels[]` entry connects as, when it names one
+   * (TN-6). For `type: "module"` entries, resolves to the underlying descriptor/module's canonical
+   * `type` (never `'module'`). Undefined when unclaimed.
+   */
+  platformAccount(entry: Entry): { type: string; account: string } | undefined {
+    const m = this.byType.get(entry.type);
+    if (!m) return undefined;
+    const pair = moduleAccountResolvers.get(m);
+    if (pair) return pair(entry);
+    const account = m.platformAccount?.(entry);
+    return typeof account === 'string' && account.length > 0 ? { type: entry.type, account } : undefined;
   }
 
   /** Whether an adapter of an entry of `type` may use the channel id `id`: not reserved, or one its type declares. */

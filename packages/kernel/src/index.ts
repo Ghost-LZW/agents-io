@@ -10,7 +10,7 @@ export * from './harness-registry.js';
 export * from './channel-registry.js';
 export * from './modules.js';
 export * from './run-defaults.js';
-export { ChannelModuleFiles, isModuleChannelType, moduleChannelModule, moduleChannelType, moduleSpec, type ModuleChannelEntry, type ModuleChannelSettings } from './module-channel.js';
+export { ChannelModuleFiles, isModuleChannelType, moduleChannelModule, moduleChannelType, moduleSpec, withModuleAccountMatchers, type ModuleAccountMatcher, type ModuleChannelEntry, type ModuleChannelSettings } from './module-channel.js';
 export { NO_REGISTRIES, coreRegistries, type Registries } from './core.js';
 export * from './gateway.js';
 export * from './http-mux.js';
@@ -48,4 +48,4 @@ export { checkHarnessModule, harnessModuleCommands } from './module-loader.js';
 export { TEST_HOOKS_ENV, testHooksFromEnv } from './test-hooks.js';
 // What the console package uses: the env file reader, the credential marks of a schema.
 export { loadEnvFile, parseEnv } from './env-file.js';
-export { credentialMark } from './schema-marks.js';
+export { credentialMark, isSecretKey } from './schema-marks.js';

@@ -10,6 +10,7 @@ import {
   configFileSchema,
   credentialMark,
   findEnvFile,
+  isSecretKey,
   loadEnvFile,
   resolveConfig,
   tenantRefusals,
@@ -55,13 +56,6 @@ import {
  * `channelsApplied`).
  */
 
-/** Keys whose string values are secrets, in the free-form parts of the config. */
-const SECRET_KEY = /(secret|password|passwd|passphrase|token|api[-_]?key|credential|private[-_]?key|authorization|cookie|bearer)|^pass$/i;
-
-/** Keys that name a variable holding a secret (codex `bearer_token_env_var`, `env_key`): not secrets themselves. */
-const NAMES_A_VARIABLE = /(env_var|env_key|_var|Var|Env)$/;
-
-const isSecretKey = (k: string) => SECRET_KEY.test(k) && !NAMES_A_VARIABLE.test(k);
 const envRef = (v: unknown): string | undefined => (typeof v === 'string' && v.startsWith('env:') ? v.slice(4) : undefined);
 const pointer = (segs: (string | number)[]) => segs.map((s) => '/' + String(s).replace(/~/g, '~0').replace(/\//g, '~1')).join('');
 

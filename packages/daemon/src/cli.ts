@@ -28,6 +28,7 @@ import {
   formatContextUsage,
   consoleUrlPath,
   harnessModuleCommands,
+  loadTenantChannelModules,
   readConfigFile,
   readTokenFile,
   sessionTokenFromEnv,
@@ -35,11 +36,13 @@ import {
   tenantsSettings,
   testHooksFromEnv,
   tokenPath,
+  type ChannelRegistry,
   type LoadOptions,
   type ModuleLaunch,
+  type TenantChannelModuleEntry,
 } from '@agents-io/kernel';
 import { consoleProof } from '@agents-io/console';
-import { builtinHarnesses, builtinModules } from './bundle.js';
+import { builtinChannels, builtinHarnesses, builtinModules } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules } from './defaults.js';
 import { formatNotice, formatWait, noticeExitCode, parseWaitEvents } from './wait-format.js';
 import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } from './tenants.js';
@@ -646,6 +649,11 @@ interface CliTenant {
   path: string;
   /** In `tenants.local`: trusted like the operator (TN-3 lifted). */
   local: boolean;
+  /** Host config directory (for resolving `tenants.channelModules`). */
+  hostBaseDir: string;
+  slotDir?: string;
+  hostChannelModules?: readonly TenantChannelModuleEntry[];
+  channelRegistry?: ChannelRegistry;
 }
 let cliTenant: CliTenant | undefined;
 
@@ -659,6 +667,27 @@ function loadOptions(a: CliArgs): LoadOptions {
     ...(str(a, 'env-file') ? { envFile: str(a, 'env-file') } : {}),
     ...(str(a, 'harness') ? { harness: str(a, 'harness') } : {}),
   };
+}
+
+/** Load host `tenants.channelModules` into `t.channelRegistry` once when validating a non-local tenant file. */
+async function ensureCliTenantChannelRegistry(t: CliTenant): Promise<ChannelRegistry | undefined> {
+  if (t.local) return undefined;
+  if (t.channelRegistry) return t.channelRegistry;
+  if (!t.hostChannelModules?.length) return undefined;
+  const loaded = await loadTenantChannelModules(t.hostChannelModules, {
+    baseDir: t.hostBaseDir,
+    ...(t.slotDir ? { slotDir: t.slotDir } : {}),
+  });
+  if (loaded.modules.length) {
+    try {
+      t.channelRegistry = builtinChannels.with({ add: loaded.modules, defaultEvidence: loaded.defaultEvidence });
+    } catch (e) {
+      throw new ConfigError(`tenants.channelModules: ${(e as Error).message}`);
+    }
+  } else {
+    t.channelRegistry = builtinChannels;
+  }
+  return t.channelRegistry;
 }
 
 /** The environment a command a module or a kind adds gets: for a tenant not in `tenants.local`, its own env file only (TN-3). */
@@ -700,14 +729,31 @@ export function findTenant(name: string, argv: readonly string[], env: NodeJS.Pr
   if (typeof values['env-file'] === 'string') throw new ConfigError(`--tenant ${name}: a tenant reads its own env file only (.env.live in its directory); drop --env-file`);
   if (typeof values.socket === 'string') throw new ConfigError(`--tenant ${name}: a tenant's socket is in its directory; drop --socket`);
   const { path, raw } = readConfigFile({ ...(typeof values.config === 'string' ? { path: values.config } : {}), env });
-  const s = tenantsSettings(raw, dirname(path));
+  const hostBaseDir = dirname(path);
+  const s = tenantsSettings(raw, hostBaseDir);
   if (!s) throw new ConfigError(`--tenant ${name}: ${path} has no \`tenants\` section (aio tenant add ${name})`);
   const cfg = tenantConfigPath(s, name);
   if (!existsSync(cfg)) throw new ConfigError(`--tenant ${name}: no tenant ${name} in ${s.dir} (aio tenant list)`);
-  return { name, path: cfg, local: s.local.includes(name) };
+  const slotDir = env.AIO_SLOT_DIR?.trim() || undefined;
+  return {
+    name,
+    path: cfg,
+    local: s.local.includes(name),
+    hostBaseDir,
+    ...(slotDir ? { slotDir } : {}),
+    ...(s.channelModules?.length ? { hostChannelModules: s.channelModules } : {}),
+  };
 }
 
 function config(a: CliArgs, extra: Partial<LoadOptions> = {}) {
+  return loadConfig({ ...loadOptions(a), ...extra });
+}
+
+async function configAsync(a: CliArgs, extra: Partial<LoadOptions> = {}) {
+  if (cliTenant && !extra.channelRegistry) {
+    const channelRegistry = await ensureCliTenantChannelRegistry(cliTenant);
+    if (channelRegistry) return loadConfig({ ...loadOptions(a), channelRegistry, ...extra });
+  }
   return loadConfig({ ...loadOptions(a), ...extra });
 }
 
@@ -715,7 +761,9 @@ function config(a: CliArgs, extra: Partial<LoadOptions> = {}) {
 export function socketOf(a: CliArgs, env: NodeJS.ProcessEnv = process.env): string {
   // A tenant's socket is its config's: $AIO_SOCKET is the host's.
   const s = str(a, 'socket') ?? (cliTenant ? undefined : env.AIO_SOCKET);
-  return s ? resolve(s) : config(a, { channels: false }).socketPath;
+  if (s) return resolve(s);
+  if (cliTenant && !cliTenant.local) return join(dirname(cliTenant.path), 'run', 'aio.sock');
+  return loadConfig({ ...loadOptions(a), ...(cliTenant?.channelRegistry ? { channelRegistry: cliTenant.channelRegistry } : {}), channels: false }).socketPath;
 }
 
 /** Connect and authenticate as a host (not THE host: no consumer, no callouts). */
@@ -1007,7 +1055,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
 }
 
 async function attach(a: CliArgs): Promise<number> {
-  const c = config(a, { channels: false });
+  const c = await configAsync(a, { channels: false });
   const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
   await runAttach({
     client,
@@ -1024,7 +1072,7 @@ async function attach(a: CliArgs): Promise<number> {
 
 /** `aio input`: a local input into a session (what `aio-dev send` was). */
 async function input(a: CliArgs): Promise<number> {
-  const c = config(a, { channels: false });
+  const c = await configAsync(a, { channels: false });
   const text = a.rest.join(' ').trim();
   if (!text) throw new ConfigError('input: nothing to send');
   const sessionKey = str(a, 'session') ?? c.local.session;
@@ -1177,7 +1225,7 @@ async function runConfigCmd(a: CliArgs, what: 'model' | 'effort'): Promise<numbe
   const value = a.rest.join(' ').trim();
   const client = await LocalClient.connect(socketOf(a));
   try {
-    const sessionKey = str(a, 'session') ?? config(a, { channels: false }).local.session;
+    const sessionKey = str(a, 'session') ?? (await configAsync(a, { channels: false })).local.session;
     try {
       if (!value) {
         const v = await client.sessionConfig(sessionKey);
@@ -3622,7 +3670,7 @@ export function attentionColumn(a: Attention): string {
 }
 
 async function watch(a: CliArgs): Promise<number> {
-  const c = config(a, { channels: false });
+  const c = await configAsync(a, { channels: false });
   const [sub = 'list', ...tokens] = a.rest;
   const session = str(a, 'session');
   const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
@@ -4318,7 +4366,7 @@ async function listenTargetOf(a: CliArgs, client: LocalClient, positional?: stri
     if (!w.session) throw new CommandError('unauthorized', 'session token required', undefined, false);
     return w.session;
   }
-  return sessionOf(a);
+  return await sessionOf(a);
 }
 
 /** `aio whoami [--json]` */
@@ -4669,7 +4717,7 @@ async function runTimerSubcommand(
 
       if (ttarget === undefined && !client.isSessionTokenMode) {
         try {
-          ttarget = sessionOf(a);
+          ttarget = await sessionOf(a);
         } catch {
           throw new ConfigError(`usage: ${prefix} ${top} --target <session> <delay|at> <note…>`);
         }
@@ -5838,8 +5886,8 @@ async function consoleLink(a: CliArgs): Promise<number> {
 // run cancel, compact, prewarm, history, blob, overview, scopes, message-ack, send --update, conversation create) ----
 
 /** `--session`, else the config's local session (as `aio input`). */
-function sessionOf(a: CliArgs): string {
-  return str(a, 'session') ?? config(a, { channels: false }).local.session;
+async function sessionOf(a: CliArgs): Promise<string> {
+  return str(a, 'session') ?? (await configAsync(a, { channels: false })).local.session;
 }
 
 /** A refusal the CLI's way: the code first on stderr (a script reads the first word), then the exit code. */
@@ -5859,7 +5907,7 @@ async function stopCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError(`aio stop: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
   const client = await LocalClient.connect(socketOf(a));
   try {
-    const sessionKey = sessionOf(a);
+    const sessionKey = await sessionOf(a);
     const clear = a.values.clear === true;
     // What runs now (said in the answer: with --clear and nothing running, only the queue goes).
     const s = (await client.sessions({ archived: 'include' })).find((x) => x.sessionKey === sessionKey);
@@ -5900,7 +5948,7 @@ async function chooseCmd(a: CliArgs): Promise<number> {
   if (!choiceId || !nums || more.length || selected.some((n) => !Number.isInteger(n) || n < 1)) throw new ConfigError(usage);
   const client = await LocalClient.connect(socketOf(a));
   try {
-    const r = await client.command<{ inputId: string; disposition: string }>({ type: 'input', sessionKey: sessionOf(a), mode: 'queue', input: { content: [{ type: 'event', name: 'choice', data: { choiceId, selected } }] } });
+    const r = await client.command<{ inputId: string; disposition: string }>({ type: 'input', sessionKey: await sessionOf(a), mode: 'queue', input: { content: [{ type: 'event', name: 'choice', data: { choiceId, selected } }] } });
     if (a.values.json) print(r);
     else console.log(`${r.inputId} ${r.disposition}`);
     return 0;
@@ -5915,7 +5963,7 @@ async function planCmd(a: CliArgs): Promise<number> {
   if (value && !['on', 'off', 'default'].includes(value)) throw new ConfigError('usage: aio plan [on | off | default] [--session <key>] [--json]');
   const client = await LocalClient.connect(socketOf(a));
   try {
-    const sessionKey = sessionOf(a);
+    const sessionKey = await sessionOf(a);
     try {
       const set = value ? ((await client.setSessionConfig(sessionKey, { mode: value === 'on' ? 'plan' : 'default' })) as Awaited<ReturnType<LocalClient['setSessionConfig']>> & { applies?: string }) : undefined;
       const v = set ?? (await client.sessionConfig(sessionKey));
@@ -6008,7 +6056,7 @@ async function eventsCmd(a: CliArgs): Promise<number> {
   process.stdout.on('error', onSig); // EPIPE: the reader went away
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    sub = await client.subscribe({ sessionKey: sessionOf(a), tier: (str(a, 'tier') ?? 'full') as Tier, ...(from !== undefined ? { fromSeq: from } : {}) });
+    sub = await client.subscribe({ sessionKey: await sessionOf(a), tier: (str(a, 'tier') ?? 'full') as Tier, ...(from !== undefined ? { fromSeq: from } : {}) });
     const head = sub.head;
     // Nothing after --from: done at once (no snapshot comes for a cursor inside the log).
     if (!follow && from !== undefined && from >= head) return 0;
@@ -6104,7 +6152,7 @@ async function compactCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError(`aio compact: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
   const client = await hostClient(a);
   try {
-    const sessionKey = sessionOf(a);
+    const sessionKey = await sessionOf(a);
     try {
       print(await client.sessionCompact({ sessionKey, ...(str(a, 'input-id') !== undefined ? { inputId: str(a, 'input-id')! } : {}) }));
       return 0;
@@ -6126,7 +6174,7 @@ async function prewarmCmd(a: CliArgs): Promise<number> {
   const client = await hostClient(a);
   try {
     try {
-      print(await client.sessionPrewarm({ sessionKey: sessionOf(a) }));
+      print(await client.sessionPrewarm({ sessionKey: await sessionOf(a) }));
       return 0;
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
@@ -6316,7 +6364,7 @@ function kindCommand(a: CliArgs): ((a: CliArgs) => Promise<number>) | undefined 
 async function moduleKindCommand(a: CliArgs): Promise<{ run?: (a: CliArgs) => Promise<number>; reason?: string }> {
   let c;
   try {
-    c = config(a, { channels: false });
+    c = await configAsync(a, { channels: false });
   } catch (e) {
     if (e instanceof ConfigError) return { reason: e.message };
     throw e;
