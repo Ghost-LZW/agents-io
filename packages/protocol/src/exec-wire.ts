@@ -841,6 +841,67 @@ const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>
   });
 
 /**
+ * Deployment policy for startup prompts shown by a terminal program in a pane before it is ready.
+ * Default (when absent or unspecified): folder-trust prompts are asked as a request (`trust: "ask"`);
+ * cosmetic onboarding screens (`cosmetic`) default to `"auto"`; bypass-warning and API-key prompts
+ * stay `"ask"` unless the session's own launch profile/env requested them (`"ask"` forces asking even
+ * then). Login/sign-in prompts are never auto-answered.
+ */
+export const PaneStartupPolicySchema = Type.Object(
+  {
+    /** Directory roots under which folder-trust prompts may be answered automatically (realpath-checked on the machine; supports `~`). */
+    trustRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Folder-trust prompts: `"ask"` (default unless `cwd` is under `trustRoots`) or `"auto"`. */
+    trust: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
+    /** Cosmetic first-run onboarding prompts (theme picker, security notes): `"auto"` (default) or `"ask"`. */
+    cosmetic: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
+    /** Bypass-permissions confirmation: `"auto"` (only when profile requested bypass & not isolated) or `"ask"` (always ask). */
+    bypassWarning: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
+    /** Custom API-key confirmation: `"auto"` (only when injected by agents-io) or `"ask"` (always ask). */
+    apiKey: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
+  },
+  { additionalProperties: false },
+);
+export type PaneStartupPolicy = Static<typeof PaneStartupPolicySchema>;
+
+/** Validate `PaneStartupPolicy` path roots (each must be absolute or `~` / `~/...`, with no NUL byte). */
+export function badPaneStartupPolicy(p: PaneStartupPolicy): string | undefined {
+  if (p.trustRoots !== undefined) {
+    for (const root of p.trustRoots) {
+      if (root.includes('\0')) return `trustRoots entry ${JSON.stringify(root)} contains a NUL byte`;
+      if (root !== '~' && !root.startsWith('~/') && !root.startsWith('/')) {
+        return `trustRoots entry ${JSON.stringify(root)} must be an absolute path or start with "~/"`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Layer a per-agent `PaneStartupPolicy` over a machine's `PaneStartupPolicy`.
+ * Explicitly set fields on `agent` override `machine`; when `agent` sets `trustRoots` without
+ * setting `trust`, an inherited `machine.trust` is cleared so the agent's root list governs.
+ */
+export function mergePaneStartupPolicy(
+  machine?: PaneStartupPolicy,
+  agent?: PaneStartupPolicy,
+): PaneStartupPolicy | undefined {
+  if (!machine && !agent) return undefined;
+  const out: PaneStartupPolicy = { ...(machine ?? {}) };
+  if (machine?.trustRoots !== undefined) out.trustRoots = [...machine.trustRoots];
+  if (!agent) return out;
+  if (agent.trustRoots !== undefined) {
+    out.trustRoots = [...agent.trustRoots];
+    if (agent.trust === undefined) delete out.trust;
+  }
+  if (agent.trust !== undefined) out.trust = agent.trust;
+  if (agent.cosmetic !== undefined) out.cosmetic = agent.cosmetic;
+  if (agent.bypassWarning !== undefined) out.bypassWarning = agent.bypassWarning;
+  if (agent.apiKey !== undefined) out.apiKey = agent.apiKey;
+  return out;
+}
+
+/**
  * `open.pane` (feature `pane`, docs/design/session-placement §5.2): `server` the herdr server (its
  * session name; absent: the executor config's `pane.server`, else herdr's default), `label` the new
  * tab's label (≤ 40 characters), `start` when the terminal UI starts: `now` at the open, `turn` at
@@ -854,6 +915,8 @@ export const ExecPaneOpen = Type.Object({
   server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   label: Type.Optional(Type.String({ maxLength: 40 })),
   start: Type.Union([Type.Literal('now'), Type.Literal('turn')]),
+  /** Optional per-agent startup prompt policy layered over the machine's `pane.startupPolicy`. */
+  startupPolicy: Type.Optional(PaneStartupPolicySchema),
 });
 export type ExecPaneOpen = Static<typeof ExecPaneOpen>;
 
@@ -1115,7 +1178,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1226,7 +1289,7 @@ export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instruction
 /** The only host fields a `startTurn` may carry besides the envelope. */
 export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] as const;
 /** The `open.pane` fields a host may send. */
-export const EXEC_PANE_FIELDS = ['server', 'label', 'start'] as const;
+export const EXEC_PANE_FIELDS = ['server', 'label', 'start', 'startupPolicy'] as const;
 /** The `RunSpec` fields a host may send. */
 export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile'] as const;
 

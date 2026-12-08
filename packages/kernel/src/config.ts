@@ -12,10 +12,12 @@ import {
   HarnessCredentialsSchema,
   IdentityEntry,
   IoRuleDraft,
+  PaneStartupPolicySchema,
   ScheduleDraft,
   Tier,
   WatchAgentEventSource,
   WatchDraft,
+  badPaneStartupPolicy,
   errors,
   validateCredentialsConfig,
   type AppointmentMaxRisk as AppointmentMaxRiskType,
@@ -31,6 +33,7 @@ import {
   type ModuleConfig,
   type ModuleManifest,
   type OutboundScopeRoute,
+  type PaneStartupPolicy,
   type Principal,
   type RunSpec,
   ModelSourceSection,
@@ -433,6 +436,8 @@ const AgentEntry = Type.Object(
     ),
     /** Optional per-agent request waiting policy override (`RQ-7`). */
     requests: Type.Optional(RequestWaitPolicySection),
+    /** Optional per-agent pane startup prompt policy layered over the machine's `pane.startupPolicy`. */
+    startupPolicy: Type.Optional(PaneStartupPolicySchema),
   },
   Closed,
 );
@@ -977,6 +982,8 @@ export interface AgentConfig {
   sessionParams?: SessionParams;
   /** Optional per-agent request waiting policy override (`RQ-7`). */
   requests?: RequestWaitPolicyConfig;
+  /** Optional per-agent pane startup prompt policy layered over the machine's `pane.startupPolicy`. */
+  startupPolicy?: PaneStartupPolicy;
   /** From the config file's `agents` (false: the synthesized `default` agent of a config without agents). */
   configured: boolean;
 }
@@ -2274,6 +2281,10 @@ function resolveAgents(
       if (off !== undefined) fail(`${where}.tools: ${JSON.stringify(off)} is a tool of module ${catalog.off.get(off)}, which is off`);
       toolNames = [...new Set(a.tools)];
     }
+    if (a.startupPolicy !== undefined) {
+      const bad = badPaneStartupPolicy(a.startupPolicy);
+      if (bad) fail(`${where}.startupPolicy: ${bad}`);
+    }
     agents[name] = {
       name,
       harness: preset?.harness ?? a.harness!,
@@ -2288,6 +2299,7 @@ function resolveAgents(
       ...(instructions !== undefined ? { instructions } : {}),
       ...(sessionParams ? { sessionParams } : {}),
       ...(agentRequests !== undefined ? { requests: agentRequests } : {}),
+      ...(a.startupPolicy !== undefined ? { startupPolicy: { ...a.startupPolicy, ...(a.startupPolicy.trustRoots ? { trustRoots: [...a.startupPolicy.trustRoots] } : {}) } } : {}),
       configured: true,
     };
   }

@@ -1509,7 +1509,7 @@ async function newSession(a: CliArgs): Promise<number> {
       if (asJson) print(r);
       return 70;
     }
-    if (r.paneStart?.state === 'waiting') console.error(`waiting in ${paneText(r.paneStart.pane ?? r.placement?.pane)}: answer its startup screen there`);
+    if (r.paneStart?.state === 'waiting') console.error(`waiting in ${paneText(r.paneStart.pane ?? r.placement?.pane)}: startup screen needs an answer (use \`aio requests\` or answer in its terminal)`);
     if (r.input?.error) {
       console.error(`created; the first message was not taken: ${r.input.error.code}: ${r.input.error.message}`);
       if (asJson) print(r);

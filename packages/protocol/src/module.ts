@@ -8,6 +8,7 @@ import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
+import type { PaneStartupPolicy } from './exec-wire.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
 import type { IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
@@ -619,7 +620,7 @@ export interface ModulePlacement {
    * session's next turn runs, so its `open` and each `startTurn` carry it as `namedModel` (a name,
    * never settings, PL-2); undefined: none.
    */
-  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined }): HarnessAdapter;
+  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined }): HarnessAdapter;
   /**
    * Ask a machine (feature `session.create.place`; the executor query `q`, docs/HOSTS.md §4.14):
    * `place.check` `{ cwd?, target?, kind? }` answers `{ cwd, target?, kind? }` (home shortened) or

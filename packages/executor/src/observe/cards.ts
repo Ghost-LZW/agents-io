@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Decision, HarnessEvent } from '@agents-io/protocol';
+import { shortenHome } from '../query.js';
 import type { InputPane, PaneKey } from './pane.js';
 import {
   extractUnrecognizedPrompt,
@@ -38,9 +39,13 @@ export interface CardsPace {
   stableMs: number;
   /** After an answer or a stop, the menu answered is not carded again for this long. */
   quietMs: number;
+  /** Max time to wait for a terminal UI to redraw cursor movement after an arrow key (ms). Default 800. */
+  keySettleMs?: number;
+  /** Poll interval while waiting for cursor movement redraw (ms). Default 40. */
+  keyPollMs?: number;
 }
 
-export const CARDS_PACE: CardsPace = { readEveryMs: 1000, stableMs: 300, quietMs: 2000 };
+export const CARDS_PACE: CardsPace = { readEveryMs: 1000, stableMs: 300, quietMs: 2000, keySettleMs: 800, keyPollMs: 40 };
 
 /** A card open now: its id, the menu's fingerprint, the turn it belongs to. */
 export interface OpenCard {
@@ -61,8 +66,10 @@ export interface PaneCardsOptions {
   base: () => string;
   /** The turn a new card belongs to (the host's id where the native turn is a host turn). */
   turn: () => string | undefined;
-  /** Current workspace directory for outside-workspace `file_change` detection. */
+  /** Current workspace directory for outside-workspace `file_change` detection and startup prompt context. */
   cwd?: () => string | undefined;
+  /** True while the pane session is still at its startup screen before becoming ready. */
+  isStartup?: () => boolean;
   /** How many tool results the transcript has shown (a card opened before one more is not the menu shown after it). */
   mark?: () => number | undefined;
   /** A command (`cid`) with a journaled key (a restart): its card is not kept. */
@@ -96,18 +103,39 @@ const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
   return `it changes ${name}'s permission mode`;
 };
 
+/** Whether `text` already names the working directory without matching `~` inside unrelated tokens like `~/.claude` or `~10s`. */
+export function textNamesDir(text: string, realCwd: string, displayCwd: string): boolean {
+  if (!text) return false;
+  if (text.includes(realCwd)) return true;
+  if (displayCwd !== '~') return text.includes(displayCwd);
+  return /(?:^|[\s:(["'])~(?=$|[\s:,)\]"'])/.test(text);
+}
+
 /** The card of a menu (`request.opened`'s body), from what the screen shows. */
-export function cardBody(requestId: string, menu: PaneMenu, where: string, kind: ScreenKind = 'claude-code'): Extract<HarnessEvent['body'], { t: 'request.opened' }> {
+export function cardBody(
+  requestId: string,
+  menu: PaneMenu,
+  where: string,
+  kind: ScreenKind = 'claude-code',
+  opts?: { cwd?: string; startup?: boolean },
+): Extract<HarnessEvent['body'], { t: 'request.opened' }> {
   const name = harnessLabel(kind);
   const permission = menu.kind === 'permission';
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
   // Options only the terminal takes go as data (`heldOptions`, a display words `why`), not as text in the preview.
   const held = menu.options.filter((o) => o.held).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
-  const about = [menu.header, menu.preview]
+  const baseAbout = [menu.header, menu.preview]
     .filter((x): x is string => !!x)
-    .join('\n')
-    .slice(0, 4000);
+    .join('\n');
+  const displayCwd = opts?.cwd ? shortenHome(opts.cwd) : undefined;
+  const needsDir =
+    opts?.cwd !== undefined &&
+    displayCwd !== undefined &&
+    (opts?.startup === true || menu.trust === true || menu.promptClass !== undefined) &&
+    !textNamesDir(baseAbout, opts.cwd, displayCwd) &&
+    !textNamesDir(menu.title, opts.cwd, displayCwd);
+  const about = (needsDir ? [`Directory: ${displayCwd}`, baseAbout].filter(Boolean).join('\n') : baseAbout).slice(0, 4000);
   if (menu.promptClass === 'login') {
     return {
       t: 'request.opened',
@@ -218,6 +246,42 @@ export function optionOf(menu: PaneMenu, decision: Decision, kind: ScreenKind = 
 }
 
 /**
+ * Wait for a fresh screen read after an arrow key until the cursor reaches `expectCursor` (or
+ * exits early if the menu disappears, changes fingerprint, or moves unexpectedly). Never presses
+ * any key; preserves OV-5 fresh-read verification on real terminal UIs that redraw asynchronously.
+ */
+async function readSettledMenu(o: {
+  pane: InputPane;
+  kind: ScreenKind;
+  expectedFp: string;
+  cwd?: string;
+  prevCursor?: number;
+  expectCursor?: number;
+  closed?: () => boolean;
+  settleMs: number;
+  pollMs: number;
+}): Promise<{ menu?: PaneMenu; raw?: string; closed?: true }> {
+  const deadline = o.expectCursor !== undefined ? Date.now() + o.settleMs : 0;
+  for (;;) {
+    if (o.closed?.()) return { closed: true };
+    const raw = await o.pane.read(SCREEN_LINES);
+    if (o.closed?.()) return { closed: true };
+    const menu = raw !== undefined ? readMenu(o.kind, raw, o.cwd ? { cwd: o.cwd } : undefined) : undefined;
+    if (
+      o.expectCursor === undefined ||
+      !menu ||
+      menu.fp !== o.expectedFp ||
+      menu.cursor === o.expectCursor ||
+      (o.prevCursor !== undefined && menu.cursor !== o.prevCursor) ||
+      Date.now() >= deadline
+    ) {
+      return { menu, raw };
+    }
+    await new Promise((r) => setTimeout(r, o.pollMs));
+  }
+}
+
+/**
  * Answer a launch-time prompt (`origin: "pane"` only), walking the cursor one key at a time with
  * a fresh screen + `holds()` check and journaled key before every press (OV-5).
  */
@@ -230,21 +294,38 @@ export async function answerLaunchPrompt(o: {
   targetOption: number;
   cwd?: string;
   closed?: () => boolean;
+  keySettleMs?: number;
+  keyPollMs?: number;
 }): Promise<'answered' | 'stale'> {
+  const settleMs = o.keySettleMs ?? CARDS_PACE.keySettleMs ?? 800;
+  const pollMs = o.keyPollMs ?? CARDS_PACE.keyPollMs ?? 40;
+  let prevCursor: number | undefined;
   let expect: number | undefined;
   for (let step = 0; step < 12; step += 1) {
     if (o.closed?.()) return 'stale';
     if (!(await o.pane.holds()) || o.closed?.()) return 'stale';
-    const raw = await o.pane.read(SCREEN_LINES);
-    if (raw === undefined || o.closed?.()) return 'stale';
-    const menu = readMenu(o.kind, raw, o.cwd ? { cwd: o.cwd } : undefined);
+    const read = await readSettledMenu({
+      pane: o.pane,
+      kind: o.kind,
+      expectedFp: o.expectedFp,
+      ...(o.cwd ? { cwd: o.cwd } : {}),
+      ...(prevCursor !== undefined ? { prevCursor } : {}),
+      ...(expect !== undefined ? { expectCursor: expect } : {}),
+      ...(o.closed ? { closed: o.closed } : {}),
+      settleMs,
+      pollMs,
+    });
+    if (read.closed || read.raw === undefined) return 'stale';
+    const menu = read.menu;
     if (!menu || menu.fp !== o.expectedFp || menu.promptClass === 'login') return 'stale';
     if (!menu.options.some((opt) => opt.n === o.targetOption && !opt.held)) return 'stale';
     if (expect !== undefined && menu.cursor !== expect) return 'stale';
+    if (expect !== undefined && (!(await o.pane.holds()) || o.closed?.())) return 'stale';
     const k: PaneKey = menu.cursor === o.targetOption ? 'enter' : menu.cursor < o.targetOption ? 'down' : 'up';
     o.key(o.cid, k);
     if (!(await o.pane.key(k))) return 'stale';
     if (k === 'enter') return 'answered';
+    prevCursor = menu.cursor;
     expect = k === 'down' ? menu.cursor + 1 : menu.cursor - 1;
   }
   return 'stale';
@@ -431,7 +512,19 @@ export class PaneCards {
     this.o.beforeOpen?.();
     const requestId = `${this.o.base()}:${menu.fp.slice(0, 8)}:${randomBytes(3).toString('hex')}`;
     this.open = { requestId, fp: menu.fp, menu, ...(turn !== undefined ? { turnId: turn } : {}), ...(mark !== undefined ? { mark } : {}) };
-    this.o.emit([{ ts: Date.now(), ...(turn !== undefined ? { turnId: turn } : {}), level: 'primary', audience: 'status', durability: 'durable', body: cardBody(requestId, menu, where, this.kind) } as HarnessEvent]);
+    this.o.emit([
+      {
+        ts: Date.now(),
+        ...(turn !== undefined ? { turnId: turn } : {}),
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: cardBody(requestId, menu, where, this.kind, {
+          ...(this.o.cwd?.() ? { cwd: this.o.cwd()! } : {}),
+          ...(this.o.isStartup?.() ? { startup: true } : {}),
+        }),
+      } as HarnessEvent,
+    ]);
   }
 
   private resolve(c: OpenCard): void {
@@ -471,22 +564,37 @@ export class PaneCards {
     const mark = 'mark' in c ? c.mark : undefined;
     let pressed = 0;
     try {
+      let prevCursor: number | undefined;
       let expect: number | undefined;
       let target: number | 'escape' | undefined;
+      const settleMs = this.pace.keySettleMs ?? 800;
+      const pollMs = this.pace.keyPollMs ?? 40;
       for (let step = 0; step < 12; step += 1) {
         const pane = this.o.pane();
         const where = pane?.where() ?? 'its terminal';
         if (!pane || !this.o.key || this.closed) throw this.stale(c, where, pressed, 'no keys can be pressed there now');
         // Before the read (a herdr call of its own), so that the read is the last look before the key.
         if (!(await pane.holds())) throw this.stale(c, where, pressed, 'the pane no longer holds the agent this session follows');
-        const raw = await pane.read(SCREEN_LINES);
-        if (this.closed) throw this.stale(c, where, pressed, 'the session closed');
-        const menu = raw !== undefined ? readMenu(this.kind, raw, { cwd: this.o.cwd?.() }) : undefined;
+        const read = await readSettledMenu({
+          pane,
+          kind: this.kind,
+          expectedFp: c.fp,
+          ...(this.o.cwd?.() ? { cwd: this.o.cwd()! } : {}),
+          ...(prevCursor !== undefined ? { prevCursor } : {}),
+          ...(expect !== undefined ? { expectCursor: expect } : {}),
+          closed: () => this.closed,
+          settleMs,
+          pollMs,
+        });
+        if (read.closed || this.closed) throw this.stale(c, where, pressed, 'the session closed');
+        const raw = read.raw;
+        const menu = read.menu;
         if (!menu || menu.fp !== c.fp) throw this.stale(c, where, pressed, raw === undefined ? 'herdr did not show its screen' : menu ? 'the menu changed' : 'the menu is no longer there');
         if (c.turnId !== this.o.turn()) throw this.stale(c, where, pressed, 'its turn ended');
         const now = this.o.mark?.();
         if (mark !== undefined && now !== mark) throw this.stale(c, where, pressed, 'a tool finished since the card opened (the menu there may be another with the same text)');
         if (expect !== undefined && menu.cursor !== expect) throw this.stale(c, where, pressed, 'the cursor is not where the last key put it');
+        if (expect !== undefined && (!(await pane.holds()) || this.closed)) throw this.stale(c, where, pressed, this.closed ? 'the session closed' : 'the pane no longer holds the agent this session follows');
         if (target === undefined) {
           try {
             target = optionOf(menu, decision, this.kind);
@@ -505,6 +613,7 @@ export class PaneCards {
           this.quiet = { fp: c.fp, until: Date.now() + this.pace.quietMs };
           return;
         }
+        prevCursor = menu.cursor;
         expect = key === 'down' ? menu.cursor + 1 : menu.cursor - 1;
       }
       throw this.stale(c, this.o.pane()?.where() ?? 'its terminal', pressed, 'the cursor did not reach the option');

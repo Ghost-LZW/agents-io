@@ -4,11 +4,13 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
+  badPaneStartupPolicy,
   compareSemver,
   encodeFrame,
   execCid,
   EXEC_FEATURES,
   EXEC_QUERY_OPS,
+  PaneStartupPolicySchema,
   parseSemver,
   PROTOCOL_VERSION,
   resolveSecretsDir,
@@ -27,6 +29,7 @@ import {
   type ModuleManifest,
   type ModuleStopOptions,
   type Origin,
+  type PaneStartupPolicy,
   type PlacementMachine,
   type PlacementMachineUpdate,
   type PlacementObserved,
@@ -88,6 +91,8 @@ export interface LocalPaneSection {
   closeIdleMs?: number | false;
   /** Soft cap on concurrently open host tabs (1..100, or `false` to disable). */
   maxOpenTabs?: number | false;
+  /** Machine-level policy for startup prompts shown in local pane-hosted sessions. */
+  startupPolicy?: PaneStartupPolicy;
 }
 
 export type ObserveAdoptMode = 'ask' | 'mux' | 'all';
@@ -178,6 +183,7 @@ const Keys = {
                 closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
                 closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
                 maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
+                startupPolicy: Type.Optional(PaneStartupPolicySchema),
               },
               { additionalProperties: false },
             ),
@@ -568,6 +574,10 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
   const models = ctx.valueAt('models') as LocalChildConfig['models'] | undefined;
   // Launch material (PL-12): the daemon's section, for this machine's panes in the child (only when it has one; the file's `~/` expanded here).
   const launch = ctx.valueAt('launchMaterial') as LocalChildConfig['launchMaterial'] | undefined;
+  if (s.pane?.startupPolicy) {
+    const bad = badPaneStartupPolicy(s.pane.startupPolicy);
+    if (bad) ctx.fail(`executors.local.pane.startupPolicy: ${bad}`);
+  }
   return {
     dir,
     instances,
@@ -757,7 +767,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
       machines: () => (host ? placementMachines(host) : []),
-      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
+      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
         placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf, o.namedOf),
       query: (machine: string, op: ExecQueryOp, args: Record<string, unknown>, signal?: AbortSignal) => {
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
@@ -823,7 +833,7 @@ export function placedAdapter(
   machine: string,
   target: string,
   cwdOf: (sessionKey: string) => string | undefined,
-  paneOf?: (sessionKey: string) => { label?: string } | undefined,
+  paneOf?: (sessionKey: string) => { label?: string; startupPolicy?: PaneStartupPolicy } | undefined,
   namedOf?: (sessionKey: string) => string | undefined,
 ): RemoteHarness {
   return new RemoteHarness({

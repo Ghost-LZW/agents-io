@@ -75,6 +75,8 @@ export interface FakeHerdrState {
   afterPaste?: (pane: string) => void;
   /** The screen a test scripts (a menu, a working turn); undefined: the input box as above. */
   screen?: (pane: string) => string | undefined;
+  /** Optional custom `agent list` entries (for codex/agy session reporting in tests). */
+  agents?: () => Record<string, unknown>[];
   /** What a key does on a scripted screen (after it is recorded). */
   onKey?: (pane: string, key: string) => void;
 }
@@ -155,7 +157,14 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         return ok({ id: '1', result: {} });
       }
       case 'agent list':
-        return ok({ id: '1', result: { agents: [...state.blocked].map((p) => ({ pane_id: p, agent: 'claude', agent_status: 'blocked' })) } });
+        return ok({
+          id: '1',
+          result: {
+            agents: state.agents
+              ? state.agents()
+              : [...state.blocked].map((p) => ({ pane_id: p, agent: 'claude', agent_status: 'blocked' })),
+          },
+        });
       case 'pane list':
         return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal, ...(state.exited.has(pane) ? { exited: true } : {}) })) } });
       case 'pane close': {

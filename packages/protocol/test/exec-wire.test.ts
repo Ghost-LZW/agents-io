@@ -115,7 +115,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -129,7 +129,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('pane additions (docs/design/session-placement §5.3, step 1a): open.pane in the closed list with its own closed fields, the open answer with hosting, pane, cwd and paneStart, the three pane codes with detail #PR-1 #PL-9', () => {
-    const paneOpen = { ...open, pane: { start: 'turn', label: 'Fix the README' } };
+    const paneOpen = { ...open, pane: { start: 'turn', label: 'Fix the README', startupPolicy: { trustRoots: ['~/repos'], cosmetic: 'ask' } } };
     expect(errors(ExecHostFrame, paneOpen)).toEqual([]);
     expect(execRefusedField(paneOpen)).toBeUndefined();
     expect(execRefusedField({ ...open, pane: { start: 'now', command: 'sh' } })).toBe('pane.command');
@@ -137,7 +137,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(ExecHostFrame, { ...open, pane: { start: 'later' } })).toBe(false);
     expect(check(ExecHostFrame, { ...open, pane: { start: 'now', label: 'x'.repeat(41) } })).toBe(false);
     expect(wire.EXEC_OPEN_FIELDS).toContain('pane');
-    expect(wire.EXEC_PANE_FIELDS).toEqual(['server', 'label', 'start']);
+    expect(wire.EXEC_PANE_FIELDS).toEqual(['server', 'label', 'start', 'startupPolicy']);
     const value = { esid: `e_${'a'.repeat(26)}`, mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p3' }, cwd: '~/src/app', paneStart: { state: 'pending' } };
     expect(check(wire.ExecOpenValue, value)).toBe(true);
     expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab' } } } })).toBe(true);

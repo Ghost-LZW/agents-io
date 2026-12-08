@@ -364,6 +364,67 @@
                       "type": "string"
                     }
                   ]
+                },
+                "startupPolicy": {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "properties": {
+                    "trustRoots": {
+                      "type": "array",
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "trust": {
+                      "anyOf": [
+                        {
+                          "const": "ask",
+                          "type": "string"
+                        },
+                        {
+                          "const": "auto",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "cosmetic": {
+                      "anyOf": [
+                        {
+                          "const": "ask",
+                          "type": "string"
+                        },
+                        {
+                          "const": "auto",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "bypassWarning": {
+                      "anyOf": [
+                        {
+                          "const": "ask",
+                          "type": "string"
+                        },
+                        {
+                          "const": "auto",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "apiKey": {
+                      "anyOf": [
+                        {
+                          "const": "ask",
+                          "type": "string"
+                        },
+                        {
+                          "const": "auto",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             },
