@@ -788,6 +788,7 @@ const KernelFile = Type.Object(
         {
           dir: Type.Optional(Type.String({ minLength: 1 })),
           local: Type.Optional(Type.Array(Type.String({ pattern: TENANT_NAME.source }))),
+          console: Type.Optional(Type.Object({ ...ConsoleServerKeys }, Closed)),
         },
         Closed,
       ),
@@ -1113,6 +1114,8 @@ export interface TenantsSettings {
   dir: string;
   /** Tenants trusted like the operator (TN-3 lifted). */
   local: string[];
+  /** Shared console listener config for named tenants (`tenants.console`, §15.2). */
+  console?: ConsoleConfig;
 }
 
 /** Request waiting policy (`policy.requests`, `agents.<name>.requests`, `bindings[].requests`, `RQ-7`). */
@@ -1195,6 +1198,7 @@ export interface ConsoleConfig {
   readonly [setting: string]: unknown;
 }
 export const DEFAULT_CONSOLE_PORT = 7464;
+export const DEFAULT_TENANT_CONSOLE_PORT = 7465;
 export const DEFAULT_WS_HEARTBEAT_MS = 30_000;
 export const DEFAULT_WS_HEARTBEAT_TIMEOUT_MS = 10_000;
 
@@ -1225,31 +1229,37 @@ export function consoleSettings(section: Readonly<Record<string, unknown>> | und
   return out;
 }
 
-function resolveConsole(c: ConfigFile['console'], harnesses: HarnessRegistry, channels: ChannelRegistry): ConsoleConfig {
+function resolveConsole(
+  c: ConfigFile['console'] | NonNullable<ConfigFile['tenants']>['console'],
+  harnesses: HarnessRegistry,
+  channels: ChannelRegistry,
+  section = 'console',
+  defaultPort = DEFAULT_CONSOLE_PORT,
+): ConsoleConfig {
   const host = c?.host ?? '127.0.0.1';
   if (!isLoopbackHost(host) && c?.allowRemote !== true)
-    fail(`console.host ${JSON.stringify(host)} is not a loopback address; the console only listens on loopback unless console.allowRemote is true`);
+    fail(`${section}.host ${JSON.stringify(host)} is not a loopback address; the console only listens on loopback unless ${section}.allowRemote is true`);
   const allowedHosts = (c?.allowedHosts ?? []).map((h, i) => {
     const n = h.replace(/^\[|\]$/g, '').toLowerCase();
-    if (!/^[a-z0-9.:-]+$/.test(n) || isWildcardHost(n)) fail(`console.allowedHosts[${i}]: ${JSON.stringify(h)} is not a host name or address (no port, no wildcard)`);
+    if (!/^[a-z0-9.:-]+$/.test(n) || isWildcardHost(n)) fail(`${section}.allowedHosts[${i}]: ${JSON.stringify(h)} is not a host name or address (no port, no wildcard)`);
     return n;
   });
   if (isWildcardHost(host) && c?.allowRemote === true && allowedHosts.length === 0)
-    fail(`console.host ${JSON.stringify(host)} listens on every interface: list the names remote browsers use in console.allowedHosts (the Host header is checked against them)`);
+    fail(`${section}.host ${JSON.stringify(host)} listens on every interface: list the names remote browsers use in ${section}.allowedHosts (the Host header is checked against them)`);
   const origins = (c?.origins ?? []).map((o, i) => {
     try {
       const u = new URL(o);
       if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== o.replace(/\/$/, '')) throw new Error('not an origin');
       return u.origin;
     } catch {
-      return fail(`console.origins[${i}]: ${JSON.stringify(o)} is not an origin (scheme://host[:port], no path)`);
+      return fail(`${section}.origins[${i}]: ${JSON.stringify(o)} is not an origin (scheme://host[:port], no path)`);
     }
   });
-  if (c?.uiUrl !== undefined && !/^https?:\/\//.test(c.uiUrl)) fail('console.uiUrl must be an http(s) URL');
+  if (c?.uiUrl !== undefined && !/^https?:\/\//.test(c.uiUrl)) fail(`${section}.uiUrl must be an http(s) URL`);
   return {
     enabled: c?.enabled ?? true,
     host,
-    port: c?.port ?? DEFAULT_CONSOLE_PORT,
+    port: c?.port ?? defaultPort,
     allowRemote: c?.allowRemote === true,
     allowedHosts,
     origins,
@@ -1257,7 +1267,7 @@ function resolveConsole(c: ConfigFile['console'], harnesses: HarnessRegistry, ch
     sessionTtlMs: c?.sessionTtlMs ?? 12 * 3_600_000,
     ...Object.assign({}, ...adminContributions(harnesses, channels).map(({ admin }) => consoleSettings(c, admin.console))),
     heartbeat: { intervalMs: c?.heartbeat?.intervalMs ?? DEFAULT_WS_HEARTBEAT_MS, timeoutMs: c?.heartbeat?.timeoutMs ?? DEFAULT_WS_HEARTBEAT_TIMEOUT_MS },
-    liveChannels: c?.liveChannels === true,
+    liveChannels: (c as ConfigFile['console'])?.liveChannels === true,
   };
 }
 
@@ -1632,6 +1642,10 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
         ]
       : undefined;
 
+  const tenants = c.tenants && !tenant ? tenantsSettings(raw, ctx.baseDir)! : undefined;
+  if (tenants && c.tenants?.console) {
+    tenants.console = resolveConsole(c.tenants.console, NO_REGISTRIES.harnessRegistry, NO_REGISTRIES.channelRegistry, 'tenants.console', DEFAULT_TENANT_CONSOLE_PORT);
+  }
   const config: Config = {
     dataDir,
     logPath: path(c.logPath ?? join(dataDir, 'log.sqlite')),
@@ -1700,7 +1714,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     ...(legacyRuleDeprecations !== undefined ? { legacyRuleDeprecations } : {}),
     ...(feed !== undefined ? { feed } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
-    ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
+    ...(tenants ? { tenants } : {}),
   };
   // After everything else, where the external MCP endpoint's settings were resolved before it was a
   // module: a file with several mistakes fails on the one it always did (the presets' resolved above).
