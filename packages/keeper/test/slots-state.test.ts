@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -14,13 +15,17 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   acquireSlotsLock,
   checkStepBackCompatibility,
+  defaultInspectPid,
   findFailedVersion,
+  getOwnPgid,
+  inspectPidFromProc,
   isPidAlive,
   keeperLockPath,
   keeperStatePath,
   otherSlot,
   readCurrentSlot,
   readKeeperState,
+  readOwnPgidFromProc,
   readSlotMeta,
   reapOrphanPid,
   recordFailedVersion,
@@ -479,5 +484,114 @@ describe('slots state, locking, and crash settlement', () => {
       { pid: 66666, sig: 'SIGTERM' },
       { pid: 66666, sig: 'SIGKILL' },
     ]);
+  });
+
+  it('reaps orphans via Linux /proc without requiring ps (handles spaces/parens in comm, NUL cmdline, PID 1 ownPgid, and safety guards) #TS-8', async () => {
+    const procRoot = makeTempDir('aio-fake-proc-');
+    const writeProc = (pid: number, comm: string, ppid: number, pgrp: number, cmdline: string[]) => {
+      const pdir = join(procRoot, String(pid));
+      mkdirSync(pdir, { recursive: true });
+      writeFileSync(pdir + '/stat', `${pid} (${comm}) S ${ppid} ${pgrp} ${pgrp} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`);
+      writeFileSync(pdir + '/cmdline', cmdline.length > 0 ? cmdline.join('\0') + '\0' : '');
+    };
+
+    // Container PID 1 keeper + own process PGID.
+    writeProc(1, 'node', 0, 1, ['/usr/local/bin/node', '/srv/aio/slots/a/packages/daemon/dist/cli.js', 'host', 'keep']);
+    writeProc(process.pid, 'node', 1, 7777, ['/usr/local/bin/node', 'keeper.js']);
+
+    // Detached orphan daemon whose comm contains spaces and parentheses.
+    writeProc(42001, 'node (worker 1)', 1, 42001, ['/usr/local/bin/node', '/srv/aio/slots/a/packages/daemon/dist/cli.js', 'serve']);
+    // Unrelated reused PID (`sshd`).
+    writeProc(42002, 'sshd', 1, 42002, ['/usr/sbin/sshd', '-D']);
+    // Process sharing keeper's own PGID (must NOT be signaled).
+    writeProc(42003, 'node', process.pid, 7777, ['/usr/local/bin/node', 'sibling.js']);
+    // Process with empty cmdline (falls back to comm).
+    writeProc(42004, 'aio', 1, 42004, []);
+
+    expect(readOwnPgidFromProc(procRoot, 1)).toBe(1);
+    expect(getOwnPgid({ procRoot, pid: 1 })).toBe(1);
+    expect(inspectPidFromProc(42001, procRoot)).toEqual({
+      pgid: 42001,
+      comm: 'node (worker 1)',
+      args: '/usr/local/bin/node /srv/aio/slots/a/packages/daemon/dist/cli.js serve',
+    });
+    expect(defaultInspectPid(42004, { procRoot })).toEqual({
+      pgid: 42004,
+      comm: 'aio',
+      args: 'aio',
+    });
+    expect(defaultInspectPid(999999, { procRoot })).toBeNull();
+
+    // 1. Reaping detached node orphan through fake /proc root escalates SIGTERM -> group -pid SIGKILL without calling ps.
+    const sent: Array<{ pid: number; sig: NodeJS.Signals }> = [];
+    let alive = true;
+    const prevPath = process.env.PATH;
+    process.env.PATH = ''; // Ensure `ps` cannot be executed even if anything tried!
+    try {
+      const r1 = await reapOrphanPid(42001, {
+        procRoot,
+        isPidAlive: () => alive,
+        sendSignal: (target, sig) => {
+          sent.push({ pid: target, sig });
+          if (sig === 'SIGKILL') alive = false;
+        },
+        selfDrainWaitMs: 10,
+        sigtermWaitMs: 15,
+        sigkillWaitMs: 50,
+        pollMs: 5,
+      });
+      expect(r1.outcome).toBe('sigkill');
+      expect(sent).toEqual([
+        { pid: 42001, sig: 'SIGTERM' },
+        { pid: -42001, sig: 'SIGKILL' },
+      ]);
+
+      // 2. Unrelated sshd process is refused.
+      sent.length = 0;
+      const r2 = await reapOrphanPid(42002, {
+        procRoot,
+        isPidAlive: () => true,
+        sendSignal: (target, sig) => sent.push({ pid: target, sig }),
+        selfDrainWaitMs: 10,
+        sigtermWaitMs: 10,
+        sigkillWaitMs: 10,
+      });
+      expect(r2.outcome).toBe('already_gone');
+      expect(sent).toEqual([]);
+
+      // 3. Process sharing keeper's own PGID is refused.
+      const r3 = await reapOrphanPid(42003, {
+        procRoot,
+        isPidAlive: () => true,
+        sendSignal: (target, sig) => sent.push({ pid: target, sig }),
+        selfDrainWaitMs: 10,
+        sigtermWaitMs: 10,
+        sigkillWaitMs: 10,
+      });
+      expect(r3.outcome).toBe('already_gone');
+      expect(sent).toEqual([]);
+
+      // 4. Zombie (`Z`) process is treated as already_gone without burning timers or entering degraded.
+      const zombieDir = join(procRoot, '42005');
+      mkdirSync(zombieDir, { recursive: true });
+      writeFileSync(
+        zombieDir + '/stat',
+        '42005 (node) Z 1 42005 42005 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n',
+      );
+      writeFileSync(zombieDir + '/cmdline', '');
+      expect(inspectPidFromProc(42005, procRoot)).toBeNull();
+      const r4 = await reapOrphanPid(42005, {
+        procRoot,
+        isPidAlive: () => true,
+        sendSignal: (target, sig) => sent.push({ pid: target, sig }),
+        selfDrainWaitMs: 10,
+        sigtermWaitMs: 10,
+        sigkillWaitMs: 10,
+      });
+      expect(r4.outcome).toBe('already_gone');
+      expect(sent).toEqual([]);
+    } finally {
+      process.env.PATH = prevPath;
+    }
   });
 });

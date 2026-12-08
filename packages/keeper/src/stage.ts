@@ -2,14 +2,19 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   cpSync,
+  createReadStream,
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -18,7 +23,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import type { SlotId } from '@agents-io/protocol';
 import {
   ensureSlotsDir,
@@ -67,7 +74,13 @@ export type CommandRunner = (
 ) => Promise<CommandRunResult>;
 
 /** Injectable fetch function for downloading `https://` tarballs and manifests. */
-export type FetchFn = (url: string) => Promise<{ ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> }>;
+export type FetchFn = (url: string) => Promise<{
+  ok: boolean;
+  status: number;
+  body?: ReadableStream<Uint8Array> | null;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+}>;
 
 export interface VersionProbeResult {
   version: string;
@@ -96,6 +109,7 @@ export interface StageSlotOptions {
 
 export interface PreflightCheckOptions {
   configPath?: string;
+  envFile?: string;
   againstSchema: number;
   timeoutMs?: number;
   runCommand?: CommandRunner;
@@ -326,15 +340,17 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
 export async function probeSlotVersion(
   slotRoot: string,
   entryRel: string,
-  opts: { runCommand?: CommandRunner; timeoutMs?: number } = {},
+  opts: { runCommand?: CommandRunner; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<VersionProbeResult> {
   const run = opts.runCommand ?? defaultCommandRunner;
-  const { command, prefixArgs } = buildEntryInvocation(slotRoot, entryRel);
+  const resolvedRoot = resolve(slotRoot);
+  const { command, prefixArgs } = buildEntryInvocation(resolvedRoot, entryRel);
   let res: CommandRunResult;
   try {
     res = await run(command, [...prefixArgs, 'host', 'version', '--json'], {
-      cwd: slotRoot,
+      cwd: resolvedRoot,
       timeoutMs: opts.timeoutMs ?? 15_000,
+      env: { ...process.env, ...opts.env, AIO_SLOT_DIR: resolvedRoot },
     });
   } catch (err) {
     throw new StageError(
@@ -403,12 +419,30 @@ function isManifestPath(source: string): boolean {
   return /\.json$/i.test(pathPart);
 }
 
+/** Fixed chunk size (64 KiB) used for streaming SHA-256 hashing and gzip/tar header inspection. */
+export const TAR_INSPECT_STREAM_CHUNK_BYTES = 64 * 1024;
+
+/** Maximum byte size permitted for a single tar metadata pseudo-entry (PAX `x`/`g`, GNU `L`/`K`). */
+export const MAX_TAR_META_BYTES = 1024 * 1024;
+
 export function sha256Buffer(buf: Uint8Array): string {
   return createHash('sha256').update(buf).digest('hex');
 }
 
 export function sha256File(filePath: string): string {
-  return sha256Buffer(readFileSync(filePath));
+  const hash = createHash('sha256');
+  const fd = openSync(filePath, 'r');
+  const chunk = Buffer.allocUnsafe(TAR_INSPECT_STREAM_CHUNK_BYTES);
+  try {
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n <= 0) break;
+      hash.update(chunk.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 function assertTarEntrySafe(entry: string): string {
@@ -487,25 +521,29 @@ function isZeroBlock(buf: Buffer, offset: number): boolean {
 }
 
 /**
- * Inspect gzipped tar headers BEFORE extracting a single byte:
+ * Inspect gzipped tar headers BEFORE extracting a single byte, streaming with bounded memory:
+ * - Never buffers the decompressed tarball or file payloads in RAM: holds only fixed 64 KiB
+ *   read/gunzip stream chunks, a 512-byte tar header buffer, at most `MAX_TAR_META_BYTES` (1 MiB)
+ *   for a single PAX/GNU long-name metadata entry, and the set of symlink paths in the archive.
  * - Rejects hardlinks (`'1'`), devices (`'3'`, `'4'`), FIFOs (`'6'`), and unknown special types.
  * - Rejects path traversal (`..`), absolute paths, and null bytes.
  * - Rejects absolute symlink targets, symlinks escaping the archive root, and entries written
  *   through an earlier symlink directory in the archive.
  */
-function inspectGzipTarHeaders(tarballPath: string): void {
-  let tarBuf: Buffer;
-  try {
-    tarBuf = gunzipSync(readFileSync(tarballPath));
-  } catch (err) {
-    throw new StageError(
-      'invalid_source',
-      `failed to decompress tarball ${tarballPath}: ${(err as Error).message}`,
-      2,
-    );
-  }
+export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> {
+  const fileStream = createReadStream(tarballPath, { highWaterMark: 16 * 1024 });
+  const gunzip = createGunzip({ chunkSize: TAR_INSPECT_STREAM_CHUNK_BYTES });
 
-  let offset = 0;
+  const parser: { state: 'header' | 'skip' | 'meta' | 'done' } = { state: 'header' };
+  const headerBuf = Buffer.alloc(512);
+  let headerFilled = 0;
+  let skipRemaining = 0;
+
+  let metaType: 'x' | 'g' | 'L' | 'K' = 'x';
+  let metaBuf: Buffer = Buffer.alloc(0);
+  let metaFilled = 0;
+  let metaPadBytes = 0;
+
   let entryCount = 0;
   let globalPax: Record<string, string> = {};
   let nextPax: Record<string, string> | null = null;
@@ -513,45 +551,79 @@ function inspectGzipTarHeaders(tarballPath: string): void {
   let nextLongLink: string | null = null;
   const seenSymlinks = new Set<string>();
 
-  while (offset + 512 <= tarBuf.length) {
-    if (isZeroBlock(tarBuf, offset)) break;
-    const header = tarBuf.subarray(offset, offset + 512);
-    offset += 512;
+  const applyMeta = () => {
+    if (metaType === 'x') {
+      nextPax = parsePaxHeaders(metaBuf);
+    } else if (metaType === 'g') {
+      globalPax = { ...globalPax, ...parsePaxHeaders(metaBuf) };
+    } else if (metaType === 'L') {
+      nextLongName = metaBuf.toString('utf8').replace(/\0.*$/, '');
+    } else if (metaType === 'K') {
+      nextLongLink = metaBuf.toString('utf8').replace(/\0.*$/, '');
+    }
+    metaBuf = Buffer.alloc(0);
+    metaFilled = 0;
+  };
 
-    const rawType = header[156]!;
+  const processHeader = () => {
+    if (isZeroBlock(headerBuf, 0)) {
+      parser.state = 'done';
+      return;
+    }
+
+    const rawType = headerBuf[156]!;
     const typeflag = rawType === 0 ? '0' : String.fromCharCode(rawType);
-    const rawSize = parseTarSize(header.subarray(124, 136));
-    const effectiveSize =
-      nextPax?.size !== undefined ? Number.parseInt(nextPax.size, 10) : rawSize;
-    if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
-      throw new StageError('invalid_source', `corrupt tar entry size`, 2);
-    }
-    const dataBlocks = Math.ceil(effectiveSize / 512) * 512;
-    const dataSlice = tarBuf.subarray(offset, Math.min(tarBuf.length, offset + effectiveSize));
-    offset += dataBlocks;
+    const rawSize = parseTarSize(headerBuf.subarray(124, 136));
 
-    // Metadata pseudo-entries (PAX and GNU long path/link).
-    if (typeflag === 'x') {
-      nextPax = parsePaxHeaders(dataSlice);
-      continue;
-    }
-    if (typeflag === 'g') {
-      globalPax = { ...globalPax, ...parsePaxHeaders(dataSlice) };
-      continue;
-    }
-    if (typeflag === 'L') {
-      nextLongName = dataSlice.toString('utf8').replace(/\0.*$/, '');
-      continue;
-    }
-    if (typeflag === 'K') {
-      nextLongLink = dataSlice.toString('utf8').replace(/\0.*$/, '');
-      continue;
+    // Metadata pseudo-entries (PAX and GNU long path/link) always use their own header's `rawSize`,
+    // never an earlier PAX `size` override intended for the following target entry.
+    if (typeflag === 'x' || typeflag === 'g' || typeflag === 'L' || typeflag === 'K') {
+      if (!Number.isSafeInteger(rawSize) || rawSize < 0) {
+        throw new StageError('invalid_source', `corrupt tar metadata size`, 2);
+      }
+      if (rawSize > MAX_TAR_META_BYTES) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive metadata entry (type "${typeflag}") exceeds ${MAX_TAR_META_BYTES} bytes`,
+          2,
+        );
+      }
+      const metaBlocks = Math.ceil(rawSize / 512) * 512;
+      metaType = typeflag;
+      metaBuf = Buffer.allocUnsafe(rawSize);
+      metaFilled = 0;
+      metaPadBytes = metaBlocks - rawSize;
+      if (rawSize === 0) {
+        applyMeta();
+        if (metaPadBytes > 0) {
+          skipRemaining = metaPadBytes;
+          parser.state = 'skip';
+        } else {
+          headerFilled = 0;
+          parser.state = 'header';
+        }
+      } else {
+        parser.state = 'meta';
+      }
+      return;
     }
 
     const pax = { ...globalPax, ...(nextPax ?? {}) };
-    const rawName = readTarString(header, 0, 100);
-    const prefix = readTarString(header, 345, 155);
-    const rawLink = readTarString(header, 157, 100);
+    let effectiveSize = rawSize;
+    if (pax.size !== undefined) {
+      if (!/^\d+$/.test(pax.size)) {
+        throw new StageError('invalid_source', `corrupt PAX tar entry size: ${pax.size}`, 2);
+      }
+      effectiveSize = Number(pax.size);
+    }
+    if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0 || effectiveSize > Number.MAX_SAFE_INTEGER - 512) {
+      throw new StageError('invalid_source', `corrupt tar entry size`, 2);
+    }
+    const dataBlocks = Math.ceil(effectiveSize / 512) * 512;
+
+    const rawName = readTarString(headerBuf, 0, 100);
+    const prefix = readTarString(headerBuf, 345, 155);
+    const rawLink = readTarString(headerBuf, 157, 100);
 
     const entryPath = pax.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
     const linkTarget = pax.linkpath ?? nextLongLink ?? rawLink;
@@ -616,7 +688,6 @@ function inspectGzipTarHeaders(tarballPath: string): void {
           2,
         );
       }
-      // Lexical check relative to root: posix.join('root', parentDir, linkTarget) cannot traverse above 'root'.
       const relCheck = posix.relative('/__archive_root__', posix.resolve('/__archive_root__', parentDir, linkTarget));
       if (relCheck.startsWith('..') || relCheck.startsWith('/')) {
         throw new StageError(
@@ -627,8 +698,77 @@ function inspectGzipTarHeaders(tarballPath: string): void {
       }
       if (normPath) seenSymlinks.add(normPath);
     }
+
+    if (dataBlocks > 0) {
+      skipRemaining = dataBlocks;
+      parser.state = 'skip';
+    } else {
+      headerFilled = 0;
+      parser.state = 'header';
+    }
+  };
+
+  fileStream.on('error', (err) => {
+    if (!gunzip.destroyed) gunzip.destroy(err);
+  });
+  fileStream.pipe(gunzip);
+  try {
+    for await (const rawChunk of gunzip) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+      let pos = 0;
+      while (pos < chunk.length && parser.state !== 'done') {
+        if (parser.state === 'header') {
+          const need = 512 - headerFilled;
+          const take = Math.min(need, chunk.length - pos);
+          chunk.copy(headerBuf, headerFilled, pos, pos + take);
+          headerFilled += take;
+          pos += take;
+          if (headerFilled === 512) {
+            processHeader();
+          }
+        } else if (parser.state === 'skip') {
+          const take = Math.min(skipRemaining, chunk.length - pos);
+          skipRemaining -= take;
+          pos += take;
+          if (skipRemaining === 0) {
+            headerFilled = 0;
+            parser.state = 'header';
+          }
+        } else if (parser.state === 'meta') {
+          const need = metaBuf.length - metaFilled;
+          const take = Math.min(need, chunk.length - pos);
+          chunk.copy(metaBuf, metaFilled, pos, pos + take);
+          metaFilled += take;
+          pos += take;
+          if (metaFilled === metaBuf.length) {
+            applyMeta();
+            if (metaPadBytes > 0) {
+              skipRemaining = metaPadBytes;
+              parser.state = 'skip';
+            } else {
+              headerFilled = 0;
+              parser.state = 'header';
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof StageError) throw err;
+    throw new StageError(
+      'invalid_source',
+      `failed to decompress tarball ${tarballPath}: ${(err as Error).message}`,
+      2,
+    );
+  } finally {
+    fileStream.unpipe(gunzip);
+    if (!fileStream.destroyed) fileStream.destroy();
+    if (!gunzip.destroyed) gunzip.destroy();
   }
 
+  if (parser.state === 'meta' || (parser.state === 'header' && headerFilled > 0)) {
+    throw new StageError('invalid_source', `truncated tar archive in ${tarballPath}`, 2);
+  }
   if (entryCount === 0) {
     throw new StageError('invalid_source', `tarball ${tarballPath} is empty`, 2);
   }
@@ -745,7 +885,7 @@ async function extractTarballSafely(
   run: CommandRunner,
 ): Promise<void> {
   // 1. Inspect every tar header (types, paths, link targets) BEFORE unpacking a single byte.
-  inspectGzipTarHeaders(tarballPath);
+  await inspectGzipTarHeaders(tarballPath);
 
   // 2. Extract into isolated temp directory.
   mkdirSync(destDir, { recursive: true, mode: 0o700 });
@@ -793,8 +933,19 @@ async function downloadToFile(url: string, destFile: string, fetchFn: FetchFn): 
   if (!resp.ok) {
     throw new StageError('download_failed', `HTTP ${resp.status} while fetching ${url}`, 2);
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  writeFileSync(destFile, buf, { mode: 0o600 });
+  try {
+    if (resp.body) {
+      await pipeline(
+        Readable.fromWeb(resp.body as unknown as import('node:stream/web').ReadableStream),
+        createWriteStream(destFile, { mode: 0o600 }),
+      );
+      return;
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    writeFileSync(destFile, buf, { mode: 0o600 });
+  } catch (err) {
+    throw new StageError('download_failed', `failed to download ${url}: ${(err as Error).message}`, 2);
+  }
 }
 
 interface ParsedManifest {
@@ -1112,7 +1263,7 @@ export async function runPreflightCheck(
   slot: SlotId,
   opts: PreflightCheckOptions,
 ): Promise<PreflightCheckResult> {
-  const dir = slotDir(slotsDir, slot);
+  const dir = resolve(slotDir(slotsDir, slot));
   const meta = readSlotMeta(slotsDir, slot);
   const entry = meta?.entry ?? resolveSlotEntry(dir);
   const run = opts.runCommand ?? defaultCommandRunner;
@@ -1122,6 +1273,9 @@ export async function runPreflightCheck(
   if (opts.configPath) {
     args.push('--config', opts.configPath);
   }
+  if (opts.envFile) {
+    args.push('--env-file', opts.envFile);
+  }
   args.push('--against-schema', String(opts.againstSchema), '--json');
 
   let res: CommandRunResult;
@@ -1129,7 +1283,7 @@ export async function runPreflightCheck(
     res = await run(command, args, {
       cwd: dir,
       timeoutMs: opts.timeoutMs ?? 30_000,
-      env: opts.env,
+      env: { ...process.env, ...opts.env, AIO_SLOT_DIR: dir },
     });
   } catch (err) {
     return {

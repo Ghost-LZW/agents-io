@@ -104,6 +104,7 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   slotsDir: string;
   dataDir?: string;
   configPath?: string;
+  envFile?: string;
   tokenFile?: string;
   daemonArgs?: string[];
   keeperVersion?: string;
@@ -643,12 +644,15 @@ export class KeeperSupervisor {
   // ---- Spawning & strict 'exit' fence -------------------------------------
 
   private spawnSlotChild(slot: SlotId, meta: SlotMetadata, prewarm: boolean): ManagedChild {
-    const dir = slotDir(this.slotsDir, slot);
+    const dir = resolve(slotDir(this.slotsDir, slot));
     const { command, prefixArgs } = buildEntryInvocation(dir, meta.entry);
     const gen = ++this.gen;
 
     const args: string[] = [...prefixArgs, 'serve'];
     if (this.opts.configPath) args.push('--config', this.opts.configPath);
+    if (this.opts.envFile && !this.opts.daemonArgs?.includes('--env-file')) {
+      args.push('--env-file', this.opts.envFile);
+    }
     if (this.opts.tokenFile) args.push('--token-file', this.opts.tokenFile);
     if (this.opts.daemonArgs) args.push(...this.opts.daemonArgs);
 
@@ -657,6 +661,7 @@ export class KeeperSupervisor {
       ...this.opts.env,
       AIO_KEEPER_CONTROL: '1',
       AIO_SLOT: slot,
+      AIO_SLOT_DIR: dir,
       AIO_SLOT_VERSION: meta.version,
       AIO_KEEPER_GEN: String(gen),
       AIO_PREWARM: prewarm ? '1' : '0',
@@ -1652,6 +1657,7 @@ export class KeeperSupervisor {
 
         const checkRes = await runPreflightCheck(this.slotsDir, targetSlot, {
           configPath: this.opts.configPath,
+          ...(this.opts.envFile ? { envFile: this.opts.envFile } : {}),
           againstSchema,
           runCommand: this.opts.runCommand,
           env: this.opts.env,
@@ -2213,10 +2219,14 @@ export class KeeperSupervisor {
       this.signalCleanup = null;
     }
 
-    const { command, prefixArgs } = buildEntryInvocation(slotDir(this.slotsDir, currentSlot), currentMeta.entry);
+    const nextSlotDir = resolve(slotDir(this.slotsDir, currentSlot));
+    const { command, prefixArgs } = buildEntryInvocation(nextSlotDir, currentMeta.entry);
     const keepArgs = this.opts.originalKeepArgs ?? ['--slots-dir', this.slotsDir];
     // POSIX `execve(file, argv, env)` maps `argv[0]` to the program name (`command`).
-    execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], process.env);
+    execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], {
+      ...process.env,
+      AIO_SLOT_DIR: nextSlotDir,
+    });
   }
 
   private async handleRestoreBackup(

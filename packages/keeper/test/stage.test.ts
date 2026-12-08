@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  createWriteStream,
   existsSync,
   linkSync,
   lstatSync,
@@ -12,9 +13,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createGzip } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   compareSemver,
+  inspectGzipTarHeaders,
+  MAX_TAR_META_BYTES,
   readCurrentSlot,
   readSlotMeta,
   resolveSlotEntry,
@@ -356,22 +360,27 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
     expect(schemaRes.exitCode).toBe(65);
     expect(schemaRes.code).toBe('incompatible_rollback_schema');
 
-    // Injectable command runner verifies exact CLI args passed.
+    // Injectable command runner verifies exact CLI args passed (including --env-file and AIO_SLOT_DIR).
     let capturedArgs: string[] = [];
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
     const mocked = await runPreflightCheck(slotsDir, 'a', {
       configPath: '/etc/aio/config.json',
+      envFile: '/etc/aio/secret/.env.live',
       againstSchema: 3,
-      runCommand: async (_cmd, args) => {
+      runCommand: async (_cmd, args, opts) => {
         capturedArgs = args;
+        capturedEnv = opts?.env;
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, version: '0.2.0', schemaVersion: 2, minReaderVersion: 1 }), stderr: '' };
       },
     });
     expect(mocked.ok).toBe(true);
-    expect(capturedArgs.slice(-6)).toEqual(['host', 'check', '--config', '/etc/aio/config.json', '--against-schema', '3', '--json'].slice(-6));
     expect(capturedArgs).toContain('--config');
     expect(capturedArgs).toContain('/etc/aio/config.json');
+    expect(capturedArgs).toContain('--env-file');
+    expect(capturedArgs).toContain('/etc/aio/secret/.env.live');
     expect(capturedArgs).toContain('--against-schema');
     expect(capturedArgs).toContain('3');
+    expect(capturedEnv?.AIO_SLOT_DIR).toBe(slotDir(slotsDir, 'a'));
     // Non-schema check failure (exitCode 1) on a target with higher minReaderVersion must NOT be
     // misclassified as `incompatible_rollback_schema` (so --allow-irreversible-migration cannot bypass it).
     const brokenIrrevRes = await runPreflightCheck(slotsDir, 'b', {
@@ -394,4 +403,139 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
     expect(brokenIrrevRes.exitCode).toBe(1);
     expect(brokenIrrevRes.code).toBe('check_failed');
   });
+
+  it('streams large tarball inspection with bounded memory without holding the decompressed archive in RAM #TS-5', async () => {
+    const makeUstarHeader = (name: string, size: number, typeflag = '0', linkname = ''): Buffer => {
+      const h = Buffer.alloc(512, 0);
+      h.write(name, 0, 100, 'utf8');
+      h.write('0000644\0', 100, 8, 'ascii');
+      h.write('0000000\0', 108, 8, 'ascii');
+      h.write('0000000\0', 116, 8, 'ascii');
+      h.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+      h.write('00000000000\0', 136, 12, 'ascii');
+      h.fill(0x20, 148, 156);
+      h.write(typeflag, 156, 1, 'ascii');
+      if (linkname) h.write(linkname, 157, 100, 'utf8');
+      h.write('ustar\0', 257, 6, 'ascii');
+      h.write('00', 263, 2, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += h[i]!;
+      h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+      return h;
+    };
+
+    const writeChunk = (stream: NodeJS.WritableStream, buf: Buffer): Promise<void> =>
+      new Promise((res, rej) => {
+        const ok = stream.write(buf, (err) => (err ? rej(err) : undefined));
+        if (ok) res();
+        else stream.once('drain', res);
+      });
+
+    const work = makeTempDir('aio-large-tar-');
+    const slotsDir = makeTempDir('aio-large-slots-');
+    const largeTar = join(work, 'large-200mb-trailing-bad.tar.gz');
+    const payloadMb = 200;
+    const payloadBytes = payloadMb * 1024 * 1024; // 200 MiB uncompressed, compresses to ~200 KiB on disk
+    const zeroMb = Buffer.alloc(1024 * 1024, 0);
+
+    const gz = createGzip({ level: 1 });
+    const out = createWriteStream(largeTar);
+    const done = new Promise<void>((res, rej) => {
+      out.once('finish', res);
+      out.once('error', rej);
+      gz.once('error', rej);
+    });
+    gz.pipe(out);
+    await writeChunk(gz, makeUstarHeader('big-payload.bin', payloadBytes, '0'));
+    for (let i = 0; i < payloadMb; i++) {
+      await writeChunk(gz, zeroMb);
+    }
+    // Place an unsafe hardlink AFTER the 200 MiB payload to prove inspection streamed all the way through.
+    await writeChunk(gz, makeUstarHeader('evil-hardlink.txt', 0, '1', 'big-payload.bin'));
+    await writeChunk(gz, Buffer.alloc(1024, 0));
+    gz.end();
+    await done;
+
+    const baseArrayBuffers = process.memoryUsage().arrayBuffers;
+    let peakDelta = 0;
+    const sample = () => {
+      const delta = process.memoryUsage().arrayBuffers - baseArrayBuffers;
+      if (delta > peakDelta) peakDelta = delta;
+    };
+    const timer = setInterval(sample, 2);
+    try {
+      await expect(stageSlot(slotsDir, 'a', largeTar)).rejects.toMatchObject({
+        code: 'unsafe_archive',
+        exitCode: 2,
+      });
+      sample();
+    } finally {
+      clearInterval(timer);
+    }
+    // Streaming inspection must never buffer the 200 MiB uncompressed tarball in memory
+    // (`gunzipSync` would allocate >= 200 MiB; streaming holds only 64 KiB I/O chunks + V8 transient pool).
+    expect(peakDelta).toBeLessThan(48 * 1024 * 1024);
+
+    // Valid large 200 MiB tarball (no trailing unsafe entry) passes streaming inspection cleanly.
+    const validLargeTar = join(work, 'large-200mb-valid.tar.gz');
+    const gz2 = createGzip({ level: 1 });
+    const out2 = createWriteStream(validLargeTar);
+    const done2 = new Promise<void>((res, rej) => {
+      out2.once('finish', res);
+      out2.once('error', rej);
+      gz2.once('error', rej);
+    });
+    gz2.pipe(out2);
+    await writeChunk(gz2, makeUstarHeader('big-payload.bin', payloadBytes, '0'));
+    for (let i = 0; i < payloadMb; i++) {
+      await writeChunk(gz2, zeroMb);
+    }
+    await writeChunk(gz2, Buffer.alloc(1024, 0));
+    gz2.end();
+    await done2;
+    await expect(inspectGzipTarHeaders(validLargeTar)).resolves.toBeUndefined();
+
+    // PAX extended header (`x`) with traversal path and oversized metadata (> MAX_TAR_META_BYTES) are rejected.
+    const paxTar = join(work, 'bad-pax.tar.gz');
+    const paxLine = '22 path=../pax-escape\n';
+    const paxPayload = Buffer.from(paxLine, 'utf8');
+    const paxPad = Buffer.alloc(Math.ceil(paxPayload.length / 512) * 512 - paxPayload.length, 0);
+    const gz3 = createGzip({ level: 1 });
+    const out3 = createWriteStream(paxTar);
+    const done3 = new Promise<void>((res, rej) => {
+      out3.once('finish', res);
+      out3.once('error', rej);
+      gz3.once('error', rej);
+    });
+    gz3.pipe(out3);
+    await writeChunk(gz3, makeUstarHeader('PaxHeaders/file', paxPayload.length, 'x'));
+    await writeChunk(gz3, paxPayload);
+    await writeChunk(gz3, paxPad);
+    await writeChunk(gz3, makeUstarHeader('safe-fallback.txt', 0, '0'));
+    await writeChunk(gz3, Buffer.alloc(1024, 0));
+    gz3.end();
+    await done3;
+    await expect(inspectGzipTarHeaders(paxTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+
+    const hugeMetaTar = join(work, 'huge-meta.tar.gz');
+    const gz4 = createGzip({ level: 1 });
+    const out4 = createWriteStream(hugeMetaTar);
+    const done4 = new Promise<void>((res, rej) => {
+      out4.once('finish', res);
+      out4.once('error', rej);
+      gz4.once('error', rej);
+    });
+    gz4.pipe(out4);
+    await writeChunk(gz4, makeUstarHeader('LongLink', MAX_TAR_META_BYTES + 1, 'L'));
+    await writeChunk(gz4, Buffer.alloc(1024, 0));
+    gz4.end();
+    await done4;
+    await expect(inspectGzipTarHeaders(hugeMetaTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+  }, 30_000);
 });

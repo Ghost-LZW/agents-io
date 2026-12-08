@@ -1968,6 +1968,7 @@ export class Gateway {
       this.configStore = o.consoleFactory.configStore({
         path: c.source.path,
         ...(c.source.envFile ? { envFile: c.source.envFile } : {}),
+        ...(c.source.slotDir ? { slotDir: c.source.slotDir } : {}),
         ...(o.consoleEnv ? { env: o.consoleEnv } : {}),
         ...(c.tenant ? { tenant: c.tenant } : {}),
         // The console validates and redacts the file against the kinds and types this daemon runs,

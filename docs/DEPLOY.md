@@ -14,6 +14,8 @@ Default `<slotsDir>` is `<dataDir>/slots` (overridable via `--slots-dir <dir>` o
 <slotsDir>/                    (mode 0700, owned by service user)
 ├── a/                         Slot A installation (self-contained release dir)
 │   ├── slot.json              { version, schemaVersion, minReaderVersion, stagedAt, entry, ... }
+│   ├── release.json           (optional) { "version": "<semver>" } declaring release version
+│   ├── plugins/               (optional) Slot-bundled feature/channel/harness plugins
 │   └── ...                    packages/daemon/dist/cli.js (or bin/aio) + node_modules/
 ├── b/                         Slot B installation
 ├── current -> a               Atomic symlink (flipped after probation, or at cutover if irreversible)
@@ -39,6 +41,29 @@ Default `<slotsDir>` is `<dataDir>/slots` (overridable via `--slots-dir <dir>` o
 - **Unix socket path length**: On macOS (`sun_path` limit 103 bytes) and Linux (107 bytes), keep `<slotsDir>/keeper.sock` and `<dataDir>/run/aio.sock` short. (`host.lock` automatically falls back to a short hashed path under `<tmpdir>/aio-lock-<uid>/` when `<dataDir>/host.lock` exceeds 103 bytes.)
 - **`noexec` mounts**: Pure JavaScript runs via `node <path>` even on `noexec` volumes, **however** if a release bundles native `.node` addons or standalone `aio-exec` binaries, mount `<slotsDir>` **without `noexec`**.
 - **Single-host writer lock**: Never mount the same `<dataDir>` over NFS/SMB or share it across two simultaneous pods/hosts — SQLite WAL requires local POSIX block storage (`ext4`, `xfs`, `apfs`, or a cloud ReadWriteOnce volume).
+- **Streaming release staging**: Tarball SHA-256 verification and tar header security inspection stream in fixed 64 KiB chunks (with a 1 MiB cap per PAX/GNU long-path metadata entry), never buffering the compressed or decompressed release payload in keeper RAM.
+
+### 1.1 Release Layout: Bundled Plugins & Version Declaration
+
+A release directory or tarball can carry its own version declaration and plugin packages directly inside the slot so plugin updates roll out and roll back atomically with the host:
+
+```text
+<slot>/
+├── release.json                 # { "version": "0.1.20261208083001+abc1234" } (SemVer 2.0.0)
+├── packages/daemon/dist/cli.js  # (or bin/aio / package.json bin.aio)
+├── node_modules/
+└── plugins/                     # Optional slot-scoped plugins (feature, channel, harness)
+    ├── my-feature-plugin/       # package.json (exports["."] / main) + dist/
+    └── @org/my-channel-plugin/
+```
+
+- **Version declaration (`release.json`)**: If `<slot>/release.json` exists, `aio host version`, `aio --version`, `aio host check`, `--seed`, and `aio host update` read its SemVer `"version"` field instead of `packages/daemon/package.json` (which stays constant across builds). Use a strictly increasing SemVer such as `0.1.<UTC_YYYYMMDDHHMMSS>+<commit>` so `--seed` orders releases monotonically and `served`/`failed` never collide. Extra metadata keys in `release.json` (e.g., `builtAt`, plugin commits) are allowed; malformed JSON or a non-SemVer `"version"` fails fast. When `release.json` is absent, `packages/daemon/package.json` is used as before.
+- **Slot-scoped plugin resolution**: For bare module specifiers in `modules[]`, `channels[]` (`type: "module"`), and `harnesses.*` (`use: "module"`), resolution follows a fixed, documented order:
+  1. `<slotDir>/plugins/<pkg>` — checked first, ahead of config-dir `node_modules` and `NODE_PATH`, guaranteeing that a standby slot during `host check`, `prewarm`, `activate`, and `probation` always loads its own release's copy of a plugin and never the active slot's.
+  2. Config directory (`dirname(configPath)`) `node_modules` / standard Node resolution (unchanged).
+  3. `<slotDir>/node_modules/<pkg>` — fallback when not found in (1) or (2).
+
+  Relative and absolute paths (`./...`, `../...`, `/...`, `~/...`) continue resolving against `dirname(configPath)`. The keeper sets `AIO_SLOT_DIR` automatically for `host version`, `host check`, `prewarm`, `serve`, and `keeper-reload` (and standalone invocations of `<release>/packages/daemon/dist/cli.js` also detect `<release>` when `release.json` or `plugins/` is present), so deployments do not need `NODE_PATH` wrapper scripts.
 
 ---
 
@@ -53,12 +78,13 @@ sudo install -d -o aio -g aio -m 0700 /var/lib/agents-io /var/lib/agents-io/slot
 sudo -u aio node /opt/agents-io-seed/packages/daemon/dist/cli.js \
   host keep \
   --config /etc/agents-io/aio.config.json \
+  --env-file /etc/agents-io/.env.live \
   --data-dir /var/lib/agents-io \
   --slots-dir /var/lib/agents-io/slots \
   --seed /opt/agents-io-seed
 ```
 
-`--seed <dir>` populates `slots/a` and `slots/current -> a` only when `slots/current` is absent or `<seed>` is strictly newer by SemVer, so it never overwrites a newer in-place updated slot on restart.
+`--seed <dir>` populates `slots/a` and `slots/current -> a` only when `slots/current` is absent or `<seed>` is strictly newer by SemVer (`release.json` when present, else `package.json`), so it never overwrites a newer in-place updated slot on restart. `--env-file` is forwarded automatically to both the running daemon (`serve`) and read-only pre-flight checks (`host check`) during `aio host update`.
 
 ### 2.2 Linux (`systemd`)
 
@@ -81,6 +107,7 @@ Environment=AIO_SLOTS_DIR=/var/lib/agents-io/slots
 ExecStart=/usr/bin/node /var/lib/agents-io/slots/current/packages/daemon/dist/cli.js \
   host keep \
   --config /etc/agents-io/aio.config.json \
+  --env-file /etc/agents-io/.env.live \
   --data-dir /var/lib/agents-io \
   --slots-dir /var/lib/agents-io/slots \
   --probation 10m
@@ -180,7 +207,7 @@ Running **one pod/container with `aio host keep` inside on a single ReadWriteOnc
 | **Detached harnesses (`aio-hold`, `codex`)** | Survive in-place `aio host update` inside the same container PID namespace. | Terminated on every pod replacement. |
 | **Probation & quarantine** | Full 10-minute probation, version quarantine, and automatic step-back built in. | Orchestrator deletes old pod as soon as new pod is Ready. |
 
-Use **in-place `aio host update`** for routine `agents-io` version upgrades, and normal container restarts (`SIGTERM` → keeper drains → volume reattaches → new container starts) for base-image / Node.js runtime upgrades.
+Use **in-place `aio host update`** for routine `agents-io` and slot-bundled plugin upgrades, and normal container restarts (`SIGTERM` → keeper drains → volume reattaches → new container starts) for base-image / Node.js runtime upgrades. On Linux, orphan PID reaping reads `/proc/<pid>/stat` and `/proc/<pid>/cmdline` directly, so slim images (such as `node:24-slim` without `ps`/`procps`) work with no extra OS packages.
 
 ### 3.2 Container Entrypoint Pattern (`--seed`)
 
@@ -200,12 +227,13 @@ ENV AIO_SLOTS_DIR=/data/slots
 VOLUME ["/data"]
 
 ENTRYPOINT ["node", "/opt/agents-io-seed/packages/daemon/dist/cli.js", "host", "keep"]
-CMD ["--config", "/data/aio.config.json", "--data-dir", "/data", "--slots-dir", "/data/slots", "--seed", "/opt/agents-io-seed", "--probation", "10m"]
+CMD ["--config", "/data/aio.config.json", "--env-file", "/etc/aio/secret/.env.live", "--data-dir", "/data", "--slots-dir", "/data/slots", "--seed", "/opt/agents-io-seed", "--probation", "10m"]
 ```
 
 - On first boot (empty `/data/slots`), `--seed` populates `slots/a` and `slots/current -> a`.
 - On subsequent container restarts, if you already pushed a newer version via `aio host update`, `--seed` sees the active slot is same or newer and leaves it untouched.
-- When you build a newer base image with a newer `agents-io` SemVer, `--seed` upgrades the slot automatically on container startup.
+- When you build a newer base image with a newer `release.json` SemVer, `--seed` upgrades the slot automatically on container startup.
+- Passing `--env-file` on `host keep` ensures both `serve` and pre-flight `host check` resolve `env:` references from your mounted Secret file.
 
 ### 3.3 Docker Compose Example
 
@@ -265,6 +293,7 @@ spec:
           image: registry.example.com/agents-io:0.1.0
           args:
             - --config=/data/aio.config.json
+            - --env-file=/etc/aio/secret/.env.live
             - --data-dir=/data
             - --slots-dir=/data/slots
             - --seed=/opt/agents-io-seed
@@ -318,10 +347,14 @@ aio host version --json
 
 ### Pre-Flight Validation (Read-Only)
 
-Validate a candidate release directory against your live config and current schema without touching SQLite or interrupting the running daemon:
+Validate a candidate release directory against your live config, env file, plugins, and current schema without touching SQLite or interrupting the running daemon (catches missing `env:` variables and plugins whose expected export is missing, non-function, or malformed before handover):
 
 ```bash
-aio host check /path/to/release-0.2.0 --config /etc/agents-io/aio.config.json --against-schema 1 --json
+aio host check /path/to/release-0.2.0 \
+  --config /etc/agents-io/aio.config.json \
+  --env-file /etc/agents-io/.env.live \
+  --against-schema 1 \
+  --json
 ```
 
 ### Standard (Reversible) Update

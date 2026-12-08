@@ -16,8 +16,10 @@ import {
   DaemonUnavailable,
   LocalClient,
   TokenError,
+  checkHarnessModule,
   readTokenFile,
   tokenPath,
+  type ModuleLaunch,
 } from '@agents-io/kernel';
 import type { HostSlotsStatus, SlotId } from '@agents-io/protocol';
 import { loadConfig, loadConfigModules } from './defaults.js';
@@ -35,11 +37,11 @@ import { parseDuration } from './watch-spec.js';
 export const HOST_USAGE = `aio host — manage a two-slot agents-io host (keeper supervisor, updates, rollback)
 
 usage
-  aio host keep           [--slots-dir <dir>] [--config <path>] [--token-file <path>]
+  aio host keep           [--slots-dir <dir>] [--config <path>] [--env-file <path>] [--token-file <path>]
                           [--probation <dur>] [--seed <dir>] [--link]
                           [--data-dir <dir>] [--socket <path>] [--console] [--listen <host:port>]
   aio host status         [--slots-dir <dir>] [--socket <path>] [--config <path>] [--json]
-  aio host check          [<source>] [--config <path>] [--against-schema <n>] [--json]
+  aio host check          [<source>] [--config <path>] [--env-file <path>] [--against-schema <n>] [--json]
   aio host update <src>   [--wait] [--wait-probation] [--timeout <dur>] [--retry]
                           [--probation <dur>] [--allow-irreversible-migration]
                           [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
@@ -125,7 +127,7 @@ function resolveSlotsDirForCmd(
 ): string {
   const explicit = strVal(values, 'slots-dir');
   if (explicit) return resolve(explicit);
-  return resolveDefaultSlotsDir(strVal(values, 'config'), strVal(values, 'data-dir'), env);
+  return resolveDefaultSlotsDir(strVal(values, 'config'), strVal(values, 'data-dir'), env, strVal(values, 'env-file'));
 }
 
 function resolveDataDirForKeep(
@@ -289,7 +291,6 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
   const seedLink = boolVal(values, 'link');
 
   const daemonArgs: string[] = [];
-  if (envFile) daemonArgs.push('--env-file', envFile);
   if (strVal(values, 'data-dir')) daemonArgs.push('--data-dir', resolve(strVal(values, 'data-dir')!));
   if (strVal(values, 'socket')) daemonArgs.push('--socket', resolve(strVal(values, 'socket')!));
   if (boolVal(values, 'console')) daemonArgs.push('--console');
@@ -315,6 +316,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
     slotsDir,
     ...(dataDir ? { dataDir } : {}),
     ...(configPath ? { configPath } : {}),
+    ...(envFile ? { envFile } : {}),
     ...(tokenFile ? { tokenFile } : {}),
     ...(probationMs !== undefined ? { probationMs } : {}),
     ...(seedDir ? { seedDir } : {}),
@@ -552,7 +554,10 @@ async function runCheck(args: string[], env: NodeJS.ProcessEnv): Promise<number>
     if (againstSchema !== undefined) childArgs.push('--against-schema', String(againstSchema));
     if (asJson) childArgs.push('--json');
 
-    const res = await defaultCommandRunner(command, childArgs, { cwd: sourceDir, env });
+    const res = await defaultCommandRunner(command, childArgs, {
+      cwd: sourceDir,
+      env: { ...env, AIO_SLOT_DIR: sourceDir },
+    });
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     return res.exitCode;
@@ -572,6 +577,12 @@ async function runCheck(args: string[], env: NodeJS.ProcessEnv): Promise<number>
     const registries = await loadConfigModules(loadOpts);
     const c = loadConfig({ ...loadOpts, ...registries });
     dataDir = c.dataDir;
+
+    for (const [name, inst] of Object.entries(c.harnesses)) {
+      if (inst.kind === 'module' && !inst.unavailable) {
+        await checkHarnessModule({ name, module: inst.launch as ModuleLaunch });
+      }
+    }
 
     const tenants = new Tenants({ configPath: c.source!.path, registries, readOnly: true });
     const prep = await tenants.prepareAll();

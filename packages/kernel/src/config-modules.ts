@@ -52,8 +52,10 @@ export type ImportConfigModules = (raw: unknown, o: { baseDir: string; harnessRe
  */
 export async function loadConfigModules(o: LoadOptions = {}): Promise<ConfigModules> {
   const { path, raw } = readConfigFile(o);
+  const slotDir = o.slotDir ?? ((o.env ?? process.env).AIO_SLOT_DIR?.trim() || undefined);
   return importConfigModules(raw, {
     baseDir: dirname(path),
+    ...(slotDir ? { slotDir } : {}),
     ...(o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {}),
     ...(o.channelRegistry ? { channelRegistry: o.channelRegistry } : {}),
     ...(o.harnessRegistry ? { harnessRegistry: o.harnessRegistry } : {}),
@@ -76,20 +78,26 @@ export async function loadConfigModules(o: LoadOptions = {}): Promise<ConfigModu
  * A file naming no module files gives the registries back as they are. `importModules` in the
  * answer imports another version of the file over the same given registries.
  */
-export async function importConfigModules(raw: unknown, o: { baseDir: string; moduleRegistry?: ModuleRegistry; channelRegistry?: ChannelRegistry; harnessRegistry?: HarnessRegistry }): Promise<ConfigModules> {
-  const base = { moduleRegistry: o.moduleRegistry ?? NO_REGISTRIES.moduleRegistry, channelRegistry: o.channelRegistry ?? NO_REGISTRIES.channelRegistry, harnessRegistry: o.harnessRegistry ?? NO_REGISTRIES.harnessRegistry };
+export async function importConfigModules(raw: unknown, o: { baseDir: string; slotDir?: string; moduleRegistry?: ModuleRegistry; channelRegistry?: ChannelRegistry; harnessRegistry?: HarnessRegistry }): Promise<ConfigModules> {
+  const base = {
+    moduleRegistry: o.moduleRegistry ?? NO_REGISTRIES.moduleRegistry,
+    channelRegistry: o.channelRegistry ?? NO_REGISTRIES.channelRegistry,
+    harnessRegistry: o.harnessRegistry ?? NO_REGISTRIES.harnessRegistry,
+    ...(o.slotDir ? { slotDir: o.slotDir } : {}),
+  };
   const importModules: ImportConfigModules = (next, at) => importConfigModules(next, { ...base, baseDir: at.baseDir, ...(at.harnessRegistry ? { harnessRegistry: at.harnessRegistry } : {}) });
   let { moduleRegistry, channelRegistry } = base;
   const { harnessRegistry } = base;
+  const slotDir = o.slotDir;
   const file = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const path = configPath(o.baseDir);
   // A module channel entry's file, as the config's resolution finds it (`moduleChannelType` `resolve`).
-  const fileOf = (spec: string): { file: string } | { error: string } => resolveModuleFile(spec, isModulePath(spec) ? path(spec) : undefined, path('.'));
+  const fileOf = (spec: string): { file: string } | { error: string } => resolveModuleFile(spec, isModulePath(spec) ? path(spec) : undefined, path('.'), slotDir);
 
   const entries = Array.isArray(file.modules) ? file.modules : [];
   for (const [index, e] of entries.entries()) {
     if (!isEntry(e)) continue;
-    const ref = resolveModuleEntry(e, index, path);
+    const ref = resolveModuleEntry(e, index, path, slotDir);
     const where = `modules[${index}] (module ${ref.module})`;
     const manifest = await loadFeatureModule({ file: ref.module, ...(ref.export !== undefined ? { export: ref.export } : {}), where }).catch((err: Error) => {
       throw new ConfigError(err.message);
@@ -125,6 +133,9 @@ export async function importConfigModules(raw: unknown, o: { baseDir: string; mo
       const loaded = await loadChannelFile({ file: r.file, ...(e.export !== undefined ? { export: e.export } : {}), where }).catch((err: Error) => {
         throw new ConfigError(err.message);
       });
+      if ('other' in loaded) {
+        throw new ConfigError(`${where}: ${loaded.what} is not a function`);
+      }
       if (!('descriptor' in loaded)) continue;
       const d = loaded.descriptor;
       const bad = badChannelModule(d as unknown as Partial<Record<string, unknown>>);
