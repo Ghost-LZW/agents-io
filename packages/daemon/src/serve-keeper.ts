@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { computeOwnKeeperFingerprint, computeSlotKeeperFingerprint } from '@agents-io/keeper';
@@ -848,6 +848,9 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     let startedGw: Gateway;
     try {
       const http = tenantSup.httpFor('', true);
+      const releaseRoot =
+        resolveReleaseRoot() ??
+        (existsSync(join(DAEMON_REPO_ROOT, 'packages', 'daemon', 'package.json')) ? DAEMON_REPO_ROOT : undefined);
       startedGw = await Gateway.start({
         config: c,
         ...registries,
@@ -858,6 +861,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
           ? { schemaVersion: info.schemaVersion, minReaderVersion: info.minReaderVersion }
           : {}),
         slotsStatus: () => latestSlotsStatus,
+        release: {
+          version: info.version,
+          ...(releaseRoot ? { root: releaseRoot } : {}),
+          dataDir: c.dataDir,
+        },
         logger: (level, msg) => console.error(`[aio] ${level}: ${msg}`),
         claimAccounts: tenantSup.claimFor(''),
         tenantFrames: tenantSup,

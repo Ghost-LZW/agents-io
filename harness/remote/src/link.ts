@@ -4,6 +4,7 @@ import {
   EXEC_CLOSE,
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
+  EXEC_UPDATE_LIMITS,
   ExecBye,
   ExecEv,
   ExecHello,
@@ -14,6 +15,8 @@ import {
   ExecRes,
   ExecRpc,
   ExecRpcCancel,
+  ExecUpdateChunkGet,
+  ExecUpdateStatus,
   type ExecHostFrame,
   type ExecRpcResult,
 } from '@agents-io/protocol';
@@ -40,6 +43,7 @@ export class HostLink implements LinkHandle {
   features: readonly string[] | undefined;
   live = false;
   private closed = false;
+  private chunkInFlight = false;
   private lastRecv = Date.now();
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly inFlightRpcs = new Map<string, AbortController>();
@@ -188,6 +192,26 @@ export class HostLink implements LinkHandle {
           this.inFlightRpcs.get(f.id)?.abort('cancel');
         }
         return;
+      case 'update.chunk.get':
+        if (this.live && check(ExecUpdateChunkGet, f)) {
+          if (this.chunkInFlight) {
+            this.send({
+              t: 'update.chunk',
+              id: f.id,
+              ok: false,
+              error: { code: 'busy', message: 'chunk transfer already in flight on this link' },
+            });
+            return;
+          }
+          this.chunkInFlight = true;
+          void this.dispatchUpdateChunk(f);
+        }
+        return;
+      case 'update.status':
+        if (this.live && check(ExecUpdateStatus, f)) {
+          this.host.updateStatus(this, f);
+        }
+        return;
       case 'ping':
         if (check(ExecPing, f)) this.send({ t: 'pong', ts: f.ts });
         return;
@@ -201,6 +225,25 @@ export class HostLink implements LinkHandle {
       default:
         // A frame type this host does not know: ignored, so the executor can be newer.
         return;
+    }
+  }
+
+  private async dispatchUpdateChunk(req: ExecUpdateChunkGet): Promise<void> {
+    try {
+      const waitBackpressure = async (): Promise<boolean> => {
+        const deadline = Date.now() + 10_000;
+        while (!this.closed && this.ws.readyState === this.ws.OPEN) {
+          if (this.ws.bufferedAmount <= EXEC_UPDATE_LIMITS.wsBackpressureBytes) return true;
+          if (Date.now() >= deadline) return false;
+          await new Promise<void>((r) => setTimeout(r, 10));
+        }
+        return false;
+      };
+      const res = await this.host.serveUpdateChunk(req, waitBackpressure);
+      if (!res || this.closed || this.ws.readyState !== this.ws.OPEN) return;
+      this.send(res);
+    } finally {
+      this.chunkInFlight = false;
     }
   }
 

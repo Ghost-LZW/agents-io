@@ -4,10 +4,12 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
+  compareSemver,
   encodeFrame,
   execCid,
   EXEC_FEATURES,
   EXEC_QUERY_OPS,
+  parseSemver,
   PROTOCOL_VERSION,
   resolveSecretsDir,
   type AdminContext,
@@ -15,6 +17,8 @@ import {
   type ExecObservedChild,
   type ExecPaneTab,
   type ExecQueryOp,
+  type ExecutorUpdatePolicy,
+  type ExecutorVersionRelation,
   type KernelContext,
   type KernelOutcome,
   type ModuleActionResult,
@@ -23,6 +27,7 @@ import {
   type ModuleStopOptions,
   type Origin,
   type PlacementMachine,
+  type PlacementMachineUpdate,
   type PlacementObserved,
   type SessionAdoptArgs,
   type RenderedMessage,
@@ -100,6 +105,12 @@ export interface ExecutorsSection {
   observe?: {
     adopt?: ObserveAdoptMode | Record<string, ObserveAdoptMode>;
   };
+  /** Executor self-update policy and bundle/mirror source (§2.2, §2.4). */
+  update?: {
+    policy?: ExecutorUpdatePolicy | Record<string, ExecutorUpdatePolicy>;
+    bundle?: string;
+    url?: string;
+  };
 }
 
 /** `executors` resolved. */
@@ -110,6 +121,12 @@ export interface ExecutorsConfig {
   local?: LocalChildConfig;
   /** Resolved automatic adoption policy (`default`: `"ask"`, plus per-machine overrides). */
   observeAdopt: { default: ObserveAdoptMode; perMachine: Record<string, ObserveAdoptMode> };
+  /** Resolved executor update policy and bundle/mirror settings. */
+  update?: {
+    policy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> };
+    bundle?: string;
+    url?: string;
+  };
 }
 
 const Keys = {
@@ -160,6 +177,27 @@ const Keys = {
       { additionalProperties: false },
     ),
   ),
+  /** Executor self-update policy (`offered` default) and optional portable bundle path or `https://` mirror URL. */
+  update: Type.Optional(
+    Type.Object(
+      {
+        policy: Type.Optional(
+          Type.Union([
+            Type.Literal('automatic'),
+            Type.Literal('offered'),
+            Type.Literal('pinned'),
+            Type.Record(
+              Type.String({ minLength: 1, maxLength: 128 }),
+              Type.Union([Type.Literal('automatic'), Type.Literal('offered'), Type.Literal('pinned')]),
+            ),
+          ]),
+        ),
+        bundle: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+        url: Type.Optional(Type.String({ pattern: '^https://[^\\s]+$' })),
+      },
+      { additionalProperties: false },
+    ),
+  ),
 };
 
 /** What `aio executor …` sends (`module.connect`'s `hello`); `panes.clean` is `aio panes clean` (session-placement §5.7). */
@@ -169,27 +207,111 @@ export type ExecutorCommand =
   | { op: 'reject'; name: string }
   | { op: 'revoke'; name: string }
   | { op: 'list' }
+  | { op: 'update'; name?: string; all?: boolean; force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number }
   | { op: 'panes.clean'; machine?: string; dryRun?: boolean; force?: boolean; unknown?: boolean };
 
 /** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where, and whether it opens herdr tabs. */
-export type MachineListEntry = MachineView & { live: boolean; kinds?: string[]; defaultCwd?: string; pane?: { state: string; default: 'pane' | 'headless' } };
+export type MachineListEntry = MachineView & {
+  live: boolean;
+  kinds?: string[];
+  defaultCwd?: string;
+  pane?: { state: string; default: 'pane' | 'headless' };
+  version?: string;
+  versionRelation?: ExecutorVersionRelation;
+  update?: PlacementMachineUpdate;
+};
+
+/** One per-machine result item from `aio executor update` / `POST /api/executors/[:machine]/update`. */
+export interface UpdateMachineOutcome {
+  machine: string;
+  action: 'updated' | 'started' | 'skipped' | 'failed' | 'rolled_back' | 'timeout';
+  reason?: string;
+  code?: string;
+  fromVersion?: string;
+  toVersion?: string;
+  quarantinedVersion?: string;
+}
 
 /** The approve card's button ids: `executors:<approve|reject>:<machineId>:<joinedAt>` (the join it shows). */
 export const EXECUTORS_ACTION_PREFIX = 'executors:';
 
 /** What the console's routes and the card's buttons act through: the running module's (per kernel context, never a module-level singleton). */
-const running = new WeakMap<KernelContext, { act(op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown; list(): unknown }>();
+const running = new WeakMap<
+  KernelContext,
+  {
+    act(op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown;
+    list(): unknown;
+    update(name: string | undefined, opts: { all?: boolean; force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number }): Promise<{ ok: boolean; exitCode: number; code?: string; message?: string; items?: UpdateMachineOutcome[]; item?: UpdateMachineOutcome }>;
+  }
+>();
 
 const Machines = Type.Array(Type.Record(Type.String(), Type.Unknown()));
 const Answer = Type.Record(Type.String(), Type.Unknown());
+const UpdateBody = Type.Optional(
+  Type.Object(
+    {
+      force: Type.Optional(Type.Boolean()),
+      retry: Type.Optional(Type.Boolean()),
+      wait: Type.Optional(Type.Boolean()),
+      timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 3_600_000 })),
+    },
+    { additionalProperties: false },
+  ),
+);
 
-/** The console's part (`ModuleManifest.admin`): the machines, and the owner's three buttons. */
+/** The console's part (`ModuleManifest.admin`): the machines, and the owner's approve/reject/revoke/update controls. */
 const consoleRoutes: AdminRoute[] = [
   { method: 'GET', path: '/api/executors', status: 200, response: Machines, handle: (_req, ctx) => withRunning(ctx, (m) => m.list()) },
   ...(['approve', 'reject', 'revoke'] as const).map(
     (op): AdminRoute => ({ method: 'POST', path: `/api/executors/:machine/${op}`, status: 200, response: Answer, handle: (req, ctx) => withRunning(ctx, (m) => m.act(op, req.params.machine ?? '', 'owner (console)')) }),
   ),
+  {
+    method: 'POST',
+    path: '/api/executors/update',
+    status: 200,
+    body: UpdateBody,
+    response: Answer,
+    handle: (req, ctx) => handleUpdateRoute(ctx, undefined, req.body, true),
+  },
+  {
+    method: 'POST',
+    path: '/api/executors/:machine/update',
+    status: 200,
+    body: UpdateBody,
+    response: Answer,
+    handle: (req, ctx) => handleUpdateRoute(ctx, req.params.machine ?? '', req.body, false),
+  },
 ];
+
+async function handleUpdateRoute(
+  ctx: AdminContext,
+  machine: string | undefined,
+  rawBody: unknown,
+  all: boolean,
+): Promise<{ status: number; body: unknown }> {
+  const m = ctx.kernel ? running.get(ctx.kernel) : undefined;
+  if (!m) return { status: 503, body: { error: { code: 'unavailable', message: 'the executors module is not running' } } };
+  const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as { force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number };
+  const res = await m.update(machine, {
+    all,
+    ...(b.force ? { force: true } : {}),
+    ...(b.retry ? { retry: true } : {}),
+    ...(b.wait ? { wait: true } : {}),
+    ...(b.timeoutMs !== undefined ? { timeoutMs: b.timeoutMs } : {}),
+  });
+  if (res.ok) {
+    return { status: 200, body: all ? { ok: true, items: res.items ?? [] } : (res.item ?? { ok: true }) };
+  }
+  const status =
+    res.code === 'unknown_machine'
+      ? 404
+      : res.code === 'timeout'
+        ? 504
+        : res.code === 'failed' || res.code === 'rolled_back'
+          ? 500
+          : 409;
+  return { status, body: { error: { code: res.code ?? 'update_failed', message: res.message ?? 'executor update failed' }, ...(res.items ? { items: res.items } : {}), ...(res.item ? { item: res.item } : {}) } };
+}
 
 function withRunning(ctx: AdminContext, fn: (m: NonNullable<ReturnType<typeof running.get>>) => unknown): { status: number; body: unknown } {
   const m = ctx.kernel ? running.get(ctx.kernel) : undefined;
@@ -220,6 +342,9 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         for (const k of ['listen', 'publicUrl', 'local'] as const) {
           if (s[k] !== undefined) ctx.fail(`${ctx.where}.${k}: the host sets a tenant's executor listener and local executor (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
         }
+        if (s.update?.bundle !== undefined) {
+          ctx.fail(`${ctx.where}.update.bundle: a non-local tenant cannot read host bundle paths (TN-3)`);
+        }
       }
       const local = s.local ? localChildConfig(s.local === true ? {} : s.local, ctx) : undefined;
       const rawAdopt = s.observe?.adopt;
@@ -229,13 +354,38 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
           : rawAdopt && typeof rawAdopt === 'object'
             ? { default: rawAdopt['*'] ?? 'ask', perMachine: Object.fromEntries(Object.entries(rawAdopt).filter(([k]) => k !== '*')) }
             : { default: 'ask', perMachine: {} };
-      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}), observeAdopt };
+      let update: ExecutorsConfig['update'];
+      if (s.update !== undefined) {
+        const rawPolicy = s.update.policy;
+        const policy: NonNullable<ExecutorsConfig['update']>['policy'] =
+          typeof rawPolicy === 'string'
+            ? { default: rawPolicy, perMachine: {} }
+            : rawPolicy && typeof rawPolicy === 'object'
+              ? { default: rawPolicy['*'] ?? 'offered', perMachine: Object.fromEntries(Object.entries(rawPolicy).filter(([k]) => k !== '*')) }
+              : { default: 'offered', perMachine: {} };
+        let url: string | undefined;
+        if (s.update.url !== undefined) {
+          let parsedUrl: URL | undefined;
+          try {
+            parsedUrl = new URL(s.update.url);
+          } catch {
+            ctx.fail(`${ctx.where}.update.url: invalid URL`);
+          }
+          if (!parsedUrl || parsedUrl.protocol !== 'https:') {
+            ctx.fail(`${ctx.where}.update.url: must use https://`);
+          }
+          url = s.update.url;
+        }
+        const bundle = s.update.bundle !== undefined ? ctx.path(s.update.bundle) : undefined;
+        update = { policy, ...(bundle !== undefined ? { bundle } : {}), ...(url !== undefined ? { url } : {}) };
+      }
+      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}), observeAdopt, ...(update ? { update } : {}) };
     },
   },
   cli: {
     executor: {
-      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json]   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
-      options: { approved: 'boolean', json: 'boolean' },
+      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json] | update <machine>|--all [--force] [--retry] [--wait] [--timeout <dur>] [--json]   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
+      options: { approved: 'boolean', json: 'boolean', all: 'boolean', force: 'boolean', retry: 'boolean', wait: 'boolean', timeout: 'string' },
       run: (a) => executorCli(a),
     },
     panes: {
@@ -414,8 +564,20 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         ...(kernel.retryDeferredListen ? { onBecameLive: kernel.retryDeferredListen } : {}),
       });
       host.stopping = false;
+      host.configureUpdate({
+        ...(kernel.release?.version ? { version: kernel.release.version } : {}),
+        ...(kernel.release?.root ? { releaseRoot: kernel.release.root } : {}),
+        ...(kernel.release?.dataDir ? { dataDir: kernel.release.dataDir } : {}),
+        ...(cfg.update?.bundle ? { explicitBundle: cfg.update.bundle } : {}),
+        ...(cfg.update?.url ? { url: cfg.update.url } : {}),
+        ...(cfg.update?.policy ? { policy: cfg.update.policy } : {}),
+      });
       host.joinWaiting = (j) => void cards.send(j);
-      running.set(kernel, { act, list: () => host!.enroll.list().map((m) => ({ ...m, live: host!.isLive(m.machineId) })) });
+      running.set(kernel, {
+        act,
+        list: () => listMachines(host!),
+        update: (name, opts) => updateCommand(host!, name, opts),
+      });
       // The module's log, also when a remote harness's open created the host first.
       host.log = (l, m, d) => kernel.log(l, m, d);
       host.audit = (machineId, what, data) => {
@@ -546,6 +708,16 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         if (op === 'panes.clean') {
           const c = (hello ?? {}) as Record<string, unknown>;
           return panesClean(kernel, host, { ...(typeof c.machine === 'string' && c.machine ? { machine: c.machine } : {}), dryRun: c.dryRun === true, force: c.force === true, unknown: c.unknown === true }).then((value): KernelOutcome => ({ ok: true, value }));
+        }
+        if (op === 'update') {
+          const c = (hello ?? {}) as Record<string, unknown>;
+          return updateCommand(host, typeof c.name === 'string' && c.name ? c.name : undefined, {
+            all: c.all === true,
+            force: c.force === true,
+            retry: c.retry === true,
+            wait: c.wait === true,
+            ...(typeof c.timeoutMs === 'number' && Number.isFinite(c.timeoutMs) ? { timeoutMs: c.timeoutMs } : {}),
+          }).then((res): KernelOutcome => ({ ok: true, value: res }));
         }
         return { ok: true, value: command(host, hello, act) };
       } catch (e) {
@@ -772,13 +944,28 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
   }
 }
 
-/** `aio executor list`: every machine's row, whether it is connected, the kinds it drives and its default directory (from its last `hello`). */
+/** `aio executor list`: every machine's row, whether it is connected, the kinds it drives, its default directory, and update/version status. */
 function listMachines(host: ExecutorHost): MachineListEntry[] {
   return host.enroll.list().map((m) => {
     const kinds = [...new Set(host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive').map((i) => i.kind))];
     const info = host.execInfo(m.machineId);
     const defaultCwd = info?.defaultCwd;
-    return { ...m, live: host.isLive(m.machineId), ...(kinds.length ? { kinds } : {}), ...(defaultCwd !== undefined ? { defaultCwd } : {}), ...(info?.pane ? { pane: { state: info.pane.state, default: info.pane.default } } : {}) };
+    const isLocal = m.name === LOCAL_MACHINE_NAME;
+    const version = isLocal ? (host.hostReleaseVersion() ?? info?.version) : info?.version;
+    const versionRelation: ExecutorVersionRelation | undefined = isLocal
+      ? (version ? 'current' : undefined)
+      : (version || host.hostReleaseVersion() ? host.versionRelationOf(version) : undefined);
+    const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
+    return {
+      ...m,
+      live: host.isLive(m.machineId),
+      ...(kinds.length ? { kinds } : {}),
+      ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+      ...(info?.pane ? { pane: { state: info.pane.state, default: info.pane.default } } : {}),
+      ...(version !== undefined ? { version } : {}),
+      ...(versionRelation !== undefined ? { versionRelation } : {}),
+      ...(update ? { update } : {}),
+    };
   });
 }
 
@@ -798,9 +985,15 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
       const driven = host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive');
       const info = host.execInfo(m.machineId);
       const live = host.isLive(m.machineId);
+      const isLocal = m.name === LOCAL_MACHINE_NAME;
+      const version = isLocal ? (host.hostReleaseVersion() ?? info?.version) : info?.version;
+      const versionRelation: ExecutorVersionRelation | undefined = isLocal
+        ? (version ? 'current' : undefined)
+        : (version || host.hostReleaseVersion() ? host.versionRelationOf(version) : undefined);
+      const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
       return {
         name: m.name,
-        self: m.name === LOCAL_MACHINE_NAME,
+        self: isLocal,
         ...(m.hostname ? { hostname: m.hostname } : {}),
         state: live ? 'ready' : 'away',
         ...(!live && m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}),
@@ -811,6 +1004,9 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         // Feature `session.pane`: it can open an agent in a new herdr tab (as its executor said at its last hello).
         ...(info?.pane ? { pane: { mux: 'herdr', state: info.pane.state, ...(info.pane.servers ? { servers: [...info.pane.servers] } : {}), default: info.pane.default, kinds: [...info.pane.kinds] } } : {}),
         observed: observed.filter((e) => e.machineId === m.machineId).map(observedEntry),
+        ...(version !== undefined ? { version } : {}),
+        ...(versionRelation !== undefined ? { versionRelation } : {}),
+        ...(update ? { update } : {}),
       };
     });
 }
@@ -908,16 +1104,406 @@ function observedChildrenMeta(e: ObservedView): Pick<PlacementObserved, 'running
   };
 }
 
+// ---- aio executor update orchestration -------------------------------------------------
+
+const DEFAULT_EXECUTOR_UPDATE_WAIT_MS = 180_000;
+
+function parseDurationMs(raw: string): number {
+  const trimmed = raw.trim();
+  const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i.exec(trimmed);
+  if (!m) throw new Error(`invalid duration ${JSON.stringify(raw)}`);
+  const num = Number(m[1]);
+  const unit = (m[2] ?? 'ms').toLowerCase();
+  const mult = unit === 'ms' ? 1 : unit === 's' ? 1_000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+  const ms = Math.round(num * mult);
+  if (!Number.isFinite(ms) || ms < 1) throw new Error(`duration out of range: ${JSON.stringify(raw)}`);
+  return ms;
+}
+
+function updateExitCodeFor(code: string | undefined): number {
+  switch (code) {
+    case 'no_bundle':
+    case 'usage':
+      return 2;
+    case 'pinned':
+    case 'unsupported':
+    case 'unmanaged':
+    case 'quarantined':
+    case 'managed_by_host':
+    case 'downgrade_refused':
+      return 65;
+    case 'unreachable':
+      return 69;
+    case 'busy':
+    case 'machine_away':
+      return 75;
+    case 'timeout':
+      return 124;
+    default:
+      return 1;
+  }
+}
+
+async function waitForMachineUpdate(
+  host: ExecutorHost,
+  machineId: string,
+  targetVersion: string,
+  fromVersion: string | undefined,
+  startSeq: number,
+  timeoutMs: number,
+): Promise<{ status: 'updated' | 'failed' | 'rolled_back' | 'unmanaged' | 'timeout'; report?: PlacementMachineUpdate; version?: string }> {
+  const sameTargetVersion = Boolean(fromVersion && parseSemver(fromVersion) && compareSemver(fromVersion, targetVersion) === 0);
+  return new Promise((resolve) => {
+    let settled = false;
+    let sawFreshTransition = false;
+
+    const evaluate = () => {
+      if (settled) return;
+      const m = host.enroll.machineById(machineId);
+      if (!m) return;
+      if (host.updateSeqOf(machineId) <= startSeq) return;
+      const info = host.execInfo(machineId);
+      const view = host.machineUpdateView(machineId, m.name);
+      if (view.state === 'staging' || view.state === 'switching' || view.state === 'probation') {
+        sawFreshTransition = true;
+      }
+      if (view.state === 'unmanaged') {
+        finish({ status: 'unmanaged', report: view, ...(info?.version ? { version: info.version } : {}) });
+        return;
+      }
+      if (view.state === 'failed') {
+        finish({ status: 'failed', report: view, ...(info?.version ? { version: info.version } : {}) });
+        return;
+      }
+      if (view.state === 'rolled_back') {
+        finish({ status: 'rolled_back', report: view, ...(info?.version ? { version: info.version } : {}) });
+        return;
+      }
+      if (view.state === 'idle' && info?.version && compareSemver(info.version, targetVersion) === 0) {
+        if (sameTargetVersion && !sawFreshTransition) return;
+        finish({ status: 'updated', report: view, version: info.version });
+        return;
+      }
+      if (sawFreshTransition && view.state === 'idle' && info?.version && compareSemver(info.version, targetVersion) !== 0) {
+        finish({ status: 'rolled_back', report: view, version: info.version });
+        return;
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish({ status: 'timeout' });
+    }, timeoutMs);
+    timer.unref?.();
+
+    const unsub = host.onUpdateChange(evaluate);
+    const finish = (out: { status: 'updated' | 'failed' | 'rolled_back' | 'unmanaged' | 'timeout'; report?: PlacementMachineUpdate; version?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsub();
+      resolve(out);
+    };
+
+    evaluate();
+  });
+}
+
+async function triggerSingleUpdate(
+  host: ExecutorHost,
+  name: string,
+  opts: { force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number },
+): Promise<{ ok: boolean; exitCode: number; code?: string; message?: string; item: UpdateMachineOutcome }> {
+  if (name === LOCAL_MACHINE_NAME) {
+    const msg = `${LOCAL_MACHINE_NAME} is managed by the host (use 'aio host update')`;
+    return { ok: false, exitCode: 65, code: 'managed_by_host', message: msg, item: { machine: name, action: 'skipped', code: 'managed_by_host', reason: msg } };
+  }
+  const m = host.machine(name);
+  if (!m || m.state !== 'approved') {
+    const msg = `no approved machine ${name}`;
+    return { ok: false, exitCode: 1, code: 'unknown_machine', message: msg, item: { machine: name, action: 'failed', code: 'unknown_machine', reason: msg } };
+  }
+  const release = host.releaseOfferFor(m.name);
+  if (!release) {
+    const msg = 'no portable executor bundle available on this host';
+    return { ok: false, exitCode: 2, code: 'no_bundle', message: msg, item: { machine: name, action: 'failed', code: 'no_bundle', reason: msg } };
+  }
+  const fromVersion = host.execInfo(m.machine_id)?.version;
+  if (!host.isLive(m.machine_id)) {
+    const msg = `${name} is away (offline)`;
+    return { ok: false, exitCode: 75, code: 'machine_away', message: msg, item: { machine: name, action: 'failed', code: 'machine_away', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+  const features = host.execInfo(m.machine_id)?.features ?? [];
+  if (!features.includes(EXEC_FEATURES.update)) {
+    const msg = `${name}'s executor is older and does not support remote updates`;
+    return { ok: false, exitCode: 65, code: 'unsupported', message: msg, item: { machine: name, action: 'failed', code: 'unsupported', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+  const view = host.machineUpdateView(m.machine_id, m.name);
+  if (!view.managed || view.state === 'unmanaged') {
+    const msg = `${name} is running unmanaged (start this executor with 'aio exec keep')`;
+    return { ok: false, exitCode: 65, code: 'unmanaged', message: msg, item: { machine: name, action: 'failed', code: 'unmanaged', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+  if (view.state === 'staging' || view.state === 'switching' || view.state === 'probation') {
+    const msg = `update already in progress on ${name} (${view.state})`;
+    return { ok: false, exitCode: 75, code: 'busy', message: msg, item: { machine: name, action: 'failed', code: 'busy', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+  if (view.quarantinedVersion === release.version && !opts.retry) {
+    const msg = `${name} quarantined v${release.version} after an earlier failure (pass --retry to override)`;
+    return { ok: false, exitCode: 65, code: 'quarantined', message: msg, item: { machine: name, action: 'failed', code: 'quarantined', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version, quarantinedVersion: view.quarantinedVersion } };
+  }
+  if (view.policy === 'pinned' && !opts.force) {
+    const msg = `${name} is pinned by policy (pass --force to override)`;
+    return { ok: false, exitCode: 65, code: 'pinned', message: msg, item: { machine: name, action: 'skipped', code: 'pinned', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+  const rel = host.versionRelationOf(fromVersion);
+  if (rel === 'current' && !opts.force) {
+    return {
+      ok: true,
+      exitCode: 0,
+      item: { machine: name, action: 'skipped', reason: 'current', ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+  if (rel === 'ahead' && !opts.force) {
+    const msg = `${name} is running newer v${fromVersion} than host v${release.version} (pass --force to downgrade)`;
+    return {
+      ok: false,
+      exitCode: 65,
+      code: 'downgrade_refused',
+      message: msg,
+      item: { machine: name, action: 'skipped', code: 'downgrade_refused', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+
+  const startSeq = host.updateSeqOf(m.machine_id);
+  const sent = host.sendUpdateApply(m.machine_id, {
+    t: 'update.apply',
+    id: `upd_${randomUUID()}`,
+    release,
+    ...(opts.retry ? { retry: true } : {}),
+    ...(opts.force ? { force: true } : {}),
+  });
+  if (!sent) {
+    const msg = `${name} disconnected before update could start`;
+    return { ok: false, exitCode: 75, code: 'machine_away', message: msg, item: { machine: name, action: 'failed', code: 'machine_away', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version } };
+  }
+
+  if (!opts.wait) {
+    return {
+      ok: true,
+      exitCode: 0,
+      item: { machine: name, action: 'started', ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+
+  const res = await waitForMachineUpdate(host, m.machine_id, release.version, fromVersion, startSeq, opts.timeoutMs ?? DEFAULT_EXECUTOR_UPDATE_WAIT_MS);
+  if (res.status === 'updated') {
+    return {
+      ok: true,
+      exitCode: 0,
+      item: { machine: name, action: 'updated', ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+  if (res.status === 'timeout') {
+    const msg = `timed out waiting for ${name} to update to v${release.version}`;
+    return {
+      ok: false,
+      exitCode: 124,
+      code: 'timeout',
+      message: msg,
+      item: { machine: name, action: 'timeout', code: 'timeout', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+  if (res.status === 'unmanaged') {
+    const msg = `${name} is running unmanaged (start this executor with 'aio exec keep')`;
+    return {
+      ok: false,
+      exitCode: 65,
+      code: 'unmanaged',
+      message: msg,
+      item: { machine: name, action: 'failed', code: 'unmanaged', reason: msg, ...(fromVersion ? { fromVersion } : {}), toVersion: release.version },
+    };
+  }
+  const errMsg = res.report?.error ?? (res.status === 'rolled_back' ? `rolled back from v${release.version}` : `update to v${release.version} failed`);
+  return {
+    ok: false,
+    exitCode: 1,
+    code: res.status,
+    message: errMsg,
+    item: {
+      machine: name,
+      action: res.status,
+      code: res.status,
+      reason: errMsg,
+      ...(fromVersion ? { fromVersion } : {}),
+      toVersion: release.version,
+      ...(res.report?.quarantinedVersion ? { quarantinedVersion: res.report.quarantinedVersion } : {}),
+    },
+  };
+}
+
+export async function updateCommand(
+  host: ExecutorHost,
+  name: string | undefined,
+  opts: { all?: boolean; force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number },
+): Promise<{ ok: boolean; exitCode: number; code?: string; message?: string; items?: UpdateMachineOutcome[]; item?: UpdateMachineOutcome }> {
+  if (!opts.all) {
+    if (!name) return { ok: false, exitCode: 2, code: 'usage', message: 'machine name or --all is required' };
+    const r = await triggerSingleUpdate(host, name, opts);
+    return {
+      ok: r.ok,
+      exitCode: r.exitCode,
+      ...(r.code ? { code: r.code } : {}),
+      ...(r.message ? { message: r.message } : {}),
+      item: r.item,
+    };
+  }
+
+  const release = host.resolveBundle();
+  if (!release) {
+    return { ok: false, exitCode: 2, code: 'no_bundle', message: 'no portable executor bundle available on this host' };
+  }
+
+  const machines = host.enroll.list().filter((m) => m.state === 'approved');
+  const items: UpdateMachineOutcome[] = [];
+  const tasks: Array<Promise<{ index: number; res: Awaited<ReturnType<typeof triggerSingleUpdate>> }>> = [];
+
+  for (const m of machines) {
+    if (m.name === LOCAL_MACHINE_NAME) {
+      items.push({ machine: m.name, action: 'skipped', reason: 'managed_by_host' });
+      continue;
+    }
+    const fromVersion = host.execInfo(m.machineId)?.version;
+    if (!host.isLive(m.machineId)) {
+      items.push({ machine: m.name, action: 'skipped', reason: 'away', ...(fromVersion ? { fromVersion } : {}) });
+      continue;
+    }
+    const features = host.execInfo(m.machineId)?.features ?? [];
+    if (!features.includes(EXEC_FEATURES.update)) {
+      items.push({ machine: m.name, action: 'skipped', reason: 'unsupported', ...(fromVersion ? { fromVersion } : {}) });
+      continue;
+    }
+    const view = host.machineUpdateView(m.machineId, m.name);
+    if (view.policy === 'pinned') {
+      items.push({ machine: m.name, action: 'skipped', reason: 'pinned', ...(fromVersion ? { fromVersion } : {}) });
+      continue;
+    }
+    if (!view.managed || view.state === 'unmanaged') {
+      items.push({ machine: m.name, action: 'skipped', reason: 'unmanaged', ...(fromVersion ? { fromVersion } : {}) });
+      continue;
+    }
+    const rel = host.versionRelationOf(fromVersion);
+    if ((rel === 'current' || rel === 'ahead') && !opts.force) {
+      items.push({ machine: m.name, action: 'skipped', reason: rel, ...(fromVersion ? { fromVersion } : {}) });
+      continue;
+    }
+    if (view.quarantinedVersion === release.version && !opts.retry) {
+      items.push({
+        machine: m.name,
+        action: 'skipped',
+        reason: 'quarantined',
+        ...(fromVersion ? { fromVersion } : {}),
+        quarantinedVersion: view.quarantinedVersion,
+      });
+      continue;
+    }
+    const index = items.length;
+    items.push({ machine: m.name, action: 'started', ...(fromVersion ? { fromVersion } : {}), toVersion: release.version });
+    tasks.push(triggerSingleUpdate(host, m.name, opts).then((res) => ({ index, res })));
+  }
+
+  const settled = await Promise.all(tasks);
+  let hasFailure = false;
+  let hasTimeout = false;
+  for (const { index, res } of settled) {
+    items[index] = res.item;
+    if (res.item.action === 'failed' || res.item.action === 'rolled_back') hasFailure = true;
+    else if (res.item.action === 'timeout') hasTimeout = true;
+  }
+
+  const exitCode = hasFailure ? 1 : hasTimeout ? 124 : 0;
+  return {
+    ok: exitCode === 0,
+    exitCode,
+    ...(hasFailure ? { code: 'update_failed', message: 'one or more executor updates failed or rolled back' } : hasTimeout ? { code: 'timeout', message: 'one or more executor updates timed out' } : {}),
+    items,
+  };
+}
+
 // ---- aio executor -----------------------------------------------------------------------
 
-/** `aio executor …`: one command to the running daemon, its answer printed. 0 done, 1 refused, 2 usage, 69 no daemon. */
+/** `aio executor …`: one command to the running daemon, its answer printed. 0 done, 1 refused, 2 usage, 65 policy/state refused, 69 no daemon, 75 busy, 124 timeout. */
 async function executorCli(a: ModuleCliArgs): Promise<number> {
   const [op, name, ...more] = a.positionals;
   const usage = () => {
-    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json]\n');
+    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json] | update <machine>|--all [--force] [--retry] [--wait] [--timeout <dur>] [--json]\n');
     return 2;
   };
   if (more.length) return usage();
+  if (op === 'update') {
+    const all = a.options.all === true;
+    if ((all && name !== undefined) || (!all && !name)) return usage();
+    let timeoutMs: number | undefined;
+    if (typeof a.options.timeout === 'string') {
+      try {
+        timeoutMs = parseDurationMs(a.options.timeout);
+      } catch (e) {
+        process.stderr.write(`aio executor update: ${(e as Error).message}\n`);
+        return 2;
+      }
+    }
+    let socket: string;
+    try {
+      socket = a.socket();
+    } catch (e) {
+      process.stderr.write(`aio executor: ${(e as Error).message}\n`);
+      return 2;
+    }
+    const cmd: ExecutorCommand = {
+      op: 'update',
+      ...(name ? { name } : {}),
+      ...(all ? { all: true } : {}),
+      ...(a.options.force === true ? { force: true } : {}),
+      ...(a.options.retry === true ? { retry: true } : {}),
+      ...(a.options.wait === true ? { wait: true } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+    const r = await ask(socket, cmd);
+    if (!r.ok) {
+      const msg = r.code === 'unsupported' ? 'this daemon does not run executors (the executors section of its config)' : r.message;
+      if (a.options.json === true) {
+        process.stdout.write(`${JSON.stringify({ ok: false, code: r.code, error: msg }, null, 2)}\n`);
+      } else {
+        process.stderr.write(`aio executor: ${msg}\n`);
+      }
+      return r.code === 'unreachable' ? 69 : r.code === 'unsupported' ? 2 : updateExitCodeFor(r.code);
+    }
+    const res = r.value as { ok: boolean; exitCode: number; code?: string; message?: string; items?: UpdateMachineOutcome[]; item?: UpdateMachineOutcome };
+    if (a.options.json === true) {
+      const payload = all
+        ? (res.items ?? [])
+        : res.ok
+          ? (res.item ?? res)
+          : {
+              ok: false,
+              code: res.code ?? res.item?.code ?? 'update_failed',
+              error: res.message ?? res.item?.reason ?? 'executor update failed',
+              ...(res.item ? { item: res.item } : {}),
+            };
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else if (res.items) {
+      if (!res.items.length) {
+        process.stdout.write('no approved executor machines\n');
+      } else {
+        process.stdout.write(res.items.map(renderUpdateOutcome).join('\n') + '\n');
+      }
+    } else if (res.item) {
+      if (res.ok) process.stdout.write(`${renderUpdateOutcome(res.item)}\n`);
+      else process.stderr.write(`aio executor update: ${res.message ?? res.item.reason ?? 'failed'}\n`);
+    } else if (!res.ok) {
+      process.stderr.write(`aio executor update: ${res.message ?? 'failed'}\n`);
+    }
+    return res.exitCode;
+  }
+
   let cmd: ExecutorCommand;
   if (op === 'list' && name === undefined) cmd = { op: 'list' };
   else if ((op === 'invite' || op === 'approve' || op === 'reject' || op === 'revoke') && name) cmd = op === 'invite' ? { op, name, ...(a.options.approved === true ? { approved: true } : {}) } : { op, name };
@@ -937,6 +1523,12 @@ async function executorCli(a: ModuleCliArgs): Promise<number> {
   }
   process.stdout.write(cmd.op === 'list' && a.options.json === true ? `${JSON.stringify(r.value, null, 2)}\n` : render(cmd, r.value));
   return 0;
+}
+
+function renderUpdateOutcome(o: UpdateMachineOutcome): string {
+  const ver = o.fromVersion && o.toVersion ? ` (v${o.fromVersion} -> v${o.toVersion})` : o.toVersion ? ` (v${o.toVersion})` : '';
+  const why = o.reason ? `: ${o.reason}` : '';
+  return `${o.machine}\t${o.action}${ver}${why}`;
 }
 
 /** `aio panes clean [--on <machine>] [--dry-run] [--unknown] [--force] [--json]` (session-placement §5.7). Exit 0; 1 a close failed; 69 no daemon; 2 usage. */
@@ -1004,11 +1596,33 @@ function render(cmd: ExecutorCommand, v: unknown): string {
           const waits = m.pendingSince !== undefined ? `\t(join waiting: aio executor approve ${m.name})` : '';
           // Feature `session.pane`: `pane: herdr ready (default headless)`.
           const pane = m.pane ? `\tpane: herdr ${m.pane.state.replace('_', ' ')} (default ${m.pane.default})` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${waits}`;
+          // Executor update status: `v0.1.0 (behind, offered)` or `v0.2.0 (current, automatic)`.
+          let ver = '';
+          if (m.version) {
+            const rel = m.versionRelation ?? 'unknown';
+            let status = '';
+            if (m.update) {
+              if ((m.update.state === 'switching' || m.update.state === 'staging' || m.update.state === 'probation') && m.update.targetVersion) {
+                status = `${m.update.state} -> v${m.update.targetVersion}`;
+              } else if (m.update.state === 'rolled_back' && m.update.quarantinedVersion) {
+                status = `rolled_back, quarantined v${m.update.quarantinedVersion}`;
+              } else if (m.update.state === 'failed' || m.update.state === 'unmanaged' || m.update.state === 'unsupported') {
+                status = m.update.state;
+              } else if (m.update.state === 'offered' && m.update.policy !== 'offered') {
+                status = `${m.update.policy}, offered`;
+              } else {
+                status = m.update.policy;
+              }
+            }
+            ver = `\tv${m.version} (${rel}${status ? `, ${status}` : ''})`;
+          }
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${waits}`;
         })
         .join('\n')
         .concat('\n');
     }
+    case 'update':
+      return '';
     case 'panes.clean':
       return `${JSON.stringify(v)}\n`;
   }

@@ -588,7 +588,7 @@ describe('executor handover turn & open-request continuity (Part 2)', () => {
     j3.close();
   });
 
-  it('reach-cli transiently retries ENOENT while reach.sock is rebound across handover and succeeds once available', async () => {
+  it('reach-cli transiently retries ENOENT while reach.sock is rebound across handover and succeeds once available #EU-4', async () => {
     const base = makeTmpDir('aiorch-');
     chmodSync(base, 0o700);
     const sock = join(base, 'reach.sock');
@@ -768,7 +768,7 @@ describe('executor handover turn & open-request continuity (Part 2)', () => {
     rt2.journal.close();
   });
 
-  it('keeps held Claude Code turn, settings overlay, session token, and open requests across handover while honestly settling non-adopting harnesses #RS-3 #HX-11 #PL-2 #RQ-1', async () => {
+  it('keeps held Claude Code turn, settings overlay, session token, and open requests across handover while honestly settling non-adopting harnesses #RS-3 #HX-11 #PL-2 #RQ-1 #EU-4', async () => {
     const base = makeTmpDir('aioht-e2e-');
     const bundleOut = join(base, 'bundles');
     const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });

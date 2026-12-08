@@ -1,4 +1,5 @@
 import {
+  compareSemver,
   EXEC_CLOSE,
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
@@ -7,6 +8,7 @@ import {
   EXEC_VERSION,
   execCid,
   parseExecSrc,
+  parseSemver,
   type ExecEv,
   type ExecHello,
   type ExecHostFrame,
@@ -15,19 +17,29 @@ import {
   type ExecObservedFrame,
   type ExecPaneInfo,
   type ExecQueryResult,
+  type ExecReleaseOffer,
   type ExecRes,
   type ExecResume,
   type ExecRpc,
+  type ExecUpdateApply,
+  type ExecUpdateChunk,
+  type ExecUpdateChunkGet,
+  type ExecUpdateReport,
+  type ExecUpdateStatus,
+  type ExecutorUpdatePolicy,
+  type ExecutorVersionRelation,
   type HarnessEvent,
   type HarnessTurnView,
   type KernelAgentRpcResult,
   type KernelDatabase,
+  type PlacementMachineUpdate,
   type SessionEvent,
 } from '@agents-io/protocol';
 import { Enrollment, type WaitingJoin } from './enroll.js';
 import { LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
 import { ensureTables, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
+import { ExecutorBundleResolver, ExecutorChunkServer, type ResolvedExecutorBundle } from './update-bundle.js';
 
 /*
  * The session host's side of its executors (docs/design/host-executor §4.4, §5, §6.3, §7.1), one
@@ -245,7 +257,15 @@ export class ExecutorHost {
    * a write or a link transition changes their inputs (see the `invalidate*` call sites).
    */
   private observedSnapshot: ObservedView[] | undefined;
-  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined }>();
+  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string } | undefined }>();
+  private readonly chunkServer = new ExecutorChunkServer();
+  private readonly bundleResolver = new ExecutorBundleResolver();
+  private updatePolicy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> } = { default: 'offered', perMachine: {} };
+  private updateBundleOpts: { version?: string; releaseRoot?: string; dataDir?: string; explicitBundle?: string; url?: string } = {};
+  private readonly updateReports = new Map<string, { report: ExecUpdateReport; updatedAt: number }>();
+  private updateSeq = 0;
+  private readonly updateSeqs = new Map<string, number>();
+  private readonly updateWaiters = new Set<() => void>();
 
   /** Drop the cached observed placement scan (rows, adoption links, adopt errors or live flags changed). */
   private invalidateObserved(): void {
@@ -523,23 +543,23 @@ export class ExecutorHost {
     return this.machineRead(machineId).inventory;
   }
 
-  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, and whether it opens herdr tabs (`pane`). */
-  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined {
+  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, version, impl, and whether it opens herdr tabs (`pane`). */
+  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string } | undefined {
     return this.machineRead(machineId).exec;
   }
 
   /** The inventory/exec row of one machine, parsed once per hello and cached until that hello is replaced. */
-  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined } {
+  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string } | undefined } {
     const cached = this.machineReadCache.get(machineId);
     if (cached) return cached;
     const r = this.db
       .prepare('SELECT inventory_json, exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?')
       .get(TENANT, machineId) as { inventory_json: string | null; exec_json: string | null } | undefined;
     const inventory = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
-    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined;
+    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string } | undefined;
     if (r?.exec_json) {
       try {
-        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo };
+        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string };
       } catch {
         exec = undefined;
       }
@@ -795,6 +815,161 @@ export class ExecutorHost {
 
   // ---- links (§3, §4.4) -------------------------------------------------------------
 
+  /** Configure host release version, bundle resolution paths, and per-machine update policies. */
+  configureUpdate(opts: {
+    version?: string;
+    releaseRoot?: string;
+    dataDir?: string;
+    explicitBundle?: string;
+    url?: string;
+    policy?: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> };
+  }): void {
+    this.updateBundleOpts = {
+      ...(opts.version ? { version: opts.version } : {}),
+      ...(opts.releaseRoot ? { releaseRoot: opts.releaseRoot } : {}),
+      ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
+      ...(opts.explicitBundle ? { explicitBundle: opts.explicitBundle } : {}),
+      ...(opts.url ? { url: opts.url } : {}),
+    };
+    if (opts.policy) {
+      this.updatePolicy = { default: opts.policy.default, perMachine: { ...opts.policy.perMachine } };
+    }
+    this.broadcastUpdateOffer();
+  }
+
+  /** Policy configured for a machine name (default `'offered'`). */
+  policyFor(machineName: string): ExecutorUpdatePolicy {
+    return this.updatePolicy.perMachine[machineName] ?? this.updatePolicy.default;
+  }
+
+  /** Host's release SemVer if configured. */
+  hostReleaseVersion(): string | undefined {
+    return this.updateBundleOpts.version;
+  }
+
+  /** Resolve the host's portable executor bundle, or undefined if unavailable. */
+  resolveBundle(): ResolvedExecutorBundle | undefined {
+    return this.bundleResolver.resolve({
+      ...this.updateBundleOpts,
+      log: this.log,
+    });
+  }
+
+  /** Build `ExecReleaseOffer` for `machineName` if a bundle is available on this host. */
+  releaseOfferFor(machineName: string): ExecReleaseOffer | undefined {
+    const bundle = this.resolveBundle();
+    if (!bundle) return undefined;
+    return {
+      version: bundle.version,
+      format: 'portable-js',
+      sha256: bundle.sha256,
+      size: bundle.size,
+      ...(this.updateBundleOpts.url ? { url: this.updateBundleOpts.url } : {}),
+      policy: this.policyFor(machineName),
+    };
+  }
+
+  /** Compare an executor's version against the host's release version. */
+  versionRelationOf(execVersion: string | undefined): ExecutorVersionRelation {
+    const hostVersion = this.updateBundleOpts.version;
+    if (!execVersion || !hostVersion) return 'unknown';
+    if (!parseSemver(execVersion) || !parseSemver(hostVersion)) return 'unknown';
+    const cmp = compareSemver(execVersion, hostVersion);
+    return cmp === 0 ? 'current' : cmp < 0 ? 'behind' : 'ahead';
+  }
+
+  /** Last recorded update report and timestamp for `machineId`, if any. */
+  updateReportOf(machineId: string): { report: ExecUpdateReport; updatedAt: number } | undefined {
+    return this.updateReports.get(machineId);
+  }
+
+  /** Compute `PlacementMachineUpdate` summary for `machineId` / `machineName`. */
+  machineUpdateView(machineId: string, machineName: string): PlacementMachineUpdate {
+    const policy = this.policyFor(machineName);
+    const info = this.execInfo(machineId);
+    if (info?.features && !info.features.includes(EXEC_FEATURES.update)) {
+      return { policy, state: 'unsupported', managed: false };
+    }
+    const stored = this.updateReports.get(machineId);
+    if (!stored) {
+      return { policy, state: 'idle', managed: false };
+    }
+    const r = stored.report;
+    const state = policy === 'pinned' && r.state === 'offered' ? 'idle' : r.state;
+    return {
+      policy,
+      state,
+      managed: r.managed,
+      ...(r.targetVersion !== undefined ? { targetVersion: r.targetVersion } : {}),
+      ...(r.activeSlot !== undefined ? { activeSlot: r.activeSlot } : {}),
+      ...(r.keeperRestartNeeded !== undefined ? { keeperRestartNeeded: r.keeperRestartNeeded } : {}),
+      ...(r.quarantinedVersion !== undefined ? { quarantinedVersion: r.quarantinedVersion } : {}),
+      ...(r.error !== undefined ? { error: r.error } : {}),
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  /** Push `update.offer` to live links advertising `'update'`. */
+  private broadcastUpdateOffer(): void {
+    const bundle = this.resolveBundle();
+    if (!bundle) return;
+    for (const [machineId, link] of this.links) {
+      if (!link.live || !link.features?.includes(EXEC_FEATURES.update)) continue;
+      const m = this.enroll.machineById(machineId);
+      if (!m) continue;
+      const release = this.releaseOfferFor(m.name);
+      if (release) link.send({ t: 'update.offer', release });
+    }
+  }
+
+  /** Send `update.apply` to a live machine advertising `'update'`. */
+  sendUpdateApply(machineId: string, frame: ExecUpdateApply): boolean {
+    const link = this.links.get(machineId);
+    if (!link?.live || !link.features?.includes(EXEC_FEATURES.update)) return false;
+    link.send(frame);
+    return true;
+  }
+
+  /** Subscribe to update status / reconnect transitions (used by `aio executor update --wait`). */
+  onUpdateChange(fn: () => void): () => void {
+    this.updateWaiters.add(fn);
+    return () => {
+      this.updateWaiters.delete(fn);
+    };
+  }
+
+  private notifyUpdateWaiters(): void {
+    for (const fn of [...this.updateWaiters]) {
+      try {
+        fn();
+      } catch {
+        // Waiter listener errors never break link processing.
+      }
+    }
+  }
+
+  /** Monotonic sequence counter incremented on every `sync()` / `update.status` update for `machineId`. */
+  updateSeqOf(machineId: string): number {
+    return this.updateSeqs.get(machineId) ?? 0;
+  }
+
+  private recordUpdateReport(machineId: string, report: ExecUpdateReport): void {
+    this.updateReports.set(machineId, { report, updatedAt: Date.now() });
+    this.updateSeq += 1;
+    this.updateSeqs.set(machineId, this.updateSeq);
+    this.notifyUpdateWaiters();
+  }
+
+  /** Handle `update.status` frame from a live executor link. */
+  updateStatus(link: LinkHandle, f: ExecUpdateStatus): void {
+    this.recordUpdateReport(link.machineId, f.report);
+  }
+
+  /** Serve a bounded pull-based `update.chunk.get` request. */
+  serveUpdateChunk(req: ExecUpdateChunkGet, waitBackpressure: () => Promise<boolean>): Promise<ExecUpdateChunk | undefined> {
+    return this.chunkServer.handleChunkGet(req, this.resolveBundle(), waitBackpressure);
+  }
+
   /** A link authenticated as `machineId`: it supersedes an older one; answers its `welcome`. */
   register(link: LinkHandle): ExecHostFrame {
     const old = this.links.get(link.machineId);
@@ -806,7 +981,18 @@ export class ExecutorHost {
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     this.enroll.invalidateList();
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
-    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc] };
+    const machine = this.enroll.machineById(link.machineId);
+    const release = machine ? this.releaseOfferFor(machine.name) : undefined;
+    return {
+      t: 'welcome',
+      v: EXEC_VERSION,
+      hostId: this.hostId,
+      hostEpoch: this.hostEpoch,
+      linkEpoch,
+      limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } },
+      features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc, EXEC_HOST_FEATURES.update],
+      ...(release ? { release } : {}),
+    };
   }
 
   /** The link is gone: the machine is away; its sessions stay open (§7.1). */
@@ -888,12 +1074,23 @@ export class ExecutorHost {
       verdicts[b.bid] = 'keep';
       listed.set(b.bid, b);
     }
-    // With what the executor said of itself (session placement: its default directory, its features; whether it opens herdr tabs, feature `pane`).
-    const exec = { ...(hello.defaults.cwd !== undefined ? { defaultCwd: hello.defaults.cwd } : {}), features: hello.exec.features, ...(hello.pane && hello.exec.features.includes(EXEC_FEATURES.pane) ? { pane: hello.pane } : {}) };
+    // With what the executor said of itself (session placement: its default directory, its features, version, impl; whether it opens herdr tabs, feature `pane`).
+    const exec = {
+      ...(hello.defaults.cwd !== undefined ? { defaultCwd: hello.defaults.cwd } : {}),
+      features: hello.exec.features,
+      ...(hello.exec.version ? { version: hello.exec.version } : {}),
+      ...(hello.exec.impl ? { impl: hello.exec.impl } : {}),
+      ...(hello.pane && hello.exec.features.includes(EXEC_FEATURES.pane) ? { pane: hello.pane } : {}),
+    };
     this.db
       .prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ?, exec_json = ? WHERE tenant = ? AND machine_id = ?')
       .run(JSON.stringify(hello.inventory), Date.now(), Date.now(), JSON.stringify(exec), TENANT, machineId);
     this.invalidateMachineRead(machineId);
+    if (hello.exec.features.includes(EXEC_FEATURES.update)) {
+      this.recordUpdateReport(machineId, hello.update ?? { managed: false, state: 'idle' });
+    } else {
+      this.recordUpdateReport(machineId, { managed: false, state: 'unsupported' });
+    }
     // An executor that observes nothing (off, or older) has no terminal agents: its last list goes.
     this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
 

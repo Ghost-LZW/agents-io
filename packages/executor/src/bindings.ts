@@ -43,6 +43,7 @@ import {
   type ExecRespondCmd,
   type ExecResume,
   type ExecStartTurnCmd,
+  type ExecUpdateReport,
   type ExecWelcome,
   type HarnessDeclares,
   type HarnessEvent,
@@ -208,6 +209,8 @@ export interface HostRuntimeOptions {
   /** Tests: shorter adapter deadlines. */
   adapterDeadlineMs?: { open: number; other: number };
   busyHoldMs?: number;
+  /** Report current keeper-managed/update state in `hello.update`. */
+  getUpdateReport?: () => Promise<ExecUpdateReport> | ExecUpdateReport;
   /** The executor's terminal agents (observe-only), when observing is on. */
   observer?: Observer;
   /** Feature `pane`: what a pane open needs (herdr, the launcher's socket, this program); the settings are the config's. */
@@ -312,6 +315,7 @@ export class HostRuntime {
   /** In-memory cache of session tokens per binding (`session-tokens/<bid>`). */
   private readonly sessionTokens = new Map<string, string>();
   private readonly reachRefusedWarned = new Set<string>();
+  private readonly getUpdateReport: (() => Promise<ExecUpdateReport> | ExecUpdateReport) | undefined;
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -331,6 +335,7 @@ export class HostRuntime {
     this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
     this.stateDir = o.stateDir;
     this.reachSocket = o.reachSocket;
+    this.getUpdateReport = o.getUpdateReport;
   }
 
   // ---- remote agent reach tokens & env injection (P0-6, P0-7) -------------
@@ -1905,20 +1910,32 @@ export class HostRuntime {
     }
     await Promise.all([...this.live.values()].map((l) => l.credProxy?.close().catch(() => undefined)));
     const handover = opts?.handover === true;
-    if (!handover) {
-      await Promise.all([...this.servers.values()].map((s) => s.server.closeAllSessions().catch(() => undefined)));
-    }
-    await Promise.all(
-      [...this.servers.values()].map(async (s) => {
-        if (handover) {
+    if (handover) {
+      // Detach adopting adapters before flipping `stopped`, then flip `stopped` before tearing down
+      // non-adopting servers so their shutdown cannot race `harness_exited` into the journal ahead
+      // of `settleOrphans()` (`executor_restarted`, EU-4).
+      const nonAdopting: Array<{ server: { stop(): Promise<void> } }> = [];
+      await Promise.all(
+        [...this.servers.values()].map(async (s) => {
           const probe = await s.probe.catch(() => undefined);
           if (probe?.declares?.adopts === true && probe.methods?.includes('detach')) {
             await s.server.dispatch({ type: 'detach' }).catch(() => undefined);
             return;
           }
-        }
+          nonAdopting.push(s);
+        }),
+      );
+      await new Promise((r) => setImmediate(r));
+      this.stopped = true;
+      await Promise.all(nonAdopting.map((s) => s.server.stop().catch(() => undefined)));
+      this.flushNow();
+      return;
+    }
+    await Promise.all([...this.servers.values()].map((s) => s.server.closeAllSessions().catch(() => undefined)));
+    await Promise.all(
+      [...this.servers.values()].map(async (s) => {
         await s.server.stop().catch(() => undefined);
-        if (!handover) await s.server.shutdownOwn().catch(() => undefined);
+        await s.server.shutdownOwn().catch(() => undefined);
       }),
     );
     // What the sessions said as they closed is journaled; anything later is not.
@@ -1994,6 +2011,7 @@ export class HostRuntime {
           EXEC_FEATURES.itemDiffOutside,
           EXEC_FEATURES.workspace,
           EXEC_FEATURES.agentRpc,
+          EXEC_FEATURES.update,
         ],
       },
       inventory: await this.inventory(),
@@ -2002,6 +2020,7 @@ export class HostRuntime {
       bindings,
       ...(this.observer ? { observed: this.observedNow(), observedRev: this.observer.rev } : {}),
       ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
+      update: this.getUpdateReport ? await this.getUpdateReport() : { managed: false, state: 'unmanaged' },
     };
   }
 

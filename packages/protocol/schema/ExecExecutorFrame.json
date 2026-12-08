@@ -640,6 +640,86 @@
               }
             }
           }
+        },
+        "update": {
+          "type": "object",
+          "required": [
+            "managed",
+            "state"
+          ],
+          "properties": {
+            "managed": {
+              "type": "boolean"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "const": "idle",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "staging",
+                  "type": "string"
+                },
+                {
+                  "const": "switching",
+                  "type": "string"
+                },
+                {
+                  "const": "probation",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "type": "string"
+                },
+                {
+                  "const": "rolled_back",
+                  "type": "string"
+                },
+                {
+                  "const": "unmanaged",
+                  "type": "string"
+                },
+                {
+                  "const": "unsupported",
+                  "type": "string"
+                }
+              ]
+            },
+            "targetVersion": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "activeSlot": {
+              "anyOf": [
+                {
+                  "const": "a",
+                  "type": "string"
+                },
+                {
+                  "const": "b",
+                  "type": "string"
+                }
+              ]
+            },
+            "keeperRestartNeeded": {
+              "type": "boolean"
+            },
+            "quarantinedVersion": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -5165,6 +5245,133 @@
           "minLength": 1,
           "maxLength": 128,
           "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "sha256",
+        "offset",
+        "length"
+      ],
+      "properties": {
+        "t": {
+          "const": "update.chunk.get",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "length": {
+          "minimum": 1,
+          "maximum": 262144,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "report"
+      ],
+      "properties": {
+        "t": {
+          "const": "update.status",
+          "type": "string"
+        },
+        "report": {
+          "type": "object",
+          "required": [
+            "managed",
+            "state"
+          ],
+          "properties": {
+            "managed": {
+              "type": "boolean"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "const": "idle",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "staging",
+                  "type": "string"
+                },
+                {
+                  "const": "switching",
+                  "type": "string"
+                },
+                {
+                  "const": "probation",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "type": "string"
+                },
+                {
+                  "const": "rolled_back",
+                  "type": "string"
+                },
+                {
+                  "const": "unmanaged",
+                  "type": "string"
+                },
+                {
+                  "const": "unsupported",
+                  "type": "string"
+                }
+              ]
+            },
+            "targetVersion": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "activeSlot": {
+              "anyOf": [
+                {
+                  "const": "a",
+                  "type": "string"
+                },
+                {
+                  "const": "b",
+                  "type": "string"
+                }
+              ]
+            },
+            "keeperRestartNeeded": {
+              "type": "boolean"
+            },
+            "quarantinedVersion": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          }
         }
       }
     },

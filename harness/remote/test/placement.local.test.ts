@@ -83,6 +83,13 @@ describe('session placement on the executors side', () => {
       kinds: ['claude-code', 'codex'],
       defaultCwd: '~',
       features: ['observe'],
+      version: '0.1.0',
+      versionRelation: 'unknown',
+      update: {
+        policy: 'offered',
+        state: 'unsupported',
+        managed: false,
+      },
       instances: [{ target: 'claude', kind: 'claude-code' }, { target: 'cx', kind: 'codex' }],
       observed: [
         {

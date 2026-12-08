@@ -987,6 +987,13 @@ export interface KernelRules {
   ): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
 }
 
+/** Read-only host release metadata exposed on `KernelContext.release`. */
+export interface KernelReleaseInfo {
+  readonly version: string;
+  readonly root?: string;
+  readonly dataDir?: string;
+}
+
 /**
  * What a module gets of the kernel: views of the host's core objects, each an existing capability
  * of the host (nothing a built-in feature could not already do). A module is in-process code the
@@ -1621,4 +1628,6 @@ export interface KernelContext {
   retryDeferredListen?(): void;
   /** Shared host HTTP/WS mux seam; present on shared-host tenants, undefined standalone (TN-5). */
   readonly http?: KernelHttp;
+  /** Read-only host release metadata (version, release root, dataDir) when known by the host. */
+  readonly release?: KernelReleaseInfo;
 }

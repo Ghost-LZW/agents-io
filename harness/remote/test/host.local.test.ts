@@ -1,8 +1,10 @@
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { EXEC_CLOSE, EXEC_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
 import { ExecutorHost } from '../src/host.js';
+import { HostLink } from '../src/link.js';
 import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
 
@@ -271,7 +273,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     b.connect(hello());
     expect(a.link.closed).toEqual({ code: EXEC_CLOSE.superseded, reason: 'superseded' });
     expect(a.host.isLive(a.machineId)).toBe(true);
-    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'respond.driven', 'launch.material', 'observed.512', 'session.compacted', 'agent.rpc'] });
+    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'respond.driven', 'launch.material', 'observed.512', 'session.compacted', 'agent.rpc', 'update'] });
   });
 
   it('sync returns close for already-ended (fully applied and settled) or forgotten observe bindings, and keeps ones with unapplied events or unracked command results', async () => {
@@ -579,5 +581,65 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(allRespondCmds[1]!.cid).not.toBe(allRespondCmds[0]!.cid);
 
     await harness.detach();
+  });
+
+  it('rejects concurrent update.chunk.get frames on the same HostLink with busy and bumps updateSeqOf monotonically #EU-1', async () => {
+    const a = await machine();
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      CLOSED: 3,
+      readyState: 1,
+      bufferedAmount: 0,
+      ping: () => undefined,
+      send: (raw: string) => sent.push(JSON.parse(raw) as Record<string, unknown>),
+      close: () => {
+        ws.readyState = 3;
+        ws.emit('close');
+      },
+      terminate: () => {
+        ws.readyState = 3;
+        ws.emit('close');
+      },
+    });
+
+    let resolveChunk!: (v: unknown) => void;
+    const origServe = a.host.serveUpdateChunk.bind(a.host);
+    let intercept = true;
+    (a.host as unknown as { serveUpdateChunk: ExecutorHost['serveUpdateChunk'] }).serveUpdateChunk = (req, waitBp) => {
+      if (intercept) {
+        return new Promise((r) => {
+          resolveChunk = r;
+        }) as ReturnType<ExecutorHost['serveUpdateChunk']>;
+      }
+      return origServe(req, waitBp);
+    };
+
+    const link = new HostLink(ws as never, a.machineId, a.host, '127.0.0.1');
+    const seq0 = a.host.updateSeqOf(a.machineId);
+    ws.emit(
+      'message',
+      JSON.stringify(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.update] } })),
+      false,
+    );
+    const seq1 = a.host.updateSeqOf(a.machineId);
+    expect(seq1).toBeGreaterThan(seq0);
+
+    a.host.updateStatus(link, { t: 'update.status', report: { managed: true, state: 'idle' } });
+    expect(a.host.updateSeqOf(a.machineId)).toBeGreaterThan(seq1);
+
+    const sha = 'a'.repeat(64);
+    ws.emit('message', JSON.stringify({ t: 'update.chunk.get', id: 'c1', sha256: sha, offset: 0, length: 16 }), false);
+    ws.emit('message', JSON.stringify({ t: 'update.chunk.get', id: 'c2', sha256: sha, offset: 16, length: 16 }), false);
+
+    const busyReply = sent.find((f) => f.t === 'update.chunk' && f.id === 'c2');
+    expect(busyReply).toMatchObject({ t: 'update.chunk', id: 'c2', ok: false, error: { code: 'busy' } });
+
+    resolveChunk({ t: 'update.chunk', id: 'c1', ok: true, offset: 0, size: 1, base64: 'QQ==', eof: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    intercept = false;
+    ws.close();
   });
 });

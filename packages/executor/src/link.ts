@@ -6,6 +6,7 @@ import {
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
   EXEC_SUBPROTOCOL,
+  EXEC_UPDATE_LIMITS,
   EXEC_UPGRADE_STATUS,
   ExecAck,
   ExecBye,
@@ -14,13 +15,19 @@ import {
   ExecQuery,
   ExecRack,
   ExecResume,
+  ExecUpdateApply,
+  ExecUpdateChunk,
+  ExecUpdateOffer,
   ExecWelcome,
   parseExecRpcResult,
   type ExecExecutorFrame,
+  type ExecReleaseOffer,
   type ExecRpc,
   type ExecRpcCancel,
   type ExecRpcError,
   type ExecSessionToken,
+  type ExecUpdateChunkGet,
+  type ExecUpdateReport,
 } from '@agents-io/protocol';
 import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
 
@@ -59,6 +66,12 @@ export interface DialerOptions {
   log: ExecLog;
   /** Called when the host revokes this machine (HTTP 403 or close 4403). */
   onRevoked?: () => void;
+  /** Called asynchronously after `resume` completes (`state === 'live'`). */
+  onLive?: (dialer: Dialer, release?: ExecReleaseOffer) => void;
+  /** Called asynchronously off the serial inbox chain when `update.offer` arrives. */
+  onUpdateOffer?: (dialer: Dialer, release: ExecReleaseOffer) => void;
+  /** Called asynchronously off the serial inbox chain when `update.apply` arrives. */
+  onUpdateApply?: (dialer: Dialer, apply: ExecUpdateApply) => void;
   /** Tests: shorter timers. */
   timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number; handoverScheduleMs: readonly number[] }>;
 }
@@ -85,6 +98,10 @@ export class Dialer {
   /** What was last said about the connection: connected, or the last reason it failed. */
   private said: string | undefined;
   private readonly inFlight = new Map<string, PendingRpc>();
+  private readonly pendingChunks = new Map<string, { timer: NodeJS.Timeout; settle: (chunk: ExecUpdateChunk) => void }>();
+  private welcomeRelease: ExecReleaseOffer | undefined;
+  hostId: string | undefined;
+  latestRelease: ExecReleaseOffer | undefined;
   private readonly t: Required<Omit<NonNullable<DialerOptions['timers']>, 'handoverScheduleMs'>> & { handoverScheduleMs: readonly number[] };
 
   constructor(private readonly o: DialerOptions) {
@@ -111,21 +128,66 @@ export class Dialer {
   }
 
   /** Close the link (with `bye`) and stop dialing. */
-  async stop(): Promise<void> {
+  async stop(opts?: { handover?: boolean }): Promise<void> {
     this.state = 'stopped';
     clearTimeout(this.retry);
     this.failInFlight('link_dropped', 'executor link stopping', true);
+    this.failPendingChunks('executor link stopping');
     const ws = this.ws;
     if (!ws) return;
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ t: 'bye', reason: 'executor_stopping' } satisfies ExecBye));
-      ws.close(1000, 'executor_stopping');
+      const reason = opts?.handover ? 'executor_handover' : 'executor_stopping';
+      ws.send(JSON.stringify({ t: 'bye', reason } satisfies ExecBye));
+      ws.close(1000, reason);
     } else ws.terminate();
     await new Promise<void>((done) => {
       if (ws.readyState === WebSocket.CLOSED) return done();
       const timer = setTimeout(() => (ws.terminate(), done()), 2000);
       ws.once('close', () => (clearTimeout(timer), done()));
     });
+  }
+
+  /** Pull one bounded bundle chunk from the host (at most 1 chunk in flight per link). */
+  sendUpdateChunkGet(req: ExecUpdateChunkGet, timeoutMs = EXEC_UPDATE_LIMITS.chunkTimeoutMs): Promise<ExecUpdateChunk> {
+    const ws = this.ws;
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        t: 'update.chunk',
+        id: req.id,
+        ok: false,
+        error: { code: 'link_dropped', message: 'host link is disconnected' },
+      });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingChunks.get(req.id);
+        if (!pending) return;
+        this.pendingChunks.delete(req.id);
+        resolve({
+          t: 'update.chunk',
+          id: req.id,
+          ok: false,
+          error: { code: 'timeout', message: `chunk ${req.id} timed out after ${timeoutMs} ms` },
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingChunks.set(req.id, {
+        timer,
+        settle: (chunk) => {
+          clearTimeout(timer);
+          this.pendingChunks.delete(req.id);
+          resolve(chunk);
+        },
+      });
+      ws.send(JSON.stringify(req));
+    });
+  }
+
+  /** Send an `update.status` frame over this link if live. */
+  sendUpdateStatus(report: ExecUpdateReport): void {
+    const ws = this.ws;
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ t: 'update.status', report }));
   }
 
   /**
@@ -210,6 +272,37 @@ export class Dialer {
     this.inFlight.clear();
   }
 
+  private failPendingChunks(message: string): void {
+    for (const [id, entry] of [...this.pendingChunks.entries()]) {
+      entry.settle({ t: 'update.chunk', id, ok: false, error: { code: 'link_dropped', message } });
+    }
+    this.pendingChunks.clear();
+  }
+
+  private onUpdateFrame(ws: WebSocket, f: unknown): void {
+    if (this.ws !== ws || this.state === 'auth' || this.state === 'offline' || this.state === 'stopped') return;
+    const t = (f as { t?: unknown }).t;
+    if (t === 'update.chunk') {
+      if (this.state !== 'live' || !check(ExecUpdateChunk, f)) return;
+      this.pendingChunks.get(f.id)?.settle(f);
+      return;
+    }
+    if (t === 'update.offer') {
+      if (!check(ExecUpdateOffer, f)) return;
+      this.latestRelease = f.release;
+      if (this.state === 'live') {
+        void Promise.resolve().then(() => this.o.onUpdateOffer?.(this, f.release));
+      } else {
+        this.welcomeRelease = f.release;
+      }
+      return;
+    }
+    if (t === 'update.apply') {
+      if (this.state !== 'live' || !check(ExecUpdateApply, f)) return;
+      void Promise.resolve().then(() => this.o.onUpdateApply?.(this, f));
+    }
+  }
+
   /** Say `what` once (until something else was said). */
   private say(level: 'info' | 'warn', what: string): void {
     if (this.said === what) return;
@@ -281,6 +374,12 @@ export class Dialer {
       } catch {
         return void ws.close(EXEC_CLOSE.protocol, 'not JSON');
       }
+      const frameType = typeof f === 'object' && f !== null ? (f as { t?: unknown }).t : undefined;
+      if (frameType === 'update.chunk' || frameType === 'update.offer' || frameType === 'update.apply') {
+        // Dispatch off the serial `inbox` chain so downloads and keeper IPC never block `cmd`/`ack`/`ping`/`rpc.res`.
+        this.onUpdateFrame(ws, f);
+        return;
+      }
       inbox = inbox
         .then(() => (this.ws === ws ? this.onFrame(ws, port, f) : undefined))
         .catch((err: unknown) => {
@@ -298,6 +397,7 @@ export class Dialer {
       clearInterval(ping);
       clearInterval(appPing);
       this.failInFlight('link_dropped', 'host link closed mid-call', true);
+      this.failPendingChunks('host link closed mid-transfer');
       this.o.runtime.detach(port);
       if (this.ws === ws) this.ws = undefined;
       wentLive = wentLive || this.state === 'live';
@@ -352,6 +452,9 @@ export class Dialer {
     if (this.state === 'auth') {
       // Nothing is sent before `welcome`; anything else first is a protocol error.
       if (t !== 'welcome' || !check(ExecWelcome, f)) return void ws.close(EXEC_CLOSE.protocol, 'welcome expected');
+      this.hostId = f.hostId;
+      this.welcomeRelease = f.release;
+      this.latestRelease = f.release;
       if (await rt.welcome(port, f)) this.state = 'sync';
       return;
     }
@@ -362,6 +465,7 @@ export class Dialer {
         this.state = 'live';
         this.handoverRetryStep = undefined;
         this.say('info', `connected to ${this.o.url}`);
+        void Promise.resolve().then(() => this.o.onLive?.(this, this.welcomeRelease));
         return;
       case 'cmd': {
         if (this.state !== 'live') return void ws.close(EXEC_CLOSE.protocol, 'command before resume');

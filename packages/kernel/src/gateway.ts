@@ -120,6 +120,7 @@ import {
   type HarnessOpenArgs,
   type HarnessSession,
   type KernelHttp,
+  type KernelReleaseInfo,
   type KernelSubscription,
   type ModuleConnection,
   type HostRequestFrame,
@@ -557,6 +558,8 @@ export interface GatewayOptions {
   http?: KernelHttp;
   /** Host-provided `tenants.console` config for mounted tenant consoles (TN-3). */
   tenantConsole?: ConsoleConfig;
+  /** Read-only host release metadata (`KernelContext.release`) and local machine version. */
+  release?: KernelReleaseInfo;
 }
 
 /** Options for {@link Gateway.stop}. */
@@ -2004,6 +2007,16 @@ export class Gateway {
         } else {
           this.liveTurns.delete(e.sessionKey);
         }
+        if (
+          b.status === 'ambiguous' &&
+          b.error?.code === 'executor_restarted' &&
+          e.visibility === 'participants' &&
+          this.isOurSession(e.sessionKey) &&
+          !this.isSubagentSession(e.sessionKey) &&
+          this.ownerPrincipals().length > 0
+        ) {
+          this.emitTurnCutNotice(e.sessionKey, b.turnId, 'executor_restarted');
+        }
       }
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -2248,7 +2261,7 @@ export class Gateway {
    * What each module's `KernelContext` reaches of the gateway (`kernelContext` namespaces it):
    * existing capabilities, late-bound through `ref` (set once the gateway is built, after setup).
    */
-  private static kernelBackend(ref: { gw?: Gateway }, log: LogFn, http?: KernelHttp): KernelBackend {
+  private static kernelBackend(ref: { gw?: Gateway }, log: LogFn, http?: KernelHttp, release?: KernelReleaseInfo): KernelBackend {
     const gw = (): Gateway => ref.gw!;
     return {
       ready: () => ref.gw !== undefined,
@@ -2597,6 +2610,7 @@ export class Gateway {
       },
       retryDeferredListen: () => gw().listen.manager.retryDeferred(),
       ...(http ? { http } : {}),
+      ...(release ? { release } : {}),
     };
   }
 
@@ -2633,7 +2647,7 @@ export class Gateway {
       log: o.logger ?? defaultLog,
     });
     const ref: { gw?: Gateway } = {};
-    const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog, o.http);
+    const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog, o.http, o.release);
     // TS-1: acquire the kernel-reclaimed data-dir lock before modules.setup() and new Gateway()
     // open SQLite RW; release on any setup or construction failure.
     const hostLock = !o.log && o.config.logPath !== ':memory:' ? await HostLock.acquire(o.config.logPath) : undefined;
@@ -6674,9 +6688,10 @@ ${a.summary}` }],
    * Harness-agnostic owner feed notice emitted once per cut turn (`eventId = 'turn_cut:' + turnId`)
    * when a running turn from a prior daemon settles `ambiguous (host_restarted)` without adoption.
    */
-  private emitTurnCutNotice(sessionKey: string, turnId: string): void {
+  private emitTurnCutNotice(sessionKey: string, turnId: string, reason: 'host_restarted' | 'executor_restarted' = 'host_restarted'): void {
     const agentName = this.laneInfo.get(sessionKey)?.agent.name ?? this.records.agentOf(sessionKey) ?? this.o.config.defaultAgent;
-    const raw = `Turn ${turnId} on session ${sessionKey} (agent ${agentName}) was interrupted by a daemon restart and could not be resumed. Send a follow-up message to continue the session.`;
+    const what = reason === 'executor_restarted' ? 'an executor restart' : 'a daemon restart';
+    const raw = `Turn ${turnId} on session ${sessionKey} (agent ${agentName}) was interrupted by ${what} and could not be resumed. Send a follow-up message to continue the session.`;
     const text = Gateway.truncateHeadUtf16(raw, 2000);
     const target = Gateway.truncateHeadUtf16(sessionKey, 512);
     this.waits.addOwnerNotice(
@@ -12636,11 +12651,13 @@ ${a.summary}` }],
     const own = others.find((m) => m.name === LOCAL_MACHINE);
     const all = [...instances, ...(own?.instances ?? [])];
     const defaultCwd = c.cwd !== undefined ? shortenHome(c.cwd) : own?.defaultCwd;
+    const hostVersion = this.o.release?.version;
     const local: PlacementMachine = {
       name: LOCAL_MACHINE,
       self: true,
       hostname: osHostname(),
       state: 'ready',
+      ...(hostVersion ? { version: hostVersion, versionRelation: 'current' as const } : {}),
       kinds: [...new Set([...all.map((i) => i.kind), ...(own?.kinds ?? [])])],
       ...(defaultCwd !== undefined ? { defaultCwd } : {}),
       instances: all,

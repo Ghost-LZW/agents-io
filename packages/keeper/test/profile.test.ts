@@ -245,7 +245,7 @@ afterEach(async () => {
 });
 
 describe('keeper profile, short sockets, multi-host probation, force, and download hardening', () => {
-  it('short-path socket fallback handles oversized slotsDir and oversized tmpdir #TS-8', async () => {
+  it('short-path socket fallback handles oversized slotsDir and oversized tmpdir #TS-8 #EU-2', async () => {
     const base = makeShortTempDir('aks-');
     const shortSlots = join(base, 's');
     expect(keeperSocketPath(shortSlots)).toBe(join(shortSlots, 'keeper.sock'));
@@ -336,7 +336,7 @@ describe('keeper profile, short sockets, multi-host probation, force, and downlo
     expect(signals.map((s) => s.sig)).toEqual(['SIGTERM', 'SIGKILL']);
   });
 
-  it('multi-host connectedChannelKeys probation ignores unrelated offline hosts, rolls back on previously-connected loss, supports force, and triggers autoReloadKeeperAfterProbation #TS-6 #TS-10', async () => {
+  it('multi-host connectedChannelKeys probation ignores unrelated offline hosts, rolls back on previously-connected loss, supports force, and triggers autoReloadKeeperAfterProbation #TS-6 #TS-10 #EU-2', async () => {
     const base = makeShortTempDir('akmh-');
     const slotsDir = join(base, 'slots');
     const profile = makeCustomProfile({ autoReloadKeeperAfterProbation: true });
@@ -447,7 +447,7 @@ describe('keeper profile, short sockets, multi-host probation, force, and downlo
     expect(execveCalls[0]!.slotEnv).toBe(join(slotsDir, readCurrentSlot(slotsDir)!));
   });
 
-  it('downloadToFile enforces maxBytes, rejects https->http downgrade, and enforces idle timeout #TS-5', async () => {
+  it('downloadToFile enforces maxBytes, rejects https->http downgrade, and enforces idle timeout #TS-5 #EU-1', async () => {
     const dir = makeShortTempDir('akdl-');
 
     // 1. https -> http redirect downgrade rejected.

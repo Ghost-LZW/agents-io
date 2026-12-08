@@ -70,6 +70,56 @@
             "minLength": 1,
             "type": "string"
           }
+        },
+        "release": {
+          "type": "object",
+          "required": [
+            "version",
+            "format",
+            "sha256",
+            "size",
+            "policy"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "format": {
+              "const": "portable-js",
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "size": {
+              "minimum": 1,
+              "maximum": 67108864,
+              "type": "integer"
+            },
+            "url": {
+              "pattern": "^https://[^\\s]+$",
+              "type": "string"
+            },
+            "policy": {
+              "anyOf": [
+                {
+                  "const": "automatic",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "pinned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
         }
       }
     },
@@ -1415,6 +1465,229 @@
           }
         }
       }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "release"
+      ],
+      "properties": {
+        "t": {
+          "const": "update.offer",
+          "type": "string"
+        },
+        "release": {
+          "type": "object",
+          "required": [
+            "version",
+            "format",
+            "sha256",
+            "size",
+            "policy"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "format": {
+              "const": "portable-js",
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "size": {
+              "minimum": 1,
+              "maximum": 67108864,
+              "type": "integer"
+            },
+            "url": {
+              "pattern": "^https://[^\\s]+$",
+              "type": "string"
+            },
+            "policy": {
+              "anyOf": [
+                {
+                  "const": "automatic",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "pinned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "release"
+      ],
+      "properties": {
+        "t": {
+          "const": "update.apply",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "release": {
+          "type": "object",
+          "required": [
+            "version",
+            "format",
+            "sha256",
+            "size",
+            "policy"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "format": {
+              "const": "portable-js",
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "size": {
+              "minimum": 1,
+              "maximum": 67108864,
+              "type": "integer"
+            },
+            "url": {
+              "pattern": "^https://[^\\s]+$",
+              "type": "string"
+            },
+            "policy": {
+              "anyOf": [
+                {
+                  "const": "automatic",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "pinned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        "retry": {
+          "type": "boolean"
+        },
+        "force": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "id",
+            "ok",
+            "offset",
+            "size",
+            "base64",
+            "eof"
+          ],
+          "properties": {
+            "t": {
+              "const": "update.chunk",
+              "type": "string"
+            },
+            "id": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "minimum": 0,
+              "maximum": 262144,
+              "type": "integer"
+            },
+            "base64": {
+              "type": "string"
+            },
+            "eof": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "id",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "t": {
+              "const": "update.chunk",
+              "type": "string"
+            },
+            "id": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "error": {
+              "type": "object",
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "type": "object",

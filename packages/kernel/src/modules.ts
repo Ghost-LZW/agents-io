@@ -63,6 +63,7 @@ import type {
   KernelLaneHarness,
   KernelOutcome,
   KernelPreset,
+  KernelReleaseInfo,
   KernelRunConfigChange,
   KernelRunOverrides,
   KernelScheduleResult,
@@ -247,7 +248,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'timers', 'slots', 'http', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'rules',
+  'schedules', 'timers', 'slots', 'http', 'release', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'rules',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1252,6 +1253,8 @@ export interface KernelBackend {
   slots?: KernelSlots;
   /** Shared host HTTP/WS mux seam (`KernelContext.http`, present on shared-host tenants; undefined standalone, TN-5). */
   http?: KernelHttp;
+  /** Read-only host release metadata (`KernelContext.release`). */
+  release?: KernelReleaseInfo;
   /** The kernel's handover of the running turn `turnId` under TP-1 (`KernelContext.topics.rotate` / `switch`). */
   rotateTopic(sessionKey: string, turnId: string, a: { title: string; summary: string; operationId: string }): Promise<ModuleTopicHandover>;
   switchTopic(sessionKey: string, turnId: string, a: { topicId: string; operationId: string }): Promise<ModuleTopicHandover>;
@@ -2145,6 +2148,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           },
         }
       : {}),
+    ...(k.release ? { release: k.release } : {}),
   };
 }
 
