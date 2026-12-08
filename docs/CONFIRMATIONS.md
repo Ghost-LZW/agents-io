@@ -17,7 +17,7 @@ Each cell uses one canonical state (`policy`, `request`, `terminal`, `unsupporte
 
 | # | Confirmation Kind | Headless: Claude Code | Headless: Codex | Headless: Antigravity (`agy acp`) | Headless: ACP | Pane Launch (`origin: "pane"`): Claude Code | Pane Launch (`origin: "pane"`): Codex / `agy` | Observed `herdr`: Claude Code | Observed `herdr`: Codex | Observed `herdr`: Antigravity (`agy`) | Observed Outside `herdr` | Tested Fixtures & Stubs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `folder_trust` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-folder-trust.txt`, `codex-folder-trust.txt`, `agy-folder-trust.txt` |
+| 1 | `folder_trust` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `terminal` | `claude-folder-trust.txt`, `codex-folder-trust.txt`, `agy-folder-trust.txt` |
 | 2 | `first_run_onboarding` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `terminal` | `claude-first-run-theme.txt`, `claude-security-notes.txt`, `claude-api-key-approval.txt` |
 | 3 | `file_access` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-read-outside.txt`, `agy-file-access.txt` (idle), `screen.test.ts` (active `agy` file access) |
 | 4 | `shell_command` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-bash-command.txt`, `claude-2.1-bash-menu.ansi.txt`, `claude-2.1-bash-menu.plain.txt`, `codex-shell-approval.txt`, `agy-command.txt` (idle), `screen.test.ts` (active `agy` command) |
@@ -40,9 +40,9 @@ Each cell uses one canonical state (`policy`, `request`, `terminal`, `unsupporte
 
 ### Launch-time auto-policy (`origin: "pane"`)
 
-When agents-io launches a terminal session (`origin: "pane"`, never on hand-opened observed sessions), `launchAutoPolicy` composes the machine's `pane.startupPolicy` with any per-agent `agents.<name>.startupPolicy` (agent fields override machine fields; default is to ask):
+When agents-io launches a terminal session (`origin: "pane"`, never on hand-opened observed sessions), `launchAutoPolicy` composes the machine's `pane.startupPolicy` with any per-agent `agents.<name>.startupPolicy` (agent fields override machine fields):
 
-- **Folder trust** (`promptClass: "trust"`): **asked as a standard `request` by default** (with the directory and program named, answerable from the inbox, rules' channels, or CLI, with no deadline of its own). Auto-accepted only when `startupPolicy.trust === "auto"` or the session's canonical working directory is under `startupPolicy.trustRoots` (unless overridden by `startupPolicy.trust === "ask"`).
+- **Folder trust** (`promptClass: "trust"`): auto-answered with its non-held "yes" option by default and under `trust: "auto"`, asked as a standard `request` (program and directory named, no deadline) under `trust: "ask"`, and when `trust` is unset with `trustRoots` given, auto-answered inside those roots and asked outside (falling back to a `request` whenever no non-held "yes" option is found).
 - **Cosmetic / informational first-run** (`promptClass: "cosmetic"`): default Enter / Skip (theme picker, security notes), or asked as a `request` when `startupPolicy.cosmetic === "ask"`.
 - **Bypass-permissions warning** (`promptClass: "bypass_warning"`): auto-accepted **only** when `!isolatedPosture && permissionMode === "bypassPermissions"` and `startupPolicy.bypassWarning !== "ask"`; otherwise opens as a `high`-risk `request`.
 - **Custom API key approval** (`promptClass: "api_key"`): auto-accepted **only** when agents-io explicitly injected a non-empty `ANTHROPIC_API_KEY` via instance or model env (and did not unset it) and `startupPolicy.apiKey !== "ask"`; ambient inherited env vars open as a `high`-risk `request`.

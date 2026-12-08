@@ -844,16 +844,17 @@ const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>
 
 /**
  * Deployment policy for startup prompts shown by a terminal program in a pane before it is ready.
- * Default (when absent or unspecified): folder-trust prompts are asked as a request (`trust: "ask"`);
- * cosmetic onboarding screens (`cosmetic`) default to `"auto"`; bypass-warning and API-key prompts
- * stay `"ask"` unless the session's own launch profile/env requested them (`"ask"` forces asking even
+ * Default (when absent or unspecified): folder-trust prompts are auto-answered (`"auto"`) unless
+ * `trust: "ask"` is set or `trustRoots` is given (auto inside those roots, ask outside); cosmetic
+ * onboarding screens (`cosmetic`) default to `"auto"`; bypass-warning and API-key prompts stay
+ * `"ask"` unless the session's own launch profile/env requested them (`"ask"` forces asking even
  * then). Login/sign-in prompts are never auto-answered.
  */
 export const PaneStartupPolicySchema = Type.Object(
   {
-    /** Directory roots under which folder-trust prompts may be answered automatically (realpath-checked on the machine; supports `~`). */
+    /** Directory roots under which folder-trust prompts are auto-answered (outside roots asks when `trust` is unset; realpath-checked on the machine; supports `~`). */
     trustRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
-    /** Folder-trust prompts: `"ask"` (default unless `cwd` is under `trustRoots`) or `"auto"`. */
+    /** Folder-trust prompts: `"auto"` (default when `trustRoots` is unset) or `"ask"`. */
     trust: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),
     /** Cosmetic first-run onboarding prompts (theme picker, security notes): `"auto"` (default) or `"ask"`. */
     cosmetic: Type.Optional(Type.Union([Type.Literal('ask'), Type.Literal('auto')])),

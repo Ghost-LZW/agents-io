@@ -137,7 +137,7 @@ export const ExecutorConfigSchema = Type.Object(
           closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
           /** Soft LRU bound on open host-opened tabs across the executor (default 12; `false` to disable). */
           maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
-          /** Machine-level policy for startup prompts shown in pane-hosted sessions (default: ask for folder trust). */
+          /** Machine-level policy for startup prompts shown in pane-hosted sessions (default: auto-answer folder trust unless restricted). */
           startupPolicy: Type.Optional(PaneStartupPolicySchema),
         },
         { additionalProperties: false },

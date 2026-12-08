@@ -937,43 +937,45 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       const pane = entry?.pane;
       const sessionKey = entry?.sessionKey ?? '';
       if (pane) {
-        t.emit({
-          t: 'session.bound',
-          nativeId: `uuid-startup-${openedPanes.length}`,
-          observe: {
-            input: 'none',
-            answers: 'screen',
-            interrupt: 'none',
-            fidelity: 'transcript',
-            where: 'herdr w1:p3',
-            pane: PANE,
-            origin: 'pane',
-            starting: true,
-            note: 'answer the screen in herdr w1:p3 first',
-          },
-        });
-        const reqId = `m:uuid-startup-${openedPanes.length}:abcdef01:${t.turnId.slice(-6)}`;
-        t.emit({
-          t: 'request.opened',
-          requestId: reqId,
-          kind: 'question',
-          title: 'Claude Code asks in herdr w1:p3: Quick safety check: Is this a project you created or one you trust?',
-          risk: {},
-          inputPreview: 'Accessing workspace:\n/workspace/app\nClaude Code will be able to read, edit, and execute files here.',
-          questions: [
-            {
-              id: 'menu',
-              text: 'Quick safety check: Is this a project you created or one you trust?',
-              header: 'Accessing workspace:',
-              options: [{ label: 'No, exit' }, { label: 'Yes, I trust this folder' }],
+        if (pane.startupPolicy?.trust === 'ask' || (pane.startupPolicy?.trust !== 'auto' && pane.startupPolicy?.trustRoots !== undefined)) {
+          t.emit({
+            t: 'session.bound',
+            nativeId: `uuid-startup-${openedPanes.length}`,
+            observe: {
+              input: 'none',
+              answers: 'screen',
+              interrupt: 'none',
+              fidelity: 'transcript',
+              where: 'herdr w1:p3',
+              pane: PANE,
+              origin: 'pane',
+              starting: true,
+              note: 'answer the screen in herdr w1:p3 first',
             },
-          ],
-          allowedDecisions: ['answer', 'deny'],
-          allowAlways: false,
-          defaultDeny: false,
-        });
-        const d = await t.waitDecision(reqId);
-        receivedDecisions.push({ sessionKey, requestId: reqId, decision: d });
+          });
+          const reqId = `m:uuid-startup-${openedPanes.length}:abcdef01:${t.turnId.slice(-6)}`;
+          t.emit({
+            t: 'request.opened',
+            requestId: reqId,
+            kind: 'question',
+            title: 'Claude Code asks in herdr w1:p3: Quick safety check: Is this a project you created or one you trust?',
+            risk: {},
+            inputPreview: 'Accessing workspace:\n/workspace/app\nClaude Code will be able to read, edit, and execute files here.',
+            questions: [
+              {
+                id: 'menu',
+                text: 'Quick safety check: Is this a project you created or one you trust?',
+                header: 'Accessing workspace:',
+                options: [{ label: 'No, exit' }, { label: 'Yes, I trust this folder' }],
+              },
+            ],
+            allowedDecisions: ['answer', 'deny'],
+            allowAlways: false,
+            defaultDeny: false,
+          });
+          const d = await t.waitDecision(reqId);
+          receivedDecisions.push({ sessionKey, requestId: reqId, decision: d });
+        }
         t.emit({
           t: 'session.bound',
           nativeId: `uuid-startup-${openedPanes.length}`,
@@ -1043,6 +1045,10 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
           coder: {
             harness: 'remoteBox',
             startupPolicy: { trustRoots: ['~/repos'], cosmetic: 'ask' },
+          },
+          autoCoder: {
+            harness: 'remoteBox',
+            cwd: '/workspace/brand-new-dir',
           },
         },
         policy: { owners: ['fake:alice'] },
@@ -1138,6 +1144,27 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     );
     expect(resolved2).toMatchObject({ ok: true });
     await until(() => w.gw.hub.log.read(eventKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+
+    // 2b. Event-started session in a new directory with NO startupPolicy: runs in a pane without opening any request.
+    const autoEventKey = 's:autoCoder:event-new-dir-1';
+    const autoEventLane = await w.gw.laneAfterClose(autoEventKey, 'autoCoder');
+    const autoEventInput = await autoEventLane.command({
+      type: 'input',
+      sessionKey: autoEventKey,
+      input: {
+        inputId: 'in_ev_auto_1',
+        ts: Date.now(),
+        content: [{ type: 'text', text: 'Answer with the single word: ok' }],
+        origin: { kind: 'system', adapter: 'timer', via: 'timer', evidence: 'local_process' },
+        replyRoute: null,
+        channelContext: { kind: 'system' },
+      },
+      mode: 'queue',
+    });
+    expect(autoEventInput).toMatchObject({ ok: true });
+    await until(() => w.gw.hub.log.read(autoEventKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+    expect(openedPanes.find((x) => x.sessionKey === autoEventKey)?.pane?.startupPolicy).toBeUndefined();
+    expect(w.gw.hub.log.read(autoEventKey, 0).filter((e) => e.body.t === 'request.opened')).toEqual([]);
 
     // 3. True startup failure (missing program binary -> pane_start_failed with reason: program_missing):
     //    default falls back to headless with paneSkipped; --pane-required fails with pane_start_failed!
