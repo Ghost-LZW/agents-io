@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, flushAndExit, formatRuleDuration, installStdioEpipeGuard, parseRuleDuration, runSecretCli } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -769,10 +769,175 @@ async function configAsync(a: CliArgs, extra: Partial<LoadOptions> = {}) {
 /** The daemon's socket: --socket, $AIO_SOCKET, else the config's `socketPath`. */
 export function socketOf(a: CliArgs, env: NodeJS.ProcessEnv = process.env): string {
   // A tenant's socket is its config's: $AIO_SOCKET is the host's.
-  const s = str(a, 'socket') ?? (cliTenant ? undefined : env.AIO_SOCKET);
+  const s = str(a, 'socket')?.trim() || (cliTenant ? undefined : env.AIO_SOCKET?.trim()) || undefined;
   if (s) return resolve(s);
   if (cliTenant && !cliTenant.local) return join(dirname(cliTenant.path), 'run', 'aio.sock');
-  return loadConfig({ ...loadOptions(a), ...(cliTenant?.channelRegistry ? { channelRegistry: cliTenant.channelRegistry } : {}), channels: false }).socketPath;
+  return loadConfig({ ...loadOptions(a), ...(env !== process.env ? { env } : {}), ...(cliTenant?.channelRegistry ? { channelRegistry: cliTenant.channelRegistry } : {}), channels: false }).socketPath;
+}
+
+function resolveRawConfigPath(baseDir: string, p: string, home: string): string {
+  const expanded = p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p;
+  return isAbsolute(expanded) ? expanded : resolve(baseDir, expanded);
+}
+
+function bestEffortDefaultReachInfo(env: NodeJS.ProcessEnv): {
+  daemonSocket: string;
+  localExecDir?: string;
+  localObserveEnabled: boolean;
+} {
+  const home = env.HOME?.trim() || homedir();
+  const defaultDataDir = env.AIO_DATA_DIR?.trim() ? resolve(env.AIO_DATA_DIR.trim()) : join(home, '.agents-io', 'aio');
+  const candidates = [resolve(process.cwd(), 'aio.config.json'), join(defaultDataDir, 'aio.config.json')];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const raw = parsed as Record<string, unknown>;
+      const baseDir = dirname(candidate);
+      const dataDir = typeof raw.dataDir === 'string' ? resolveRawConfigPath(baseDir, raw.dataDir, home) : defaultDataDir;
+      const daemonSocket = typeof raw.socketPath === 'string' ? resolveRawConfigPath(baseDir, raw.socketPath, home) : join(dataDir, 'run', 'aio.sock');
+      const execRaw = raw.executors;
+      const execObj = execRaw && typeof execRaw === 'object' && !Array.isArray(execRaw) ? (execRaw as Record<string, unknown>) : undefined;
+      const execEnabled = execObj !== undefined && execObj.enabled !== false;
+      const localRaw = execEnabled ? execObj.local : undefined;
+      const localEnabled = localRaw === true || (localRaw !== null && typeof localRaw === 'object' && !Array.isArray(localRaw));
+      const localObserveEnabled = !(
+        localRaw !== null &&
+        typeof localRaw === 'object' &&
+        !Array.isArray(localRaw) &&
+        (localRaw as Record<string, unknown>).observe === false
+      );
+      return {
+        daemonSocket,
+        ...(localEnabled ? { localExecDir: join(dataDir, 'local-exec') } : {}),
+        localObserveEnabled,
+      };
+    } catch {
+      // Malformed default config: continue to next candidate or default paths.
+    }
+  }
+  return { daemonSocket: join(defaultDataDir, 'run', 'aio.sock'), localObserveEnabled: true };
+}
+
+export interface ConnectReachOptions {
+  env?: NodeJS.ProcessEnv;
+  retryTimeoutMs?: number;
+  execStateDir?: string;
+}
+
+/**
+ * Connect for reach commands (`whoami`, `tell`, `ask`, `listen`, `timer`) only:
+ * 1. Explicit `--socket` / `$AIO_SOCKET` -> direct connect (never redirected).
+ * 2. Pass token in env (`AIO_SESSION_PASS` / `AIO_SESSION_TOKEN`) -> token path, no proof.
+ * 3. Local daemon config with `executors.local` enabled -> probe `<dataDir>/local-exec/state` reach socket via process proof;
+ *    fall back to daemon owner ONLY on `DaemonUnavailable`, `unmapped`, or observe-disabled `unsupported` (fail closed otherwise).
+ * 4. No local daemon socket -> probe standalone `defaultExecStateDir()` reach socket via process proof;
+ *    map `unmapped` -> `unauthorized` (77), fail closed on proof refusals, fall through to owner `connect` on `DaemonUnavailable`.
+ * 5. Local daemon exists without `executors.local` -> direct daemon owner connect.
+ */
+export async function connectReach(a: CliArgs, opts: ConnectReachOptions = {}): Promise<LocalClient> {
+  const env = opts.env ?? process.env;
+  const explicitSocket = str(a, 'socket')?.trim() || (cliTenant ? undefined : env.AIO_SOCKET?.trim()) || undefined;
+  const token = sessionTokenFromEnv(env);
+
+  if (explicitSocket || token) {
+    return await LocalClient.connect(socketOf(a, env), {
+      token,
+      ...(opts.retryTimeoutMs !== undefined ? { retryTimeoutMs: opts.retryTimeoutMs } : {}),
+    });
+  }
+
+  let daemonSocket: string;
+  let localExecDir: string | undefined;
+  let localObserveEnabled = true;
+  let deferredConfigError: unknown;
+
+  if (cliTenant && !cliTenant.local) {
+    daemonSocket = join(dirname(cliTenant.path), 'run', 'aio.sock');
+  } else {
+    const explicitConfig = Boolean(str(a, 'config') || env.AIO_CONFIG?.trim());
+    const extraEnv = env !== process.env ? { env } : {};
+    try {
+      let cfg = await configAsync(a, { channels: false, ...extraEnv });
+      if (!cliTenant && !explicitConfig && cfg.source && !existsSync(cfg.source.path)) {
+        const dataDirCfg = join(cfg.dataDir, 'aio.config.json');
+        if (existsSync(dataDirCfg)) {
+          cfg = await configAsync(a, { path: dataDirCfg, channels: false, ...extraEnv });
+        }
+      }
+      daemonSocket = cfg.socketPath;
+      const execMod = cfg.modules?.find((m) => m.id === 'executors' && m.enabled);
+      const localSettings = (execMod?.config as { local?: { dir?: string; observe?: false } } | undefined)?.local;
+      if (localSettings) {
+        localExecDir = localSettings.dir ?? join(cfg.dataDir, 'local-exec');
+        localObserveEnabled = localSettings.observe !== false;
+      }
+    } catch (err) {
+      if (explicitConfig || cliTenant) throw err;
+      deferredConfigError = err;
+      const fallback = bestEffortDefaultReachInfo(env);
+      daemonSocket = fallback.daemonSocket;
+      localExecDir = fallback.localExecDir;
+      localObserveEnabled = fallback.localObserveEnabled;
+    }
+  }
+
+  const connectOwner = (retryTimeoutMs: number | undefined = opts.retryTimeoutMs) =>
+    LocalClient.connect(daemonSocket, {
+      token: undefined,
+      ...(retryTimeoutMs !== undefined ? { retryTimeoutMs } : {}),
+    });
+
+  if (localExecDir !== undefined) {
+    if (!localObserveEnabled) return await connectOwner();
+    const localReachSock = reachSocketPathFor(join(localExecDir, 'state'));
+    try {
+      const { client } = await LocalClient.connectWithProof(
+        localReachSock,
+        opts.retryTimeoutMs !== undefined ? { retryTimeoutMs: opts.retryTimeoutMs } : {},
+      );
+      return client;
+    } catch (e) {
+      if (e instanceof DaemonUnavailable) return await connectOwner();
+      if (
+        e instanceof CommandError &&
+        (e.code === 'unmapped' || (e.code === 'unsupported' && e.message.includes('observation is disabled')))
+      ) {
+        return await connectOwner();
+      }
+      throw e;
+    }
+  }
+
+  if (!cliTenant && !existsSync(daemonSocket)) {
+    const execReachSock = reachSocketPathFor(opts.execStateDir ?? defaultExecStateDir(env));
+    const retryTimeoutMs = opts.retryTimeoutMs ?? (existsSync(execReachSock) ? 3500 : 0);
+    try {
+      const { client } = await LocalClient.connectWithProof(execReachSock, { retryTimeoutMs });
+      return client;
+    } catch (e) {
+      if (e instanceof DaemonUnavailable) {
+        if (deferredConfigError !== undefined) throw deferredConfigError;
+        return await connectOwner(opts.retryTimeoutMs ?? 0);
+      }
+      if (e instanceof CommandError && e.code === 'unmapped') {
+        throw new CommandError('unauthorized', e.message, e.detail, false);
+      }
+      throw e;
+    }
+  }
+
+  if (deferredConfigError !== undefined) {
+    try {
+      return await connectOwner();
+    } catch (e) {
+      if (e instanceof DaemonUnavailable) throw deferredConfigError;
+      throw e;
+    }
+  }
+
+  return await connectOwner();
 }
 
 /** Connect and authenticate as a host (not THE host: no consumer, no callouts). */
@@ -4284,8 +4449,8 @@ function parseListenKinds(raw: string): ListenKind[] {
 function listenErrorExit(e: CommandError, a?: CliArgs): number {
   const code = (() => {
     if (e.retryable === true) return 75;
-    if (e.code === 'invalid_frame' || (e.code === 'unsupported' && e.message.includes('not supported by this server'))) return 69;
-    if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session') return 77;
+    if (e.code === 'invalid_frame' || e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'unsupported') return 69;
+    if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session' || e.code === 'self_resolution_forbidden' || e.code === 'hosted' || e.code === 'unproven') return 77;
     if (e.code === 'loop_guard' || e.code === 'rate_limited' || e.code === 'limit' || e.code === 'queue_full' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy') return 75;
     if (
       e.code === 'self' ||
@@ -4300,7 +4465,10 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
       e.code === 'consent_expired' ||
       e.code === 'consent_not_echoed' ||
       e.code === 'not_yet' ||
-      e.code === 'wait_cycle'
+      e.code === 'wait_cycle' ||
+      e.code === 'not_answerable' ||
+      e.code === 'pane_required' ||
+      e.code === 'unbound'
     ) {
       return 65;
     }
@@ -4326,7 +4494,7 @@ async function tellCmd(a: CliArgs): Promise<number> {
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
     if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
@@ -4368,7 +4536,7 @@ async function askCmd(a: CliArgs): Promise<number> {
   const waiterRaw = str(a, 'waiter');
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
     if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
@@ -4428,7 +4596,7 @@ async function whoamiCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError('usage: aio whoami [--json]');
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
     if (e instanceof CommandError) return emitCliError(a, e);
     throw e;
@@ -4436,13 +4604,7 @@ async function whoamiCmd(a: CliArgs): Promise<number> {
   try {
     const w = await client.whoami();
     if (a.values.json) print(w);
-    else {
-      console.log(
-        w.scope === 'owner'
-          ? `scope=owner\tmachine=${w.machine}`
-          : `scope=session\tsession=${w.session}\tagent=${w.agent ?? '-'}\tmachine=${w.machine}\tisolated=${w.isolated}`,
-      );
-    }
+    else console.log(formatWhoamiLine(w));
     return 0;
   } catch (e) {
     if (e instanceof CommandError) return emitCliError(a, e);
@@ -4463,7 +4625,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
   const args = !sub ? rest : sub === 'next' ? rest : op === 'next' ? a.rest : rest;
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
     if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
@@ -4844,7 +5006,7 @@ async function timerCmd(a: CliArgs): Promise<number> {
   if (!a.rest.length) throw new ConfigError('usage: aio timer (set|list|cancel|pause|resume) …');
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
     if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
@@ -6756,13 +6918,46 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 export function exitCodeFor(e: unknown): number {
   if (e instanceof ConfigError) return 2;
   if (e instanceof DaemonUnavailable || e instanceof TokenError) return 69;
-  if (e instanceof CommandError && (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session' || e.code === 'self_resolution_forbidden')) return 77;
-  // A daemon without feature `waits` is as unavailable as no daemon; too many waits: try again later (EX_TEMPFAIL).
-  if (e instanceof CommandError && e.code === 'no_waits') return 69;
-  if (e instanceof CommandError && (e.retryable === true || e.code === 'limit' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy')) return 75;
   if (
     e instanceof CommandError &&
-    ['grant_expired', 'out_of_rule_scope', 'review_expired', 'out_of_appointment_scope', 'decision_not_allowed', 'high_risk_human_only', 'request_expired'].includes(e.code)
+    (e.code === 'unauthorized' ||
+      e.code === 'forbidden' ||
+      e.code === 'shared_session' ||
+      e.code === 'self_resolution_forbidden' ||
+      e.code === 'hosted' ||
+      e.code === 'unproven')
+  ) {
+    return 77;
+  }
+  // A daemon without feature `waits` is as unavailable as no daemon; too many waits: try again later (EX_TEMPFAIL).
+  if (e instanceof CommandError && (e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'unsupported')) return 69;
+  if (
+    e instanceof CommandError &&
+    (e.retryable === true ||
+      e.code === 'limit' ||
+      e.code === 'rate_limited' ||
+      e.code === 'host_unreachable' ||
+      e.code === 'link_dropped' ||
+      e.code === 'executor_disconnected' ||
+      e.code === 'timeout' ||
+      e.code === 'busy')
+  ) {
+    return 75;
+  }
+  if (
+    e instanceof CommandError &&
+    [
+      'grant_expired',
+      'out_of_rule_scope',
+      'review_expired',
+      'out_of_appointment_scope',
+      'decision_not_allowed',
+      'high_risk_human_only',
+      'request_expired',
+      'not_answerable',
+      'pane_required',
+      'unbound',
+    ].includes(e.code)
   ) {
     return 65;
   }

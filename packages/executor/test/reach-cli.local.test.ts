@@ -1,0 +1,260 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  FrameDecoder,
+  PROTOCOL_VERSION,
+  encodeFrame,
+  reachSocketPathFor,
+  type CallerWhoamiAnswer,
+  type ListenConsent,
+  type ListenItem,
+} from '@agents-io/protocol';
+import { runReachCli } from '../src/reach-cli.js';
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+async function runReach(argv: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; out: string; err: string }> {
+  const out: string[] = [];
+  const err: string[] = [];
+  const outSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+    out.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  });
+  const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+    err.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  });
+  try {
+    const code = await runReachCli(argv, env);
+    return { code, out: out.join(''), err: err.join('') };
+  } finally {
+    outSpy.mockRestore();
+    errSpy.mockRestore();
+  }
+}
+
+type StubHandler = (
+  type: string,
+  body: Record<string, unknown>,
+) => { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean };
+
+async function startReachStub(sockPath: string, handler: StubHandler) {
+  mkdirSync(join(sockPath, '..'), { recursive: true });
+  const calls: Array<{ type: string; body: Record<string, unknown> }> = [];
+  const server: Server = createServer((conn) => {
+    const dec = new FrameDecoder();
+    conn.on('data', (chunk) => {
+      for (const raw of dec.push(chunk)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const { v: _v, id, type, ...body } = raw as Record<string, unknown>;
+        if (typeof id !== 'string' || typeof type !== 'string') continue;
+        calls.push({ type, body });
+        const ans = handler(type, body);
+        if (ans.ok) {
+          conn.write(encodeFrame({ v: PROTOCOL_VERSION, type: 'result', id, ok: true, value: ans.value }));
+        } else {
+          conn.write(
+            encodeFrame({
+              v: PROTOCOL_VERSION,
+              type: 'result',
+              id,
+              ok: false,
+              error: { code: ans.code, message: ans.message, retryable: ans.retryable ?? false },
+            }),
+          );
+        }
+      }
+    });
+  });
+  await new Promise<void>((ok, fail) => {
+    server.once('error', fail);
+    server.listen(sockPath, () => {
+      server.off('error', fail);
+      ok();
+    });
+  });
+  cleanups.push(async () => {
+    await new Promise<void>((ok) => server.close(() => ok()));
+  });
+  return { calls };
+}
+
+function makeTmpDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'aio-reach-cli-proof-'));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+describe('executor reach-cli process proof, default socket, formatting, and exit codes', () => {
+  it('defaults socket path to reachSocketPathFor(defaultStateDir(env)), proves via proveByChild, and prints hand-opened whoami line #RF-18 #RF-19', async () => {
+    const stateDir = makeTmpDir();
+    const sockPath = reachSocketPathFor(stateDir);
+    const nonce = 'aioc_0123456789abcdef0123456789abcdef';
+    const whoami: CallerWhoamiAnswer = {
+      session: 'observe:m_box/sess-42',
+      agent: 'observe',
+      machine: 'box-a',
+      scope: 'session',
+      isolated: false,
+      via: 'process',
+      harness: 'claude-code',
+    };
+
+    const { calls } = await startReachStub(sockPath, (type, body) => {
+      if (type === 'session.challenge') return { ok: true, value: { nonce, ttlMs: 10_000 } };
+      if (type === 'session.prove') {
+        expect(body.nonce).toBe(nonce);
+        expect(typeof body.pid).toBe('number');
+        return { ok: true, value: whoami };
+      }
+      if (type === 'caller.whoami') return { ok: true, value: whoami };
+      return { ok: false, code: 'unsupported', message: `unknown ${type}` };
+    });
+
+    // Omit --socket and AIO_SOCKET; only AIO_EXEC_STATE is set, no AIO_SESSION_PASS
+    const res = await runReach(['whoami'], { AIO_EXEC_STATE: stateDir, PATH: process.env.PATH });
+    expect(res.code, res.err).toBe(0);
+    expect(res.out).toContain('scope=session\tsession=observe:m_box/sess-42\tagent=observe\tmachine=box-a\tisolated=false');
+    expect(res.out).toContain('hand-opened claude-code, proved by process ancestry');
+    expect(calls.map((c) => c.type)).toEqual(['session.challenge', 'session.prove', 'caller.whoami']);
+  });
+
+  it('maps unmapped -> unauthorized (77) and fails closed on hosted, unproven, unbound, ambiguous_host, unsupported, rate_limited', async () => {
+    const stateDir = makeTmpDir();
+    const sockPath = reachSocketPathFor(stateDir);
+    const nonce = 'aioc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    let challengeAns: { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean } = {
+      ok: true,
+      value: { nonce, ttlMs: 10_000 },
+    };
+    let proveAns: { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean } = {
+      ok: false,
+      code: 'unmapped',
+      message: 'not in any observed agent',
+      retryable: false,
+    };
+
+    await startReachStub(sockPath, (type) => {
+      if (type === 'session.challenge') return challengeAns;
+      if (type === 'session.prove') return proveAns;
+      return { ok: false, code: 'unsupported', message: 'unexpected' };
+    });
+
+    const env = { AIO_EXEC_STATE: stateDir, PATH: process.env.PATH };
+
+    const rUnmapped = await runReach(['whoami', '--json'], env);
+    expect(rUnmapped.code).toBe(77);
+    expect(JSON.parse(rUnmapped.out)).toMatchObject({ ok: false, error: { code: 'unauthorized', retryable: false } });
+
+    for (const [stage, code, retryable, expectedExit] of [
+      ['prove', 'hosted', false, 77],
+      ['prove', 'unproven', false, 77],
+      ['prove', 'unbound', true, 75],
+      ['prove', 'unbound', false, 65],
+      ['challenge', 'ambiguous_host', false, 69],
+      ['challenge', 'unsupported', false, 69],
+      ['challenge', 'rate_limited', true, 75],
+    ] as const) {
+      if (stage === 'challenge') {
+        challengeAns = { ok: false, code, message: `failed ${code}`, retryable };
+      } else {
+        challengeAns = { ok: true, value: { nonce, ttlMs: 10_000 } };
+        proveAns = { ok: false, code, message: `failed ${code}`, retryable };
+      }
+      const r = await runReach(['whoami', '--json'], env);
+      expect(r.code, `code=${code} retryable=${retryable}`).toBe(expectedExit);
+      expect(JSON.parse(r.out)).toMatchObject({ ok: false, error: { code } });
+    }
+  });
+
+  it('formats REQ(<kind>) in listen next, prints consent request code instructions, and maps not_answerable/pane_required to exit 65 #RF-20', async () => {
+    const dir = makeTmpDir();
+    const sockPath = join(dir, 'reach.sock');
+    const items: ListenItem[] = [
+      {
+        id: 'li_1',
+        seq: 1,
+        target: 'observe:m_box/s1',
+        kind: 'tell',
+        expect: 'none',
+        from: 's:alpha',
+        summary: 'fyi',
+        hop: 0,
+        createdAt: 1000,
+        state: 'delivered',
+      },
+      {
+        id: 'li_2',
+        seq: 2,
+        target: 'observe:m_box/s1',
+        kind: 'ask',
+        expect: 'reply',
+        from: 's:alpha',
+        summary: 'need answer',
+        requestId: 'ask_1',
+        hop: 0,
+        createdAt: 1001,
+        state: 'delivered',
+      },
+    ];
+    let consentPending = true;
+    await startReachStub(sockPath, (type, body) => {
+      if (type === 'session.hello') {
+        return { ok: true, value: { session: 'observe:m_box/s1', agent: 'observe', machine: 'box-a', scope: 'session', isolated: false } };
+      }
+      if (type === 'caller.whoami') {
+        return { ok: true, value: { session: 'observe:m_box/s1', agent: 'observe', machine: 'box-a', scope: 'session', isolated: false } };
+      }
+      if (type === 'listen.next') {
+        return { ok: true, value: { target: 'observe:m_box/s1', items, remaining: 0 } };
+      }
+      if (type === 'listen.consent') {
+        if (consentPending && body.op === 'request') {
+          const c: ListenConsent = {
+            target: 'observe:m_box/s1',
+            state: 'pending',
+            code: 'aio-consent-abcd1234',
+            expiresAt: Date.now() + 60_000,
+          };
+          return { ok: true, value: c };
+        }
+        return { ok: false, code: 'pane_required', message: 'adopt first' };
+      }
+      if (type === 'session.ask') {
+        return { ok: false, code: 'not_answerable', message: 'unprojected target' };
+      }
+      return { ok: false, code: 'unsupported', message: 'unknown op' };
+    });
+
+    const env = { AIO_SOCKET: sockPath, AIO_SESSION_PASS: 'aios_h_tok' };
+
+    const nextRes = await runReach(['listen', 'next', '--once'], env);
+    expect(nextRes.code, nextRes.err).toBe(0);
+    expect(nextRes.out.trim().split('\n')).toEqual([
+      'li_1\ttell\ts:alpha\tfyi',
+      'li_2\tREQ(ask)\ts:alpha\tneed answer',
+    ]);
+
+    const consentReq = await runReach(['listen', 'consent', 'request'], env);
+    expect(consentReq.code, consentReq.err).toBe(0);
+    expect(consentReq.out).toContain("echo this code inside observe:m_box/s1's pane within 60s");
+    expect(consentReq.out).toContain('aio listen consent verify observe:m_box/s1 aio-consent-abcd1234');
+    expect(consentReq.out).toContain('code: aio-consent-abcd1234');
+
+    consentPending = false;
+    const consentErr = await runReach(['listen', 'consent', 'request', '--json'], env);
+    expect(consentErr.code).toBe(65);
+    expect(JSON.parse(consentErr.out)).toMatchObject({ ok: false, error: { code: 'pane_required' } });
+
+    const askErr = await runReach(['ask', 'observe:m_box/s2', 'ping', '--waiter', 'me', '--json'], env);
+    expect(askErr.code).toBe(65);
+    expect(JSON.parse(askErr.out)).toMatchObject({ ok: false, error: { code: 'not_answerable' } });
+  });
+});

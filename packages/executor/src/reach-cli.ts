@@ -9,6 +9,9 @@ import {
   LISTEN_KINDS,
   PROTOCOL_VERSION,
   encodeFrame,
+  formatWhoamiLine,
+  proveByChild,
+  reachSocketPathFor,
   type AppointedReplyArgs,
   type AppointedReplyResult,
   type CallerWhoamiAnswer,
@@ -26,6 +29,7 @@ import {
   type WaitEvent,
   type Waiter,
 } from '@agents-io/protocol';
+import { defaultStateDir } from './paths.js';
 
 const WAIT_EVENT_SET = new Set<string>(['needs_you', 'turn', 'finished']);
 
@@ -58,7 +62,16 @@ class ReachCliError extends Error {
 
 function mapCodeToExit(code: string, retryable?: boolean): number {
   if (retryable === true) return 75;
-  if (code === 'unauthorized' || code === 'forbidden' || code === 'shared_session' || code === 'self_resolution_forbidden') return 77;
+  if (
+    code === 'unauthorized' ||
+    code === 'forbidden' ||
+    code === 'shared_session' ||
+    code === 'self_resolution_forbidden' ||
+    code === 'hosted' ||
+    code === 'unproven'
+  ) {
+    return 77;
+  }
   if (
     code === 'host_unreachable' ||
     code === 'link_dropped' ||
@@ -72,7 +85,7 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
   ) {
     return 75;
   }
-  if (code === 'invalid_frame' || code === 'no_waits') return 69;
+  if (code === 'invalid_frame' || code === 'no_waits' || code === 'ambiguous_host' || code === 'unsupported') return 69;
   if (
     code === 'self' ||
     code === 'no_waiter' ||
@@ -88,6 +101,9 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'not_yet' ||
     code === 'wait_cycle' ||
     code === 'unknown_recipient' ||
+    code === 'not_answerable' ||
+    code === 'pane_required' ||
+    code === 'unbound' ||
     code === 'grant_expired' ||
     code === 'out_of_rule_scope' ||
     code === 'review_expired' ||
@@ -309,12 +325,25 @@ class ReachSocketClient {
       }
 
       const client = new ReachSocketClient(socket);
-      if (token === undefined) return client;
       try {
-        await client.call<CallerWhoamiAnswer>('session.hello', { token });
+        if (token !== undefined) {
+          await client.call<CallerWhoamiAnswer>('session.hello', { token });
+        } else {
+          try {
+            await proveByChild<CallerWhoamiAnswer>((op, body) =>
+              client.call(op, body && typeof body === 'object' ? (body as Record<string, unknown>) : {}),
+            );
+          } catch (err) {
+            if (err instanceof ReachCliError) throw err;
+            throw new ReachCliError('unproven', err instanceof Error ? err.message : String(err), 77, false);
+          }
+        }
         return client;
       } catch (e) {
         client.close();
+        if (token === undefined && e instanceof ReachCliError && e.code === 'unmapped') {
+          throw new ReachCliError('unauthorized', e.message, 77, false);
+        }
         const remaining = retryDeadline - Date.now();
         if (e instanceof ReachCliError && TRANSIENT_HELLO_CODES.has(e.code) && remaining > 0) {
           await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
@@ -390,7 +419,10 @@ async function pollListenNext(
   const show = (r: ListenNextResult): number => {
     if (o.jsonOut) print(r);
     else {
-      for (const item of r.items) process.stdout.write(`${item.id}\t${item.kind}\t${item.from}\t${item.summary}\n`);
+      for (const item of r.items) {
+        const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
+        process.stdout.write(`${item.id}\t${tag}\t${item.from}\t${item.summary}\n`);
+      }
       if (!r.items.length && o.emptyMsg) process.stderr.write(`${o.emptyMsg}\n`);
     }
     return r.timedOut && r.items.length === 0 ? 124 : 0;
@@ -509,14 +541,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
     return cmd ? 0 : 2;
   }
 
-  const socketRaw = values.socket ?? env.AIO_SOCKET;
-  if (!socketRaw) {
-    const err = new ReachCliError('unavailable', 'no AIO_SOCKET or --socket specified', 69);
-    if (jsonOut) print({ ok: false, error: { code: err.code, message: err.message, retryable: false } });
-    process.stderr.write(`aio: ${err.message}\n`);
-    return 69;
-  }
-  const socketPath = resolve(socketRaw);
+  const socketRaw = values.socket?.trim() || env.AIO_SOCKET?.trim() || undefined;
+  const socketPath = socketRaw ? resolve(socketRaw) : reachSocketPathFor(defaultStateDir(env));
   const token = env.AIO_SESSION_PASS?.trim() || env.AIO_SESSION_TOKEN?.trim() || undefined;
 
   let client: ReachSocketClient | undefined;
@@ -624,13 +650,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (rest.length) throw new ReachCliError('usage', 'usage: aio whoami [--json]', 2);
         const w = await client.call<CallerWhoamiAnswer>('caller.whoami', {});
         if (jsonOut) print(w);
-        else {
-          process.stdout.write(
-            w.scope === 'owner'
-              ? `scope=owner\tmachine=${w.machine}\n`
-              : `scope=session\tsession=${w.session}\tagent=${w.agent ?? '-'}\tmachine=${w.machine}\tisolated=${w.isolated}\n`,
-          );
-        }
+        else process.stdout.write(formatWhoamiLine(w) + '\n');
         return 0;
       }
 
@@ -762,16 +782,25 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           case 'consent': {
             const [cop, ctarget, code] = args;
             if (!cop || !['request', 'verify', 'revoke', 'status'].includes(cop)) {
-              throw new ReachCliError('usage', 'usage: aio listen consent (request|status|revoke|verify) <target>', 2);
+              throw new ReachCliError('usage', 'usage: aio listen consent (request|status|revoke) <target> | verify <target> <code>', 2);
             }
             const target = await targetOf(ctarget);
+            if (cop === 'verify' && !code) {
+              throw new ReachCliError('usage', 'usage: aio listen consent verify <target> <code>', 2);
+            }
             const c = await client.call<ListenConsent>('listen.consent', {
               target,
               op: cop,
               ...(code !== undefined ? { code } : {}),
             });
             if (jsonOut) print(c);
-            else process.stdout.write(`${c.target}\t${c.state}\n`);
+            else if (c.state === 'pending' && c.code) {
+              process.stdout.write(
+                `echo this code inside ${c.target}'s pane within 60s, then run:\n  aio listen consent verify ${c.target} ${c.code}\ncode: ${c.code}\n`,
+              );
+            } else {
+              process.stdout.write(`${c.target}\t${c.state}${c.evidence ? `\t(${c.evidence})` : ''}\n`);
+            }
             return 0;
           }
           case 'timer':

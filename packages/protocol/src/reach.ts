@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import type { CallerWhoamiAnswer } from './client.js';
@@ -421,6 +421,25 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
 export const REACH_SOCKET_SUN_PATH_MAX = 99;
 export const REACH_CHALLENGE_TTL_MS = 10_000;
 export const REACH_CHALLENGE_NONCE_PATTERN = /^aioc_[0-9a-f]{32}$/;
+
+/**
+ * Pure default state directory for `aio-exec`: `$AIO_EXEC_STATE`, else
+ * `${XDG_STATE_HOME || <home>/.local/state}/aio-exec`. Performs no filesystem side effects.
+ */
+export function defaultExecStateDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): string {
+  if (env.AIO_EXEC_STATE) return resolve(env.AIO_EXEC_STATE);
+  return join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'aio-exec');
+}
+
+/** Format `caller.whoami` for human-readable CLI output. */
+export function formatWhoamiLine(w: CallerWhoamiAnswer): string {
+  if (w.scope === 'owner') return `scope=owner\tmachine=${w.machine}`;
+  const base = `scope=session\tsession=${w.session}\tagent=${w.agent ?? '-'}\tmachine=${w.machine}\tisolated=${w.isolated}`;
+  return w.via === 'process' ? `${base}\thand-opened ${w.harness ?? 'terminal'}, proved by process ancestry` : base;
+}
 
 /**
  * Pure deterministic AF_UNIX path for the executor reach socket (`<= 99` UTF-8 bytes for macOS
