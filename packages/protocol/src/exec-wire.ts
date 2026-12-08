@@ -1098,7 +1098,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', update: 'update' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1276,16 +1276,29 @@ export const ExecRpcError = Type.Object({
 });
 export type ExecRpcError = Static<typeof ExecRpcError>;
 
-/** Executor -> host: invoke an agent-scoped RPC on behalf of a bearer session token. */
+/** Observed session witness carried on `ExecRpc` (`agent.rpc.as`) in place of a bearer `token`. */
+export const ExecRpcAs = Type.Object({
+  ref: Type.String({ minLength: 1, maxLength: 64 }),
+  nativeId: Type.String({ minLength: 1, maxLength: 256 }),
+});
+export type ExecRpcAs = Static<typeof ExecRpcAs>;
+
+/** Executor -> host: invoke an agent-scoped RPC on behalf of a bearer session token or an observed witness. */
 export const ExecRpc = Type.Object({
   t: Type.Literal('rpc'),
   id: Type.String({ minLength: 1, maxLength: 128 }),
-  token: ExecSessionToken,
+  token: Type.Optional(ExecSessionToken),
+  as: Type.Optional(ExecRpcAs),
   op: Type.String({ minLength: 1, maxLength: 64 }),
   body: Type.Unknown(),
   deadlineMs: Type.Optional(Pos),
 });
 export type ExecRpc = Static<typeof ExecRpc>;
+
+/** Runtime check: an `ExecRpc` must carry exactly one of `token` or `as`. */
+export function hasValidExecRpcAuth(rpc: Pick<ExecRpc, 'token' | 'as'>): boolean {
+  return (rpc.token !== undefined) !== (rpc.as !== undefined);
+}
 
 /** Executor -> host: best-effort cancellation when the local caller disconnects. */
 export const ExecRpcCancel = Type.Object({
@@ -1307,8 +1320,13 @@ export type ExecRpcResult = Static<typeof ExecRpcResult>;
 export type ParsedExecFrame<T> = { ok: true; frame: T } | { ok: false; error: string };
 
 export function parseExecRpc(raw: unknown): ParsedExecFrame<ExecRpc> {
-  if (check(ExecRpc, raw)) return { ok: true, frame: raw };
-  return { ok: false, error: errors(ExecRpc, raw).slice(0, 3).join('; ') || 'invalid rpc frame' };
+  if (!check(ExecRpc, raw)) {
+    return { ok: false, error: errors(ExecRpc, raw).slice(0, 3).join('; ') || 'invalid rpc frame' };
+  }
+  if (!hasValidExecRpcAuth(raw)) {
+    return { ok: false, error: 'rpc frame requires exactly one of token or as' };
+  }
+  return { ok: true, frame: raw };
 }
 
 export function parseExecRpcCancel(raw: unknown): ParsedExecFrame<ExecRpcCancel> {

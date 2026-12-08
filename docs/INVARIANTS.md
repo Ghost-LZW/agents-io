@@ -1972,6 +1972,13 @@
 - **测试**：标签 `#RF-17`；`packages/session/test/listen.test.ts`; `packages/daemon/test/listen-tell.test.ts`.
 - **状态**：已覆盖。
 
+### RF-18 A caller is attributed to a terminal agent only by a proved process (challenge, ancestry, anchor liveness)
+
+- **承诺**：A hand-opened terminal session proves identity on the executor's reach socket (`session.challenge` -> single-use 10 s connection-bound `aioc_<32 hex>` nonce; `session.prove { nonce, pid }` via `proveByChild`) without trusting environment variables or self-reported claims. Two-pass `ps` verification (`-U <uid> -o pid=,ppid=,lstart=` then `-ww -o pid=,lstart=,command= -p <chain>`, always with `LC_ALL=C TZ=UTC`) confirms exact `(pid, startSec)` across the ancestor chain and the nonce as a whitespace-delimited token in the child's command, defeating PID reuse and argv newline spoofing. Strict ancestors above caller `P` (never `P` itself) reject any hosted ancestor (`isAgentsIo`, `hold-daemon`/`aio-hold`, `codex app-server`, or `hiddenHostedOwners`) before or between `P` and the nearest observed entry `H` (`hosted`), attribute to the nearest observed `pid:<pid>:<startSec>` (`unbound` with `entry.note` and `retryable: !entry.blocked` if unbound; `unmapped` otherwise). `ReachServer` enforces 20 challenges/min and 1 proof in flight (`rate_limited`), `unsupported` when observe is disabled or the host lacks `agent.rpc.as`, `ambiguous_host` when joined to >1 host, rejects double `prove`, `hello`/`prove` mixing, wrong-connection or expired nonces, flushes `{ t: 'observed' }` synchronously ahead of the first witnessed `ExecRpc` (`as: { ref, nativeId }`), and closes the connection (`unauthorized: the terminal agent ended`) if `liveOwners().has(anchor)` becomes false before any subsequent frame.
+- **实现**：`packages/protocol/src/exec-wire.ts` (`EXEC_HOST_FEATURES.agentRpcAs`, `ExecRpc.as`, `parseExecRpc`); `packages/protocol/src/reach.ts` (`reachSocketPathFor`, `SessionChallengeRequest`, `SessionChallengeResult`, `SessionProveRequest`, `proveByChild`); `packages/executor/src/paths.ts`; `packages/executor/src/observe/discover.ts` (`latestEntries`, `liveOwners`, `hiddenHostedOwners`, `scanRev`, `lastScanAt`, `isHostedAncestor`); `packages/executor/src/reach-proof.ts` (`proveCallerProcess`); `packages/executor/src/reach-server.ts`; `packages/executor/src/link.ts` (`Dialer.callRpc`); `packages/executor/src/bindings.ts` (`HostRuntime.flushObservedIfNeeded`, `HostRuntime.hasHostFeature`); `packages/executor/src/executor.ts`.
+- **测试**：标签 `#RF-18`；`packages/protocol/test/protocol.test.ts`; `packages/executor/test/reach-proof.local.test.ts`; `packages/executor/test/reach-server.local.test.ts`.
+- **状态**：已覆盖（Part 1：执行端过程证明与见证线框；Part 2 加入宿主侧验证）。
+
 ---
 
 ## 14d. 会话信息（SI）

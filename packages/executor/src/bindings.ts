@@ -1360,6 +1360,31 @@ export class HostRuntime {
     return this.cfg.instances.get(harness)?.mode === 'observe';
   }
 
+  /** True when the current host link advertised `feature` in `welcome.features`. */
+  hasHostFeature(feature: string): boolean {
+    return this.hostFeatures.has(feature);
+  }
+
+  /**
+   * Synchronously flush `{ t: 'observed' }` on the active link ahead of a witnessed `ExecRpc`
+   * whenever `observer.rev` is newer than what was last sent (or `< minRev`), bypassing the 2 s
+   * `sendObserved()` throttle so the host sees the proved entry before `rpc` arrives.
+   */
+  flushObservedIfNeeded(minRev?: number): boolean {
+    const link = this.link;
+    if (!link || !this.synced || !this.observer) return false;
+    const rev = this.observer.rev;
+    if (rev === this.sentRev && (minRev === undefined || this.sentRev >= minRev)) {
+      return false;
+    }
+    clearTimeout(this.observedTimer);
+    this.observedTimer = undefined;
+    this.lastObservedAt = Date.now();
+    this.sentRev = rev;
+    link.send({ t: 'observed', rev, list: this.observedEntries(false) });
+    return true;
+  }
+
   /** The `observed` frame when the list changed since this link last had it, at most every 2 s. */
   private sendObserved(): void {
     const link = this.link;
@@ -3269,6 +3294,15 @@ export class HostRuntime {
 /** A resolver's refusal as a command's (`model_unknown`, `model_unavailable`, `model_source_failed`, `model_source_invalid`). */
 function modelError(e: ModelSourceError): ExecError {
   return execError(e.code, e.message, e.detail);
+}
+
+/** Synchronously flush `{ t: 'observed' }` for `hostId` ahead of a witnessed `ExecRpc` when needed. */
+export function flushObservedIfNeeded(
+  runtimes: ReadonlyMap<string, HostRuntime>,
+  hostId: string,
+  minRev?: number,
+): boolean {
+  return runtimes.get(hostId)?.flushObservedIfNeeded(minRev) ?? false;
 }
 
 /** A journaled event as this link's host takes it (`hostFeatures`: what its `welcome` listed). */

@@ -23,6 +23,7 @@ import {
   type ExecExecutorFrame,
   type ExecReleaseOffer,
   type ExecRpc,
+  type ExecRpcAs,
   type ExecRpcCancel,
   type ExecRpcError,
   type ExecSessionToken,
@@ -85,6 +86,8 @@ interface PendingRpc {
 }
 
 type State = 'offline' | 'auth' | 'sync' | 'live' | 'stopped';
+
+export type ExecRpcAuth = { token: ExecSessionToken } | { as: ExecRpcAs };
 
 export class Dialer {
   private state: State = 'offline';
@@ -191,10 +194,11 @@ export class Dialer {
   }
 
   /**
-   * Invoke a session-scoped agent RPC over this host link. Fails immediately with `host_unreachable`
-   * when disconnected and rejects all pending calls with `link_dropped` on WebSocket close.
+   * Invoke a session-scoped agent RPC over this host link using either a bearer `token` or an
+   * observed session witness `as`. Fails immediately with `host_unreachable` when disconnected
+   * and rejects all pending calls with `link_dropped` on WebSocket close.
    */
-  callRpc(token: ExecSessionToken, op: string, body: unknown, deadlineMs: number, signal?: AbortSignal): Promise<ExecRpcAnswer> {
+  callRpc(auth: ExecRpcAuth, op: string, body: unknown, deadlineMs: number, signal?: AbortSignal): Promise<ExecRpcAnswer> {
     const ws = this.ws;
     if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.resolve({
@@ -215,7 +219,10 @@ export class Dialer {
       });
     }
     const id = randomUUID();
-    const frame: ExecRpc = { t: 'rpc', id, token, op, body, deadlineMs };
+    const frame: ExecRpc =
+      'token' in auth
+        ? { t: 'rpc', id, token: auth.token, op, body, deadlineMs }
+        : { t: 'rpc', id, as: auth.as, op, body, deadlineMs };
     const encoded = JSON.stringify(frame);
     if (Buffer.byteLength(encoded, 'utf8') > EXEC_LIMITS.maxFrame) {
       return Promise.resolve({

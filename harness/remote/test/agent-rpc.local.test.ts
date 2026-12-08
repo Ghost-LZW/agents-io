@@ -264,4 +264,89 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
     link.close(1000, 'done');
     expect(pendingHandlers[2]!.signal.aborted).toBe(true);
   });
+
+  it('HostLink rejects ExecRpc with neither or both token/as, and ExecutorHost.handleRpc fails closed on { as } without token #RF-18', async () => {
+    const { host } = newHost();
+    const { machineId } = await enrolled(host, 'box-auth');
+    const ws = new MockWs();
+    const link = new HostLink(ws as never, machineId, host, '127.0.0.1');
+
+    ws.emit(
+      'message',
+      JSON.stringify(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.agentRpc] } })),
+      false,
+    );
+    expect(link.live).toBe(true);
+
+    let agentRpcCalled = 0;
+    host.setReachCallbacks({
+      agentRpc: async () => {
+        agentRpcCalled += 1;
+        return { ok: true, value: {} };
+      },
+    });
+
+    const sampleToken = `aios_h_abcdefgh23456723_${'a'.repeat(43)}`;
+
+    // 1. Neither token nor as -> bad_request
+    ws.emit('message', JSON.stringify({ t: 'rpc', id: 'rpc-neither', op: 'caller.whoami', body: {} }), false);
+    expect(ws.sent.find((f) => f.t === 'rpc.res' && f.id === 'rpc-neither')).toMatchObject({
+      t: 'rpc.res',
+      id: 'rpc-neither',
+      ok: false,
+      error: { code: 'bad_request', retryable: false },
+    });
+
+    // 2. Both token and as -> bad_request
+    ws.emit(
+      'message',
+      JSON.stringify({
+        t: 'rpc',
+        id: 'rpc-both',
+        token: sampleToken,
+        as: { ref: 'obs_1', nativeId: 'nat_1' },
+        op: 'caller.whoami',
+        body: {},
+      }),
+      false,
+    );
+    expect(ws.sent.find((f) => f.t === 'rpc.res' && f.id === 'rpc-both')).toMatchObject({
+      t: 'rpc.res',
+      id: 'rpc-both',
+      ok: false,
+      error: { code: 'bad_request', retryable: false },
+    });
+
+    // 3. { as } without token -> ExecutorHost.handleRpc fails closed with unsupported (via HostLink and directly)
+    ws.emit(
+      'message',
+      JSON.stringify({
+        t: 'rpc',
+        id: 'rpc-as-only',
+        as: { ref: 'obs_1', nativeId: 'nat_1' },
+        op: 'caller.whoami',
+        body: {},
+      } satisfies ExecRpc),
+      false,
+    );
+    await new Promise((r) => setImmediate(r));
+    expect(ws.sent.find((f) => f.t === 'rpc.res' && f.id === 'rpc-as-only')).toMatchObject({
+      t: 'rpc.res',
+      id: 'rpc-as-only',
+      ok: false,
+      error: { code: 'unsupported', retryable: false },
+    });
+
+    const directRes = await host.handleRpc(
+      link,
+      { t: 'rpc', id: 'rpc-direct-as', as: { ref: 'obs_1', nativeId: 'nat_1' }, op: 'caller.whoami', body: {} },
+      new AbortController().signal,
+    );
+    expect(directRes).toMatchObject({
+      ok: false,
+      code: 'unsupported',
+      retryable: false,
+    });
+    expect(agentRpcCalled).toBe(0);
+  });
 });

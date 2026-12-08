@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync, rmdirSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   MAX_UNIX_SOCKET_PATH_BYTES,
@@ -8,7 +8,7 @@ import {
   readReleaseVersion,
   resolvePackageRoot,
 } from '@agents-io/keeper';
-import { ensurePrivateDir } from '@agents-io/protocol';
+import { ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol';
 
 /*
  * Where aio-exec keeps things (docs/design/host-executor §4.2, §4.7, §6.5):
@@ -70,8 +70,6 @@ export function readExecutorVersion(env: NodeJS.ProcessEnv = process.env): strin
   return '0.1.0';
 }
 
-const SUN_PATH_SAFE_MAX = 99;
-
 function assertNotSymlinkDir(dir: string): void {
   try {
     const st = lstatSync(dir);
@@ -86,29 +84,19 @@ function assertNotSymlinkDir(dir: string): void {
 
 /**
  * Deterministic AF_UNIX path for the executor reach socket (`<= 99` UTF-8 bytes for macOS `sun_path`).
- * Uses `<stateDir>/reach.sock` when short enough, else a private deterministic directory under
- * `os.tmpdir()` (or `/tmp` if `os.tmpdir()` is too long), rejecting pre-created symlinks via `lstatSync`.
+ * Delegates pure path calculation to `reachSocketPathFor` and prepares its private directory,
+ * rejecting pre-created symlinks via `lstatSync`.
  */
 export function reachSocketPath(stateDir: string): { path: string; cleanup(): void } {
-  const inState = join(resolve(stateDir), 'reach.sock');
-  if (Buffer.byteLength(inState, 'utf8') <= SUN_PATH_SAFE_MAX) {
-    assertNotSymlinkDir(resolve(stateDir));
-    ensurePrivateDir(resolve(stateDir), 'reach socket directory');
-    assertNotSymlinkDir(resolve(stateDir));
-    return { path: inState, cleanup: () => undefined };
-  }
-  const hash12 = createHash('sha256').update(resolve(stateDir)).digest('hex').slice(0, 12);
-  const uid = process.getuid?.() ?? 0;
-  const sub = `aio-r-${uid}-${hash12}`;
-  const sysTmpCandidate = join(tmpdir(), sub);
-  const dir = Buffer.byteLength(join(sysTmpCandidate, 's.sock'), 'utf8') <= SUN_PATH_SAFE_MAX ? sysTmpCandidate : join('/tmp', sub);
-  const sock = join(dir, 's.sock');
-  if (Buffer.byteLength(sock, 'utf8') > SUN_PATH_SAFE_MAX) {
-    throw new Error(`reach socket path exceeds ${SUN_PATH_SAFE_MAX} bytes: ${sock}`);
-  }
+  const resolved = resolve(stateDir);
+  const sock = reachSocketPathFor(resolved);
+  const dir = dirname(sock);
   assertNotSymlinkDir(dir);
   ensurePrivateDir(dir, 'reach socket directory');
   assertNotSymlinkDir(dir);
+  if (dir === resolved) {
+    return { path: sock, cleanup: () => undefined };
+  }
   return {
     path: sock,
     cleanup: () => {

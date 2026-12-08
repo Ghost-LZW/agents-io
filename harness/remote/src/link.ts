@@ -13,11 +13,12 @@ import {
   ExecPong,
   ExecQueryResult,
   ExecRes,
-  ExecRpc,
   ExecRpcCancel,
   ExecUpdateChunkGet,
   ExecUpdateStatus,
+  parseExecRpc,
   type ExecHostFrame,
+  type ExecRpc,
   type ExecRpcResult,
 } from '@agents-io/protocol';
 import type { ExecutorHost, LinkHandle } from './host.js';
@@ -169,22 +170,24 @@ export class HostLink implements LinkHandle {
           }
           return;
         }
-        if (!check(ExecRpc, f)) {
+        const parsedRpc = parseExecRpc(f);
+        if (!parsedRpc.ok) {
           if (rpcId) {
-            this.send({ t: 'rpc.res', id: rpcId, ok: false, error: { code: 'bad_request', message: 'invalid rpc frame', retryable: false } });
+            this.send({ t: 'rpc.res', id: rpcId, ok: false, error: { code: 'bad_request', message: parsedRpc.error, retryable: false } });
           }
           return;
         }
+        const rpc = parsedRpc.frame;
         if (this.inFlightRpcs.size >= EXEC_RPC_LIMITS.maxInFlightPerLink) {
-          this.send({ t: 'rpc.res', id: f.id, ok: false, error: { code: 'busy', message: 'too many in-flight RPC calls on link', retryable: true } });
+          this.send({ t: 'rpc.res', id: rpc.id, ok: false, error: { code: 'busy', message: 'too many in-flight RPC calls on link', retryable: true } });
           return;
         }
-        if (this.inFlightRpcs.has(f.id)) {
-          this.send({ t: 'rpc.res', id: f.id, ok: false, error: { code: 'bad_request', message: `duplicate in-flight rpc id ${f.id}`, retryable: false } });
+        if (this.inFlightRpcs.has(rpc.id)) {
+          this.send({ t: 'rpc.res', id: rpc.id, ok: false, error: { code: 'bad_request', message: `duplicate in-flight rpc id ${rpc.id}`, retryable: false } });
           return;
         }
         // P1-6: dispatch asynchronously so WS heartbeats and events are never blocked.
-        void this.dispatchRpc(f);
+        void this.dispatchRpc(rpc);
         return;
       }
       case 'rpc.cancel':

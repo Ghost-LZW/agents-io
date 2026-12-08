@@ -158,6 +158,7 @@ export function harnessOf(command: string): ObservedKind | undefined {
 }
 
 const AGENTS_IO = /(^|\/)(aio|aio-exec)$|(^|\/)packages\/(daemon|executor)\/(dist|src)\/|@agents-io\/(daemon|executor)\//;
+const HOLD_DAEMON = /(^|\/)(aio-hold|hold-daemon(\.[cm]?[jt]s)?)$/;
 
 /** An agents-io process (`aio`, `aio-exec`, or node running one): what it starts is never listed (§3.5). */
 export function isAgentsIo(command: string): boolean {
@@ -167,6 +168,25 @@ export function isAgentsIo(command: string): boolean {
   if (WRAPPERS.test(prog)) {
     const s = scriptOf(argv);
     return !!s && AGENTS_IO.test(s);
+  }
+  return false;
+}
+
+/**
+ * True when `command` is an agents-io process or a detached hosted supervisor (`aio-hold` /
+ * `hold-daemon` or `codex app-server`) whose child processes belong to hosted sessions (RF-18).
+ */
+export function isHostedAncestor(command: string): boolean {
+  if (isAgentsIo(command)) return true;
+  const argv = command.split(/\s+/);
+  const prog = programOf(command);
+  if (prog === 'aio-hold' || prog === 'hold-daemon') return true;
+  if (prog === 'codex' && argv.includes('app-server')) return true;
+  if (WRAPPERS.test(prog)) {
+    const s = scriptOf(argv);
+    if (!s) return false;
+    if (HOLD_DAEMON.test(s)) return true;
+    if (CODEX_SCRIPT.test(s) && argv.includes('app-server')) return true;
   }
   return false;
 }
@@ -404,11 +424,24 @@ export interface ObservedLocal {
   pid: number;
   startSec: number;
   owner: string;
+  /** True when binding was permanently blocked (not a transient startup gap). */
+  blocked?: boolean;
   /** The bound transcript (realpath). */
   path?: string;
   cwd?: string;
   /** Its herdr pane, when herdr answered and one matched (its status only when herdr detected the agent there). */
   herdr?: HerdrMatch;
+}
+
+/** Read-only summary of an observed scan entry used by process-proof attribution (RF-18). */
+export interface LatestObservedEntry {
+  owner: string;
+  ref: string;
+  kind: ObservedKind;
+  bound: boolean;
+  nativeId?: string;
+  blocked: boolean;
+  note?: string;
 }
 
 /** Open-file metadata for a single Codex process (cwd + open rollout paths under `<codexHome>/sessions/`). */
@@ -574,11 +607,41 @@ export class Discovery {
 
   private scanning: Promise<ObservedLocal[]> | undefined;
   /** Exact `pid:<pid>:<startSec>` owners seen in the last successful `ps` snapshot (immune to PID reuse). */
-  private liveOwners = new Set<string>();
+  private liveOwnersSet = new Set<string>();
+  /** Exact `pid:<pid>:<startSec>` owners hidden because agents-io runs, started, or drives them (RF-18). */
+  private hiddenOwnersSet = new Set<string>();
+  /** Latest observed scan entries formatted for read-only proof lookup (RF-18). */
+  private latestList: LatestObservedEntry[] = [];
+  private rev = 0;
 
   /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
   hasLiveOwner(owner: string): boolean {
-    return this.liveOwners.has(owner);
+    return this.liveOwnersSet.has(owner);
+  }
+
+  /** Read-only set of live `pid:<pid>:<startSec>` process owners from the last successful `ps` scan. */
+  liveOwners(): ReadonlySet<string> {
+    return this.liveOwnersSet;
+  }
+
+  /** Read-only set of process owners hidden because agents-io runs, started, or drives them. */
+  hiddenHostedOwners(): ReadonlySet<string> {
+    return this.hiddenOwnersSet;
+  }
+
+  /** Read-only view of the latest observed scan entries (with `owner`, `blocked`, `note`). */
+  latestEntries(): readonly LatestObservedEntry[] {
+    return this.latestList;
+  }
+
+  /** Monotonic scan revision incremented on each completed scan. */
+  scanRev(): number {
+    return this.rev;
+  }
+
+  /** Epoch ms timestamp of the last completed scan (`0` if never scanned). */
+  lastScanAt(): number {
+    return this.last?.at ?? 0;
   }
 
   /**
@@ -599,7 +662,7 @@ export class Discovery {
     const uid = this.o.uid ?? process.getuid?.();
     if (uid === undefined) throw new Error('this platform has no user id to list processes by');
     const rows = parsePs(this.o.ps ? this.o.ps() : runPs(uid));
-    this.liveOwners = new Set(rows.map((r) => `pid:${r.pid}:${r.startSec}`));
+    this.liveOwnersSet = new Set(rows.map((r) => `pid:${r.pid}:${r.startSec}`));
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
@@ -901,7 +964,28 @@ export class Discovery {
       for (const id of ids) holders.set(`${kind}:${id}`, [...(holders.get(`${kind}:${id}`) ?? []), held]);
     }
     this.holders = holders;
-    const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], this.o.launched?.() ?? []);
+    const launchedList = [...(this.o.launched?.() ?? [])];
+    const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], launchedList);
+    const hiddenHosted = new Set<string>();
+    for (const [owner, b] of bindings) {
+      if (
+        !b.listed &&
+        (b.reason === 'agents-io runs it' ||
+          b.reason === 'agents-io started it in a pane' ||
+          b.reason === 'agents-io drives this session')
+      ) {
+        hiddenHosted.add(owner);
+      }
+    }
+    for (const l of launchedList) {
+      if (l.pid !== undefined && l.startSec !== undefined) {
+        hiddenHosted.add(`pid:${l.pid}:${l.startSec}`);
+        const row = byPid.get(l.pid);
+        if (row && Math.abs(row.startSec - l.startSec) <= 1) {
+          hiddenHosted.add(`pid:${row.pid}:${row.startSec}`);
+        }
+      }
+    }
     const list: ObservedLocal[] = [];
     for (const p of procs) {
       const b = bindings.get(p.owner);
@@ -929,11 +1013,22 @@ export class Discovery {
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
       };
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
     this.outside = outside;
+    this.hiddenOwnersSet = hiddenHosted;
+    this.latestList = list.map((l) => ({
+      owner: l.owner,
+      ref: l.entry.ref,
+      kind: l.entry.kind,
+      bound: l.entry.bound,
+      ...(l.entry.nativeId !== undefined ? { nativeId: l.entry.nativeId } : {}),
+      blocked: l.blocked === true,
+      ...(l.entry.note !== undefined ? { note: l.entry.note } : {}),
+    }));
+    this.rev += 1;
     this.last = { at: now, list };
     return list;
   }
