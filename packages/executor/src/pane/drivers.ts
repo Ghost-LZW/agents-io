@@ -12,6 +12,7 @@ import {
   findClaudeTranscriptInDirs,
   findCodexRolloutInDirs,
   harnessOf,
+  procStartMatches,
   procStartOf,
   readProcOpenCodexFilesBatchWithStatus,
 } from '../observe/discover.js';
@@ -187,8 +188,7 @@ const claudeDriver: PaneDriver = {
       } catch {
         continue;
       }
-      const regStart = procStartOf(raw.procStart);
-      if (regStart !== undefined && startSec !== undefined && Math.abs(regStart - startSec) > 1) {
+      if (raw.procStart !== undefined && startSec !== undefined && !procStartMatches(raw.procStart, pid, startSec)) {
         continue;
       }
       const sessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;
@@ -204,8 +204,7 @@ const claudeDriver: PaneDriver = {
     const exe = inst ? claudeDriver.executablePath(inst) : undefined;
     if (exe !== undefined && command.startsWith(exe)) return true;
     const reg = readClaudeRegistry(dirs, pid);
-    const regStart = procStartOf(reg?.procStart);
-    return regStart !== undefined && Math.abs(regStart - startSec) <= 1;
+    return reg !== undefined && procStartMatches(reg.procStart, pid, startSec);
   },
   exitedCleanly({ pid, dirs }) {
     return !dirs.some((d) => existsSync(join(d, 'sessions', `${pid}.json`)));

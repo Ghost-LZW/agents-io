@@ -182,18 +182,23 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     const driven = function* () {
       for (const r of runtimes.values())
         for (const b of r.journal.bindings.values()) {
+          if (b.ended || !r.hasLiveBinding(b.bid)) continue;
           const inst = config.instances.get(b.harness);
           if (inst && inst.mode !== 'observe' && b.nativeId !== undefined) yield `${inst.kind}:${b.nativeId}`;
         }
     };
     // Terminal UIs agents-io started in herdr tabs (pane bindings), §5.2 step 4: from the journals'
-    // `launch` records, the uuid and the pid it runs as; never listed as hand-started (§5.2 step 4).
+    // `launch` records, the uuid and the pid it runs as while live; ended/exited tabs are not excluded
+    // so a person resuming that conversation by hand with `/resume` is observed.
     const launched = function* () {
       for (const r of runtimes.values()) {
         for (const p of r.journal.panes.values()) {
+          const b = r.journal.bindings.get(p.bid);
+          const active = b !== undefined && !b.ended && r.hasLiveBinding(p.bid);
+          if (!active) continue;
           if (p.uuid !== undefined || p.pid !== undefined) {
-            const harness = r.journal.bindings.get(p.bid)?.harness;
-            const inst = harness !== undefined ? config.instances.get(harness) : undefined;
+            const harness = b.harness;
+            const inst = config.instances.get(harness);
             const kind = p.kind ?? inst?.kind ?? 'claude-code';
             const screenKind = paneDriverFor(kind)?.screenKind(inst);
             yield {

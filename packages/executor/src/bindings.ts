@@ -337,6 +337,7 @@ export class HostRuntime {
   private readonly waitObserverReady: (() => Promise<void>) | undefined;
   private reopenInFlight: Promise<void> | undefined;
   private reopenAgain = false;
+  private observeReopenPending = false;
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -348,7 +349,12 @@ export class HostRuntime {
     this.busyHoldMs = o.busyHoldMs ?? EXEC_LIMITS.busyHoldMs;
     for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
     this.observer = o.observer;
-    this.unwatch = this.observer?.onChange(() => this.sendObserved());
+    this.unwatch = this.observer?.onChange(() => {
+      this.sendObserved();
+      if (this.observeReopenPending) {
+        void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
+      }
+    });
     this.blobs = o.blobs;
     this.totalOpenTabsCb = o.totalOpenTabs;
     this.evictOldestIdleTabCb = o.evictOldestIdleTab;
@@ -994,6 +1000,11 @@ export class HostRuntime {
     return { ok: true, how: how.follow ? 'follow' : 'again', ...(how.follow ? { pane: { server: how.follow.server, pane: how.follow.pane } } : {}) };
   }
 
+  /** True when `bid` currently holds a live or opening harness session in this executor process. */
+  hasLiveBinding(bid: string): boolean {
+    return this.live.has(bid) || this.opening.has(bid);
+  }
+
   /**
    * At start and on a host's `resume` (step 1c): every pane binding that has not ended and that this
    * process does not follow is followed again from its cursor; one whose terminal UI exited
@@ -1002,7 +1013,7 @@ export class HostRuntime {
    * its `startTurn`; one that cannot be told about now (`ps` silent) or finds no harness slot is left
    * as it is, for the host's reopen or the next `resume`.
    */
-  private async reopenPanes(): Promise<void> {
+  async reopenPanes(): Promise<void> {
     if (!this.paneDeps) return;
     for (const first of [...this.journal.bindings.values()]) {
       const p0 = this.journal.panes.get(first.bid);
@@ -1636,6 +1647,7 @@ export class HostRuntime {
     this.pruneEndedBindings(true);
     // Pane bindings (step 1c) first: their own reopen.
     await this.reopenPanes().catch((e: unknown) => this.log('error', `following pane sessions again: ${e instanceof Error ? e.message : String(e)}`));
+    let pendingRetry = false;
     for (const b of [...this.journal.bindings.values()]) {
       if (this.draining || this.stopped) break;
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
@@ -1646,10 +1658,19 @@ export class HostRuntime {
       const inst = this.cfg.instances.get(b.harness)!;
       const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
       const pending = this.openInputs(b);
-      const options = { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor, [OBSERVE_REOPEN_OPTION]: true } : {}), [INPUT_OPTION]: this.inputPort(b.bid, pending) };
+      const options = {
+        ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}),
+        [OBSERVE_REOPEN_OPTION]: true,
+        [INPUT_OPTION]: this.inputPort(b.bid, pending),
+      };
       const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, options });
       if (opened.ok) {
         this.opened(b);
+        continue;
+      }
+      if (this.observer?.failed || opened.error.code === 'observe_unavailable') {
+        pendingRetry = true;
+        this.log('warn', `observed session ${b.bid} could not be reopened right now (${opened.error.message}); will retry`);
         continue;
       }
       this.log('warn', `observed session ${b.bid} could not be reopened: ${opened.error.message}`);
@@ -1658,6 +1679,7 @@ export class HostRuntime {
         this.emit(b, { ts: Date.now(), turnId: x.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: x.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: 'the executor restarted while this message was typed into the terminal, and the terminal agent is gone; it is not typed again' } } });
       this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
     }
+    this.observeReopenPending = pendingRetry;
     this.pruneEndedBindings();
     this.flushNow();
   }
@@ -2072,7 +2094,10 @@ export class HostRuntime {
     this.synced = true;
     this.pump();
     this.sendObserved();
-    void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
+    void (async () => {
+      await this.observer?.snapshot(0).catch(() => undefined);
+      await this.reopenObserved();
+    })().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   }
 
   ack(a: ExecAck): void {
@@ -2302,6 +2327,7 @@ export class HostRuntime {
           EXEC_FEATURES.workspace,
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
+          EXEC_FEATURES.observeReliable,
         ],
       },
       inventory: await this.inventory(),

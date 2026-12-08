@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
-import { ancestry, argvSessionId, Discovery, harnessOf, isAgentsIo, parsePs, parseUtcStart, type PsRow } from '../../src/observe/discover.js';
+import { ancestry, argvSessionId, Discovery, harnessOf, isAgentsIo, ownersMatch, parsePs, parseUtcStart, procStartMatches, readLinuxProcStartTicks, type PsRow } from '../../src/observe/discover.js';
 import { claudeDir, lstart, psText, tmp, type FakeProc } from './helpers.js';
 
 const T = 1_796_000_000; // a process start, epoch seconds
@@ -745,5 +745,215 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     herdrSession = newId;
     rev += 1;
     expect((await d.scan())[0]!.entry).toMatchObject({ bound: true, nativeId: newId });
+  });
+
+  it('validates Linux decimal procStart ticks via procStartMatches, falls back on non-Linux epoch strings, and populates pane.cwd for Claude herdrId', async () => {
+    expect(procStartMatches('987654321', 501, T, () => '987654321')).toBe(true);
+    expect(procStartMatches('987654321', 501, T, () => '111111')).toBe(false);
+    expect(procStartMatches(String(T), 501, T, () => undefined)).toBe(true);
+    expect(procStartMatches(String(T * 1000 + 400), 501, T, () => undefined)).toBe(true);
+    expect(procStartMatches('12345', 501, T, () => undefined)).toBe(false);
+    expect(readLinuxProcStartTicks(-1)).toBeUndefined();
+    expect(ownersMatch(`pid:501:${T}`, `pid:501:${T + 1}`)).toBe(true);
+    expect(ownersMatch(`pid:501:${T}`, `pid:501:${T + 2}`)).toBe(false);
+
+    const base = tmp();
+    const c = claudeDir(base);
+    const app = join(base, 'work', 'proj');
+    const outside = join(base, 'elsewhere');
+    mkdirSync(app, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const liveId = '5b1e0c2a-aaaa-4c2d-9e3f-0a1b2c3d4e5f';
+    const staleId = '5b1e0c2a-bbbb-4c2d-9e3f-0a1b2c3d4e5f';
+    const herdrOnlyId = '5b1e0c2a-cccc-4c2d-9e3f-0a1b2c3d4e5f';
+    c.transcript(app, liveId, [{ type: 'user', message: { content: 'hi' } }]);
+    c.transcript(app, staleId, [{ type: 'user', message: { content: 'stale' } }], { mtimeSec: T - 100 });
+    c.transcript(app, herdrOnlyId, [{ type: 'user', message: { content: 'pane cwd' } }]);
+
+    // Write Linux decimal clock-tick procStart strings in registry files.
+    writeFileSync(
+      join(c.dir, 'sessions', '601.json'),
+      JSON.stringify({ pid: 601, sessionId: liveId, cwd: app, procStart: '44556677', kind: 'interactive', entrypoint: 'cli', status: 'idle' }),
+    );
+    writeFileSync(
+      join(c.dir, 'sessions', '602.json'),
+      JSON.stringify({ pid: 602, sessionId: staleId, cwd: app, procStart: '11223344', kind: 'interactive', entrypoint: 'cli', status: 'idle' }),
+    );
+
+    const fakes: FakeProc[] = [
+      { pid: 10, ppid: 1, startSec: T - 100, command: 'herdr' },
+      { pid: 20, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 601, ppid: 20, startSec: T, command: 'claude' },
+      { pid: 602, ppid: 20, startSec: T + 1, command: 'claude' },
+      { pid: 603, ppid: 20, startSec: T + 2, command: 'claude' },
+    ];
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                terminal_id: 'term_1',
+                revision: 1,
+                agent: 'claude',
+                agent_status: 'idle',
+                cwd: app,
+                agent_session: { agent: 'claude', kind: 'id', source: 'herdr:claude', value: herdrOnlyId },
+              },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 20 } } });
+      return undefined;
+    };
+
+    // Mock only pid 603 on the herdr pane via separate shell pid so herdr matching is unambiguous.
+    const fakesWithPane: FakeProc[] = [
+      ...fakes.slice(0, 4),
+      { pid: 21, ppid: 10, startSec: T - 80, command: '-zsh' },
+      { pid: 603, ppid: 21, startSec: T + 2, command: 'claude' },
+    ];
+    const herdrExec2 = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const paneIdx = args.indexOf('--pane');
+        if (paneIdx >= 0 && args[paneIdx + 1] === 'w1:p1') return JSON.stringify({ result: { process_info: { shell_pid: 21 } } });
+        return JSON.stringify({ result: { process_info: { shell_pid: 20 } } });
+      }
+      return herdrExec(_p, args);
+    };
+
+    const d = new Discovery({
+      claudeConfigDirs: [c.dir],
+      ps: () => psText(fakesWithPane),
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      herdrExec: herdrExec2,
+      procStartTicks: (pid) => (pid === 601 ? '44556677' : pid === 602 ? '99887766' : undefined),
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((e) => [e.pid, e.entry]));
+    expect(byPid.get(601)).toMatchObject({ bound: true, nativeId: liveId, cwd: '~/work/proj' });
+    expect(byPid.get(602)).toMatchObject({ bound: false, note: expect.stringContaining('stale') });
+    // pid 603 has no registry file and binds via herdrId: pane.cwd populates entry.cwd!
+    expect(byPid.get(603)).toMatchObject({ bound: true, nativeId: herdrOnlyId, cwd: '~/work/proj' });
+  });
+
+  it('resolves subagent-reporting pane to existing non-subagent parent on cold start for agy/claude/codex, blocks grandchild chains and standalone --conversation=<subId>', async () => {
+    const base = tmp();
+    const proj = join(base, 'work', 'proj');
+    mkdirSync(proj, { recursive: true });
+    const agyHome = join(base, 'agy');
+    const claude = claudeDir(base);
+    const codexHome = join(base, 'codex');
+    const codexDay = join(codexHome, 'sessions', '2026', '12', '08');
+    mkdirSync(codexDay, { recursive: true });
+
+    const agParent1 = '11111111-1111-4111-8111-111111111111';
+    const agParent2 = '22222222-2222-4222-8222-222222222222';
+    const agSub1 = '33333333-3333-4333-8333-333333333333';
+    const agGrandchild = '44444444-4444-4444-8444-444444444444';
+
+    const writeAgy = (id: string, lines: unknown[]) => {
+      const logs = join(agyHome, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      const p = join(logs, 'transcript.jsonl');
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      return p;
+    };
+    writeAgy(agParent1, [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'p1' }]);
+    writeAgy(agParent2, [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'p2' }]);
+    writeAgy(agSub1, [{ step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: agParent1, content: 'sub' }]);
+    writeAgy(agGrandchild, [{ step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: agSub1, content: 'grandchild' }]);
+
+    const ccParent = '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f';
+    const ccSub = 'agent-sub-01';
+    const ccParentPath = claude.transcript(proj, ccParent, [{ type: 'user', message: { content: 'cc parent' } }]);
+    const ccSubDir = join(claude.dir, 'projects', ccParentPath.split('/').slice(-2, -1)[0]!, ccParent, 'subagents');
+    mkdirSync(ccSubDir, { recursive: true });
+    const ccSubPath = join(ccSubDir, `${ccSub}.jsonl`);
+    writeFileSync(ccSubPath, JSON.stringify({ type: 'user', isSidechain: true, sessionId: ccParent, message: { content: 'sub' } }) + '\n');
+
+    const cxParent = '01000000-0000-7000-8000-000000000901';
+    const cxSub = '01000000-0000-7000-8000-000000000902';
+    writeFileSync(
+      join(codexDay, `rollout-2026-12-08T00-00-00-${cxParent}.jsonl`),
+      JSON.stringify({ timestamp: '2026-12-08T00:00:00.000Z', type: 'session_meta', payload: { id: cxParent, cwd: proj, originator: 'codex_cli_rs' } }) + '\n',
+    );
+    writeFileSync(
+      join(codexDay, `rollout-2026-12-08T00-00-05-${cxSub}.jsonl`),
+      JSON.stringify({
+        timestamp: '2026-12-08T00:00:05.000Z',
+        type: 'session_meta',
+        payload: { id: cxSub, cwd: proj, originator: 'codex_cli_rs', source: { subagent: { thread_spawn: { parent_thread_id: cxParent } } } },
+      }) + '\n',
+    );
+
+    const fakes: FakeProc[] = [
+      { pid: 10, ppid: 1, startSec: T - 100, command: 'herdr' },
+      { pid: 21, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 22, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 23, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 24, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 25, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 26, ppid: 10, startSec: T - 90, command: '-zsh' },
+      // Two agy parents in the same dir: pane 1 transiently reports subagent agSub1; pane 2 reports agParent2.
+      { pid: 701, ppid: 21, startSec: T, command: 'agy' },
+      { pid: 702, ppid: 22, startSec: T + 1, command: 'agy' },
+      // Standalone subagent process with --conversation=<subId>: NEVER bound to agParent1!
+      { pid: 703, ppid: 23, startSec: T + 2, command: `agy --conversation=${agSub1}` },
+      // Grandchild chain whose parentId (agSub1) is itself a subagent: NEVER bound!
+      { pid: 704, ppid: 24, startSec: T + 3, command: 'agy' },
+      // Cold-start Claude parent whose pane reports subagent transcript + no registry file -> binds parent & gets pane.cwd.
+      { pid: 705, ppid: 25, startSec: T + 4, command: 'claude' },
+      // Cold-start Codex parent whose pane reports subagent rollout -> binds parent & gets pane.cwd.
+      { pid: 706, ppid: 26, startSec: T + 5, command: 'codex' },
+    ];
+    const shellByPane: Record<string, number> = { 'w1:p1': 21, 'w1:p2': 22, 'w1:p3': 23, 'w1:p4': 24, 'w1:p5': 25, 'w1:p6': 26 };
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 't1', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agSub1 } },
+              { pane_id: 'w1:p2', terminal_id: 't2', revision: 1, agent: 'agy', agent_status: 'idle', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agParent2 } },
+              { pane_id: 'w1:p3', terminal_id: 't3', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agSub1 } },
+              { pane_id: 'w1:p4', terminal_id: 't4', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agGrandchild } },
+              { pane_id: 'w1:p5', terminal_id: 't5', revision: 1, agent: 'claude', agent_status: 'working', cwd: proj, agent_session: { agent: 'claude', kind: 'path', value: ccSubPath } },
+              { pane_id: 'w1:p6', terminal_id: 't6', revision: 1, agent: 'codex', agent_status: 'working', cwd: proj, agent_session: { agent: 'codex', kind: 'id', value: cxSub } },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const idx = args.indexOf('--pane');
+        const pid = idx >= 0 ? shellByPane[args[idx + 1]!] : undefined;
+        return pid ? JSON.stringify({ result: { process_info: { shell_pid: pid } } }) : undefined;
+      }
+      return undefined;
+    };
+
+    const d = new Discovery({
+      claudeConfigDirs: [claude.dir],
+      codexHomes: [codexHome],
+      agyHomes: [agyHome],
+      ps: () => psText(fakes),
+      openFiles: () => ({ files: [] }),
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      herdrExec,
+      now: () => (T + 10) * 1000,
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((e) => [e.pid, e.entry]));
+    expect(byPid.get(701)).toMatchObject({ bound: true, nativeId: agParent1, cwd: '~/work/proj' });
+    expect(byPid.get(702)).toMatchObject({ bound: true, nativeId: agParent2, cwd: '~/work/proj' });
+    expect(byPid.has(703)).toBe(false);
+    expect(byPid.has(704)).toBe(false);
+    expect(byPid.get(705)).toMatchObject({ bound: true, nativeId: ccParent, cwd: '~/work/proj' });
+    expect(byPid.get(706)).toMatchObject({ bound: true, nativeId: cxParent, cwd: '~/work/proj' });
   });
 });

@@ -723,6 +723,8 @@ export const EXEC_ERRORS = {
   bad_command: { retryable: false },
   /** Observe: the terminal agent exited, or no live terminal agent holds that native id (observe-only §2.5). */
   observe_gone: { retryable: false },
+  /** Observe: terminal-agent discovery failed transiently (`ps` / scan failed); retry on the next scan. */
+  observe_unavailable: { retryable: true },
   /** Observe: no way to type into that terminal agent now (read only). */
   input_unavailable: { retryable: false },
   /**
@@ -1178,7 +1180,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.

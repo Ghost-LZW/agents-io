@@ -1,3 +1,5 @@
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   EXEC_HOST_FEATURES,
@@ -16,9 +18,11 @@ import {
 } from '@agents-io/protocol';
 import { HostRuntime, type LinkPort } from '../src/bindings.js';
 import type { ExecutorConfig, Instance } from '../src/config.js';
+import { runExecutor, type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { Observer } from '../src/observe/observer.js';
-import { HOST_ID, bid, quietLog, run, tmp } from './helpers.js';
+import { claudeDir, psText } from './observe/helpers.js';
+import { FakeHost, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
 
 /** Minimal in-process harness session whose exit can be triggered synchronously by a test. */
 class ControllableSession implements HarnessSession {
@@ -537,4 +541,148 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     const closedEv = await waitFor(() => link.evs(b).find((e) => e.closed));
     expect(closedEv.closed).toEqual({ reason: switchMsg });
   });
+
+  it('tracks hasLiveBinding, keeps observe bindings alive when reopenObserved hits observe_unavailable, and refreshes observer on resume', async () => {
+    const dir = tmp('aio-reopen-unavail-');
+    let psFails = true;
+    const T = 1_796_000_000;
+    const base = tmp('aio-reopen-claude-');
+    const c = claudeDir(base);
+    const nativeId = '5b1e0c2a-9999-4c2d-9e3f-0a1b2c3d4e5f';
+    const cwd = join(base, 'work', 'proj');
+    mkdirSync(cwd, { recursive: true });
+    c.transcript(cwd, nativeId, [{ type: 'user', message: { content: 'hi' } }]);
+    c.registry(8801, { sessionId: nativeId, cwd, procStartSec: T, status: 'idle' });
+    const observer = new Observer({
+      claudeConfigDirs: [c.dir],
+      ps: () => {
+        if (psFails) throw new Error('ps unavailable');
+        return psText([
+          { pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+          { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+          { pid: 8801, ppid: 200, startSec: T, command: 'claude' },
+        ]);
+      },
+      herdr: 'off',
+      scanMs: 25,
+    });
+    const j0 = Journal.open(dir);
+    const bObs = bid('o');
+    j0.append({ k: 'bind', bid: bObs, esid: 'e_aaaaaaaaaaaaaaaaaaaaaaaaaa', gen: 1, he: 1, harness: 'observe-claude', open: { harness: 'observe-claude', run, resume: nativeId }, nativeId }, true);
+    j0.close();
+
+    const { rt, obsClaude } = makeRuntime({ journalDir: dir, observer });
+    expect(rt.hasLiveBinding(bObs)).toBe(false);
+    obsClaude.open = async (args) => {
+      if (psFails) throw Object.assign(new Error('could not verify terminal agents right now (scan failed)'), { code: 'observe_unavailable' });
+      const s = new ControllableSession(args.resume ?? nativeId);
+      obsClaude.opened.set(args.sessionKey, s);
+      return s;
+    };
+
+    await observer.scan();
+    expect(observer.failed).toBe(true);
+    await rt.reopenObserved();
+    // Binding was NOT marked ended with 'the terminal agent exited'; remains unended for retry.
+    expect(rt.journal.bindings.get(bObs)?.ended).toBeFalsy();
+    expect(rt.hasLiveBinding(bObs)).toBe(false);
+
+    // On resume() after ps recovers, snapshot(0) refreshes observer and reopenObserved() reopens the binding.
+    psFails = false;
+    const link = new MockLink();
+    await rt.welcome(link, { t: 'welcome', v: 1, hostId: HOST_ID, hostEpoch: 1, linkEpoch: 1, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [] });
+    await rt.resume({ t: 'resume', acks: {}, racks: {}, bindings: { [bObs]: 'keep' }, jidKnown: true, syncN: 1 });
+    await waitFor(() => rt.hasLiveBinding(bObs));
+    expect(rt.journal.bindings.get(bObs)?.ended).toBeFalsy();
+  });
+
+  it('driven() and launched() exclude only live bindings so interactive /resume of ended driven or closed pane sessions is observed', async () => {
+    const host = new FakeHost();
+    const url = await host.ready();
+    const base = tmp('aio-excl-live-');
+    const c = claudeDir(base);
+    mkdirSync(join(base, 'bin'), { recursive: true });
+    const fakeClaudeBin = join(base, 'bin', 'claude');
+    writeFileSync(fakeClaudeBin, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
+    chmodSync(fakeClaudeBin, 0o755);
+    const s = setup(url, {
+      harnesses: {
+        claude: { use: 'claude-code', executable: fakeClaudeBin, configDir: c.dir },
+      },
+      observe: { claudeConfigDirs: [c.dir], harnesses: ['claude-code'], herdr: 'off' },
+    });
+    const T = 1_796_000_000;
+    const liveDrivenId = '5b1e0c2a-1001-4c2d-9e3f-0a1b2c3d4e5f';
+    const endedDrivenId = '5b1e0c2a-1002-4c2d-9e3f-0a1b2c3d4e5f';
+    const closedPaneId = '5b1e0c2a-1003-4c2d-9e3f-0a1b2c3d4e5f';
+    for (const id of [liveDrivenId, endedDrivenId, closedPaneId]) {
+      c.transcript(s.work, id, [{ type: 'user', message: { content: 'hi' } }]);
+    }
+
+    // Seed journal with an ended driven binding and a closed pane binding before starting executor.
+    const jDir = join(s.stateDir, 'hosts', HOST_ID, 'journal');
+    const j0 = Journal.open(jDir);
+    const bEnded = bid('d');
+    const bPaneClosed = bid('p');
+    j0.append({ k: 'bind', bid: bEnded, esid: 'e_dddddddddddddddddddddddddd', gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run }, nativeId: endedDrivenId }, true);
+    j0.append({ k: 'end', bid: bEnded, reason: 'closed' }, true);
+    j0.append({ k: 'bind', bid: bPaneClosed, esid: 'e_pppppppppppppppppppppppppp', gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run, pane: { start: 'turn' } }, nativeId: closedPaneId }, true);
+    j0.append({ k: 'pane', bid: bPaneClosed, cid: 'o:1', step: 'launch', server: 'default', pane: 'w1:p2', pid: 9090, start: T - 500, uuid: closedPaneId, kind: 'claude-code' }, true);
+    j0.append({ k: 'end', bid: bPaneClosed, reason: 'closed' }, true);
+    j0.close();
+
+    // Three hand-opened `claude` processes (no `--resume` in argv):
+    // 9101 holds liveDrivenId (excluded only while bLive is live),
+    // 9102 holds endedDrivenId (interactive /resume -> MUST be observed),
+    // 9103 holds closedPaneId (interactive /resume -> MUST be observed).
+    c.registry(9101, { sessionId: liveDrivenId, cwd: s.work, procStartSec: T, status: 'idle' });
+    c.registry(9102, { sessionId: endedDrivenId, cwd: s.work, procStartSec: T + 1, status: 'idle' });
+    c.registry(9103, { sessionId: closedPaneId, cwd: s.work, procStartSec: T + 2, status: 'idle' });
+
+    const exec: RunningExecutor = await runExecutor({
+      stateDir: s.stateDir,
+      configPath: s.configPath,
+      log: quietLog(),
+      timers: { backoffMinMs: 20, backoffMaxMs: 50, refusedMs: 200 },
+      pane: { execve: false },
+      observe: {
+        ps: () =>
+          psText([
+            { pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+            { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+            { pid: 9101, ppid: 200, startSec: T, command: 'claude' },
+            { pid: 9102, ppid: 200, startSec: T + 1, command: 'claude' },
+            { pid: 9103, ppid: 200, startSec: T + 2, command: 'claude' },
+          ]),
+        scanMs: 30,
+      },
+    });
+    try {
+      await host.hello();
+      host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+      const beforeIds = new Set((await exec.observer!.scan()).map((e) => e.entry.nativeId));
+      expect(beforeIds.has(endedDrivenId)).toBe(true);
+      expect(beforeIds.has(closedPaneId)).toBe(true);
+
+      // Open a live driven binding (`bLive`) on `claude` with `resume: liveDrivenId`: excluded while live, observed again once closed.
+      const rt = exec.runtimes.get(HOST_ID)!;
+      const bLive = bid('l');
+      const openRes = await host.cmd({ cid: execCid.open(bLive, 1, 1), n: 1, op: 'open', bid: bLive, gen: 1, he: 1, harness: 'claude', cwd: s.work, run, resume: liveDrivenId });
+      expect(openRes.ok).toBe(true);
+      expect(rt.hasLiveBinding(bLive)).toBe(true);
+      const whileLiveIds = new Set((await exec.observer!.scan()).map((e) => e.entry.nativeId));
+      expect(whileLiveIds.has(liveDrivenId)).toBe(false);
+      expect(whileLiveIds.has(endedDrivenId)).toBe(true);
+      expect(whileLiveIds.has(closedPaneId)).toBe(true);
+
+      const closeRes = await host.cmd({ cid: execCid.close(bLive, 2), n: 2, op: 'close', bid: bLive, gen: 1, he: 1, reason: 'test' });
+      expect(closeRes.ok).toBe(true);
+      expect(rt.hasLiveBinding(bLive)).toBe(false);
+      const afterCloseIds = new Set((await exec.observer!.scan()).map((e) => e.entry.nativeId));
+      expect(afterCloseIds.has(liveDrivenId)).toBe(true);
+    } finally {
+      await exec.stop();
+      await host.close();
+    }
+  }, 15_000);
 });

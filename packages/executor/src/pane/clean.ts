@@ -1,5 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs';
-import { harnessOf, procStartOf, procStat, procState } from '../observe/discover.js';
+import { harnessOf, procStartMatches, procStat, procState } from '../observe/discover.js';
 import { Journal, type TabRecord } from '../journal.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -53,8 +53,7 @@ export async function cleanPanes(o: CleanOptions): Promise<CleanLine[]> {
       for (const dir of o.claudeConfigDirs ?? []) {
         try {
           const reg = JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
-          const s = procStartOf(reg.procStart);
-          if (s !== undefined && Math.abs(s - startSec) <= 1) return true;
+          if (procStartMatches(reg.procStart, pid, startSec)) return true;
         } catch {}
       }
       return false;

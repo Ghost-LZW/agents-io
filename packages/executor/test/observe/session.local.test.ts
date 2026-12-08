@@ -104,7 +104,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await s.close('test');
     expect(all.length).toBeGreaterThan(6);
     for (let k = 1; k < all.length; k++) {
-      const s2 = await m.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(all[k - 1]!) } });
+      const s2 = await m.harness.open({ sessionKey: 'b1', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(all[k - 1]!), [OBSERVE_REOPEN_OPTION]: true } });
       const again = await collect(s2, (evs) => evs.length >= all.length - k, 1500).catch(() => []);
       await s2.close('test');
       expect(again.map(shape), `after event ${k}`).toEqual(all.slice(k).map(shape));
@@ -295,13 +295,13 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const lastCursor = cursorOf(evs2.at(-1)!);
     expect(lastCursor.model).toBe('codex-model-beta');
     const { model: _dropped, ...legacyCursor } = lastCursor;
-    const sLegacy = await cxHarness.open({ sessionKey: 'b-cx', generation: 2, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: legacyCursor } });
+    const sLegacy = await cxHarness.open({ sessionKey: 'b-cx', generation: 2, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: legacyCursor, [OBSERVE_REOPEN_OPTION]: true } });
     const healedEvs = await collect(sLegacy, (evs) => evs.some((e) => e.body.t === 'session.ready'), 1500);
     await sLegacy.close('test');
     expect(healedEvs.map((e) => e.body)).toEqual([{ t: 'session.ready', nativeId: cxId, model: 'codex-model-beta' }]);
 
     // Reopen from the healed cursor (which carries `model`): emits no duplicate session.ready.
-    const sClean = await cxHarness.open({ sessionKey: 'b-cx', generation: 3, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(healedEvs.at(-1)!) } });
+    const sClean = await cxHarness.open({ sessionKey: 'b-cx', generation: 3, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(healedEvs.at(-1)!), [OBSERVE_REOPEN_OPTION]: true } });
     const cleanEvs = await collect(sClean, () => false, 200);
     await sClean.close('test');
     expect(cleanEvs.filter((e) => e.body.t === 'session.ready')).toEqual([]);
@@ -1073,5 +1073,123 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const endEvs = await collect(s, () => false, 1000);
     await s.ended;
     expect(endEvs.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'conversation_cleared')).toBe(true);
+  });
+
+  it('survives ±1s startSec jitter, missing cursor reopen, and transient multiplexer miss; emits session.bound on explicit re-follow', async () => {
+    const base = tmp();
+    const c = claudeDir(base);
+    c.registry(PID, { sessionId: SESSION, cwd: CWD, procStartSec: T, status: 'busy' });
+    const path = c.transcript(CWD, SESSION, []);
+    appendFileSync(path, lines.slice(0, cut).join('\n') + '\n');
+    let jitter = 0;
+    let aliveNow = true;
+    const ps = () =>
+      aliveNow
+        ? psText([
+            { pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+            { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+            { pid: PID, ppid: 200, startSec: T + jitter, command: 'claude' },
+          ])
+        : psText([{ pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' }]);
+
+    const observer1 = new Observer({ claudeConfigDirs: [c.dir], ps, herdr: 'off', scanMs: 25 });
+    const h1 = new ObserveHarness({ name: 'observe-claude', observer: observer1, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => aliveNow });
+    stops.push(() => h1.dispose());
+    const s1 = await h1.open({ sessionKey: 'b-jitter', generation: 1, cwd: '/', run, resume: SESSION });
+    const evs1 = await collect(s1, (e) => e.some((x) => x.body.t === 'turn.started'));
+    const cur = cursorOf(evs1.at(-1)!);
+    await s1.close('test');
+
+    // 1. Reopen after restart with +1s ps lstart jitter: session stays alive (never falsely process_exited).
+    jitter = 1;
+    const observer2 = new Observer({ claudeConfigDirs: [c.dir], ps, herdr: 'off', scanMs: 25 });
+    const h2 = new ObserveHarness({ name: 'observe-claude', observer: observer2, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => aliveNow });
+    stops.push(() => h2.dispose());
+    const s2 = await h2.open({ sessionKey: 'b-jitter', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cur, [OBSERVE_REOPEN_OPTION]: true } });
+    const meanwhile = await collect(s2, () => false, 180);
+    expect(meanwhile.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'process_exited')).toBe(false);
+    await s2.close('test');
+
+    // 2. Explicit re-follow (!reopen && cursor !== undefined) emits session.bound immediately after replay.
+    const refollow = await h2.open({ sessionKey: 'b-refollow', generation: 1, cwd: '/', run, resume: SESSION, options: { [OBSERVE_CURSOR_OPTION]: cur } });
+    const refollowEvs = await collect(refollow, (e) => e.some((x) => x.body.t === 'session.bound'), 1000);
+    expect(refollowEvs.some((e) => e.body.t === 'session.bound' && e.body.nativeId === SESSION)).toBe(true);
+    await refollow.close('test');
+
+    // 3. Reopen with OBSERVE_REOPEN_OPTION and missing cursor when process genuinely exited -> drains & ends process_exited.
+    aliveNow = false;
+    appendFileSync(path, lines.slice(cut).join('\n') + '\n');
+    const observer3 = new Observer({ claudeConfigDirs: [c.dir], ps, herdr: 'off', scanMs: 25 });
+    const h3 = new ObserveHarness({ name: 'observe-claude', observer: observer3, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => aliveNow });
+    stops.push(() => h3.dispose());
+    const sNoCur = await h3.open({ sessionKey: 'b-nocur', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_REOPEN_OPTION]: true } });
+    const noCurEvs = await collect(sNoCur, () => false, 1500);
+    await sNoCur.ended;
+    expect(noCurEvs.some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed')).toBe(true);
+
+    // 4. Bounded grace (3 consecutive scans) on transient multiplexer pane/session miss for agy:
+    // 2 missing scans recover without ending; 3 missing scans confirm conversation_cleared.
+    const agyHome = join(base, 'agy-mux');
+    const agId = '77777777-1111-4777-8777-000000000001';
+    const logs = join(agyHome, 'brain', agId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(
+      join(logs, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T00:00:00Z', content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' }) + '\n',
+    );
+    let paneSession: string | undefined = agId;
+    let rev = 1;
+    const psAg = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: 4301, ppid: 200, startSec: T, command: 'agy' },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                terminal_id: 't1',
+                revision: rev,
+                agent: 'agy',
+                agent_status: 'working',
+                cwd: CWD,
+                ...(paneSession ? { agent_session: { agent: 'agy', kind: 'id', value: paneSession } } : {}),
+              },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 200 } } });
+      return undefined;
+    };
+    const agObs = new Observer({ claudeConfigDirs: [], agyHomes: [agyHome], ps: psAg, herdrExec, scanMs: 25 });
+    const agHarness = new ObserveHarness({ name: 'observe-agy', kind: 'agy', observer: agObs, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => true });
+    stops.push(() => agHarness.dispose());
+    const agRun = { harness: 'observe-agy', model: '', profile: 'default' };
+    const sAg = await agHarness.open({ sessionKey: 'b-ag-grace', generation: 1, cwd: '/', run: agRun, resume: agId });
+    await collect(sAg, (e) => e.some((x) => x.body.t === 'turn.started'));
+
+    // Drop paneSession for 1 scan (< 3), then restore: session stays alive!
+    paneSession = undefined;
+    rev += 1;
+    await agObs.scan();
+    await new Promise((r) => setTimeout(r, 35));
+    paneSession = agId;
+    rev += 1;
+    await agObs.scan();
+    const stillAlive = await collect(sAg, () => false, 100);
+    expect(stillAlive.some((e) => e.body.t === 'turn.completed')).toBe(false);
+
+    // Drop paneSession persistently (>= 3 scans): confirmed unbind ends cleanly.
+    paneSession = undefined;
+    rev += 1;
+    const endedUnbind = await collect(sAg, () => false, 1000);
+    await sAg.ended;
+    expect(endedUnbind.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'conversation_cleared')).toBe(true);
   });
 });
