@@ -710,6 +710,9 @@
               },
               "confirmedAt": {
                 "type": "number"
+              },
+              "detail": {
+                "type": "string"
               }
             }
           },

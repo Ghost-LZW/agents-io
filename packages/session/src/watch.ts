@@ -4,12 +4,15 @@ import {
   WATCH_AGENT_EVENT_TYPES,
   Watch,
   errors,
+  restoreEach,
   routeKey,
   watchSourceKind,
   type ContentBlock,
   type InboundEnvelope,
   type InputCause,
   type InputRecord,
+  type RestoreFailure,
+  type RestoreLog,
   type InputSource,
   type Origin,
   type ReplyRoute,
@@ -93,6 +96,8 @@ export interface WatchRegistryOptions {
   deliveredTtlMs?: number;
   /** Optional per-session watch limit enforced directly in `put`/`putWithin`. */
   watchLimit?: number;
+  log?: RestoreLog;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
 const DAY = 86_400_000;
@@ -159,7 +164,7 @@ export class WatchRegistry {
     this.q = {
       put: p('INSERT INTO watches (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
       del: p('DELETE FROM watches WHERE id = ?'),
-      all: p('SELECT json FROM watches'),
+      all: p('SELECT id, json FROM watches'),
       claim: p('INSERT OR IGNORE INTO watch_delivered (watch_id, env_key, at) VALUES (?, ?, ?)'),
       unclaim: p('DELETE FROM watch_delivered WHERE watch_id = ? AND env_key = ?'),
       prune: p('DELETE FROM watch_delivered WHERE at < ?'),
@@ -179,16 +184,36 @@ export class WatchRegistry {
       metaPut: p('INSERT INTO watch_meta (watch_id, last_flush) VALUES (?, ?) ON CONFLICT(watch_id) DO UPDATE SET last_flush = excluded.last_flush'),
       delMeta: p('DELETE FROM watch_meta WHERE watch_id = ?'),
       bdPut: p('INSERT INTO binding_digests (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
-      bdAll: p('SELECT json FROM binding_digests'),
+      bdAll: p('SELECT id, json FROM binding_digests'),
     };
-    for (const r of this.q.all.all() as { json: string }[]) {
-      const w = JSON.parse(r.json) as Watch;
-      this.watches.set(w.id, w);
-    }
-    for (const r of this.q.bdAll.all() as { json: string }[]) {
-      const w = JSON.parse(r.json) as Watch;
-      this.bindingDigests.set(w.id, w);
-    }
+    restoreEach(
+      this.q.all.all() as { id?: string; json: string }[],
+      (r) => {
+        const w = JSON.parse(r.json) as Watch;
+        if (!w || typeof w.id !== 'string') throw new Error('malformed watch row');
+        this.watches.set(w.id, w);
+      },
+      {
+        kind: 'watch',
+        keyOf: (r) => r.id ?? '<watch>',
+        ...(o.log ? { log: o.log } : {}),
+        ...(o.onRestoreFailure ? { onFailure: o.onRestoreFailure } : {}),
+      },
+    );
+    restoreEach(
+      this.q.bdAll.all() as { id?: string; json: string }[],
+      (r) => {
+        const w = JSON.parse(r.json) as Watch;
+        if (!w || typeof w.id !== 'string') throw new Error('malformed binding digest row');
+        this.bindingDigests.set(w.id, w);
+      },
+      {
+        kind: 'binding_digest',
+        keyOf: (r) => r.id ?? '<binding_digest>',
+        ...(o.log ? { log: o.log } : {}),
+        ...(o.onRestoreFailure ? { onFailure: o.onRestoreFailure } : {}),
+      },
+    );
   }
 
   /** Store the digest definition of a binding-table rule (kept so its buffer still flushes after a restart). */
@@ -687,12 +712,20 @@ export class WatchDispatcher {
   /** Re-arm digest timers from the registry (buffered items survive a restart) and drop expired watches. */
   start(): void {
     this.stopped = false;
-    for (const id of this.registry.withBuffers()) {
-      if (!this.def(id)) continue;
-      // A flush begun before a crash is redone first, with the same input id.
-      if (this.registry.pendingFlushes(id).length) void this.flush(id);
-      else this.schedule(id);
-    }
+    restoreEach(
+      this.registry.withBuffers(),
+      (id) => {
+        if (!this.def(id)) return;
+        // A flush begun before a crash is redone first, with the same input id.
+        if (this.registry.pendingFlushes(id).length) void this.flush(id);
+        else this.schedule(id);
+      },
+      {
+        kind: 'watch_buffer',
+        keyOf: (id) => id,
+        ...(this.o.onError ? { onFailure: (f, err) => this.o.onError?.(err, f.key) } : {}),
+      },
+    );
     this.pruneExpired();
   }
 

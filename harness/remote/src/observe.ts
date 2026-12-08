@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import type { ChatAvailability, KernelContext, ModuleCliArgs, SessionAdoptAnswer, SessionAdoptArgs } from '@agents-io/protocol';
+import { restoreDetached, restoreEach, type ChatAvailability, type KernelContext, type ModuleCliArgs, type SessionAdoptAnswer, type SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
 import { isObservedSubagent, observeSessionKey, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
 import { RemoteHarness } from './session.js';
@@ -53,18 +53,48 @@ export function observeAdapter(kernel: KernelContext, host: () => ExecutorHost):
 /** Reopen the adopted sessions' lanes (eagerly: their events flow without a turn), at start or on machine reconnect. */
 export function reopenAdopted(kernel: KernelContext, host: ExecutorHost, machineId?: string): void {
   const inFlight = inFlightAdoptions.get(kernel);
-  for (const row of host.observeRows()) {
-    if (machineId !== undefined && row.machine_id !== machineId) continue;
-    if (host.hasLiveObserveSession(row.session_key, OBSERVE_AGENT)) continue;
-    if (inFlight?.has(row.session_key)) continue;
-    let lastNative: string | undefined;
-    try {
-      const ids = JSON.parse(row.native_ids) as unknown;
-      if (Array.isArray(ids) && typeof ids.at(-1) === 'string') lastNative = ids.at(-1) as string;
-    } catch {}
-    const resume = lastNative ? `${row.machine_id}/${lastNative}` : undefined;
-    void kernel.lanes.open(row.session_key, OBSERVE_AGENT, { eager: true, ...(resume ? { resume } : {}) }).catch((e: unknown) => kernel.log('warn', `observe: reopening ${row.session_key}: ${(e as Error).message}`));
-  }
+  restoreEach(
+    host.observeRows(),
+    (row) => {
+      if (machineId !== undefined && row.machine_id !== machineId) return;
+      if (host.hasLiveObserveSession(row.session_key, OBSERVE_AGENT)) return;
+      if (inFlight?.has(row.session_key)) return;
+      let lastNative: string | undefined;
+      try {
+        const ids = JSON.parse(row.native_ids) as unknown;
+        if (Array.isArray(ids) && typeof ids.at(-1) === 'string') lastNative = ids.at(-1) as string;
+      } catch {}
+      if (lastNative) {
+        const driven = host.drivenSessionForNative(row.machine_id, lastNative);
+        if (driven !== undefined) {
+          kernel.log(
+            'warn',
+            `observe: skipping reopen of ${row.session_key} because host-driven session ${driven} already owns conversation ${lastNative}`,
+          );
+          return;
+        }
+      }
+      const resume = lastNative ? `${row.machine_id}/${lastNative}` : undefined;
+      restoreDetached(
+        'observed_session',
+        row.session_key,
+        () => kernel.lanes.open(row.session_key, OBSERVE_AGENT, { eager: true, ...(resume ? { resume } : {}) }),
+        {
+          sessionKey: row.session_key,
+          log: (l, m) => kernel.log(l, m),
+          onFailure: (f) => kernel.reportRestoreFailure?.(f),
+          formatMessage: (f) => `observe: reopening ${f.key}: ${f.reason}`,
+        },
+      );
+    },
+    {
+      kind: 'observed_session',
+      keyOf: (row) => row.session_key,
+      sessionKeyOf: (row) => row.session_key,
+      log: (l, m) => kernel.log(l, m),
+      onFailure: (f) => kernel.reportRestoreFailure?.(f),
+    },
+  );
 }
 
 const fail = (code: string, message: string): never => {
@@ -198,6 +228,17 @@ export async function adoptObservedSession(
       code: 'unbound',
       message: `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`,
       detail: { machine: e.machine, ref: e.ref, reason: avail.reason ?? 'unbound' },
+    };
+  }
+  // A host-driven session stays host-driven when a person resumes its conversation by hand:
+  // never split it into a second `observe:` session / second writer.
+  const driven = host.drivenSessionForNative(e.machineId, e.nativeId);
+  if (driven) {
+    return {
+      ok: false,
+      code: 'native_in_use',
+      message: `conversation ${e.nativeId} belongs to driven session ${driven.sessionKey}; use that session instead`,
+      detail: { sessionKey: driven.sessionKey, nativeId: e.nativeId, live: driven.live },
     };
   }
   // Prefer the durable adoption row that already owns this native id. `e.session` is derived from

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { InputRecord, Origin, ReplyRoute, ScheduleDraft, ScheduleWhen, TimerPauseReason, WakeStanding } from '@agents-io/protocol';
+import { restoreEach, restoreEachAsync, type InputRecord, type Origin, type ReplyRoute, type RestoreLog, type ScheduleDraft, type ScheduleWhen, type TimerPauseReason, type WakeStanding } from '@agents-io/protocol';
 import type { CommandHooks, CommandResult, Lane } from './lane.js';
 
 /*
@@ -285,6 +285,7 @@ export interface ScheduleRegistryOptions {
    * or skipped firing).
    */
   onScheduleChange?: (ev: ScheduleChange) => void;
+  log?: RestoreLog;
 }
 
 export class ScheduleRegistry {
@@ -293,6 +294,7 @@ export class ScheduleRegistry {
   private readonly owned: boolean;
   private readonly now: () => number;
   private readonly onScheduleChange?: (ev: ScheduleChange) => void;
+  private readonly logFn?: RestoreLog;
 
   constructor(o: ScheduleRegistryOptions = {}) {
     this.owned = !o.db;
@@ -300,6 +302,7 @@ export class ScheduleRegistry {
     this.now = o.now ?? Date.now;
     this.timeZone = o.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.onScheduleChange = o.onScheduleChange;
+    this.logFn = o.log;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, def TEXT NOT NULL, next_at INTEGER, last_fired_at INTEGER);
       CREATE INDEX IF NOT EXISTS schedules_next ON schedules(next_at);
@@ -339,7 +342,16 @@ export class ScheduleRegistry {
   }
 
   list(): Schedule[] {
-    return (this.db.prepare('SELECT * FROM schedules ORDER BY id').all() as Record<string, unknown>[]).map((r) => this.row(r)!);
+    const out: Schedule[] = [];
+    restoreEach(
+      this.db.prepare('SELECT * FROM schedules ORDER BY id').all() as Record<string, unknown>[],
+      (r) => {
+        const s = this.row(r);
+        if (s) out.push(s);
+      },
+      { kind: 'schedule', keyOf: (r) => String(r.id ?? '<schedule>'), ...(this.logFn ? { log: this.logFn } : {}) },
+    );
+    return out;
   }
 
   /** Adds or replaces a schedule; returns it with its first `nextAt`. `module`: a peer's, the module it is set through (`Schedule.module`). */
@@ -388,18 +400,31 @@ export class ScheduleRegistry {
   /** The nearest `nextAt` of all non-paused schedules except `except` (ids), or undefined. */
   nearest(except: readonly string[] = []): number | undefined {
     const not = except.length ? ` AND id NOT IN (${except.map(() => '?').join(', ')})` : '';
-    const rows = this.db.prepare(`SELECT def, next_at FROM schedules WHERE next_at IS NOT NULL${not} ORDER BY next_at ASC`).all(...except) as { def: string; next_at: number }[];
-    for (const r of rows) {
-      const def = JSON.parse(String(r.def)) as { paused?: boolean };
-      if (!def.paused) return Number(r.next_at);
-    }
-    return undefined;
+    const rows = this.db.prepare(`SELECT id, def, next_at FROM schedules WHERE next_at IS NOT NULL${not} ORDER BY next_at ASC`).all(...except) as { id: string; def: string; next_at: number }[];
+    let earliest: number | undefined;
+    restoreEach(
+      rows,
+      (r) => {
+        if (earliest !== undefined) return;
+        const def = JSON.parse(String(r.def)) as { paused?: boolean };
+        if (!def.paused) earliest = Number(r.next_at);
+      },
+      { kind: 'schedule', keyOf: (r) => r.id, ...(this.logFn ? { log: this.logFn } : {}) },
+    );
+    return earliest;
   }
 
   due(now: number): Schedule[] {
-    return (this.db.prepare('SELECT * FROM schedules WHERE next_at IS NOT NULL AND next_at <= ? ORDER BY next_at').all(now) as Record<string, unknown>[])
-      .map((r) => this.row(r)!)
-      .filter((s) => !s.paused);
+    const out: Schedule[] = [];
+    restoreEach(
+      this.db.prepare('SELECT * FROM schedules WHERE next_at IS NOT NULL AND next_at <= ? ORDER BY next_at').all(now) as Record<string, unknown>[],
+      (r) => {
+        const s = this.row(r);
+        if (s && !s.paused) out.push(s);
+      },
+      { kind: 'schedule', keyOf: (r) => String(r.id ?? '<schedule>'), ...(this.logFn ? { log: this.logFn } : {}) },
+    );
+    return out;
   }
 
   /**
@@ -690,21 +715,38 @@ export class ScheduleDispatcher {
     this.retries.clear();
     this.kept.clear();
     this.running = (async () => {
-      for (const p of this.registry.pending()) {
-        if (this.stopped) return;
-        const cur = this.registry.get(p.id);
-        if (cur?.paused) continue;
-        await this.fireOnce(p.id, p.scheduledAt, false);
-      }
+      await restoreEachAsync(
+        this.registry.pending(),
+        async (p) => {
+          if (this.stopped) return;
+          const cur = this.registry.get(p.id);
+          if (cur?.paused) return;
+          await this.fireOnce(p.id, p.scheduledAt, false);
+        },
+        {
+          kind: 'schedule',
+          keyOf: (p) => p.id,
+          log: (_l, m) => this.o.onError?.(new Error(m), '*'),
+        },
+      );
       const now = this.now();
-      for (const s of this.registry.due(now - LATE_MS)) {
-        if (this.stopped) return;
-        if (s.paused) continue;
-        // A cut-off firing of it that failed again above waits for its retry, or was kept: that one was its firing.
-        if (this.retries.has(s.id) || this.isKept(s)) continue;
-        if (s.missed === 'skip') this.registry.skip(s.id, now);
-        else await this.fireOnce(s.id, this.latestMissed(s, now), true);
-      }
+      await restoreEachAsync(
+        this.registry.due(now - LATE_MS),
+        async (s) => {
+          if (this.stopped) return;
+          if (s.paused) return;
+          // A cut-off firing of it that failed again above waits for its retry, or was kept: that one was its firing.
+          if (this.retries.has(s.id) || this.isKept(s)) return;
+          if (s.missed === 'skip') this.registry.skip(s.id, now);
+          else await this.fireOnce(s.id, this.latestMissed(s, now), true);
+        },
+        {
+          kind: 'schedule',
+          keyOf: (s) => s.id,
+          sessionKeyOf: (s) => s.target?.sessionKey,
+          log: (_l, m) => this.o.onError?.(new Error(m), '*'),
+        },
+      );
     })()
       .catch((e) => this.o.onError?.(e, '*'))
       .finally(() => {

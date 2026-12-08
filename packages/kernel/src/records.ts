@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { BackendAccess, ExternalSender, InboundEnvelope, InputCause, InputVerifyResult, LoopGuardTrip, Origin, ReplyRoute, SessionLaunch, TurnProvenance, VerifiedInput } from '@agents-io/protocol';
+import { restoreEach, type BackendAccess, type ExternalSender, type InboundEnvelope, type InputCause, type InputVerifyResult, type LoopGuardTrip, type Origin, type ReplyRoute, type RestoreLog, type SessionLaunch, type TurnProvenance, type VerifiedInput } from '@agents-io/protocol';
 import { channelRefOf, type DeliveryRecord, type InFlightDelivery, type OutboxStore } from '@agents-io/session';
 import type { OpReceipt, OpStore } from './client-ops.js';
 
@@ -73,9 +73,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   >;
   /** Tests: called between the agent row and the launch row of `pin` (a throw rolls both back). */
   betweenPinWrites?: () => void;
+  private readonly logFn?: RestoreLog;
 
-  constructor(o: { db?: DatabaseSync; path?: string; retainMs?: number; causeRetainMs?: number } = {}) {
+  constructor(o: { db?: DatabaseSync; path?: string; retainMs?: number; causeRetainMs?: number; log?: RestoreLog } = {}) {
     this.ownsDb = !o.db;
+    this.logFn = o.log;
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS daemon_inputs (account TEXT NOT NULL, channel_ref TEXT NOT NULL, at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (account, channel_ref)) WITHOUT ROWID;
@@ -144,7 +146,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       // In-flight marks are never pruned: the next start settles each one (as unknown).
       flyPut: p('INSERT INTO daemon_outbox_inflight (operation_id, at, json) VALUES (?, ?, ?) ON CONFLICT(operation_id) DO UPDATE SET at = excluded.at, json = excluded.json'),
       flyGet: p('SELECT json FROM daemon_outbox_inflight WHERE operation_id = ? AND operation_id NOT IN (SELECT operation_id FROM daemon_outbox)'),
-      flyAll: p('SELECT json FROM daemon_outbox_inflight WHERE operation_id NOT IN (SELECT operation_id FROM daemon_outbox) ORDER BY at'),
+      flyAll: p('SELECT operation_id, json FROM daemon_outbox_inflight WHERE operation_id NOT IN (SELECT operation_id FROM daemon_outbox) ORDER BY at'),
       flyDel: p('DELETE FROM daemon_outbox_inflight WHERE operation_id = ?'),
       agentGet: p('SELECT agent FROM daemon_session_agents WHERE session_key = ?'),
       agentPut: p('INSERT INTO daemon_session_agents (session_key, agent) VALUES (?, ?) ON CONFLICT DO NOTHING'),
@@ -326,7 +328,15 @@ export class DaemonRecords implements OutboxStore, OpStore {
   }
 
   allInFlight(): InFlightDelivery[] {
-    return (this.q.flyAll.all() as { json: string }[]).map((r) => JSON.parse(r.json) as InFlightDelivery);
+    const out: InFlightDelivery[] = [];
+    restoreEach(
+      this.q.flyAll.all() as { operation_id: string; json: string }[],
+      (r) => {
+        out.push(JSON.parse(r.json) as InFlightDelivery);
+      },
+      { kind: 'outbox', keyOf: (r) => r.operation_id, ...(this.logFn ? { log: this.logFn } : {}) },
+    );
+    return out;
   }
 
   // ---- client op receipts (feature client.opId) ----------------------------

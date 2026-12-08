@@ -19,6 +19,7 @@ import {
   type Listener,
   type ObservePane,
   type Origin,
+  type RestoreFailure,
   type SessionAskRequest,
   type SessionAskResult,
   type SessionTellRequest,
@@ -159,6 +160,7 @@ export interface KernelListenDeps {
   limits?: Partial<ListenLimits>;
   now?: () => number;
   log: LogFn;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
 const ok = (value: unknown): Outcome => ({ ok: true, value });
@@ -185,6 +187,8 @@ export class KernelListen {
       ...(d.db ? { db: d.db } : {}),
       ...(d.now ? { now: d.now } : {}),
       ...(d.limits ? { limits: d.limits } : {}),
+      log: (l, m) => d.log(l, m),
+      ...(d.onRestoreFailure ? { onRestoreFailure: d.onRestoreFailure } : {}),
       ...(d.isHostedTarget ? { isHostedTarget: (target) => d.isHostedTarget!(target) } : {}),
       ...(d.isObservedTarget ? { isObservedTarget: (target) => d.isObservedTarget!(target) } : {}),
       onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),

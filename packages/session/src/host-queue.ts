@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { mediaBlocks, type InboundEnvelope, type InboundItem } from '@agents-io/protocol';
+import { mediaBlocks, restoreEach, type InboundEnvelope, type InboundItem, type RestoreLog } from '@agents-io/protocol';
 
 /*
  * The durable host inbound queue (docs/HOSTS.md §2.1, decision 1). Inputs a rule
@@ -36,6 +36,7 @@ export interface HostQueueOptions {
   refTtlMs?: number;
   /** How long a message a target received stays one it may reply to or mark, and its media readable by the target (default 30 days). */
   grantMsgTtlMs?: number;
+  log?: RestoreLog;
 }
 
 /** A conversation as a target's grants are keyed: no thread, no reply target. */
@@ -90,6 +91,7 @@ export class HostQueue {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private readonly now: () => number;
+  private readonly logFn?: RestoreLog;
   private q: Record<
     'refGet' | 'refPut' | 'trefGet' | 'trefPut' | 'pruneTrefs' | 'pruneTargeted' | 'headTarget' | 'consumerRegister' | 'consumerTarget' | 'consumersOf' | 'routePut' | 'routeGet' | 'routeCount' | 'msgPut' | 'msgGet' | 'pruneMsgs' | 'blobPut' | 'blobGet' | 'pruneBlobs' | 'forgetBlobs' | 'forgetItems' | 'forgetTrefs' | 'forgetConsumers' | 'forgetRoutes' | 'forgetMsgs' | 'insert' | 'after' | 'one' | 'consumerGet' | 'consumerPut' | 'consumerAck' | 'consumers' | 'consumerDel' | 'head' | 'prune' | 'pruneRefs' | 'pending' | 'deferPut' | 'deferGet' | 'deferAll' | 'deferDel' | 'forgetDeferred' | 'redispatchGet' | 'redispatchPut' | 'redispatchSet' | 'redispatchDel' | 'pruneRedispatch',
     StatementSync
@@ -102,6 +104,7 @@ export class HostQueue {
     this.ownsDb = !o.db;
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.now = o.now ?? Date.now;
+    this.logFn = o.log;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS host_inbound (cursor INTEGER PRIMARY KEY AUTOINCREMENT, channel_ref TEXT NOT NULL, at INTEGER NOT NULL, json TEXT NOT NULL, target TEXT);
       CREATE TABLE IF NOT EXISTS host_inbound_refs (channel_ref TEXT PRIMARY KEY, cursor INTEGER NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
@@ -232,7 +235,15 @@ export class HostQueue {
 
   /** The items set aside and neither released nor discarded yet, oldest first. */
   deferred(): DeferredItem[] {
-    return (this.q.deferAll.all() as { id: number; json: string }[]).map((r) => ({ id: r.id, ...(JSON.parse(r.json) as Omit<DeferredItem, 'id'>) }));
+    const out: DeferredItem[] = [];
+    restoreEach(
+      this.q.deferAll.all() as { id: number; json: string }[],
+      (r) => {
+        out.push({ id: r.id, ...(JSON.parse(r.json) as Omit<DeferredItem, 'id'>) });
+      },
+      { kind: 'deferred_inbound', keyOf: (r) => `deferred:${r.id}`, ...(this.logFn ? { log: this.logFn } : {}) },
+    );
+    return out;
   }
 
   /**

@@ -39,7 +39,11 @@ import {
   filterLaunchFlags,
   formatAddress,
   parseModelContextWindow,
+  recordRestoreError,
   redactLine,
+  restoreDetached,
+  restoreEach,
+  restoreEachAsync,
   routeKey,
   sanitizeDiffFileAnswer,
   sanitizeFsFindAnswer,
@@ -56,6 +60,7 @@ import {
   type AdminQueue,
   type CapturedItemDiff,
   type ContextUsage,
+  type RestoreFailure,
   type SessionDiffFileQuery,
   type SessionFsFindQuery,
   type SessionFsListQuery,
@@ -1031,6 +1036,8 @@ export class Gateway {
   private readonly lives = new Map<string, { liveId: string; endpoint: LiveEndpoint; channel: RunningChannel }>();
   /** Agent and working directory of each live lane. */
   private readonly laneInfo = new Map<string, { agent: AgentConfig; cwd?: string }>();
+  /** Per-session startup restore failures (cleared when a lane for that session opens cleanly). */
+  private readonly restoreFailures = new Map<string, RestoreFailure>();
   /** Feature `session.placement`: one row per session, derived from its log and the tables (PL-6). */
   private readonly index: SessionIndex;
   /** Handles of reads of other sessions (docs/design/session-references §3.4, RF-9): one per reader and target, in the host's database. */
@@ -1139,6 +1146,7 @@ export class Gateway {
       new SqliteSessionLog({
         path: c.logPath,
         log: (level, msg) => this.log(level, msg),
+        onRestoreFailure: (f) => this.recordRestoreFailure(f),
         ...(o.schemaVersion !== undefined ? { schemaVersion: o.schemaVersion } : {}),
         ...(o.minReaderVersion !== undefined ? { minReaderVersion: o.minReaderVersion } : {}),
       });
@@ -1148,10 +1156,10 @@ export class Gateway {
       this.log('warn', 'session log is not persistent (not a SQLite file): the session log, host inbound queue, outbox, launch records and host binding table are kept in memory and lost at stop; a restart may resend or lose deliveries');
     }
     this.hub = new Hub(log);
-    this.records = new DaemonRecords(db);
+    this.records = new DaemonRecords({ ...db, log: (level, msg) => this.log(level, msg) });
     // PR-3: a receipt commits with the event that decided it (records share the log's connection).
     this.clientOps = new ClientOps({ store: this.records, hub: this.hub, log: (msg) => this.log('warn', msg) });
-    this.hostQueue = new HostQueue(db);
+    this.hostQueue = new HostQueue({ ...db, log: (level, msg) => this.log(level, msg) });
     // PB-1: each configured backend walks its own items as `backend:<id>`, known from the start so
     // its items are kept for it. Without `backends` no consumer has a target.
     const backends = Object.keys(c.backends ?? {});
@@ -1170,7 +1178,7 @@ export class Gateway {
     void this.hostBlobs.sweep();
     for (const id of this.backends.pruneUnconfigured()) this.log('warn', `backend ${id} is no longer in the config: its keys are revoked (its queue items, cursor and send grants are kept; aio backend forget ${id} removes them)`);
     // Every topic change is recorded (topic.changed) in the session left and the one now current.
-    this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch) });
+    this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch), log: (level, msg) => this.log(level, msg), onRestoreFailure: (f) => this.recordRestoreFailure(f) });
     // Feature `session.placement` (PL-6): the session index, from the logs and the pin, launch and run tables, then each append.
     this.index = new SessionIndex(this.records.db, {
       heads: () => (log instanceof SqliteSessionLog && log.db === this.records.db ? log.heads() : new Map(log.sessions().map((k) => [k, log.head(k)]))),
@@ -1178,6 +1186,7 @@ export class Gateway {
       tableSessions: () => this.records.launchedSessions(),
       tables: (key) => this.indexTables(key),
       warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
     });
     this.refs = new RefHandles(this.records.db);
     this.dispatches = new DispatchStore(this.records.db);
@@ -1300,7 +1309,7 @@ export class Gateway {
               const checked = compatValidateHostAgentResolver(
                 this.ioRules,
                 {
-                  isObservedSession: (key) => this.isObservedSession(key),
+                  isObservedSession: (key) => this.hasObservedTerminal(key),
                   agentOfSession: (key) => this.agentOfSession(key),
                   bindingOfSession: (key, c) => this.bindingOfSessionForRules(key, c),
                   hasPendingAgentPath: (delegateKey, askingKey) =>
@@ -1480,6 +1489,7 @@ export class Gateway {
     this.runs = new Runs({
       hub: this.hub,
       agents: () => c.agents,
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
       agentCwd: (a) => a.cwd ?? c.harnesses[a.harness]?.cwd ?? c.cwd,
       runSpec: (a, o) => this.runSpec(a, o),
       openRunLane: (r) => this.openRunLane(r),
@@ -1592,7 +1602,7 @@ export class Gateway {
       });
     });
     // Watches live next to the log (same SQLite file), so they and their digest buffers survive a restart.
-    const registry = o.watches ?? new WatchRegistry(log instanceof SqliteSessionLog ? { db: log.db } : {});
+    const registry = o.watches ?? new WatchRegistry({ ...(log instanceof SqliteSessionLog ? { db: log.db } : {}), log: (level, msg) => this.log(level, msg), onRestoreFailure: (f) => this.recordRestoreFailure(f) });
     this.watches = new WatchDispatcher({
       registry,
       policy: this.policy,
@@ -1659,11 +1669,13 @@ export class Gateway {
       },
       settings: c.waits ?? DEFAULT_WAITS,
       log: (level, msg, data) => this.log(level, msg, data),
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
     });
     // Wake/listen/tell/ask/timers live next to waits in the same SQLite DB so state survives restarts.
     const rl = o.reachListen;
     this.listen = new KernelListen({
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
       hub: this.hub,
       waits: this.waits,
       knownTarget: (target) => this.knownListenTarget(target),
@@ -1779,8 +1791,8 @@ export class Gateway {
         const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
-      isOwnerObservedSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
-      isOwnerScreenSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
+      isOwnerObservedSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
+      isOwnerScreenSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
       configuredAccounts: (channel) => this.configuredAccounts(channel),
@@ -1818,7 +1830,7 @@ export class Gateway {
       },
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key) => this.latestBindingOfSession(key),
-      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
@@ -1845,9 +1857,9 @@ export class Gateway {
       hub: this.hub,
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
-      isOwnerObservedSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
-      isOwnerScreenSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
-      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isOwnerObservedSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
+      isOwnerScreenSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
+      isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
       isSessionOwnerEligible: (key) => {
@@ -2190,6 +2202,7 @@ export class Gateway {
       registry: new ScheduleRegistry({
         ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
         timeZone: c.timeZone,
+        log: (level, msg) => this.log(level, msg),
         onScheduleChange: (ev) =>
           this.emitTimerChange({
             kind: 'schedule',
@@ -2336,6 +2349,8 @@ export class Gateway {
       lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
       watches: this.watches,
       onWatchError: (err) => this.log('warn', `watch fan-out failed: ${(err as Error).message}`),
+      log: (level, msg) => this.log(level, msg),
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
       // `on: "host"` inputs wait in the durable queue until the host acks them.
       hostQueue: this.hostQueue,
       // PB-1: a click on a message a backend delivered is that backend's, whatever the config says now.
@@ -2432,6 +2447,7 @@ export class Gateway {
     return {
       ready: () => ref.gw !== undefined,
       log,
+      reportRestoreFailure: (f) => gw().recordRestoreFailure(f),
       events: (key, fromSeq) => gw().hub.log.read(key, fromSeq),
       head: (key) => gw().hub.log.head(key),
       hasChecked: (key) => gw().hub.log.hasChecked?.(key) ?? true,
@@ -2907,6 +2923,7 @@ export class Gateway {
       }
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
+      gw.repairDrivenAgentPins();
       gw.healObservedAgents();
       await gw.loadConfigWatches();
       gw.loadConfigSchedules();
@@ -2924,7 +2941,7 @@ export class Gateway {
       // confirmed hydrated requests can commit overdue IO rule steps atomically during adoption.
       gw.feedDeliverer.markChannelsReady();
       gw.ioRuleEngine.cleanupAfterRestart();
-      gw.hub.rebuildIndex();
+      gw.hub.rebuildIndex({ log: (level, msg) => gw.log(level, msg), onFailure: (f) => gw.recordRestoreFailure(f) });
       await gw.adoptRunningTurns();
       await gw.ioRuleEngine.passOnAllPendingAgent('host_restarted');
       // Step 7: reconcile feed deliveries.
@@ -4360,7 +4377,10 @@ export class Gateway {
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
-      onOpened: (info) => this.recordSessionStarted(sessionKey, info),
+      onOpened: (info) => {
+        this.restoreFailures.delete(sessionKey);
+        this.recordSessionStarted(sessionKey, info);
+      },
       onOpenFallback: (err, run) => this.paneOpenFallback(sessionKey, agent, err, run),
       onItemDiff: (key, diff: CapturedItemDiff) => this.index.putItemDiff(key, diff),
       hub: this.hub,
@@ -4390,6 +4410,7 @@ export class Gateway {
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       // A pane-hosted session declares itself read only (`session.bound.observe`), read from the log again after a restart.
       ...(provided || this.placeRecord(sessionKey)?.pane ? { observable: true } : {}),
+      hosted: !this.isObservedSession(sessionKey),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -4486,9 +4507,20 @@ export class Gateway {
    * The log counts for sessions of the unconfigured default agent, which never get an agent row.
    */
   private sessionExists(sessionKey: string): boolean {
-    if (this.records.agentOf(sessionKey) !== undefined || this.records.launchOf(sessionKey) || this.lanes.has(sessionKey)) return true;
-    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled') return true;
-    return false;
+    if (
+      this.records.agentOf(sessionKey) !== undefined ||
+      this.records.launchOf(sessionKey) ||
+      this.lanes.has(sessionKey) ||
+      this.restoreFailures.has(sessionKey)
+    ) {
+      return true;
+    }
+    try {
+      for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled') return true;
+      return false;
+    } catch {
+      return this.index.get(sessionKey) !== undefined || this.hub.log.sessions().includes(sessionKey);
+    }
   }
 
   /** `session.prepare`: pin an agent and a launch to a key no input has opened yet (or the same ones again). */
@@ -6837,6 +6869,8 @@ ${a.summary}` }],
           rec.sessionKey,
         );
       },
+      log: (level, msg) => this.log(level, msg),
+      onRestoreFailure: (f) => this.recordRestoreFailure(f),
     });
     for (const r of recovered) {
       if (r.status === 'delivered') {
@@ -6849,6 +6883,21 @@ ${a.summary}` }],
     }
   }
 
+  /** Record a per-session startup restore failure so `SessionInfo` and `aio` expose why the session is not live. */
+  private recordRestoreFailure(failure: RestoreFailure): void {
+    const key = failure.sessionKey;
+    if (!key) return;
+    if (!this.restoreFailures.has(key)) {
+      this.restoreFailures.set(key, failure);
+    }
+  }
+
+  /** Startup restore failure for `sessionKey` while its lane has no open harness. */
+  private activeRestoreFailure(sessionKey: string): RestoreFailure | undefined {
+    if (this.lanes.get(sessionKey)?.harnessOpen() === true) return undefined;
+    return this.restoreFailures.get(sessionKey);
+  }
+
   /**
    * Observed (hand-opened) sessions are skipped during pre-module recovery so their module's
    * observe adapter can rebind them in `modules.start()`. Any leftover `snapshot.queued` entries
@@ -6856,40 +6905,114 @@ ${a.summary}` }],
    */
   private settleObservedLeftoverInputs(): void {
     const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
-    for (const key of keys) {
-      if (key.startsWith('run:') || !this.isObservedSession(key)) continue;
-      const snap = this.hub.snapshot(key);
-      const inLane = new Set(this.lanes.get(key)?.queued() ?? []);
-      const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id) && !inLane.has(id));
-      if (!ids.length) continue;
-      const reason = this.index.get(key)?.endedAt !== undefined ? 'session_ended' : HOST_RESTARTED;
-      this.hub.append(key, {
-        ts: Date.now(),
-        level: 'primary',
-        audience: 'status',
-        durability: 'durable',
-        body: { t: 'input.rejected', inputIds: ids, reason },
-      });
-      this.log('warn', `${key}: ${ids.length} observed session leftover input(s) settled (${reason})`);
-    }
+    restoreEach(
+      keys,
+      (key) => {
+        if (key.startsWith('run:') || !this.isObservedSession(key)) return;
+        const snap = this.hub.snapshot(key);
+        const inLane = new Set(this.lanes.get(key)?.queued() ?? []);
+        const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id) && !inLane.has(id));
+        if (!ids.length) return;
+        const reason = this.index.get(key)?.endedAt !== undefined ? 'session_ended' : HOST_RESTARTED;
+        this.hub.append(key, {
+          ts: Date.now(),
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: { t: 'input.rejected', inputIds: ids, reason },
+        });
+        this.log('warn', `${key}: ${ids.length} observed session leftover input(s) settled (${reason})`);
+      },
+      {
+        kind: 'observed_session',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
   }
 
   /**
-   * Clear any stale configured-agent pin left on an observed (hand-opened) session by an earlier
+   * Idempotent startup repair for host-driven sessions whose `daemon_session_agents` pin was lost
+   * (for example, deleted by an earlier release whose `healObservedAgents` misclassified a driven
+   * pane session following a hand-resumed terminal). Restores the pin from durable placement
+   * history (`session_index.agent` or `session.placed` in the event log) and never guesses when
+   * no placement agent is recorded.
+   */
+  private repairDrivenAgentPins(): void {
+    const seen = new Set<string>();
+    const candidates = this.index.drivenCandidateKeys();
+    restoreEach(
+      candidates,
+      (key) => {
+        if (seen.has(key) || key.startsWith('run:')) return;
+        seen.add(key);
+        const row = this.index.get(key);
+        if (this.isObservedSession(key, row)) return;
+        if (!this.isHostDrivenSession(key, row)) return;
+        if (this.records.agentOf(key) !== undefined) return;
+        let recovered = row?.agent;
+        if (recovered === undefined) {
+          for (const e of this.hub.log.read(key, 0)) {
+            if (e.body.t === 'session.placed' && typeof e.body.agent === 'string' && e.body.agent.length > 0) {
+              recovered = e.body.agent;
+            }
+          }
+        }
+        if (recovered !== undefined) {
+          this.records.setAgent(key, recovered);
+          this.log('info', `${key}: restored missing agent pin ${JSON.stringify(recovered)} from session placement history`);
+          return;
+        }
+        if (
+          Object.values(this.o.config.agents).some((a) => a.configured) &&
+          (this.placeRecord(key)?.pane !== undefined || row?.pane !== undefined || row?.observe !== undefined)
+        ) {
+          this.log(
+            'warn',
+            `${key}: driven session is missing its agent pin and no placement agent is recorded in index or log; leaving unpinned (falls back to key prefix or defaultAgent, or fails closed if none)`,
+          );
+        }
+      },
+      {
+        kind: 'session_pin_repair',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
+  }
+
+  /**
+   * Clear any stale configured-agent pin left on a pure hand-opened observed session by an earlier
    * daemon before `adoptRunningTurns` and `modules.start()` run, so the session heals and rebinds
-   * to its observe agent automatically.
+   * to its observe agent automatically. Never deletes pins of host-driven sessions (even when
+   * temporarily following a hand-resumed terminal).
    */
   private healObservedAgents(): void {
-    for (const key of this.index.observedKeys()) {
-      if (key.startsWith('run:')) continue;
-      const row = this.index.get(key);
-      if (!row?.observe || row.observe.origin === 'pane') continue;
-      const pinned = this.records.agentOf(key);
-      if (pinned !== undefined && this.records.launchOf(key) === undefined) {
-        this.records.deleteAgent(key);
-        this.log('warn', `${key}: cleared stale configured-agent pin ${JSON.stringify(pinned)} on observed session`);
-      }
-    }
+    restoreEach(
+      this.index.observedKeys(),
+      (key) => {
+        if (key.startsWith('run:')) return;
+        const row = this.index.get(key);
+        if (!this.isObservedSession(key, row)) return;
+        if (!row?.observe || row.observe.origin === 'pane') return;
+        const pinned = this.records.agentOf(key);
+        if (pinned !== undefined && this.records.launchOf(key) === undefined) {
+          this.records.deleteAgent(key);
+          this.log('warn', `${key}: cleared stale configured-agent pin ${JSON.stringify(pinned)} on observed session`);
+        }
+      },
+      {
+        kind: 'observed_session_heal',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
   }
 
   /**
@@ -6900,104 +7023,134 @@ ${a.summary}` }],
    */
   private async adoptRunningTurns(): Promise<void> {
     const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
-    for (const key of keys) {
-      if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
-      // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
-      // observe adapter once modules start; leftover queued inputs are settled after `modules.start()`.
-      if (this.isObservedSession(key)) continue;
-      const snap = this.hub.snapshot(key);
-      if (this.index.get(key)?.endedAt !== undefined) {
-        const withdrawn = withdrawLeftoverRequestsFromLog(this.hub, key, 'session_ended');
-        if (withdrawn.length) this.log('warn', `${key}: ${withdrawn.length} open request(s) on ended session withdrawn (session_ended)`);
-        const settled = settleLeftoverInputs(this.hub, key, 'session_ended');
-        if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) on ended session settled (session_ended)`);
-        continue;
-      }
-      const hasQueued = snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
-      const hasPending = snap.pendingRequests.length > 0;
-      const reopen = this.adopts(snap.harness);
-      const durable = this.isDurableDispatch(snap.harness);
-      const unavail = snap.harness ? this.o.config.harnesses[snap.harness]?.unavailable !== undefined : false;
-      if (!snap.turn) {
-        if (hasPending) {
-          try {
-            if (reopen) {
-              if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
-              const lane = this.lane(key);
-              lane.hydratePendingRequests();
-              await lane.open();
-              this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
-            } else {
-              const ids = await this.lane(key).withdrawLeftoverRequests(HOST_RESTARTED);
-              if (ids.length) this.log('warn', `${key}: withdrew ${ids.length} leftover open request(s) (host_restarted)`);
-            }
-          } catch (e) {
-            if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
-              this.log('warn', `${key}: could not reconcile pending requests: ${(e as Error).message}`);
-              withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
-              if (hasQueued) {
-                const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
-                if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+    await restoreEachAsync(
+      keys,
+      async (key) => {
+        if (key.startsWith('run:')) return; // runs are settled at start (Runs.settleAllDangling)
+        // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
+        // observe adapter once modules start; leftover queued inputs are settled after `modules.start()`.
+        if (this.isObservedSession(key)) return;
+        const snap = this.hub.snapshot(key);
+        if (this.index.get(key)?.endedAt !== undefined) {
+          const withdrawn = withdrawLeftoverRequestsFromLog(this.hub, key, 'session_ended');
+          if (withdrawn.length) this.log('warn', `${key}: ${withdrawn.length} open request(s) on ended session withdrawn (session_ended)`);
+          const settled = settleLeftoverInputs(this.hub, key, 'session_ended');
+          if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) on ended session settled (session_ended)`);
+          return;
+        }
+        const hasQueued = snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
+        const hasPending = snap.pendingRequests.length > 0;
+        const reopen = this.adopts(snap.harness);
+        const durable = this.isDurableDispatch(snap.harness);
+        const unavail = snap.harness ? this.o.config.harnesses[snap.harness]?.unavailable !== undefined : false;
+        if (!snap.turn) {
+          if (hasPending) {
+            try {
+              if (reopen) {
+                if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
+                const lane = this.lane(key);
+                lane.hydratePendingRequests();
+                await lane.open();
+                this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+              } else {
+                const ids = await this.lane(key).withdrawLeftoverRequests(HOST_RESTARTED);
+                if (ids.length) this.log('warn', `${key}: withdrew ${ids.length} leftover open request(s) (host_restarted)`);
               }
-              continue;
-            }
-            this.log('warn', `${key}: could not reopen for pending requests: ${(e as Error).message}`);
-            const lane = this.lanes.get(key);
-            if (lane) {
-              if (unavail) lane.dropUnconfirmedRequests();
-              else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
+            } catch (e) {
+              if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+                recordRestoreError('session', key, e, {
+                  sessionKey: key,
+                  log: (level, msg) => this.log(level, msg),
+                  onFailure: (f) => this.recordRestoreFailure(f),
+                  formatMessage: (f) => `${f.key}: could not reconcile pending requests: ${f.reason}`,
+                });
+                withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
+                if (hasQueued) {
+                  const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
+                  if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+                }
+                return;
+              }
+              recordRestoreError('session', key, e, {
+                sessionKey: key,
+                log: (level, msg) => this.log(level, msg),
+                onFailure: (f) => this.recordRestoreFailure(f),
+                formatMessage: (f) => `${f.key}: could not reopen for pending requests: ${f.reason}`,
+              });
+              const lane = this.lanes.get(key);
+              if (lane) {
+                if (unavail) lane.dropUnconfirmedRequests();
+                else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
+              }
             }
           }
+          if (hasQueued) await this.restoreQueued(key);
+          return;
         }
-        if (hasQueued) await this.restoreQueued(key);
-        continue;
-      }
-      const prevTurn = snap.turn;
-      try {
-        if (reopen) {
-          if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
-          const lane = this.lane(key);
-          if (hasPending) lane.hydratePendingRequests();
-          await lane.open(undefined, { settleNow: true });
-          if (!this.hub.snapshot(key).turn && this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
-            this.emitTurnCutNotice(key, prevTurn.turnId);
-            this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and could not be adopted; settled ambiguous (host_restarted)`);
+        const prevTurn = snap.turn;
+        try {
+          if (reopen) {
+            if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
+            const lane = this.lane(key);
+            if (hasPending) lane.hydratePendingRequests();
+            await lane.open(undefined, { settleNow: true });
+            if (!this.hub.snapshot(key).turn && this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
+              this.emitTurnCutNotice(key, prevTurn.turnId);
+              this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and could not be adopted; settled ambiguous (host_restarted)`);
+            } else {
+              this.log('info', `${key}: reopened to adopt turn ${prevTurn.turnId}`);
+            }
           } else {
-            this.log('info', `${key}: reopened to adopt turn ${prevTurn.turnId}`);
+            const lane = this.lane(key);
+            await lane.settleLeftover();
+            if (this.hub.snapshot(key).pendingRequests.length > 0) {
+              await lane.withdrawLeftoverRequests(HOST_RESTARTED);
+            }
+            if (this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
+              this.emitTurnCutNotice(key, prevTurn.turnId);
+            }
+            this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
           }
-        } else {
-          const lane = this.lane(key);
-          await lane.settleLeftover();
-          if (this.hub.snapshot(key).pendingRequests.length > 0) {
-            await lane.withdrawLeftoverRequests(HOST_RESTARTED);
+        } catch (e) {
+          if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+            recordRestoreError('session', key, e, {
+              sessionKey: key,
+              log: (level, msg) => this.log(level, msg),
+              onFailure: (f) => this.recordRestoreFailure(f),
+              formatMessage: (f) => `${f.key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${f.reason}`,
+            });
+            withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
+            if (hasQueued) {
+              const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
+              if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+            }
+            return;
           }
-          if (this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
-            this.emitTurnCutNotice(key, prevTurn.turnId);
+          recordRestoreError('session', key, e, {
+            sessionKey: key,
+            log: (level, msg) => this.log(level, msg),
+            onFailure: (f) => this.recordRestoreFailure(f),
+            formatMessage: (f) => `${f.key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${f.reason}`,
+          });
+          const lane = this.lanes.get(key);
+          if (lane && hasPending) {
+            if (unavail) lane.dropUnconfirmedRequests();
+            else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
           }
-          this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
         }
-      } catch (e) {
-        if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
-          this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
-          withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
-          if (hasQueued) {
-            const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
-            if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
-          }
-          continue;
-        }
-        this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
-        const lane = this.lanes.get(key);
-        if (lane && hasPending) {
-          if (unavail) lane.dropUnconfirmedRequests();
-          else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
-        }
-      }
-      // Always restore queued inputs onto an existing lane (even if `open()` failed transiently):
-      // `restoreQueued()` skips `pump()` while `this.dangling` is still set, preserving RS-2 while
-      // guaranteeing no permanent ghost IDs once the harness recovers (IN-1, RS-6).
-      if (hasQueued && this.lanes.has(key)) await this.restoreQueued(key);
-    }
+        // Always restore queued inputs onto an existing lane (even if `open()` failed transiently):
+        // `restoreQueued()` skips `pump()` while `this.dangling` is still set, preserving RS-2 while
+        // guaranteeing no permanent ghost IDs once the harness recovers (IN-1, RS-6).
+        if (hasQueued && this.lanes.has(key)) await this.restoreQueued(key);
+      },
+      {
+        kind: 'session',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
   }
 
   /**
@@ -7009,18 +7162,38 @@ ${a.summary}` }],
    * Only sessions created in a tab on a machine's executor that ran there (a native id), not archived.
    */
   private reopenPaneSessions(): void {
-    for (const key of this.index.paneKeys()) {
-      if (key.startsWith('run:')) continue;
-      const place = this.placeRecord(key);
-      if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) continue;
-      if (this.nativeIdOf(key, place.instance) === undefined) continue;
-      void this.lane(key)
-        .open()
-        .then(
-          () => this.log('info', `${key}: reopened to follow its agent in a herdr tab`),
-          (e: unknown) => this.log('warn', `${key}: could not reopen its pane session: ${(e as Error).message}`),
+    restoreEach(
+      this.index.paneKeys(),
+      (key) => {
+        if (key.startsWith('run:')) return;
+        const place = this.placeRecord(key);
+        if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) return;
+        if (this.nativeIdOf(key, place.instance) === undefined) return;
+        restoreDetached(
+          'pane_session',
+          key,
+          async () => {
+            const lane = this.lane(key);
+            await lane.open();
+            this.restoreFailures.delete(key);
+            this.log('info', `${key}: reopened to follow its agent in a herdr tab`);
+          },
+          {
+            sessionKey: key,
+            log: (level, msg) => this.log(level, msg),
+            onFailure: (f) => this.recordRestoreFailure(f),
+            formatMessage: (f) => `${f.key}: could not reopen its pane session: ${f.reason}`,
+          },
         );
-    }
+      },
+      {
+        kind: 'pane_session',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
   }
 
   private wasTurnCutOnRestart(sessionKey: string, turnId: string): boolean {
@@ -7063,35 +7236,55 @@ ${a.summary}` }],
       if (ids.length) this.log('info', `${key}: ${ids.length} queued input(s) restored from log`);
     } catch (e) {
       if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+        recordRestoreError('session', key, e, {
+          sessionKey: key,
+          log: (level, msg) => this.log(level, msg),
+          onFailure: (f) => this.recordRestoreFailure(f),
+          formatMessage: (f) => `${f.key}: could not restore queued inputs: ${f.reason}`,
+        });
         const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
         if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
         return;
       }
-      this.log('warn', `${key}: could not restore queued inputs: ${(e as Error).message}`);
+      recordRestoreError('session', key, e, {
+        sessionKey: key,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+        formatMessage: (f) => `${f.key}: could not restore queued inputs: ${f.reason}`,
+      });
     }
   }
 
   /** Config watches are the owner's: created as the local principal. A bad entry is logged, not fatal. */
   private async loadConfigWatches(): Promise<void> {
     const by: Origin = { ...this.localOrigin(this.o.config.local.session), via: 'config', adapter: 'config' };
-    for (const w of this.o.config.watches) {
-      const r = await this.watches.add(by, w);
-      if (r.ok) this.log('info', `watch ${w.id} → ${w.target.sessionKey} (${w.mode})`);
-      else this.log('warn', `config watch ${w.id}: ${r.message}`);
-    }
+    await restoreEachAsync(
+      this.o.config.watches,
+      async (w) => {
+        const r = await this.watches.add(by, w);
+        if (r.ok) this.log('info', `watch ${w.id} → ${w.target.sessionKey} (${w.mode})`);
+        else this.log('warn', `config watch ${w.id}: ${r.message}`);
+      },
+      { kind: 'config_watch', keyOf: (w) => w.id, log: (level, msg) => this.log(level, msg) },
+    );
   }
 
   /** Config schedules, as the owner (`config`); a bad one is logged and skipped. */
   private loadConfigSchedules(): void {
-    for (const d of this.o.config.schedules) {
-      try {
+    restoreEach(
+      this.o.config.schedules,
+      (d) => {
         const wakeStanding: WakeStanding | undefined = (d.action ?? 'turn') === 'turn' ? { kind: 'owner' } : undefined;
         const s = this.schedules.registry.put(d, 'config', undefined, undefined, wakeStanding);
         this.log('info', `schedule ${s.id}: ${s.action}${s.target ? ` → ${s.target.sessionKey}` : ''}, next ${s.nextAt === null ? 'never' : new Date(s.nextAt).toISOString()}`);
-      } catch (e) {
-        this.log('warn', `config schedule ${d.id}: ${(e as Error).message}`);
-      }
-    }
+      },
+      {
+        kind: 'config_schedule',
+        keyOf: (d) => d.id,
+        log: (level, msg) => this.log(level, msg),
+        formatMessage: (f) => `config schedule ${f.key}: ${f.reason}`,
+      },
+    );
   }
 
   /**
@@ -7912,12 +8105,23 @@ ${a.summary}` }],
     const modelChanged = before === undefined || before.model !== after.model || !sameInstance;
     const effortChanged = before === undefined || before.effort !== after.effort;
     const obs = this.index.get(key)?.observe;
+    const isObserved = this.isObservedSession(key);
     const isPaneOrigin = obs?.origin === 'pane';
-    const paneLive = isPaneOrigin && this.lanes.get(key)?.harnessOpen() === true;
-    const handObserved = (obs !== undefined || own?.observed === true) && !isPaneOrigin;
-    // A closed/exited/startup-failed pane tab will launch fresh on the next turn (`--resume`), so it is not frozen by stale tab state.
+    const harnessLive = this.lanes.get(key)?.harnessOpen() === true;
+    const paneLive = isPaneOrigin && harnessLive;
+    const handHeld = !isObserved && obs !== undefined && !isPaneOrigin && harnessLive;
+    const handObserved = isObserved || handHeld;
+    // A closed/exited/startup-failed pane tab (or exited hand-resumed terminal) will launch fresh on the next turn (`--resume`), so it is not frozen by stale tab state.
     const frozen = handObserved || (own?.readOnly === true && !(isPaneOrigin && !paneLive)) || this.takeovers.has(key);
-    const why = frozen ? (handObserved ? 'an observed terminal agent: change it in its terminal' : this.takeovers.has(key) ? "its harness's own terminal UI holds it: change it there" : 'it is read only') : undefined;
+    const why = frozen
+      ? isObserved
+        ? 'an observed terminal agent: change it in its terminal'
+        : handHeld
+          ? 'its conversation is held by a hand-opened terminal: change it there, or close that terminal first'
+          : this.takeovers.has(key)
+            ? "its harness's own terminal UI holds it: change it there"
+            : 'it is read only'
+      : undefined;
     const requestedChange =
       modelChanged ||
       effortChanged ||
@@ -8560,7 +8764,7 @@ ${a.summary}` }],
     } catch {
       placement = undefined;
     }
-    const observed = placement?.observed === true || (row?.observe !== undefined && row.observe.origin !== 'pane');
+    const observed = placement?.observed === true || this.isObservedSession(sessionKey, row);
     const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
     const place = this.placeRecord(sessionKey);
     const parsedPlaced = parsePlacedInstance(info.adapter.id);
@@ -8704,7 +8908,42 @@ ${a.summary}` }],
         return refusal('forbidden', `reading ${key} is not allowed for ${principal ?? 'this caller'}`, { sessionKey: key, reason: 'not_holder' });
       }
       const row = this.index.get(key);
-      const placement = this.placement(key);
+      let placement: Placement | undefined;
+      let snap: ReturnType<Hub['snapshot']>;
+      let snapshotFailure: RestoreFailure | undefined;
+      try {
+        snap = this.hub.snapshot(key);
+      } catch (e) {
+        snapshotFailure = this.restoreFailures.get(key) ?? {
+          kind: 'session',
+          key,
+          sessionKey: key,
+          code: 'corrupt_log',
+          reason: e instanceof Error ? e.message : String(e),
+          at: Date.now(),
+        };
+        this.recordRestoreFailure(snapshotFailure);
+        snap = {
+          sessionKey: key,
+          seq: 0,
+          harness: '',
+          generation: 0,
+          state: 'error',
+          turn: null,
+          partialText: '',
+          queued: [],
+          activeItems: [],
+          plan: null,
+          headline: null,
+          pendingRequests: [],
+          attention: { state: 'idle', reasons: [], since: 0, seq: 0 },
+        };
+      }
+      try {
+        placement = this.placementOf(key, snap.harness, row);
+      } catch {
+        placement = undefined;
+      }
       const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
       const kind = placement?.harness?.kind ?? row?.kind;
       const nativeId = placement?.nativeId ?? row?.observeNative ?? (placement?.harness?.instance ? row?.natives[placement.harness.instance] : undefined) ?? Object.values(row?.natives ?? {})[0];
@@ -8759,8 +8998,8 @@ ${a.summary}` }],
         (k, id) => this.o.harnessRegistry?.get(k)?.resumeCommand?.(id) ?? this.o.resumeCommand?.(k, id),
       );
       const transcriptPath = nativeMeta?.transcriptPath ? shortenHome(nativeMeta.transcriptPath) : undefined;
-      const snap = this.hub.snapshot(key);
-      const curState = placement?.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : snap.state;
+      const restoreFailure = this.activeRestoreFailure(key) ?? snapshotFailure;
+      const curState = restoreFailure ? 'error' : placement?.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : snap.state;
       const resolvedState = resolveSessionState({
         state: curState,
         placement,
@@ -8768,6 +9007,7 @@ ${a.summary}` }],
         attention: snap.attention,
         endedAt: row?.endedAt,
         lastAt: row?.lastAt,
+        ...(restoreFailure ? { restoreFailure } : {}),
       });
 
       const learnedHit = (() => {
@@ -10085,7 +10325,7 @@ ${a.summary}` }],
       if (key.startsWith('run:')) {
         return { code: 'delegate_ineligible', reason: 'task run sessions ("run:*") cannot be granted answer standing' };
       }
-      if (this.isObservedSession(key)) {
+      if (this.hasObservedTerminal(key)) {
         return { code: 'delegate_ineligible', reason: `observed terminal session ${key} cannot be granted answer standing` };
       }
       if (this.isSharedListenSession(key)) {
@@ -11761,8 +12001,8 @@ ${a.summary}` }],
     if (this.isSharedListenSession(target) || this.moduleSessionIsolated.get(target) === true) {
       return failAnswer('delegate_ineligible');
     }
-    if (this.isObservedSession(target)) {
-      // Observed hand-opened terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
+    if (this.hasObservedTerminal(target)) {
+      // Observed / hand-resumed terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
       // stays pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
       return meta.standing === 'answer' ? failAnswer('delegate_ineligible') : 'deferred';
     }
@@ -13101,7 +13341,19 @@ ${a.summary}` }],
 
   /** A session this daemon has run or registered: its log, a lane, or a pinned agent or launch. */
   private isOurSession(key: string): boolean {
-    return this.lanes.has(key) || this.hub.log.head(key) > 0 || this.records.agentOf(key) !== undefined || this.records.launchOf(key) !== undefined;
+    if (
+      this.lanes.has(key) ||
+      this.records.agentOf(key) !== undefined ||
+      this.records.launchOf(key) !== undefined ||
+      this.restoreFailures.has(key)
+    ) {
+      return true;
+    }
+    try {
+      return this.hub.log.head(key) > 0;
+    } catch {
+      return this.index.get(key) !== undefined || this.hub.log.sessions().includes(key);
+    }
   }
 
   /**
@@ -13229,16 +13481,46 @@ ${a.summary}` }],
 
   /** One `SessionInfo` of `sessions()`: from the snapshot, the tables and the index, never a read of the whole log. */
   private sessionInfo(sessionKey: string, ctx: ReturnType<Gateway['childrenContext']> = this.childrenContext()): SessionInfo {
-    const s = this.hub.snapshot(sessionKey);
+    let s: ReturnType<Hub['snapshot']>;
+    let snapshotFailure: RestoreFailure | undefined;
+    try {
+      s = this.hub.snapshot(sessionKey);
+    } catch (e) {
+      snapshotFailure = this.restoreFailures.get(sessionKey) ?? {
+        kind: 'session',
+        key: sessionKey,
+        sessionKey,
+        code: 'corrupt_log',
+        reason: e instanceof Error ? e.message : String(e),
+        at: Date.now(),
+      };
+      this.recordRestoreFailure(snapshotFailure);
+      s = {
+        sessionKey,
+        seq: 0,
+        harness: '',
+        generation: 0,
+        state: 'error',
+        turn: null,
+        partialText: '',
+        queued: [],
+        activeItems: [],
+        plan: null,
+        headline: null,
+        pendingRequests: [],
+        attention: { state: 'idle', reasons: [], since: 0, seq: 0 },
+      };
+    }
     const launch = this.records.launchOf(sessionKey);
     const row = this.index.get(sessionKey);
     const bound = this.observeBound(sessionKey, row);
     const caps = this.capsOf(sessionKey, bound?.observe, s.harness);
     const placement = this.placementOf(sessionKey, s.harness, row);
     const titled = this.titleOf(sessionKey, row);
-    // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
-    const observed = bound?.observe.origin === 'pane' ? undefined : bound;
-    const state = placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
+    const restoreFailure = this.activeRestoreFailure(sessionKey) ?? snapshotFailure;
+    // A pane-hosted session (including one temporarily following a hand-resumed terminal) is not an adopted observed terminal agent.
+    const observed = this.isObservedSession(sessionKey, row) ? bound : undefined;
+    const state = restoreFailure ? 'error' : placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
     const resolvedState = resolveSessionState({
       state,
       placement,
@@ -13246,9 +13528,12 @@ ${a.summary}` }],
       attention: s.attention,
       endedAt: row?.endedAt,
       lastAt: row?.lastAt,
+      ...(restoreFailure ? { restoreFailure } : {}),
     });
     const parent = ctx.subagentParents.get(sessionKey);
     const runningChildren = parent === undefined ? this.runningChildrenCount(sessionKey, placement, s.activeItems, ctx) : 0;
+    const lane = this.lanes.get(sessionKey);
+    const live = lane !== undefined && (restoreFailure === undefined || lane.harnessOpen());
     return {
       sessionKey,
       harness: s.harness,
@@ -13257,7 +13542,7 @@ ${a.summary}` }],
       ...(s.turn ? { turnId: s.turn.turnId } : {}),
       queued: s.queued.length,
       pendingRequests: s.pendingRequests.map((r) => r.requestId),
-      live: this.lanes.has(sessionKey),
+      live,
       ...(launch ? { launch: launchView(launch) } : {}),
       ...(s.attention ? { attention: s.attention } : {}),
       ...this.observedInfo(observed),
@@ -13288,6 +13573,11 @@ ${a.summary}` }],
   private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
     if (!row?.observe) return undefined;
     if (row.observe.origin === 'pane') return { nativeId: row.observeNative ?? '', observe: row.observe };
+    if (this.isHostDrivenSession(sessionKey, row)) {
+      // Driven session temporarily following a hand-resumed terminal: expose its observe declaration only while live.
+      if (this.lanes.get(sessionKey)?.harnessOpen() === true) return { nativeId: row.observeNative ?? '', observe: row.observe };
+      return undefined;
+    }
     if (row.observeNative === undefined || ![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
     return { nativeId: row.observeNative, observe: row.observe };
   }
@@ -13299,13 +13589,43 @@ ${a.summary}` }],
   }
 
   /**
-   * Whether `sessionKey` is a hand-opened observed terminal session (`session.bound.observe` with
-   * `origin !== 'pane'`, or a module-provided agent session) rather than one agents-io hosts itself.
-   * Works before `modules.start()` (when `moduleAgents` is still empty) via the session index.
+   * Whether `sessionKey` is owned and driven by the host (never an `observe:` or module-provided
+   * observed session), proven by durable host-ownership records (`place:<key>`, launch/agent pins,
+   * `session.placed.agent`, or a host-started pane `origin: 'pane'`).
+   */
+  private isHostDrivenSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    if (sessionKey.startsWith('observe:') || this.providedOf(sessionKey) !== undefined) return false;
+    if (this.placeRecord(sessionKey) !== undefined) return true;
+    if (this.records.launchOf(sessionKey) !== undefined) return true;
+    if (this.records.agentOf(sessionKey) !== undefined) return true;
+    if (row?.agent !== undefined) return true;
+    if (row?.observe?.origin === 'pane') return true;
+    return false;
+  }
+
+  /**
+   * Whether `sessionKey` is a hand-opened observed terminal session (owned by a module-provided
+   * observe agent) rather than one agents-io hosts itself. A host-driven session stays host-driven
+   * even when its executor temporarily follows a hand-resumed terminal (`observe` without `origin: 'pane'`).
+   * Works before `modules.start()` (when `moduleAgents` is still empty) via `observe:` prefix and
+   * durable host-ownership records.
    */
   private isObservedSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
-    if (row?.observe !== undefined && row.observe.origin !== 'pane') return true;
-    return this.providedOf(sessionKey) !== undefined;
+    if (this.providedOf(sessionKey) !== undefined) return true;
+    if (row?.observe === undefined || row.observe.origin === 'pane') return false;
+    if (this.isHostDrivenSession(sessionKey, row)) return false;
+    return true;
+  }
+
+  /**
+   * Whether `sessionKey` is currently backed by a hand-opened or hand-resumed terminal (either a
+   * pure observed session or a host-driven session temporarily following an unowned terminal
+   * without `origin: 'pane'`). Used by RQ-6/RQ-8 delegation safety gates so neither pure observed
+   * sessions nor hand-resumed terminals can act as autonomous `standing: 'answer'` delegates or
+   * have their observed screen prompts delegated away from the owner.
+   */
+  private hasObservedTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    return this.isObservedSession(sessionKey, row) || (row?.observe !== undefined && row.observe.origin !== 'pane');
   }
 
   /**
@@ -13372,8 +13692,8 @@ ${a.summary}` }],
     // still has a machine and a hosting kind; only `harness` is left out (it is already optional).
     const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
     const place = instance !== undefined ? this.placeFor(sessionKey, instance, provided) : undefined;
-    // A pane-hosted session (`origin: "pane"`) is agents-io's own: its model fields stay; its pane is the index's.
-    const observed = row?.observe !== undefined && row.observe.origin !== 'pane';
+    // A host-driven session stays non-observed even when temporarily following a hand-resumed terminal.
+    const observed = this.isObservedSession(sessionKey, row);
     // SI-1: the machine, in order. `place` is what the session's own adapter says; after it, what the
     // session's records name, so a session that ran elsewhere is never listed as this machine's
     // because the executors module is down or its machine was un-enrolled. `local` only when nothing
@@ -13404,9 +13724,10 @@ ${a.summary}` }],
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
     // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
-    // a session whose terminal UI `aio tui` holds now runs in a person's terminal.
+    // a session whose terminal UI `aio tui` holds, or whose conversation is currently held by a hand-opened terminal, runs in `'terminal'` while live.
+    const handFollowed = !observed && row?.observe !== undefined && row.observe.origin !== 'pane' && this.lanes.get(sessionKey)?.harnessOpen() === true;
     const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
-    const hosting: Placement['hosting'] = observed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
+    const hosting: Placement['hosting'] = observed || handFollowed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
     // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
     // started is not shown (herdr may have given its id to another tab since).
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
@@ -16559,7 +16880,7 @@ function buildHostedLaunchRecord(args: {
   const { row, placement, place, launchEnvKeys, nativeMeta, pastInfoNotYet, owners, cwdFallback } = args;
   const o = row?.origin;
   const synthesized = !o || o.synthesized === true;
-  const observed = o?.adopted === true || placement?.observed === true || (row?.observe !== undefined && row.observe.origin !== 'pane');
+  const observed = o?.adopted === true || placement?.observed === true || (placement === undefined && row?.observe !== undefined && row.observe.origin !== 'pane' && row.agent === undefined && place === undefined);
   const basis: Record<string, InfoBasis> = {};
   const notYetOrUnknown: InfoBasis = pastInfoNotYet ? 'not_yet' : 'unknown';
 

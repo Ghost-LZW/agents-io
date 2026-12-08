@@ -6,12 +6,14 @@ import {
   WORKSPACE_LIMITS,
   normalizeScopedRecordPath,
   paginateDiffFiles,
+  restoreEach,
   routeKey,
   type BodyOf,
   type CapturedItemDiff,
   type ContextUsage,
   type ObserveDeclaration,
   type ObservePane,
+  type RestoreFailure,
   type SessionCounts,
   type SessionEvent,
   type SessionFileEntry,
@@ -138,6 +140,8 @@ export interface IndexSources {
   home?: string;
   /** A session whose row could not be built (left dirty: tried again at the next open; the others are built). */
   warn?(sessionKey: string, message: string): void;
+  /** Optional structured startup restore failure callback. */
+  onRestoreFailure?(failure: RestoreFailure): void;
 }
 
 const DDL = `CREATE TABLE IF NOT EXISTS session_index (
@@ -622,8 +626,10 @@ type Raw = Record<string, string | number | null>;
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
 const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned', 'model_confirmed'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json'], ['context_json']] as const;
 
-/** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself). */
+/** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself, and never a row with a host-placed configured agent unless keyed `observe:`). */
 const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
+const isObservedRow = (sessionKey: string, observe: ObserveDeclaration | undefined, agent: string | null | undefined): boolean =>
+  sessionKey.startsWith('observe:') || (isObserved(observe) && (agent === null || agent === undefined || agent === ''));
 
 /** Fold output token counts from a durable `usage` payload into `counts.outputTokens`, keeping cumulative snapshots separate from per-turn deltas. */
 function applyOutputTokens(counts: SessionCounts, raw: unknown, prevCum: number): { changed: boolean; nextCum: number } {
@@ -689,6 +695,7 @@ export class SessionIndex {
     | 'firstLineSeq'
     | 'observedKeys'
     | 'paneKeys'
+    | 'drivenCandidateKeys'
     | 'upsertFileChange'
     | 'upsertFileRead'
     | 'addOutside'
@@ -780,7 +787,7 @@ export class SessionIndex {
         'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq), first_line_seq = CASE WHEN session_index.first_line IS NULL THEN MAX(COALESCE(session_index.first_line_seq, 0), excluded.seq) ELSE NULL END',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, first_line_seq, observe_json, model_planned, first_line, agent FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -802,10 +809,13 @@ export class SessionIndex {
       filesOutsideSeq: this.db.prepare('UPDATE session_index SET files_outside_seq = MAX(COALESCE(files_outside_seq, 0), ?1) WHERE session_key = ?2'),
       firstLineSeq: this.db.prepare('UPDATE session_index SET first_line_seq = MAX(COALESCE(first_line_seq, 0), ?1) WHERE session_key = ?2'),
       observedKeys: this.db.prepare(
-        "SELECT session_key FROM session_index WHERE observe_json IS NOT NULL AND COALESCE(json_extract(observe_json, '$.origin'), '') != 'pane'",
+        "SELECT session_key FROM session_index WHERE session_key LIKE 'observe:%' OR (observe_json IS NOT NULL AND COALESCE(json_extract(observe_json, '$.origin'), '') != 'pane' AND agent IS NULL)",
       ),
       paneKeys: this.db.prepare(
         "SELECT session_key FROM session_index WHERE (pane_json IS NOT NULL OR json_extract(observe_json, '$.origin') = 'pane') AND archived_at IS NULL",
+      ),
+      drivenCandidateKeys: this.db.prepare(
+        "SELECT session_key FROM session_index WHERE session_key NOT LIKE 'observe:%' AND (agent IS NOT NULL OR pane_json IS NOT NULL OR observe_json IS NOT NULL)",
       ),
       upsertFileChange: this.db.prepare(
         `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id, outside)
@@ -905,149 +915,187 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; files_outside_seq: number | null; first_line_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; files_outside_seq: number | null; first_line_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null; agent: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
-    for (const [key, head] of heads) {
-      const row = have.get(key);
-      const observedRow = row !== undefined && isObserved(parse<ObserveDeclaration>(row.observe_json));
-      const staleObservedModel = row !== undefined && row.model_planned !== null && observedRow;
-      // Each session in its own savepoint: one that fails is left as it was, marked dirty.
-      this.db.exec('SAVEPOINT session_index_row');
-      try {
-        if (row !== undefined && !fresh) {
-          if (row.dirty || staleObservedModel) this.rebuild(key, staleObservedModel);
-          else {
-            // The listing columns of a row from before them (or one an older daemon moved on): from where they stopped, up to where the row is.
-            const listed = row.listed_seq ?? 0;
-            if (listed < row.seq) for (const e of this.src.read(key, listed)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldListing(e);
-            // Whether it is archived, the same way (`archived_seq`): what an older daemon moved the row past.
-            const archivedTo = row.archived_seq ?? 0;
-            if (archivedTo < row.seq) for (const e of this.src.read(key, archivedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldArchive(e, true);
-            // Latest reply route (`route_seq`): for older tables before `last_route` existed.
-            const routeTo = row.route_seq ?? 0;
-            if (routeTo < row.seq) for (const e of this.src.read(key, routeTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldRoute(e, true);
-            // Session info (`info_seq`): counts and `session.started` for older tables.
-            const infoTo = row.info_seq ?? 0;
-            if (infoTo < row.seq) {
-              for (const e of this.src.read(key, infoTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldInfo(e, true);
-            }
-            // Ended state (`ended_seq`): `notice { code: 'session_ended' }` / `session.bound` for older tables.
-            const endedTo = row.ended_seq ?? 0;
-            if (endedTo < row.seq) {
-              for (const e of this.src.read(key, endedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldEnded(e, true);
-            }
-            // Context fullness (`context_seq`): latest `usage.context` for older tables.
-            const contextTo = row.context_seq ?? 0;
-            if (contextTo < row.seq) {
-              for (const e of this.src.read(key, contextTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldContext(e, true);
-            }
-            // Extended counters (`counts_ext_seq`): `compactions` and `outputTokens` backfilled without double-counting the original five counters.
-            const countsExtTo = row.counts_ext_seq ?? 0;
-            if (countsExtTo < row.seq) {
-              for (const e of this.src.read(key, countsExtTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldCountsExt(e, true);
-            }
-            // File activity (`files_seq`, `files_outside_seq`): replay with historical cwd so upgrades
-            // across cwd changes and from pre-outside-path databases match live folding (SI-4, PL-6).
-            const filesTo = row.files_seq ?? 0;
-            const filesOutsideTo = row.files_outside_seq ?? 0;
-            if (filesOutsideTo < row.seq) {
-              const retained = this.src.read(key, 0).filter((e) => e.seq <= row.seq && e.durability !== 'ephemeral');
-              const trimmed = row.seq > 0 && (retained.length === 0 || retained[0]!.seq > 1);
-              if (!trimmed) {
-                this.q.dropFiles.run(key);
-                this.q.dropOutside.run(key);
-                this.update(key, { files_turn_json: null, files_truncated: 0 });
-                let histCwd: string | undefined = this.src.tables(key).cwd;
-                for (const e of retained) {
-                  const nextCwd = cwdOfEvent(e);
-                  if (nextCwd !== undefined) histCwd = nextCwd;
-                  this.foldFiles(e, true, histCwd);
-                }
-              } else {
-                this.q.markLegacyOutsideFiles.run(key);
-                const legacyHashes = new Set((this.q.listOutsideHashes.all(key) as Array<{ path_hash: string }>).map((r) => r.path_hash));
-                const recoveredHashes = new Set<string>();
-                const recoveryTurnAccs = new Map<string, TurnFileAcc>();
-                const curRow = this.raw(key);
-                let histCwd: string | undefined =
-                  (typeof curRow?.cwd === 'string' && curRow.cwd ? curRow.cwd : undefined) ?? this.src.tables(key).cwd;
-                for (const e of retained) {
-                  const nextCwd = cwdOfEvent(e);
-                  if (nextCwd !== undefined) histCwd = nextCwd;
-                  if (e.seq <= filesTo) {
-                    if (legacyHashes.size > 0 && e.seq > filesOutsideTo) {
-                      this.foldFiles(e, false, histCwd, legacyHashes, recoveredHashes, recoveryTurnAccs);
-                    }
-                  } else {
+    restoreEach(
+      heads,
+      ([key, head]) => {
+        const row = have.get(key);
+        const observedRow = row !== undefined && isObservedRow(key, parse<ObserveDeclaration>(row.observe_json), row.agent);
+        const staleObservedModel = row !== undefined && row.model_planned !== null && observedRow;
+        // Each session in its own savepoint: one that fails is left as it was, marked dirty.
+        this.db.exec('SAVEPOINT session_index_row');
+        try {
+          if (row !== undefined && !fresh) {
+            if (row.dirty || staleObservedModel) this.rebuild(key, staleObservedModel);
+            else {
+              // The listing columns of a row from before them (or one an older daemon moved on): from where they stopped, up to where the row is.
+              const listed = row.listed_seq ?? 0;
+              if (listed < row.seq) for (const e of this.src.read(key, listed)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldListing(e);
+              // Whether it is archived, the same way (`archived_seq`): what an older daemon moved the row past.
+              const archivedTo = row.archived_seq ?? 0;
+              if (archivedTo < row.seq) for (const e of this.src.read(key, archivedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldArchive(e, true);
+              // Latest reply route (`route_seq`): for older tables before `last_route` existed.
+              const routeTo = row.route_seq ?? 0;
+              if (routeTo < row.seq) for (const e of this.src.read(key, routeTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldRoute(e, true);
+              // Session info (`info_seq`): counts and `session.started` for older tables.
+              const infoTo = row.info_seq ?? 0;
+              if (infoTo < row.seq) {
+                for (const e of this.src.read(key, infoTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldInfo(e, true);
+              }
+              // Ended state (`ended_seq`): `notice { code: 'session_ended' }` / `session.bound` for older tables.
+              const endedTo = row.ended_seq ?? 0;
+              if (endedTo < row.seq) {
+                for (const e of this.src.read(key, endedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldEnded(e, true);
+              }
+              // Context fullness (`context_seq`): latest `usage.context` for older tables.
+              const contextTo = row.context_seq ?? 0;
+              if (contextTo < row.seq) {
+                for (const e of this.src.read(key, contextTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldContext(e, true);
+              }
+              // Extended counters (`counts_ext_seq`): `compactions` and `outputTokens` backfilled without double-counting the original five counters.
+              const countsExtTo = row.counts_ext_seq ?? 0;
+              if (countsExtTo < row.seq) {
+                for (const e of this.src.read(key, countsExtTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldCountsExt(e, true);
+              }
+              // File activity (`files_seq`, `files_outside_seq`): replay with historical cwd so upgrades
+              // across cwd changes and from pre-outside-path databases match live folding (SI-4, PL-6).
+              const filesTo = row.files_seq ?? 0;
+              const filesOutsideTo = row.files_outside_seq ?? 0;
+              if (filesOutsideTo < row.seq) {
+                const retained = this.src.read(key, 0).filter((e) => e.seq <= row.seq && e.durability !== 'ephemeral');
+                const trimmed = row.seq > 0 && (retained.length === 0 || retained[0]!.seq > 1);
+                if (!trimmed) {
+                  this.q.dropFiles.run(key);
+                  this.q.dropOutside.run(key);
+                  this.update(key, { files_turn_json: null, files_truncated: 0 });
+                  let histCwd: string | undefined = this.src.tables(key).cwd;
+                  for (const e of retained) {
+                    const nextCwd = cwdOfEvent(e);
+                    if (nextCwd !== undefined) histCwd = nextCwd;
                     this.foldFiles(e, true, histCwd);
                   }
+                } else {
+                  this.q.markLegacyOutsideFiles.run(key);
+                  const legacyHashes = new Set((this.q.listOutsideHashes.all(key) as Array<{ path_hash: string }>).map((r) => r.path_hash));
+                  const recoveredHashes = new Set<string>();
+                  const recoveryTurnAccs = new Map<string, TurnFileAcc>();
+                  const curRow = this.raw(key);
+                  let histCwd: string | undefined =
+                    (typeof curRow?.cwd === 'string' && curRow.cwd ? curRow.cwd : undefined) ?? this.src.tables(key).cwd;
+                  for (const e of retained) {
+                    const nextCwd = cwdOfEvent(e);
+                    if (nextCwd !== undefined) histCwd = nextCwd;
+                    if (e.seq <= filesTo) {
+                      if (legacyHashes.size > 0 && e.seq > filesOutsideTo) {
+                        this.foldFiles(e, false, histCwd, legacyHashes, recoveredHashes, recoveryTurnAccs);
+                      }
+                    } else {
+                      this.foldFiles(e, true, histCwd);
+                    }
+                  }
+                  for (const h of recoveredHashes) this.q.delOutsideHash.run(key, h);
                 }
-                for (const h of recoveredHashes) this.q.delOutsideHash.run(key, h);
-              }
-              this.q.filesSeq.run(row.seq, key);
-              this.q.filesOutsideSeq.run(row.seq, key);
-            } else if (filesTo < row.seq) {
-              let histCwd: string | undefined = this.src.tables(key).cwd;
-              for (const e of this.src.read(key, 0)) {
-                if (e.seq > row.seq) break;
-                if (e.durability === 'ephemeral') continue;
-                const nextCwd = cwdOfEvent(e);
-                if (nextCwd !== undefined) histCwd = nextCwd;
-                if (e.seq > filesTo) this.foldFiles(e, true, histCwd);
-              }
-              this.q.filesOutsideSeq.run(row.seq, key);
-            }
-            // Backfill `first_line` for observed rows folded before `user_message` items populated it,
-            // bounded by `first_line_seq` and run before tail catch-up so `(row.seq, head]` is never read twice.
-            const firstLineTo = row.first_line_seq ?? 0;
-            if (observedRow && row.first_line == null && firstLineTo < row.seq) {
-              let foundLine: string | undefined;
-              for (const e of this.src.read(key, firstLineTo)) {
-                if (e.seq > row.seq) break;
-                if (e.durability === 'ephemeral') continue;
-                const line = promptFirstLine(e);
-                if (line !== undefined) {
-                  foundLine = line;
-                  this.update(key, { first_line: line, first_line_seq: null });
-                  break;
+                this.q.filesSeq.run(row.seq, key);
+                this.q.filesOutsideSeq.run(row.seq, key);
+              } else if (filesTo < row.seq) {
+                let histCwd: string | undefined = this.src.tables(key).cwd;
+                for (const e of this.src.read(key, 0)) {
+                  if (e.seq > row.seq) break;
+                  if (e.durability === 'ephemeral') continue;
+                  const nextCwd = cwdOfEvent(e);
+                  if (nextCwd !== undefined) histCwd = nextCwd;
+                  if (e.seq > filesTo) this.foldFiles(e, true, histCwd);
                 }
+                this.q.filesOutsideSeq.run(row.seq, key);
               }
-              if (foundLine === undefined) this.q.firstLineSeq.run(row.seq, key);
+              // Backfill `first_line` for observed rows folded before `user_message` items populated it,
+              // bounded by `first_line_seq` and run before tail catch-up so `(row.seq, head]` is never read twice.
+              const firstLineTo = row.first_line_seq ?? 0;
+              if (observedRow && row.first_line == null && firstLineTo < row.seq) {
+                let foundLine: string | undefined;
+                for (const e of this.src.read(key, firstLineTo)) {
+                  if (e.seq > row.seq) break;
+                  if (e.durability === 'ephemeral') continue;
+                  const line = promptFirstLine(e);
+                  if (line !== undefined) {
+                    foundLine = line;
+                    this.update(key, { first_line: line, first_line_seq: null });
+                    break;
+                  }
+                }
+                if (foundLine === undefined) this.q.firstLineSeq.run(row.seq, key);
+              }
+              if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             }
-            if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
-          }
-        } else this.buildRow(key);
-        this.db.exec('RELEASE session_index_row');
-      } catch (e) {
-        this.db.exec('ROLLBACK TO session_index_row');
-        this.db.exec('RELEASE session_index_row');
-        this.q.dirty.run(key);
-        this.src.warn?.(key, (e as Error).message);
-      }
-    }
+          } else this.buildRow(key);
+          this.db.exec('RELEASE session_index_row');
+        } catch (e) {
+          this.db.exec('ROLLBACK TO session_index_row');
+          this.db.exec('RELEASE session_index_row');
+          this.q.dirty.run(key);
+          throw e;
+        }
+      },
+      {
+        kind: 'session_index',
+        keyOf: ([key]) => key,
+        sessionKeyOf: ([key]) => key,
+        onFailure: (f) => {
+          this.src.warn?.(f.key, f.reason);
+          this.src.onRestoreFailure?.(f);
+        },
+      },
+    );
     // Sessions whose log was trimmed away completely (`!heads.has(key)`): still heal stale observed
     // planned models and mark legacy `~/…` / `/…` `session_files` rows as `outside = 1`.
     if (!fresh) {
-      for (const [key, row] of have) {
-        if (heads.has(key)) continue;
-        if ((row.files_outside_seq ?? 0) < row.seq || row.files_outside_seq == null) {
-          this.q.markLegacyOutsideFiles.run(key);
-          this.q.filesOutsideSeq.run(row.seq, key);
-        }
-        if (row.model_planned === null || !isObserved(parse<ObserveDeclaration>(row.observe_json))) continue;
-        const old = this.raw(key);
-        if (!old) continue;
-        const sets: Record<string, string | number | null> = { model_planned: null };
-        if (old.model_id === old.model_planned) {
-          sets.model_id = null;
-          sets.model_harness = null;
-        }
-        this.update(key, sets);
-      }
+      restoreEach(
+        have,
+        ([key, row]) => {
+          if (heads.has(key)) return;
+          if ((row.files_outside_seq ?? 0) < row.seq || row.files_outside_seq == null) {
+            this.q.markLegacyOutsideFiles.run(key);
+            this.q.filesOutsideSeq.run(row.seq, key);
+          }
+          if (row.model_planned === null || !isObservedRow(key, parse<ObserveDeclaration>(row.observe_json), row.agent)) return;
+          const old = this.raw(key);
+          if (!old) return;
+          const sets: Record<string, string | number | null> = { model_planned: null };
+          if (old.model_id === old.model_planned) {
+            sets.model_id = null;
+            sets.model_harness = null;
+          }
+          this.update(key, sets);
+        },
+        {
+          kind: 'session_index',
+          keyOf: ([key]) => key,
+          sessionKeyOf: ([key]) => key,
+          onFailure: (f) => {
+            this.src.warn?.(f.key, f.reason);
+            this.src.onRestoreFailure?.(f);
+          },
+        },
+      );
     }
     // A session the tables know without a log (prepared, never opened): its row, not placed yet.
-    for (const key of this.src.tableSessions()) if (!heads.has(key) && !have.has(key)) this.fill(key, false);
+    restoreEach(
+      this.src.tableSessions().filter((key) => !heads.has(key) && !have.has(key)),
+      (key) => {
+        this.fill(key, false);
+      },
+      {
+        kind: 'session_index',
+        keyOf: (key) => key,
+        sessionKeyOf: (key) => key,
+        onFailure: (f) => {
+          this.src.warn?.(f.key, f.reason);
+          this.src.onRestoreFailure?.(f);
+        },
+      },
+    );
   }
 
   /**
@@ -1241,7 +1289,7 @@ export class SessionIndex {
           sets.pane_json = b.observe.pane ? JSON.stringify(b.observe.pane) : null;
           const cwd = (b.observe as { cwd?: unknown }).cwd;
           if (typeof cwd === 'string' && cwd) sets.cwd = cwd;
-          if (isObserved(b.observe) && row?.model_planned !== null && row?.model_planned !== undefined) {
+          if (isObservedRow(key, b.observe, typeof row?.agent === 'string' ? row.agent : null) && row?.model_planned !== null && row?.model_planned !== undefined) {
             sets.model_planned = null;
             if (row.model_id === row.model_planned) {
               sets.model_id = null;
@@ -1281,7 +1329,7 @@ export class SessionIndex {
         // An observed (hand-opened) session runs whatever its person chose: a plan means nothing.
         if (!b.run?.model) break;
         const r = this.raw(key);
-        if (isObserved(parse<ObserveDeclaration>(r?.observe_json))) break;
+        if (isObservedRow(key, parse<ObserveDeclaration>(r?.observe_json), typeof r?.agent === 'string' ? r.agent : null)) break;
         const planned = b.run.model;
         if (r?.model_harness !== e.harness || r?.model_planned !== planned) {
           const keepConfirmed = r?.model_harness === e.harness && r?.model_confirmed === planned ? planned : null;
@@ -1904,6 +1952,11 @@ export class SessionIndex {
   /** Non-archived session keys that ran in a pane (`pane_json` or `observe.origin === 'pane'`). */
   paneKeys(): string[] {
     return (this.q.paneKeys.all() as { session_key: string }[]).map((r) => r.session_key);
+  }
+
+  /** Non-`observe:` session keys that have a recorded agent, pane, or observe row (candidates for startup pin repair). */
+  drivenCandidateKeys(): string[] {
+    return (this.q.drivenCandidateKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
   get(key: string): IndexRow | undefined {

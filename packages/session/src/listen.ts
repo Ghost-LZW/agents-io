@@ -5,11 +5,14 @@ import {
   LISTEN_KINDS,
   LISTEN_LIMITS,
   cleanOneLine,
+  restoreEach,
   type ListenChannel,
   type ListenConsent,
   type ListenExpect,
   type ListenItem,
   type ListenKind,
+  type RestoreFailure,
+  type RestoreLog,
   type ListenNextResult,
   type ListenState,
   type ListenTimer,
@@ -119,6 +122,8 @@ export interface ListenManagerOptions {
   db?: DatabaseSync;
   now?: () => number;
   limits?: Partial<ListenLimits>;
+  log?: RestoreLog;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   /**
    * Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`)
    * eligible for direct self-wake timer delivery without an active push listener. Hand-opened
@@ -678,9 +683,19 @@ export class ListenManager {
   retryDeferred(): void {
     if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem)) return;
     const counts = this.pendingCounts();
-    for (const target of Object.keys(counts)) {
-      if (this.selectNextDelivery(target)) this.triggerDelivery(target);
-    }
+    restoreEach(
+      Object.keys(counts),
+      (target) => {
+        if (this.selectNextDelivery(target)) this.triggerDelivery(target);
+      },
+      {
+        kind: 'listen_target',
+        keyOf: (t) => t,
+        sessionKeyOf: (t) => t,
+        ...(this.o.log ? { log: this.o.log } : this.o.onError ? { log: (_l, m) => this.o.onError?.(new Error(m), 'retryDeferred') } : {}),
+        ...(this.o.onRestoreFailure ? { onFailure: this.o.onRestoreFailure } : {}),
+      },
+    );
   }
 
   private pruneRates(): void {
@@ -915,12 +930,22 @@ export class ListenManager {
     const now = this.now();
     const rows = this.q.lExpired!.all(now) as RawListener[];
     const ended: Listener[] = [];
-    for (const r of rows) {
-      this.q.lSetState!.run('expired', now, r.id);
-      const u: Listener = { ...toListener(r), state: 'expired', stoppedAt: now };
-      ended.push(u);
-      this.notifyEnded(u);
-    }
+    restoreEach(
+      rows,
+      (r) => {
+        this.q.lSetState!.run('expired', now, r.id);
+        const u: Listener = { ...toListener(r), state: 'expired', stoppedAt: now };
+        ended.push(u);
+        this.notifyEnded(u);
+      },
+      {
+        kind: 'listener',
+        keyOf: (r) => r.id,
+        sessionKeyOf: (r) => r.target,
+        ...(this.o.log ? { log: this.o.log } : this.o.onError ? { log: (_l, m) => this.o.onError?.(new Error(m), 'sweepExpired') } : {}),
+        ...(this.o.onRestoreFailure ? { onFailure: this.o.onRestoreFailure } : {}),
+      },
+    );
     return ended;
   }
 
@@ -1973,67 +1998,87 @@ export class ListenManager {
     const fired: ListenItem[] = [];
     const targets = new Set<string>();
 
-    for (const r of due) {
-      const isSelf = r.made_by === `session:${r.target}`;
-      if (isSelf && this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(r.target).count >= this.limits.maxConsecutiveSelfWakes) {
-        this.tripSelfWakeLimit(r.target, r.id);
-        continue;
-      }
-      const itemId = mintId('li');
-      let created = false;
-      this.tx(() => {
-        const res = this.q.tFire!.run(now, r.id);
-        if (Number(res.changes) === 0) return;
-        let count = this.pendingCount(r.target);
-        while (count >= this.limits.pendingCap) {
-          const oldest = this.q.iOldestNotice!.get(r.target) as { id: string } | undefined;
-          if (!oldest) break;
-          this.q.iDrop!.run(oldest.id);
-          count--;
+    restoreEach(
+      due,
+      (r) => {
+        const isSelf = r.made_by === `session:${r.target}`;
+        if (isSelf && this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(r.target).count >= this.limits.maxConsecutiveSelfWakes) {
+          this.tripSelfWakeLimit(r.target, r.id);
+          return;
         }
-        this.q.iInsert!.run(
-          itemId,
-          r.target,
-          'timer',
-          'none',
-          `timer:${r.id}`,
-          r.note,
-          null,
-          null,
-          'timer',
-          null,
-          r.id,
-          `timer:${r.id}`,
-          0,
-          now,
-          'pending',
-          null,
-        );
-        created = true;
-      });
-      if (created) {
-        const item = toItem(this.q.iById!.get(itemId) as RawItem);
-        const timer = this.getTimer(r.id);
-        fired.push(item);
-        if (timer) {
-          try {
-            this.o.onTimerFired?.(item, timer);
-          } catch (err) {
-            this.o.onError?.(err, `timerFired:${r.id}`);
+        const itemId = mintId('li');
+        let created = false;
+        this.tx(() => {
+          const res = this.q.tFire!.run(now, r.id);
+          if (Number(res.changes) === 0) return;
+          let count = this.pendingCount(r.target);
+          while (count >= this.limits.pendingCap) {
+            const oldest = this.q.iOldestNotice!.get(r.target) as { id: string } | undefined;
+            if (!oldest) break;
+            this.q.iDrop!.run(oldest.id);
+            count--;
           }
-          const afterHook = this.getTimer(r.id);
-          if (afterHook && afterHook.deliveryError === undefined && !this.willDeliverTimerInPhase2(r.target)) {
-            this.emitTimerFiredOnce(afterHook, afterHook.firedAt ?? now);
+          this.q.iInsert!.run(
+            itemId,
+            r.target,
+            'timer',
+            'none',
+            `timer:${r.id}`,
+            r.note,
+            null,
+            null,
+            'timer',
+            null,
+            r.id,
+            `timer:${r.id}`,
+            0,
+            now,
+            'pending',
+            null,
+          );
+          created = true;
+        });
+        if (created) {
+          const item = toItem(this.q.iById!.get(itemId) as RawItem);
+          const timer = this.getTimer(r.id);
+          fired.push(item);
+          if (timer) {
+            try {
+              this.o.onTimerFired?.(item, timer);
+            } catch (err) {
+              this.o.onError?.(err, `timerFired:${r.id}`);
+            }
+            const afterHook = this.getTimer(r.id);
+            if (afterHook && afterHook.deliveryError === undefined && !this.willDeliverTimerInPhase2(r.target)) {
+              this.emitTimerFiredOnce(afterHook, afterHook.firedAt ?? now);
+            }
           }
+          targets.add(r.target);
         }
-        targets.add(r.target);
-      }
-    }
+      },
+      {
+        kind: 'timer',
+        keyOf: (r) => r.id,
+        sessionKeyOf: (r) => r.target,
+        ...(this.o.log ? { log: this.o.log } : this.o.onError ? { log: (_l, m) => this.o.onError?.(new Error(m), 'fireDueTimers') } : {}),
+        ...(this.o.onRestoreFailure ? { onFailure: this.o.onRestoreFailure } : {}),
+      },
+    );
 
-    for (const target of targets) {
-      if (this.selectNextDelivery(target)) this.triggerDelivery(target);
-      this.wakePullers(target);
-    }
+    restoreEach(
+      targets,
+      (target) => {
+        if (this.selectNextDelivery(target)) this.triggerDelivery(target);
+        this.wakePullers(target);
+      },
+      {
+        kind: 'listen_target',
+        keyOf: (t) => t,
+        sessionKeyOf: (t) => t,
+        ...(this.o.log ? { log: this.o.log } : this.o.onError ? { log: (_l, m) => this.o.onError?.(new Error(m), 'fireDueTimers') } : {}),
+        ...(this.o.onRestoreFailure ? { onFailure: this.o.onRestoreFailure } : {}),
+      },
+    );
 
     if (this.started) this.scheduleNextTimer();
     return fired;

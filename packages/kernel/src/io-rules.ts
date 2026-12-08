@@ -6,6 +6,8 @@ import {
   classifyRequestRisk,
   parseRuleDuration,
   redactLine,
+  restoreEach,
+  restoreEachAsync,
   riskRank,
   type AgentResolver,
   type AppointedDecision,
@@ -2225,45 +2227,63 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ? 'Host handover in progress; escalated to human.'
         : 'Host restarted while appointed agent review was pending.';
 
-    for (const grant of [...this.activeGrants.values()]) {
-      if (grant.settled) continue;
-      seen.add(`${grant.askingSessionKey}\0${grant.requestId}`);
-      await this.passOnGrant(grant, {
-        reason,
-        note,
-        dispatchState: 'cancelled',
-        dispatchError: reason,
-      });
-      escalated.push(grant.requestId);
-    }
+    await restoreEachAsync(
+      [...this.activeGrants.values()],
+      async (grant) => {
+        if (grant.settled) return;
+        seen.add(`${grant.askingSessionKey}\0${grant.requestId}`);
+        await this.passOnGrant(grant, {
+          reason,
+          note,
+          dispatchState: 'cancelled',
+          dispatchError: reason,
+        });
+        escalated.push(grant.requestId);
+      },
+      {
+        kind: 'request',
+        keyOf: (g) => `${g.askingSessionKey}:${g.requestId}`,
+        sessionKeyOf: (g) => g.askingSessionKey,
+        log: (l, m) => this.d.log?.(l, m),
+      },
+    );
 
     // Also handle any live lane `pending_agent` requests without an in-memory grant (e.g. post-restart hydration).
-    for (const { sessionKey, req } of this.d.listPendingAgentRequests?.() ?? []) {
-      const k = `${sessionKey}\0${req.requestId}`;
-      if (seen.has(k) || req.resolver.kind !== 'agent') continue;
-      // RS-7: on restart recovery, unconfirmed hydrated requests on adopting harnesses MUST wait for
-      // harness confirmation (`Lane.onEvent` escalates them to human once confirmed).
-      if (reason === 'host_restarted' && req.confirmed === false) continue;
-      seen.add(k);
-      const now = this.now();
-      const passUp: RequestPassUp = {
-        by: req.resolver.sessionKey,
-        at: now,
-        reason,
-        note,
-      };
-      this.d.requestWait.clearPendingAgentGrant(sessionKey, req.turnKey, req.requestId, { reason, note });
-      const human = await this.resolveHumanFallback(sessionKey, req.body, req.turnId, req.resolver.escalate);
-      const reopened = await this.d.reopenRequest?.(sessionKey, req.requestId, human, {
-        passUp,
-        waitingSince: now,
-        notice: {
-          code: 'request_appointed_escalated',
-          message: `Escalated request "${req.body.title}" from ${passUp.by} (${passUp.reason}): ${note}`,
-        },
-      });
-      if (reopened) escalated.push(req.requestId);
-    }
+    await restoreEachAsync(
+      this.d.listPendingAgentRequests?.() ?? [],
+      async ({ sessionKey, req }) => {
+        const k = `${sessionKey}\0${req.requestId}`;
+        if (seen.has(k) || req.resolver.kind !== 'agent') return;
+        // RS-7: on restart recovery, unconfirmed hydrated requests on adopting harnesses MUST wait for
+        // harness confirmation (`Lane.onEvent` escalates them to human once confirmed).
+        if (reason === 'host_restarted' && req.confirmed === false) return;
+        seen.add(k);
+        const now = this.now();
+        const passUp: RequestPassUp = {
+          by: req.resolver.sessionKey,
+          at: now,
+          reason,
+          note,
+        };
+        this.d.requestWait.clearPendingAgentGrant(sessionKey, req.turnKey, req.requestId, { reason, note });
+        const human = await this.resolveHumanFallback(sessionKey, req.body, req.turnId, req.resolver.escalate);
+        const reopened = await this.d.reopenRequest?.(sessionKey, req.requestId, human, {
+          passUp,
+          waitingSince: now,
+          notice: {
+            code: 'request_appointed_escalated',
+            message: `Escalated request "${req.body.title}" from ${passUp.by} (${passUp.reason}): ${note}`,
+          },
+        });
+        if (reopened) escalated.push(req.requestId);
+      },
+      {
+        kind: 'request',
+        keyOf: (x) => `${x.sessionKey}:${x.req.requestId}`,
+        sessionKeyOf: (x) => x.sessionKey,
+        log: (l, m) => this.d.log?.(l, m),
+      },
+    );
     return escalated;
   }
 
@@ -2275,18 +2295,27 @@ export class IoRuleEngine implements RequestScheduleDriver {
   cleanupAfterRestart(): number {
     const stale = this.d.requestWait.listPendingAgent();
     let count = 0;
-    for (const rec of stale) {
-      if (rec.reviewTokenHash || rec.grantScopeJson || rec.agentDeadlineAt !== undefined) {
-        this.d.requestWait.clearPendingAgentGrant(rec.sessionKey, rec.turnKey, rec.requestId);
-        count++;
-      }
-      if (rec.dispatchId) {
-        this.d.dispatches?.settleById(rec.dispatchId, 'cancelled', {
-          status: 'interrupted',
-          error: 'host_restarted',
-        });
-      }
-    }
+    restoreEach(
+      stale,
+      (rec) => {
+        if (rec.reviewTokenHash || rec.grantScopeJson || rec.agentDeadlineAt !== undefined) {
+          this.d.requestWait.clearPendingAgentGrant(rec.sessionKey, rec.turnKey, rec.requestId);
+          count++;
+        }
+        if (rec.dispatchId) {
+          this.d.dispatches?.settleById(rec.dispatchId, 'cancelled', {
+            status: 'interrupted',
+            error: 'host_restarted',
+          });
+        }
+      },
+      {
+        kind: 'request',
+        keyOf: (rec) => `${rec.sessionKey}:${rec.requestId}`,
+        sessionKeyOf: (rec) => rec.sessionKey,
+        log: (l, m) => this.d.log?.(l, m),
+      },
+    );
     return count;
   }
 

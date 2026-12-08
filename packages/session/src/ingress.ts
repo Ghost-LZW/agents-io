@@ -3,6 +3,7 @@ import {
   InboundEnvelope,
   errors,
   parseInputSource,
+  restoreEach,
   routeKey,
   type Command,
   type ContentBlock,
@@ -16,6 +17,7 @@ import {
   type HistoryScope,
   type Origin,
   type ReplyRoute,
+  type RestoreFailure,
   type Tier,
   type SessionLaunch,
   type SessionScope,
@@ -154,6 +156,10 @@ export interface IngressOptions {
   onWatchError?: (err: unknown) => void;
   /** A `host` rule matched but there is no `hostQueue`. */
   onHostUnavailable?: (args: { inputId: string; bindingId: string }) => void;
+  /** Logger for per-row restore failures (e.g. corrupt deferred inbound rows). */
+  log?: (level: 'info' | 'warn' | 'error', msg: string) => void;
+  /** Callback for per-row restore failures during startup recovery. */
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   /**
    * Capabilities of the adapter that renders replies to a route, and the tier it renders
    * at (default `caps.defaultTier`). When given, inputs with a reply route carry a
@@ -528,31 +534,40 @@ export class Ingress {
     const out = { dropped: 0, queued: 0 };
     const queue = this.o.hostQueue;
     if (!queue) return out;
-    for (const d of queue.deferred()) {
-      if (ids && !ids.includes(d.id)) continue;
-      const { to, envelope, input } = d.item;
-      const own = this.deliverers(envelope).includes(to);
-      if (own) queue.discard(d.id);
-      else queue.release(d.id);
-      out[own ? 'dropped' : 'queued']++;
-      const e = this.router.explain(input.inputId);
-      // Still this input's routing (a later revision under the same input id replaces it).
-      if (e?.deferred?.backends.includes(to)) {
-        const left = e.deferred.backends.filter((b) => b !== to);
-        if (left.length) e.deferred = { backends: left };
-        else delete e.deferred;
-        if (own) {
-          e.echoOf = { backends: [...new Set([...(e.echoOf?.backends ?? []), to])], late: true };
-          for (const m of e.matched) {
-            if (m.to === to && m.on === 'host' && !m.rejected) m.rejected = { code: 'own_echo', message: `the message is one backend ${JSON.stringify(to)} delivered itself, on record only after it was routed: its echo is not queued for it` };
+    restoreEach(
+      queue.deferred(),
+      (d) => {
+        if (ids && !ids.includes(d.id)) return;
+        const { to, envelope, input } = d.item;
+        const own = this.deliverers(envelope).includes(to);
+        if (own) queue.discard(d.id);
+        else queue.release(d.id);
+        out[own ? 'dropped' : 'queued']++;
+        const e = this.router.explain(input.inputId);
+        // Still this input's routing (a later revision under the same input id replaces it).
+        if (e?.deferred?.backends.includes(to)) {
+          const left = e.deferred.backends.filter((b) => b !== to);
+          if (left.length) e.deferred = { backends: left };
+          else delete e.deferred;
+          if (own) {
+            e.echoOf = { backends: [...new Set([...(e.echoOf?.backends ?? []), to])], late: true };
+            for (const m of e.matched) {
+              if (m.to === to && m.on === 'host' && !m.rejected) m.rejected = { code: 'own_echo', message: `the message is one backend ${JSON.stringify(to)} delivered itself, on record only after it was routed: its echo is not queued for it` };
+            }
+            // Rules skipped decided nothing: with no other match the input went nowhere.
+            if (!e.dropped && e.matched.every((m) => m.rejected)) e.dropped = 'no_match';
           }
-          // Rules skipped decided nothing: with no other match the input went nowhere.
-          if (!e.dropped && e.matched.every((m) => m.rejected)) e.dropped = 'no_match';
+          this.router.record(e);
         }
-        this.router.record(e);
-      }
-      this.o.onEchoSettled?.({ inputId: input.inputId, channel: envelope.channel, messageId: envelope.id, to, outcome: own ? 'own_echo' : 'queued' });
-    }
+        this.o.onEchoSettled?.({ inputId: input.inputId, channel: envelope.channel, messageId: envelope.id, to, outcome: own ? 'own_echo' : 'queued' });
+      },
+      {
+        kind: 'deferred_inbound',
+        keyOf: (d) => `deferred:${d.id}`,
+        ...(this.o.log ? { log: this.o.log } : {}),
+        ...(this.o.onRestoreFailure ? { onFailure: this.o.onRestoreFailure } : {}),
+      },
+    );
     return out;
   }
 

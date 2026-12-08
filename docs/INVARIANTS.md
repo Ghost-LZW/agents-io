@@ -1027,9 +1027,17 @@
 - **状态**：有测试。
 - **注意**：嵌入方自己传入的 `SqliteSessionLog` 若开在 `:memory:` 上，网关认不出，不告警。
 
----
+### RS-10 启动不因单条会话或存储记录而致命，且驱动会话被手动终端续接后仍属宿主
 
-## 11. 通道、配置与给模型的工具（CF）
+- **承诺**：
+  1. **单条存储记录永不致启动致命**：`Gateway.start()`、`new Gateway()` 及模块 `start()` 上所有遍历持久状态（会话、窗格重连、观察会话重跟、运行中 turn 接管、`run:` 结算、待答请求、等待/watch/定时/调度、outbox 在途投递、延迟入站队列、索引与话题恢复）的循环都经共享助手 `restoreEach` / `restoreEachAsync` / `restoreOne` / `restoreDetached`（`packages/protocol/src/restore.ts`）执行；任意单条损坏、agent 已移除或无法恢复的条目只记录键与原因，并将无法恢复的会话标为非活跃失败态（`SessionInfo.state = 'error'`、`resolvedState = { phase: 'failed', reason, detail, confirmedAt }`，在 `aio sessions` 与 `aio session info` 中可见），宿主照常启动。真正必须致命的启动失败（配置不可读或校验失败、未加载配置模块、`HostLock` 冲突、SQLite 打不开、数据库 schema 高于当前二进制 `SchemaIncompatibleError`、宿主令牌不可读/权限错误、默认或 `probeAtStart` harness 失败、通道构建冲突、本地套接字或必要监听端口绑定失败）保持致命。
+  2. **驱动会话分类规则（一句话）**：A session the host drives stays host-driven when a person's terminal resumes its conversation: only a session owned by a module-provided observe agent is an observed terminal session, and while a hand-opened terminal holds a driven session's conversation, all messages and answers route exclusively to that single followed terminal (frozen against config changes and never duplicated by a second tab or a parallel `observe:` adoption) until it exits.
+  3. **受损 pin 幂等修复**：启动时 `repairDrivenAgentPins()` 从 `session_index.agent` 或日志中的 `session.placed` 事件幂等恢复丢失的 `daemon_session_agents` 绑定，从不对无记录的会话猜测编造 agent（记 warn，交由前缀/默认 agent 或按 FC-1 拒绝）。
+- **实现**：`packages/protocol/src/restore.ts`（`restoreEach`、`restoreEachAsync`、`restoreOne`、`restoreDetached`、`recordRestoreError`）；`packages/protocol/src/client.ts`（`SessionResolvedState.detail`）；`packages/protocol/src/module.ts`（`KernelContext.reportRestoreFailure`）；`packages/kernel/src/gateway.ts`（`isHostDrivenSession`、`isObservedSession`、`repairDrivenAgentPins`、`healObservedAgents`、`adoptRunningTurns`、`reopenPaneSessions`、`settleObservedLeftoverInputs`、`observeBound`、`placementOf`、`sessionInfo`、`sessionInfoQuery`、`activeRestoreFailure`）；`packages/kernel/src/session-index.ts`（`isObservedRow`、`observedKeys`、`drivenCandidateKeys`、`build`）；`packages/kernel/src/placement.ts`（`resolveSessionState`、`placementColumn`、`whereLine`）；`packages/kernel/src/runs.ts`、`packages/kernel/src/io-rules.ts`、`packages/kernel/src/feed-deliverer.ts`、`packages/kernel/src/records.ts`、`packages/kernel/src/modules.ts`、`packages/kernel/src/waits.ts`、`packages/kernel/src/listen.ts`；`packages/session/src/sqlite-log.ts`、`packages/session/src/lane.ts`、`packages/session/src/hub.ts`、`packages/session/src/topics.ts`、`packages/session/src/router.ts`、`packages/session/src/watch.ts`、`packages/session/src/wait.ts`、`packages/session/src/outbox.ts`、`packages/session/src/ingress.ts`、`packages/session/src/host-queue.ts`、`packages/session/src/listen.ts`、`packages/session/src/schedule.ts`；`harness/remote/src/host.ts`（`drivenSessionForNative`）、`harness/remote/src/observe.ts`（`reopenAdopted`、`adoptObservedSession`）、`harness/remote/src/feature.ts`（`autoAdopt`）；`packages/executor/src/bindings.ts`（`paneHow` 防双写）；`packages/persona-runtime/src/driver.ts`、`channel/mailbox/src/mailbox.ts`、`packages/daemon/src/cli.ts`（`sessionLine`、`sessionInfo` 输出）。
+- **测试**：标签 `#RS-10`；`packages/daemon/test/boot-resilience.test.ts`（单条损坏/缺失 agent 的各类存储记录均不阻断启动且逐一报告与标出、`repairDrivenAgentPins` 幂等修复与未知 agent 行为、驱动会话与纯观察会话分类及 `session_index` 全组合属性测试、配置/高版本 schema 仍致命）；`packages/executor/test/boot-fatal-hand-resume.e2e.test.ts`（真实驱动窗格会话 → 退出后手动终端续接 → 真实 observer/假 herdr 产出无 `origin` 的 `observe_json` → 守护进程重启正常启动并续跑一轮、删除 pin 后重启自动修复并续跑）；`packages/daemon/test/two-slot.e2e.test.ts`（含该行形状与被删 pin 的两槽热升级交接确认）。
+- **状态**：有测试。
+
+---
 
 ### CF-1 bridge 首次连接失败不阻止启动
 

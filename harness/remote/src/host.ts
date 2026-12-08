@@ -1954,6 +1954,21 @@ export class ExecutorHost {
     return undefined;
   }
 
+  /** Driven (non-observe) session on `machineId` that already owns `nativeId`, if any. */
+  drivenSessionForNative(machineId: string, nativeId: string): { sessionKey: string; live: boolean } | undefined {
+    const rows = this.db
+      .prepare("SELECT session_key, bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ? AND native_id = ? AND instance != 'observe'")
+      .all(TENANT, machineId, nativeId) as { session_key: string; bid: string }[];
+    let fallback: { sessionKey: string; live: boolean } | undefined;
+    for (const r of rows) {
+      if (r.session_key.startsWith('observe:')) continue;
+      const live = this.routes.get(r.bid)?.session !== undefined;
+      if (live) return { sessionKey: r.session_key, live: true };
+      fallback ??= { sessionKey: r.session_key, live: false };
+    }
+    return fallback;
+  }
+
   /** Remove a brand-new adoption row whose initial open failed before anything was followed. */
   unadoptObserved(sessionKey: string): void {
     this.db.prepare('DELETE FROM module_executors_observe WHERE tenant = ? AND session_key = ?').run(TENANT, sessionKey);

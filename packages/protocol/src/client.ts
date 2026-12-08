@@ -1629,6 +1629,8 @@ export const SessionResolvedState = Type.Object({
   phase: SessionPhase,
   reason: Type.String(),
   confirmedAt: Type.Optional(Type.Number()),
+  /** Human-readable explanation when `phase` is `'failed'` (e.g. a startup restore failure). */
+  detail: Type.Optional(Type.String()),
 });
 export type SessionResolvedState = Static<typeof SessionResolvedState>;
 

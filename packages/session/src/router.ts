@@ -9,6 +9,7 @@ import {
   errors,
   normalizeSourceKind,
   redactLine,
+  restoreOne,
   routeKey,
   type AgentScope,
   type AgentScopeChannel,
@@ -306,14 +307,21 @@ export class Router {
     this.config = o.config && structuredClone(o.config);
     const row = this.q.tableGet.get('host') as { json: string; put_at: number } | undefined;
     if (row) {
-      const table = JSON.parse(row.json) as BindingTable;
-      try {
-        this.validate(table, 'host');
-        this.host = { table, putAt: row.put_at };
-      } catch (e) {
-        // The agents changed under a persisted table: keep the old one out rather than fail to start.
-        o.log?.('warn', `persisted host table ${table.version} no longer valid, ignored: ${(e as Error).message}`);
-      }
+      let version: string | undefined;
+      restoreOne(
+        'binding_table',
+        'host',
+        () => {
+          const table = JSON.parse(row.json) as BindingTable;
+          version = table?.version;
+          this.validate(table, 'host');
+          this.host = { table, putAt: row.put_at };
+        },
+        {
+          ...(o.log ? { log: (_l, m) => o.log!('warn', m) } : {}),
+          formatMessage: (f) => `persisted host table${version ? ` ${version}` : ''} no longer valid, ignored: ${f.reason}`,
+        },
+      );
     }
     this.rebuildIdentities();
   }

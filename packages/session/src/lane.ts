@@ -451,6 +451,8 @@ export interface LaneOptions {
    * only a `session.bound.observe` the harness sends while the lane is open counts.
    */
   observable?: boolean;
+  /** True when the host drives this session (including a driven pane session temporarily following a hand-opened terminal). */
+  hosted?: boolean;
   /**
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
@@ -904,7 +906,7 @@ export class Lane {
     // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
     // when the transcript says so (or `process_exited` if the terminal exited).
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
-    this.dangling = observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ? { ...snap.turn } : undefined);
+    this.dangling = !o.hosted && observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ? { ...snap.turn } : undefined);
     // Context recorded but not handed over before the previous host stopped is still handed to the next turn;
     // the ids it admitted stay known.
     if (!this.fastHydrated && snap.seq > 0) this.rebuildContext(log.read(o.sessionKey, 0));
