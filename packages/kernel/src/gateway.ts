@@ -6,6 +6,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import {
   AppointedReplyArgs,
+  AGENTS_LIST_LIMIT,
   ClientCommand as ClientCommandSchema,
   InboundEnvelope,
   DISPATCH_LIMIT_DEFAULT,
@@ -31,6 +32,10 @@ import {
   classifyRequestRisk,
   errors,
   type CallerWhoamiAnswer,
+  type AgentReachCapability,
+  type AgentReachEntry,
+  type AgentsListAnswer,
+  type ListenKind,
   filterLaunchFlags,
   formatAddress,
   parseModelContextWindow,
@@ -10467,6 +10472,7 @@ ${a.summary}` }],
     'listen.timer.resume',
     'session.tell',
     'session.ask',
+    'agents.list',
   ]);
 
   /**
@@ -10708,6 +10714,9 @@ ${a.summary}` }],
       case 'session.ask': {
         if (!check(SessionAskRequest, raw)) return badSchema(SessionAskRequest, raw);
         return nonRetryable(await this.listen.ask(origin, raw));
+      }
+      case 'agents.list': {
+        return { ok: true, value: this.agentsList(caller) };
       }
       case 'wait.add': {
         const payload = { ...raw, waiter: raw.waiter ?? { session: S } };
@@ -12823,6 +12832,7 @@ ${a.summary}` }],
     const hostVersion = this.o.release?.version;
     const local: PlacementMachine = {
       name: LOCAL_MACHINE,
+      ...(own?.machineId ? { machineId: own.machineId } : {}),
       self: true,
       hostname: osHostname(),
       state: 'ready',
@@ -12835,6 +12845,204 @@ ${a.summary}` }],
       ...(own?.observed ? { observed: own.observed } : {}),
     };
     return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
+  }
+
+  /**
+   * Reachable sessions (`agents.list`, feature `agents.list`, INVARIANTS RF-21):
+   * - Session-scope caller: hosted sessions (not shared, isolated, ended, or `run:`), observed
+   *   sessions only while they have an active listener, and always the caller itself (`you: true`).
+   * - Owner/host (no `caller`): every session `sessions('exclude', false)` shows, plus any unadopted
+   *   observed session with an active listener.
+   * Never includes titles or conversation content (OV-8), never writes to `hub.log`, and caps at
+   * `AGENTS_LIST_LIMIT` rows while preserving the caller's `you: true` row.
+   */
+  agentsList(caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean }): AgentsListAnswer {
+    const activeListeningByTarget = new Map<string, Set<ListenKind>>();
+    for (const l of this.listen.manager.listListeners({}).listeners) {
+      if (l.state !== 'active') continue;
+      let set = activeListeningByTarget.get(l.target);
+      if (!set) {
+        set = new Set<ListenKind>();
+        activeListeningByTarget.set(l.target, set);
+      }
+      for (const k of l.kinds) set.add(k);
+    }
+    const listeningOf = (target: string): ListenKind[] => {
+      const set = activeListeningByTarget.get(target);
+      return set ? ([...set].sort() as ListenKind[]) : [];
+    };
+
+    const machines = this.machines();
+    const machineById = new Map<string, PlacementMachine>();
+    const obsByMachineNativeId = new Map<string, { machine: string; obs: PlacementObserved }>();
+    const obsBySessionKey = new Map<string, { machine: string; obs: PlacementObserved }>();
+    for (const m of machines) {
+      if (m.machineId) machineById.set(m.machineId, m);
+      for (const obs of m.observed ?? []) {
+        if (obs.sessionKey) obsBySessionKey.set(obs.sessionKey, { machine: m.name, obs });
+        if (m.machineId && obs.nativeId) {
+          obsByMachineNativeId.set(`${m.machineId}\n${obs.nativeId}`, { machine: m.name, obs });
+        }
+      }
+    }
+
+    const parseObserveTarget = (target: string): { machineId: string; nativeId: string } | undefined => {
+      if (!target.startsWith('observe:')) return undefined;
+      const rest = target.slice('observe:'.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0 || slash >= rest.length - 1) return undefined;
+      return { machineId: rest.slice(0, slash), nativeId: rest.slice(slash + 1) };
+    };
+
+    const canFor = (session: string, reachable: boolean): AgentReachCapability[] => {
+      if (caller && session === caller.session) return [];
+      if (!reachable) return [];
+      const info = this.listenTargetInfo(session);
+      return info?.projected === true ? ['tell', 'ask'] : ['tell'];
+    };
+
+    const entries: AgentReachEntry[] = [];
+    const seen = new Set<string>();
+    const sessions = this.sessions('exclude', false);
+
+    for (const s of sessions) {
+      const key = s.sessionKey;
+      const isSelf = caller !== undefined && key === caller.session;
+      const row = this.index.get(key);
+      const isEnded = s.state === 'ended' || s.endedAt !== undefined || row?.endedAt !== undefined || this.isSessionEnded(key);
+      const isShared = this.isSharedListenSession(key);
+      const isIsolated = this.moduleSessionIsolated.get(key) === true;
+      const isRun = key.startsWith('run:');
+      const isObserved = s.placement?.observed === true || this.isObservedSession(key, row);
+      const listening = listeningOf(key);
+
+      if (caller && !isSelf) {
+        if (isRun || isShared || isIsolated || isEnded) continue;
+        if (isObserved && listening.length === 0) continue;
+      }
+
+      seen.add(key);
+      const parsedObs = parseObserveTarget(key);
+      const obsMatch =
+        obsBySessionKey.get(key) ??
+        (parsedObs ? obsByMachineNativeId.get(`${parsedObs.machineId}\n${parsedObs.nativeId}`) : undefined);
+      const machine =
+        s.placement?.machine ??
+        obsMatch?.machine ??
+        (parsedObs ? (machineById.get(parsedObs.machineId)?.name ?? this.executorMachineName(parsedObs.machineId) ?? parsedObs.machineId) : LOCAL_MACHINE);
+      const harness =
+        s.placement?.harness?.kind ??
+        obsMatch?.obs.kind ??
+        (isSelf && caller?.harness ? caller.harness : undefined) ??
+        (s.harness ? s.harness : undefined);
+      const rawCwd = s.placement?.cwd ?? obsMatch?.obs.cwd;
+      const cwd = rawCwd ? shortenHome(rawCwd) : undefined;
+      const state = isEnded
+        ? 'ended'
+        : s.placement?.state === 'away'
+          ? 'away'
+          : isObserved && obsMatch?.obs.state
+            ? obsMatch.obs.state
+            : s.state;
+      const reachable = !isShared && !isIsolated && !isEnded && !isRun && (!isObserved || listening.length > 0 || row !== undefined || this.listedSession(key));
+
+      entries.push({
+        session: key,
+        machine,
+        ...(harness ? { harness } : {}),
+        ...(cwd ? { cwd } : {}),
+        state,
+        listening,
+        can: canFor(key, reachable),
+        ...(isSelf ? { you: true as const } : {}),
+      });
+    }
+
+    const extraObservedTargets = new Set<string>();
+    for (const target of activeListeningByTarget.keys()) {
+      if (!seen.has(target) && (target.startsWith('observe:') || this.isObservedSession(target))) {
+        extraObservedTargets.add(target);
+      }
+    }
+    if (caller && !seen.has(caller.session)) {
+      extraObservedTargets.add(caller.session);
+    }
+
+    for (const target of extraObservedTargets) {
+      const isSelf = caller !== undefined && target === caller.session;
+      const row = this.index.get(target);
+      if (!isSelf) {
+        if (target.startsWith('run:') || this.isSubagentSession(target)) continue;
+        if (row?.archivedAt !== undefined) continue;
+        if (this.isSessionEnded(target)) continue;
+        if (this.isSharedListenSession(target)) continue;
+        if (this.moduleSessionIsolated.get(target) === true) continue;
+      }
+      const isEnded = row?.endedAt !== undefined || this.isSessionEnded(target);
+      const isShared = this.isSharedListenSession(target);
+      const isIsolated = this.moduleSessionIsolated.get(target) === true;
+      const listening = listeningOf(target);
+      if (caller && !isSelf && listening.length === 0) continue;
+
+      seen.add(target);
+      const parsedObs = parseObserveTarget(target);
+      const obsMatch =
+        obsBySessionKey.get(target) ??
+        (parsedObs ? obsByMachineNativeId.get(`${parsedObs.machineId}\n${parsedObs.nativeId}`) : undefined);
+      const info = this.listenTargetInfo(target);
+      const machineEntry = parsedObs
+        ? machineById.get(parsedObs.machineId)
+        : caller && isSelf && caller.machineId
+          ? machineById.get(caller.machineId)
+          : undefined;
+      const machineFromId =
+        parsedObs
+          ? (machineEntry?.name ?? this.executorMachineName(parsedObs.machineId) ?? parsedObs.machineId)
+          : caller && isSelf && caller.machineId
+            ? (machineEntry?.name ?? this.executorMachineName(caller.machineId) ?? caller.machineId)
+            : (info?.machine ?? LOCAL_MACHINE);
+      const machine = obsMatch?.machine ?? machineFromId;
+      const harness = obsMatch?.obs.kind ?? (isSelf ? caller?.harness : undefined) ?? info?.harnessKind;
+      const rawCwd = obsMatch?.obs.cwd;
+      const cwd = rawCwd ? shortenHome(rawCwd) : undefined;
+      const machineAway =
+        machineEntry?.state === 'away' ||
+        (obsMatch !== undefined && machines.some((m) => m.name === obsMatch.machine && m.state === 'away'));
+      const state = isEnded ? 'ended' : machineAway ? 'away' : (obsMatch?.obs.state ?? 'idle');
+      const reachable = !isShared && !isIsolated && !isEnded && !target.startsWith('run:');
+
+      entries.push({
+        session: target,
+        machine,
+        ...(harness ? { harness } : {}),
+        ...(cwd ? { cwd } : {}),
+        state,
+        listening,
+        can: canFor(target, reachable),
+        ...(isSelf ? { you: true as const } : {}),
+      });
+    }
+
+    entries.sort((a, b) => (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));
+
+    let truncated = false;
+    let out = entries;
+    if (entries.length > AGENTS_LIST_LIMIT) {
+      truncated = true;
+      const youIdx = entries.findIndex((e) => e.you === true);
+      out = entries.slice(0, AGENTS_LIST_LIMIT);
+      if (youIdx >= AGENTS_LIST_LIMIT) {
+        out = [...entries.slice(0, AGENTS_LIST_LIMIT - 1), entries[youIdx]!];
+      }
+    }
+
+    this.log('debug', 'agents.list', {
+      caller: caller?.session ?? 'owner',
+      count: out.length,
+      truncated,
+    });
+
+    return truncated ? { agents: out, truncated: true } : { agents: out };
   }
 
   // ---- session.create and models (features `session.create.place`, `models`; PL-3, PL-5) ----

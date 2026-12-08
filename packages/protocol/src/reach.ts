@@ -441,6 +441,50 @@ export function formatWhoamiLine(w: CallerWhoamiAnswer): string {
   return w.via === 'process' ? `${base}\thand-opened ${w.harness ?? 'terminal'}, proved by process ancestry` : base;
 }
 
+// ---- `agents.list` / `aio agents` (RF-21) ----------------------------------
+
+export const AGENTS_LIST_LIMIT = 200;
+
+export const AgentReachCapability = Type.Union([Type.Literal('tell'), Type.Literal('ask')]);
+export type AgentReachCapability = Static<typeof AgentReachCapability>;
+
+export const AgentReachEntry = Type.Object({
+  session: Type.String(),
+  machine: Type.String(),
+  harness: Type.Optional(Type.String()),
+  cwd: Type.Optional(Type.String()),
+  state: Type.String(),
+  listening: Type.Array(ListenKind),
+  can: Type.Array(AgentReachCapability),
+  you: Type.Optional(Type.Literal(true)),
+});
+export type AgentReachEntry = Static<typeof AgentReachEntry>;
+
+export const AgentsListAnswer = Type.Object({
+  agents: Type.Array(AgentReachEntry),
+  truncated: Type.Optional(Type.Boolean()),
+});
+export type AgentsListAnswer = Static<typeof AgentsListAnswer>;
+
+/** Format `agents.list` for human-readable CLI output (one line per agent; `you` marks caller's row). */
+export function formatAgentsListLines(ans: AgentsListAnswer): string[] {
+  const lines = ans.agents.map((a) => {
+    const parts = [
+      cleanOneLine(a.session, 256),
+      cleanOneLine(a.machine, 128),
+      a.harness ? cleanOneLine(a.harness, 64) : '-',
+      a.cwd ? cleanOneLine(a.cwd, 200) : '-',
+      cleanOneLine(a.state, 64),
+      a.listening.length ? `listen=${a.listening.join(',')}` : 'listen=-',
+      a.can.length ? `can=${a.can.join(',')}` : 'can=-',
+    ];
+    if (a.you) parts.push('you');
+    return parts.join('\t');
+  });
+  if (ans.truncated) lines.push(`... truncated at ${AGENTS_LIST_LIMIT}`);
+  return lines;
+}
+
 /**
  * Pure deterministic AF_UNIX path for the executor reach socket (`<= 99` UTF-8 bytes for macOS
  * `sun_path`). Returns `<stateDir>/reach.sock` when short enough, else a deterministic fallback

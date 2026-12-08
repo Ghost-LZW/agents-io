@@ -445,6 +445,18 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     expect(
       await gw.handleSessionRpc({ as: { session: unadopted, harness: 'codex' } }, 'listen.stop', { listenerId }, { machineId: MACHINE_A }),
     ).toMatchObject({ ok: true, value: { id: listenerId, state: 'stopped' } });
+
+    expect(
+      await gw.handleSessionRpc({ as: { session: unadopted, harness: 'codex' } }, 'agents.list', {}, { machineId: MACHINE_A }),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        agents: expect.arrayContaining([
+          expect.objectContaining({ session: unadopted, you: true, can: [] }),
+          expect.objectContaining({ session: 's:hosted', can: ['tell', 'ask'] }),
+        ]),
+      },
+    });
   });
 
   it('enforces TargetInfo.projected, not_answerable, supportsExit, pane_required consent, and consent access rules #RF-20', async () => {

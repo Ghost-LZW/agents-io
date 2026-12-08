@@ -77,6 +77,7 @@ describe('session placement on the executors side', () => {
     expect(list.map((m) => m.name)).toEqual(['box-a', 'box-b']);
     expect(list[0]).toEqual({
       name: 'box-a',
+      machineId: a.machineId,
       self: false,
       hostname: 'box-a.lan',
       state: 'ready',

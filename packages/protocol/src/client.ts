@@ -898,6 +898,13 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('session.hello'), id: Type.String(), token: Type.String({ minLength: 1 }) }),
   Type.Object({ v: V, type: Type.Literal('caller.whoami'), id: Type.String() }),
+  /**
+   * Reachable sessions for `aio agents` (feature `agents.list`, INVARIANTS RF-21): owner/host
+   * connections see every listed session plus active unadopted observed listeners; session-scope
+   * callers see reachable non-shared, non-isolated, non-ended, non-`run:` sessions plus their own
+   * `you: true` row, never titles or conversation content (OV-8).
+   */
+  Type.Object({ v: V, type: Type.Literal('agents.list'), id: Type.String() }),
   Type.Object({ v: V, type: Type.Literal('module.connect'), id: Type.String(), module: Type.String(), hello: Type.Optional(Type.Unknown()) }),
 ]);
 export type ClientFrame = Static<typeof ClientFrame>;
@@ -1208,6 +1215,7 @@ export type PlacementMachineUpdate = Static<typeof PlacementMachineUpdate>;
 export const PlacementMachine = Type.Object(
   {
     name: Type.String(),
+    machineId: Type.Optional(Type.String()),
     self: Type.Boolean(),
     hostname: Type.Optional(Type.String()),
     state: Type.Union([Type.Literal('ready'), Type.Literal('away')]),
@@ -1823,5 +1831,5 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'agents.list', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

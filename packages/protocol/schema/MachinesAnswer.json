@@ -21,6 +21,9 @@
           "name": {
             "type": "string"
           },
+          "machineId": {
+            "type": "string"
+          },
           "self": {
             "type": "boolean"
           },

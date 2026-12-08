@@ -998,6 +998,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
       const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
       return {
         name: m.name,
+        machineId: m.machineId,
         self: isLocal,
         ...(m.hostname ? { hostname: m.hostname } : {}),
         state: live ? 'ready' : 'away',
