@@ -288,6 +288,8 @@ export interface RenderOptions {
   interrupt?: boolean;
   /** Title of the session's topic (decision 6): card/full renders carry it as `channelData[TOPIC_KEY]`. */
   title?: string;
+  /** Whether the target route may resolve the given pending human request (controls ask/actions visibility). */
+  canResolveRequest?: (req: BodyOf<'request.opened'>) => boolean;
 }
 
 /**
@@ -307,14 +309,21 @@ export function renderTurn(v: TurnView, tier: Tier, o: RenderOptions = {}): Rend
   const actions: NonNullable<RenderedMessage['actions']> = [];
   const asks: string[] = [];
   for (const r of v.pending) {
+    const routes = r.resolver?.kind === 'human' ? r.resolver.routes : [];
+    const routeAllowed = o.canResolveRequest
+      ? o.canResolveRequest(r)
+      : (!routes.length || !here || routes.includes(here));
+    if (!routeAllowed && routes.length === 0 && r.resolver?.kind === 'human' && r.resolver.principals.length > 0) {
+      // Do not expose internal approval asks, notes, or buttons to external routes when routes is empty.
+      continue;
+    }
     // A human resolver's `note` (why it is asked; what "always" would keep) goes with the ask.
     const note = r.resolver?.kind === 'human' ? r.resolver.note : undefined;
     // The host may say how the ask reads for its people (`heading`, e.g. not in English).
     const heading = (r.resolver?.kind === 'human' ? r.resolver.heading : undefined) || (r.kind === 'question' ? 'Answer needed: ' : 'Approval needed: ');
     asks.push(`${heading}${r.title}${note ? `\n${note}` : ''}`);
-    const routes = r.resolver?.kind === 'human' ? r.resolver.routes : [];
     // Buttons only where the resolver said people answer; elsewhere just say it is waiting.
-    if (o.caps?.buttons === false || (routes.length && here && !routes.includes(here))) continue;
+    if (o.caps?.buttons === false || !routeAllowed) continue;
     for (const d of r.allowedDecisions) {
       if (d === 'allow_session' && !r.allowAlways) continue;
       if (!(d in DECISION_LABEL)) continue;
@@ -413,6 +422,13 @@ export interface CompositorOptions {
   onError?: (err: unknown) => void;
 }
 
+interface TurnInputOrigins {
+  hasInputs: boolean;
+  restricted: boolean;
+  byRoute: Map<string, (string | null)[]>;
+  all: (string | null)[];
+}
+
 interface RouteState {
   route: ReplyRoute;
   view: TurnView;
@@ -439,6 +455,8 @@ interface RouteState {
   finished: boolean;
   /** Consecutive failed edits; the next retry backs off by this. */
   editFailures: number;
+  /** Triggering input principals for this turn (for suppressing approval cards on unauthorized routes). */
+  turnInputs?: TurnInputOrigins;
 }
 
 /** Longest wait between retries of a failed streaming edit. */
@@ -465,6 +483,10 @@ export class Compositor {
   /** Last seq this compositor has folded, and who waits for it to reach a seq. */
   private seenSeq = 0;
   private seqWaiters: { seq: number; resolve: () => void }[] = [];
+  /** Cached input origins (`input.admitted`) for the current session so turns can check resolver eligibility. */
+  private readonly inputOrigins = new Map<string, { routeKey?: string; principalId: string | null }>();
+  /** Per-turn input origins shared across all routes of that turn. */
+  private readonly turnInputsByTurn = new Map<string, TurnInputOrigins>();
 
   constructor(private readonly o: CompositorOptions) {}
 
@@ -573,15 +595,104 @@ export class Compositor {
     }
   }
 
+  private cacheInputOrigin(b: BodyOf<'input.admitted'>): void {
+    const info = {
+      ...(b.input?.replyRoute ? { routeKey: routeKey(b.input.replyRoute) } : {}),
+      principalId: b.input?.origin?.principal?.id ?? null,
+    };
+    this.inputOrigins.set(b.inputId, info);
+    if (this.inputOrigins.size > 500) {
+      const oldest = this.inputOrigins.keys().next().value;
+      if (oldest !== undefined) this.inputOrigins.delete(oldest);
+    }
+  }
+
+  private buildTurnInputs(turnId: string, inputIds: readonly string[], restricted: boolean): TurnInputOrigins {
+    const existing = this.turnInputsByTurn.get(turnId);
+    if (existing) return existing;
+    const missing = inputIds.filter((id) => !this.inputOrigins.has(id));
+    if (missing.length > 0) {
+      const want = new Set(missing);
+      const events = this.o.hub.log.read(this.o.sessionKey, 0);
+      for (const ev of events) {
+        if (ev.body.t === 'input.admitted' && want.has(ev.body.inputId)) {
+          this.cacheInputOrigin(ev.body);
+          want.delete(ev.body.inputId);
+        }
+      }
+    }
+    const byRoute = new Map<string, (string | null)[]>();
+    const all: (string | null)[] = [];
+    for (const id of inputIds) {
+      const info = this.inputOrigins.get(id);
+      const principalId = info ? info.principalId : null;
+      all.push(principalId);
+      if (info?.routeKey) {
+        let arr = byRoute.get(info.routeKey);
+        if (!arr) {
+          arr = [];
+          byRoute.set(info.routeKey, arr);
+        }
+        arr.push(principalId);
+      }
+    }
+    const built: TurnInputOrigins = { hasInputs: inputIds.length > 0, restricted, byRoute, all };
+    this.turnInputsByTurn.set(turnId, built);
+    if (this.turnInputsByTurn.size > 200) {
+      const oldest = this.turnInputsByTurn.keys().next().value;
+      if (oldest !== undefined) this.turnInputsByTurn.delete(oldest);
+    }
+    return built;
+  }
+
+  private applySteeredInput(ti: TurnInputOrigins, b: BodyOf<'input.admitted'>): void {
+    ti.hasInputs = true;
+    const principalId = b.input?.origin?.principal?.id ?? null;
+    ti.all.push(principalId);
+    if (b.input?.replyRoute) {
+      const rk = routeKey(b.input.replyRoute);
+      let arr = ti.byRoute.get(rk);
+      if (!arr) {
+        arr = [];
+        ti.byRoute.set(rk, arr);
+      }
+      arr.push(principalId);
+    }
+  }
+
+  private routeCanResolve(r: RouteState, req: BodyOf<'request.opened'>): boolean {
+    if (req.resolver?.kind !== 'human') return false;
+    const here = routeKey(r.route);
+    if (req.resolver.routes.length > 0) return req.resolver.routes.includes(here);
+    if (req.resolver.principals.length === 0) return true;
+    const allowed = new Set(req.resolver.principals);
+    const ti = r.turnInputs;
+    if (!ti) return false;
+    const forRoute = ti.byRoute.get(here);
+    if (forRoute && forRoute.length > 0) return forRoute.every((p) => p !== null && allowed.has(p));
+    if (ti.hasInputs) return ti.all.length > 0 && ti.all.every((p) => p !== null && allowed.has(p));
+    return !ti.restricted;
+  }
+
   private onEvent$(e: SessionEvent): void {
     if (this.o.ack && this.o.adapter.acknowledge) this.ackEvent(e);
     const b = e.body;
+    if (b.t === 'input.admitted') {
+      this.cacheInputOrigin(b);
+      if (b.disposition === 'steer' && e.turnId) {
+        const ti = this.turnInputsByTurn.get(e.turnId);
+        if (ti) this.applySteeredInput(ti, b);
+      }
+      return;
+    }
     if (b.t === 'turn.started') {
-      if (b.replyRoute) this.track(b.turnId, b.replyRoute, e.ts, undefined, b.checked === true);
+      const turnInputs = this.buildTurnInputs(b.turnId, b.inputIds, b.run?.profile === 'restricted');
+      if (b.replyRoute) this.track(b.turnId, b.replyRoute, e.ts, undefined, b.checked === true, turnInputs);
       return;
     }
     if (b.t === 'turn.delivery_added') {
-      this.track(b.turnId, b.route, e.ts, undefined, b.checked === true);
+      const turnInputs = this.turnInputsByTurn.get(b.turnId);
+      this.track(b.turnId, b.route, e.ts, undefined, b.checked === true, turnInputs);
       return;
     }
     if (b.t === 'input.rejected') {
@@ -677,7 +788,7 @@ export class Compositor {
   /** Keep the native question in its own message so progress edits cannot reset a form being filled. */
   private sendQuestion(r: RouteState, req: BodyOf<'request.opened'>): void {
     if (req.resolver?.kind !== 'human' || r.sentRequests.has(req.requestId)) return;
-    if (req.resolver.routes.length && !req.resolver.routes.includes(routeKey(r.route))) return;
+    if (!this.routeCanResolve(r, req)) return;
     r.sentRequests.add(req.requestId);
     r.questions.set(req.requestId, req);
     const actionId = questionActionId(this.o.sessionKey, req.requestId);
@@ -750,19 +861,31 @@ export class Compositor {
     const fromSeq = turnStart && turnStart.turnId === turn.turnId ? Math.max(0, turnStart.seq - 1) : 0;
     const slice = this.o.hub.log.read(this.o.sessionKey, fromSeq);
     const pendingQuestions: BodyOf<'request.opened'>[] = [];
+    const steered: BodyOf<'input.admitted'>[] = [];
+    let turnInputs: TurnInputOrigins | undefined;
     for (const e of slice) {
-      if (e.body.t === 'render.anchor' && e.body.turnId === turn.turnId) {
+      if (e.body.t === 'input.admitted') {
+        this.cacheInputOrigin(e.body);
+        if (e.body.disposition === 'steer' && e.turnId === turn.turnId) {
+          steered.push(e.body);
+        }
+      } else if (e.body.t === 'turn.started' && e.body.turnId === turn.turnId) {
+        turnInputs = this.buildTurnInputs(turn.turnId, e.body.inputIds, e.body.run?.profile === 'restricted');
+      } else if (e.body.t === 'render.anchor' && e.body.turnId === turn.turnId) {
         anchors.set(routeKey(e.body.route), e.body.providerMessageId);
       } else if (e.turnId === turn.turnId && e.body.t === 'request.opened' && e.body.kind === 'question' && pending.has(e.body.requestId)) {
         pendingQuestions.push(e.body);
       }
+    }
+    if (turnInputs) {
+      for (const b of steered) this.applySteeredInput(turnInputs, b);
     }
     for (const route of routes) {
       const base = `${this.o.sessionKey}:${turn.turnId}:${routeKey(route)}`;
       const openRec = this.o.outbox.get(`${base}:open`);
       const messageId = anchors.get(routeKey(route)) ?? (openRec?.status === 'delivered' ? openRec.providerMessageId : undefined);
       // U20: which of its routes made the turn checked is not in the snapshot: all of them are (fail closed).
-      this.track(turn.turnId, route, Date.now(), messageId ?? null, turn.checked === true);
+      this.track(turn.turnId, route, Date.now(), messageId ?? null, turn.checked === true, turnInputs);
       const r = this.routes.get(this.key(turn.turnId, route));
       if (!r) continue;
       for (const req of pendingQuestions) {
@@ -777,7 +900,14 @@ export class Compositor {
   }
 
   /** `restored`: the turn's message from an earlier process (null: none was sent); undefined for a new turn. */
-  private track(turnId: string, route: ReplyRoute, startedAt: number, restored?: string | null, checked = false): void {
+  private track(
+    turnId: string,
+    route: ReplyRoute,
+    startedAt: number,
+    restored?: string | null,
+    checked = false,
+    turnInputs?: TurnInputOrigins,
+  ): void {
     if (!this.owns(route)) return;
     const k = this.key(turnId, route);
     if (this.routes.has(k)) return;
@@ -802,6 +932,7 @@ export class Compositor {
       finished: false,
       editFailures: 0,
       ...(restored ? { messageId: restored } : {}),
+      ...(turnInputs ? { turnInputs } : {}),
     };
     this.routes.set(k, r);
     if (!r.streaming || r.opened) return;
@@ -853,7 +984,13 @@ export class Compositor {
 
   private render(r: RouteState): RenderedMessage {
     const title = this.o.title?.(r.route);
-    return renderTurn(r.view, r.tier, { route: r.route, caps: r.caps, ...(this.o.interruptButton ? { interrupt: true } : {}), ...(title ? { title } : {}) });
+    return renderTurn(r.view, r.tier, {
+      route: r.route,
+      caps: r.caps,
+      ...(this.o.interruptButton ? { interrupt: true } : {}),
+      ...(title ? { title } : {}),
+      canResolveRequest: (req) => this.routeCanResolve(r, req),
+    });
   }
 
   private async sendCard(r: RouteState): Promise<void> {
@@ -884,12 +1021,15 @@ export class Compositor {
   }
 
   private changed(r: RouteState, openedRequest?: string): void {
+    const visibleOpenedRequest = openedRequest
+      ? r.view.pending.some((p) => p.requestId === openedRequest && this.routeCanResolve(r, p))
+      : false;
     if (!r.streaming) {
       // No edits: a human request still has to reach people, as its own message.
       const req = openedRequest && r.view.pending.find((p) => p.requestId === openedRequest);
-      if (req && req.kind !== 'question' && !r.sentRequests.has(req.requestId)) {
+      if (req && req.kind !== 'question' && !r.sentRequests.has(req.requestId) && this.routeCanResolve(r, req)) {
         r.sentRequests.add(req.requestId);
-        const msg = renderTurn({ ...r.view, pending: [req] }, 'final', { route: r.route, caps: r.caps });
+        const msg = renderTurn({ ...r.view, pending: [req] }, 'final', { route: r.route, caps: r.caps, canResolveRequest: (rq) => this.routeCanResolve(r, rq) });
         this.enqueue(r, async () => {
           // U20: settled before its card went out (the host's resolve callout answered it): no card.
           if (r.checked && !r.view.pending.some((p) => p.requestId === req.requestId)) return;
@@ -910,7 +1050,7 @@ export class Compositor {
     }
     if (!r.opened) {
       // Still holding the first message: an approval opens it; answer text may do so.
-      if (openedRequest || (this.o.openOnProcess
+      if (visibleOpenedRequest || (this.o.openOnProcess
         ? hasTool(r.view) || (r.openReady && hasProcessOrAnswer(r.view))
         : this.o.requireAnswerToOpen
           ? r.openReady && !!r.view.answer.trim()

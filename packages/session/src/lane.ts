@@ -51,7 +51,8 @@ import {
   type Visibility,
 } from './log.js';
 export { buildResumeHint, CONTEXT_DEFAULTS, PARTICIPANTS_MAX, type Participant } from './log.js';
-import { withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
+import { OWNER_LABEL } from './identity.js';
+import { trustedWakeStanding, withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
 import { GROUPISH } from './watch.js';
 import { LoopGuard, loopGuardMessage, turnCause, type LoopGuardOptions, type LoopGuardStats, type TurnCause } from './loop-guard.js';
 
@@ -381,6 +382,8 @@ export interface LaneOptions {
   maxDelegationDepth?: number;
   /** Owner principals eligible to preempt a `pending_agent` request directly (`RQ-8`). */
   ownerPrincipals?: () => readonly string[];
+  /** Agent-tenant mode (`policy.agentOwner`, TN-7): suppress external `replyRoute` in escalated fallback routes on non-owner turns. */
+  agentOwner?: boolean;
   /**
    * The route behind a route key a human resolver names, so a request asked of people who are
    * not in the turn's own conversation (e.g. the owner, about a guest's turn) gets its card there.
@@ -662,6 +665,9 @@ interface PendingRequest {
   appointmentId?: string;
   /** Owner principal who appointed the delegate. */
   appointedBy?: string;
+  /** Turn context & generation captured for agent escalation / pass-on. */
+  ctx?: TurnContext;
+  gen?: number;
   /** Epoch ms deadline for an active `pending_agent` review. */
   agentDeadlineAt?: number;
   /** Findings carried when an appointed agent passed this request up to a person. */
@@ -3866,7 +3872,7 @@ export class Lane {
       // but never leaves an obviously high-risk or self-targeted request in `pending_agent`.
       let refusalCode: string | undefined;
       let refusalDetail: string | undefined;
-      if (riskLevel === 'high' || b.kind === 'permissions') {
+      if (riskLevel === 'high' || b.kind === 'permissions' || b.requireHuman === true) {
         refusalCode = 'high_risk_human_only';
         refusalDetail = `high-risk request "${b.title}" (${b.kind}) cannot be delegated to an agent`;
       } else if (resolver.sessionKey === this.sessionKey) {
@@ -3944,6 +3950,8 @@ export class Lane {
             appointedBy: agentResolver.appointedBy,
             agentDeadlineAt,
             waitTracked: true,
+            ctx,
+            gen,
           }
         : {}),
       waitPolicy,
@@ -4261,26 +4269,59 @@ export class Lane {
     return true;
   }
 
+  private isOwnerTurn(ctx: TurnContext): boolean {
+    const owners = new Set(this.o.ownerPrincipals?.() ?? []);
+    if (ctx.inputs.length > 0) {
+      return ctx.inputs.every(
+        (i) =>
+          (i.origin.kind === 'human' &&
+            (i.origin.principal?.labels.includes(OWNER_LABEL) === true ||
+              (i.origin.principal?.id !== undefined && owners.has(i.origin.principal.id)))) ||
+          trustedWakeStanding(i)?.kind === 'owner',
+      );
+    }
+    return ctx.owner !== undefined && ctx.owner !== null && owners.has(ctx.owner);
+  }
+
   private async resolveEscalatedFromAgent(
     b: BodyOf<'request.opened'>,
     ctx: TurnContext,
     preferred: Extract<Resolver, { kind: 'human' }> | undefined,
     owner: string | null,
   ): Promise<Resolver> {
-    let next: Resolver = preferred ? { ...preferred } : await this.escalate(b, ctx);
+    const suppressExternalRoute = this.o.agentOwner === true && !this.isOwnerTurn(ctx);
+    const filterRoutes = (routes: readonly string[]): string[] => {
+      if (!suppressExternalRoute) return [...routes];
+      if (ctx.live?.startedBy && ctx.live.controlRoute) {
+        const ck = routeKey(ctx.live.controlRoute);
+        return routes.filter((r) => r === ck);
+      }
+      return [];
+    };
+    const fallbackRoutes = filterRoutes(ctx.replyRoute ? [routeKey(ctx.replyRoute)] : []);
+    let next: Resolver = preferred
+      ? { ...preferred, routes: filterRoutes(preferred.routes) }
+      : await this.escalate(b, ctx);
+    if (suppressExternalRoute && next.kind === 'human') {
+      next = { ...next, routes: filterRoutes(next.routes) };
+    }
     if (next.kind === 'agent' || next.kind === 'model') {
       const principals = this.fallbackHumanPrincipals(ctx, owner);
       next = {
         kind: 'human',
         principals,
-        routes: ctx.replyRoute ? [routeKey(ctx.replyRoute)] : [],
+        routes: fallbackRoutes,
       };
     }
     // RQ-6 fail-closed: an escalated high-risk request must never silently auto-allow.
-    if (next.kind === 'auto' && next.decision.kind !== 'deny' && classifyRequestRisk(b) === 'high') {
+    if (
+      next.kind === 'auto' &&
+      next.decision.kind !== 'deny' &&
+      (classifyRequestRisk(b) === 'high' || b.requireHuman === true)
+    ) {
       const principals = this.fallbackHumanPrincipals(ctx, owner);
       next = principals.length
-        ? { kind: 'human', principals, routes: ctx.replyRoute ? [routeKey(ctx.replyRoute)] : [] }
+        ? { kind: 'human', principals, routes: fallbackRoutes }
         : { kind: 'auto', decision: { kind: 'deny', message: 'high_risk_human_only: escalated high-risk request requires human approval' } };
     }
     return next;
@@ -4898,7 +4939,7 @@ export class Lane {
     // agent may ever allow or answer a high-risk request.
     const automatedNonHuman =
       by === 'timeout' || (typeof by === 'object' && (by.kind === 'default' || by.kind === 'agent'));
-    if (automatedNonHuman && decision.kind !== 'deny' && classifyRequestRisk(p.body) === 'high') {
+    if (automatedNonHuman && decision.kind !== 'deny' && (classifyRequestRisk(p.body) === 'high' || p.body.requireHuman === true)) {
       this.emit({
         ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
         level: 'detail',

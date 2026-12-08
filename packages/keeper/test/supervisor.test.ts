@@ -36,7 +36,7 @@ interface FakeDaemonBehavior {
   dbMinReaderVersion?: number;
   dataDir?: string;
   eventLogFile?: string;
-  channels?: Array<{ id: string; account: string; state: 'starting' | 'running' | 'failed' | 'stopped'; connected: boolean }>;
+  channels?: Array<{ id: string; account: string; tenant?: string; state: 'starting' | 'running' | 'failed' | 'stopped'; connected: boolean }>;
   health?: {
     ok?: boolean;
     sqliteOk?: boolean;
@@ -1202,5 +1202,50 @@ describe('KeeperSupervisor state machine and control socket', () => {
     await waitFor(() => !isPidAlive(failExecPid), 3_000);
     expect(isPidAlive(failExecPid)).toBe(false);
     expect(readKeeperState(slotsDir).adopt).toBeUndefined();
+  });
+
+  it('namespaces DaemonServingMsg.channels[] by tenant in channelKey so identical tenant channel/accounts (mailbox:me) do not collide #TN-8 #TS-6', async () => {
+    const root = makeShortTempDir();
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'sqlite-data');
+
+    const slotA = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      channels: [
+        { id: 'mailbox', account: 'me', tenant: 'alice', state: 'running', connected: true },
+        { id: 'mailbox', account: 'me', tenant: 'bob', state: 'running', connected: true },
+      ],
+    });
+    const slotB = makeFakeDaemonRelease(join(root, 'slot-b'), {
+      version: '1.1.0',
+      dataDir,
+      // alice's mailbox:me is disconnected while bob's mailbox:me is connected;
+      // without tenant namespacing in channelKey, bob would overwrite alice in the map!
+      channels: [
+        { id: 'mailbox', account: 'me', tenant: 'alice', state: 'running', connected: false },
+        { id: 'mailbox', account: 'me', tenant: 'bob', state: 'running', connected: true },
+      ],
+      channelDisconnectFromProbe: 1,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: slotA,
+      keeperVersion: '1.0.0',
+      ...fastTimings({ probationMs: 600, channelGraceMs: 150, healthIntervalMs: 50 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    expect(keeper.getStatus().activeSlot).toBe('a');
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const res = await client.update({ source: slotB, wait: true, waitProbation: true });
+    expect(res.ok).toBe(false);
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(keeper.getStatus().lastHandover?.outcome).toBe('stepped_back');
   });
 });

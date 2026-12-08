@@ -25,7 +25,7 @@ import {
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 import { DAEMON_REPO_ROOT, readReleaseVersion, resolveReleaseRoot } from './release.js';
-import { Tenants } from './tenants.js';
+import { Tenants, type TenantsHealthProbe } from './tenants.js';
 
 export { readReleaseVersion, resolveReleaseRoot };
 
@@ -344,19 +344,31 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     const probe = await gw!.healthProbe();
     const listeners: string[] = [activeConfig!.socketPath];
     if (gw!.console) listeners.push(gw!.console.url);
+    if (tenants) {
+      for (const u of tenants.muxListeners()) {
+        if (!listeners.includes(u)) listeners.push(u);
+      }
+      for (const w of tenants.refusedAccountWarnings()) {
+        console.error(`[aio] warn: ${w}`);
+      }
+    }
+    const tenantChannels = tenants ? await tenants.servingChannels() : [];
     return {
       t: 'serving',
       gen,
       pid: process.pid,
       startedAt: servingStartedAt || Date.now(),
       dbMinReaderVersion: gw!.dbMinReaderVersion,
-      channels: probe.channels.map((ch) => ({
-        id: ch.id,
-        account: ch.account,
-        state: ch.state,
-        connected: ch.connected,
-        ...(ch.error !== undefined ? { error: ch.error } : {}),
-      })),
+      channels: [
+        ...probe.channels.map((ch) => ({
+          id: ch.id,
+          account: ch.account,
+          state: ch.state,
+          connected: ch.connected,
+          ...(ch.error !== undefined ? { error: ch.error } : {}),
+        })),
+        ...tenantChannels,
+      ],
       listeners,
       handoverReadyMs,
       adoptSupported: true,
@@ -380,11 +392,19 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
 
       const [tenantRes, gwRes] = await Promise.all([
         tenants
-          ? tenants.stopAll(stopOpts).catch((e: Error) => ({ clean: false, timedOut: [`tenants:${e.message}`] }))
-          : Promise.resolve({ clean: true, timedOut: [] as string[] }),
+          ? tenants.stopAll(stopOpts).catch((e: Error) => ({
+              clean: false,
+              timedOut: [`tenants:${e.message}`],
+              channelsClosedAt: Date.now() as number | undefined,
+            }))
+          : Promise.resolve({ clean: true, timedOut: [] as string[], channelsClosedAt: undefined as number | undefined }),
         gw
-          ? gw.stop(stopOpts).catch((e: Error) => ({ clean: false, timedOut: [`gateway:${e.message}`], channelsClosedAt: Date.now() }))
-          : Promise.resolve({ clean: true, timedOut: [] as string[], channelsClosedAt: Date.now() }),
+          ? gw.stop(stopOpts).catch((e: Error) => ({
+              clean: false,
+              timedOut: [`gateway:${e.message}`],
+              channelsClosedAt: Date.now() as number | undefined,
+            }))
+          : Promise.resolve({ clean: true, timedOut: [] as string[], channelsClosedAt: undefined as number | undefined }),
       ]);
       if (tenants) {
         await tenants.closeListeners().catch((e: Error) => {
@@ -395,7 +415,10 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       const timedOut = [...tenantRes.timedOut, ...gwRes.timedOut];
       const clean = tenantRes.clean && gwRes.clean && timedOut.length === 0;
       const drainedMs = Math.max(0, Date.now() - t0);
-      const channelsClosedAt = gwRes.channelsClosedAt ?? Date.now();
+      const closedTimes = [gwRes.channelsClosedAt, tenantRes.channelsClosedAt].filter(
+        (t): t is number => t !== undefined,
+      );
+      const channelsClosedAt = closedTimes.length > 0 ? Math.max(...closedTimes) : undefined;
 
       if (sendReleased) {
         await sendIpc({
@@ -404,7 +427,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
           clean,
           ...(timedOut.length > 0 ? { timedOut } : {}),
           drainedMs,
-          channelsClosedAt,
+          ...(channelsClosedAt !== undefined ? { channelsClosedAt } : {}),
         });
       }
       process.exit(0);
@@ -450,18 +473,30 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
         try {
           const [gwProbe, tenantProbe] = await Promise.all([
             gw.healthProbe(),
-            tenants ? tenants.healthProbe() : Promise.resolve({ tenantsFailed: 0, tenants: [] }),
+            tenants
+              ? tenants.healthProbe()
+              : Promise.resolve({ tenantsFailed: 0, tenants: [], channels: [], muxesOk: true } as TenantsHealthProbe),
           ]);
           const tenantsFailed = tenantProbe.tenantsFailed;
-          const ok = gwProbe.ok && tenantsFailed === 0;
+          const tenantChannels = tenants?.enabled() ? tenantProbe.channels : [];
+          const ok = gwProbe.ok && tenantsFailed === 0 && tenantProbe.muxesOk;
           const reason =
             gwProbe.reason ??
+            tenantProbe.muxError ??
             (tenantsFailed > 0
               ? `${tenantsFailed} tenant(s) unhealthy: ${tenantProbe.tenants
                   .filter((t) => !t.ok)
                   .map((t) => `${t.name}(${t.error ?? t.state})`)
                   .join(', ')}`
               : undefined);
+          const tenantFailed = tenantChannels.filter((c) => c.state === 'failed').length;
+          const tenantDisconnected = tenantChannels.filter((c) => c.state !== 'stopped' && !c.connected).length;
+          const connectedChannelKeys = tenants?.enabled()
+            ? [
+                ...gwProbe.channels.filter((c) => c.connected).map((c) => `${c.id}:${c.account}`),
+                ...tenantChannels.filter((c) => c.connected).map((c) => (c.tenant ? `${c.tenant}:${c.id}:${c.account}` : `${c.id}:${c.account}`)),
+              ]
+            : undefined;
           await sendIpc({
             t: 'healthy',
             id: msg.id,
@@ -469,10 +504,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
             ...(reason !== undefined ? { reason } : {}),
             eventLoopLagMs: gwProbe.eventLoopLagMs,
             sqliteOk: gwProbe.sqliteOk,
-            channelsFailed: gwProbe.channelsFailed,
-            channelsDisconnected: gwProbe.channelsDisconnected,
-            channelsTotal: gwProbe.channelsTotal,
+            channelsFailed: gwProbe.channelsFailed + tenantFailed,
+            channelsDisconnected: gwProbe.channelsDisconnected + tenantDisconnected,
+            channelsTotal: gwProbe.channelsTotal + tenantChannels.length,
             tenantsFailed,
+            ...(connectedChannelKeys !== undefined ? { connectedChannelKeys } : {}),
           });
         } catch (err) {
           await sendIpc({

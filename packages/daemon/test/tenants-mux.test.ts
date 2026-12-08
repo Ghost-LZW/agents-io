@@ -795,4 +795,27 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
     const joined = await inviteJoinApprove(gw.config.socketPath, 'box-standalone');
     expect(new URL(joined.body.wsUrl).pathname).toBe('/executor');
   });
+
+  it('Tenants.healthProbe reports muxesOk: false and names the dead surface when a started shared HttpMux stops listening #TN-8', async () => {
+    const h = await startMultiTenantHost({
+      raw: {
+        executors: { listen: { host: '127.0.0.1', port: 0 } },
+        channels: [{ type: 'mailbox', listen: { host: '127.0.0.1', port: 0 } }],
+      },
+      tenants: {
+        alice: { executors: {} },
+      },
+    });
+    const probeOk = await h.tenants.healthProbe();
+    expect(probeOk.muxesOk).toBe(true);
+    expect(probeOk.muxError).toBeUndefined();
+
+    const execMux = (h.tenants as unknown as { executorsMux?: { close(): Promise<void> } }).executorsMux;
+    expect(execMux).toBeDefined();
+    await execMux!.close();
+
+    const probeDead = await h.tenants.healthProbe();
+    expect(probeDead.muxesOk).toBe(false);
+    expect(probeDead.muxError).toContain('executors');
+  });
 });

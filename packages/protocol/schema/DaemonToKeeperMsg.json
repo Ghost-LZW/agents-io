@@ -137,6 +137,9 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "tenant": {
+                "type": "string"
+              },
               "state": {
                 "anyOf": [
                   {

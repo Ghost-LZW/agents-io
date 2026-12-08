@@ -224,6 +224,8 @@ export type DaemonBackupDoneMsg = Static<typeof DaemonBackupDoneMsg>;
 export const DaemonServingChannel = Type.Object({
   id: Type.String({ minLength: 1 }),
   account: Type.String({ minLength: 1 }),
+  /** Named tenant holding this channel (omitted for the default tenant). */
+  tenant: Type.Optional(Type.String()),
   state: Type.Union([
     Type.Literal('starting'),
     Type.Literal('running'),

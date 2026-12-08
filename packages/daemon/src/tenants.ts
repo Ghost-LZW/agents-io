@@ -26,7 +26,7 @@ import {
   type TenantFrames,
   type TenantsSettings,
 } from '@agents-io/kernel';
-import { EXEC_LIMITS, type HostRequestFrame, type KernelHttp, type TenantApplyResult, type TenantListResult, type TenantRemoveResult, type TenantView } from '@agents-io/protocol';
+import { EXEC_LIMITS, type DaemonServingChannel, type HostRequestFrame, type KernelHttp, type TenantApplyResult, type TenantListResult, type TenantRemoveResult, type TenantView } from '@agents-io/protocol';
 import { DEFAULT_REMOTE_TARGET, builtinChannels } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 
@@ -305,6 +305,10 @@ export interface TenantsPrepareResult {
 export interface TenantsHealthProbe {
   tenantsFailed: number;
   tenants: Array<{ name: string; state: string; ok: boolean; error?: string }>;
+  channels: DaemonServingChannel[];
+  muxesOk: boolean;
+  muxError?: string;
+  warnings?: string[];
 }
 
 /**
@@ -462,6 +466,62 @@ export class Tenants implements TenantFrames {
     this.consoleMux = undefined;
     this.consoleConfig = undefined;
     await Promise.all(muxes.map((m) => m.close().catch(() => undefined)));
+  }
+
+  /** Bound local URLs of started shared `HttpMux` listeners (for two-slot `serving.listeners`). */
+  muxListeners(): string[] {
+    const out: string[] = [];
+    for (const mux of [this.executorsMux, this.mailboxMux, this.consoleMux]) {
+      if (mux?.isListening()) {
+        out.push(mux.localUrl(''));
+      }
+    }
+    return out;
+  }
+
+  /** Channel health snapshots across all running tenants, namespaced with `tenant: <name>` for keeper `channelKey`. */
+  async servingChannels(): Promise<DaemonServingChannel[]> {
+    const running = [...this.kernels.values()]
+      .filter((k): k is Kernel & { gw: Gateway } => k.state === 'running' && k.gw !== undefined)
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const out: DaemonServingChannel[] = [];
+    for (const k of running) {
+      try {
+        const probe = await k.gw.healthProbe();
+        for (const ch of probe.channels) {
+          out.push({
+            id: ch.id,
+            account: ch.account,
+            tenant: k.name,
+            state: ch.state,
+            connected: ch.connected,
+            ...(ch.error !== undefined ? { error: ch.error } : {}),
+          });
+        }
+      } catch {
+        // Unhealthy or stopping tenant is surfaced by `healthProbe()`.
+      }
+    }
+    return out;
+  }
+
+  /** Non-fatal TN-6 `accountRefused` warnings across host and running tenants for operator visibility. */
+  refusedAccountWarnings(): string[] {
+    const out: string[] = [];
+    if (this.host) {
+      for (const [ch, why] of this.host.refusedAccounts()) {
+        out.push(`host channel ${ch} refused (${why})`);
+      }
+    }
+    const running = [...this.kernels.values()]
+      .filter((k): k is Kernel & { gw: Gateway } => k.state === 'running' && k.gw !== undefined)
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const k of running) {
+      for (const [ch, why] of k.gw.refusedAccounts()) {
+        out.push(`tenant "${k.name}" channel ${ch} refused (${why})`);
+      }
+    }
+    return out;
   }
 
   /** Shared-host `KernelHttp` view for a tenant (`undefined` when `tenants` is off, TN-5). */
@@ -692,17 +752,21 @@ export class Tenants implements TenantFrames {
     return k;
   }
 
-  private async stopKernel(name: string, o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[] }> {
+  private async stopKernel(
+    name: string,
+    o?: GatewayStopOptions,
+  ): Promise<{ clean: boolean; timedOut: string[]; channelsClosedAt?: number }> {
     const k = this.kernels.get(name);
     // Mark stopped before gw.stop() unmounts so draining requests return 503 instead of 404 (TN-2).
     this.syncMuxTenant(name, true);
-    let res: { clean: boolean; timedOut: string[] } = { clean: true, timedOut: [] };
+    let res: { clean: boolean; timedOut: string[]; channelsClosedAt?: number } = { clean: true, timedOut: [] };
     if (k?.gw) {
       try {
         const r = await k.gw.stop(o);
         res = {
           clean: r.clean,
           timedOut: r.timedOut.map((t) => `tenant:${name}:${t}`),
+          ...(r.channelsClosedAt !== undefined ? { channelsClosedAt: r.channelsClosedAt } : {}),
         };
       } catch (e) {
         this.print(`[aio ${name}] error: stop: ${(e as Error).message}`);
@@ -714,18 +778,24 @@ export class Tenants implements TenantFrames {
   }
 
   /** Every tenant's kernel (SIGTERM or handover drain; in parallel, each bounded by its own stop, RS-8). */
-  async stopAll(o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[] }> {
+  async stopAll(o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[]; channelsClosedAt?: number }> {
     this.stopping = true;
     await this.queue.catch(() => undefined);
     const results = await Promise.all([...this.kernels.keys()].map((n) => this.stopKernel(n, o)));
     const timedOut = results.flatMap((r) => r.timedOut);
-    return { clean: results.every((r) => r.clean) && timedOut.length === 0, timedOut };
+    const closedTimes = results.map((r) => r.channelsClosedAt).filter((t): t is number => t !== undefined);
+    return {
+      clean: results.every((r) => r.clean) && timedOut.length === 0,
+      timedOut,
+      ...(closedTimes.length > 0 ? { channelsClosedAt: Math.max(...closedTimes) } : {}),
+    };
   }
 
-  /** Health probe across all non-stopped tenants for two-slot probation / steady monitoring (TS-6). */
+  /** Health probe across all non-stopped tenants and started shared `HttpMux` listeners for two-slot probation / steady monitoring (TS-6, TN-8). */
   async healthProbe(): Promise<TenantsHealthProbe> {
     const names = [...this.kernels.keys()].sort();
     const tenants: Array<{ name: string; state: string; ok: boolean; error?: string }> = [];
+    const channels: DaemonServingChannel[] = [];
     let tenantsFailed = 0;
     for (const name of names) {
       const k = this.kernels.get(name)!;
@@ -740,6 +810,16 @@ export class Tenants implements TenantFrames {
       }
       try {
         const probe = await k.gw.healthProbe();
+        for (const ch of probe.channels) {
+          channels.push({
+            id: ch.id,
+            account: ch.account,
+            tenant: k.name,
+            state: ch.state,
+            connected: ch.connected,
+            ...(ch.error !== undefined ? { error: ch.error } : {}),
+          });
+        }
         if (!probe.ok) {
           tenantsFailed++;
           tenants.push({ name, state: 'running', ok: false, ...(probe.reason ? { error: probe.reason } : {}) });
@@ -751,7 +831,27 @@ export class Tenants implements TenantFrames {
         tenants.push({ name, state: 'running', ok: false, error: (e as Error).message });
       }
     }
-    return { tenantsFailed, tenants };
+    const deadMuxes: string[] = [];
+    for (const [label, mux] of [
+      ['executors', this.executorsMux],
+      ['mailbox', this.mailboxMux],
+      ['console', this.consoleMux],
+    ] as const) {
+      if (mux !== undefined && !mux.isListening()) {
+        deadMuxes.push(label);
+      }
+    }
+    const muxesOk = deadMuxes.length === 0;
+    const muxError = deadMuxes.length > 0 ? `shared mux stopped listening: ${deadMuxes.join(', ')}` : undefined;
+    const warnings = this.refusedAccountWarnings();
+    return {
+      tenantsFailed,
+      tenants,
+      channels,
+      muxesOk,
+      ...(muxError !== undefined ? { muxError } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 
   /**

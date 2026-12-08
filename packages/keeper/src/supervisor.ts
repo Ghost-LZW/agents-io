@@ -209,8 +209,8 @@ function nextId(prefix: string): string {
   return `${prefix}_${randomBytes(6).toString('hex')}`;
 }
 
-function channelKey(ch: Pick<DaemonServingChannel, 'id' | 'account'>): string {
-  return `${ch.id}:${ch.account}`;
+function channelKey(ch: Pick<DaemonServingChannel, 'id' | 'account' | 'tenant'>): string {
+  return ch.tenant ? `${ch.tenant}:${ch.id}:${ch.account}` : `${ch.id}:${ch.account}`;
 }
 
 function isDaemonMsg(raw: unknown): raw is DaemonToKeeperMsg {

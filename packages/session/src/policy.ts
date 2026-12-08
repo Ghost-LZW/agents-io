@@ -78,6 +78,16 @@ export interface DefaultPolicyOptions {
    * `ops` limits the operations (default all). Nothing listed: every contact is denied.
    */
   agentContacts?: AgentContactRule[];
+  /**
+   * Agent-tenant mode (`policy.agentOwner`, TN-7): non-owner turns stay restricted and route
+   * eligible approvals/questions to human/agent-rule owners (`routes: []`) when an active
+   * reach path exists.
+   */
+  agentOwner?: boolean;
+  /** Effective owner principal IDs (`policy.owners` + `identities` with `'owner'` label). */
+  ownerPrincipals?: () => readonly string[];
+  /** Whether an active non-default owner reach path exists for the request (black-hole guard for `agentOwner`). */
+  hasOwnerReach?: (req: BodyOf<'request.opened'>, ctx: TurnContext) => boolean;
 }
 
 /** One `policy.agentContacts` entry. */
@@ -149,6 +159,9 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       } else {
         profile = 'restricted';
       }
+      if (o.agentOwner && !allOwner) {
+        profile = 'restricted';
+      }
       return {
         harness: base.harness,
         model: base.model,
@@ -158,11 +171,18 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
     },
 
     async resolve(req: BodyOf<'request.opened'>, ctx: TurnContext): Promise<Resolver> {
+      const effectiveOwners = (): string[] => [...new Set(o.ownerPrincipals ? o.ownerPrincipals() : o.owners)];
+      const ownerInputs = ctx.inputs.length > 0 && ctx.inputs.every(hasOwnerStanding);
       // Explicit human-gated requests (e.g. credential proxy `approval: 'ask'`) must NEVER be
       // auto-allowed on `bypass` and must NEVER route to a stranger/guest.
       if (req.requireHuman === true) {
-        const ownerInputs = ctx.inputs.length > 0 && ctx.inputs.every(hasOwnerStanding);
-        const principals = new Set<string>(o.owners);
+        if (o.agentOwner && !ownerInputs && o.hasOwnerReach && !o.hasOwnerReach(req, ctx)) {
+          return {
+            kind: 'auto',
+            decision: { kind: 'deny', message: 'No active owner reach path is configured for agent-owner turn.' },
+          };
+        }
+        const principals = new Set<string>(effectiveOwners());
         for (const i of ctx.inputs) {
           if (isOwner(i.origin) && i.origin.principal?.id) {
             principals.add(i.origin.principal.id);
@@ -178,19 +198,50 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       // A question needs an actual answer from the turn's person. Auto-approving it gives
       // neither Codex nor Claude Code an answer and leaves their native request unresolved.
       if (req.kind === 'question') {
-        const principal = ctx.live?.startedBy ?? ctx.owner ?? ctx.inputs.find((i) => i.origin.principal)?.origin.principal?.id;
+        if (ctx.live?.startedBy) {
+          return {
+            kind: 'human',
+            principals: [ctx.live.startedBy],
+            routes: ctx.live.controlRoute ? [routeKey(ctx.live.controlRoute)] : [],
+          };
+        }
+        if (o.agentOwner && !ownerInputs) {
+          if (o.hasOwnerReach && !o.hasOwnerReach(req, ctx)) {
+            return {
+              kind: 'auto',
+              decision: { kind: 'deny', message: 'No active owner reach path is configured for agent-owner turn.' },
+            };
+          }
+          const principals = effectiveOwners();
+          return principals.length > 0
+            ? { kind: 'human', principals, routes: [] }
+            : { kind: 'auto', decision: { kind: 'deny', message: 'No reachable person can answer this question.' } };
+        }
+        const principal = ctx.owner ?? ctx.inputs.find((i) => i.origin.principal)?.origin.principal?.id;
         const route = ctx.live?.controlRoute ?? ctx.replyRoute;
         return principal && route
           ? { kind: 'human', principals: [principal], routes: [routeKey(route)] }
           : { kind: 'auto', decision: { kind: 'deny', message: 'No reachable person can answer this question.' } };
       }
-      if (ctx.run.profile === 'bypass') return { kind: 'auto', decision: { kind: 'allow_once' } };
+      if (ctx.run.profile === 'bypass' && !(o.agentOwner && !ownerInputs)) return { kind: 'auto', decision: { kind: 'allow_once' } };
       // A turn carrying a live's delegation (decision 11 amendment): the speaker was not the owner,
       // or could not be told. Not denied outright: asked of whoever started the live, in the chat
       // they started it from, where the request's card shows up. No identified starter: nobody to ask.
       const live = ctx.live;
       if (live?.startedBy) {
         return { kind: 'human', principals: [live.startedBy], routes: live.controlRoute ? [routeKey(live.controlRoute)] : [] };
+      }
+      if (o.agentOwner) {
+        if (o.hasOwnerReach && !o.hasOwnerReach(req, ctx)) {
+          return {
+            kind: 'auto',
+            decision: { kind: 'deny', message: 'No active owner reach path is configured for agent-owner turn.' },
+          };
+        }
+        const principals = effectiveOwners();
+        if (principals.length > 0) {
+          return { kind: 'human', principals, routes: [] };
+        }
       }
       return { kind: 'auto', decision: { kind: 'deny', message: 'not allowed in restricted profile' } };
     },
@@ -221,6 +272,20 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
     },
 
     async escalate(_req: BodyOf<'request.opened'>, ctx: TurnContext): Promise<Resolver> {
+      const ownerPrincipals = [...new Set(o.ownerPrincipals ? o.ownerPrincipals() : o.owners)];
+      const ownerSet = new Set(ownerPrincipals);
+      const isOwnerTurn =
+        ctx.inputs.length > 0
+          ? ctx.inputs.every(hasOwnerStanding)
+          : ctx.owner !== undefined && ctx.owner !== null && ownerSet.has(ctx.owner);
+      if (o.agentOwner && !isOwnerTurn) {
+        const principals = ownerPrincipals.length > 0 ? ownerPrincipals : ctx.owner ? [ctx.owner] : [];
+        return {
+          kind: 'human',
+          principals,
+          routes: [],
+        };
+      }
       const owner = ctx.owner ?? null;
       return {
         kind: 'human',

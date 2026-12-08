@@ -1212,6 +1212,9 @@ export class Gateway {
       watchAllowlist: c.policy.watchAllowlist,
       watchLimit: c.policy.watchLimit,
       agentContacts: c.policy.agentContacts,
+      agentOwner: c.policy.agentOwner,
+      ownerPrincipals: () => this.ownerPrincipals(),
+      hasOwnerReach: (req, ctx) => this.ioRuleEngine.allowsHeadlessUpgrade(req, ctx),
       run: c.harnesses[c.defaultHarness]!.run,
     });
     const local = {
@@ -1305,7 +1308,7 @@ export class Gateway {
             };
           }
         }
-        if (!hostDenied && !hostForcedHuman) {
+        if (!hostDenied && !hostForcedHuman && req.requireHuman !== true) {
           const owners = this.ownerPrincipals();
           const ownersSet = new Set(owners);
           const isOwnerInput = (origin: Origin | undefined): boolean => {
@@ -1333,14 +1336,11 @@ export class Gateway {
                 targetsOwner || owners.length === 0
                   ? fed
                   : this.feedDeliverer.expandOwnerResolver({ ...fed, principals: owners });
-              const matched =
-                req.requireHuman === true
-                  ? undefined
-                  : this.ioRuleEngine.matchAgentAnswer(
-                      req,
-                      ctx,
-                      fallback.kind === 'human' ? fallback : fed,
-                    );
+              const matched = this.ioRuleEngine.matchAgentAnswer(
+                req,
+                ctx,
+                fallback.kind === 'human' ? fallback : fed,
+              );
               if (matched) return matched;
               if (ruleTargetsOwner && !targetsOwner && owners.length > 0) {
                 return fallback;
@@ -2689,6 +2689,12 @@ export class Gateway {
       gw.feedDeliverer.start();
       for (const dep of gw.o.config.legacyRuleDeprecations ?? []) {
         gw.log('warn', `config: ${dep}`);
+      }
+      if (gw.o.config.policy.agentOwner && !gw.hasOwnerReach()) {
+        gw.log(
+          'warn',
+          'policy.agentOwner is true, but no active owner reach path (rules[] channel/agent/inbox step or legacy feed/appointments) is reachable; non-owner requests will be denied',
+        );
       }
       // Step 8: recovery complete; release inbound traffic.
       gw.refusingInbound = false;
@@ -4422,9 +4428,11 @@ export class Gateway {
       plan: async (draft) => {
         const p = await policy.plan(draft);
         // Preserve the captured open profile on a self-wake so `agent.profile` neither escalates a
-        // downgraded session nor breaks an owner-upgraded session on a fixed-profile harness (`ID-6`, `WN-3`).
+        // downgraded session nor breaks an owner-upgraded session on a fixed-profile harness (`ID-6`, `WN-3`),
+        // and never let `agent.profile` upgrade a non-owner turn under `policy.agentOwner` (`TN-7`).
         const isSelfWake = draft.inputs.length > 0 && draft.inputs.every((i) => trustedWakeStanding(i)?.kind === 'self');
-        return { ...agentRun(agent, inst), profile: isSelfWake ? p.profile : (agent.profile ?? p.profile) };
+        const forcePolicyProfile = isSelfWake || (this.o.config.policy.agentOwner && p.profile === 'restricted');
+        return { ...agentRun(agent, inst), profile: forcePolicyProfile ? p.profile : (agent.profile ?? p.profile) };
       },
     };
   }
@@ -9637,6 +9645,7 @@ ${a.summary}` }],
     | 'lookupExpiredRequest'
     | 'maxDelegationDepth'
     | 'ownerPrincipals'
+    | 'agentOwner'
   > {
     return {
       requestWaitPolicy: (req, ctx) => this.resolveRequestWaitPolicy(sessionKey, req, ctx),
@@ -9647,6 +9656,7 @@ ${a.summary}` }],
       lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
       maxDelegationDepth: this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ownerPrincipals: () => this.ownerPrincipals(),
+      agentOwner: this.o.config.policy.agentOwner,
     };
   }
 
@@ -10328,6 +10338,33 @@ ${a.summary}` }],
   private ownerPrincipals(): string[] {
     const local = this.o.config.local.principal;
     return [...new Set([...this.configuredOwnerPrincipals(), ...(local.labels.includes(OWNER_LABEL) ? [local.id] : [])])];
+  }
+
+  /** Coarse startup check whether any active non-default reach path exists for `policy.agentOwner` warning (`TN-7`). */
+  private hasOwnerReach(): boolean {
+    const active = this.ioRules.getPlanningRules({ includeAll: false });
+    for (const rule of active) {
+      if (rule.source === 'default') continue;
+      if (!rule.on.some((ev) => ev === 'request' || ev === 'approval' || ev === 'question')) continue;
+      for (const step of rule.steps) {
+        if (step.target.kind === 'inbox' && (step.standing ?? 'answer') === 'answer') return true;
+        if (step.target.kind === 'agent' && step.standing === 'answer') {
+          if (!this.validateRuleDelegateSession(step.target.sessionKey, 'answer', { checkEnded: true })) return true;
+        }
+        if (step.target.kind === 'channel' && (step.standing ?? 'answer') === 'answer') {
+          const ch = this.channelFor({ channel: step.target.channel, account: step.target.account ?? 'default' });
+          const own = this.ownerRoute();
+          if (
+            ch &&
+            (step.target.conversationId !== undefined ||
+              (own !== null && own.channel === step.target.channel && own.account === ch.account))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   /**

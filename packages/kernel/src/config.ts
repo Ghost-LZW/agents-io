@@ -726,6 +726,8 @@ const KernelFile = Type.Object(
           appointments: Type.Optional(Type.Array(AppointmentEntrySection)),
           /** Maximum delegation chain depth across appointed-agent reviews (default 3, bounds [1, 6]). */
           maxDelegationDepth: Type.Optional(Type.Integer({ minimum: MIN_DELEGATION_DEPTH, maximum: MAX_DELEGATION_DEPTH })),
+          /** Agent-tenant mode (`TN-7`, default false): routes non-owner requests to owner/agent rules without exposing approval cards to external chats. */
+          agentOwner: Type.Optional(Type.Boolean()),
         },
         Closed,
       ),
@@ -1054,6 +1056,8 @@ export interface Config {
     appointments?: AppointmentConfig[];
     /** `policy.maxDelegationDepth` (`RQ-8`): max causal delegation chain depth (default 3, bounds [1, 6]). */
     maxDelegationDepth?: number;
+    /** `policy.agentOwner` (`TN-7`): tenant runs in agent-owner mode (default false). */
+    agentOwner: boolean;
   };
   /** Owner watches from the config file. */
   watches: (WatchDraft & { id: string })[];
@@ -1674,6 +1678,10 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const backends = resolveBackends(c.backends);
   checkTable({ agents, defaultAgent, owners, identities, table, ownerSessionKey, localSession, backends: Object.keys(backends) });
   const effectiveOwners = ownerPrincipalsOf([ownerIdentities(owners), identities]);
+  const agentOwner = c.policy?.agentOwner === true;
+  if (agentOwner && effectiveOwners.length === 0) {
+    fail('policy.agentOwner: true requires at least one human owner in policy.owners or identities (with label "owner")');
+  }
   const defaultAppointedBy = effectiveOwners[0] ?? c.local?.principal ?? 'local:owner';
   const policyAppointments = validateAppointments(c.policy?.appointments, defaultAppointedBy);
   const maxDelegationDepth = validateMaxDelegationDepth(c.policy?.maxDelegationDepth);
@@ -1763,6 +1771,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       ...(policyRequests !== undefined ? { requests: policyRequests } : {}),
       ...(policyAppointments !== undefined ? { appointments: policyAppointments } : {}),
       ...(maxDelegationDepth !== undefined ? { maxDelegationDepth } : {}),
+      agentOwner,
     },
     watches: c.watches ?? [],
     schedules: c.schedules ?? [],
