@@ -326,4 +326,42 @@ describe('Compositor', () => {
     expect(last.sections).toContainEqual({ kind: 'status', text: 'Outcome unknown' });
     expect(last.actions).toBeUndefined();
   });
+
+  it('fails closed on unauthorized empty-routes human requests when turnInputs is missing or after restore with steered guest input #TN-7', async () => {
+    const extRoute = { channel: 'fake', account: 'default', conversationId: 'ext-1' };
+    const guestInput = {
+      inputId: 'in_guest',
+      origin: { kind: 'human' as const, principal: { id: 'fake:stranger', labels: [] }, evidence: 'platform_signed' as const, via: 'fake', adapter: 'fake' },
+      content: [{ type: 'text' as const, text: 'hi' }],
+      replyRoute: extRoute,
+    };
+    const ownerInput = {
+      inputId: 'in_owner',
+      origin: { kind: 'human' as const, principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed' as const, via: 'fake', adapter: 'fake' },
+      content: [{ type: 'text' as const, text: 'hi' }],
+      replyRoute: extRoute,
+    };
+
+    // (a) Missing turnInputs (turn.delivery_added without prior turn.started) fails closed for non-empty principals + routes: []
+    const w1 = rig();
+    w1.append({ t: 'turn.delivery_added', turnId: 't_missing', route: extRoute, reason: 'mirror' }, { turnId: 't_missing' });
+    w1.append({ ...opened, resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } }, { turnId: 't_missing', audience: 'approval' });
+    await until(() => w1.channel.sent.length === 1);
+    expect(hasAllow(w1.channel)).toBe(false);
+    expect(w1.channel.sent[0]!.edits.every((ed) => !(ed.actions ?? []).some((a) => a.label === 'Allow'))).toBe(true);
+
+    // (b) restore() replays steered non-owner input after turn.started so approval buttons stay suppressed
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const channel = new FakeChannel('fake', defaultChannelCaps);
+    hub.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'input.admitted', inputId: 'in_owner', disposition: 'new_turn', input: ownerInput } });
+    hub.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'turn.started', turnId: 't1', inputIds: ['in_owner'], replyRoute: extRoute, run: { harness: 'fake', model: 'm', profile: 'restricted' } } });
+    hub.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'input.admitted', inputId: 'in_guest', disposition: 'steer', input: guestInput } });
+    hub.append(SESSION, { ts: Date.now(), ...ev, body: { ...opened, requestId: 'q_restore', kind: 'question', title: 'Secret?', questions: [{ id: 'q1', text: 'Key?' }], allowedDecisions: ['answer'] }, audience: 'approval' });
+    const c = new Compositor({ hub, sessionKey: SESSION, adapter: channel, outbox: new Outbox({ hub, sleep: async () => {} }), throttleMs: 5 });
+    c.start();
+    cleanups.push(() => c.stop());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(channel.sent).toHaveLength(0);
+  });
 });

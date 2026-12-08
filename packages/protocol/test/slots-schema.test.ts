@@ -173,7 +173,10 @@ describe('two-slot protocol schemas', () => {
         pid: 12400,
         startedAt: 1733600000000,
         dbMinReaderVersion: 1,
-        channels: [{ id: 'lark-bot', account: 'default', state: 'running', connected: true }],
+        channels: [
+          { id: 'lark-bot', account: 'default', state: 'running', connected: true },
+          { id: 'mailbox', account: 'me', tenant: 'alice', state: 'running', connected: true },
+        ],
         listeners: ['local', 'console'],
         handoverReadyMs: 420,
         adoptSupported: true,

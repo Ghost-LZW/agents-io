@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { InputRecord, Origin, TurnContext } from '@agents-io/protocol';
+import type { BodyOf, InputRecord, Origin, TurnContext } from '@agents-io/protocol';
 import { defaultPolicy } from '../src/index.js';
 import { input, origin, route } from './helpers.js';
 
@@ -328,5 +328,126 @@ describe('defaultPolicy.resolve requireHuman', () => {
       principals: ['fake:alice'],
       routes: [],
     });
+  });
+
+  it('agentOwner mode keeps non-owner and self-wake turns restricted, emits routes: [] in resolve/escalate, and applies black-hole guard #TN-7 #RQ-6', async () => {
+    let reach: boolean | ((req: BodyOf<'request.opened'>) => boolean) = true;
+    const ap = defaultPolicy({
+      owners: [],
+      agentOwner: true,
+      ownerPrincipals: () => ['fake:alice-id'],
+      hasOwnerReach: (req) => (typeof reach === 'function' ? reach(req) : reach),
+    });
+    const guestRoute = route('guest-chat', 'guest');
+    const guestInput = { ...input('g1', { principal: null }), replyRoute: guestRoute };
+    const timerOrigin: Origin = {
+      kind: 'system',
+      principal: { id: 'system:timer', labels: ['system'] },
+      evidence: 'device_only',
+      via: 'timer:lt_1',
+      adapter: 'timer',
+    };
+    const selfWake: InputRecord = { ...input('w2'), origin: timerOrigin, wakeStanding: { kind: 'self', profile: 'bypass', timerId: 'lt_2' } };
+
+    // Non-owner turn AND self-wake stay restricted (never bypass).
+    expect((await ap.plan({ sessionKey: 's', inputs: [guestInput], previous: null })).profile).toBe('restricted');
+    expect((await ap.plan({ sessionKey: 's', inputs: [selfWake], previous: null })).profile).toBe('restricted');
+
+    // Outbound stays bounded to replyRoute + policy.routes.
+    expect(
+      await ap.outbound({
+        from: { sessionKey: 's', turnId: 't1', run: { harness: 'fake', model: 'm', profile: 'restricted' }, inputs: [guestInput], replyRoute: guestRoute },
+        to: guestRoute,
+      }),
+    ).toBe('allow');
+    expect(
+      await ap.outbound({
+        from: { sessionKey: 's', turnId: 't1', run: { harness: 'fake', model: 'm', profile: 'restricted' }, inputs: [guestInput], replyRoute: guestRoute },
+        to: route('other-chat'),
+      }),
+    ).toBe('deny');
+
+    // Non-owner restricted approval & question resolve to ownerPrincipals with routes: [] when reach exists.
+    const approvalReq = {
+      t: 'request.opened' as const,
+      requestId: 'r_app',
+      kind: 'tool_approval' as const,
+      title: 'Run tool',
+      risk: { writes: true },
+      allowedDecisions: ['allow_once', 'deny'] as ('allow_once' | 'deny')[],
+      allowAlways: false,
+      defaultDeny: true,
+    };
+    const questionReq = {
+      t: 'request.opened' as const,
+      requestId: 'r_q',
+      kind: 'question' as const,
+      title: 'Pick one',
+      risk: {},
+      allowedDecisions: ['answer'] as ('answer')[],
+      allowAlways: false,
+      defaultDeny: false,
+      questions: [{ id: 'q1', text: 'Pick?' }],
+    };
+    const guestCtx = {
+      sessionKey: 's',
+      turnId: 't1',
+      run: { harness: 'fake', model: 'm', profile: 'restricted' },
+      inputs: [guestInput],
+      replyRoute: guestRoute,
+    };
+    expect(await ap.resolve(approvalReq, guestCtx)).toEqual({
+      kind: 'human',
+      principals: ['fake:alice-id'],
+      routes: [],
+    });
+    expect(await ap.resolve(questionReq, guestCtx)).toEqual({
+      kind: 'human',
+      principals: ['fake:alice-id'],
+      routes: [],
+    });
+    expect(await ap.escalate(approvalReq, guestCtx)).toEqual({
+      kind: 'human',
+      principals: ['fake:alice-id'],
+      routes: [],
+    });
+
+    // Preserves ctx.live?.startedBy.
+    expect(
+      await ap.resolve(questionReq, {
+        ...guestCtx,
+        live: { liveId: 'L1', startedBy: 'fake:bob', controlRoute: route('bob-dm') },
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:bob'],
+      routes: ['fake:default:bob-dm'],
+    });
+
+    // Defense-in-depth: even if caller passed ctx.run.profile === 'bypass', non-owner turn under agentOwner never auto-allows.
+    expect(
+      await ap.resolve(approvalReq, {
+        ...guestCtx,
+        run: { harness: 'fake', model: 'm', profile: 'bypass' },
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice-id'],
+      routes: [],
+    });
+
+    // Black-hole guard evaluates per-request reach (e.g. agent-only reach denies requireHuman/high-risk).
+    reach = (r) => r.kind === 'question' && r.requireHuman !== true;
+    expect(await ap.resolve(approvalReq, guestCtx)).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    expect(await ap.resolve(questionReq, guestCtx)).toEqual({
+      kind: 'human',
+      principals: ['fake:alice-id'],
+      routes: [],
+    });
+
+    // Black-hole guard denies when hasOwnerReach() is false.
+    reach = false;
+    expect(await ap.resolve(approvalReq, guestCtx)).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    expect(await ap.resolve(questionReq, guestCtx)).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
   });
 });

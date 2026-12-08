@@ -50,7 +50,7 @@ export class HttpMux {
   }
 
   isListening(): boolean {
-    return this.server !== undefined && this.bound !== undefined;
+    return this.server !== undefined && this.bound !== undefined && this.server.listening;
   }
 
   /** Bound loopback URL + `pathPrefix` (`""` for default tenant, `"/t/<name>"` for named). */

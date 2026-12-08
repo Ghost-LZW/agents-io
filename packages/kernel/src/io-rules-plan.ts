@@ -922,6 +922,8 @@ export interface IoRuleRuntimeChecks {
   isAskingSessionObserved?: boolean;
   /** Dynamic live host bindings synthesized ephemerally as `legacy:host-binding:<norm>:requests`. */
   hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[];
+  /** Explicit human-only confirmation guard (`CP-1`): excludes agent-answer steps when true. */
+  requireHuman?: boolean;
 }
 
 function matchSessionPatterns(patterns: readonly string[], sessionKey: string | undefined): number {
@@ -963,7 +965,7 @@ function eventMatchesRule(rule: IoRule, sample: IoRuleTestSample, noticeCode?: s
   return false;
 }
 
-function effectiveAgentKindsForRule(rule: IoRule): RequestKind[] {
+export function effectiveAgentKindsForRule(rule: IoRule): RequestKind[] {
   if (rule.when?.kinds) {
     return rule.when.kinds.filter((k) => k !== 'permissions');
   }
@@ -1322,6 +1324,10 @@ export function planIoEvent(
         }
         if (isObservedScreenCard || isAskingObserved) {
           recordSkip(rule.id, idx, step.target, 'answer', 'observed_screen_card', 'observed terminal requests are human-only');
+          continue;
+        }
+        if (runtimeChecks.requireHuman === true) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'high_risk_human_only', 'requireHuman requests are human-only (CP-1)');
           continue;
         }
         if (sample.hasSecretQuestion === true) {
