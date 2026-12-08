@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, delimiter, join as joinPath } from 'node:path';
+import { basename, delimiter, dirname, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { runSecretCli } from '@agents-io/protocol';
+import {
+  collectSkillInputsFromModules,
+  hasCurrentSkill,
+  runSecretCli,
+  runSkillAction,
+  type SkillCliAction,
+  type SkillOpOptions,
+} from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
-import { readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
+import { loadExecutorHarnessModules, readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
 import { runExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
@@ -48,10 +55,10 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json] | secret (set <name> | list [--json] | rm <name>) [--dir <path>]   [--state <dir>] [--config <file>] [--verbose]
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json] | secret (set <name> | list [--json] | rm <name>) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
 exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
 
-const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload', 'secret']);
+const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload', 'secret', 'skill']);
 const TIMEOUT_COMMANDS = new Set(['models', 'update', 'rollback', 'keeper-reload']);
 const SLOTS_COMMANDS = new Set(['keep', 'status', 'update', 'rollback', 'keeper-reload']);
 const WAIT_COMMANDS = new Set(['update', 'rollback']);
@@ -141,14 +148,48 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     ];
     return runSecretCli(secretArgv, { stateDir, env });
   }
+  if (cmd === 'skill') {
+    const unsupported = ([
+      'follow',
+      'dry-run',
+      'list',
+      'resolve',
+      'timeout',
+      'no-run',
+      'socket',
+      'verbose',
+      'slots-dir',
+      'seed',
+      'link',
+      'probation',
+      'sha256',
+      'force',
+      'retry',
+      'wait',
+      'wait-probation',
+      'state',
+    ] as const).find((flag) => values[flag] !== undefined);
+    if (unsupported) {
+      process.stderr.write(`${prog} skill: unsupported option --${unsupported}\n${USAGE}\n`);
+      return 2;
+    }
+    const skillArgv = [
+      ...rest,
+      ...(values.dir !== undefined ? ['--dir', values.dir] : []),
+      ...(values.config !== undefined ? ['--config', values.config] : []),
+      ...(values.json ? ['--json'] : []),
+      ...(values.help ? ['--help'] : []),
+    ];
+    return runExecutorSkillCommand(skillArgv, env);
+  }
   if (values.help || !cmd) {
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
-  if (values.dir !== undefined) return (process.stderr.write(`${prog}: --dir is an option of secret\n${USAGE}\n`), 2);
+  if (values.dir !== undefined) return (process.stderr.write(`${prog}: --dir is an option of secret and skill\n${USAGE}\n`), 2);
   if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
-  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, panes clean, secret (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, panes clean, secret, skill (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
   if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
   if (!SLOTS_COMMANDS.has(cmd) && values['slots-dir'] !== undefined) return (process.stderr.write(`${prog}: --slots-dir is an option of keep, status, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
@@ -244,6 +285,14 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     } catch (e) {
       if (e instanceof JoinError) return (log('error', e.message), 1);
       throw e;
+    }
+    try {
+      const skillOpts = await collectExecutorSkillOptions({ configPath, env });
+      if (!hasCurrentSkill(skillOpts)) {
+        log('info', 'tip: run `aio skill install` so hand-opened agents know how to reach other sessions');
+      }
+    } catch {
+      // Best-effort hint only.
     }
     if (values['no-run']) return 0;
     try {
@@ -529,6 +578,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
                                                opened here whose agent ended
   aio secret (set <name> | list [--json] | rm <name>) [--dir <path>]
                                                manage this machine's named-secret store (values on stdin only)
+  aio skill (install | status | remove) [--dir <path>] [--json]
+                                               install, inspect, or remove the aio-reach skill for hand-opened agents
   aio exec --help                              the options`;
 
 /** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */
@@ -568,11 +619,93 @@ export function shadowedAio(path: string | undefined, self: string): string | un
   return undefined;
 }
 
+const SKILL_USAGE = 'usage: aio skill (install | status | remove) [--dir <path>] [--json]';
+
+function readOptionalExecutorHarnesses(configPath: string): unknown {
+  try {
+    if (!existsSync(configPath)) return undefined;
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return (parsed as { harnesses?: unknown }).harnesses;
+    }
+  } catch {
+    // Missing or unreadable config never blocks `aio skill`.
+  }
+  return undefined;
+}
+
+export async function collectExecutorSkillOptions(
+  opts: { configPath?: string; env?: NodeJS.ProcessEnv; dir?: string } = {},
+): Promise<SkillOpOptions> {
+  const env = opts.env ?? process.env;
+  const configPath = opts.configPath ?? defaultConfigPath(env);
+  const harnesses = readOptionalExecutorHarnesses(configPath);
+  const modules = await loadExecutorHarnessModules();
+  const { specs, instanceDirs } = collectSkillInputsFromModules({
+    modules,
+    harnesses,
+    configBaseDir: dirname(configPath),
+    env,
+  });
+  return {
+    specs,
+    instanceDirs,
+    ...(opts.dir !== undefined ? { extraDirs: [opts.dir] } : {}),
+    env,
+  };
+}
+
+async function runExecutorSkillCommand(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  o: { out?: (s: string) => void; err?: (s: string) => void } = {},
+): Promise<number> {
+  const out = o.out ?? ((s: string) => void process.stdout.write(s));
+  const err = o.err ?? ((s: string) => void process.stderr.write(s));
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      options: {
+        dir: { type: 'string' },
+        json: { type: 'boolean' },
+        config: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    err(`aio skill: ${e instanceof Error ? e.message : String(e)}\n${SKILL_USAGE}\n`);
+    return 2;
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    out(`${SKILL_USAGE}\n`);
+    return 0;
+  }
+  const [sub, ...extra] = positionals;
+  if (extra.length > 0 || (sub !== 'install' && sub !== 'status' && sub !== 'remove')) {
+    err(`${SKILL_USAGE}\n`);
+    return 2;
+  }
+  if (values.dir !== undefined && !values.dir.trim()) {
+    err(`aio skill: --dir requires a path\n${SKILL_USAGE}\n`);
+    return 2;
+  }
+  const skillOpts = await collectExecutorSkillOptions({
+    ...(values.config !== undefined ? { configPath: values.config } : {}),
+    env,
+    ...(values.dir !== undefined ? { dir: values.dir } : {}),
+  });
+  return runSkillAction(sub as SkillCliAction, { ...skillOpts, ...(values.json ? { json: true } : {}) }, { out, err });
+}
+
 /** `aio …` on a machine with only the executor: `aio exec <op> …` is this program's `<op> …`; agent reach ops run over `AIO_SOCKET`; anything else gets the help. */
 export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
   if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
   if (argv[0] === 'secret') return main(argv, env, 'aio');
   if (argv[0] === 'hold-daemon') return main(argv, env, 'aio');
+  if (argv[0] === 'skill') return runExecutorSkillCommand(argv.slice(1), env, o);
   if (argv[0] && REACH_CLI_COMMANDS.has(argv[0])) return runReachCli(argv, env);
   const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);
   const write = help ? (o.out ?? ((s) => void process.stdout.write(s))) : (o.err ?? ((s) => void process.stderr.write(s)));

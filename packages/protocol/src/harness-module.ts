@@ -136,6 +136,18 @@ export interface HarnessKernel {
   moduleOn?(id: string): boolean;
 }
 
+/** Where a harness kind looks for user-level skills (`defaults.skillDirs`). */
+export interface SkillDirSpec {
+  /** Environment variables pointing to the harness's config dir. */
+  readonly env?: readonly string[];
+  /** Default config dirs to check when already present on disk. */
+  readonly defaultDirs?: readonly string[];
+  /** Instance config key holding a custom config dir. */
+  readonly instanceDirKey?: string;
+  /** Subdirectory inside the config dir where skills live. */
+  readonly subdir: string;
+}
+
 /**
  * A harness kind: what a config entry `{ "use": "<kind>", … }` means. The host owns the keys every
  * instance has (`use`, `env`, `cwd`, `run`, `profiles`, `options`), the instance names and the
@@ -182,6 +194,8 @@ export interface HarnessModule<L = unknown> {
     readonly modelEnv?: string;
     /** Variables naming this harness's config dir: a session launch may set them only under roots (`sessionParams.envPathRoots`). */
     readonly configDirEnv?: readonly string[];
+    /** Where this harness looks for user skills; targets are added only when the base config dir already exists. */
+    readonly skillDirs?: readonly SkillDirSpec[];
   };
   /**
    * Its section of the older single `harness` block (`harness.<kind>`), which becomes an instance

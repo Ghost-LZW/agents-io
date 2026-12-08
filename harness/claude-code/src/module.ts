@@ -93,7 +93,12 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   kind: 'claude-code',
   schema: Instance,
   resumeCommand: (nativeId) => `claude --resume ${nativeId}`,
-  defaults: { model: 'haiku', modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL', configDirEnv: ['CLAUDE_CONFIG_DIR'] },
+  defaults: {
+    model: 'haiku',
+    modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL',
+    configDirEnv: ['CLAUDE_CONFIG_DIR'],
+    skillDirs: [{ env: ['CLAUDE_CONFIG_DIR'], defaultDirs: ['~/.claude'], instanceDirKey: 'configDir', subdir: 'skills' }],
+  },
   declares: CLAUDE_CODE_DECLARATIONS,
   launchMaterial: CLAUDE_CODE_LAUNCH_MATERIAL,
   // The adapter reads them from the open options (`ClaudeCodeOptions.profiles`), as it always has.

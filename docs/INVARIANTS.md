@@ -2264,6 +2264,17 @@
 
 ---
 
+## 14h. Agent Reach Skill（SK）
+
+### SK-1 The aio-reach skill stays within budget, names only existing CLI commands and flags, and is never overwritten once edited
+
+- **承诺**：`REACH_SKILL_TEXT` (`aio-reach`) is defined once in `packages/protocol/src/reach-skill.ts` (`<= 1536` bytes UTF-8, frontmatter `description` `<= 200` chars, includes a "when not to use" sentence, and matches `REACH_SKILL_SHA256`), and every backticked `aio ...` command and flag in `REACH_SKILL_TEXT` exists on both `packages/daemon/src/cli.ts` and `packages/executor/src/reach-cli.ts`. `aio skill install|status|remove` tracks written hashes in `$XDG_STATE_HOME/agents-io/skills.json` (user state dir `0700` checked via `lstat`, written atomically via `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp file + `rename`) with zero extra metadata files in the skill folder, checks `<base>`, `<base>/aio-reach`, and `SKILL.md` for symlinks, foreign uid, and `0o022` writable bits, targets `~/.agents/skills` and harness `defaults.skillDirs` whose base config directory already exists (never creating stray harness config directories), refuses host-home writes under a non-local `--tenant` unless `--dir` is explicitly given, and never overwrites or deletes a user-edited or foreign `SKILL.md` (`modified: left as is`).
+- **实现**：`packages/protocol/src/reach-skill.ts` (`REACH_SKILL_NAME`, `REACH_SKILL_MAX_BYTES`, `REACH_SKILL_DESC_MAX_CHARS`, `REACH_SKILL_TEXT`, `REACH_SKILL_SHA256`); `packages/protocol/src/harness-module.ts` (`SkillDirSpec`, `defaults.skillDirs`); `harness/claude-code/src/module.ts` (`defaults.skillDirs`); `packages/protocol/src/skill-install.ts` (`resolveSkillTargets`, `resolveSkillStatePath`, `installSkill`, `statusSkill`, `removeSkill`, `hasCurrentSkill`, `collectSkillInputsFromModules`, `runSkillAction`); `packages/daemon/src/skill-cmd.ts` (`collectDaemonSkillOptions`, `runDaemonSkill`, `serveSkillHint`); `packages/daemon/src/cli.ts` (`aio skill`, `serve` hint); `packages/executor/src/config.ts` (`loadExecutorHarnessModules`); `packages/executor/src/main.ts` (`aioLauncher` `skill` routing, `AIO_LAUNCHER_HELP`, `collectExecutorSkillOptions`, `join` hint).
+- **测试**：标签 `#SK-1`；`packages/protocol/test/reach-skill.test.ts`、`packages/daemon/test/skill.test.ts`、`packages/daemon/test/skill.local.test.ts`、`packages/executor/test/skill.local.test.ts`.
+- **状态**：已覆盖。
+
+---
+
 ## 15. 缺口
 
 按风险从高到低。"不成立"指读代码确认、与文档承诺相反；"未测"指承诺可能成立但没有测试守着。

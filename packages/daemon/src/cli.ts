@@ -49,6 +49,7 @@ import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant,
 import { WATCH_SPEC_HELP, WatchSpecError, formatWatch, parseDuration, parseWatchSpec } from './watch-spec.js';
 import { HOST_USAGE, printHostVersion, runHostCommand } from './host-cmd.js';
 import { applyServeOverrides, serveUnderKeeper } from './serve-keeper.js';
+import { runDaemonSkill, serveSkillHint } from './skill-cmd.js';
 
 /**
  * The CLI's exit codes, one table for every command (a command uses the ones its usage line names).
@@ -83,6 +84,8 @@ daemon
   aio serve     [--harness <instance>] [--token-file <path>]   (stable host token: read, or generated 0600)
   aio secret    (set <name> | list [--json] | rm <name>) [--dir <path>]
                                                                (manage this machine's named-secret store; values via stdin only)
+  aio skill     (install | status | remove) [--dir <path>] [--json]
+                                                               (install, inspect, or remove the aio-reach skill for hand-opened agents)
 
 local ends (as the local principal)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
@@ -394,6 +397,7 @@ const EXAMPLES: Record<string, string[]> = {
   'message-ack': ['aio message-ack --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --message-id om_1 --state done'],
   conversation: ['aio conversation create --operation-id op-7 --channel lark-bot --account me --title "incident 42" --member ou_1'],
   tenant: ['aio tenant list --json'],
+  skill: ['aio skill install', 'aio skill status --json', 'aio skill remove'],
 };
 
 /** Another name of a command (`aio help topics` is `aio topic`'s). */
@@ -613,6 +617,7 @@ export function parseCli(argv: string[]): CliArgs {
         interrupt: { type: 'boolean' },
         'revoke-appointment': { type: 'boolean' },
         'revoke-rule': { type: 'boolean' },
+        dir: { type: 'string' },
       },
     });
   } catch (e) {
@@ -873,6 +878,8 @@ async function serve(a: CliArgs): Promise<number> {
   if (presets.length) console.error(`[aio] presets: ${presets.join(', ')} (/preset <name> in a chat switches its session)`);
   console.error(`[aio] channels: ${c.channels.map((ch) => ch.type).join(', ') || 'none'}; owners: ${c.policy.owners.length}`);
   if (gw.console) console.error(`[aio] console API on ${gw.console.url} (login link: aio console-link)`);
+  const skillHint = serveSkillHint({ configPath: c.source?.path, env: process.env });
+  if (skillHint) console.error(skillHint);
   const stopped = new Promise<void>((done) => {
     let stopping = false;
     const stop = (sig: string) => {
@@ -6504,7 +6511,18 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const skillCmd = async (a: CliArgs): Promise<number> =>
+  runDaemonSkill({
+    rest: a.rest,
+    values: a.values,
+    ...(typeof a.values.dir === 'string' ? { dir: a.values.dir } : {}),
+    ...(a.values.json === true ? { json: true } : {}),
+    configPath: cliTenant ? cliTenant.path : str(a, 'config'),
+    env: cliEnv(),
+    ...(cliTenant ? { tenant: cliTenant } : {}),
+  });
+
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

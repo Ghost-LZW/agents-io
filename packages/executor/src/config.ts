@@ -167,6 +167,11 @@ const KINDS: Record<string, () => Promise<HarnessModule<any>>> = {
   codex: async () => (await import('@agents-io/harness-codex')).codexHarnessModule,
 };
 
+/** Load every harness module supported by this executor (e.g. for `defaults.skillDirs`). */
+export async function loadExecutorHarnessModules(): Promise<HarnessModule<any>[]> {
+  return Promise.all(Object.values(KINDS).map((load) => load()));
+}
+
 /** The programs `aio-exec join` looks for on PATH, and the instance it writes for each (§4.7). */
 export const DISCOVERABLE: readonly { name: string; bin: string; use: string }[] = [
   { name: 'claude', bin: 'claude', use: 'claude-code' },
