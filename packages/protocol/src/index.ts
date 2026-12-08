@@ -37,3 +37,5 @@ export * from './module.js';
 export * from './validate.js';
 export * from './preface.js';
 export * from './launch-material.js';
+export * from './secret-store.js';
+export * from './cred-proxy.js';

@@ -2157,6 +2157,17 @@
 
 ---
 
+## 14c. Credential Proxy & Named-Secret Store（CP）
+
+### CP-1 Named-secret store & executor-owned credential proxy: secrets never enter session env, matched rules inject fail-closed, approvals use ordinary requests, and every use is audited
+
+- **承诺**：Credential injection is **off by default** per harness instance and is owned exclusively by the machine that launches the harness (host or executor; refused on remote harness config `HX-2` and untrusted tenants `TN-3`). Named secrets live in an owner-only `0700` directory of `0600` files (`SecretStore`), verified via `lstatSync` / `O_NOFOLLOW` / `fstatSync` (rejecting symlinks, FIFOs, group/world access, wrong UID, and illegal header chars); `aio secret set|list|rm` reads values strictly from stdin and never prints values. When enabled, a loopback-only `127.0.0.1:0` `CredentialProxy` injects headers only on exact host + port + segment-boundary `pathPrefix` matches (never on unmatched hosts, never across `3xx` redirects, never on `CONNECT`/`TRACE`, never into another session's proxy port via `activeProxyPorts` + custom DNS `lookup` SSRF guard, rejecting raw path traversal / smuggling / `Expect` before `new URL()`, preserving literal `$` patterns and null-prototype headers). Missing secrets fail closed (`502`); `approval: 'ask'` rules open an ordinary `request.opened` (`kind: 'permissions'`, `requireHuman: true`, `allowAlways: false`, `defaultDeny: true`, high-risk `RQ-6`), never bypassable by `bypass`, pausing request body streaming until approved (`allow_once`) and failing closed on deny (`403`), timeout (`504`), or disconnect/abort (`503` + `request.resolved`). Every matched use emits a sanitized `notice` (`code: 'other'`, `cred-proxy ...`) audit line without secret values, header values, or query strings.
+- **实现**：`packages/protocol/src/secret-store.ts` (`SecretStore`, `runSecretCli`, `resolveSecretsDir`, `assertPrivateSecretsDir`), `packages/protocol/src/cred-proxy.ts` (`CredentialProxy`, `validateCredentialsConfig`, `wrapSessionWithCredProxy`, `HarnessCredentialsSchema`), `packages/protocol/src/events.ts` (`request.opened.requireHuman`); Part B wiring across `packages/session/src/{policy,lane}.ts`, `packages/kernel/src/{config,gateway}.ts`, `packages/console/src/console-config.ts`, `harness/remote/src/{module,feature,session}.ts`, `packages/executor/src/{config,journal,bindings,main}.ts`, and `packages/daemon/src/cli.ts`.
+- **测试**：标签 `#CP-1`；`packages/protocol/test/secret-store.test.ts`、`packages/protocol/test/cred-proxy.test.ts`（以及 Part B 的策略/控制台/配置/真实 harness stub + HTTP server E2E 测试）。
+- **状态**：已覆盖（Part A 协议与核心已覆盖；Part B 集成测试跟进）。
+
+---
+
 ## 15. 缺口
 
 按风险从高到低。"不成立"指读代码确认、与文档承诺相反；"未测"指承诺可能成立但没有测试守着。
