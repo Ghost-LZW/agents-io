@@ -1546,7 +1546,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       '--wait',
       '--json',
     ]);
-    expect(upd1.exitCode, upd1.stderr).toBe(0);
+    expect(upd1.exitCode, upd1.stderr + upd1.stdout).toBe(0);
     const slotBPid = parseJsonStdout<{ status: HostSlotsStatus }>(upd1).status.slots.b?.pid!;
     expect(slotBPid).toBeGreaterThan(0);
 
@@ -2044,7 +2044,7 @@ export function createChannel(init) {
       '600ms',
       '--json',
     ]);
-    expect(upd1.exitCode, upd1.stderr).toBe(0);
+    expect(upd1.exitCode, upd1.stderr + upd1.stdout).toBe(0);
     const stV2 = parseJsonStdout<{ ok: boolean; status: HostSlotsStatus }>(upd1).status;
     expect(stV2.state).toBe('steady');
     expect(stV2.activeSlot).toBe('b');
@@ -2359,7 +2359,7 @@ export function createChannel(init) {
       '400ms',
       '--json',
     ]);
-    expect(upd1.exitCode, upd1.stderr).toBe(0);
+    expect(upd1.exitCode, upd1.stderr + upd1.stdout).toBe(0);
 
     const upd2 = await runCli(DAEMON_CLI_DIST, [
       'host',
@@ -2575,13 +2575,15 @@ export function createChannel(init) {
       db.close();
     }
 
-    // `aio host update` activates Slot B (fails with schema incompatible), steps back to Slot A (same fatal!), and enters degraded.
+    // `aio host update --skip-preflight` bypasses live-state preflight so we exercise post-handover
+    // step-back: activates Slot B (fails with schema incompatible), steps back to Slot A (same fatal!), and enters degraded.
     const upd = await runCli(DAEMON_CLI_DIST, [
       'host',
       'update',
       slotBSrc,
       '--slots-dir',
       slotsDir,
+      '--skip-preflight',
       '--wait',
       '--probation',
       '400ms',

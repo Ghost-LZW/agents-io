@@ -600,6 +600,38 @@ export class Tenants implements TenantFrames {
   }
 
   /**
+   * Load and validate all enabled tenant configs and return their resolved `Config` + registries
+   * without opening SQLite, channels, or listeners (used by live-state `aio host preflight`).
+   */
+  async prepareEnabledConfigs(): Promise<{
+    prepared: Array<{ name: string; config: Config; registries: Partial<Awaited<ReturnType<typeof loadConfigModules>>> }>;
+    failed: Array<{ name: string; error: string }>;
+  }> {
+    this.refresh();
+    const s = this.settings;
+    if (!s) return { prepared: [], failed: [] };
+    await this.ensureTenantChannelModules();
+    const names = tenantNames(s);
+    const enabled: string[] = [];
+    for (const name of names) {
+      if (!readMeta(tenantDir(s, name)).stopped) enabled.push(name);
+    }
+    const prepared: Array<{ name: string; config: Config; registries: Partial<Awaited<ReturnType<typeof loadConfigModules>>> }> = [];
+    const failed: Array<{ name: string; error: string }> = [];
+    await runBounded(enabled, 4, async (name) => {
+      try {
+        const p = await this.prepare(name);
+        prepared.push({ name, config: p.config, registries: p.registries });
+      } catch (e) {
+        failed.push({ name, error: (e as Error).message });
+      }
+    });
+    prepared.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    failed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return { prepared, failed };
+  }
+
+  /**
    * The default tenant's gateway is running: start every tenant not stopped, with bounded
    * parallelism (concurrency 4) and deterministic name-order account claiming. Its socket already
    * answers, so this runs in the `tenant.*` queue: an `aio tenant start` sent now waits for it

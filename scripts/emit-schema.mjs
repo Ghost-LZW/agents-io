@@ -51,7 +51,7 @@ const names = [
   // Tenants: the `tenant.*` frames' results (docs/design/tenants; HOSTS §4.15)
   'TenantView', 'TenantListResult', 'TenantApplyResult', 'TenantRemoveResult',
   // Two-slot host updates (docs/design/two-slot/README.md; TS-10)
-  'SlotId', 'SlotState', 'SlotEntry', 'FailedVersion', 'HandoverOutcome', 'HandoverMetrics', 'ProbationState', 'HostSlotsStatus', 'SlotsChanged', 'KeeperToDaemonMsg', 'DaemonToKeeperMsg',
+  'SlotId', 'SlotState', 'SlotEntry', 'FailedVersion', 'HandoverOutcome', 'HandoverMetrics', 'ProbationState', 'HostSlotsStatus', 'SlotsChanged', 'HostPreflightOutcome', 'HostPreflightRestoreFailure', 'HostPreflightSnapshotReport', 'HostPreflightSchemaReport', 'HostPreflightResult', 'KeeperToDaemonMsg', 'DaemonToKeeperMsg',
   // Unified IO Rules (docs/design/io-rules/README.md; feature io.rules)
   'RuleDuration', 'IoEventKind', 'IoNoticeUpstream', 'IoRuleCondition', 'IoRuleTarget', 'IoRuleStanding', 'IoRuleStep', 'IoRuleSource', 'IoRuleDraft', 'IoRule', 'IoRuleTestSample', 'IoRuleSkippedStep', 'IoRuleTestMatch', 'IoRulePlannedStep', 'IoRuleExecutionPlan', 'IoRuleTestResult', 'RulesListArgs', 'RulesListResult', 'RulesAddArgs', 'RulesAddResult', 'RulesRemoveArgs', 'RulesRemoveResult', 'RulesTestArgs', 'RulesTestResult',
 ];

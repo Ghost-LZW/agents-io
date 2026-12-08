@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, backup as sqliteBackup, type StatementSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { restoreEach, type BodyOf, type Decision, type InputRecord, type RestoreFailure, type SessionEvent } from '@agents-io/protocol';
 import { attentionFromSnapshot } from './attention.js';
@@ -565,10 +565,81 @@ function isSystemTempDir(dir: string): boolean {
  * written; ephemeral ones stay in the in-memory ring. `compact()` folds old events
  * into a stored snapshot so readers behind the floor get a snapshot instead.
  */
+/**
+ * Take a consistent online SQLite snapshot of `srcPath` into `destPath` using a read-only
+ * connection (`node:sqlite` `backup()` with `rate: -1`, i.e., a single MVCC read snapshot on
+ * WAL-mode DBs so concurrent writers never block and backup never restarts).
+ *
+ * When no `-wal` / `-shm` sidecar files exist, opens via `file:...?mode=ro&immutable=1` so
+ * SQLite never creates `-wal`/`-shm` sidecar files in the live directory. Leaves `srcPath`'s
+ * bytes and mtime untouched and atomically renames the `0600` temp file into `destPath`.
+ */
+export async function snapshotSqliteFile(
+  srcPath: string,
+  destPath: string,
+): Promise<{ bytes: number; durationMs: number }> {
+  if (typeof destPath !== 'string' || destPath.trim().length === 0) {
+    throw new RangeError('snapshot destination path must be a non-empty string');
+  }
+  if (destPath.includes('\0')) {
+    throw new RangeError('snapshot destination path must not contain NUL bytes');
+  }
+  let src = resolve(srcPath);
+  try {
+    src = realpathSync(src);
+  } catch {
+    // keep resolved path if realpath fails
+  }
+  const target = resolve(destPath);
+  const parentDir = dirname(target);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  if (parentDir !== dirname(parentDir) && !isSystemTempDir(parentDir)) {
+    try {
+      chmodSync(parentDir, 0o700);
+    } catch {
+      // ignore chmod failure on non-owned parent dirs
+    }
+  }
+  const hasWalSidecars = existsSync(`${src}-wal`) || existsSync(`${src}-shm`);
+  const openTarget = hasWalSidecars ? src : `${pathToFileURL(src).href}?mode=ro&immutable=1`;
+  const tmpTarget = join(parentDir, `.aio-snap-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.tmp`);
+  const startedAt = Date.now();
+  const db = new DatabaseSync(openTarget, { readOnly: true });
+  try {
+    if (hasWalSidecars) {
+      db.exec('PRAGMA busy_timeout = 5000;');
+    }
+    await sqliteBackup(db, tmpTarget, { rate: -1 });
+    chmodSync(tmpTarget, 0o600);
+    renameSync(tmpTarget, target);
+    const bytes = statSync(target).size;
+    return { bytes, durationMs: Math.max(0, Date.now() - startedAt) };
+  } catch (err) {
+    try {
+      rmSync(tmpTarget, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+}
+
 export class SqliteSessionLog extends BaseSessionLog {
   readonly db: DatabaseSync;
   readonly schemaVersion: number;
   readonly minReaderVersion: number;
+  /** Schema metadata present in the DB before this instance opened/migrated it (0/0 for fresh DB). */
+  readonly schemaBefore: { schemaVersion: number; minReaderVersion: number };
+  /** True if opening this DB bumped schema_version, min_reader_version, or ran v4 backfill. */
+  readonly schemaMigrated: boolean;
+  /** Duration in milliseconds of schema metadata update + v4 initialization/backfill on open. */
+  readonly schemaMigrationMs: number;
   private readonly logFn: SqliteLogOptions['log'];
   private readonly onRestoreFailure: SqliteLogOptions['onRestoreFailure'];
   private q: {
@@ -654,6 +725,10 @@ export class SqliteSessionLog extends BaseSessionLog {
       if (existingMeta && existingMeta.minReaderVersion > schemaVersion) {
         throw new SchemaIncompatibleError(existingMeta.minReaderVersion, schemaVersion, existingMeta.schemaVersion);
       }
+      this.schemaBefore = existingMeta
+        ? { schemaVersion: existingMeta.schemaVersion, minReaderVersion: existingMeta.minReaderVersion }
+        : { schemaVersion: 0, minReaderVersion: 0 };
+      const migrationStart = Date.now();
 
       this.db.exec(`
         PRAGMA journal_mode = WAL;
@@ -716,9 +791,17 @@ export class SqliteSessionLog extends BaseSessionLog {
       };
 
       // Strict schemaVersion >= 4 gate (TS-7): v3 compatibility mode runs zero v4 DDL/triggers/backfill/reads/writes.
+      let v4Backfilled = false;
       if (this.schemaVersion >= 4) {
-        this.initV4();
+        v4Backfilled = this.initV4();
       }
+      const afterMeta = this.getSchemaMeta();
+      this.schemaMigrationMs = Math.max(0, Date.now() - migrationStart);
+      this.schemaMigrated =
+        v4Backfilled ||
+        (this.schemaBefore.schemaVersion > 0 &&
+          (afterMeta.schemaVersion > this.schemaBefore.schemaVersion ||
+            afterMeta.minReaderVersion > this.schemaBefore.minReaderVersion));
     } catch (err) {
       try {
         this.db.close();
@@ -729,7 +812,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     }
   }
 
-  private initV4(): void {
+  private initV4(): boolean {
     this.db.exec(V4_TABLES_DDL);
     const p = (sql: string) => this.db.prepare(sql);
     const reqCols =
@@ -945,7 +1028,9 @@ export class SqliteSessionLog extends BaseSessionLog {
     };
 
     const metaRow = this.q4.metaGet.get() as { backfilled_at: number } | undefined;
+    let backfilled = false;
     if (!metaRow) {
+      backfilled = true;
       this.backfillV4();
     } else {
       this.db.exec(V4_TRIGGERS_DDL);
@@ -965,6 +1050,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     this.hasNativeTurn = (sessionKey: string, nativeTurnId: string) => this.v4HasNativeTurn(sessionKey, nativeTurnId);
     this.laneContext = (sessionKey: string) => this.v4LaneContext(sessionKey);
     this.readBySeqs = (sessionKey: string, seqs: readonly number[]) => this.v4ReadBySeqs(sessionKey, seqs);
+    return backfilled;
   }
 
   private applyV4TableWrites(

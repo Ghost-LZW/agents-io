@@ -26,6 +26,7 @@ import {
   type DaemonStartupMsg,
   type DaemonToKeeperMsg,
   type HostHealthSnapshot,
+  type HostPreflightResult,
   type HostSlotsStatus,
   type KeeperDrainReason,
   type KeeperToDaemonMsg,
@@ -86,6 +87,7 @@ import {
 import {
   buildEntryInvocation,
   compareSemver,
+  runLivePreflight,
   runPreflightCheck,
   seedSlot,
   StageError,
@@ -2586,6 +2588,129 @@ export class KeeperSupervisor {
           };
         }
 
+        let preflightSummary: HostPreflightResult | undefined;
+        if (this.profile.preflightArgs) {
+          if (previousState === 'degraded') {
+            preflightSummary = {
+              ok: true,
+              outcome: 'skipped',
+              skipReason: 'degraded',
+              message: 'host is degraded (nothing to protect); skipping live-state preflight',
+              restoreFailures: [],
+            };
+            ctx.emit({
+              event: 'preflight_skipped',
+              state: 'prewarming',
+              message: preflightSummary.message,
+              data: { preflight: preflightSummary },
+            });
+          } else if (req.skipPreflight) {
+            preflightSummary = {
+              ok: true,
+              outcome: 'skipped',
+              skipReason: 'flag',
+              message: 'skipped live-state preflight (--skip-preflight)',
+              restoreFailures: [],
+            };
+            ctx.emit({
+              event: 'preflight_skipped',
+              state: 'prewarming',
+              message: preflightSummary.message,
+              data: { preflight: preflightSummary },
+            });
+          } else {
+            ctx.emit({
+              event: 'preflight',
+              state: 'prewarming',
+              message: `running live-state snapshot preflight on slot ${targetSlot} (${targetMeta.version})`,
+            });
+            const effectiveDataDir = this.activeDataDir ?? extractFlagValue(this.opts.daemonArgs, '--data-dir');
+            const pfRes = await runLivePreflight(this.slotsDir, targetSlot, {
+              configPath: this.opts.configPath,
+              ...(this.opts.envFile ? { envFile: this.opts.envFile } : {}),
+              ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
+              againstSchema,
+              ...(req.maxSnapshotBytes !== undefined ? { maxSnapshotBytes: req.maxSnapshotBytes } : {}),
+              ...(req.preflightTimeoutMs !== undefined ? { timeoutMs: req.preflightTimeoutMs } : {}),
+              sourceLabel: req.source,
+              runCommand: this.opts.runCommand,
+              env: this.opts.env,
+              profile: this.profile,
+            });
+            if (!pfRes.ok) {
+              // Live-state preflight refused BEFORE handover: restore keeper state without mutating
+              // keeper.json, failed[], activeSlot, current symlink, or touching the active daemon.
+              this.setState(previousState);
+              const pf = pfRes.preflight;
+              const detailLines: string[] = [
+                `live-state preflight failed for slot ${targetSlot} (${targetMeta.version}): ${pfRes.reason ?? 'unknown error'}`,
+              ];
+              if (pf?.snapshotDir) detailLines.push(`snapshot kept: ${pf.snapshotDir}`);
+              if (pf?.logPath) detailLines.push(`preflight log: ${pf.logPath}`);
+              const rerun =
+                pf?.rerunCommand ??
+                `${hintCmd} preflight ${req.source}${this.opts.configPath ? ` --config ${this.opts.configPath}` : ''}`;
+              const hintParts: string[] = [`run preflight alone: ${rerun}`];
+              if (
+                pfRes.code === 'preflight_state_too_large' ||
+                pfRes.code === 'preflight_insufficient_space' ||
+                pfRes.code === 'preflight_timeout' ||
+                pfRes.code === 'preflight_unsupported'
+              ) {
+                hintParts.push(`or pass --skip-preflight to bypass live-state preflight`);
+              }
+              return {
+                ok: false,
+                code: pfRes.code ?? 'preflight_fatal',
+                error: detailLines.join('\n'),
+                exitCode: pfRes.exitCode || 1,
+                hint: hintParts.join('; '),
+                status: this.getStatus(),
+                ...(pf ? { data: { preflight: pf } } : {}),
+              };
+            }
+            if (pfRes.preflight?.schema && !pfRes.preflight.schema.rollbackCompatible && !req.allowIrreversibleMigration) {
+              this.setState(previousState);
+              return {
+                ok: false,
+                code: 'incompatible_rollback_schema',
+                error:
+                  pfRes.preflight.schema.rollbackWarning ??
+                  `target ${targetMeta.version} migration requires schema reader >= ${pfRes.preflight.schema.after.minReaderVersion}, but rollback slot ${prevSlot ?? 'none'} supports up to ${againstSchema}`,
+                exitCode: 65,
+                hint: `upgrade through an additive intermediate release, or pass --allow-irreversible-migration (disables auto step-back and writes a SQLite backup)`,
+                status: this.getStatus(),
+                data: { preflight: pfRes.preflight },
+              };
+            }
+            preflightSummary = pfRes.preflight;
+            if (preflightSummary) {
+              const parts: string[] = [];
+              if (preflightSummary.snapshot) {
+                const mb = (preflightSummary.snapshot.bytes / (1024 * 1024)).toFixed(1);
+                parts.push(`snapshot ${mb} MiB in ${preflightSummary.snapshot.durationMs}ms`);
+              }
+              if (preflightSummary.restoreMs !== undefined) {
+                parts.push(`restore ${preflightSummary.restoreMs}ms`);
+              }
+              if (preflightSummary.schema?.migrated) {
+                parts.push(
+                  `schema migrated on copy in ${preflightSummary.schema.migrationMs}ms (v${preflightSummary.schema.before.schemaVersion} -> v${preflightSummary.schema.after.schemaVersion}; live state not migrated)`,
+                );
+              }
+              if (preflightSummary.restoreFailures.length > 0) {
+                parts.push(`${preflightSummary.restoreFailures.length} unrestorable item(s)`);
+              }
+              ctx.emit({
+                event: 'preflight_ok',
+                state: 'prewarming',
+                message: parts.length > 0 ? `live-state preflight ok (${parts.join(', ')})` : 'live-state preflight ok',
+                data: { preflight: preflightSummary },
+              });
+            }
+          }
+        }
+
         // 4. Prewarm spare slot (`AIO_PREWARM=1`, zero DB/channel/listener side effects).
         ctx.emit({ event: 'prewarming', state: 'prewarming', message: `prewarming slot ${targetSlot} (${targetMeta.version})` });
         const spareChild = this.spawnSlotChild(targetSlot, targetMeta, true);
@@ -2853,7 +2978,12 @@ export class KeeperSupervisor {
         });
 
         pendingProbation = prob;
-        return { ok: true, exitCode: 0, status: this.getStatus() };
+        return {
+          ok: true,
+          exitCode: 0,
+          status: this.getStatus(),
+          ...(preflightSummary ? { data: { preflight: preflightSummary } } : {}),
+        };
       },
       { staleAfterMs: this.config.lockStaleMs },
       );
@@ -2879,7 +3009,12 @@ export class KeeperSupervisor {
       const prob = pendingProbation as ActiveProbation;
       const outcome = await prob.donePromise;
       if (outcome === 'confirmed') {
-        return { ok: true, exitCode: 0, status: this.getStatus() };
+        return {
+          ok: true,
+          exitCode: 0,
+          status: this.getStatus(),
+          ...(lockResult.data ? { data: lockResult.data } : {}),
+        };
       }
       return {
         ok: false,
@@ -2890,6 +3025,7 @@ export class KeeperSupervisor {
             : `probation ended with outcome "${outcome}"`,
         exitCode: 1,
         status: this.getStatus(),
+        ...(lockResult.data ? { data: lockResult.data } : {}),
       };
     }
 
@@ -3472,6 +3608,16 @@ export class KeeperSupervisor {
       };
     }
   }
+}
+
+function extractFlagValue(args: readonly string[] | undefined, flag: string): string | undefined {
+  if (!args) return undefined;
+  for (let i = 0; i < args.length; i++) {
+    const cur = args[i];
+    if (cur === flag && i + 1 < args.length) return args[i + 1];
+    if (cur?.startsWith(`${flag}=`)) return cur.slice(flag.length + 1);
+  }
+  return undefined;
 }
 
 function collectBackupDbFiles(rootDir: string, curDir: string = rootDir, out: string[] = []): string[] {

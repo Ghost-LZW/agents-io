@@ -345,9 +345,9 @@ aio --version
 aio host version --json
 ```
 
-### Pre-Flight Validation (Read-Only)
+### Pre-Flight Validation (Static Check & Live-State Preflight)
 
-Validate a candidate release directory against your live config, env file, plugins, and current schema without touching SQLite or interrupting the running daemon (catches missing `env:` variables and plugins whose expected export is missing, non-function, or malformed before handover):
+1. **Static config/module check (`aio host check`)** — validates a candidate release directory against live config, env file, plugins, and static schema compatibility with zero SQLite opens:
 
 ```bash
 aio host check /path/to/release-0.2.0 \
@@ -356,6 +356,21 @@ aio host check /path/to/release-0.2.0 \
   --against-schema 1 \
   --json
 ```
+
+2. **Live-state snapshot preflight (`aio host preflight`, also on by default in `aio host update`)** — runs the candidate release in restore-only mode against a consistent, read-only SQLite snapshot in `<dataDir>/preflight/` before any handover begins:
+
+- Proves the new release boots, migrates, and restores live state (`RS-10`) on an isolated SQLite snapshot without touching the live database or interrupting the running daemon.
+- Does not prove live channel connections, remote executors, or post-handover traffic.
+
+```bash
+# Run preflight standalone against a tarball, directory, or slot (a|b)
+aio host preflight /path/to/agents-io-0.2.0.tar.gz \
+  --config /etc/agents-io/aio.config.json \
+  --env-file /etc/agents-io/.env.live \
+  --json
+```
+
+If live-state preflight hits a fatal boot error, `aio host update` refuses before handover (active daemon untouched, keeper state unchanged), keeps the scratch snapshot and `preflight.log`, and prints the fatal line and standalone rerun command. If the live database exceeds `--max-snapshot-bytes` (default `4 GiB` / `AIO_PREFLIGHT_MAX_BYTES`) or free disk space is insufficient, preflight refuses with exit `65` (never silently skips). When the host is already `degraded`, `aio host update` skips live-state preflight automatically and says so; operators can also pass `--skip-preflight` explicitly.
 
 ### Standard (Reversible) Update
 

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HostPreflightSnapshotReport",
+  "type": "object",
+  "required": [
+    "bytes",
+    "durationMs",
+    "files",
+    "limitBytes",
+    "existed"
+  ],
+  "properties": {
+    "bytes": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "durationMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "files": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "limitBytes": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "existed": {
+      "type": "boolean"
+    }
+  }
+}

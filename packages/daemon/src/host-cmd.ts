@@ -8,7 +8,11 @@ import {
   buildEntryInvocation,
   defaultCommandRunner,
   keeperSocketPath,
+  readCurrentSlot,
+  readSlotMeta,
+  resolveReleaseSourceForInspect,
   resolveSlotEntry,
+  slotDir,
 } from '@agents-io/keeper';
 import {
   CommandError,
@@ -21,8 +25,14 @@ import {
   tokenPath,
   type ModuleLaunch,
 } from '@agents-io/kernel';
-import type { HostSlotsStatus, SlotId } from '@agents-io/protocol';
+import type { HostPreflightResult, HostSlotsStatus, SlotId } from '@agents-io/protocol';
 import { loadConfig, loadConfigModules } from './defaults.js';
+import {
+  DEFAULT_MAX_SNAPSHOT_BYTES,
+  formatPreflightHuman,
+  parseByteSize,
+  runLocalPreflight,
+} from './preflight.js';
 import { getDaemonBuildInfo, resolveDefaultSlotsDir } from './serve-keeper.js';
 import { Tenants } from './tenants.js';
 import { parseDuration } from './watch-spec.js';
@@ -42,8 +52,12 @@ usage
                           [--data-dir <dir>] [--socket <path>] [--console] [--listen <host:port>]
   aio host status         [--slots-dir <dir>] [--socket <path>] [--config <path>] [--json]
   aio host check          [<source>] [--config <path>] [--env-file <path>] [--against-schema <n>] [--json]
+  aio host preflight      [<source|a|b>] [--config <path>] [--env-file <path>] [--data-dir <dir>]
+                          [--slots-dir <dir>] [--against-schema <n>] [--max-snapshot-bytes <size>]
+                          [--timeout <dur>] [--sha256 <hex>] [--keep-snapshot] [--json]
   aio host update <src>   [--wait] [--wait-probation] [--timeout <dur>] [--retry]
                           [--probation <dur>] [--allow-irreversible-migration]
+                          [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
                           [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
   aio host rollback       [--wait] [--wait-probation] [--timeout <dur>] [--slots-dir <dir>] [--json]
   aio host restore-backup <dir> --to-slot <a|b> [--yes] [--slots-dir <dir>] [--json]
@@ -59,6 +73,21 @@ exit codes
   75   handover or keeper operation already in progress / keeper already running
   124  timed out waiting for operation or reload
   130  interrupted by SIGINT`;
+
+export const HOST_UPDATE_USAGE = `aio host update <source> — stage, preflight on a live-state snapshot, and hand over to the spare slot
+
+usage
+  aio host update <source> [--wait] [--wait-probation] [--timeout <dur>] [--retry]
+                           [--probation <dur>] [--allow-irreversible-migration]
+                           [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
+                           [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
+
+preflight (on by default; auto-skipped when host is degraded; bypass with --skip-preflight)
+  Proves the new release boots, migrates, and restores live state on an isolated SQLite snapshot.
+  Does not prove live channel connections, remote executors, or post-handover traffic.
+
+run preflight alone without handing over
+  aio host preflight [<source|a|b>] [--config <path>] [--data-dir <dir>] [--json]`;
 
 function strVal(values: Record<string, string | boolean | undefined>, key: string): string | undefined {
   const v = values[key];
@@ -253,7 +282,14 @@ function formatHumanStatus(s: HostSlotsStatus): string {
 
 function emitErrorOutput(
   asJson: boolean,
-  err: { code: string; message: string; exitCode: number; hint?: string; status?: HostSlotsStatus },
+  err: {
+    code: string;
+    message: string;
+    exitCode: number;
+    hint?: string;
+    status?: HostSlotsStatus;
+    preflight?: HostPreflightResult;
+  },
 ): number {
   if (asJson) {
     console.log(
@@ -264,6 +300,7 @@ function emitErrorOutput(
           error: err.message,
           ...(err.hint ? { hint: err.hint } : {}),
           ...(err.status ? { status: err.status } : {}),
+          ...(err.preflight ? { preflight: err.preflight } : {}),
         },
         null,
         2,
@@ -735,6 +772,166 @@ async function runCheck(args: string[], env: NodeJS.ProcessEnv): Promise<number>
   return 0;
 }
 
+async function runPreflight(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        config: { type: 'string' },
+        'env-file': { type: 'string' },
+        'data-dir': { type: 'string' },
+        'slots-dir': { type: 'string' },
+        'against-schema': { type: 'string' },
+        'max-snapshot-bytes': { type: 'string' },
+        timeout: { type: 'string' },
+        sha256: { type: 'string' },
+        'keep-snapshot': { type: 'boolean' },
+        'source-label': { type: 'string' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    throw new ConfigError((e as Error).message);
+  }
+  const { values, positionals } = parsed;
+  if (boolVal(values, 'help')) {
+    console.log(HOST_USAGE);
+    return 0;
+  }
+
+  const asJson = boolVal(values, 'json');
+  const configPath = strVal(values, 'config');
+  const envFile = strVal(values, 'env-file');
+  const dataDir = strVal(values, 'data-dir');
+  const sha256 = strVal(values, 'sha256');
+  const keepSnapshot = boolVal(values, 'keep-snapshot');
+  const sourceLabel = strVal(values, 'source-label');
+  const againstRaw = strVal(values, 'against-schema');
+  const maxBytesRaw = strVal(values, 'max-snapshot-bytes');
+  const timeoutMs = parseDurOpt(strVal(values, 'timeout'), '--timeout') ?? 120_000;
+
+  let againstSchema: number | undefined;
+  if (againstRaw !== undefined) {
+    const n = Number(againstRaw);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new ConfigError(`--against-schema: expected a positive integer (got ${JSON.stringify(againstRaw)})`);
+    }
+    againstSchema = n;
+  } else {
+    // Auto-detect active slot's schemaVersion if a two-slot directory exists so standalone
+    // `aio host preflight <release>` reports irreversible migrations against the active slot.
+    try {
+      const slotsDir = resolveSlotsDirForCmd(values, env);
+      const cur = readCurrentSlot(slotsDir);
+      if (cur) {
+        const meta = readSlotMeta(slotsDir, cur);
+        if (meta?.schemaVersion) againstSchema = meta.schemaVersion;
+      }
+    } catch {
+      // No slots dir configured or readable — omit againstSchema.
+    }
+  }
+
+  const maxSnapshotBytes =
+    maxBytesRaw !== undefined ? parseByteSize(maxBytesRaw, '--max-snapshot-bytes') : undefined;
+
+  if (positionals.length > 0) {
+    const source = positionals[0]!;
+    let inspected: { dir: string; entry: string; cleanup: () => void };
+    try {
+      if (source === 'a' || source === 'b') {
+        const slotsDir = resolveSlotsDirForCmd(values, env);
+        const dir = resolve(slotDir(slotsDir, source));
+        const meta = readSlotMeta(slotsDir, source);
+        const entry = meta?.entry ?? resolveSlotEntry(dir);
+        inspected = { dir, entry, cleanup: () => undefined };
+      } else {
+        inspected = await resolveReleaseSourceForInspect(source, {
+          ...(sha256 ? { sha256 } : {}),
+        });
+      }
+    } catch (err) {
+      if (err instanceof StageError) {
+        return emitErrorOutput(asJson, { code: err.code, message: err.message, exitCode: err.exitCode });
+      }
+      throw err;
+    }
+
+    try {
+      const { command, prefixArgs } = buildEntryInvocation(inspected.dir, inspected.entry);
+      const childArgs = [...prefixArgs, 'host', 'preflight'];
+      if (configPath) childArgs.push('--config', resolve(configPath));
+      if (envFile) childArgs.push('--env-file', resolve(envFile));
+      if (dataDir) childArgs.push('--data-dir', resolve(dataDir));
+      if (againstSchema !== undefined) childArgs.push('--against-schema', String(againstSchema));
+      if (maxSnapshotBytes !== undefined) childArgs.push('--max-snapshot-bytes', String(maxSnapshotBytes));
+      if (keepSnapshot) childArgs.push('--keep-snapshot');
+      childArgs.push('--source-label', sourceLabel ?? source);
+      if (asJson) childArgs.push('--json');
+
+      const res = await defaultCommandRunner(command, childArgs, {
+        cwd: inspected.dir,
+        timeoutMs,
+        env: { ...env, AIO_SLOT_DIR: inspected.dir },
+      });
+      if (res.exitCode === 124 && !res.stdout.trim()) {
+        const timeoutPayload: HostPreflightResult = {
+          ok: false,
+          outcome: 'fatal',
+          code: 'preflight_timeout',
+          fatal: `live-state preflight timed out after ${timeoutMs}ms`,
+          message: `pass a higher --timeout (e.g. --timeout 5m) or check snapshot size (--max-snapshot-bytes default ${Math.round(DEFAULT_MAX_SNAPSHOT_BYTES / 1024 ** 3)} GiB)`,
+          restoreFailures: [],
+        };
+        if (asJson) console.log(JSON.stringify(timeoutPayload, null, 2));
+        else console.error(formatPreflightHuman(timeoutPayload));
+        return 124;
+      }
+      if (res.exitCode !== 0 && /unknown host subcommand.*preflight/i.test(`${res.stderr}\n${res.stdout}`)) {
+        const unsupPayload: HostPreflightResult = {
+          ok: false,
+          outcome: 'fatal',
+          code: 'preflight_unsupported',
+          fatal: `target release (${source}) does not support \`aio host preflight\``,
+          restoreFailures: [],
+        };
+        if (asJson) console.log(JSON.stringify(unsupPayload, null, 2));
+        else console.error(formatPreflightHuman(unsupPayload));
+        return 65;
+      }
+      if (res.stdout) process.stdout.write(res.stdout);
+      if (res.stderr) process.stderr.write(res.stderr);
+      return res.exitCode;
+    } finally {
+      inspected.cleanup();
+    }
+  }
+
+  const outcome = await runLocalPreflight({
+    ...(configPath ? { configPath: resolve(configPath) } : {}),
+    ...(envFile ? { envFile: resolve(envFile) } : {}),
+    ...(dataDir ? { dataDir: resolve(dataDir) } : {}),
+    ...(againstSchema !== undefined ? { againstSchema } : {}),
+    ...(maxSnapshotBytes !== undefined ? { maxSnapshotBytes } : {}),
+    timeoutMs,
+    ...(keepSnapshot ? { keepSnapshot: true } : {}),
+    ...(sourceLabel ? { sourceLabel } : {}),
+    env,
+  });
+
+  if (asJson) {
+    console.log(JSON.stringify(outcome.result, null, 2));
+  } else if (outcome.exitCode === 0) {
+    console.log(formatPreflightHuman(outcome.result));
+  } else {
+    console.error(formatPreflightHuman(outcome.result));
+  }
+  return outcome.exitCode;
+}
+
 async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
   let parsed;
   try {
@@ -748,6 +945,9 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
         retry: { type: 'boolean' },
         probation: { type: 'string' },
         'allow-irreversible-migration': { type: 'boolean' },
+        'skip-preflight': { type: 'boolean' },
+        'preflight-timeout': { type: 'string' },
+        'max-snapshot-bytes': { type: 'string' },
         link: { type: 'boolean' },
         sha256: { type: 'string' },
         'slots-dir': { type: 'string' },
@@ -762,7 +962,7 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
   }
   const { values, positionals } = parsed;
   if (boolVal(values, 'help')) {
-    console.log(HOST_USAGE);
+    console.log(HOST_UPDATE_USAGE);
     return 0;
   }
   const source = positionals[0];
@@ -775,11 +975,17 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
   const waitProbation = boolVal(values, 'wait-probation');
   const retry = boolVal(values, 'retry');
   const allowIrreversibleMigration = boolVal(values, 'allow-irreversible-migration');
+  const skipPreflight = boolVal(values, 'skip-preflight');
+  const preflightTimeoutMs = parseDurOpt(strVal(values, 'preflight-timeout'), '--preflight-timeout');
+  const maxBytesRaw = strVal(values, 'max-snapshot-bytes');
+  const maxSnapshotBytes =
+    maxBytesRaw !== undefined ? parseByteSize(maxBytesRaw, '--max-snapshot-bytes') : undefined;
   const link = boolVal(values, 'link');
   const sha256 = strVal(values, 'sha256');
   const probationMs = parseDurOpt(strVal(values, 'probation'), '--probation');
   const explicitTimeoutMs = parseDurOpt(strVal(values, 'timeout'), '--timeout');
-  const timeoutMs = explicitTimeoutMs ?? (waitProbation ? (probationMs ?? 600_000) + 120_000 : 120_000);
+  const baseTimeoutMs = waitProbation ? (probationMs ?? 600_000) + 120_000 : 120_000;
+  const timeoutMs = explicitTimeoutMs ?? Math.max(baseTimeoutMs, (preflightTimeoutMs ?? 120_000) + 60_000);
 
   const slotsDir = resolveSlotsDirForCmd(values, env);
   const client = new KeeperControlClient(keeperSocketPath(slotsDir));
@@ -796,6 +1002,9 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
         ...(retry ? { retry: true } : {}),
         ...(probationMs !== undefined ? { probationMs } : {}),
         ...(allowIrreversibleMigration ? { allowIrreversibleMigration: true } : {}),
+        ...(skipPreflight ? { skipPreflight: true } : {}),
+        ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+        ...(maxSnapshotBytes !== undefined ? { maxSnapshotBytes } : {}),
         ...(wait ? { wait: true } : {}),
         ...(waitProbation ? { waitProbation: true } : {}),
       },
@@ -806,9 +1015,26 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
           : (ev) => {
               const msg = ev.message ? `: ${ev.message}` : '';
               console.error(`[host] ${ev.event}${msg}`);
+              if (ev.event === 'preflight_ok' && ev.data?.preflight) {
+                const pf = ev.data.preflight as HostPreflightResult;
+                if (pf.schema && !pf.schema.rollbackCompatible && pf.schema.rollbackWarning) {
+                  console.error(`[host] warning: ${pf.schema.rollbackWarning}`);
+                }
+                if (pf.restoreFailures.length > 0) {
+                  console.error(
+                    `[host] preflight met ${pf.restoreFailures.length} unrestorable item(s) (non-fatal per RS-10):`,
+                  );
+                  for (const f of pf.restoreFailures) {
+                    const scope = f.tenant ? `[tenant:${f.tenant}] ` : '';
+                    console.error(`  - ${scope}[${f.kind}] ${f.key} (${f.code}): ${f.reason}`);
+                  }
+                }
+              }
             },
       },
     );
+
+    const preflightData = resp.data?.preflight as HostPreflightResult | undefined;
 
     if (!resp.ok) {
       return emitErrorOutput(asJson, {
@@ -817,11 +1043,22 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
         exitCode: resp.exitCode || 1,
         hint: resp.hint,
         status: resp.status,
+        ...(preflightData ? { preflight: preflightData } : {}),
       });
     }
 
     if (asJson) {
-      console.log(JSON.stringify({ ok: true, status: resp.status }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            status: resp.status,
+            ...(preflightData ? { preflight: preflightData } : {}),
+          },
+          null,
+          2,
+        ),
+      );
     } else if (resp.status) {
       console.log(formatHumanStatus(resp.status));
     } else {
@@ -1134,6 +1371,8 @@ export async function runHostCommand(argv: string[], env: NodeJS.ProcessEnv = pr
       return runStatus(subArgs, env);
     case 'check':
       return runCheck(subArgs, env);
+    case 'preflight':
+      return runPreflight(subArgs, env);
     case 'update':
       return runUpdate(subArgs, env);
     case 'rollback':

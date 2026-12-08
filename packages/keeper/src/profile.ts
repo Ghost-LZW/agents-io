@@ -8,6 +8,16 @@ export interface ProfileCheckArgsOptions {
   stateDir?: string;
 }
 
+export interface ProfilePreflightArgsOptions {
+  configPath?: string;
+  envFile?: string;
+  dataDir?: string;
+  againstSchema: number;
+  maxSnapshotBytes?: number;
+  timeoutMs?: number;
+  sourceLabel?: string;
+}
+
 export interface ProfileServeArgsOptions {
   configPath?: string;
   envFile?: string;
@@ -27,6 +37,11 @@ export interface SlotProgramProfile {
   versionArgs: readonly string[];
   /** Build CLI arguments for the read-only pre-flight check. */
   checkArgs(opts: ProfileCheckArgsOptions): string[];
+  /**
+   * Optional live-state snapshot preflight invoked after static `checkArgs` and before prewarm/handover.
+   * Profiles whose daemon has no SQLite/Gateway startup restoration (e.g. `EXECUTOR_SLOT_PROFILE`) omit this.
+   */
+  preflightArgs?(opts: ProfilePreflightArgsOptions): string[];
   /** Build CLI arguments for spawning the managed child process. */
   serveArgs(opts: ProfileServeArgsOptions): string[];
   /** Build CLI arguments for `keeper-reload` `process.execve` (preceded by `[command, ...prefixArgs]`). */
@@ -58,6 +73,24 @@ export const HOST_SLOT_PROFILE: SlotProgramProfile = {
     if (opts.configPath) args.push('--config', opts.configPath);
     if (opts.envFile) args.push('--env-file', opts.envFile);
     args.push('--against-schema', String(opts.againstSchema), '--json');
+    return args;
+  },
+  preflightArgs(opts) {
+    const args = ['host', 'preflight'];
+    if (opts.configPath) args.push('--config', opts.configPath);
+    if (opts.envFile) args.push('--env-file', opts.envFile);
+    if (opts.dataDir) args.push('--data-dir', opts.dataDir);
+    args.push('--against-schema', String(opts.againstSchema));
+    if (opts.maxSnapshotBytes !== undefined) {
+      args.push('--max-snapshot-bytes', String(opts.maxSnapshotBytes));
+    }
+    if (opts.timeoutMs !== undefined) {
+      args.push('--timeout', `${opts.timeoutMs}ms`);
+    }
+    if (opts.sourceLabel) {
+      args.push('--source-label', opts.sourceLabel);
+    }
+    args.push('--json');
     return args;
   },
   serveArgs(opts) {

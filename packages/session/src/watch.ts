@@ -781,12 +781,12 @@ export class WatchDispatcher {
     if (existing && !(await this.mayRemove(by, existing))) return { ok: false, code: 'forbidden', message: `watch ${watch.id} exists and belongs to ${existing.createdBy}` };
     if ((await this.policy.watch({ watch, by })) !== 'allow') return { ok: false, code: 'forbidden', message: `not allowed to watch ${describeSource(watch.source)}` };
     // Reap expired watches before checking the per-session limit so expired entries do not count.
-    this.pruneExpired();
+    if (!this.stopped) this.pruneExpired();
     const activeCount = this.registry.list({ target: watch.target.sessionKey }).filter((w) => w.id !== watch.id).length;
     if (this.watchLimit !== undefined && activeCount >= this.watchLimit) {
       return { ok: false, code: 'forbidden', message: `session ${watch.target.sessionKey} already has ${activeCount} watches (limit is ${this.watchLimit}); remove one (aio watch remove <id>) or raise policy.watchLimit` };
     }
-    if (existing) {
+    if (existing && !this.stopped) {
       // A replaced digest watch flushes what it buffered under the old definition first.
       await this.flush(existing.id);
       this.cancelTimer(existing.id);
@@ -798,8 +798,10 @@ export class WatchDispatcher {
       if (e instanceof WatchError) return { ok: false, code: e.code, message: e.message };
       throw e;
     }
-    if (watch.mode === 'digest' && this.registry.bufferedCount(watch.id)) this.schedule(watch.id);
-    this.armExpiry();
+    if (!this.stopped) {
+      if (watch.mode === 'digest' && this.registry.bufferedCount(watch.id)) this.schedule(watch.id);
+      this.armExpiry();
+    }
     return { ok: true, watch };
   }
 

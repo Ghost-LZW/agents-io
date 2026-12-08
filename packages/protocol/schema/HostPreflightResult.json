@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HostPreflightResult",
+  "type": "object",
+  "required": [
+    "ok",
+    "outcome",
+    "restoreFailures"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "const": "ok",
+          "type": "string"
+        },
+        {
+          "const": "fatal",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "type": "string"
+        }
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "minReaderVersion": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "fatal": {
+      "type": "string"
+    },
+    "skipReason": {
+      "anyOf": [
+        {
+          "const": "degraded",
+          "type": "string"
+        },
+        {
+          "const": "flag",
+          "type": "string"
+        }
+      ]
+    },
+    "message": {
+      "type": "string"
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "bytes",
+        "durationMs",
+        "files",
+        "limitBytes",
+        "existed"
+      ],
+      "properties": {
+        "bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "durationMs": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "files": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limitBytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "existed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "schema": {
+      "type": "object",
+      "required": [
+        "before",
+        "after",
+        "migrated",
+        "migrationMs",
+        "liveStateMigrated",
+        "rollbackCompatible"
+      ],
+      "properties": {
+        "before": {
+          "type": "object",
+          "required": [
+            "schemaVersion",
+            "minReaderVersion"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minReaderVersion": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        },
+        "after": {
+          "type": "object",
+          "required": [
+            "schemaVersion",
+            "minReaderVersion"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "minReaderVersion": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        },
+        "migrated": {
+          "type": "boolean"
+        },
+        "migrationMs": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "liveStateMigrated": {
+          "const": false,
+          "type": "boolean"
+        },
+        "againstSchema": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rollbackCompatible": {
+          "type": "boolean"
+        },
+        "rollbackWarning": {
+          "type": "string"
+        }
+      }
+    },
+    "restoreMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "totalMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "restoreFailures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "key",
+          "code",
+          "reason",
+          "at"
+        ],
+        "properties": {
+          "kind": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "key": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sessionKey": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "code": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "at": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "tenants": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "snapshotDir": {
+      "type": "string"
+    },
+    "logPath": {
+      "type": "string"
+    },
+    "rerunCommand": {
+      "type": "string"
+    }
+  }
+}
