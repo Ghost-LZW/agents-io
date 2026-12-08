@@ -1648,7 +1648,13 @@ export class HostRuntime {
     // Pane bindings (step 1c) first: their own reopen.
     await this.reopenPanes().catch((e: unknown) => this.log('error', `following pane sessions again: ${e instanceof Error ? e.message : String(e)}`));
     let pendingRetry = false;
-    for (const b of [...this.journal.bindings.values()]) {
+    const toReopen = [...this.journal.bindings.values()].filter(
+      (b) => this.isObserve(b.harness) && !b.ended && !this.live.has(b.bid) && !this.opening.has(b.bid),
+    );
+    if (toReopen.length > 0) {
+      await this.observer?.snapshot(0).catch(() => undefined);
+    }
+    for (const b of toReopen) {
       if (this.draining || this.stopped) break;
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
       if (b.nativeId === undefined) {
@@ -2094,10 +2100,7 @@ export class HostRuntime {
     this.synced = true;
     this.pump();
     this.sendObserved();
-    void (async () => {
-      await this.observer?.snapshot(0).catch(() => undefined);
-      await this.reopenObserved();
-    })().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
+    void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   }
 
   ack(a: ExecAck): void {
