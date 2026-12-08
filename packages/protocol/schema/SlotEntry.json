@@ -39,6 +39,10 @@
     },
     "entry": {
       "type": "string"
+    },
+    "keeperFingerprint": {
+      "minLength": 1,
+      "type": "string"
     }
   }
 }

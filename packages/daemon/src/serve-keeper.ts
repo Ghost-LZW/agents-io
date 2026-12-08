@@ -1,5 +1,8 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { createServer, type Server, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
+import { computeOwnKeeperFingerprint, computeSlotKeeperFingerprint } from '@agents-io/keeper';
 import {
   ConfigError,
   TokenError,
@@ -47,6 +50,7 @@ export interface DaemonBuildInfo {
   schemaVersion: number;
   minReaderVersion: number;
   keeperProtocol: number;
+  keeperFingerprint?: string;
   schemaOverridden: boolean;
 }
 
@@ -110,12 +114,20 @@ export function getDaemonBuildInfo(env: NodeJS.ProcessEnv = process.env): Daemon
     }
   }
 
+  const fpOverride = testHooks ? env.AIO_TEST_KEEPER_FINGERPRINT?.trim() : undefined;
+  const releaseRoot = resolveReleaseRoot(env);
+  const keeperFingerprint =
+    fpOverride ||
+    (releaseRoot ? computeSlotKeeperFingerprint(releaseRoot) : undefined) ||
+    computeOwnKeeperFingerprint();
+
   return {
     version,
     protocolVersion: PROTOCOL_VERSION,
     schemaVersion,
     minReaderVersion,
     keeperProtocol: KEEPER_PROTOCOL_VERSION,
+    ...(keeperFingerprint ? { keeperFingerprint } : {}),
     schemaOverridden,
   };
 }
@@ -171,7 +183,14 @@ export function applyServeOverrides(c: Config, overrides?: ServeOverrides): Conf
   return next;
 }
 
-function sendIpc(msg: DaemonToKeeperMsg): Promise<void> {
+const MAX_ADOPT_LINE_BYTES = 1024 * 1024;
+
+function tokenEquals(a: string, expected: Buffer): boolean {
+  const actual = Buffer.from(a, 'utf8');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function sendNodeIpc(msg: DaemonToKeeperMsg): Promise<void> {
   return new Promise((resolvePromise) => {
     if (typeof process.send !== 'function' || !process.connected) {
       resolvePromise();
@@ -179,6 +198,20 @@ function sendIpc(msg: DaemonToKeeperMsg): Promise<void> {
     }
     try {
       process.send(msg, undefined, undefined, () => resolvePromise());
+    } catch {
+      resolvePromise();
+    }
+  });
+}
+
+function sendSocketIpc(socket: Socket, msg: DaemonToKeeperMsg): Promise<void> {
+  return new Promise((resolvePromise) => {
+    if (socket.destroyed || !socket.writable) {
+      resolvePromise();
+      return;
+    }
+    try {
+      socket.write(JSON.stringify(msg) + '\n', 'utf8', () => resolvePromise());
     } catch {
       resolvePromise();
     }
@@ -246,7 +279,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
   }
 
   const genRaw = Number(process.env.AIO_KEEPER_GEN);
-  const gen = Number.isInteger(genRaw) && genRaw >= 1 ? genRaw : 1;
+  let gen = Number.isInteger(genRaw) && genRaw >= 1 ? genRaw : 1;
   const prewarmMode = process.env.AIO_PREWARM === '1';
   const testHooks = testHooksFromEnv(process.env);
   const info = getDaemonBuildInfo(process.env);
@@ -255,6 +288,14 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
   let tenants: Tenants | undefined;
   let activeConfig: Config | undefined;
   let latestSlotsStatus: HostSlotsStatus | undefined;
+
+  let activeAdoptSocket: Socket | null = null;
+  let adoptServer: Server | null = null;
+  let adoptSocketPath: string | null = null;
+  let adoptTimer: NodeJS.Timeout | null = null;
+  let adoptTokenBuf: Buffer | null = null;
+  let awaitingAdopt = false;
+  let servingStartedAt = 0;
 
   let draining = false;
   let drainPromise: Promise<void> | undefined;
@@ -265,6 +306,63 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
   let rejectActivate: ((err: Error) => void) | undefined;
   let activateReceived = false;
 
+  const sendIpc = (msg: DaemonToKeeperMsg): Promise<void> => {
+    if (activeAdoptSocket) {
+      return sendSocketIpc(activeAdoptSocket, msg);
+    }
+    return sendNodeIpc(msg);
+  };
+
+  const cleanupAdoptServer = () => {
+    awaitingAdopt = false;
+    adoptTokenBuf = null;
+    if (adoptTimer) {
+      clearTimeout(adoptTimer);
+      adoptTimer = null;
+    }
+    const srv = adoptServer;
+    adoptServer = null;
+    if (srv) {
+      try {
+        srv.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    const sockPath = adoptSocketPath;
+    adoptSocketPath = null;
+    if (sockPath) {
+      try {
+        unlinkSync(sockPath);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  };
+
+  const buildServingMsg = async (handoverReadyMs: number): Promise<Extract<DaemonToKeeperMsg, { t: 'serving' }>> => {
+    const probe = await gw!.healthProbe();
+    const listeners: string[] = [activeConfig!.socketPath];
+    if (gw!.console) listeners.push(gw!.console.url);
+    return {
+      t: 'serving',
+      gen,
+      pid: process.pid,
+      startedAt: servingStartedAt || Date.now(),
+      dbMinReaderVersion: gw!.dbMinReaderVersion,
+      channels: probe.channels.map((ch) => ({
+        id: ch.id,
+        account: ch.account,
+        state: ch.state,
+        connected: ch.connected,
+        ...(ch.error !== undefined ? { error: ch.error } : {}),
+      })),
+      listeners,
+      handoverReadyMs,
+      adoptSupported: true,
+    };
+  };
+
   const performDrain = async (
     reason: KeeperDrainReason,
     outboxDrainMs: number | undefined,
@@ -272,6 +370,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
   ): Promise<void> => {
     if (drainPromise) return drainPromise;
     draining = true;
+    cleanupAdoptServer();
     drainPromise = (async () => {
       const t0 = Date.now();
       const stopOpts: GatewayStopOptions = {
@@ -411,6 +510,160 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
         }
         break;
       }
+      case 'keeper.reloading': {
+        if (!gw || draining) {
+          await sendIpc({
+            t: 'keeper.reload_ready',
+            id: msg.id,
+            ok: false,
+            error: draining ? 'daemon draining' : 'gateway not active',
+          });
+          return;
+        }
+        cleanupAdoptServer();
+        try {
+          unlinkSync(msg.socketPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            await sendIpc({
+              t: 'keeper.reload_ready',
+              id: msg.id,
+              ok: false,
+              error: `failed to clear stale adopt socket: ${(err as Error).message}`,
+            });
+            return;
+          }
+        }
+
+        const expectedToken = Buffer.from(msg.token, 'utf8');
+        const server = createServer((sock) => {
+          let buf = '';
+          let handshaked = false;
+          const hsTimer = setTimeout(() => {
+            if (!handshaked && !sock.destroyed) sock.destroy();
+          }, 5_000);
+          hsTimer.unref?.();
+
+          sock.on('error', () => {
+            // Handled by 'close'.
+          });
+
+          const dispatchBufferedLines = () => {
+            let nl: number;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!line) continue;
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(line);
+              } catch {
+                if (!handshaked) {
+                  clearTimeout(hsTimer);
+                  sock.destroy();
+                  return;
+                }
+                continue;
+              }
+              if (!handshaked) {
+                if (
+                  !awaitingAdopt ||
+                  draining ||
+                  !gw ||
+                  !adoptTokenBuf ||
+                  !isKeeperMsg(parsed) ||
+                  parsed.t !== 'keeper.adopt' ||
+                  typeof parsed.token !== 'string' ||
+                  !tokenEquals(parsed.token, adoptTokenBuf) ||
+                  typeof parsed.gen !== 'number' ||
+                  !Number.isInteger(parsed.gen) ||
+                  parsed.gen < 1
+                ) {
+                  clearTimeout(hsTimer);
+                  sock.destroy();
+                  return;
+                }
+                handshaked = true;
+                clearTimeout(hsTimer);
+                const prevSock = activeAdoptSocket;
+                cleanupAdoptServer();
+                gen = parsed.gen;
+                activeAdoptSocket = sock;
+                if (prevSock && !prevSock.destroyed) {
+                  prevSock.destroy();
+                }
+                sock.once('close', () => {
+                  if (activeAdoptSocket === sock) {
+                    activeAdoptSocket = null;
+                    onKeeperDisconnect();
+                  }
+                });
+                sock.once('end', () => {
+                  if (!sock.destroyed) sock.destroy();
+                });
+                void buildServingMsg(0)
+                  .then((servingMsg) => sendSocketIpc(sock, servingMsg))
+                  .catch(() => {
+                    if (!sock.destroyed) sock.destroy();
+                  });
+              } else if (isKeeperMsg(parsed)) {
+                void handleMessage(parsed);
+              }
+            }
+          };
+
+          sock.on('data', (chunk: Buffer) => {
+            buf += chunk.toString('utf8');
+            if (Buffer.byteLength(buf, 'utf8') > MAX_ADOPT_LINE_BYTES) {
+              clearTimeout(hsTimer);
+              sock.destroy();
+              return;
+            }
+            dispatchBufferedLines();
+          });
+        });
+
+        try {
+          await new Promise<void>((res, rej) => {
+            server.once('error', rej);
+            server.listen(msg.socketPath, () => {
+              server.removeListener('error', rej);
+              res();
+            });
+          });
+          try {
+            chmodSync(msg.socketPath, 0o600);
+          } catch {
+            // Ignore on unsupported filesystems.
+          }
+        } catch (err) {
+          try {
+            server.close();
+          } catch {
+            // ignore
+          }
+          await sendIpc({
+            t: 'keeper.reload_ready',
+            id: msg.id,
+            ok: false,
+            error: `failed to bind adopt socket: ${(err as Error).message}`,
+          });
+          return;
+        }
+
+        adoptServer = server;
+        adoptSocketPath = msg.socketPath;
+        adoptTokenBuf = expectedToken;
+        awaitingAdopt = true;
+        adoptTimer = setTimeout(() => {
+          if (!awaitingAdopt) return;
+          cleanupAdoptServer();
+          onKeeperDisconnect();
+        }, Math.max(1_000, msg.graceMs));
+
+        await sendIpc({ t: 'keeper.reload_ready', id: msg.id, ok: true });
+        break;
+      }
       case 'drain': {
         if (!gw && prewarmMode && !activateReceived) {
           // Still parked in prewarm: nothing opened, exit immediately.
@@ -433,8 +686,10 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     void handleMessage(raw);
   });
 
-  // TS-8: Orphan self-drain on keeper death.
-  process.on('disconnect', () => {
+  // TS-8: Orphan self-drain on keeper death (skipped only while awaiting planned `keeper-reload`
+  // adoption, which is itself guarded by the hard `adoptTimer` deadline).
+  const onKeeperDisconnect = () => {
+    if (awaitingAdopt) return;
     ipcDisconnected = true;
     armHardExitWatchdog(15_000);
     if (draining) return;
@@ -447,6 +702,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       return;
     }
     void performDrain('shutdown', 2_000, false);
+  };
+
+  process.on('disconnect', () => {
+    if (activeAdoptSocket) return;
+    onKeeperDisconnect();
   });
 
   const onSignal = () => {
@@ -585,27 +845,9 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       return 0;
     }
 
-    const initialProbe = await gw.healthProbe();
-    const listeners: string[] = [c.socketPath];
-    if (gw.console) listeners.push(gw.console.url);
-
+    servingStartedAt = Date.now();
     // Emit `serving` BEFORE running any async harness version probe so cutover gap stays minimal.
-    await sendIpc({
-      t: 'serving',
-      gen,
-      pid: process.pid,
-      startedAt: Date.now(),
-      dbMinReaderVersion: gw.dbMinReaderVersion,
-      channels: initialProbe.channels.map((ch) => ({
-        id: ch.id,
-        account: ch.account,
-        state: ch.state,
-        connected: ch.connected,
-        ...(ch.error !== undefined ? { error: ch.error } : {}),
-      })),
-      listeners,
-      handoverReadyMs: Math.max(0, Date.now() - activateStart),
-    });
+    await sendIpc(await buildServingMsg(Math.max(0, servingStartedAt - activateStart)));
 
     console.error(
       `[aio] serving (keeper slot ${process.env.AIO_SLOT ?? '?'} v${info.version}) on ${c.socketPath} (host token in ${tokenPath(c.socketPath)})`,

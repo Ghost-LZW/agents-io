@@ -11,6 +11,7 @@ import {
   statSync,
   unlinkSync,
 } from 'node:fs';
+import { createConnection, type Socket } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   KEEPER_PROTOCOL_VERSION,
@@ -19,6 +20,7 @@ import {
   type DaemonHealthyMsg,
   type DaemonPrewarmedMsg,
   type DaemonReleasedMsg,
+  type DaemonReloadReadyMsg,
   type DaemonServingChannel,
   type DaemonServingMsg,
   type DaemonToKeeperMsg,
@@ -31,6 +33,7 @@ import {
   type SlotState,
 } from '@agents-io/protocol';
 import {
+  assertSocketPathFits,
   KeeperControlError,
   KeeperControlServer,
   keeperSocketPath,
@@ -39,14 +42,24 @@ import {
   type KeeperControlResponse,
 } from './control.js';
 import {
+  computeOwnKeeperFingerprint,
+  computeSlotKeeperFingerprint,
+  evaluateKeeperRestart,
+} from './fingerprint.js';
+import {
   checkStepBackCompatibility,
   clearFailedVersion,
+  defaultInspectPid,
   DEFAULT_LOCK_STALE_MS,
   DEFAULT_ORPHAN_SELF_DRAIN_MS,
   DEFAULT_ORPHAN_SIGKILL_MS,
   DEFAULT_ORPHAN_SIGTERM_MS,
   ensureSlotsDir,
   findFailedVersion,
+  getOwnPgid,
+  isLikelyDaemonProcess,
+  isPidRunningNonZombie,
+  keeperAdoptSocketPath,
   otherSlot,
   readCurrentSlot,
   readKeeperState,
@@ -59,6 +72,7 @@ import {
   SlotsLockError,
   withSlotsLock,
   writeKeeperState,
+  type KeeperAdopt,
   type KeeperPending,
   type KeeperState,
   type SlotMetadata,
@@ -98,6 +112,7 @@ export interface KeeperTimingConfig {
   orphanSigtermWaitMs: number;
   orphanSigkillWaitMs: number;
   lockStaleMs: number;
+  adoptGraceMs: number;
 }
 
 export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
@@ -108,6 +123,7 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   tokenFile?: string;
   daemonArgs?: string[];
   keeperVersion?: string;
+  keeperFingerprint?: string;
   seedDir?: string;
   seedLink?: boolean;
   originalKeepArgs?: string[];
@@ -124,6 +140,8 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   execve?: ExecveFn;
   /** Callback invoked on every status transition. */
   onStatusChange?: (status: HostSlotsStatus) => void;
+  /** Callback invoked if synchronous `process.execve` fails after `keeper.sock` was closed. */
+  onFatalReloadError?: (err: Error) => void;
 }
 
 function readEnvInt(name: string): number | undefined {
@@ -173,6 +191,7 @@ export function resolveKeeperTimingConfig(opts: Partial<KeeperTimingConfig> = {}
     orphanSigkillWaitMs:
       opts.orphanSigkillWaitMs ?? readEnvInt('AIO_KEEPER_ORPHAN_SIGKILL_MS') ?? DEFAULT_ORPHAN_SIGKILL_MS,
     lockStaleMs: opts.lockStaleMs ?? readEnvInt('AIO_KEEPER_LOCK_STALE_MS') ?? DEFAULT_LOCK_STALE_MS,
+    adoptGraceMs: opts.adoptGraceMs ?? readEnvInt('AIO_KEEPER_ADOPT_GRACE_MS') ?? 15_000,
   };
 }
 
@@ -210,13 +229,167 @@ interface ExitInfo {
   at: number;
 }
 
+const MAX_ADOPT_LINE_BYTES = 1024 * 1024;
+
+interface ChildTransport {
+  send(msg: KeeperToDaemonMsg): boolean;
+  onMessage(fn: (raw: unknown) => void): void;
+  exitPromise: Promise<ExitInfo>;
+}
+
+function spawnedChildTransport(proc: ChildProcess): ChildTransport {
+  return {
+    send(msg) {
+      if (!proc.connected) return false;
+      try {
+        proc.send(msg);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    onMessage(fn) {
+      proc.on('message', fn);
+    },
+    exitPromise: new Promise<ExitInfo>((resolveExit) => {
+      let done = false;
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (done) return;
+        done = true;
+        resolveExit({ code, signal, at: Date.now() });
+      };
+      proc.once('exit', (code, signal) => finish(code, signal));
+      proc.once('error', () => finish(1, null));
+    }),
+  };
+}
+
+/**
+ * Confirm an adopted child PID has exited (or entered zombie state) after its adopt socket closed.
+ * Reuses `isPidRunningNonZombie` (fast-pathing `ESRCH` with 0 subprocesses, zombie-aware on Linux
+ * and macOS, conservative on `ps` failure) and re-verifies PGID/identity before `-pid` SIGKILL.
+ */
+async function confirmAdoptedProcessStopped(pid: number, cleanRelease: boolean): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return;
+  if (!isPidRunningNonZombie(pid)) return;
+  const graceEnd = Date.now() + (cleanRelease ? 500 : 200);
+  while (Date.now() < graceEnd) {
+    await sleep(25);
+    if (!isPidRunningNonZombie(pid)) return;
+  }
+  const identity = defaultInspectPid(pid);
+  const ownPgid = getOwnPgid();
+  if (
+    identity &&
+    identity.pgid === pid &&
+    (ownPgid === null || identity.pgid !== ownPgid) &&
+    isLikelyDaemonProcess(identity)
+  ) {
+    killProcessGroupForce(pid);
+  }
+  const killEnd = Date.now() + 2_000;
+  while (Date.now() < killEnd) {
+    await sleep(25);
+    if (!isPidRunningNonZombie(pid)) return;
+  }
+}
+
+function adoptedSocketTransport(
+  pid: number,
+  socket: Socket,
+  wasCleanRelease: () => boolean,
+): ChildTransport {
+  let msgHandler: ((raw: unknown) => void) | null = null;
+  let buf = '';
+
+  socket.on('data', (chunk: Buffer) => {
+    buf += chunk.toString('utf8');
+    if (Buffer.byteLength(buf, 'utf8') > MAX_ADOPT_LINE_BYTES) {
+      socket.destroy();
+      return;
+    }
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        msgHandler?.(parsed);
+      } catch {
+        // Ignore malformed frame.
+      }
+    }
+  });
+
+  const exitPromise = new Promise<ExitInfo>((resolveExit) => {
+    let closed = false;
+    const onClosed = () => {
+      if (closed) return;
+      closed = true;
+      void confirmAdoptedProcessStopped(pid, wasCleanRelease()).then(() => {
+        resolveExit({ code: wasCleanRelease() ? 0 : null, signal: null, at: Date.now() });
+      });
+    };
+    socket.once('close', onClosed);
+    socket.once('end', () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    socket.on('error', () => {
+      // Handled by 'close'.
+    });
+  });
+
+  return {
+    send(msg) {
+      if (socket.destroyed || !socket.writable) return false;
+      try {
+        socket.write(JSON.stringify(msg) + '\n', 'utf8');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    onMessage(fn) {
+      msgHandler = fn;
+    },
+    exitPromise,
+  };
+}
+
+function connectUnixSocket(socketPath: string, timeoutMs: number): Promise<Socket> {
+  return new Promise<Socket>((resolveSock, rejectSock) => {
+    let settled = false;
+    const socket = createConnection({ path: socketPath });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      rejectSock(new Error(`timed out connecting to adopt socket ${socketPath}`));
+    }, timeoutMs);
+
+    socket.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveSock(socket);
+    });
+    socket.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      rejectSock(err);
+    });
+  });
+}
+
 class ManagedChild {
   readonly slot: SlotId;
   readonly version: string;
   readonly gen: number;
-  readonly proc: ChildProcess;
   readonly pid: number;
-  readonly startedAt: number;
+  startedAt: number;
   readonly exitPromise: Promise<ExitInfo>;
 
   exited = false;
@@ -226,17 +399,25 @@ class ManagedChild {
   released: DaemonReleasedMsg | null = null;
   fatal: DaemonFatalMsg | null = null;
 
+  private readonly transport: ChildTransport;
   private readonly waiters = new Set<(msg: DaemonToKeeperMsg) => void>();
 
-  constructor(slot: SlotId, version: string, gen: number, proc: ChildProcess) {
+  private constructor(
+    slot: SlotId,
+    version: string,
+    gen: number,
+    pid: number,
+    startedAt: number,
+    transport: ChildTransport,
+  ) {
     this.slot = slot;
     this.version = version;
     this.gen = gen;
-    this.proc = proc;
-    this.pid = proc.pid ?? 0;
-    this.startedAt = Date.now();
+    this.pid = pid;
+    this.startedAt = startedAt;
+    this.transport = transport;
 
-    proc.on('message', (raw: unknown) => {
+    transport.onMessage((raw: unknown) => {
       if (!isDaemonMsg(raw)) return;
       if (raw.t === 'prewarmed') this.prewarmed = raw;
       else if (raw.t === 'serving') this.serving = raw;
@@ -247,27 +428,36 @@ class ManagedChild {
       }
     });
 
-    this.exitPromise = new Promise<ExitInfo>((resolveExit) => {
-      const done = (code: number | null, signal: NodeJS.Signals | null) => {
-        if (this.exited) return;
-        this.exited = true;
-        this.exitInfo = { code, signal, at: Date.now() };
-        this.waiters.clear();
-        resolveExit(this.exitInfo);
-      };
-      proc.once('exit', (code, signal) => done(code, signal));
-      proc.once('error', () => done(1, null));
+    this.exitPromise = transport.exitPromise.then((info) => {
+      this.exited = true;
+      this.exitInfo = info;
+      this.waiters.clear();
+      return info;
     });
   }
 
+  static fromSpawned(slot: SlotId, version: string, gen: number, proc: ChildProcess): ManagedChild {
+    return new ManagedChild(slot, version, gen, proc.pid ?? 0, Date.now(), spawnedChildTransport(proc));
+  }
+
+  static fromAdopted(
+    slot: SlotId,
+    version: string,
+    gen: number,
+    pid: number,
+    startedAt: number,
+    socket: Socket,
+  ): ManagedChild {
+    let childRef: ManagedChild | null = null;
+    const transport = adoptedSocketTransport(pid, socket, () => childRef?.released?.clean === true);
+    const child = new ManagedChild(slot, version, gen, pid, startedAt, transport);
+    childRef = child;
+    return child;
+  }
+
   send(msg: KeeperToDaemonMsg): boolean {
-    if (this.exited || !this.proc.connected) return false;
-    try {
-      this.proc.send(msg);
-      return true;
-    } catch {
-      return false;
-    }
+    if (this.exited) return false;
+    return this.transport.send(msg);
   }
 
   killGroup(signal: NodeJS.Signals = 'SIGKILL'): void {
@@ -375,6 +565,8 @@ export class KeeperSupervisor {
 
   private readonly opts: KeeperSupervisorOptions;
   private readonly keeperVersion: string;
+  private readonly keeperFingerprint: string | undefined;
+  private readonly slotFpCache = new Map<string, string | undefined>();
   private readonly server: KeeperControlServer;
 
   private state: SlotState = 'degraded';
@@ -400,6 +592,7 @@ export class KeeperSupervisor {
   private expectedExitGens = new Set<number>();
   private started = false;
   private stopping = false;
+  private reloading = false;
   private signalCleanup: (() => void) | null = null;
   private backgroundOp: Promise<void> = Promise.resolve();
   private mutatingOp: string | null = null;
@@ -410,6 +603,7 @@ export class KeeperSupervisor {
     this.socketPath = keeperSocketPath(this.slotsDir);
     this.config = resolveKeeperTimingConfig(opts);
     this.keeperVersion = opts.keeperVersion ?? '0.1.0';
+    this.keeperFingerprint = opts.keeperFingerprint ?? computeOwnKeeperFingerprint();
     this.activeDataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
     this.keeperState = readKeeperState(this.slotsDir);
     this.server = new KeeperControlServer(this.socketPath, (req, ctx) => this.handleControl(req, ctx));
@@ -443,7 +637,17 @@ export class KeeperSupervisor {
         };
       }
 
-      // 2. Reap any surviving orphan PIDs BEFORE seedSlot() can overwrite slots or keeper.json.
+      // 2. If the previous keeper prepared a zero-gap `keeper-reload` adoption handoff, try to
+      //    adopt the already-serving daemon child BEFORE reaping orphans or seeding.
+      //    Any adoption failure clears `adopt` (preserving `activePid`) and falls through to normal
+      //    orphan reaping + settle so we never leave two serving children or an orphan.
+      this.keeperState = readKeeperState(this.slotsDir);
+      if (this.keeperState.adopt) {
+        const adopted = await this.tryAdoptRunningChild(this.keeperState.adopt);
+        if (adopted || this.stopping) return;
+      }
+
+      // 3. Reap any surviving orphan PIDs BEFORE seedSlot() can overwrite slots or keeper.json.
       const reapOpts = {
         selfDrainWaitMs: this.config.orphanSelfDrainWaitMs,
         sigtermWaitMs: this.config.orphanSigtermWaitMs,
@@ -561,8 +765,19 @@ export class KeeperSupervisor {
       if (meta.source) entry.source = meta.source;
       if (meta.sha256) entry.sha256 = meta.sha256;
       if (meta.entry) entry.entry = meta.entry;
+      const fp = this.resolveSlotFingerprint(slot, meta);
+      if (fp) entry.keeperFingerprint = fp;
       return entry;
     };
+
+    const currentFp = currentSymlink ? this.resolveSlotFingerprint(currentSymlink, currentMeta) : undefined;
+    const restart = evaluateKeeperRestart({
+      runningVersion: this.keeperVersion,
+      runningFingerprint: this.keeperFingerprint,
+      currentSlot: currentSymlink,
+      currentVersion: currentMeta?.version,
+      currentFingerprint: currentFp,
+    });
 
     let probationView: ProbationState | undefined;
     if (this.probation) {
@@ -583,7 +798,9 @@ export class KeeperSupervisor {
       keeperVersion: this.keeperVersion,
       keeperProtocol: KEEPER_PROTOCOL_VERSION,
       keeperPid: process.pid,
-      keeperRestartNeeded: currentMeta !== null && currentMeta.version !== this.keeperVersion,
+      ...(this.keeperFingerprint ? { keeperFingerprint: this.keeperFingerprint } : {}),
+      keeperRestartNeeded: restart.needed,
+      keeperRestartReason: restart.reason,
       state: this.state,
       activeSlot: this.activeSlot,
       currentSymlink,
@@ -609,6 +826,98 @@ export class KeeperSupervisor {
   }
 
   // ---- Internal state helpers ---------------------------------------------
+
+  private resolveSlotFingerprint(slot: SlotId, meta: SlotMetadata | null): string | undefined {
+    if (!meta) return undefined;
+    if (meta.keeperFingerprint) return meta.keeperFingerprint;
+    const cacheKey = `${slot}:${meta.version}:${meta.stagedAt}`;
+    if (this.slotFpCache.has(cacheKey)) {
+      return this.slotFpCache.get(cacheKey);
+    }
+    const computed = computeSlotKeeperFingerprint(slotDir(this.slotsDir, slot));
+    this.slotFpCache.set(cacheKey, computed);
+    return computed;
+  }
+
+  /**
+   * Attempt to adopt an already-serving daemon child handed off across `keeper-reload` (`execve`).
+   * On success, clears `adopt` from `keeper.json` and installs the child directly into `steady`.
+   * On any failure, clears `adopt` (leaving `activePid` intact for `reapRecordedOrphans`) and returns false.
+   */
+  private async tryAdoptRunningChild(adopt: KeeperAdopt): Promise<boolean> {
+    let socket: Socket | null = null;
+    const cleanupOnFailure = () => {
+      if (socket && !socket.destroyed) socket.destroy();
+      delete this.keeperState.adopt;
+      this.persistKeeperState();
+      try {
+        unlinkSync(adopt.socketPath);
+      } catch {
+        // Best-effort cleanup of stale adopt socket.
+      }
+    };
+
+    try {
+      if (this.stopping || this.keeperState.pending) {
+        cleanupOnFailure();
+        return false;
+      }
+      const remainingMs = adopt.expiresAt - Date.now();
+      if (remainingMs <= 0) {
+        cleanupOnFailure();
+        return false;
+      }
+      const expectedAdoptSock = resolve(keeperAdoptSocketPath(this.slotsDir));
+      if (resolve(adopt.socketPath) !== expectedAdoptSock) {
+        cleanupOnFailure();
+        return false;
+      }
+      const currentSlot = readCurrentSlot(this.slotsDir);
+      const meta = currentSlot ? readSlotMeta(this.slotsDir, currentSlot) : null;
+      if (currentSlot !== adopt.slot || !meta || meta.version !== adopt.version) {
+        cleanupOnFailure();
+        return false;
+      }
+      assertSocketPathFits(expectedAdoptSock);
+
+      const handshakeTimeoutMs = Math.min(5_000, Math.max(500, remainingMs));
+      socket = await connectUnixSocket(expectedAdoptSock, handshakeTimeoutMs);
+
+      const gen = ++this.gen;
+      const child = ManagedChild.fromAdopted(adopt.slot, meta.version, gen, adopt.pid, adopt.at, socket);
+      if (!child.send({ t: 'keeper.adopt', token: adopt.token, gen })) {
+        throw new Error('failed to send keeper.adopt frame');
+      }
+      const serving = await child.waitForMessage(
+        (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === gen,
+        handshakeTimeoutMs,
+      );
+      if (serving.pid !== adopt.pid) {
+        throw new Error(`adopted pid mismatch (expected ${adopt.pid}, got ${serving.pid})`);
+      }
+      child.startedAt = serving.startedAt;
+      if (serving.channels.some((c) => c.state === 'failed')) {
+        throw new Error('adopted daemon reported failed channels');
+      }
+
+      const health = await this.probeHealth(child);
+      const healthCheck = this.isProbeHealthy(health);
+      if (!healthCheck.ok) {
+        throw new Error(`adopted daemon health probe failed: ${healthCheck.reason}`);
+      }
+      if (this.stopping) {
+        cleanupOnFailure();
+        return false;
+      }
+
+      delete this.keeperState.adopt;
+      this.installSteadyChild(adopt.slot, meta, child, serving, health);
+      return true;
+    } catch {
+      cleanupOnFailure();
+      return false;
+    }
+  }
 
   private setState(next: SlotState): void {
     this.state = next;
@@ -675,7 +984,7 @@ export class KeeperSupervisor {
       stdio,
     });
 
-    return new ManagedChild(slot, meta.version, gen, proc);
+    return ManagedChild.fromSpawned(slot, meta.version, gen, proc);
   }
 
   /**
@@ -961,7 +1270,7 @@ export class KeeperSupervisor {
 
   private watchSteadyChildExit(child: ManagedChild): void {
     void child.exitPromise.then((info) => {
-      if (this.stopping || this.mutatingOp !== null) return;
+      if (this.stopping || this.reloading || this.mutatingOp !== null) return;
       if (this.expectedExitGens.has(child.gen)) {
         this.expectedExitGens.delete(child.gen);
         return;
@@ -973,7 +1282,7 @@ export class KeeperSupervisor {
   }
 
   private async handleSteadyUnexpectedExit(child: ManagedChild, info: ExitInfo): Promise<void> {
-    if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
+    if (this.stopping || this.reloading || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
       return;
     }
     this.stopSteadyHealthLoop();
@@ -2162,6 +2471,16 @@ export class KeeperSupervisor {
   private async handleKeeperReload(
     ctx: KeeperCommandContext,
   ): Promise<Omit<KeeperControlResponse, 't' | 'id'> | void> {
+    if (this.stopping) {
+      return {
+        ok: false,
+        code: 'stopping',
+        error: 'keeper is shutting down',
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
+
     if (this.state !== 'steady') {
       return {
         ok: false,
@@ -2196,14 +2515,108 @@ export class KeeperSupervisor {
       };
     }
 
-    // Drain active daemon cleanly before execve.
-    this.stopSteadyHealthLoop();
-    if (this.activeChild && !this.activeChild.exited) {
-      await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
-      this.activeChild = null;
+    // Prefer zero-gap child adoption when the active child is already serving `currentSlot`
+    // and advertises `adoptSupported: true`; otherwise fall back cleanly to drain-then-execve.
+    let preparedAdopt: KeeperAdopt | null = null;
+    const canAdopt =
+      this.activeChild !== null &&
+      !this.activeChild.exited &&
+      this.activeSlot === currentSlot &&
+      this.activeChild.version === currentMeta.version &&
+      this.activeChild.serving?.adoptSupported === true;
+
+    if (canAdopt && this.activeChild) {
+      const adoptSock = keeperAdoptSocketPath(this.slotsDir);
+      try {
+        assertSocketPathFits(adoptSock);
+        const token = randomBytes(32).toString('hex');
+        const id = nextId('rl');
+        const graceMs = Math.max(1_000, this.config.adoptGraceMs);
+        const sent = this.activeChild.send({
+          t: 'keeper.reloading',
+          id,
+          socketPath: adoptSock,
+          token,
+          graceMs,
+        });
+        if (sent) {
+          const ready = await this.activeChild.waitForMessage(
+            (m): m is DaemonReloadReadyMsg => m.t === 'keeper.reload_ready' && m.id === id,
+            Math.min(5_000, this.config.drainTimeoutMs),
+          );
+          if (ready.ok) {
+            const now = Date.now();
+            preparedAdopt = {
+              slot: currentSlot,
+              version: currentMeta.version,
+              pid: this.activeChild.pid,
+              socketPath: adoptSock,
+              token,
+              at: now,
+              expiresAt: now + graceMs,
+            };
+          }
+        }
+      } catch {
+        // Child declined or failed to prepare adopt socket; fall back to clean drain below.
+        preparedAdopt = null;
+      }
     }
-    delete this.keeperState.activePid;
-    this.persistKeeperState();
+
+    if (this.stopping) {
+      if (preparedAdopt) {
+        try {
+          unlinkSync(preparedAdopt.socketPath);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      return {
+        ok: false,
+        code: 'stopping',
+        error: 'keeper is shutting down',
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
+
+    this.reloading = true;
+    this.stopSteadyHealthLoop();
+    if (preparedAdopt) {
+      if (this.activeChild) this.expectedExitGens.add(this.activeChild.gen);
+      this.keeperState.active = currentSlot;
+      this.keeperState.activePid = preparedAdopt.pid;
+      this.keeperState.adopt = preparedAdopt;
+      this.persistKeeperState();
+    } else {
+      // Fallback for legacy daemons without adoption support: drain active daemon cleanly before execve.
+      if (this.activeChild && !this.activeChild.exited) {
+        await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
+        this.activeChild = null;
+      }
+      delete this.keeperState.activePid;
+      delete this.keeperState.adopt;
+      this.persistKeeperState();
+    }
+
+    if (this.stopping) {
+      if (preparedAdopt) {
+        delete this.keeperState.adopt;
+        this.persistKeeperState();
+        try {
+          unlinkSync(preparedAdopt.socketPath);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      return {
+        ok: false,
+        code: 'stopping',
+        error: 'keeper is shutting down',
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
 
     // Flush response to client, close server, and inode-verified unlink keeper.sock BEFORE execve.
     await ctx.flushAndCloseForReload({
@@ -2219,14 +2632,51 @@ export class KeeperSupervisor {
       this.signalCleanup = null;
     }
 
+    if (this.stopping) {
+      if (preparedAdopt) {
+        delete this.keeperState.adopt;
+        try {
+          unlinkSync(preparedAdopt.socketPath);
+        } catch {
+          // Best-effort cleanup.
+        }
+        if (this.activeChild && !this.activeChild.exited) {
+          await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs).catch(() => {});
+          this.activeChild = null;
+        }
+        delete this.keeperState.activePid;
+        this.persistKeeperState();
+      }
+      return;
+    }
+
     const nextSlotDir = resolve(slotDir(this.slotsDir, currentSlot));
     const { command, prefixArgs } = buildEntryInvocation(nextSlotDir, currentMeta.entry);
     const keepArgs = this.opts.originalKeepArgs ?? ['--slots-dir', this.slotsDir];
     // POSIX `execve(file, argv, env)` maps `argv[0]` to the program name (`command`).
-    execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], {
-      ...process.env,
-      AIO_SLOT_DIR: nextSlotDir,
-    });
+    try {
+      execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], {
+        ...process.env,
+        AIO_SLOT_DIR: nextSlotDir,
+      });
+    } catch (err) {
+      if (preparedAdopt) {
+        delete this.keeperState.adopt;
+        try {
+          unlinkSync(preparedAdopt.socketPath);
+        } catch {
+          // Best-effort cleanup.
+        }
+        if (this.activeChild && !this.activeChild.exited) {
+          await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs).catch(() => {});
+          this.activeChild = null;
+        }
+        delete this.keeperState.activePid;
+        this.persistKeeperState();
+      }
+      this.opts.onFatalReloadError?.(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    }
   }
 
   private async handleRestoreBackup(

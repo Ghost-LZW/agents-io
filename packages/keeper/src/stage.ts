@@ -27,6 +27,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import type { SlotId } from '@agents-io/protocol';
+import { computeSlotKeeperFingerprint } from './fingerprint.js';
 import {
   ensureSlotsDir,
   readCurrentSlot,
@@ -88,6 +89,7 @@ export interface VersionProbeResult {
   minReaderVersion: number;
   protocol?: number;
   keeperProtocol?: number;
+  keeperFingerprint?: string;
 }
 
 export interface StageSlotOptions {
@@ -394,6 +396,10 @@ export async function probeSlotVersion(
     minReaderVersion,
     protocol: typeof obj.protocol === 'number' ? obj.protocol : undefined,
     keeperProtocol: typeof obj.keeperProtocol === 'number' ? obj.keeperProtocol : undefined,
+    keeperFingerprint:
+      typeof obj.keeperFingerprint === 'string' && obj.keeperFingerprint.length > 0
+        ? obj.keeperFingerprint
+        : undefined,
   };
 }
 
@@ -1154,6 +1160,7 @@ export async function stageSlot(
       );
     }
 
+    const keeperFingerprint = probed.keeperFingerprint ?? computeSlotKeeperFingerprint(contentDir);
     const meta: SlotMetadata = {
       version: probed.version,
       schemaVersion: probed.schemaVersion,
@@ -1162,6 +1169,7 @@ export async function stageSlot(
       stagedAt: nowFn(),
       entry,
       ...(computedSha ? { sha256: computedSha } : {}),
+      ...(keeperFingerprint ? { keeperFingerprint } : {}),
     };
 
     // Write `slot.json` inside the staged directory before swapping into `<slotsDir>/<targetSlot>`.

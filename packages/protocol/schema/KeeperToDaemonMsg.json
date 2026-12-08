@@ -129,8 +129,16 @@
               "minimum": 1,
               "type": "integer"
             },
+            "keeperFingerprint": {
+              "minLength": 1,
+              "type": "string"
+            },
             "keeperRestartNeeded": {
               "type": "boolean"
+            },
+            "keeperRestartReason": {
+              "minLength": 1,
+              "type": "string"
             },
             "state": {
               "anyOf": [
@@ -248,6 +256,10 @@
                     },
                     "entry": {
                       "type": "string"
+                    },
+                    "keeperFingerprint": {
+                      "minLength": 1,
+                      "type": "string"
                     }
                   }
                 },
@@ -289,6 +301,10 @@
                       "type": "string"
                     },
                     "entry": {
+                      "type": "string"
+                    },
+                    "keeperFingerprint": {
+                      "minLength": 1,
                       "type": "string"
                     }
                   }
@@ -435,6 +451,60 @@
               "type": "string"
             }
           }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "socketPath",
+        "token",
+        "graceMs"
+      ],
+      "properties": {
+        "t": {
+          "const": "keeper.reloading",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "socketPath": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "token": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "graceMs": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "token",
+        "gen"
+      ],
+      "properties": {
+        "t": {
+          "const": "keeper.adopt",
+          "type": "string"
+        },
+        "token": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
         }
       }
     }

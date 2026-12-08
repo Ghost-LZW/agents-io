@@ -198,6 +198,8 @@ interface SlotSpec {
   wedgeOnDisconnect?: boolean;
   /** If true, fail immediately on every boot (used to test degraded fallback). */
   failServe?: string;
+  /** Optional synthetic keeper code fingerprint override (honored under AIO_TEST_HOOKS=1). */
+  keeperFingerprint?: string;
 }
 
 function makeSlotDir(parentDir: string, name: string, spec: SlotSpec): string {
@@ -214,6 +216,9 @@ function makeSlotDir(parentDir: string, name: string, spec: SlotSpec): string {
   }
   if (spec.minReaderVersion !== undefined) {
     envLines.push(`process.env.AIO_TEST_MIN_READER_VERSION = ${JSON.stringify(String(spec.minReaderVersion))};`);
+  }
+  if (spec.keeperFingerprint !== undefined) {
+    envLines.push(`process.env.AIO_TEST_KEEPER_FINGERPRINT = ${JSON.stringify(spec.keeperFingerprint)};`);
   }
 
   const hooks: string[] = [];
@@ -1636,7 +1641,10 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     });
 
     const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
-    const slotBSrc = makeSlotDir(root, 'src-b', { version: '0.2.0' });
+    const slotBSrc = makeSlotDir(root, 'src-b', {
+      version: '0.2.0',
+      keeperFingerprint: `sha256:${'b'.repeat(64)}`,
+    });
 
     // Verify `aio --version`, `aio -V`, and `aio host version --json`.
     const vLong = await runCli(join(slotASrc, 'bin', 'aio'), ['--version']);
@@ -1954,4 +1962,256 @@ export function createChannel(init) {
 
     await keeper.stop();
   }, 50_000);
+
+  it('9. keeperRestartNeeded reflects keeper code changes (with reason) and keeper-reload adopts the running child (0 ms gap) while staying crash-safe #TS-3 #TS-8 #TS-10', async () => {
+    const root = makeTmpDir('aio2s-t9-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const chanLedger = join(root, 'chan-ledger.jsonl');
+    const harnessLedger = join(root, 'harness-ledger.jsonl');
+
+    const chanMod = writeFakeChannelModule(root);
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, {
+      dataDir,
+      channelMod: chanMod,
+      channelConfig: { ledgerPath: chanLedger },
+      harnessMod,
+      harnessConfig: { ledgerPath: harnessLedger },
+    });
+
+    const fpChanged = `sha256:${'c'.repeat(64)}`;
+    // Releases v1 & v2 differ ONLY in release version stamp (identical keeper code).
+    const slotV1 = makeSlotDir(root, 'src-v1', { version: '0.1.20261208030317+samekeeper' });
+    const slotV2 = makeSlotDir(root, 'src-v2', { version: '0.1.20261208032444+samekeeper' });
+    // Release v3 changes keeper code fingerprint; v4 keeps v3's keeper code with a newer version stamp.
+    const slotV3 = makeSlotDir(root, 'src-v3', {
+      version: '0.1.20261208040000+newkeeper',
+      keeperFingerprint: fpChanged,
+    });
+    const slotV4 = makeSlotDir(root, 'src-v4', {
+      version: '0.1.20261208040500+afterreload',
+      keeperFingerprint: fpChanged,
+    });
+
+    const keeper = startKeeper(
+      join(slotV1, 'bin', 'aio'),
+      ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotV1, '--probation', '600ms'],
+      slotsDir,
+      { AIO_KEEPER_ADOPT_GRACE_MS: '1500' },
+    );
+    const stV1 = await until(async () => {
+      const s = await queryHostStatus(slotsDir);
+      return s.state === 'steady' ? s : false;
+    }, 15_000);
+    expect(stV1.activeSlot).toBe('a');
+    expect(stV1.keeperRestartNeeded).toBe(false);
+    expect(stV1.keeperFingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(stV1.keeperRestartReason).toContain('matches current slot');
+
+    // 9a: Update v1 -> v2 (different release version, identical keeper code) -> keeperRestartNeeded MUST be false!
+    const upd1 = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotV2,
+      '--slots-dir',
+      slotsDir,
+      '--wait-probation',
+      '--probation',
+      '600ms',
+      '--json',
+    ]);
+    expect(upd1.exitCode, upd1.stderr).toBe(0);
+    const stV2 = parseJsonStdout<{ ok: boolean; status: HostSlotsStatus }>(upd1).status;
+    expect(stV2.state).toBe('steady');
+    expect(stV2.activeSlot).toBe('b');
+    expect(stV2.keeperVersion).toBe('0.1.20261208030317+samekeeper');
+    expect(stV2.slots.b?.version).toBe('0.1.20261208032444+samekeeper');
+    expect(stV2.keeperRestartNeeded).toBe(false);
+    expect(stV2.keeperRestartReason).toContain('matches current slot');
+    expect(stV2.keeperRestartReason).toContain('outside keeper');
+
+    const ledgerAfterHandover = readJsonl<{ t: string; at: number; slot: string; pid: number }>(chanLedger);
+    const handoverDisc = ledgerAfterHandover.filter((e) => e.t === 'disconnected' && e.slot === 'a').at(-1);
+    const handoverConn = ledgerAfterHandover.find((e) => e.t === 'connected' && e.slot === 'b');
+    const handoverGapMs = handoverDisc && handoverConn ? Math.max(0, handoverConn.at - handoverDisc.at) : -1;
+    expect(handoverGapMs).toBeGreaterThanOrEqual(0);
+
+    // 9b: Update v2 -> v3 (keeper code changed) -> keeperRestartNeeded MUST be true, then keeper-reload adopts child with 0 ms gap!
+    const upd2 = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotV3,
+      '--slots-dir',
+      slotsDir,
+      '--wait-probation',
+      '--probation',
+      '600ms',
+      '--json',
+    ]);
+    expect(upd2.exitCode, upd2.stderr).toBe(0);
+    const stV3 = parseJsonStdout<{ ok: boolean; status: HostSlotsStatus }>(upd2).status;
+    expect(stV3.state).toBe('steady');
+    expect(stV3.activeSlot).toBe('a');
+    expect(stV3.keeperRestartNeeded).toBe(true);
+    expect(stV3.keeperRestartReason).toContain('keeper code differs from slot a');
+
+    // Keep an active LocalClient open across keeper-reload to prove continuous serving with zero disconnect.
+    const sockPath = join(dataDir, 'run', 'aio.sock');
+    const { client: liveClient } = await connectHostClient(sockPath, { name: 'reload-continuity' });
+
+    const countBeforeReload = readJsonl(chanLedger).length;
+    const childPidBeforeReload = stV3.slots.a?.pid!;
+    const keeperPidBeforeReload = stV3.keeperPid;
+    expect(childPidBeforeReload).toBeGreaterThan(0);
+
+    if (typeof (process as unknown as { execve?: unknown }).execve === 'function') {
+      const reloadT0 = Date.now();
+      const reloadRes = await runCli(DAEMON_CLI_DIST, [
+        'host',
+        'keeper-reload',
+        '--slots-dir',
+        slotsDir,
+        '--timeout',
+        '20s',
+        '--json',
+      ]);
+      const reloadWallMs = Date.now() - reloadT0;
+      expect(reloadRes.exitCode, `stdout=${reloadRes.stdout}\nstderr=${reloadRes.stderr}`).toBe(0);
+      const reloadJson = parseJsonStdout<{ ok: boolean; reloaded: boolean; status: HostSlotsStatus }>(reloadRes);
+
+      const ledgerDuringReload = readJsonl<{ t: string; at: number; slot: string; pid: number }>(chanLedger).slice(
+        countBeforeReload,
+      );
+      const reloadDisc = ledgerDuringReload.find((e) => e.t === 'disconnected');
+      const reloadConn = ledgerDuringReload.find((e) => e.t === 'connected');
+      const reloadGapMs =
+        reloadDisc && reloadConn ? Math.max(0, reloadConn.at - reloadDisc.at) : reloadDisc ? reloadWallMs : 0;
+
+      console.info(
+        `[after-metrics] handoverGapMs=${handoverGapMs} reloadGapMs=${reloadGapMs} reloadWallMs=${reloadWallMs} keeperPid=${keeperPidBeforeReload}->${reloadJson.status.keeperPid} childPid=${childPidBeforeReload}->${reloadJson.status.slots.a?.pid}`,
+      );
+
+      expect(reloadJson.ok).toBe(true);
+      expect(reloadJson.reloaded).toBe(true);
+      expect(reloadJson.status.state).toBe('steady');
+      expect(reloadJson.status.keeperPid).toBe(keeperPidBeforeReload);
+      expect(reloadJson.status.keeperVersion).toBe('0.1.20261208040000+newkeeper');
+      expect(reloadJson.status.keeperFingerprint).toBe(fpChanged);
+      expect(reloadJson.status.keeperRestartNeeded).toBe(false);
+      expect(reloadJson.status.keeperRestartReason).toContain('matches current slot');
+      // Adopted running child: exact same PID, 0 ms channel consumer gap!
+      expect(reloadJson.status.slots.a?.pid).toBe(childPidBeforeReload);
+      expect(reloadGapMs).toBe(0);
+      expect(reloadGapMs).toBeLessThanOrEqual(handoverGapMs);
+
+      // Existing host client remained connected and sees the reloaded keeper status.
+      const liveStatus = await until(async () => {
+        const s = await liveClient.hostSlotsStatus();
+        return s.keeperVersion === '0.1.20261208040000+newkeeper' ? s : false;
+      }, 5_000);
+      expect(liveStatus.keeperRestartNeeded).toBe(false);
+      expect(liveStatus.slots.a?.pid).toBe(childPidBeforeReload);
+
+      // 9c: Chained second keeper-reload on an ALREADY-adopted child also preserves PID & 0 ms gap,
+      //     and a subsequent update drains the adopted child cleanly with zero overlap!
+      const countBeforeReload2 = readJsonl(chanLedger).length;
+      const reload2Res = await runCli(DAEMON_CLI_DIST, [
+        'host',
+        'keeper-reload',
+        '--slots-dir',
+        slotsDir,
+        '--timeout',
+        '20s',
+        '--json',
+      ]);
+      expect(reload2Res.exitCode, reload2Res.stderr).toBe(0);
+      const reload2Json = parseJsonStdout<{ ok: boolean; status: HostSlotsStatus }>(reload2Res);
+      expect(reload2Json.status.slots.a?.pid).toBe(childPidBeforeReload);
+      expect(readJsonl<{ t: string }>(chanLedger).slice(countBeforeReload2).some((e) => e.t === 'disconnected')).toBe(
+        false,
+      );
+
+      const upd3 = await runCli(DAEMON_CLI_DIST, [
+        'host',
+        'update',
+        slotV4,
+        '--slots-dir',
+        slotsDir,
+        '--wait-probation',
+        '--probation',
+        '600ms',
+        '--json',
+      ]);
+      expect(upd3.exitCode, upd3.stderr).toBe(0);
+      const stV4 = parseJsonStdout<{ ok: boolean; status: HostSlotsStatus }>(upd3).status;
+      expect(stV4.state).toBe('steady');
+      expect(stV4.activeSlot).toBe('b');
+      expect(stV4.keeperRestartNeeded).toBe(false);
+
+      // 9d: Reload again so Slot B child is adopted, then SIGKILL keeper -> adopted child MUST self-drain (zero orphan)!
+      const adoptedPidB = stV4.slots.b?.pid!;
+      const reload3Res = await runCli(DAEMON_CLI_DIST, [
+        'host',
+        'keeper-reload',
+        '--slots-dir',
+        slotsDir,
+        '--timeout',
+        '20s',
+        '--json',
+      ]);
+      expect(reload3Res.exitCode, reload3Res.stderr).toBe(0);
+      expect(parseJsonStdout<{ status: HostSlotsStatus }>(reload3Res).status.slots.b?.pid).toBe(adoptedPidB);
+
+      await keeper.sigkill();
+      await until(() => !isPidAlive(adoptedPidB), 10_000);
+      expect(isPidAlive(adoptedPidB)).toBe(false);
+
+      // 9e: Write a corrupted `adopt` record into `keeper.json` before starting a fresh keeper ->
+      //     adoption fails cleanly, clears `adopt`, reconciles via `settle()`, and serves steady with zero overlap!
+      const keeperJsonPath = join(slotsDir, 'keeper.json');
+      const rawKeeperJson = JSON.parse(readFileSync(keeperJsonPath, 'utf8')) as Record<string, unknown>;
+      rawKeeperJson.adopt = {
+        slot: 'b',
+        version: '0.1.20261208040500+afterreload',
+        pid: adoptedPidB,
+        socketPath: join(slotsDir, 'adopt.sock'),
+        token: 'corrupted-token',
+        at: Date.now(),
+        expiresAt: Date.now() + 15_000,
+      };
+      writeFileSync(keeperJsonPath, JSON.stringify(rawKeeperJson, null, 2) + '\n', { mode: 0o600 });
+
+      const keeper2 = startKeeper(
+        join(slotV4, 'bin', 'aio'),
+        ['--slots-dir', slotsDir, '--config', cfgPath, '--probation', '600ms'],
+        slotsDir,
+      );
+      const stAfterRestart = await until(async () => {
+        const s = await queryHostStatus(slotsDir);
+        return s.state === 'steady' && s.activeSlot === 'b' ? s : false;
+      }, 15_000);
+      expect(stAfterRestart.slots.b?.pid).toBeGreaterThan(0);
+      expect(JSON.parse(readFileSync(keeperJsonPath, 'utf8')).adopt).toBeUndefined();
+
+      // Verify max concurrent channel consumers across the ENTIRE test run NEVER exceeded 1!
+      const allEvents = readJsonl<{ t: string; pid: number }>(chanLedger);
+      const activePids = new Set<number>();
+      let maxConcurrent = 0;
+      for (const ev of allEvents) {
+        if (ev.t === 'connected') {
+          activePids.add(ev.pid);
+          if (activePids.size > maxConcurrent) maxConcurrent = activePids.size;
+        } else if (ev.t === 'disconnected') {
+          activePids.delete(ev.pid);
+        }
+      }
+      expect(maxConcurrent).toBe(1);
+
+      await keeper2.stop();
+      return;
+    }
+
+    await keeper.stop();
+  }, 60_000);
 });
