@@ -1457,7 +1457,7 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
 - **Module API (`KernelContext`)**:
   - `requests.list(origin, opts?)` and `requests.onChange(origin, fn)` (live committed `request.opened` / `request.resolved` events visible to `origin`; ID-10 `moduleOriginRefusal` enforced for external modules).
   - `attention.onChange(origin, fn)` (live committed `Attention` updates visible to `origin` per LN-11; ID-10 `moduleOriginRefusal` enforced for external modules).
-  - `notices.read(origin, opts?)`, `notices.ack(origin, opts)`, and `notices.onChange(origin, fn)` (owner feed access across owner principals; ID-10 `moduleOriginRefusal` and `origin.kind === "human"` enforced for external modules).
+  - `notices.read(origin, opts?)`, `notices.readGroups(origin, opts?)`, `notices.ack(origin, opts)` (with optional `person` targeting a specific owner feed group), `notices.onChange(origin, fn)`, and `notices.onGroupChange(origin, fn)` (owner feed access across one or all owner feed groups, emitting both additions and read transitions; ID-10 `moduleOriginRefusal` and `origin.kind === "human"` enforced for external modules).
 - **CLI**: `aio requests [--session <key>] [--parked] [--json]` (exits 0, 2 usage, 65 `not_found`, 69 older daemon, 77 not allowed; `--parked` requires feature `requests.waiting`, §4.43). `aio notify [--all] [--follow] [--json] [--no-ack]` adds `--no-ack` for non-destructive feed reads.
 
 ### 4.40 Completed and failed turn owner feed notices & watches (feature `feed.turns`; INVARIANTS WN-9)

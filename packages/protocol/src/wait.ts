@@ -153,6 +153,18 @@ export type WaitAddRequest = Static<typeof WaitAddRequest>;
 export const NoticesReadResult = Type.Object({ person: Type.String(), notices: Type.Array(WaitNotice), unread: Type.Number() });
 export type NoticesReadResult = Static<typeof NoticesReadResult>;
 
+/** One feed notice tagged with the canonical owner feed group (`person`) it belongs to. */
+export const OwnerGroupNotice = Type.Object({ person: Type.String(), notice: WaitNotice });
+export type OwnerGroupNotice = Static<typeof OwnerGroupNotice>;
+
+/** `notices.readGroups`'s value: all owner feed groups, their rows (oldest first by `seq`), and total unread count. */
+export const OwnerGroupsNoticesReadResult = Type.Object({
+  groups: Type.Array(Type.String()),
+  notices: Type.Array(OwnerGroupNotice),
+  unread: Type.Number(),
+});
+export type OwnerGroupsNoticesReadResult = Static<typeof OwnerGroupsNoticesReadResult>;
+
 /**
  * Buttons on a wait's chat lines (digest lines, the `/waits` answer): `wait:<waitId>:stop` (Stop
  * notices) and `wait:<waitId>:resume` (Resume). Kernel-owned like `req:`; a click is allowed to an

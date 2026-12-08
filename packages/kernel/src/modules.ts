@@ -9,6 +9,8 @@ import type {
   AppointmentsListAnswer,
   Attention,
   NoticesReadResult,
+  OwnerGroupNotice,
+  OwnerGroupsNoticesReadResult,
   RequestChangeEvent,
   RequestsListAnswer,
   SessionFilesAnswer,
@@ -1240,10 +1242,14 @@ export interface KernelBackend {
   onAttentionChange(origin: Origin, fn: (sessionKey: string, attention: Attention) => void): () => void;
   /** `KernelContext.notices.read`: read the owner's durable feed (`WaitNotice[]`). */
   noticesRead(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
-  /** `KernelContext.notices.ack`: ack rows in the owner's durable feed. */
-  noticesAck(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
-  /** `KernelContext.notices.onChange`: subscribe to new rows in the owner's durable feed. */
+  /** `KernelContext.notices.readGroups`: read notices across all owner feed groups, each tagged with its canonical `person`. */
+  noticesReadGroups?(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: OwnerGroupsNoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.notices.ack`: ack rows in the owner's (or specified owner group's) durable feed. */
+  noticesAck(origin: Origin, opts: { upTo?: number; seq?: number; person?: string }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.notices.onChange`: subscribe to new rows and read transitions in the owner's durable feed. */
   onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  /** `KernelContext.notices.onGroupChange`: subscribe to new rows and read transitions across all owner feed groups. */
+  onNoticeGroupChange?(origin: Origin, fn: (entry: OwnerGroupNotice) => void): () => void;
   /** `KernelContext.deliveries.list`: list durable feed channel delivery receipts (owner-only). */
   deliveriesList(origin: Origin, opts?: DeliveriesListQuery): Promise<{ ok: true; value: DeliveriesListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.deliveries.onChange`: subscribe to live feed channel delivery receipt updates (owner-only). */
@@ -1792,6 +1798,28 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           ...(o.limit !== undefined ? { limit: Math.min(o.limit, 1000) } : {}),
         });
       },
+      readGroups: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: notices.readGroups takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: notices.readGroups refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: notices.readGroups requires an owner origin`);
+        }
+        const o = isObject(opts) ? opts : {};
+        if (o.after !== undefined && (typeof o.after !== 'number' || !Number.isInteger(o.after) || o.after < 0)) {
+          throw new Error(`module ${id}: notices.readGroups: after must be a non-negative integer`);
+        }
+        if (o.limit !== undefined && (typeof o.limit !== 'number' || !Number.isInteger(o.limit) || o.limit < 1)) {
+          throw new Error(`module ${id}: notices.readGroups: limit must be a positive integer`);
+        }
+        const fn = live().noticesReadGroups;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'notices.readGroups is not supported' };
+        return fn(origin, {
+          ...(o.all === true ? { all: true } : {}),
+          ...(o.after !== undefined ? { after: o.after } : {}),
+          ...(o.limit !== undefined ? { limit: Math.min(o.limit, 1000) } : {}),
+        });
+      },
       ack: async (origin, opts) => {
         if (!isObject(origin)) throw new Error(`module ${id}: notices.ack takes the caller's origin`);
         if (!builtin) {
@@ -1806,9 +1834,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (o.seq !== undefined && (typeof o.seq !== 'number' || !Number.isInteger(o.seq) || o.seq < 0)) {
           throw new Error(`module ${id}: notices.ack: seq must be a non-negative integer`);
         }
+        if (o.person !== undefined && (typeof o.person !== 'string' || o.person.length === 0)) {
+          throw new Error(`module ${id}: notices.ack: person must be a non-empty string`);
+        }
         return live().noticesAck(origin, {
           ...(o.upTo !== undefined ? { upTo: o.upTo } : {}),
           ...(o.seq !== undefined ? { seq: o.seq } : {}),
+          ...(o.person !== undefined ? { person: o.person } : {}),
         });
       },
       onChange: (origin, fn) => {
@@ -1820,6 +1852,18 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onChange requires an owner origin`);
         }
         return live().onNoticeChange(origin, fn);
+      },
+      onGroupChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: notices.onGroupChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: notices.onGroupChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: notices.onGroupChange refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onGroupChange requires an owner origin`);
+        }
+        const sub = live().onNoticeGroupChange;
+        if (!sub) return () => undefined;
+        return sub(origin, fn);
       },
     },
     deliveries: {
