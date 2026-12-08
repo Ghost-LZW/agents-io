@@ -1,8 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import { hostname } from 'node:os';
 import type { Duplex } from 'node:stream';
-import type { HttpMountHandle, HttpMountHandler, HttpSurface, MuxRateCtx } from '@agents-io/protocol';
+import {
+  loadTlsCredentials,
+  TLS_MIN_VERSION,
+  watchTlsCredentials,
+  type HttpMountHandle,
+  type HttpMountHandler,
+  type HttpSurface,
+  type ListenerTlsConfig,
+  type MuxRateCtx,
+  type TlsCertReloader,
+} from '@agents-io/protocol';
 
 const TENANT_PREFIX_RE = /^\/t\/([a-z0-9][a-z0-9-]{0,31})(\/.*)?$/;
 const MAX_RATE_ENTRIES = 4096;
@@ -16,6 +27,10 @@ export interface HttpMuxOptions {
   host: string;
   port: number;
   publicUrl?: string;
+  tls?: ListenerTlsConfig;
+  tlsPollMs?: number;
+  tlsDebounceMs?: number;
+  log?: (level: 'info' | 'warn', msg: string) => void;
   headersTimeout?: number;
   /** Returns true when a named tenant exists on the host (stopped/unmounted -> 503 instead of 404). */
   isKnownTenant?: (name: string) => boolean;
@@ -33,7 +48,8 @@ interface MountEntry {
  * tracks bounded per-IP failure rate limits and per-`(ip, tenant)` WS upgrade concurrency.
  */
 export class HttpMux {
-  private server: Server | undefined;
+  private server: Server | HttpsServer | undefined;
+  private tlsReloader: TlsCertReloader | undefined;
   private bound: AddressInfo | undefined;
   private readonly mounts = new Map<string, Map<string, MountEntry>>();
   private readonly upgrading = new Map<string, number>();
@@ -58,7 +74,7 @@ export class HttpMux {
     if (!this.bound) throw new Error(`HttpMux(${this.o.surface}) is not listening`);
     const addr = this.bound.address;
     const host = addr === '0.0.0.0' ? '127.0.0.1' : addr === '::' || addr === '::1' ? '[::1]' : addr.includes(':') ? `[${addr}]` : addr;
-    return `http://${host}:${this.bound.port}${pathPrefix}`;
+    return `${this.o.tls ? 'https' : 'http'}://${host}:${this.bound.port}${pathPrefix}`;
   }
 
   /** Public URL + `pathPrefix` (`""` for default tenant, `"/t/<name>"` for named). */
@@ -66,7 +82,7 @@ export class HttpMux {
     if (this.publicBase) return `${this.publicBase}${pathPrefix}`;
     if (!this.bound) throw new Error(`HttpMux(${this.o.surface}) is not listening`);
     const host = this.o.host === '0.0.0.0' || this.o.host === '::' ? hostname() : this.o.host;
-    return `http://${host.includes(':') ? `[${host}]` : host}:${this.bound.port}${pathPrefix}`;
+    return `${this.o.tls ? 'https' : 'http'}://${host.includes(':') ? `[${host}]` : host}:${this.bound.port}${pathPrefix}`;
   }
 
   /** Mark or clear a known tenant whose mounts are currently inactive (returns 503 when unmounted). */
@@ -78,10 +94,13 @@ export class HttpMux {
   /** Start listening on `(host, port)`, retrying transient `EADDRINUSE` for up to 2 s across handovers. */
   async start(): Promise<AddressInfo> {
     if (this.bound) return this.bound;
+    const initialTls = this.o.tls ? loadTlsCredentials(this.o.tls) : undefined;
     const deadline = Date.now() + EADDRINUSE_RETRY_MS;
     let delay = 25;
     for (;;) {
-      const server = createServer((req, res) => void this.handleRequest(req, res));
+      const server: Server | HttpsServer = initialTls
+        ? createHttpsServer({ cert: initialTls.cert, key: initialTls.key, minVersion: TLS_MIN_VERSION }, (req, res) => void this.handleRequest(req, res))
+        : createServer((req, res) => void this.handleRequest(req, res));
       server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => this.handleUpgrade(req, socket as Socket, head));
       if (this.o.headersTimeout !== undefined) server.headersTimeout = this.o.headersTimeout;
       try {
@@ -94,6 +113,13 @@ export class HttpMux {
         });
         this.server = server;
         this.bound = server.address() as AddressInfo;
+        if (this.o.tls && initialTls) {
+          this.tlsReloader = watchTlsCredentials(this.o.tls, server as HttpsServer, initialTls, {
+            ...(this.o.tlsPollMs !== undefined ? { pollMs: this.o.tlsPollMs } : {}),
+            ...(this.o.tlsDebounceMs !== undefined ? { debounceMs: this.o.tlsDebounceMs } : {}),
+            ...(this.o.log ? { log: this.o.log } : {}),
+          });
+        }
         return this.bound;
       } catch (err) {
         try {
@@ -119,6 +145,8 @@ export class HttpMux {
     this.mounts.clear();
     this.upgrading.clear();
     this.failures.clear();
+    this.tlsReloader?.close();
+    this.tlsReloader = undefined;
     const s = this.server;
     this.server = undefined;
     this.bound = undefined;

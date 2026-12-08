@@ -25,7 +25,7 @@ import {
 import { once } from 'node:events';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { createGunzip } from 'node:zlib';
-import type { SlotId } from '@agents-io/protocol';
+import { describeTlsError, type SlotId } from '@agents-io/protocol';
 import { computeSlotKeeperFingerprint } from './fingerprint.js';
 import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
@@ -53,8 +53,8 @@ export type StageErrorCode =
 export class StageError extends Error {
   readonly code: StageErrorCode;
   readonly exitCode: number;
-  constructor(code: StageErrorCode, message: string, exitCode = 2) {
-    super(message);
+  constructor(code: StageErrorCode, message: string, exitCode = 2, opts?: ErrorOptions) {
+    super(message, opts);
     this.name = 'StageError';
     this.code = code;
     this.exitCode = exitCode;
@@ -1015,7 +1015,11 @@ async function fetchFollowingRedirects(
       );
     } catch (err) {
       if (err instanceof StageError) throw err;
-      throw new StageError('download_failed', `failed to fetch ${currentUrl}: ${(err as Error).message}`, 2);
+      const tlsErr = describeTlsError(err, currentUrl);
+      if (tlsErr) {
+        throw new StageError('download_failed', tlsErr.message, 2, { cause: err });
+      }
+      throw new StageError('download_failed', `failed to fetch ${currentUrl}: ${(err as Error).message}`, 2, { cause: err });
     }
 
     if (resp.status >= 300 && resp.status < 400) {

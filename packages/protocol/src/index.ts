@@ -43,3 +43,4 @@ export * from './cred-proxy.js';
 export * from './reach-skill.js';
 export * from './skill-install.js';
 export * from './stdio.js';
+export * from './tls.js';

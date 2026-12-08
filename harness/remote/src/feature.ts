@@ -21,6 +21,7 @@ import {
   type ExecutorVersionRelation,
   type KernelContext,
   type KernelOutcome,
+  type ListenerTlsConfig,
   type ModuleActionResult,
   type ModuleCliArgs,
   type ModuleManifest,
@@ -34,7 +35,7 @@ import {
   type RenderedMessage,
   type ReplyRoute,
 } from '@agents-io/protocol';
-import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
+import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
@@ -54,7 +55,7 @@ import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
  * the console serves `GET /api/executors` and `POST /api/executors/:machine/approve|reject|revoke`
  * (the module's admin routes). The CLI stays the path that needs neither a channel nor a console.
  *
- * Not yet (§12.3 (3)): `rename`, `aio session move-machine`, TLS, the dialer for machines that listen.
+ * Not yet (§12.3 (3)): `rename`, `aio session move-machine`, the dialer for machines that listen.
  *
  * Terminal agents (docs/design/observe-only §2.3, §8.1): it provides the agent `observe`, keeps the
  * machines' `observed` lists, answers `aio observe [follow|adopt|forget]`, and reopens the adopted
@@ -89,8 +90,8 @@ export type ObserveAdoptMode = 'ask' | 'mux' | 'all';
 /** `executors` as written. */
 export interface ExecutorsSection {
   enabled?: boolean;
-  listen?: { host?: string; port?: number };
-  /** Put into invite links; default `http://<this host's name>:<port>`. */
+  listen?: { host?: string; port?: number; tls?: ListenerTlsConfig };
+  /** Put into invite links; default `http://<this host's name>:<port>` (or `https://` when `listen.tls` is configured). */
   publicUrl?: string;
   /**
    * This machine as an executor (`local`, docs/design/session-placement §5.3): `true` (or an object)
@@ -116,7 +117,7 @@ export interface ExecutorsSection {
 
 /** `executors` resolved. */
 export interface ExecutorsConfig {
-  listen: { host: string; port: number };
+  listen: { host: string; port: number; tls?: ListenerTlsConfig };
   publicUrl?: string;
   /** `executors.local` resolved: the child's directory, its pane-only instances and `pane` section. */
   local?: LocalChildConfig;
@@ -131,8 +132,25 @@ export interface ExecutorsConfig {
 }
 
 const Keys = {
-  /** Where executors connect; default all interfaces, port 7443 (an internal network, §14 Q4). */
-  listen: Type.Optional(Type.Object({ host: Type.Optional(Type.String({ minLength: 1 })), port: Type.Optional(Type.Integer({ minimum: 0, maximum: 65535 })) }, { additionalProperties: false })),
+  /** Where executors connect; default all interfaces, port 7443 (an internal network, §14 Q4). Optional `tls: { cert, key }` serves WSS (TLS 1.2+). */
+  listen: Type.Optional(
+    Type.Object(
+      {
+        host: Type.Optional(Type.String({ minLength: 1 })),
+        port: Type.Optional(Type.Integer({ minimum: 0, maximum: 65535 })),
+        tls: Type.Optional(
+          Type.Object(
+            {
+              cert: Type.String({ minLength: 1 }),
+              key: Type.String({ minLength: 1 }),
+            },
+            { additionalProperties: false },
+          ),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+  ),
   /** The URL invite links carry (`http(s)://host[:port][/prefix]`): this listener as executors reach it. */
   publicUrl: Type.Optional(Type.String({ pattern: '^https?://[^/?#]+(/[^?#]*)?$' })),
   /** This machine as an executor (`local`): its herdr tabs, its terminal agents. Off by default. */
@@ -214,6 +232,7 @@ export type ExecutorCommand =
 /** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where, and whether it opens herdr tabs. */
 export type MachineListEntry = MachineView & {
   live: boolean;
+  wsUrl?: string;
   kinds?: string[];
   defaultCwd?: string;
   pane?: { state: string; default: 'pane' | 'headless' };
@@ -380,7 +399,27 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         const bundle = s.update.bundle !== undefined ? ctx.path(s.update.bundle) : undefined;
         update = { policy, ...(bundle !== undefined ? { bundle } : {}), ...(url !== undefined ? { url } : {}) };
       }
-      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}), observeAdopt, ...(update ? { update } : {}) };
+      let tls: ListenerTlsConfig | undefined;
+      if (s.listen?.tls !== undefined) {
+        if (s.publicUrl && !s.publicUrl.startsWith('https://')) {
+          ctx.fail(`${ctx.where}.publicUrl: must use https:// when ${ctx.where}.listen.tls is configured`);
+        }
+        tls = {
+          cert: ctx.path(s.listen.tls.cert),
+          key: ctx.path(s.listen.tls.key),
+        };
+      }
+      return {
+        listen: {
+          host: s.listen?.host ?? '0.0.0.0',
+          port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT,
+          ...(tls ? { tls } : {}),
+        },
+        ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}),
+        ...(local ? { local } : {}),
+        observeAdopt,
+        ...(update ? { update } : {}),
+      };
     },
   },
   cli: {
@@ -518,7 +557,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let listener: ExecutorListener | undefined;
   let url: string | undefined;
   let local: LocalChild | undefined;
-  let localListen: { url: string } | { host: string; port: number } | undefined;
+  let localListen: { url: string } | { host: string; port: number; tls?: boolean } | undefined;
   const cards = new ApproveCards(kernel, () => host);
   /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
   const act = (op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown => {
@@ -593,21 +632,22 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       };
       listener = new ExecutorListener(host, { ...cfg.listen, ...o });
       const handle = kernel.http?.mount('executors', '/executor', listener.mountHandler());
-      let listenTarget: { url: string } | { host: string; port: number } | undefined;
+      let listenTarget: { url: string } | { host: string; port: number; tls?: boolean } | undefined;
       if (handle) {
         listener.attachMount(handle);
         url = handle.baseUrl;
         listenTarget = { url: handle.localUrl };
         host.publicUrl = url;
-        kernel.log('info', `executors: mounted on shared listener; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+        kernel.log('info', `executors: mounted on shared listener; invite links use ${url} (${wsUrlOf(url)}) (host ${host.hostId}, epoch ${host.hostEpoch})`);
       } else if (kernel.http?.nonLocal) {
         throw new Error('no shared executor listener configured on host');
       } else {
         const a = await listener.listen();
-        url = cfg.publicUrl ?? `http://${hostname()}:${a.port}`;
-        listenTarget = { host: cfg.listen.host, port: a.port };
+        const scheme = cfg.listen.tls ? 'https' : 'http';
+        url = cfg.publicUrl ?? `${scheme}://${hostname()}:${a.port}`;
+        listenTarget = { host: cfg.listen.host, port: a.port, ...(cfg.listen.tls ? { tls: true } : {}) };
         host.publicUrl = url;
-        kernel.log('info', `executors: listening on ${a.address}:${a.port}; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+        kernel.log('info', `executors: listening on ${a.address}:${a.port}${cfg.listen.tls ? ' (TLS)' : ''}; invite links use ${url} (${wsUrlOf(url)}) (host ${host.hostId}, epoch ${host.hostEpoch})`);
       }
       // Feature `session.placement`: `local` is this host's own machine. One enrolled under that name before it was reserved,
       // on another host, would be shown as this one: say so once, with the way out.
@@ -671,7 +711,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       }
       await listener?.close(o);
     },
-    status: () => (host ? { url, ...host.status() } : undefined),
+    status: () => (host ? { url, ...(url ? { wsUrl: wsUrlOf(url) } : {}), ...host.status() } : undefined),
     replayProgress: (): ReplayProgress => (host ? host.replayProgress() : { eventsApplied: 0, queuedEvents: 0, unackedBytes: 0 }),
     // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first);
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
@@ -951,6 +991,7 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
 
 /** `aio executor list`: every machine's row, whether it is connected, the kinds it drives, its default directory, and update/version status. */
 function listMachines(host: ExecutorHost): MachineListEntry[] {
+  const wsUrl = host.publicUrl ? wsUrlOf(host.publicUrl) : undefined;
   return host.enroll.list().map((m) => {
     const kinds = [...new Set(host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive').map((i) => i.kind))];
     const info = host.execInfo(m.machineId);
@@ -964,6 +1005,7 @@ function listMachines(host: ExecutorHost): MachineListEntry[] {
     return {
       ...m,
       live: host.isLive(m.machineId),
+      ...(!isLocal && wsUrl ? { wsUrl } : {}),
       ...(kinds.length ? { kinds } : {}),
       ...(defaultCwd !== undefined ? { defaultCwd } : {}),
       ...(info?.pane ? { pane: { state: info.pane.state, default: info.pane.default } } : {}),
@@ -983,6 +1025,7 @@ function listMachines(host: ExecutorHost): MachineListEntry[] {
  */
 export function placementMachines(host: ExecutorHost): PlacementMachine[] {
   const observed = host.observedLists();
+  const wsUrl = host.publicUrl ? wsUrlOf(host.publicUrl) : undefined;
   return host.enroll
     .list()
     .filter((m) => m.state === 'approved')
@@ -1013,6 +1056,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(version !== undefined ? { version } : {}),
         ...(versionRelation !== undefined ? { versionRelation } : {}),
         ...(update ? { update } : {}),
+        ...(!isLocal && wsUrl ? { wsUrl } : {}),
       };
     });
 }
@@ -1622,7 +1666,8 @@ function render(cmd: ExecutorCommand, v: unknown): string {
             }
             ver = `\tv${m.version} (${rel}${status ? `, ${status}` : ''})`;
           }
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${waits}`;
+          const endpoint = m.wsUrl ? `\t${m.wsUrl}` : '';
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${endpoint}${waits}`;
         })
         .join('\n')
         .concat('\n');

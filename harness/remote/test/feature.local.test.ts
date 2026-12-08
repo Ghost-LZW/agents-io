@@ -50,6 +50,79 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke', 'POST /api/executors/update', 'POST /api/executors/:machine/update']);
   });
 
+  it('resolves executors.listen.tls paths, enforces https:// publicUrl with tls, and surfaces wss:// from one source', () => {
+    const ctx = {
+      where: 'executors',
+      path: (p: string) => (p.startsWith('/') ? p : `/cfg/${p}`),
+      fail: (msg: string) => {
+        throw new Error(msg);
+      },
+    } as never;
+    expect(
+      executorsModule.config!.resolve(
+        { listen: { port: 7443, tls: { cert: 'tls/server.pem', key: 'tls/server.key' } } },
+        ctx,
+      ),
+    ).toEqual({
+      listen: { host: '0.0.0.0', port: 7443, tls: { cert: '/cfg/tls/server.pem', key: '/cfg/tls/server.key' } },
+      observeAdopt: { default: 'ask', perMachine: {} },
+    });
+    expect(
+      executorsModule.config!.resolve(
+        {
+          listen: { port: 7443, tls: { cert: '/etc/aio/cert.pem', key: '/etc/aio/key.pem' } },
+          publicUrl: 'https://host.example:7443/',
+        },
+        ctx,
+      ),
+    ).toEqual({
+      listen: { host: '0.0.0.0', port: 7443, tls: { cert: '/etc/aio/cert.pem', key: '/etc/aio/key.pem' } },
+      publicUrl: 'https://host.example:7443',
+      observeAdopt: { default: 'ask', perMachine: {} },
+    });
+    expect(() =>
+      executorsModule.config!.resolve(
+        {
+          listen: { port: 7443, tls: { cert: '/etc/aio/cert.pem', key: '/etc/aio/key.pem' } },
+          publicUrl: 'http://host.example:7443',
+        },
+        ctx,
+      ),
+    ).toThrow(/executors\.publicUrl: must use https:\/\/ when executors\.listen\.tls is configured/);
+    // Reverse proxy terminating TLS (no listen.tls) still allows https:// publicUrl.
+    expect(executorsModule.config!.resolve({ publicUrl: 'https://proxy.example/aio/' }, ctx)).toEqual({
+      listen: { host: '0.0.0.0', port: 7443 },
+      publicUrl: 'https://proxy.example/aio',
+      observeAdopt: { default: 'ask', perMachine: {} },
+    });
+  });
+
+  it('aio executor list prints wss:// when machines carry wsUrl', async () => {
+    const path = join(tmp(), 'aio.sock');
+    const server: Server = createServer((s) => {
+      s.on('data', () =>
+        void s.write(
+          `${JSON.stringify({
+            v: 1,
+            type: 'result',
+            id: 'executor',
+            ok: true,
+            value: [{ name: 'box-a', machineId: 'm_a', state: 'approved', live: true, hostname: 'box-a.lan', wsUrl: 'wss://host.example:7443/executor' }],
+          })}\n`,
+        ),
+      );
+    });
+    await new Promise<void>((r) => server.listen(path, () => r()));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    let out = '';
+    const w = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    cleanup.push(() => w.mockRestore());
+    const a: ModuleCliArgs = { options: {}, positionals: ['list'], env: {}, socket: () => path };
+    expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
+    w.mockRestore();
+    expect(out).toContain('box-a\tconnected\tbox-a.lan\twss://host.example:7443/executor');
+  });
+
   it('invite, join over HTTP, approve and list through the commands aio executor sends', async () => {
     const { k, audit } = kernel();
     const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });

@@ -91,6 +91,7 @@ describe('session placement on the executors side', () => {
         state: 'unsupported',
         managed: false,
       },
+      wsUrl: 'ws://host.example:7443/executor',
       instances: [{ target: 'claude', kind: 'claude-code' }, { target: 'cx', kind: 'codex' }],
       observed: [
         {

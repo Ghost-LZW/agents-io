@@ -6608,7 +6608,9 @@ async function machinesCmd(a: CliArgs): Promise<number> {
     }
     for (const m of ms) {
       const pane = m.pane ? `herdr ${m.pane.state ?? 'yes'} (default ${m.pane.default})` : 'no herdr';
-      console.log([m.name, m.state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane].join('  '));
+      const parts = [m.name, m.state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane];
+      if (m.wsUrl) parts.push(m.wsUrl);
+      console.log(parts.join('  '));
     }
     return 0;
   } finally {

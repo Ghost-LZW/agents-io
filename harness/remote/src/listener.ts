@@ -1,18 +1,36 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import { WebSocketServer } from 'ws';
-import { check, EXEC_CLOSE, EXEC_LIMITS, EXEC_PATH, EXEC_SUBPROTOCOL, EXEC_UPGRADE_STATUS, ExecJoinRequest, type HttpMountHandle, type HttpMountHandler, type MuxRateCtx } from '@agents-io/protocol';
+import {
+  check,
+  EXEC_CLOSE,
+  EXEC_LIMITS,
+  EXEC_PATH,
+  EXEC_SUBPROTOCOL,
+  EXEC_UPGRADE_STATUS,
+  ExecJoinRequest,
+  loadTlsCredentials,
+  TLS_MIN_VERSION,
+  watchTlsCredentials,
+  type HttpMountHandle,
+  type HttpMountHandler,
+  type ListenerTlsConfig,
+  type MuxRateCtx,
+  type TlsCertReloader,
+} from '@agents-io/protocol';
 import type { ExecutorHost } from './host.js';
 import { HostLink, type LinkTimers } from './link.js';
 
 /*
- * The executors' listener (docs/design/host-executor §3, §4.1): one HTTP server for the join
+ * The executors' listener (docs/design/host-executor §3, §4.1): one HTTP(S) server for the join
  * endpoint (`POST …/executor/join/<code>`, long-polled) and the link (`/executor`, upgraded to a
  * WebSocket once the machine token in its `Authorization` header checks out). A refused upgrade
  * is an HTTP status and nothing else: 401 unknown or wrong token, 403 revoked, 429 too many
  * attempts from one address. Logs name machine ids, never tokens.
  *
- * Not yet (§12.3 (3)): TLS of its own (`executors.tls`; behind a TLS-terminating proxy it works as is).
+ * When `tls` (`{ cert, key }`) is configured, the listener serves HTTPS / WSS (TLS 1.2+ minimum)
+ * and reloads certificate renewals in place without restarting.
  */
 
 /** At most this many upgrades of one address in progress at once. */
@@ -24,13 +42,19 @@ const MAX_JOIN_BODY = 16 * 1024;
 export interface ListenerOptions {
   host: string;
   port: number;
+  /** Native TLS certificate and private key PEM files (`executors.listen.tls`). Absent: plain HTTP/WS. */
+  tls?: ListenerTlsConfig;
+  /** Tests: override TLS renewal poll/debounce intervals. */
+  tlsPollMs?: number;
+  tlsDebounceMs?: number;
   /** Tests: a shorter join long-poll and link timers. */
   pollMs?: number;
   linkTimers?: Partial<LinkTimers>;
 }
 
 export class ExecutorListener {
-  private server: Server | undefined;
+  private server: Server | HttpsServer | undefined;
+  private tlsReloader: TlsCertReloader | undefined;
   private mountHandle: HttpMountHandle | undefined;
   private closing = false;
   private readonly wss = new WebSocketServer({
@@ -51,10 +75,13 @@ export class ExecutorListener {
 
   /** Listen; answers the bound address (`port: 0` picks one). Retries transient `EADDRINUSE` up to 2 s across handovers. */
   async listen(): Promise<AddressInfo> {
+    const initialTls = this.o.tls ? loadTlsCredentials(this.o.tls) : undefined;
     const deadline = Date.now() + 2000;
     let delay = 25;
     for (;;) {
-      const server = createServer((req, res) => void this.request(req, res));
+      const server: Server | HttpsServer = initialTls
+        ? createHttpsServer({ cert: initialTls.cert, key: initialTls.key, minVersion: TLS_MIN_VERSION }, (req, res) => void this.request(req, res))
+        : createServer((req, res) => void this.request(req, res));
       server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => this.upgrade(req, socket, head));
       server.headersTimeout = EXEC_LIMITS.handshakeMs;
       try {
@@ -66,6 +93,13 @@ export class ExecutorListener {
           });
         });
         this.server = server;
+        if (this.o.tls && initialTls) {
+          this.tlsReloader = watchTlsCredentials(this.o.tls, server as HttpsServer, initialTls, {
+            ...(this.o.tlsPollMs !== undefined ? { pollMs: this.o.tlsPollMs } : {}),
+            ...(this.o.tlsDebounceMs !== undefined ? { debounceMs: this.o.tlsDebounceMs } : {}),
+            log: (level, msg) => this.host.log(level, `executors: ${msg}`),
+          });
+        }
         return server.address() as AddressInfo;
       } catch (err) {
         try {
@@ -117,6 +151,8 @@ export class ExecutorListener {
       clearTimeout(timer);
     }
     this.wss.close();
+    this.tlsReloader?.close();
+    this.tlsReloader = undefined;
     const s = this.server;
     this.server = undefined;
     if (!s) return;

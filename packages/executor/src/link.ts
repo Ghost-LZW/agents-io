@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import {
   check,
+  describeTlsError,
   EXEC_CLOSE,
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
@@ -44,7 +45,8 @@ import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
  * it cannot connect. The token never appears in a log line.
  *
  * Not yet (later steps of §12.3): `--listen` (the host dials, §4.3), closing a revoked host's
- * bindings, `wss://` with a pinned certificate (plain `wss://` works through Node's own TLS).
+ * bindings. `wss://` verifies the host certificate against Node's trust store (plus any private CA
+ * configured via `NODE_EXTRA_CA_CERTS`) and never falls back to an unverified connection.
  */
 
 /**
@@ -311,7 +313,7 @@ export class Dialer {
   }
 
   /** Say `what` once (until something else was said). */
-  private say(level: 'info' | 'warn', what: string): void {
+  private say(level: 'info' | 'warn' | 'error', what: string): void {
     if (this.said === what) return;
     this.said = what;
     this.o.log(level, what);
@@ -338,6 +340,7 @@ export class Dialer {
     this.ws = ws;
     let refused: number | undefined;
     let netError: string | undefined;
+    let tlsError: string | undefined;
     let wentLive = false;
     // Frames are handled one after another (`welcome` waits for `hello`, `resume` before any command).
     let inbox: Promise<void> = Promise.resolve();
@@ -395,6 +398,8 @@ export class Dialer {
         });
     });
     ws.on('error', (err) => {
+      const tlsErr = describeTlsError(err, this.o.url);
+      if (tlsErr) tlsError = tlsErr.message;
       const code = (err as NodeJS.ErrnoException).code;
       netError = code ?? err.message;
       if (refused === undefined) this.o.log('debug', `link: ${err.message}`);
@@ -415,6 +420,7 @@ export class Dialer {
       else if (refused === 503) this.say('warn', `the host at ${this.o.url} serves no executors right now (503); trying again`);
       else if (refused === 429) this.say('warn', `the host at ${this.o.url} turns away too many attempts (429); trying again`);
       else if (refused !== undefined && refused !== EXEC_UPGRADE_STATUS.tokenRefused && refused !== EXEC_UPGRADE_STATUS.revoked) this.say('warn', `the host at ${this.o.url} answered ${refused}; trying again`);
+      else if (refused === undefined && code !== EXEC_CLOSE.revoked && tlsError !== undefined) this.say('error', tlsError);
       else if (refused === undefined && code !== EXEC_CLOSE.revoked) this.say('warn', `cannot reach the host at ${this.o.url} (${netError ?? `closed ${code}`}); trying again`);
       if (refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked) this.o.onRevoked?.();
       const tokenRefused = refused === EXEC_UPGRADE_STATUS.tokenRefused || refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked;

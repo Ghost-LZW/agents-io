@@ -18,6 +18,7 @@ import {
 } from '@agents-io/keeper';
 import {
   compareSemver,
+  describeTlsError,
   ensurePrivateDir,
   EXEC_UPDATE_LIMITS,
   type ExecReleaseOffer,
@@ -371,7 +372,9 @@ export class ExecutorUpdateClient {
             rmSync(partPath, { force: true });
           }
         } catch (err) {
-          this.o.log('info', `update: direct HTTPS fetch failed (${(err as Error).message}); falling back to WebSocket transfer`);
+          const tlsErr = describeTlsError(err, release.url);
+          const detail = tlsErr ? tlsErr.message : (err as Error).message;
+          this.o.log(tlsErr ? 'warn' : 'info', `update: direct HTTPS fetch failed (${detail}); falling back to WebSocket transfer`);
           rmSync(partPath, { force: true });
         }
       }

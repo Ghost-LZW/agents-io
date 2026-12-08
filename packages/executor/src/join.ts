@@ -3,6 +3,7 @@ import { hostname as osHostname, platform } from 'node:os';
 import { dirname, join as pathJoin } from 'node:path';
 import {
   check,
+  describeTlsError,
   ensurePrivateDir,
   EXEC_JOIN,
   ExecJoinGranted,
@@ -133,6 +134,13 @@ async function poll(url: string, body: ExecJoinRequest, o: JoinOptions): Promise
       });
     } catch (err) {
       if (o.signal?.aborted) throw new JoinError('aborted', 'join stopped');
+      const tlsErr = describeTlsError(err, new URL(url).host);
+      if (tlsErr?.isTlsVerify) {
+        throw new JoinError('tls_verify_failed', tlsErr.message);
+      }
+      if (tlsErr?.isTls) {
+        throw new JoinError('tls_handshake_failed', tlsErr.message);
+      }
       const cause = (err as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
       const why = typeof cause?.code === 'string' ? cause.code : typeof cause?.message === 'string' ? cause.message : err instanceof Error ? err.message : String(err);
       o.log('warn', `cannot reach the host at ${new URL(url).host} (${why}); trying again. If that address is wrong, the host's owner sets executors.publicUrl and makes a new link`);

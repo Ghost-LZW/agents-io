@@ -449,6 +449,9 @@
                 "type": "number"
               }
             }
+          },
+          "wsUrl": {
+            "type": "string"
           }
         }
       }
