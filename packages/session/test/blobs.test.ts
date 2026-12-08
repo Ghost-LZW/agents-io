@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { BlobTooLargeError, FsBlobStore, parseBlobRef } from '../src/index.js';
 
 const tmp = () => mkdtemp(join(tmpdir(), 'aio-blobs-'));
@@ -89,5 +89,51 @@ describe('FsBlobStore', () => {
     expect(await readFile(p, 'utf8')).toBe('1234');
     await writeFile(p, 'evil');
     await expect(store.get(ref)).rejects.toThrow(/corrupt/);
+  });
+
+  it('readChunk reads bounded byte ranges without loading the whole file #MD-1', async () => {
+    const store = new FsBlobStore({ dir: join(await tmp(), 'blobs') });
+    const data = bytes('abcdefghij');
+    const ref = await store.put(data, { mime: 'text/plain', name: 'range.txt' });
+    const c1 = await store.readChunk(ref, 0, 4);
+    expect(c1).toMatchObject({ totalSize: 10, mime: 'text/plain', name: 'range.txt' });
+    expect(new TextDecoder().decode(c1!.bytes)).toBe('abcd');
+    const c2 = await store.readChunk(ref, 4, 100);
+    expect(c2).toMatchObject({ totalSize: 10, mime: 'text/plain', name: 'range.txt' });
+    expect(new TextDecoder().decode(c2!.bytes)).toBe('efghij');
+    expect(await store.readChunk(ref, 11, 4)).toBeUndefined();
+    expect(await store.readChunk(ref, -1, 4)).toBeUndefined();
+    expect(await store.readChunk(`sha256:${'1'.repeat(64)}`, 0, 4)).toBeUndefined();
+
+    // offset === totalSize (EOF) and 0-byte blob return 0 bytes cleanly.
+    const eof = await store.readChunk(ref, 10, 4);
+    expect(eof).toMatchObject({ totalSize: 10, mime: 'text/plain', name: 'range.txt' });
+    expect(eof!.bytes.byteLength).toBe(0);
+    const emptyRef = await store.put(new Uint8Array(0), { mime: 'application/octet-stream', name: 'empty.bin' });
+    const emptyChunk = await store.readChunk(emptyRef, 0, 16);
+    expect(emptyChunk).toMatchObject({ totalSize: 0, mime: 'application/octet-stream', name: 'empty.bin' });
+    expect(emptyChunk!.bytes.byteLength).toBe(0);
+
+    // Non-integer / NaN / Infinity offset or length fail closed with undefined.
+    for (const bad of [NaN, Infinity, -Infinity, 1.5]) {
+      expect(await store.readChunk(ref, bad, 4)).toBeUndefined();
+      expect(await store.readChunk(ref, 0, bad)).toBeUndefined();
+    }
+
+    // Concurrent file unlink between stat() and open() returns undefined.
+    const origStat = store.stat.bind(store);
+    vi.spyOn(store, 'stat').mockImplementationOnce(async (r) => {
+      const info = await origStat(r);
+      if (info) await unlink(info.path);
+      return info;
+    });
+    expect(await store.readChunk(ref, 0, 4)).toBeUndefined();
+
+    // Truncated file on disk (shorter than metadata size) fails closed with undefined.
+    const truncRef = await store.put(bytes('1234567890'), { mime: 'text/plain', name: 'trunc.txt' });
+    const truncPath = (await store.stat(truncRef))!.path;
+    await writeFile(truncPath, '12');
+    expect(await store.readChunk(truncRef, 0, 10)).toBeUndefined();
+    expect(await store.readChunk(truncRef, 5, 4)).toBeUndefined();
   });
 });

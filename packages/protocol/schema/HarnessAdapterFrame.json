@@ -2062,6 +2062,50 @@
                         "sessionKind": {
                           "const": "subagent",
                           "type": "string"
+                        },
+                        "paneCaps": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "modelSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "effortSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "efforts": {
+                              "type": "array",
+                              "items": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "compact": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "plan": {
+                              "type": "boolean"
+                            }
+                          }
                         }
                       }
                     }
@@ -2487,6 +2531,10 @@
                         },
                         {
                           "const": "exited",
+                          "type": "string"
+                        },
+                        {
+                          "const": "idle",
                           "type": "string"
                         }
                       ]

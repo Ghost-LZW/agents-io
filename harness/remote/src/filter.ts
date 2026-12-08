@@ -292,11 +292,15 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       }
       break;
     }
-    case 'session.bound':
+    case 'session.bound': {
       effects.esid = ev.esid;
-      effects.nativeId = String(b.nativeId);
-      b.nativeId = `${ctx.machineId}/${String(b.nativeId)}`;
+      const rawNativeId = String(b.nativeId);
+      if (!rawNativeId.startsWith('pending:')) {
+        effects.nativeId = rawNativeId;
+        b.nativeId = `${ctx.machineId}/${rawNativeId}`;
+      }
       break;
+    }
     case 'session.ready':
       if (typeof b.nativeId === 'string') b.nativeId = `${ctx.machineId}/${b.nativeId}`;
       break;

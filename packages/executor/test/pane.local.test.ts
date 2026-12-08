@@ -297,7 +297,8 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     const uuid = flag(st.argv, '--session-id')!;
     expect(uuid).toMatch(/^[0-9a-f-]{36}$/);
     expect(st.file).toBe(t.claude);
-    expect(st.argv).toEqual([t.claude, '--session-id', uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'hi']);
+    const attachDir = join(t.stateDir, 'session-files', 'attachments', 'b_pppppppppppppppppppppppppp');
+    expect(st.argv).toEqual([t.claude, '--session-id', uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--add-dir', attachDir, '--', 'hi']);
     expect(st.cwd).toBe(realpathSync(t.app));
     expect(st.env.ANTHROPIC_API_KEY).toBe(SECRET);
     expect(st.env.CLAUDE_CONFIG_DIR).toBe(t.claudeDir);
@@ -629,9 +630,9 @@ describe('open with pane, through aio-exec run #PL-9', () => {
 describe('panes, step 1b: what hello says, the default, pane-only instances, moves #PL-9', () => {
   it('hello says whether this machine opens herdr tabs: herdr state and servers, pane.default and the kinds; herdr down or off is said as such', async () => {
     const t = await start();
-    expect((await t.host.hello()).pane).toEqual({ state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] });
+    expect((await t.host.hello()).pane).toEqual({ state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code', 'codex', 'acp'] });
     const set = await start({ paneDefault: 'pane', herdr: { running: false } });
-    expect((await set.host.hello()).pane).toEqual({ state: 'not_running', default: 'pane', kinds: ['claude-code'] });
+    expect((await set.host.hello()).pane).toEqual({ state: 'not_running', default: 'pane', kinds: ['claude-code', 'codex', 'acp'] });
     const off = await start({ config: { observe: { enabled: false, herdr: 'off' } } });
     expect((await off.host.hello()).pane).toMatchObject({ state: 'off' });
     const missing = await start({ herdr: { installed: false } });
@@ -792,7 +793,8 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(t.herdr.tabs[1]).toMatchObject({ pane: 'w1:p3', label: 'Fix the README' });
     expect(t.herdr.lines.map((l) => l.pane)).toEqual(['w1:p2', 'w1:p3']);
     const st2 = t.herdr.starts[1]!;
-    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'again']);
+    const attachDir = join(t.stateDir, 'session-files', 'attachments', 'b_pppppppppppppppppppppppppp');
+    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--add-dir', attachDir, '--', 'again']);
     const done = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
     expect(done).toMatchObject({ status: 'completed' });
     const second = t.host.evs(B).map((e) => e.e).filter((e) => e.turnId === 'turn_2').map((e) => e.body);
@@ -820,7 +822,8 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     // The open asked once; its first launch (the first turn) carries the text and the rev.
     expect(outcomes()).toEqual([{ t: 'launch.material', state: 'applied', source: 'file', rev: expect.stringMatching(/^sha256:[0-9a-f]{16}$/), bytes: marker.length + 1 }]);
     const rev = outcomes()[0]!.rev!;
-    expect(t.st.argv).toEqual([t.claude, '--session-id', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--append-system-prompt', `${marker}\n`, '--', 'hi']);
+    const attachDir = join(t.stateDir, 'session-files', 'attachments', 'b_pppppppppppppppppppppppppp');
+    expect(t.st.argv).toEqual([t.claude, '--session-id', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--add-dir', attachDir, '--append-system-prompt', `${marker}\n`, '--', 'hi']);
     expect(t.st.env.LAUNCH_MATERIAL_REV).toBe(rev);
     await t.exit();
     // The lane's reopen after the exit is deferred (no tab, nothing launched): nothing asked.
@@ -832,7 +835,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
     expect(outcomes()).toHaveLength(2);
     const st2 = t.herdr.starts[1]!;
-    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--append-system-prompt', `${marker}\n`, '--', 'again']);
+    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--add-dir', attachDir, '--append-system-prompt', `${marker}\n`, '--', 'again']);
     expect(st2.env.LAUNCH_MATERIAL_REV).toBe(rev);
     await t.exec.stop();
     expect(JSON.stringify(t.host.all())).not.toContain(marker);
@@ -1128,7 +1131,8 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(await t.host.cmd({ ...paneOpen(4, 2), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
     expect(await t.host.cmd({ ...turn(5, 'turn_2', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
     expect(t.herdr.tabs.map((x) => x.pane)).toEqual(['w1:p2', 'w1:p3']);
-    expect(t.herdr.starts[1]!.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'again']);
+    const attachDir = join(t.stateDir, 'session-files', 'attachments', 'b_pppppppppppppppppppppppppp');
+    expect(t.herdr.starts[1]!.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--add-dir', attachDir, '--', 'again']);
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
   }, 20_000);
 

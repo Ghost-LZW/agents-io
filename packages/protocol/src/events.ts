@@ -179,6 +179,19 @@ export const ObserveDeclaration = Type.Object(
     parent: Type.Optional(Type.String({ minLength: 1 })),
     /** General session classification reported by the observer (e.g. `'subagent'`). */
     sessionKind: Type.Optional(Type.Literal('subagent')),
+    /** Capabilities of a pane-hosted session (e.g. mid-session model/effort switch, compact, plan). */
+    paneCaps: Type.Optional(
+      Type.Object(
+        {
+          modelSwitch: Type.Optional(Type.Union([Type.Literal('turn'), Type.Literal('none')])),
+          effortSwitch: Type.Optional(Type.Union([Type.Literal('turn'), Type.Literal('none')])),
+          efforts: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+          compact: Type.Optional(Type.String({ minLength: 1 })),
+          plan: Type.Optional(Type.Boolean()),
+        },
+        { additionalProperties: true },
+      ),
+    ),
   },
   { additionalProperties: true },
 );
@@ -482,7 +495,7 @@ export const Body = Type.Union([
    * cannot delay or veto the close; nothing is built on it yet. Durable, card tier, no content.
    */
   T('session.closing', {
-    why: Type.Union([Type.Literal('archive'), Type.Literal('close'), Type.Literal('clean'), Type.Literal('exited')]),
+    why: Type.Union([Type.Literal('archive'), Type.Literal('close'), Type.Literal('clean'), Type.Literal('exited'), Type.Literal('idle')]),
     by: Type.Optional(Type.String()),
     transcript: Type.Object({ machine: Type.Optional(Type.String()), instance: Type.Optional(Type.String()), nativeId: Type.Optional(Type.String()) }, { additionalProperties: true }),
     pane: Type.Optional(ObservePane),

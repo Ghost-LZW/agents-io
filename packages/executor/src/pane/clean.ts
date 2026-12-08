@@ -32,7 +32,9 @@ export interface CleanOptions {
   hosts: string[];
   herdr: PaneHerdr;
   /** Where Claude Code keeps its registry files (a harness is known by its own file with the same start). */
-  claudeConfigDirs: string[];
+  claudeConfigDirs?: string[];
+  /** Explicit instance executable paths from config (so custom binaries match launched processes). */
+  executables?: readonly string[];
   dryRun: boolean;
   /** Tests: as `CloseDeps`. */
   deps?: Partial<CloseDeps>;
@@ -46,8 +48,9 @@ export async function cleanPanes(o: CleanOptions): Promise<CleanLine[]> {
     alive: aliveNotZombie(pidAlive, procState),
     proc: procStat,
     launched: (_t, pid, command, startSec) => {
-      if (/(^|\s)pane-launch(\s|$)/.test(command) || harnessOf(command) === 'claude-code') return true;
-      for (const dir of o.claudeConfigDirs) {
+      if (/(^|\s)pane-launch(\s|$)/.test(command) || harnessOf(command) !== undefined) return true;
+      if (o.executables?.some((exe) => command === exe || command.startsWith(`${exe} `))) return true;
+      for (const dir of o.claudeConfigDirs ?? []) {
         try {
           const reg = JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
           const s = procStartOf(reg.procStart);

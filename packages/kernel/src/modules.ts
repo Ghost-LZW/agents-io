@@ -1181,6 +1181,9 @@ export interface KernelBackend {
   historyExternal?(sessionKey: string, o?: { before?: number; limit?: number }): SessionHistoryPage;
   /** Put a blob in the host's store (`KernelContext.blobs.put`). */
   putBlob(bytes: Uint8Array, meta: { mime: string; name?: string }): Promise<string>;
+  /** Builtin-only stat and bounded range-read of a stored blob (`KernelContext.internalBlobs`). */
+  statBlob?(ref: string): Promise<{ size: number; mime: string; name?: string } | undefined>;
+  readBlobChunk?(ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
   /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
   dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
@@ -1463,6 +1466,23 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         return live().putBlob(bytes, { mime: text(meta?.mime, 'blobs.put: mime'), ...(meta?.name !== undefined ? { name: text(meta.name, 'blobs.put: name') } : {}) });
       },
     },
+    ...(builtin && k.statBlob && k.readBlobChunk
+      ? {
+          internalBlobs: {
+            stat: (ref) => live().statBlob!(text(ref, 'internalBlobs.stat: ref')),
+            readChunk: (ref, offset, length) => {
+              const r = text(ref, 'internalBlobs.readChunk: ref');
+              if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
+                throw new Error(`module ${id}: internalBlobs.readChunk: offset must be a non-negative integer`);
+              }
+              if (typeof length !== 'number' || !Number.isInteger(length) || length < 1) {
+                throw new Error(`module ${id}: internalBlobs.readChunk: length must be a positive integer`);
+              }
+              return live().readBlobChunk!(r, offset, length);
+            },
+          },
+        }
+      : {}),
     appendNative: (logKey, e) => live().appendNative(logKey, e),
     dispatches: {
       list: (query, origin) => {

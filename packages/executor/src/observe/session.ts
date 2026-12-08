@@ -331,7 +331,7 @@ const SENT_CAP = 16_384;
  * transcript rewrite around a compaction/checkpoint). Returns the byte offset to tail from and
  * whether `skipTo` (skipping the first `c.n` events from that line) still applies.
  */
-function resolveReopenStart(
+export function resolveReopenStart(
   path: string,
   turnStart: number,
   turnKey: string | undefined,

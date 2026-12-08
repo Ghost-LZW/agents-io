@@ -917,6 +917,8 @@ export class Gateway {
   private readonly localModels = new Map<string, ModelResolution>();
   /** Per placed session: the catalog name a set-time `place.check` said needs another harness process there: its next turn reopens (`resume`). */
   private readonly remoteReopen = new Map<string, string>();
+  /** Single-flight deduplication for automatic `pane.default` placement on event-started sessions. */
+  private readonly pendingAutoPlace = new Map<string, Promise<void>>();
   /** The chat commands: the kernel's, then the active modules'. */
   private readonly commandTable: CommandTable;
   /** Extra identity map entries by who set them (each module's: the stranger approval's guests), merged into the router's. */
@@ -2409,6 +2411,11 @@ export class Gateway {
       subscribe: (key, fromSeq) => moduleSubscription(gw().hub.subscribe({ sessionKey: key, tier: 'full', ...(fromSeq !== undefined ? { fromSeq } : {}) })),
       historyExternal: (key, o) => gw().sessionHistoryExternal(key, o),
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),
+      statBlob: async (ref) => {
+        const s = await gw().blobs.stat(ref);
+        return s ? { size: s.size, mime: s.mime, ...(s.name ? { name: s.name } : {}) } : undefined;
+      },
+      readBlobChunk: (ref, offset, length) => gw().blobs.readChunk(ref, offset, length),
       appendNative: (key, e) => {
         gw().hub.append(key, { ts: Date.now(), level: e.level, audience: e.audience, durability: 'durable', visibility: e.visibility, body: { t: 'native', name: e.name }, native: e.native });
       },
@@ -2623,6 +2630,35 @@ export class Gateway {
         if (opts?.allowedMcpTools !== undefined) gw().setSessionMcpTools(key, opts.allowedMcpTools);
         if (opts?.isolatedPosture !== undefined) gw().setSessionIsolatedPosture(key, opts.isolatedPosture);
         if (opts?.loopGuardExemptPrincipals !== undefined) gw().setSessionLoopGuardExempt(key, opts.loopGuardExemptPrincipals);
+        if (opts?.reset && gw().placeRecord(key)?.pane) {
+          const ownerOrigin: Origin = {
+            kind: 'human',
+            principal: { id: 'local', labels: [OWNER_LABEL] },
+            evidence: 'device_only',
+            via: 'kernel',
+            adapter: 'kernel',
+          };
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const closeP = gw()
+              .closeSession(key, { why: 'close', skipTokenRevoke: true }, ownerOrigin)
+              .catch((e) => {
+                gw().log('warn', `${key}: closing pane tab on reset failed: ${(e as Error).message}`);
+                return undefined;
+              });
+            await Promise.race([
+              closeP,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, 5_000);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          // Revoke old tokens synchronously before reopening so a timed-out close never revokes a newly minted token.
+          gw().sessionTokens.revokeSession(key);
+        }
         const existing = gw().lanes.get(key);
         if (existing) {
           if (opts?.reset) {
@@ -3992,10 +4028,118 @@ export class Gateway {
    * `launch` (decision 7) is pinned with a new session and must match an existing
    * one's; a session pinned to a launch always opens with it.
    */
+  /** Whether `sessionKey` has already recorded any non-bookkeeping lifecycle/run event in its log. */
+  private hasRanBefore(sessionKey: string): boolean {
+    if (this.hub.log.floor(sessionKey) > 0) return true;
+    if (Object.keys(this.index.get(sessionKey)?.natives ?? {}).length > 0) return true;
+    if (this.hub.log.head(sessionKey) === 0) return false;
+    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled');
+  }
+
   /** `lane`, after a close of the key's previous lane finishes: one writer lane per key (LN-2). */
   async laneAfterClose(sessionKey: string, agentName?: string, launch?: SessionLaunch): Promise<Lane> {
     for (let c = this.closingLanes.get(sessionKey); c; c = this.closingLanes.get(sessionKey)) await c;
+    if (
+      !this.stopped &&
+      !sessionKey.startsWith('run:') &&
+      !this.lanes.has(sessionKey) &&
+      !this.isObservedSession(sessionKey) &&
+      this.placeRecord(sessionKey) === undefined &&
+      !this.hasRanBefore(sessionKey)
+    ) {
+      await this.ensureDefaultPanePlacement(sessionKey, agentName, launch);
+    }
     return this.lane(sessionKey, agentName, launch);
+  }
+
+  /**
+   * For a brand-new hosted session opened by an event (inbound message, timer, rule, tell),
+   * check whether its target machine defaults to `'pane'` and record `place:<sessionKey>`
+   * before `lane()` builds the adapter (single-flight per `sessionKey`, bounded 2.5 s check).
+   */
+  private async ensureDefaultPanePlacement(sessionKey: string, wanted: string | undefined, launch?: SessionLaunch): Promise<void> {
+    const inflight = this.pendingAutoPlace.get(sessionKey);
+    if (inflight) return inflight;
+    const p = this.runDefaultPanePlacement(sessionKey, wanted, launch).finally(() => {
+      if (this.pendingAutoPlace.get(sessionKey) === p) this.pendingAutoPlace.delete(sessionKey);
+    });
+    this.pendingAutoPlace.set(sessionKey, p);
+    return p;
+  }
+
+  private async runDefaultPanePlacement(sessionKey: string, wanted: string | undefined, launch?: SessionLaunch): Promise<void> {
+    if (
+      this.stopped ||
+      sessionKey.startsWith('run:') ||
+      this.lanes.has(sessionKey) ||
+      this.isObservedSession(sessionKey) ||
+      this.placeRecord(sessionKey) !== undefined ||
+      this.hasRanBefore(sessionKey) ||
+      (launch?.env && Object.keys(launch.env).length > 0) ||
+      this.moduleSessionEnv.has(sessionKey)
+    ) {
+      return;
+    }
+    let agent: AgentConfig;
+    try {
+      agent = this.pickAgent(sessionKey, wanted);
+    } catch {
+      return;
+    }
+    if (!agent.configured || this.moduleAgents.has(agent.name)) return;
+    const pinnedLaunch = this.records.launchOf(sessionKey);
+    if (pinnedLaunch?.env && Object.keys(pinnedLaunch.env).length > 0) return;
+    if (launch !== undefined && !this.launchCheck(sessionKey, wanted, launch).ok) return;
+
+    const c = this.o.config;
+    const agentInst = c.harnesses[agent.harness];
+    const remote = remoteLaunchOf(agentInst);
+    if (!remote && this.runsElsewhere(agent.harness)) return;
+    const machine = remote ? remote.machine : LOCAL_MACHINE;
+    const target = remote ? remote.target : agent.harness;
+    const pinnedCwd = pinnedLaunch?.cwd ?? this.records.flag(`cwd:${sessionKey}`);
+    const cwd = launch?.cwd ?? pinnedCwd ?? (remote ? remote.remoteCwd : (agent.cwd ?? agentInst?.cwd ?? c.cwd));
+
+    const pm = this.modules.placementMachines().find((x) => x.name === machine);
+    if (!pm || pm.state !== 'ready' || pm.pane?.default !== 'pane' || pm.pane.state !== 'ready' || !(pm.features ?? []).includes('pane')) {
+      return;
+    }
+    const kind = remote ? pm.instances?.find((h) => h.target === target)?.kind : agentInst?.kind;
+    if (!kind || !(pm.pane.kinds ?? []).includes(kind)) return;
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let v: Record<string, unknown>;
+    try {
+      v = await Promise.race([
+        provider.query(machine, 'place.check', { ...(cwd !== undefined ? { cwd } : {}), target, kind, pane: true }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('place.check timed out')), 2500);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (e) {
+      this.log('debug', `${sessionKey}: default pane placement skipped on ${machine}: ${(e as Error).message}`);
+      return;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+
+    if (this.stopped || this.lanes.has(sessionKey) || this.placeRecord(sessionKey) !== undefined || this.hasRanBefore(sessionKey)) {
+      return;
+    }
+    const shown = remote ? (typeof v.cwd === 'string' ? v.cwd : (cwd ?? pm.defaultCwd)) : cwd !== undefined ? shortenHome(cwd) : undefined;
+    const place: PlaceRecord = {
+      machine,
+      instance: placedInstance(machine, target),
+      kind,
+      target,
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(shown ? { shown } : {}),
+      pane: { label: agent.name.slice(0, 40) },
+    };
+    this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
   }
 
   lane(sessionKey: string, agentName?: string, launch?: SessionLaunch): Lane {
@@ -4176,7 +4320,7 @@ export class Gateway {
       ...this.requestWaitHooks(sessionKey),
       onHarnessEvent: (e) => {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
-        if (e.body.t === 'session.bound') this.topics.setNativeId(sessionKey, e.body.nativeId);
+        if (e.body.t === 'session.bound' && !e.body.nativeId.startsWith('pending:')) this.topics.setNativeId(sessionKey, e.body.nativeId);
         this.o.onHarnessEvent?.(sessionKey, e);
       },
       onHarnessClosed: () => {
@@ -4192,7 +4336,6 @@ export class Gateway {
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       // A pane-hosted session declares itself read only (`session.bound.observe`), read from the log again after a restart.
       ...(provided || this.placeRecord(sessionKey)?.pane ? { observable: true } : {}),
-      ...(this.placeRecord(sessionKey)?.pane ? { paneCreator: () => this.paneCreator(sessionKey) } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -5921,7 +6064,7 @@ ${a.summary}` }],
   private nativeIdOf(sessionKey: string, harnessId: string): string | undefined {
     let id: string | undefined;
     for (const e of this.hub.log.read(sessionKey, 0)) {
-      if (e.body.t === 'session.bound' && e.harness === harnessId) id = e.body.nativeId;
+      if (e.body.t === 'session.bound' && e.harness === harnessId && !e.body.nativeId.startsWith('pending:')) id = e.body.nativeId;
     }
     return id;
   }
@@ -7551,11 +7694,16 @@ ${a.summary}` }],
     const launch = chosen?.kind === undefined ? remoteLaunchOf(inst) : undefined;
     const kind = chosen?.kind ?? (launch ? (this.machines().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
     const a = this.runDeclarations(harness);
+    const bound = this.hub.snapshot(key).harness || undefined;
+    const obs = !bound || bound === harness ? this.index.get(key)?.observe : undefined;
+    const paneCaps = obs?.origin === 'pane' ? obs.paneCaps : undefined;
+    const compact = paneCaps?.compact ?? a?.compact?.command;
+    const plan = paneCaps?.plan !== undefined ? paneCaps.plan : a?.modes?.includes('plan') === true;
     return {
       harness,
       kind,
-      ...(a?.compact ? { compact: a.compact.command } : {}),
-      plan: a?.modes?.includes('plan') === true,
+      ...(compact !== undefined ? { compact } : {}),
+      plan,
       ownerProfileSwitch: a?.ownerProfileSwitch === true,
       ...(preset ? { preset } : {}),
       ...(model ? { model } : {}),
@@ -7700,13 +7848,25 @@ ${a.summary}` }],
     const sameInstance = before === undefined || before.harness === after.harness;
     const modelChanged = before === undefined || before.model !== after.model || !sameInstance;
     const effortChanged = before === undefined || before.effort !== after.effort;
-    const frozen = own?.observed === true || own?.readOnly === true || this.takeovers.has(key);
-    const why = frozen ? (own?.observed ? 'an observed terminal agent: change it in its terminal' : this.takeovers.has(key) ? "its harness's own terminal UI holds it: change it there" : 'it is read only') : undefined;
-    if (frozen && (modelChanged || effortChanged || (o.mode !== undefined && o.mode !== (before?.mode ?? 'default'))))
+    const obs = this.index.get(key)?.observe;
+    const isPaneOrigin = obs?.origin === 'pane';
+    const paneLive = isPaneOrigin && this.lanes.get(key)?.harnessOpen() === true;
+    const handObserved = (obs !== undefined || own?.observed === true) && !isPaneOrigin;
+    // A closed/exited/startup-failed pane tab will launch fresh on the next turn (`--resume`), so it is not frozen by stale tab state.
+    const frozen = handObserved || (own?.readOnly === true && !(isPaneOrigin && !paneLive)) || this.takeovers.has(key);
+    const why = frozen ? (handObserved ? 'an observed terminal agent: change it in its terminal' : this.takeovers.has(key) ? "its harness's own terminal UI holds it: change it there" : 'it is read only') : undefined;
+    const requestedChange =
+      modelChanged ||
+      effortChanged ||
+      (o.mode !== undefined && o.mode !== (before?.mode ?? 'default')) ||
+      (this.providedOf(key) !== undefined && (o.preset !== undefined || o.model !== undefined || o.named !== undefined || o.effort !== undefined));
+    if (frozen && requestedChange)
       no('unsupported', `session ${key} takes no run-config change: ${why}`, { sessionKey: key });
-    if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
+    if (paneLive && a.reopen === true)
+      no('model_unavailable', 'that model needs different process settings than the terminal tab was started with; close and resume or start a new session for it', { reason: 'pane' });
+    if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && !(isPaneOrigin && !paneLive) && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
       no('unsupported', `${after.harness} cannot change its model on this session (it neither switches in-process nor reopens on the same native session)`, { harness: after.harness });
-    if (effortChanged && caps?.effortSwitch === 'none' && typeof o.effort === 'string')
+    if (effortChanged && caps?.effortSwitch === 'none' && !(isPaneOrigin && !paneLive) && typeof o.effort === 'string')
       no('unsupported', `${after.harness} (${after.kind}) has no effort setting that applies`, { harness: after.harness });
     // The levels of the harness the next turn runs on.
     const efforts = caps?.efforts;
@@ -7875,6 +8035,7 @@ ${a.summary}` }],
     let reopen = false;
     /** Local catalog resolution to commit to `localModels` ONLY after `changeRun` succeeds. */
     let pendingLocalModel: ModelResolution | undefined;
+    let pendingRemoteReopen: string | undefined;
     if (set.model === null) Object.assign(o, { model: null, preset: null, named: null });
     else if (set.model !== undefined) {
       const machine = this.placement(key)?.machine ?? LOCAL_MACHINE;
@@ -7895,6 +8056,7 @@ ${a.summary}` }],
         if (!c.ok) return c;
         reopen = c.reopen;
         pendingLocalModel = c.localResolution;
+        pendingRemoteReopen = c.remoteReopenName;
         Object.assign(o, { named: c.named, preset: null, model: null, effort: null });
       } else if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
       else if (r.instance !== undefined) Object.assign(o, { named: r.named, preset: null, model: null, effort: null });
@@ -7921,6 +8083,8 @@ ${a.summary}` }],
       });
       if (pendingLocalModel !== undefined) this.localModels.set(key, pendingLocalModel);
       else if (set.model !== undefined) this.localModels.delete(key);
+      if (pendingRemoteReopen !== undefined) this.remoteReopen.set(key, pendingRemoteReopen);
+      else if (set.model !== undefined) this.remoteReopen.delete(key);
       return { ok: true, value: { ...this.sessionConfig(key), applies }, ...(takenAsId ? { takenAsId } : {}) };
     } catch (e) {
       const err = e as Error & { code?: string; detail?: Record<string, unknown> };
@@ -7941,7 +8105,7 @@ ${a.summary}` }],
     key: string,
     r: Extract<ResolvedName, { ok: true }>,
     raw: string,
-  ): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean; localResolution?: ModelResolution } | CreateRefusal> {
+  ): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean; remoteReopenName?: string; localResolution?: ModelResolution } | CreateRefusal> {
     const name = r.catalog!;
     const kind = r.kind!;
     const place = this.placeRecord(key);
@@ -7963,8 +8127,6 @@ ${a.summary}` }],
         const contextWindow = typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1 ? resolved.contextWindow : undefined;
         // Another target is another binding anyway (the lane switches); on the same one, a name of other settings reopens it.
         const differs = v.process === 'differs' && target === place.target;
-        if (differs) this.remoteReopen.set(key, name);
-        else this.remoteReopen.delete(key);
         return {
           ok: true,
           named: {
@@ -7973,6 +8135,7 @@ ${a.summary}` }],
             ...(contextWindow !== undefined ? { contextWindow } : {}),
           },
           reopen: differs,
+          ...(differs ? { remoteReopenName: name } : {}),
         };
       } catch (e) {
         const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
@@ -8033,29 +8196,6 @@ ${a.summary}` }],
    * the log was trimmed (earlier turns are unknown). Read back from the head, stopping at the
    * first turn that rules it out (the owner's chat: its latest owner turn).
    */
-  /**
-   * Feature `session.pane`: the principal that created a pane-hosted session (`PlaceRecord.creator`)
-   * may type into it from a client while no other principal has had a turn there: a turn started
-   * for another principal (`turn.started.owner`) rules it out; a turn typed in the terminal itself
-   * (no owner: the person at that machine) does not. Never an owner (they may anyway), never for a
-   * trimmed log (earlier turns are unknown).
-   */
-  private paneCreator(key: string): string | undefined {
-    const creator = this.placeRecord(key)?.creator;
-    const owners = this.ownerPrincipals();
-    if (creator === undefined || owners.includes(creator)) return undefined;
-    const log = this.hub.log;
-    if (log.floor(key) > 0) return undefined;
-    for (let to = log.head(key); to > 0; to -= HOLDER_SCAN) {
-      const from = Math.max(0, to - HOLDER_SCAN);
-      for (const e of log.read(key, from, to - from)) {
-        if (e.seq > to) continue;
-        if (e.body.t === 'turn.started' && e.body.owner !== undefined && e.body.owner !== creator) return undefined;
-      }
-    }
-    return creator;
-  }
-
   private sessionHolder(key: string, owners: readonly string[]): string | undefined {
     const log = this.hub.log;
     if (log.floor(key) > 0) return undefined;
@@ -8737,7 +8877,7 @@ ${a.summary}` }],
    * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
    * `input_pending`, `herdr_unavailable`, `close_failed`).
    */
-  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive' }, origin: Origin): Promise<Outcome> {
+  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive'; skipTokenRevoke?: boolean }, origin: Origin): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
@@ -8753,7 +8893,7 @@ ${a.summary}` }],
     if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
     try {
       const v = await provider.paneClose(placed.machine, key, place.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
-      this.sessionTokens.revokeSession(key);
+      if (!o.skipTokenRevoke) this.sessionTokens.revokeSession(key);
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
@@ -11355,7 +11495,15 @@ ${a.summary}` }],
 
   /** Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`) eligible for direct self-wake timers. */
   private isHostedTarget(target: string): boolean {
-    return this.knownListenTarget(target) && !this.isObservedSession(target);
+    if (this.isObservedSession(target) || target.startsWith('observe:')) return false;
+    if (this.knownListenTarget(target)) return true;
+    if (target.startsWith('run:') || this.index.archivedAt(target) !== undefined) return false;
+    try {
+      const a = this.pickAgent(target, undefined);
+      return a.configured && !this.moduleAgents.has(a.name);
+    } catch {
+      return false;
+    }
   }
 
   /** Whether `machine` currently has a live connection (`local` / `undefined` is always live). */
@@ -13092,8 +13240,9 @@ ${a.summary}` }],
    * (no log is read).
    */
   private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
-    if (!row?.observe || row.observeNative === undefined) return undefined;
-    if (row.observe.origin !== 'pane' && ![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
+    if (!row?.observe) return undefined;
+    if (row.observe.origin === 'pane') return { nativeId: row.observeNative ?? '', observe: row.observe };
+    if (row.observeNative === undefined || ![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
     return { nativeId: row.observeNative, observe: row.observe };
   }
 
@@ -13681,10 +13830,10 @@ ${a.summary}` }],
       const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content }, mode: 'queue' }, origin);
       input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
     }
-    // Feature `session.pane`: said only to a create that asked, or took its machine's default as a client that declares it (N0).
+    // Feature `session.pane`: said only to a create that declared `session.pane` or passed `pane`.
     // A pane start is answered once the terminal UI is up, waits at a startup screen, or failed (bounded); without a first message it starts with the first one.
     let pane: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped'> = {};
-    const saysPane = plan ? plan.hosting !== undefined : args.pane !== undefined || (args.machine !== undefined && (args.declares ?? []).includes('session.pane'));
+    const saysPane = (args.pane !== undefined || (args.declares ?? []).includes('session.pane')) && (plan ? plan.hosting !== undefined : args.pane !== undefined || args.machine !== undefined || prior?.pane !== undefined);
     if (saysPane) {
       const inPane = plan ? plan.hosting?.pane === true : prior?.pane !== undefined;
       const skipped = plan?.hosting && !plan.hosting.pane ? plan.hosting.skipped : undefined;
@@ -13833,18 +13982,24 @@ ${a.summary}` }],
       if (!('target' in u) || u.target !== args.harness)
         return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the instance ${args.harness}${'target' in u ? ` (this create runs on ${u.target} without it)` : ''}; name instance:${args.harness} there`, { fields: ['harness'], harness: args.harness });
     }
-    // Feature `session.pane`: what the create asked (`pane`), else, from a client that declares `session.pane`
-    // and names the machine, that machine's `pane.default` (`headless` unless its owner set it; a default never fails a create).
-    let wantPane = args.pane;
-    let defaulted = false;
-    if (wantPane === undefined && args.machine !== undefined && (args.declares ?? []).includes('session.pane')) {
-      wantPane = m.pane?.default === 'pane';
-      defaulted = true;
-    }
-    // A caller that is not the owner only with the agent's `sessionParams.panes`.
-    const mayPane = owner || grant?.panes === true;
     // On this machine a tab is opened by the local executor child's pane-only instance (never in this process).
     const child = local ? this.modules.placementMachines().find((x) => x.name === LOCAL_MACHINE) : undefined;
+    // Feature `session.pane`: what the create asked (`pane`), else the target machine's `pane.default`
+    // (`headless` unless its owner set it; a default never fails a create).
+    let wantPane = args.pane;
+    let defaulted = false;
+    const targetPane = local ? child?.pane : m.pane;
+    if (wantPane === undefined) {
+      if (targetPane?.default === 'pane') {
+        wantPane = true;
+        defaulted = true;
+      } else if (args.machine !== undefined && (args.declares ?? []).includes('session.pane')) {
+        wantPane = false;
+        defaulted = true;
+      }
+    }
+    // A caller that is not the owner only with the agent's `sessionParams.panes`, except when following the machine owner's own default.
+    const mayPane = owner || grant?.panes === true || defaulted;
     // The directory, on the machine that will run the harness.
     let checked = true;
     let paneRefused: { code: string; message: string; detail: Record<string, unknown> } | undefined;

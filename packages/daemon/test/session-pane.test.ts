@@ -33,22 +33,77 @@ const PANE = { mux: 'herdr', server: 'default', id: 'w1:p3' };
  * (`features`), what its hello said of panes (`pane`, with its `pane.default`); `name: "local"`:
  * the host's own local executor child (pane-only instances, so no driven instance listed).
  */
-function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off'; mode?: Mode; kinds?: string[]; pane?: PlacementPane; name?: string; state?: 'ready' | 'away' } = {}) {
+function boxA(
+  o: {
+    features?: string[];
+    herdr?: 'ready' | 'not_running' | 'off';
+    mode?: Mode;
+    kinds?: string[];
+    pane?: PlacementPane;
+    paneCaps?: ObserveDeclaration['paneCaps'];
+    name?: string;
+    state?: 'ready' | 'away';
+    models?: Array<{ name: string; harness: string; ready?: boolean; model?: string; process?: 'same' | 'differs' }>;
+    closeError?: Error;
+    pendingFirst?: boolean;
+  } = {},
+) {
   const asked: Record<string, unknown>[] = [];
+  const closed: Array<{ machine: string; sessionKey: string; instance: string; opts: unknown }> = [];
   let kernel: KernelContext | undefined;
   const opened: { args: HarnessOpenArgs; pane: { label?: string } | undefined }[] = [];
   const mode = o.mode ?? 'started';
+  let turnCount = 0;
   // The executor's pane session as the host sees it: session.bound with the pane (read only), then the first turn's answer.
   const fake = new FakeHarness(async (t) => {
+    turnCount += 1;
     const pane = opened.at(-1)?.pane;
     if (pane) {
-      const observe: ObserveDeclaration = { input: mode === 'input' ? 'pane' : 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE, origin: 'pane', ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }) };
-      t.emit({ t: 'session.bound', nativeId: 'uuid-on-box-a', observe });
+      const observe: ObserveDeclaration = {
+        input: mode === 'input' ? 'pane' : 'none',
+        answers: 'none',
+        interrupt: 'none',
+        fidelity: 'transcript',
+        where: 'herdr w1:p3',
+        pane: PANE,
+        origin: 'pane',
+        ...(o.paneCaps ? { paneCaps: o.paneCaps } : {}),
+        ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }),
+      };
+      if (o.pendingFirst && turnCount === 1) {
+        t.emit({ t: 'session.bound', nativeId: 'pending:launch-1', observe: { ...observe, input: 'none', starting: true } });
+        t.emit({ t: 'session.bound', nativeId: 'uuid-on-box-a', observe });
+      } else {
+        t.emit({ t: 'session.bound', nativeId: 'uuid-on-box-a', observe });
+      }
     }
     const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+    if (t.inputs.some((i) => i.channelContext.nativeCommand === true)) {
+      await new Promise((r) => setTimeout(r, 20));
+      t.emit({ t: 'notice', code: 'compacting', message: 'context compacted' });
+      return;
+    }
+    if (text.includes('trigger-question')) {
+      const reqId = `q-${turnCount}`;
+      t.emit({
+        t: 'request.opened',
+        requestId: reqId,
+        kind: 'question',
+        title: 'Need helper input',
+        questions: [{ id: 'q1', text: 'Answer?', options: [{ label: 'yes' }] }],
+        risk: {},
+        allowedDecisions: ['answer', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+      });
+      const d = await t.waitDecision(reqId);
+      t.emit({ t: 'text.snapshot', text: `got ${d.kind}`, final: true }, { audience: 'answer' });
+      return;
+    }
     t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
   });
   const local = o.name === 'local';
+  const supportedPaneKinds = new Set(o.pane?.kinds ?? ['claude-code']);
   const machine: PlacementMachine = {
     name: o.name ?? 'box-a',
     self: local,
@@ -56,7 +111,7 @@ function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off';
     state: o.state ?? 'ready',
     kinds: local ? [] : (o.kinds ?? ['claude-code']),
     defaultCwd: '~',
-    features: o.features ?? ['query', 'pane'],
+    features: o.features ?? ['query', 'pane', ...(o.models ? ['models'] : [])],
     instances: local ? [] : (o.kinds ?? ['claude-code']).map((k) => ({ target: k === 'codex' ? 'cx' : 'claude', kind: k })),
     ...(o.pane ? { pane: o.pane } : {}),
     observed: [],
@@ -78,18 +133,36 @@ function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off';
           },
           placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: machine.hostname!, target, kind: machine.instances![0]?.kind ?? 'claude-code', ...(local ? { self: true } : {}), ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
         }),
-        query: async (_m: string, _op: 'place.check', args: Record<string, unknown>) => {
+        query: async (_m: string, op: string, args: Record<string, unknown>) => {
+          if (op === 'models.list') {
+            return {
+              source: { state: 'ok' },
+              models: (o.models ?? []).map((m) => ({ name: m.name, harness: m.harness, ready: m.ready ?? true, ...(m.model ? { model: m.model } : {}) })),
+            };
+          }
           asked.push(args);
           // As an executor answers it: the kinds it runs in panes first (Claude Code in step 1a), then its herdr.
-          if (args.pane === true && args.kind !== 'claude-code') throw Object.assign(new Error(`${String(args.kind)} cannot run in a pane on this machine (pane.kinds: claude-code)`), { code: 'pane_unsupported', detail: { reason: 'kind', kind: args.kind } });
+          if (args.pane === true && !supportedPaneKinds.has(String(args.kind))) throw Object.assign(new Error(`${String(args.kind)} cannot run in a pane on this machine (pane.kinds: ${[...supportedPaneKinds].join(', ')})`), { code: 'pane_unsupported', detail: { reason: 'kind', kind: args.kind } });
           if (args.pane === true && (o.herdr ?? 'ready') !== 'ready') throw Object.assign(new Error('herdr is not running on this machine'), { code: 'herdr_unavailable', detail: { reason: o.herdr, cwd: '~/src/app' } });
           const target = local ? String(args.target) : machine.instances![0]!.target;
-          return { cwd: '~/src/app', target, kind: local ? String(args.kind) : machine.instances![0]!.kind, ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}) };
+          const matchedModel = typeof args.namedModel === 'string' ? o.models?.find((m) => m.name === args.namedModel) : undefined;
+          return {
+            cwd: '~/src/app',
+            target,
+            kind: local ? String(args.kind) : machine.instances![0]!.kind,
+            ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}),
+            ...(matchedModel ? { model: { name: matchedModel.name, harness: matchedModel.harness, ready: matchedModel.ready ?? true }, process: matchedModel.process ?? 'same' } : {}),
+          };
+        },
+        paneClose: async (mName: string, sessionKey: string, instance: string, opts: unknown) => {
+          closed.push({ machine: mName, sessionKey, instance, opts });
+          if (o.closeError) throw o.closeError;
+          return { state: 'closed', pane: PANE.id, server: PANE.server };
         },
       },
     }),
   };
-  return { module, asked, opened, machine, fake, kernel: () => kernel! };
+  return { module, asked, closed, opened, machine, fake, kernel: () => kernel! };
 }
 
 async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientResultFrame> }, f: Record<string, unknown>): Promise<ClientResultFrame> {
@@ -229,7 +302,7 @@ const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', la
 const READY: PlacementPane = { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] };
 
 describe('session.pane: who types into a pane-hosted session from a client', () => {
-  it('the principal that created it (a display\'s plugin) types into it; another principal is terminal_owner_only; a turn typed in the terminal does not take that away, another principal\'s turn does; the owner always may #PL-9', async () => {
+  it('host-opened tabs (origin: pane) authorize inputs via policy.admit without terminal_owner_only, even for non-creators or after owner/foreign turns #PL-9', async () => {
     const box = boxA({ mode: 'input' });
     const raw2 = { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], panes: true } } } };
     const w = await daemon({ raw: raw2, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
@@ -241,18 +314,17 @@ describe('session.pane: who types into a pane-hosted session from a client', () 
     await box.kernel().lanes.open('display:p', 'coder');
     expect(await send('display:p', 'first', 'external:display')).toMatchObject({ ok: true });
     await until(() => turns('display:p') >= 1);
-    // Now it is bound with input "pane": its creator types into it, nobody else.
+    // Any policy-admitted principal (creator or another peer) types into a host-opened pane without terminal_owner_only.
     expect(await send('display:p', 'second', 'external:display')).toMatchObject({ ok: true });
     await until(() => turns('display:p') >= 2);
-    expect(await send('display:p', 'intruder', 'external:other')).toMatchObject({ ok: false, reason: 'terminal_owner_only' });
-    // A turn typed in the terminal (no owner) does not take it away.
-    w.gw.hub.append('display:p', { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'turn.started', turnId: 'o:native-1', inputIds: [], initiator: 'foreign' } } as never);
-    expect(await send('display:p', 'third', 'external:display')).toMatchObject({ ok: true });
+    expect(await send('display:p', 'other', 'external:other')).toMatchObject({ ok: true });
     await until(() => turns('display:p') >= 3);
-    // The owner may; after the owner's turn the creator no longer holds it.
+    // A turn typed in the terminal and an owner turn do not revoke policy-admitted access either.
+    w.gw.hub.append('display:p', { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'turn.started', turnId: 'o:native-1', inputIds: [], initiator: 'foreign' } } as never);
     await (await w.client()).input('display:p', 'the owner');
     await until(() => turns('display:p') >= 4);
-    expect(await send('display:p', 'fourth', 'external:display')).toMatchObject({ ok: false, reason: 'terminal_owner_only' });
+    expect(await send('display:p', 'fourth', 'external:display')).toMatchObject({ ok: true });
+    await until(() => turns('display:p') >= 5);
   });
 });
 
@@ -288,7 +360,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     expect(placementColumn(w.gw.placement(plain.sessionKey)!)).not.toContain('pane');
   });
 
-  it('pane.default: a client that declares session.pane and names the machine gets that machine\'s default (pane: a tab; headless: headless, the answer says so); one that does not declare it, or names no machine, gets headless and none of the new fields; a default never fails a create #PL-9', async () => {
+  it('pane.default: follows the resolved machine\'s pane.default even without declares or machine; SessionCreateAnswer omits pane fields when neither pane nor declares was passed; a default never fails a create #PL-9', async () => {
     const box = boxA({ pane: { ...READY, default: 'pane' } });
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -297,19 +369,38 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     const d = (await frame(c, { type: 'session.create', opId: 'd-1', machine: 'box-a', declares: ['session.pane'], input: hi })).value as SessionCreateAnswer;
     expect(d).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
     expect(box.opened.at(-1)!.pane).toEqual({ label: 'coder' });
-    // Not declared: headless, no new field, herdr not asked.
-    const asked = box.asked.filter((q) => q.pane === true).length;
+    // Without declares:['session.pane'], SessionCreateAnswer omits hosting/paneStart/paneSkipped for backward compatibility,
+    // while the session ITSELF is placed in a pane following box-a's pane.default === 'pane'.
+    const askedBefore = box.asked.filter((q) => q.pane === true).length;
     const opens = box.opened.length;
     const n = (await frame(c, { type: 'session.create', opId: 'd-2', machine: 'box-a', input: hi })).value as SessionCreateAnswer;
     for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(n).not.toHaveProperty(k);
     await until(() => box.opened.length > opens);
-    expect(box.opened.at(-1)!.pane).toBeUndefined();
-    // No machine named: the agent's place, headless, no new field.
+    expect(box.asked.filter((q) => q.pane === true).length).toBe(askedBefore + 1);
+    expect(box.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    expect(w.gw.placement(n.sessionKey)).toMatchObject({ machine: 'box-a', hosting: 'pane' });
+    // No machine named on local without local pane: headless, no new field.
     const none = (await frame(c, { type: 'session.create', opId: 'd-3', declares: ['session.pane'] })).value as SessionCreateAnswer;
     for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(none).not.toHaveProperty(k);
     // --headless wins over the default.
     expect((await frame(c, { type: 'session.create', opId: 'd-4', machine: 'box-a', declares: ['session.pane'], pane: false })).value).toMatchObject({ hosting: 'headless' });
-    expect(box.asked.filter((q) => q.pane === true).length).toBe(asked);
+    expect(box.asked.filter((q) => q.pane === true).length).toBe(askedBefore + 1);
+    // Agent whose own machine has pane.default === 'pane' follows it even when neither machine nor declares is passed.
+    const remoteDefault = boxA({ pane: { ...READY, default: 'pane' } });
+    const wRemote = await daemon({
+      raw: {
+        ...raw(),
+        harnesses: { remoteBox: { use: 'remote', machine: 'box-a', target: 'claude' } },
+        agents: { coder: { harness: 'remoteBox' } },
+      },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, remoteDefault.module]),
+    });
+    const cRemote = await wRemote.client();
+    const implicit = (await frame(cRemote, { type: 'session.create', opId: 'd-5', input: hi })).value as SessionCreateAnswer;
+    for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(implicit).not.toHaveProperty(k);
+    await until(() => remoteDefault.opened.length >= 1);
+    expect(remoteDefault.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    expect(wRemote.gw.placement(implicit.sessionKey)).toMatchObject({ machine: 'box-a', hosting: 'pane' });
     // aio new declares it: no flag on such a machine opens a tab.
     const cliNew = await cli(['new', '--socket', w.config.socketPath, '--on', 'box-a', 'hi']);
     expect(cliNew.code, cliNew.err).toBe(0);
@@ -445,5 +536,301 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     await w2.chat.inject({ sender: alice, text: '/new --on box-a --pane Later' });
     const r2 = await until(() => w2.chat.sent.slice(before).map((x) => x.edits.at(-1)?.text ?? x.msg.text ?? '').find((x) => x.startsWith('New topic')));
     expect(r2).toContain('· headless (box-a: herdr is not running on this machine)');
+  });
+});
+
+describe('pane-kinds part 3: event-started pane.default, paneCaps, pending sentinel, reset close', () => {
+  it('event-started sessions (inbound channel, non-owner Turn 2+, timer wake, io.rules agent target, agent tell) follow pane.default === pane, while hand-opened terminals still enforce terminal_owner_only #PL-9', async () => {
+    const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' } });
+    const rawRemote = {
+      ...raw(),
+      harnesses: { cc: { use: 'claude-code' }, remoteBox: { use: 'remote', machine: 'box-a', target: 'claude' } },
+      agents: { coder: { harness: 'remoteBox' }, asker: { harness: 'cc' } },
+      defaultAgent: 'coder',
+      policy: { owners: ['fake:alice'], timerMinSeconds: 0 },
+      rules: [
+        {
+          id: 'rule-pane-agent',
+          on: ['request'],
+          when: { sessions: ['asker:ask-trigger'], kinds: ['question'] },
+          steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 'coder:rule-pane-1' }, standing: 'answer', timeout: '30s' }],
+        },
+      ],
+    };
+    const w = await daemon({
+      raw: rawRemote,
+      script: async (t) => {
+        const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+        if (text.includes('trigger-question')) {
+          t.emit({
+            t: 'request.opened',
+            requestId: 'q-asker-1',
+            kind: 'question',
+            title: 'Need helper input',
+            questions: [{ id: 'q1', text: 'Answer?', options: [{ label: 'yes' }] }],
+            risk: {},
+            allowedDecisions: ['answer', 'deny'],
+            allowAlways: false,
+            defaultDeny: true,
+          });
+          const d = await t.waitDecision('q-asker-1');
+          t.emit({ t: 'text.snapshot', text: `got ${d.kind}`, final: true }, { audience: 'answer' });
+          return;
+        }
+        t.emit({ t: 'text.snapshot', text: `local: ${text}`, final: true }, { audience: 'answer' });
+      },
+      policy: {
+        admit: async () => ({ action: 'dispatch' as const, reason: 'test' }),
+      },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]),
+    });
+
+    // 1. Inbound channel message starts in a pane.
+    const alice = { channelUserId: 'alice', evidence: 'platform_signed' as const };
+    const bob = { channelUserId: 'bob', evidence: 'platform_signed' as const };
+    await w.chat.inject({ sender: alice, text: 'hello from channel', conversation: { id: 'c-chan', kind: 'group' } });
+    const chanKey = 'fake:default:c-chan';
+    await until(() => w.gw.hub.log.read(chanKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.placement(chanKey)).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
+    expect(box.opened.some((o) => o.args.sessionKey === chanKey && o.pane?.label === 'coder')).toBe(true);
+
+    // Non-owner channel user Turn 2+ into the event-started pane session succeeds (no terminal_owner_only).
+    await w.chat.inject({ sender: bob, text: 'bob follow-up', conversation: { id: 'c-chan', kind: 'group' } });
+    await until(() => w.gw.hub.log.read(chanKey, 0).filter((e) => e.body.t === 'turn.completed').length >= 2);
+    expect(w.gw.hub.log.read(chanKey, 0).some((e) => e.body.t === 'input.rejected')).toBe(false);
+
+    // Hand-opened observed terminal session (origin !== 'pane') still refuses non-owner with terminal_owner_only.
+    const handAdapter: HarnessAdapter = {
+      id: 'obs-hand',
+      probe: async () => box.fake.probe(),
+      open: async (args) => box.fake.open(args),
+    };
+    box.kernel().agents.provide('obs', handAdapter);
+    const obsKey = 'obs:m_x/h1';
+    w.gw.hub.append(obsKey, {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: 'm_x/h1', observe: { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
+    });
+    const obsGuestRes = await w.gw.command(
+      { type: 'input', sessionKey: obsKey, mode: 'queue', input: { content: [{ type: 'text', text: 'guest' }] } },
+      { kind: 'human', principal: { id: 'fake:bob', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
+    );
+    expect(obsGuestRes).toMatchObject({ ok: false, code: 'terminal_owner_only' });
+
+    // 2. Timer wake on a brand-new session opens in a pane.
+    const c = await w.client();
+    const timerKey = 'coder:timer-pane';
+    await c.listenTimerAdd({ target: timerKey, delayMs: 1, note: 'wake in pane' });
+    await new Promise((r) => setTimeout(r, 20));
+    w.gw.listen.manager.fireDueTimers();
+    await w.gw.listen.idle();
+    await until(() => w.gw.hub.log.read(timerKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.placement(timerKey)).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
+
+    // 3. io.rules agent target opens in a pane when pane.default === 'pane'.
+    await c.input('asker:ask-trigger', 'trigger-question');
+    await until(() => w.gw.hub.log.read('coder:rule-pane-1', 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.placement('coder:rule-pane-1')).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
+    await c.command({ type: 'resolve', sessionKey: 'asker:ask-trigger', requestId: 'q-asker-1', decision: { kind: 'deny' } });
+
+    // 4. Module lanes.input (peer/agent relay) opens in a pane when pane.default === 'pane'.
+    const tellKey = 'coder:tell-pane';
+    const tellRes = await box.kernel().lanes.input(tellKey, {
+      inputId: 'tell-1',
+      origin: { kind: 'peer', principal: { id: 'peer:other', labels: [] }, evidence: 'device_only', via: 'peer', adapter: 'peer' },
+      content: [{ type: 'text', text: 'hello via tell' }],
+      replyRoute: null,
+    });
+    expect(tellRes).toMatchObject({ ok: true });
+    await until(() => w.gw.hub.log.read(tellKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.placement(tellKey)).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
+  });
+
+  it('event-started sessions stay headless when herdr is down, pane.default is headless, or harness kind is unsupported #PL-9', async () => {
+    // (a) herdr down on pane.default === 'pane' -> falls back cleanly to headless on local harness.
+    const down = boxA({ name: 'local', mode: 'input', herdr: 'not_running', pane: { ...READY, default: 'pane' } });
+    const wDown = await daemon({
+      raw: raw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, down.module]),
+    });
+    await wDown.chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'hi down' });
+    const downKey = 'fake:default:c1';
+    await until(() => wDown.gw.hub.log.read(downKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(wDown.gw.placement(downKey)).toMatchObject({ machine: 'local', hosting: 'headless' });
+    expect(down.opened).toHaveLength(0);
+
+    // (b) pane.default === 'headless' -> stays headless without asking place.check for pane.
+    const headlessBox = boxA({ name: 'local', mode: 'input', pane: { ...READY, default: 'headless' } });
+    const wHeadless = await daemon({
+      raw: raw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, headlessBox.module]),
+    });
+    await wHeadless.chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'hi headless' });
+    await until(() => wHeadless.gw.hub.log.read(downKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(wHeadless.gw.placement(downKey)).toMatchObject({ machine: 'local', hosting: 'headless' });
+    expect(headlessBox.asked.some((q) => q.pane === true)).toBe(false);
+
+    // (c) unsupported kind (codex not in pane.kinds) -> stays headless without asking place.check.
+    const unsupported = boxA({ name: 'local', mode: 'input', kinds: ['codex'], pane: { ...READY, default: 'pane', kinds: ['claude-code'] } });
+    const wKind = await daemon({
+      raw: { ...raw(), agents: { coder: { harness: 'cx' } } },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, unsupported.module]),
+    });
+    await wKind.chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'hi codex' });
+    await until(() => wKind.gw.hub.log.read(downKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(wKind.gw.placement(downKey)).toMatchObject({ machine: 'local', hosting: 'headless' });
+    expect(unsupported.asked.some((q) => q.pane === true)).toBe(false);
+  });
+
+  it('SessionCaps, session.config.set, and session.compact work on origin: pane with paneCaps, refuse process: differs early on live pane, and keep hand-opened observed frozen #CL-1 #PL-4 #PL-9', async () => {
+    const box = boxA({
+      mode: 'input',
+      pane: { ...READY, default: 'pane' },
+      paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true },
+      models: [
+        { name: 'same-proc', harness: 'claude-code', model: 'claude-same', process: 'same' },
+        { name: 'diff-proc', harness: 'claude-code', model: 'claude-diff', process: 'differs' },
+      ],
+    });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const created = await c.createSession({ machine: 'box-a', pane: true, input: hi });
+    const key = created.sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+
+    // Unfrozen caps reflect paneCaps.
+    const info = (await c.sessions()).find((s) => s.sessionKey === key)!;
+    expect(info.caps).toMatchObject({
+      readOnly: false,
+      compact: true,
+      plan: true,
+      modelSwitch: 'turn',
+      effortSwitch: 'turn',
+      efforts: ['low', 'medium', 'high'],
+    });
+
+    // session.compact works (host frame)!
+    await until(() => w.gw.sessions().find((s) => s.sessionKey === key)?.state === 'idle');
+    const h = await w.host({ name: 'pane-host' });
+    const cmp = await h.sessionCompact({ sessionKey: key, inputId: 'cmp-pane-1' });
+    expect(cmp).toMatchObject({ sessionKey: key, inputId: 'cmp-pane-1', duplicate: false });
+    await until(() => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length >= 2);
+
+    // session.config.set works for model, effort, and plan mode!
+    const set1 = await frame(c, { type: 'session.config.set', opId: 'cfg-1', sessionKey: key, model: 'id:claude-opus-4', effort: 'high', mode: 'plan' });
+    expect(set1).toMatchObject({
+      ok: true,
+      value: { modelId: 'claude-opus-4', effort: 'high', mode: 'plan', applies: 'next_turn', harness: { plan: true, compact: true } },
+    });
+
+    // Catalog model with process: 'same' succeeds.
+    const setSame = await frame(c, { type: 'session.config.set', opId: 'cfg-2', sessionKey: key, model: 'catalog:same-proc' });
+    expect(setSame).toMatchObject({ ok: true, value: { model: 'same-proc', applies: 'next_turn' } });
+
+    // Catalog model with process: 'differs' on a live pane session refuses early with model_unavailable (reason: 'pane').
+    const setDiff = await frame(c, { type: 'session.config.set', opId: 'cfg-3', sessionKey: key, model: 'catalog:diff-proc' });
+    expect(setDiff).toMatchObject({
+      ok: false,
+      error: {
+        code: 'model_unavailable',
+        message: expect.stringContaining('different process settings'),
+        detail: { reason: 'pane' },
+      },
+    });
+
+    // When paneCaps says plan: false and modelSwitch: 'none', plan & model changes are refused unsupported.
+    const roBox = boxA({
+      mode: 'input',
+      pane: { ...READY, default: 'pane' },
+      paneCaps: { modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false },
+    });
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, roBox.module]) });
+    const c2 = await w2.client();
+    const k2 = (await c2.createSession({ machine: 'box-a', pane: true, input: hi })).sessionKey;
+    await until(() => w2.gw.hub.log.read(k2, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(await frame(c2, { type: 'session.config.set', opId: 'p2-1', sessionKey: k2, mode: 'plan' })).toMatchObject({ ok: false, error: { code: 'unsupported' } });
+    expect(await frame(c2, { type: 'session.config.set', opId: 'p2-2', sessionKey: k2, model: 'id:other' })).toMatchObject({ ok: false, error: { code: 'unsupported' } });
+    const h2 = await w2.host({ name: 'pane-host-2' });
+    expect(await h2.sessionCompact({ sessionKey: k2, inputId: 'cmp-p2' })).toMatchObject({ sessionKey: k2, inputId: 'cmp-p2', duplicate: false });
+
+    // Hand-opened observed session (origin !== 'pane') stays frozen!
+    const handAdapter: HarnessAdapter = { id: 'obs-hand', probe: async () => box.fake.probe(), open: async (args) => box.fake.open(args) };
+    box.kernel().agents.provide('obs', handAdapter);
+    const handKey = 'obs:m_x/h-frozen';
+    w.gw.hub.append(handKey, {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: 'm_x/h-frozen', observe: { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
+    });
+    expect(await frame(c, { type: 'session.config.set', opId: 'hand-1', sessionKey: handKey, effort: 'low' })).toMatchObject({ ok: false, error: { code: 'unsupported' } });
+  });
+
+  it('pending:<launchId> sentinel on session.bound does not pollute SessionIndex natives, topics.nativeId, or Gateway.nativeIdOf, while preserving observe/pane startup state #PL-9', async () => {
+    const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' }, pendingFirst: true });
+    const w = await daemon({
+      raw: {
+        ...raw(),
+        harnesses: { remoteBox: { use: 'remote', machine: 'box-a', target: 'claude' } },
+        agents: { coder: { harness: 'remoteBox' } },
+      },
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]),
+    });
+    await w.chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'hi' });
+    const key = 'fake:default:c1';
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    const topic = w.gw.topics.list({ conversation: 'fake:default:c1' })[0]!;
+
+    const row = w.gw.index.get(key)!;
+    expect(w.gw.placement(key)).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
+    expect(row.natives['@box-a/claude']).toBe('uuid-on-box-a');
+    expect(Object.values(row.natives).some((v) => v.startsWith('pending:'))).toBe(false);
+    expect(row.observeNative).toBe('uuid-on-box-a');
+    expect(w.gw.topics.get(topic.id)?.nativeId).toBe('uuid-on-box-a');
+    expect((w.gw as unknown as { nativeIdOf(k: string, h: string): string | undefined }).nativeIdOf(key, '@box-a/claude')).toBe('uuid-on-box-a');
+
+    // Direct fold of a standalone pending: event leaves natives/observeNative/bound unset while folding observe/pane.
+    const pendingOnlyKey = 's:pending-only';
+    w.gw.hub.append(pendingOnlyKey, {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      harness: '@box-a/claude',
+      body: {
+        t: 'session.bound',
+        nativeId: 'pending:launch-99',
+        observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE, origin: 'pane', starting: true },
+      },
+    });
+    const pendingRow = w.gw.index.get(pendingOnlyKey)!;
+    expect(pendingRow.natives).toEqual({});
+    expect(pendingRow.observeNative).toBeUndefined();
+    expect(pendingRow.observe).toMatchObject({ origin: 'pane', starting: true });
+    expect(pendingRow.pane).toEqual(PANE);
+    expect((w.gw as unknown as { nativeIdOf(k: string, h: string): string | undefined }).nativeIdOf(pendingOnlyKey, '@box-a/claude')).toBeUndefined();
+  });
+
+  it('openLane({ reset: true }) best-effort closes the old host-opened pane tab (non-force) and never fails reset when paneClose refuses #PL-9', async () => {
+    const box = boxA({ mode: 'input', closeError: Object.assign(new Error('tab is busy'), { code: 'session_busy' }) });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const key = (await c.createSession({ machine: 'box-a', pane: true, input: hi })).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+
+    await box.kernel().lanes.open(key, 'coder', { reset: true });
+    await until(() => box.closed.length === 1);
+    expect(box.closed[0]).toMatchObject({
+      machine: 'box-a',
+      sessionKey: key,
+      instance: '@box-a/claude',
+      opts: { why: 'close' },
+    });
+    expect((box.closed[0]!.opts as { force?: boolean }).force).toBeUndefined();
+    expect(w.gw.lanes.has(key)).toBe(true);
   });
 });

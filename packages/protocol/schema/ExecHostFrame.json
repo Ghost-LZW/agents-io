@@ -1690,6 +1690,101 @@
       ]
     },
     {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "reqId",
+            "ref",
+            "offset",
+            "totalSize",
+            "mime",
+            "dataBase64",
+            "eof"
+          ],
+          "properties": {
+            "t": {
+              "const": "blob.chunk",
+              "type": "string"
+            },
+            "reqId": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ref": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "totalSize": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mime": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "dataBase64": {
+              "type": "string"
+            },
+            "eof": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "reqId",
+            "ref",
+            "error"
+          ],
+          "properties": {
+            "t": {
+              "const": "blob.chunk",
+              "type": "string"
+            },
+            "reqId": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ref": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "error": {
+              "type": "object",
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "type": "object",
       "required": [
         "t",

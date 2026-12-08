@@ -374,4 +374,63 @@ describe('proxy filter (host-executor §6.7)', () => {
     expect(diffFiles[0]!.added).toBe(10_000_000);
     expect(filterExecutorEvent(ev(7, { turnId: 't1', body: { t: 'diff.updated', files: 'nope' as never } }), JID, c).event).toBeUndefined();
   });
+
+  it('passes ObserveDeclaration.paneCaps, session.closing with why: idle, and skips pending: sentinel nativeId in effects', () => {
+    const c = ctx(new FakeLog());
+    const paneCaps = { modelSwitch: 'turn' as const, effortSwitch: 'turn' as const, efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true };
+    const boundPane = filterExecutorEvent(
+      ev(1, {
+        body: {
+          t: 'session.bound',
+          nativeId: 'n1',
+          observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', paneCaps },
+        },
+      }),
+      JID,
+      c,
+    );
+    expect(boundPane.event?.body).toEqual({
+      t: 'session.bound',
+      nativeId: `${MACHINE}/n1`,
+      observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', paneCaps },
+    });
+    expect(boundPane.effects).toEqual({ esid: ESID, nativeId: 'n1' });
+
+    const pendingBound = filterExecutorEvent(
+      ev(2, {
+        body: {
+          t: 'session.bound',
+          nativeId: 'pending:launch-42',
+          observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', origin: 'pane', starting: true },
+        },
+      }),
+      JID,
+      c,
+    );
+    expect(pendingBound.event?.body).toEqual({
+      t: 'session.bound',
+      nativeId: 'pending:launch-42',
+      observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', origin: 'pane', starting: true },
+    });
+    expect(pendingBound.effects).toEqual({ esid: ESID });
+
+    const closingIdle = filterExecutorEvent(
+      ev(3, {
+        body: {
+          t: 'session.closing',
+          why: 'idle',
+          transcript: { instance: 'claude', nativeId: 'n1' },
+          pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+        },
+      }),
+      JID,
+      c,
+    );
+    expect(closingIdle.event?.body).toEqual({
+      t: 'session.closing',
+      why: 'idle',
+      transcript: { instance: 'claude', nativeId: 'n1', machine: 'box-a' },
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+    });
+  });
 });

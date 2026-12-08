@@ -147,7 +147,11 @@ describe('aio new --pane on this machine (session-placement §5.3, step 1b)', ()
     expect(st).toHaveLength(1);
     expect(st[0]!.pid).toBe(h.panes![0]!.shellPid);
     const uuid = st[0]!.argv[st[0]!.argv.indexOf('--session-id') + 1]!;
-    expect(st[0]!.argv).toEqual(['--session-id', uuid, '--model', 'claude-local-model', '--permission-mode', 'bypassPermissions', '--', 'hi']);
+    const addDirAt = st[0]!.argv.indexOf('--add-dir');
+    expect(addDirAt).toBeGreaterThan(-1);
+    const attachDir = st[0]!.argv[addDirAt + 1]!;
+    expect(attachDir).toContain('/session-files/attachments/');
+    expect(st[0]!.argv).toEqual(['--session-id', uuid, '--model', 'claude-local-model', '--permission-mode', 'bypassPermissions', '--add-dir', attachDir, '--', 'hi']);
 
     const list = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const info = list.find((x) => x.sessionKey === key)!;

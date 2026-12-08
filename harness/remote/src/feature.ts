@@ -83,6 +83,10 @@ export interface LocalPaneSection {
   /** §5.7: the grace before a tab whose agent exited cleanly is closed (`false`: never). */
   closeExitedMs?: number | false;
   closeWaitMs?: number;
+  /** Idle auto-close timeout in ms (10_000..86_400_000, or `false` to disable). */
+  closeIdleMs?: number | false;
+  /** Soft cap on concurrently open host tabs (1..100, or `false` to disable). */
+  maxOpenTabs?: number | false;
 }
 
 export type ObserveAdoptMode = 'ask' | 'mux' | 'all';
@@ -171,6 +175,8 @@ const Keys = {
                 closeExitedMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0, maximum: 3_600_000 }), Type.Literal(false)])),
                 // At most 60 s: the host waits `PANE_CLOSE_WAIT_MS` for a close's answer, which must cover this wait.
                 closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
+                closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
+                maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
               },
               { additionalProperties: false },
             ),
@@ -488,44 +494,72 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
     const r = run && typeof run === 'object' ? (run as Record<string, unknown>) : undefined;
     return { ...(str(r?.model) ? { model: str(r!.model) } : {}), ...(str(r?.effort) ? { effort: str(r!.effort) } : {}) };
   };
-  const pane = (e: Record<string, unknown>, exe: string | undefined): Record<string, unknown> => {
+  const PANE_KINDS = new Set(['claude-code', 'codex', 'acp']);
+  const basePane = (use: string, e: Record<string, unknown>, exe?: string): Record<string, unknown> => {
     const run = runOf(e.run);
-    return {
-      use: 'claude-code',
+    const out: Record<string, unknown> = {
+      use,
       mode: 'pane',
       ...(exe ? { executable: pathish(exe) ? ctx.path(exe) : exe } : {}),
       ...(Object.keys(run).length ? { run } : {}),
       ...(e.profiles && typeof e.profiles === 'object' ? { profiles: e.profiles } : {}),
     };
+    if (e.env && typeof e.env === 'object') out.env = { ...(e.env as Record<string, string | null>) };
+    if (e.credentials && typeof e.credentials === 'object' && !Array.isArray(e.credentials)) {
+      const creds = e.credentials as Record<string, unknown>;
+      const explicitStore = str(creds.storeDir);
+      const storeDir = resolveSecretsDir({
+        ...(explicitStore ? { dir: ctx.path(explicitStore) } : {}),
+        env: ctx.env,
+        fallbackDir: defaultSecretsDir,
+      });
+      out.credentials = { ...creds, storeDir };
+    }
+    return out;
   };
   if (written) {
     for (const [name, e] of Object.entries(written)) {
-      if (!e || e.use !== 'claude-code' || name.startsWith('observe-') || name.startsWith('@') || !ctx.harnesses.includes(name)) continue;
-      const out = pane(e, str(e.executable));
-      if (str(e.configDir)) out.configDir = ctx.path(str(e.configDir)!);
-      if (e.settings !== undefined) out.settings = typeof e.settings === 'string' ? ctx.path(e.settings) : e.settings;
-      for (const k of ['settingSources', 'mcpServers', 'skills', 'extraArgs'] as const) if (e[k] !== undefined) out[k] = e[k];
-      for (const k of ['plugins', 'additionalDirectories'] as const) if (paths(e[k])) out[k] = paths(e[k]);
-      if (e.env && typeof e.env === 'object') out.env = { ...(e.env as Record<string, string | null>) };
-      refs(out);
-      if (e.credentials && typeof e.credentials === 'object' && !Array.isArray(e.credentials)) {
-        const creds = e.credentials as Record<string, unknown>;
-        const explicitStore = str(creds.storeDir);
-        const storeDir = resolveSecretsDir({
-          ...(explicitStore ? { dir: ctx.path(explicitStore) } : {}),
-          env: ctx.env,
-          fallbackDir: defaultSecretsDir,
-        });
-        out.credentials = { ...creds, storeDir };
+      if (!e || typeof e.use !== 'string' || !PANE_KINDS.has(e.use) || name.startsWith('observe-') || name.startsWith('@') || !ctx.harnesses.includes(name)) continue;
+      const out = basePane(e.use, e, e.use === 'acp' ? undefined : str(e.executable));
+      if (e.use === 'claude-code') {
+        if (str(e.configDir)) out.configDir = ctx.path(str(e.configDir)!);
+        if (e.settings !== undefined) out.settings = typeof e.settings === 'string' ? ctx.path(e.settings) : e.settings;
+        for (const k of ['settingSources', 'mcpServers', 'skills', 'extraArgs'] as const) if (e[k] !== undefined) out[k] = e[k];
+        for (const k of ['plugins', 'additionalDirectories'] as const) if (paths(e[k])) out[k] = paths(e[k]);
+      } else if (e.use === 'codex') {
+        if (str(e.home)) out.home = ctx.path(str(e.home)!);
+        for (const k of ['config', 'enable', 'disable'] as const) if (e[k] !== undefined) out[k] = e[k];
+      } else if (e.use === 'acp') {
+        const cmd = str(e.command);
+        if (cmd) out.command = pathish(cmd) ? ctx.path(cmd) : cmd;
+        for (const k of ['args', 'flavor', 'displayName', 'planMode', 'compact'] as const) if (e[k] !== undefined) out[k] = e[k];
       }
+      refs(out);
       instances[name] = out;
     }
-  } else if (ctx.harnesses.includes('claude-code')) {
+  } else {
     // The older form (one instance per kind, named after it), or no block at all (Claude Code is the default kind).
     const block = ctx.valueAt('harness') as Record<string, unknown> | undefined;
-    const sec = (block?.['claude-code'] ?? {}) as Record<string, unknown>;
-    instances['claude-code'] = pane(sec, str(sec.claudePath));
-    for (const k of Object.keys(ctx.env)) if (/^(ANTHROPIC_|CLAUDE_)/.test(k) || /^(HTTPS?_PROXY|NO_PROXY)$/.test(k)) toChild(k);
+    let hasLegacy = false;
+    if (ctx.harnesses.includes('claude-code')) {
+      const sec = (block?.['claude-code'] ?? {}) as Record<string, unknown>;
+      const out = basePane('claude-code', sec, str(sec.claudePath));
+      refs(out);
+      instances['claude-code'] = out;
+      for (const k of Object.keys(ctx.env)) if (/^(ANTHROPIC_|CLAUDE_)/.test(k)) toChild(k);
+      hasLegacy = true;
+    }
+    if (ctx.harnesses.includes('codex')) {
+      const sec = (block?.['codex'] ?? {}) as Record<string, unknown>;
+      const out = basePane('codex', sec, str(sec.bin));
+      refs(out);
+      instances['codex'] = out;
+      for (const k of Object.keys(ctx.env)) if (/^(OPENAI_|CODEX_)/.test(k)) toChild(k);
+      hasLegacy = true;
+    }
+    if (hasLegacy) {
+      for (const k of Object.keys(ctx.env)) if (/^(HTTPS?_PROXY|NO_PROXY)$/.test(k)) toChild(k);
+    }
   }
   // Feature `models`: the daemon's own resolver (its `models` section) resolves this machine's names in a tab too, in the child.
   const models = ctx.valueAt('models') as LocalChildConfig['models'] | undefined;
@@ -587,7 +621,10 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       onAction: { prefix: EXECUTORS_ACTION_PREFIX, handle: (a: { actionId: string; origin: Origin }) => cards.click(a, act) },
     },
     start: async () => {
-      host = ExecutorHost.of(kernel.db, { events: (k: string, from: number) => kernel.events(k, from) });
+      host = ExecutorHost.of(kernel.db, {
+        events: (k: string, from: number) => kernel.events(k, from),
+        ...(kernel.internalBlobs ? { internalBlobs: kernel.internalBlobs } : {}),
+      });
       host.setReachCallbacks({
         ...(kernel.agentRpc ? { agentRpc: kernel.agentRpc } : {}),
         ...(kernel.mintSessionToken && kernel.bindSessionTokenEsid && kernel.hasActiveSessionToken && kernel.revokeMachineTokens && kernel.revokeBindingTokens

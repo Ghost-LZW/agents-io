@@ -439,13 +439,6 @@ export interface LaneOptions {
    */
   observable?: boolean;
   /**
-   * Feature `session.pane`: who besides the owners may type into this session while it runs in a
-   * terminal pane agents-io started for it (`session.bound.observe.origin: "pane"`): the principal
-   * that created it, while no other principal has had a turn there (`Gateway.paneCreator`). An
-   * adopted terminal agent (someone's own terminal) takes only the owners' input.
-   */
-  paneCreator?: () => string | undefined;
-  /**
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
    */
@@ -2098,24 +2091,14 @@ export class Lane {
   /**
    * Why typed input to an observed terminal agent is refused (observe-only §5.5): `read_only: <note>`
    * while it takes none (`input: "none"`), `terminal_owner_only` for anyone but an owner (an observed
-   * session is someone's own terminal). Undefined: admitted as for any session.
+   * session is someone's own terminal). Host-opened tabs (`origin: 'pane'`) authorize inputs via
+   * `policy.admit` and never apply `terminal_owner_only`. Undefined: admitted as for any session.
    */
   private async observedRefusal(input: InputRecord): Promise<string | undefined> {
     const o = this.observeDeclaration();
     if (!o) return undefined;
     if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
-    // A tab agents-io started (`origin === 'pane'`) accepts trusted kernel system wakes (listen, timer, schedule, rule, host).
-    if (
-      o.origin === 'pane' &&
-      input.origin.kind === 'system' &&
-      (input.origin.adapter === 'listen' ||
-        input.origin.adapter === 'timer' ||
-        input.origin.adapter === 'schedule' ||
-        input.origin.adapter === 'rule' ||
-        input.origin.adapter === 'host')
-    ) {
-      return undefined;
-    }
+    if (o.origin === 'pane') return undefined;
     let owner = false;
     try {
       // Without a turn, `control` allows exactly the owners.
@@ -2124,9 +2107,6 @@ export class Lane {
       owner = false;
     }
     if (owner) return undefined;
-    // A tab agents-io started for its creator is the creator's to type into, not someone's own terminal.
-    const p = input.origin.principal?.id;
-    if (o.origin === 'pane' && p !== undefined && this.o.paneCreator?.() === p) return undefined;
     return 'terminal_owner_only';
   }
 

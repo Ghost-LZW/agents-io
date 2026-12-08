@@ -222,7 +222,21 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     const uuid = st.argv[st.argv.indexOf('--session-id') + 1]!;
     expect(uuid).toMatch(/^[0-9a-f-]{36}$/);
     // The permission mode the headless adapter would run the agent's profile in (the default agent's is `bypass`).
-    expect(st.argv).toEqual(['--session-id', uuid, '--model', 'claude-e2e-model', '--permission-mode', 'bypassPermissions', '--', 'hi']);
+    const addDirAt = st.argv.indexOf('--add-dir');
+    expect(addDirAt).toBeGreaterThan(-1);
+    expect(st.argv[addDirAt + 1]).toContain(join(execBase, 'state', 'session-files', 'attachments'));
+    expect(st.argv).toEqual([
+      '--session-id',
+      uuid,
+      '--model',
+      'claude-e2e-model',
+      '--permission-mode',
+      'bypassPermissions',
+      '--add-dir',
+      st.argv[addDirAt + 1]!,
+      '--',
+      'hi',
+    ]);
     // Its environment is the executor's: the instance's key there; what the pane's rc set is not; the terminal's is.
     expect(st.env).toMatchObject({ E2E_SECRET: SECRET, ANTHROPIC_MODEL: null, CLAUDE_CONFIG_DIR: claudeDir, TERM: 'xterm-e2e', HERDR_PANE_ID: 'w1:p2' });
 

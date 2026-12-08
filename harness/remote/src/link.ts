@@ -5,6 +5,7 @@ import {
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
   EXEC_UPDATE_LIMITS,
+  ExecBlobChunkGet,
   ExecBye,
   ExecEv,
   ExecHello,
@@ -45,6 +46,8 @@ export class HostLink implements LinkHandle {
   live = false;
   private closed = false;
   private chunkInFlight = false;
+  private blobChunksInFlight = 0;
+  private static readonly MAX_BLOB_CHUNKS_IN_FLIGHT = 2;
   private lastRecv = Date.now();
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly inFlightRpcs = new Map<string, AbortController>();
@@ -215,6 +218,21 @@ export class HostLink implements LinkHandle {
           this.host.updateStatus(this, f);
         }
         return;
+      case 'blob.chunk.get':
+        if (this.live && check(ExecBlobChunkGet, f)) {
+          if (this.blobChunksInFlight >= HostLink.MAX_BLOB_CHUNKS_IN_FLIGHT) {
+            this.send({
+              t: 'blob.chunk',
+              reqId: f.reqId,
+              ref: f.ref,
+              error: { code: 'busy', message: 'too many blob chunk transfers in flight on this link' },
+            });
+            return;
+          }
+          this.blobChunksInFlight += 1;
+          void this.dispatchBlobChunk(f);
+        }
+        return;
       case 'ping':
         if (check(ExecPing, f)) this.send({ t: 'pong', ts: f.ts });
         return;
@@ -231,22 +249,34 @@ export class HostLink implements LinkHandle {
     }
   }
 
+  private async waitBackpressure(): Promise<boolean> {
+    const deadline = Date.now() + 10_000;
+    while (!this.closed && this.ws.readyState === this.ws.OPEN) {
+      if (this.ws.bufferedAmount <= EXEC_UPDATE_LIMITS.wsBackpressureBytes) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise<void>((r) => setTimeout(r, 10));
+    }
+    return false;
+  }
+
   private async dispatchUpdateChunk(req: ExecUpdateChunkGet): Promise<void> {
     try {
-      const waitBackpressure = async (): Promise<boolean> => {
-        const deadline = Date.now() + 10_000;
-        while (!this.closed && this.ws.readyState === this.ws.OPEN) {
-          if (this.ws.bufferedAmount <= EXEC_UPDATE_LIMITS.wsBackpressureBytes) return true;
-          if (Date.now() >= deadline) return false;
-          await new Promise<void>((r) => setTimeout(r, 10));
-        }
-        return false;
-      };
-      const res = await this.host.serveUpdateChunk(req, waitBackpressure);
+      const res = await this.host.serveUpdateChunk(req, () => this.waitBackpressure());
       if (!res || this.closed || this.ws.readyState !== this.ws.OPEN) return;
       this.send(res);
     } finally {
       this.chunkInFlight = false;
+    }
+  }
+
+  private async dispatchBlobChunk(req: ExecBlobChunkGet): Promise<void> {
+    try {
+      const res = await this.host.handleBlobChunkGet(this.machineId, req);
+      const okToWrite = await this.waitBackpressure();
+      if (!okToWrite || this.closed || this.ws.readyState !== this.ws.OPEN) return;
+      this.send(res);
+    } finally {
+      this.blobChunksInFlight = Math.max(0, this.blobChunksInFlight - 1);
     }
   }
 

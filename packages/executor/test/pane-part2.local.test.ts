@@ -1,0 +1,363 @@
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { EXEC_HOST_FEATURES, execCid, type BlobAccess, type ExecEv, type HarnessEvent, type InputRecord } from '@agents-io/protocol';
+import { evFrame } from '../src/bindings.js';
+import { loadConfig } from '../src/config.js';
+import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { Journal, tabKey } from '../src/journal.js';
+import { argvSessionId } from '../src/observe/discover.js';
+import { renderInputWithAttachments } from '../src/observe/input.js';
+import { paneDriverFor } from '../src/pane/drivers.js';
+import { FakeHost, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
+import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
+
+const timers = { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 };
+let cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const c of cleanup.reverse()) await c();
+  cleanup = [];
+});
+
+describe('pane-kinds part 2 unit contracts', () => {
+  it('Journal persists kind, humanTyped, pane.native, tab.human, optional launch.uuid, and close.why=idle', () => {
+    const dir = join(tmp(), 'journal');
+    const B = bid('p');
+    const j = Journal.open(dir);
+    j.append({ k: 'tab', bid: B, cid: 'o:1', kind: 'codex' }, true);
+    j.append({ k: 'tab.done', bid: B, cid: 'o:1', server: 'default', tab: 't1', pane: 'w1:p2', label: 'Codex', at: 1000 }, true);
+    j.append({ k: 'launch', bid: B, cid: 'o:1', kind: 'codex', server: 'default', pane: 'w1:p2', pid: 4242, start: 500, launchId: 'l_1' }, true);
+    expect(j.panes.get(B)).toMatchObject({ kind: 'codex', pid: 4242, step: 'launch' });
+    expect(j.panes.get(B)?.uuid).toBeUndefined();
+
+    j.append({ k: 'pane.native', bid: B, cid: 'o:1', uuid: 'th_codex_99' }, true);
+    j.append({ k: 'tab.human', bid: B, cid: 'o:1' }, true);
+    j.append({ k: 'close', bid: B, cid: 'idle:o:1', tab: 'o:1', why: 'idle', pid: 4242, start: 500 }, true);
+    j.close();
+
+    const again = Journal.open(dir);
+    expect(again.panes.get(B)).toMatchObject({ kind: 'codex', uuid: 'th_codex_99', humanTyped: true });
+    expect(again.tabs.get(tabKey(B, 'o:1'))).toMatchObject({ kind: 'codex', uuid: 'th_codex_99', humanTyped: true });
+    expect(again.closes.get('idle:o:1')).toMatchObject({ why: 'idle' });
+    again.close();
+  });
+
+  it('forHost downgrades session.closing why=idle to clean when closing.idle host feature is absent', () => {
+    const B = bid('c');
+    const ev: HarnessEvent = {
+      ts: 1,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.closing', why: 'idle', transcript: { instance: 'claude', nativeId: 'u1' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } },
+    };
+    const rec = { bid: B, esid: 'e_1', gen: 1, x: 1, cls: 'A' as const, e: ev };
+    const oldHost = evFrame(rec, new Set([EXEC_HOST_FEATURES.launchMaterial]));
+    expect((oldHost.e.body as { why: string }).why).toBe('clean');
+    const newHost = evFrame(rec, new Set([EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.closingIdle]));
+    expect((newHost.e.body as { why: string }).why).toBe('idle');
+  });
+
+  it('renderInputWithAttachments renders media-only inputs as plain [Attached ...] lines (never @path) and fails closed on staging errors', async () => {
+    const inputs: InputRecord[] = [
+      {
+        inputId: 'in_1',
+        content: [
+          { type: 'image', ref: 'sha256:' + 'a'.repeat(64), mime: 'image/png', name: 'shot.png' },
+          { type: 'file', ref: 'sha256:' + 'b'.repeat(64), mime: 'application/pdf', name: 'spec.pdf' },
+        ],
+      },
+    ];
+    const rendered = await renderInputWithAttachments(inputs, 'herdr w1:p2', 'claude-code', async (block) => ({
+      path: `/tmp/attach/${block.name}`,
+      mime: block.mime,
+      ...(block.name ? { name: block.name } : {}),
+    }));
+    expect(rendered.imagePaths).toEqual(['/tmp/attach/shot.png']);
+    expect(rendered.text).toBe('[Attached image (image/png): /tmp/attach/shot.png]\n\n[Attached file spec.pdf (application/pdf): /tmp/attach/spec.pdf]');
+    expect(rendered.text).not.toContain('@');
+
+    await expect(
+      renderInputWithAttachments(inputs, 'herdr w1:p2', 'claude-code', async () => {
+        throw new Error('denied');
+      }),
+    ).rejects.toMatchObject({ code: 'input_unavailable' });
+  });
+
+  it('argvSessionId parses agy --conversation, --resume, and -r flags', () => {
+    expect(argvSessionId('agy --conversation conv-123', 'agy')).toBe('conv-123');
+    expect(argvSessionId('antigravity-cli --conversation=conv-456 --model m', 'agy')).toBe('conv-456');
+    expect(argvSessionId('agy -r conv-789', 'agy')).toBe('conv-789');
+    expect(argvSessionId('agy --resume conv-000', 'agy')).toBe('conv-000');
+  });
+
+  it('PaneDriver clean-exit and terminalCaps match spec for claude-code, codex, and acp', () => {
+    const dir = tmp();
+    const codex = paneDriverFor('codex')!;
+    const acp = paneDriverFor('acp')!;
+    const claude = paneDriverFor('claude-code')!;
+
+    expect(claude.terminalCaps()).toEqual({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], compact: '/compact', plan: true });
+    expect(codex.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
+    expect(acp.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
+
+    expect(codex.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: undefined, hadOpenTurn: false })).toBe(false);
+    expect(codex.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: '/tmp/r.jsonl', hadOpenTurn: true })).toBe(false);
+    expect(codex.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: '/tmp/r.jsonl', hadOpenTurn: false })).toBe(true);
+    expect(acp.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: '/tmp/t.jsonl', hadOpenTurn: false })).toBe(true);
+  });
+
+  it('Instance.adapter isolates caches per BlobAccess instance and separate from no-blobs calls', async () => {
+    const dir = tmp('aio-inst-blobs-');
+    const claude = join(dir, 'claude');
+    writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
+    chmodSync(claude, 0o755);
+    const cfgPath = join(dir, 'config.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        hosts: {},
+        harnesses: { claude: { use: 'claude-code', executable: claude } },
+        cwdRoots: [dir],
+        defaultCwd: dir,
+      }),
+    );
+    const cfg = await loadConfig(cfgPath);
+    const inst = cfg.instances.get('claude')!;
+    const blobsA: BlobAccess = { stat: async () => undefined, get: async () => ({ bytes: new Uint8Array(), mime: 'text/plain' }) };
+    const blobsB: BlobAccess = { stat: async () => undefined, get: async () => ({ bytes: new Uint8Array(), mime: 'text/plain' }) };
+
+    const aNone = inst.adapter(() => {});
+    const a1 = inst.adapter(() => {}, blobsA);
+    const a1Again = inst.adapter(() => {}, blobsA);
+    const a2 = inst.adapter(() => {}, blobsB);
+
+    expect(a1).toBe(a1Again);
+    expect(aNone).not.toBe(a1);
+    expect(a1).not.toBe(a2);
+  });
+});
+
+describe('pane-kinds part 2 end-to-end blob transfer and idle/humanTyped bounds', () => {
+  it('pulls Turn 1 & Turn 2 media blobs over WS link, stages private 0600 copies (never hardlinks), and cleans up on paneClose', async () => {
+    const host = new FakeHost();
+    host.features = ['respond', EXEC_HOST_FEATURES.blobs, EXEC_HOST_FEATURES.closingIdle];
+    cleanup.push(() => host.close());
+    const url = await host.ready();
+
+    const img1 = Buffer.from('png-turn1-payload');
+    const img2 = Buffer.from('png-turn2-payload');
+    const ref1 = `sha256:${createHash('sha256').update(img1).digest('hex')}`;
+    const ref2 = `sha256:${createHash('sha256').update(img2).digest('hex')}`;
+    const blobMap = new Map([
+      [ref1, { bytes: img1, mime: 'image/png', name: 'one.png' }],
+      [ref2, { bytes: img2, mime: 'image/png', name: 'two.png' }],
+    ]);
+
+    const base = tmp('aio-pane-blobs-');
+    const claudeDir = join(base, 'claude-config');
+    mkdirSync(claudeDir);
+    const claude = join(base, 'bin', 'claude');
+    mkdirSync(join(base, 'bin'));
+    writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
+    chmodSync(claude, 0o755);
+    const s = setup(url, {
+      harnesses: { claude: { use: 'claude-code', executable: claude, configDir: claudeDir, env: { ANTHROPIC_API_KEY: 'sk-test' } } },
+      pane: { startTimeoutMs: 1000 },
+    });
+    const app = join(s.work, 'app');
+    mkdirSync(app);
+
+    let aliveFlag = true;
+    const f = fakeHerdr({ servers: [{ name: 'default', default: true, id: 'srv-1' }] });
+    let currentUuid = '';
+    f.state.stub = (st: StubStart, stState: FakeHerdrState = f.state) => {
+      const uuid = flag(st.argv, '--session-id')!;
+      currentUuid = uuid;
+      writeRegistry(claudeDir, stState.shellPid, uuid, st.cwd, 'idle');
+      const msg = st.argv.at(-1)!;
+      writeTurn(claudeDir, st.cwd, uuid, msg, `echo: ${msg}`, { n: 1 });
+    };
+    f.state.onEnter = (_pane, text) => {
+      writeTurn(claudeDir, app, currentUuid, text, 'ok-turn2', { n: 2 });
+    };
+
+    const logs: string[] = [];
+    const exec: RunningExecutor = await runExecutor({
+      stateDir: s.stateDir,
+      configPath: s.configPath,
+      log: quietLog(logs),
+      timers,
+      self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
+      pane: {
+        exec: f.exec,
+        pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
+        inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
+        cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
+        held: async () => [],
+        alive: () => aliveFlag,
+        proc: () => (aliveFlag ? { startSec: 100, command: `${claude} --session-id x` } : undefined),
+        kill: () => {
+          aliveFlag = false;
+          for (const pane of Object.values(f.state.terminals)) f.state.exited.add(pane);
+        },
+      },
+    });
+    cleanup.push(() => exec.stop());
+
+    await host.hello();
+    host.link.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { t?: string; reqId?: string; ref?: string };
+      if (msg.t !== 'blob.chunk.get' || !msg.reqId || !msg.ref) return;
+      const entry = blobMap.get(msg.ref);
+      if (!entry) {
+        host.send({ t: 'blob.chunk', reqId: msg.reqId, ref: msg.ref, error: { code: 'not_found', message: 'missing' } } as any);
+        return;
+      }
+      host.send({
+        t: 'blob.chunk',
+        reqId: msg.reqId,
+        ref: msg.ref,
+        offset: 0,
+        totalSize: entry.bytes.length,
+        mime: entry.mime,
+        name: entry.name,
+        dataBase64: entry.bytes.toString('base64'),
+        eof: true,
+      } as any);
+    });
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+
+    const B = bid('b');
+    const opened = await host.cmd({ cid: execCid.open(B, 1, 1), op: 'open', bid: B, n: 1, gen: 1, he: 1, harness: 'claude', cwd: app, run, pane: { start: 'turn' } });
+    expect(opened.ok).toBe(true);
+
+    // Turn 1 with image attachment
+    const t1 = await host.cmd({
+      cid: execCid.startTurn('turn_1'),
+      op: 'startTurn',
+      bid: B,
+      n: 2,
+      gen: 1,
+      he: 1,
+      turnId: 'turn_1',
+      inputs: [{ inputId: 'in_1', origin: { kind: 'human', principal: null, evidence: 'none', via: 'test', adapter: 'test' }, content: [{ type: 'image', ref: ref1, mime: 'image/png', name: 'one.png' }], replyRoute: null, channelContext: {} }],
+    });
+    expect(t1).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await host.waitFor(() => host.evs(B).find((e: ExecEv) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_1'));
+
+    const attachDir = join(s.stateDir, 'session-files', 'attachments', B);
+    const stagedFiles1 = readdirSync(attachDir);
+    expect(stagedFiles1).toHaveLength(1);
+    const p1 = join(attachDir, stagedFiles1[0]!);
+    expect(readFileSync(p1)).toEqual(img1);
+    expect(lstatSync(p1).nlink).toBe(1);
+    expect(statSync(p1).mode & 0o777).toBe(0o600);
+    expect(f.state.starts[0]!.argv.at(-1)).toBe(`[Attached image (image/png): ${p1}]`);
+
+    // Turn 2 with second image attachment (pasted via PaneInput without @path)
+    const t2 = await host.cmd({
+      cid: execCid.startTurn('turn_2'),
+      op: 'startTurn',
+      bid: B,
+      n: 3,
+      gen: 1,
+      he: 1,
+      turnId: 'turn_2',
+      inputs: [{ inputId: 'in_2', origin: { kind: 'human', principal: null, evidence: 'none', via: 'test', adapter: 'test' }, content: [{ type: 'image', ref: ref2, mime: 'image/png', name: 'two.png' }], replyRoute: null, channelContext: {} }],
+    });
+    expect(t2).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await host.waitFor(() => host.evs(B).find((e: ExecEv) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_2'));
+    expect(f.state.sent).toHaveLength(1);
+    expect(f.state.sent[0]!.text).toContain('[Attached image (image/png):');
+    expect(f.state.sent[0]!.text).not.toContain('@');
+    expect(readdirSync(attachDir)).toHaveLength(2);
+
+    // Close pane and verify attachment staging dir is cleaned up
+    const closed = await host.cmd({ cid: 'c:1', op: 'paneClose', bid: B, n: 4, gen: 1, he: 1, why: 'close', by: 'test' });
+    expect(closed).toMatchObject({ ok: true, value: { state: 'closed' } });
+    await host.waitFor(() => !existsSync(attachDir));
+    expect(existsSync(attachDir)).toBe(false);
+  }, 30_000);
+
+  it('auto-closes idle host-opened tabs with why=idle while preserving humanTyped tabs', async () => {
+    const host = new FakeHost();
+    host.features = ['respond', EXEC_HOST_FEATURES.closingIdle];
+    cleanup.push(() => host.close());
+    const url = await host.ready();
+
+    const base = tmp('aio-pane-idle-');
+    const claudeDir = join(base, 'claude-config');
+    mkdirSync(claudeDir);
+    const claude = join(base, 'bin', 'claude');
+    mkdirSync(join(base, 'bin'));
+    writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
+    chmodSync(claude, 0o755);
+    const s = setup(url, {
+      harnesses: { claude: { use: 'claude-code', executable: claude, configDir: claudeDir, env: { ANTHROPIC_API_KEY: 'sk-test' } } },
+      pane: { startTimeoutMs: 1000 },
+    });
+    const app = join(s.work, 'app');
+    mkdirSync(app);
+
+    let aliveFlag = true;
+    const f = fakeHerdr({ servers: [{ name: 'default', default: true, id: 'srv-1' }] });
+    f.state.stub = (st: StubStart, stState: FakeHerdrState = f.state) => {
+      const uuid = flag(st.argv, '--session-id')!;
+      writeRegistry(claudeDir, stState.shellPid, uuid, st.cwd, 'idle');
+      const msg = st.argv.at(-1)!;
+      writeTurn(claudeDir, st.cwd, uuid, msg, `echo: ${msg}`, { n: 1 });
+    };
+
+    const exec: RunningExecutor = await runExecutor({
+      stateDir: s.stateDir,
+      configPath: s.configPath,
+      log: quietLog([]),
+      timers,
+      self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
+      pane: {
+        exec: f.exec,
+        pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
+        inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
+        cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
+        held: async () => [],
+        alive: () => aliveFlag,
+        proc: () => (aliveFlag ? { startSec: 100, command: `${claude} --session-id x` } : undefined),
+        kill: () => {
+          aliveFlag = false;
+          for (const pane of Object.values(f.state.terminals)) f.state.exited.add(pane);
+        },
+      },
+    });
+    cleanup.push(() => exec.stop());
+    await host.hello();
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+
+    const B1 = bid('i');
+    const B2 = bid('h');
+    expect((await host.cmd({ cid: execCid.open(B1, 1, 1), op: 'open', bid: B1, n: 1, gen: 1, he: 1, harness: 'claude', cwd: app, run, pane: { start: 'turn' } })).ok).toBe(true);
+    expect((await host.cmd({ cid: execCid.startTurn('turn_1'), op: 'startTurn', bid: B1, n: 2, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'hello 1')] })).ok).toBe(true);
+    await host.waitFor(() => host.evs(B1).find((e) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_1'));
+
+    expect((await host.cmd({ cid: execCid.open(B2, 1, 1), op: 'open', bid: B2, n: 1, gen: 1, he: 1, harness: 'claude', cwd: app, run, pane: { start: 'turn' } })).ok).toBe(true);
+    expect((await host.cmd({ cid: execCid.startTurn('turn_2'), op: 'startTurn', bid: B2, n: 2, gen: 1, he: 1, turnId: 'turn_2', inputs: [input('in_2', 'hello 2')] })).ok).toBe(true);
+    await host.waitFor(() => host.evs(B2).find((e) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_2'));
+
+    // Simulate human typing directly into B2's terminal (foreign turn in transcript)
+    const uuid2 = flag(f.state.starts[1]!.argv, '--session-id')!;
+    writeTurn(claudeDir, app, uuid2, 'typed by human in tab', 'reply to human', { n: 2 });
+    await host.waitFor(() => host.evs(B2).find((e) => e.e.body.t === 'turn.started' && (e.e.body as { initiator?: string }).initiator === 'foreign'));
+    await host.waitFor(() => host.evs(B2).filter((e) => e.e.body.t === 'turn.completed').length >= 2);
+
+    const rt = exec.runtimes.get(HOST_ID)!;
+    // B2 is marked humanTyped, so only B1 is eligible for idle auto-close
+    expect(rt.eligibleIdleTabs().map((c) => c.bid)).toEqual([B1]);
+    expect(await rt.tryAutoCloseIdleTab(B2, false)).toBe(false);
+    expect(await rt.tryAutoCloseIdleTab(B1, false)).toBe(true);
+
+    const closing = await host.waitFor(() => host.evs(B1).find((e) => e.e.body.t === 'session.closing'));
+    expect((closing.e.body as { why: string }).why).toBe('idle');
+    expect(f.state.closed).toEqual(['w1:p2']);
+  }, 30_000);
+});

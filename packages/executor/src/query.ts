@@ -21,6 +21,7 @@ import {
 import { readPaneDefault, type ExecutorConfig, type Instance, type PaneSettings } from './config.js';
 import { resolveCwd } from './open-args.js';
 import { SCREEN_LINES } from './observe/screen.js';
+import { paneDriverFor } from './pane/drivers.js';
 import type { PaneHerdr } from './pane/herdr.js';
 
 /*
@@ -138,7 +139,7 @@ export async function answerQuery(
     value = { ...value, ...m.value };
   }
   if (args.pane === true) {
-    const p = await paneCheck(args, r.value.kind, cfg, herdr);
+    const p = await paneCheck(args, r.value.kind, cfg, herdr, r.value.target);
     // The directory passed: said with the refusal (`detail.cwd`, home shortened), for a create that runs headless instead.
     if (!p.ok) return { t: 'qr', qid: q.qid, ok: false, error: { ...p.error, detail: { ...p.error.detail, cwd: r.value.cwd } } };
     value = { ...value, pane: p.value };
@@ -177,11 +178,28 @@ export async function paneScreenCheck(
  * `executor_too_old` without pane support), `herdr_unavailable` with herdr's `reason`. Asks herdr
  * `session list` only: nothing is opened.
  */
-export async function paneCheck(args: Record<string, unknown>, kind: string | undefined, cfg: ExecutorConfig, herdr: PaneHerdr | undefined): Promise<{ ok: true; value: { state: 'ready'; server: string } } | { ok: false; error: ExecQueryError }> {
+export async function paneCheck(
+  args: Record<string, unknown>,
+  kind: string | undefined,
+  cfg: ExecutorConfig,
+  herdr: PaneHerdr | undefined,
+  target?: string,
+): Promise<{ ok: true; value: { state: 'ready'; server: string } } | { ok: false; error: ExecQueryError }> {
   const s = cfg.pane;
   if (!herdr || !s) return { ok: false, error: no('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }) };
   const k = kind ?? (typeof args.kind === 'string' ? args.kind : undefined);
-  if (k !== undefined && !(s.kinds as string[]).includes(k)) return { ok: false, error: no('pane_unsupported', `${k} cannot run in a pane on this machine (pane.kinds: ${s.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: k }) };
+  if (k !== undefined) {
+    const driver = paneDriverFor(k);
+    if (!driver || !(s.kinds as string[]).includes(k)) {
+      return { ok: false, error: no('pane_unsupported', `${k} cannot run in a pane on this machine (pane.kinds: ${s.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: k }) };
+    }
+    const instName = target ?? (typeof args.target === 'string' ? args.target : undefined);
+    const inst = instName !== undefined ? cfg.instances.get(instName) : undefined;
+    if (inst) {
+      const sup = driver.supports(inst);
+      if (!sup.ok) return { ok: false, error: no('pane_unsupported', sup.reason, { reason: 'kind', kind: k }) };
+    }
+  }
   if (s.herdr === 'off') return { ok: false, error: no('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' }) };
   const want = typeof args.server === 'string' && args.server !== '' ? args.server : s.server;
   const c = await herdr.check(want);

@@ -113,7 +113,7 @@ export class LocalChild {
       this.log('info', 'executors.local: aio-exec is not installed here, so this machine opens no herdr tabs (install @agents-io/executor next to the daemon)');
       return false;
     }
-    if (!Object.keys(this.cfg.instances).length) this.log('info', 'executors.local: no Claude Code instance in this config, so the local executor offers no pane-only instance (it still observes this machine)');
+    if (!Object.keys(this.cfg.instances).length) this.log('info', 'executors.local: no pane-capable harness instance in this config, so the local executor offers no pane-only instance (it still observes this machine)');
     if (this.stopping) return false;
     const machine = host.enroll.localMachine(LOCAL_MACHINE_NAME, osHostname());
     if (!machine) {

@@ -18,6 +18,7 @@ const id = flag('--session-id') ?? flag('--resume');
 const prompt = argv.includes('--') ? argv[argv.indexOf('--') + 1] : undefined;
 const dir = process.env.CLAUDE_CONFIG_DIR;
 const record = process.env.STUB_RECORD;
+let currentModel = flag('--model') ?? 'none';
 const env = Object.fromEntries(['ANTHROPIC_MODEL', 'E2E_SECRET', 'TERM', 'HERDR_PANE_ID', 'HTTPS_PROXY', 'CLAUDE_CONFIG_DIR'].map((k) => [k, process.env[k] ?? null]));
 appendFileSync(record, JSON.stringify({ argv, env, pid: process.pid, cwd: process.cwd() }) + '\n');
 mkdirSync(join(dir, 'sessions'), { recursive: true });
@@ -27,30 +28,109 @@ let procStart;
 try {
   procStart = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim();
 } catch {}
-writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'busy', procStart }));
+const writeReg = (status) =>
+  writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status, procStart }));
+writeReg('busy');
+
+const paneNum = process.env.HERDR_PANE_ID ? process.env.HERDR_PANE_ID.split('p')[1] : undefined;
+const typed = paneNum ? join(dirname(record), `pane-${paneNum}.typed`) : undefined;
+const keysFile = paneNum ? join(dirname(record), `pane-${paneNum}.keys`) : undefined;
+const screenFile = paneNum ? join(dirname(record), `pane-${paneNum}.screen`) : undefined;
+const agentFile = paneNum ? join(dirname(record), `pane-${paneNum}.agent.json`) : undefined;
+const setAgent = (agent_status) => {
+  if (agentFile && (process.env.STUB_WRITE_AGENT === '1' || existsSync(agentFile))) {
+    writeFileSync(agentFile, JSON.stringify({ agent: 'claude', agent_status }));
+  }
+};
+
 const folder = join(dir, 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'));
+const transcript = join(folder, `${id}.jsonl`);
 let k = 0;
 try {
   // Resumed: its turns go on after the ones the transcript has.
-  k = readFileSync(join(folder, `${id}.jsonl`), 'utf8').split('\n').filter((l) => l.includes('"type":"user"')).length;
+  k = readFileSync(transcript, 'utf8').split('\n').filter((l) => l.includes('"type":"user"')).length;
 } catch {}
-/** One turn in the transcript, as Claude Code writes it for a prompt. */
-const turn = (text) => {
-  k += 1;
+const appendLines = (lines) => {
   mkdirSync(folder, { recursive: true });
-  const ts = new Date().toISOString();
-  const lines = [
-    { type: 'user', message: { role: 'user', content: text }, uuid: `u-${k}`, promptId: `p-${id.slice(0, 8)}-${k}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
-    { type: 'assistant', message: { id: `msg_${k}`, role: 'assistant', model: flag('--model') ?? 'none', content: [{ type: 'text', text: `echo: ${text}` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: `a-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
-    { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `s-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
-  ];
-  appendFileSync(join(folder, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  appendFileSync(transcript, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
 };
-if (prompt) turn(prompt);
-// What the fake herdr's Enter handed this pane: each a turn.
-const typed = process.env.HERDR_PANE_ID ? join(dirname(record), `pane-${process.env.HERDR_PANE_ID.split('p')[1]}.typed`) : undefined;
+
+let pendingHold = null;
+let pendingApproval = null;
+let keysTaken = 0;
+
+/** One turn in the transcript, as Claude Code writes it for a prompt or slash command. */
+const handleText = (text) => {
+  const ts = new Date().toISOString();
+  if (text === '/compact') {
+    k += 1;
+    appendLines([
+      { type: 'user', message: { role: 'user', content: '<command-name>/compact</command-name>' }, uuid: `u-${k}-cmd`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+      { type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual', preTokens: 1200 }, uuid: `cb-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
+      { type: 'user', message: { role: 'user', content: '<local-command-stdout>Compacted</local-command-stdout>' }, uuid: `u-${k}-out`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    ]);
+    return;
+  }
+  if (text.startsWith('/model ')) {
+    currentModel = text.slice('/model '.length).trim();
+    k += 1;
+    appendLines([
+      { type: 'user', message: { role: 'user', content: '<command-name>/model</command-name>' }, uuid: `u-${k}-cmd`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+      { type: 'user', message: { role: 'user', content: `<local-command-stdout>Set model to ${currentModel}</local-command-stdout>` }, uuid: `u-${k}-out`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    ]);
+    return;
+  }
+  if (text.startsWith('/effort ')) {
+    const eff = text.slice('/effort '.length).trim();
+    k += 1;
+    appendLines([
+      { type: 'user', message: { role: 'user', content: '<command-name>/effort</command-name>' }, uuid: `u-${k}-cmd`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+      { type: 'user', message: { role: 'user', content: `<local-command-stdout>Set effort to ${eff}</local-command-stdout>` }, uuid: `u-${k}-out`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    ]);
+    return;
+  }
+  if (text === '/plan') {
+    k += 1;
+    appendLines([
+      { type: 'user', message: { role: 'user', content: '<command-name>/plan</command-name>' }, uuid: `u-${k}-cmd`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+      { type: 'user', message: { role: 'user', content: '<local-command-stdout>Entered plan mode</local-command-stdout>' }, uuid: `u-${k}-out`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    ]);
+    return;
+  }
+  k += 1;
+  if (text.includes('HOLD_MID_TURN')) {
+    writeReg('busy');
+    setAgent('working');
+    appendLines([
+      { type: 'user', message: { role: 'user', content: text }, uuid: `u-${k}`, promptId: `p-${id.slice(0, 8)}-${k}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    ]);
+    pendingHold = { k, text };
+    return;
+  }
+  if (text.includes('trigger-approval') && process.env.STUB_APPROVAL_SCREEN && screenFile) {
+    writeReg('busy');
+    appendLines([
+      { type: 'user', message: { role: 'user', content: text }, uuid: `u-${k}`, promptId: `p-${id.slice(0, 8)}-${k}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+      { type: 'assistant', message: { id: `msg_${k}_pre`, role: 'assistant', model: currentModel, content: [{ type: 'tool_use', id: `tu_${k}`, name: 'Bash', input: { command: 'ls -la /etc/hosts' } }], stop_reason: 'tool_use' }, uuid: `a-${k}-pre`, timestamp: ts, sessionId: id, isSidechain: false },
+    ]);
+    writeFileSync(screenFile, readFileSync(process.env.STUB_APPROVAL_SCREEN, 'utf8'));
+    if (agentFile) writeFileSync(agentFile, JSON.stringify({ agent: 'claude', agent_status: 'blocked' }));
+    pendingApproval = { k, text };
+    return;
+  }
+  appendLines([
+    { type: 'user', message: { role: 'user', content: text }, uuid: `u-${k}`, promptId: `p-${id.slice(0, 8)}-${k}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    { type: 'assistant', message: { id: `msg_${k}`, role: 'assistant', model: currentModel, content: [{ type: 'text', text: `echo: ${text}` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: `a-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
+    { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `s-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
+  ]);
+};
+
+if (prompt) handleText(prompt);
 let taken = 0;
-writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'idle', procStart }));
+if (!pendingHold && !pendingApproval) {
+  writeReg('idle');
+  setAgent('idle');
+}
 const quit = `${record}.quit`;
 // SIGTERM (a close, session-placement §5.7) ends it as /exit would: its registry file removed, the
 // last line written, exit 0, unless the test said to ignore it (`.ignore-term`). `.crash-<pid>` ends it at
@@ -62,9 +142,39 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 const t = setInterval(() => {
-  if (typed && existsSync(typed)) {
+  if (pendingHold && existsSync(`${record}.release`)) {
+    const h = pendingHold;
+    pendingHold = null;
+    const ts = new Date().toISOString();
+    appendLines([
+      { type: 'assistant', message: { id: `msg_${h.k}`, role: 'assistant', model: currentModel, content: [{ type: 'text', text: `echo: ${h.text}` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: `a-${h.k}`, timestamp: ts, sessionId: id, isSidechain: false },
+      { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `s-${h.k}`, timestamp: ts, sessionId: id, isSidechain: false },
+    ]);
+    writeReg('idle');
+    setAgent('idle');
+  }
+  if (pendingApproval && keysFile && existsSync(keysFile)) {
+    const lines = readFileSync(keysFile, 'utf8').split('\n').filter(Boolean);
+    const newKeys = lines.slice(keysTaken).flatMap((l) => JSON.parse(l));
+    keysTaken = lines.length;
+    if (newKeys.length) {
+      const a = pendingApproval;
+      pendingApproval = null;
+      rmSync(screenFile, { force: true });
+      setAgent('idle');
+      writeReg('idle');
+      const denied = newKeys.includes('escape') || newKeys.includes('4');
+      const ts = new Date().toISOString();
+      appendLines([
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `tu_${a.k}`, content: denied ? 'Denied' : 'ok', is_error: denied }] }, uuid: `tr-${a.k}`, timestamp: ts, sessionId: id, isSidechain: false },
+        { type: 'assistant', message: { id: `msg_${a.k}`, role: 'assistant', model: currentModel, content: [{ type: 'text', text: denied ? 'denied bash' : 'approved bash' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: `a-${a.k}`, timestamp: ts, sessionId: id, isSidechain: false },
+        { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `s-${a.k}`, timestamp: ts, sessionId: id, isSidechain: false },
+      ]);
+    }
+  }
+  if (!pendingHold && !pendingApproval && typed && existsSync(typed)) {
     const all = readFileSync(typed, 'utf8').split('\n').filter(Boolean);
-    for (const line of all.slice(taken)) turn(JSON.parse(line));
+    for (const line of all.slice(taken)) handleText(JSON.parse(line));
     taken = all.length;
   }
   if (existsSync(`${record}.crash-${process.pid}`)) process.exit(1);
@@ -72,5 +182,5 @@ const t = setInterval(() => {
   clearInterval(t);
   rmSync(reg, { force: true });
   process.exit(0);
-}, 100);
+}, 60);
 setTimeout(() => process.exit(0), 120_000);

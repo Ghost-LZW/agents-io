@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
-import { basename } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { ensurePrivateDir, EXEC_HOST_FEATURES, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
+import { ExecutorBlobClient } from './blobs.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
 import { Journal } from './journal.js';
@@ -13,13 +14,14 @@ import type { Observer } from './observe/observer.js';
 import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
-import { journalDir, reachSocketPath, readExecutorVersion, selfCommand, tokenPath } from './paths.js';
+import { blobsDir, journalDir, reachSocketPath, readExecutorVersion, selfCommand, tokenPath } from './paths.js';
 import { ReachServer, type ReachServerWitnessHost } from './reach-server.js';
 import { proveCallerProcess, type ProofSource, type PsRunner } from './reach-proof.js';
+import { paneDriverFor } from './pane/drivers.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
-import { defaultClaudeConfigDirs, Discovery } from './observe/discover.js';
+import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
@@ -143,8 +145,12 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       for (const r of runtimes.values()) {
         for (const p of r.journal.panes.values()) {
           if (p.uuid !== undefined || p.pid !== undefined) {
+            const harness = r.journal.bindings.get(p.bid)?.harness;
+            const inst = harness !== undefined ? config.instances.get(harness) : undefined;
+            const kind = p.kind ?? inst?.kind ?? 'claude-code';
+            const screenKind = paneDriverFor(kind)?.screenKind(inst);
             yield {
-              id: p.uuid !== undefined ? `claude-code:${p.uuid}` : '',
+              id: p.uuid !== undefined && screenKind ? `${screenKind}:${p.uuid}` : '',
               ...(p.pid !== undefined ? { pid: p.pid } : {}),
               ...(p.start !== undefined ? { startSec: p.start } : {}),
             };
@@ -188,9 +194,11 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
             await observer.scan();
             return observer.failed ? undefined : observer.discovery;
           }
-          // Its instances' own config dirs too: where their registry files name the ids.
-          const dirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
-          own ??= new Discovery({ claudeConfigDirs: dirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched });
+          // Its instances' own config/home dirs too: where their registry files or transcripts live.
+          const claudeDirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
+          const codexDirs = [...new Set([...(config.pane?.codexHomes ?? defaultCodexHomes()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { codexHome?: string } | undefined)?.codexHome ? [(i.launch as { codexHome: string }).codexHome] : []))])];
+          const agyDirs = [...new Set([...(config.pane?.agyHomes ?? defaultAgyHomes()), ...[...config.instances.values()].flatMap((i) => (typeof i.env.ANTIGRAVITY_CLI_CONFIG_DIR === 'string' && i.env.ANTIGRAVITY_CLI_CONFIG_DIR ? [i.env.ANTIGRAVITY_CLI_CONFIG_DIR] : []))])];
+          own ??= new Discovery({ claudeConfigDirs: claudeDirs, codexHomes: codexDirs, agyHomes: agyDirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched });
           try {
             await own.scan();
             return own;
@@ -198,9 +206,11 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
             return undefined;
           }
         };
-        const held = async (nativeId: string, h: { maxAgeMs?: number } = {}): Promise<PaneHolder[] | undefined> => {
+        const held = async (nativeId: string, h: { maxAgeMs?: number; kind?: string } = {}): Promise<PaneHolder[] | undefined> => {
           const d = await scan(h.maxAgeMs ?? 0);
-          return d?.heldBy('claude-code', nativeId).map((h) => ({ pid: h.pid, startSec: h.startSec, agentsIo: h.agentsIo, where: whereLine(h.where), ...(h.herdr ? { herdr: { server: h.herdr.server, pane: h.herdr.pane, ...(h.herdr.terminal ? { terminal: h.herdr.terminal } : {}) } } : {}) }));
+          const driverKind = h.kind ?? 'claude-code';
+          const instKind = paneDriverFor(driverKind)?.screenKind() ?? driverKind;
+          return d?.heldBy(instKind, nativeId).map((x) => ({ pid: x.pid, startSec: x.startSec, agentsIo: x.agentsIo, where: whereLine(x.where), ...(x.herdr ? { herdr: { server: x.herdr.server, pane: x.herdr.pane, ...(x.herdr.terminal ? { terminal: x.herdr.terminal } : {}) } } : {}) }));
         };
         pane = {
           herdr,
@@ -220,6 +230,24 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         o.log('warn', `panes are off: the launcher's socket ${sock.path} does not listen (${e instanceof Error ? e.message : String(e)})`);
       }
     }
+    const totalOpenTabs = (): number => {
+      let total = 0;
+      for (const r of runtimes.values()) total += r.openTabCount();
+      return total;
+    };
+    const evictOldestIdleTab = async (): Promise<boolean> => {
+      const candidates: Array<{ runtime: HostRuntime; bid: string; lastActivityAt: number }> = [];
+      for (const r of runtimes.values()) {
+        for (const c of r.eligibleIdleTabs()) {
+          candidates.push({ runtime: r, bid: c.bid, lastActivityAt: c.lastActivityAt });
+        }
+      }
+      candidates.sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+      for (const c of candidates) {
+        if (await c.runtime.tryAutoCloseIdleTab(c.bid, false)) return true;
+      }
+      return false;
+    };
     for (const [hostId, { url }] of Object.entries(config.hosts)) {
       if (!existsSync(tokenPath(o.stateDir, hostId))) {
         o.log('error', `no token for host ${hostId}: join it with an invite link (\`aio exec join <link>\`)`);
@@ -228,7 +256,38 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
       const token = () => readToken(o.stateDir, hostId);
       const journal = Journal.open(journalDir(o.stateDir, hostId));
-      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, stateDir: o.stateDir, reachSocket: reach.path, getUpdateReport: () => updateClient.buildReport(), ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
+      let runtimeRef: HostRuntime | undefined;
+      let dialerRef: Dialer | undefined;
+      const blobs = new ExecutorBlobClient({
+        blobsDir: blobsDir(o.stateDir),
+        hasBlobsFeature: () => runtimeRef?.hasHostFeature(EXEC_HOST_FEATURES.blobs) ?? false,
+        requestChunk: (req) =>
+          dialerRef
+            ? dialerRef.requestBlobChunk(req)
+            : Promise.resolve({
+                t: 'blob.chunk',
+                reqId: req.reqId,
+                ref: req.ref,
+                error: { code: 'link_dropped', message: 'host link is not started' },
+              }),
+        log: o.log,
+      });
+      const runtime = new HostRuntime({
+        hostId,
+        journal,
+        config,
+        log: o.log,
+        stateDir: o.stateDir,
+        reachSocket: reach.path,
+        blobs,
+        totalOpenTabs,
+        evictOldestIdleTab,
+        getUpdateReport: () => updateClient.buildReport(),
+        ...(pane ? { pane } : {}),
+        ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
+        ...(observer ? { observer } : {}),
+      });
+      runtimeRef = runtime;
       const adoptedBids = await runtime.adoptHeldSessions();
       runtime.settleOrphans(adoptedBids);
       // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
@@ -244,6 +303,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         onUpdateApply: (d, req) => void updateClient.onApply(d, req),
         ...(o.timers ? { timers: o.timers } : {}),
       });
+      dialerRef = dialer;
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);
       witnessHosts.set(hostId, {
@@ -274,16 +334,27 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor; and
   // pane sessions whose terminal UI outlived the previous process are followed again (session-placement §5.6 step 1c).
   for (const r of runtimes.values()) await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
-  // Deferred `session-files/` cleanup: preserve overlays of adopted held sessions and live panes.
-  const kept = new Set<string>();
+  // Deferred `session-files/` cleanup: preserve overlays of adopted held sessions, live panes, and active attachments.
+  const kept = new Set<string>(['attachments']);
+  const keptAttach = new Set<string>();
   for (const r of runtimes.values()) {
     for (const file of r.keptSessionFiles()) {
       kept.add(file);
       kept.add(basename(file));
     }
+    for (const dir of r.keptAttachDirs()) {
+      keptAttach.add(dir);
+    }
   }
   try {
     const n = resetSessionFiles(sessionFiles, kept);
+    const attachRoot = join(sessionFiles, 'attachments');
+    if (existsSync(attachRoot)) {
+      for (const entry of readdirSync(attachRoot)) {
+        const p = join(attachRoot, entry);
+        if (!keptAttach.has(p)) rmSync(p, { recursive: true, force: true });
+      }
+    }
     if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
   } catch (e) {
     o.log('warn', `cleaning session files: ${e instanceof Error ? e.message : String(e)}`);

@@ -11,7 +11,7 @@
 // closed), `pane close <pane>` removes it and `tab close <tab>` removes its panes (ending a process
 // still running there with SIGHUP, as a closed terminal would: only processes this fake started).
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -88,9 +88,21 @@ switch (verb) {
     out({ id: '1', result: {} });
     done();
   }
-  case 'agent list':
-    out({ id: '1', result: { agents: [] } });
+  case 'agent list': {
+    const agents = [];
+    for (const p of state.panes ?? []) {
+      const n = p.pane.split('p')[1];
+      const agentFile = join(dirname(file), `pane-${n}.agent.json`);
+      if (existsSync(agentFile)) {
+        try {
+          const meta = JSON.parse(readFileSync(agentFile, 'utf8'));
+          agents.push({ pane_id: p.pane, ...meta });
+        } catch {}
+      }
+    }
+    out({ id: '1', result: { agents } });
     done();
+  }
   case 'pane list':
     out({ id: '1', result: { panes: (state.panes ?? []).map((p) => ({ pane_id: p.pane, terminal_id: p.terminal, tab_id: p.tab ?? `w1:t${p.pane.split('p')[1]}`, ...(running(p.shellPid) ? {} : { exited: true }) })) } });
     done();
@@ -112,7 +124,22 @@ switch (verb) {
   case 'pane read': {
     const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
     if (!p) done(1);
-    process.stdout.write(screen(p.box ?? '', p.dialog === true) + '\n');
+    const n = p.pane.split('p')[1];
+    const screenFile = join(dirname(file), `pane-${n}.screen`);
+    if (existsSync(screenFile)) {
+      process.stdout.write(readFileSync(screenFile, 'utf8') + '\n');
+      done();
+    }
+    let kind = p.kind ?? 'claude-code';
+    const agentFile = join(dirname(file), `pane-${n}.agent.json`);
+    if (existsSync(agentFile)) {
+      try {
+        const meta = JSON.parse(readFileSync(agentFile, 'utf8'));
+        if (meta.agent === 'codex') kind = 'codex';
+        else if (meta.agent === 'agy') kind = 'agy';
+      } catch {}
+    }
+    process.stdout.write(screenForKind(kind, p.box ?? '', p.dialog === true, p.cwd) + '\n');
     done();
   }
   case 'pane send-text': {
@@ -127,8 +154,12 @@ switch (verb) {
     const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
     if (!p) done(1);
     state.keys = [...(state.keys ?? []), { pane: argv[2], keys: argv.slice(3) }];
-    if (argv.slice(3).includes('enter') && p.box && !p.dialog) {
-      appendFileSync(join(dirname(file), `pane-${p.pane.split('p')[1]}.typed`), JSON.stringify(p.box) + '\n');
+    const n = p.pane.split('p')[1];
+    const screenFile = join(dirname(file), `pane-${n}.screen`);
+    if (existsSync(screenFile)) {
+      appendFileSync(join(dirname(file), `pane-${n}.keys`), JSON.stringify(argv.slice(3)) + '\n');
+    } else if (argv.slice(3).includes('enter') && p.box && !p.dialog) {
+      appendFileSync(join(dirname(file), `pane-${n}.typed`), JSON.stringify(p.box) + '\n');
       p.box = '';
     }
     out({ id: '1', result: {} });
@@ -150,6 +181,42 @@ function running(pid) {
   } catch {
     return false;
   }
+}
+
+/** Screen renderer by kind (`claude-code`, `codex`, `agy`). */
+function screenForKind(kind, box, dialog, cwd) {
+  if (kind === 'codex') {
+    const rule = '─'.repeat(120);
+    const lines = box.split('\n');
+    return [
+      '',
+      '  >_ OpenAI Codex (v0.174.0)',
+      `     ${cwd ?? '/workspace/app'}`,
+      '',
+      rule,
+      `› ${lines[0]}`,
+      ...lines.slice(1).map((l) => `  ${l}`),
+      rule,
+      '  stub-model default · ' + (cwd ?? '/workspace/app'),
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+  }
+  if (kind === 'agy') {
+    const rule = '─'.repeat(120);
+    const lines = box.split('\n');
+    return [
+      '',
+      '      ▄▀▀▄        Antigravity CLI 1.5.26',
+      `     ▀▀▀▀▀▀       ${cwd ?? '/workspace/app'}`,
+      '',
+      rule,
+      `> ${lines[0]}`,
+      ...lines.slice(1).map((l) => `  ${l}`),
+      rule,
+      '? for shortcuts                                                                              auto · Sample Model · high',
+    ].join('\n');
+  }
+  return screen(box, dialog);
 }
 
 /** A Claude Code 2.1 screen as `pane read --source visible` prints it. */

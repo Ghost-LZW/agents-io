@@ -13,6 +13,7 @@ import {
   ModelSourceSection,
   resolveSecretsDir,
   validateCredentialsConfig,
+  type BlobAccess,
   type HarnessAdapter,
   type HarnessCredentials,
   type HarnessModule,
@@ -111,8 +112,8 @@ export const ExecutorConfigSchema = Type.Object(
         {
           /** The herdr server (its session name) new tabs open in; default herdr's default server. */
           server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-          /** Kinds that may run in a pane (default: every kind that can; only `claude-code` so far). */
-          kinds: Type.Optional(Type.Array(Type.Literal('claude-code'))),
+          /** Kinds that may run in a pane (default: every pane-capable kind: claude-code, codex, acp). */
+          kinds: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex'), Type.Literal('acp')]))),
           /** How long a terminal UI has to come up before it counts as waiting at a startup screen (default 30 s). */
           startTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600_000 })),
           /**
@@ -129,6 +130,10 @@ export const ExecutorConfigSchema = Type.Object(
           closeExitedMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0, maximum: 3_600_000 }), Type.Literal(false)])),
           /** How long a close waits for the agent to end after SIGTERM before it answers `closing` (§5.7; default and at most 60 s: the host waits 150 s for a close's answer). */
           closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
+          /** Auto-close idle host-opened tabs after this many ms (default 15 min; `false` to disable). */
+          closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
+          /** Soft LRU bound on open host-opened tabs across the executor (default 12; `false` to disable). */
+          maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
         },
         { additionalProperties: false },
       ),
@@ -219,7 +224,7 @@ export interface Instance {
   /** What the kind's `resolve` made of the entry (Claude Code: `claudePath`, `configDir`): a pane's command line reads it. */
   launch?: unknown;
   /** The adapter, built once. */
-  adapter(log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void): HarnessAdapter;
+  adapter(log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void, blobs?: BlobAccess): HarnessAdapter;
 }
 
 export interface ExecutorConfig {
@@ -253,16 +258,24 @@ export interface PaneSettings {
   herdrPath?: string;
   /** Absent: herdr's default server. */
   server?: string;
-  kinds: 'claude-code'[];
+  kinds: ('claude-code' | 'codex' | 'acp')[];
   startTimeoutMs: number;
   /** `pane.default`: what a create that says no `pane` gets here, for a client that declares `session.pane` (default `headless`). */
   default: 'pane' | 'headless';
   /** `observe.claudeConfigDirs` (absent: the defaults), where a pane's registry file and transcript are looked for besides its own `CLAUDE_CONFIG_DIR`. */
   claudeConfigDirs?: string[];
+  /** `observe.codexHomes` (absent: the defaults). */
+  codexHomes?: string[];
+  /** `observe.agyHomes` (absent: the defaults). */
+  agyHomes?: string[];
   /** §5.7: the grace before a tab whose agent exited cleanly is closed (`false`: never). Default 10 s. */
   closeExitedMs: number | false;
   /** §5.7: how long a close waits for the agent to end after SIGTERM. Default 60 s. */
   closeWaitMs: number;
+  /** Auto-close idle host-opened tabs after this many ms (`false` to disable). Default 15 min. */
+  closeIdleMs: number | false;
+  /** Soft LRU cap on host-opened tabs (`false` to disable). Default 12. */
+  maxOpenTabs: number | false;
 }
 
 /** The `observe` section resolved (observe-only §2.2). */
@@ -446,12 +459,16 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
     herdr: o.herdr ?? 'auto',
     ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
     ...(p.server ? { server: p.server } : {}),
-    kinds: [...(p.kinds ?? ['claude-code'])],
+    kinds: [...(p.kinds ?? ['claude-code', 'codex', 'acp'])],
     startTimeoutMs: p.startTimeoutMs ?? 30_000,
     default: p.default ?? 'headless',
     ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(path) } : {}),
+    ...(o.codexHomes ? { codexHomes: o.codexHomes.map(path) } : {}),
+    ...(o.agyHomes ? { agyHomes: o.agyHomes.map(path) } : {}),
     closeExitedMs: p.closeExitedMs ?? 10_000,
     closeWaitMs: p.closeWaitMs ?? 60_000,
+    closeIdleMs: p.closeIdleMs ?? 900_000,
+    maxOpenTabs: p.maxOpenTabs ?? 12,
   };
 }
 
@@ -613,7 +630,8 @@ async function resolveInstance(
   }
   const unavailable = resolved.unavailable ?? (missing.length ? `missing: ${missing.join(', ')}` : undefined);
   const profiles = common.profiles ?? {};
-  let adapter: HarnessAdapter | undefined;
+  const adaptersByBlobs = new WeakMap<BlobAccess, HarnessAdapter>();
+  let adapterWithoutBlobs: HarnessAdapter | undefined;
   return {
     name,
     kind: common.use,
@@ -626,21 +644,31 @@ async function resolveInstance(
     run: common.run ?? {},
     ...(credentials !== undefined ? { credentials } : {}),
     launch: resolved.launch,
-    adapter(log) {
-      adapter ??= module.create({
-        name,
-        config: undefined,
-        launch: resolved.launch,
-        env,
-        profiles,
-        log: (level, msg, data) => log(level, `${name}: ${msg}`, data),
-        harness: (other) => {
-          throw new ConfigError(`${where}: another instance (${other}) is not reachable from an executor instance`);
-        },
-        // The executor's private session files directory (a resolved model's settings overlay), emptied at its start.
-        ...(sessionFiles !== undefined ? { sessionFiles } : {}),
-      });
-      return adapter;
+    adapter(log, blobs) {
+      const make = () =>
+        module.create({
+          name,
+          config: undefined,
+          launch: resolved.launch,
+          env,
+          profiles,
+          log: (level, msg, data) => log(level, `${name}: ${msg}`, data),
+          harness: (other) => {
+            throw new ConfigError(`${where}: another instance (${other}) is not reachable from an executor instance`);
+          },
+          // The executor's private session files directory (a resolved model's settings overlay), emptied at its start.
+          ...(sessionFiles !== undefined ? { sessionFiles } : {}),
+          ...(blobs !== undefined ? { blobs } : {}),
+        });
+      if (blobs === undefined) {
+        return (adapterWithoutBlobs ??= make());
+      }
+      let cached = adaptersByBlobs.get(blobs);
+      if (!cached) {
+        cached = make();
+        adaptersByBlobs.set(blobs, cached);
+      }
+      return cached;
     },
   };
 }

@@ -1,4 +1,4 @@
-import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
+import type { ContentBlock, HarnessEvent, InputRecord, MediaBlock } from '@agents-io/protocol';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
 import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
@@ -108,6 +108,8 @@ export interface InputPace {
 
 export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000, unknownRetries: 4, unknownRetryMs: 350, feedbackDismissMs: 250 };
 
+export type StageAttachmentFn = (block: MediaBlock) => Promise<{ path: string; mime: string; name?: string }>;
+
 export interface PaneInputOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
   kind?: ScreenKind;
@@ -121,11 +123,14 @@ export interface PaneInputOptions {
   emit: (events: HarnessEvent[]) => void;
   /** The native conversation now (a delivery from another one is not resumed). */
   nativeId?: () => string | undefined;
+  /** Stage a media block (`image`/`file`/`audio`) into this session's private attachments directory. */
+  stageAttachment?: StageAttachmentFn;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
   pace?: Partial<InputPace>;
 }
 
-const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
+const coded = (code: string, message: string, detail?: Record<string, unknown>) =>
+  Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
 
 /** Strip ANSI escapes and control chars, returning at most the bottom 20 lines and 2000 chars for local diagnostics (`OV-10`). */
 function formatBoundedScreenLog(raw: string): string {
@@ -139,27 +144,193 @@ function formatBoundedScreenLog(raw: string): string {
 }
 
 /** The idle box holds exactly our text: what it shows, or (our text looking like the dim suggestion) its raw text. */
-const holdsOurs = (sc: Extract<PaneScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
+export const holdsOurs = (sc: Extract<PaneScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Step 1: the inputs' text as typed. Throws `input_unavailable` (not text) or `input_too_long`. */
+export interface ScreenCheckOptions {
+  interactive: boolean;
+  began?: number;
+  startBudgetMs?: number;
+  unknownRetries?: number;
+  unknownRetryMs?: number;
+  feedbackDismissMs?: number;
+  staleFp?: string;
+  closed?: () => boolean;
+}
+
+/** Attempt to dismiss a CLI feedback survey (`escape`, then literal `'0'` via `dismissFeedback`) within budget and `holds()`. */
+async function tryDismissFeedbackScreen(pane: InputPane, kind: ScreenKind, raw: string, feedbackDismissMs: number, withinBudget: () => boolean, closed: () => boolean): Promise<string | undefined> {
+  let cur: string | undefined = raw;
+  if (withinBudget() && (await pane.holds()) && withinBudget()) {
+    await pane.key('escape');
+    await sleep(feedbackDismissMs);
+    if (!closed()) cur = await pane.read(SCREEN_LINES);
+  }
+  if (cur !== undefined && isFeedbackPrompt(kind, cur) && pane.dismissFeedback && withinBudget() && (await pane.holds()) && withinBudget()) {
+    await pane.dismissFeedback();
+    await sleep(feedbackDismissMs);
+    if (!closed()) cur = await pane.read(SCREEN_LINES);
+  }
+  return cur;
+}
+
+/** Shared OV-4 exact-box idle-empty screen check (reused by `PaneInput` and `PaneSession.runControlCommand`). */
+export async function checkPaneIdleEmpty(
+  kind: ScreenKind,
+  pane: InputPane,
+  opts: ScreenCheckOptions,
+): Promise<{ why: string; raw?: string; logKind?: 'unknown' | 'feedback' } | undefined> {
+  const closed = opts.closed ?? (() => false);
+  const startBudgetMs = opts.startBudgetMs ?? INPUT_PACE.startBudgetMs;
+  const unknownRetries = opts.unknownRetries ?? INPUT_PACE.unknownRetries;
+  const unknownRetryMs = opts.unknownRetryMs ?? INPUT_PACE.unknownRetryMs;
+  const feedbackDismissMs = opts.feedbackDismissMs ?? INPUT_PACE.feedbackDismissMs;
+  const st = await pane.status();
+  if (st === 'working') return { why: `${pane.where()}: it is working` };
+  if (st === 'blocked' && kind !== 'agy') return { why: `${pane.where()}: it is asking a question in its terminal` };
+  let raw = await pane.read(SCREEN_LINES);
+  if (raw === undefined) return { why: st === 'blocked' ? `${pane.where()}: it is asking a question in its terminal` : `${pane.where()}: herdr did not show its screen` };
+  if (st === 'blocked' && !isFeedbackPrompt(kind, raw)) return { why: `${pane.where()}: it is asking a question in its terminal` };
+  const began = opts.began ?? Date.now();
+  const withinBudget = () => !closed() && Date.now() - began <= startBudgetMs;
+  let triedFeedbackDismiss = false;
+  if (isFeedbackPrompt(kind, raw)) {
+    if (!opts.interactive) return { why: `${pane.where()}: a feedback survey is showing in its terminal` };
+    triedFeedbackDismiss = true;
+    raw = await tryDismissFeedbackScreen(pane, kind, raw, feedbackDismissMs, withinBudget, closed);
+    if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
+    if (isFeedbackPrompt(kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
+  }
+  let sc = readScreen(kind, raw);
+  if (sc.kind === 'unknown' && opts.interactive) {
+    for (let i = 0; i < unknownRetries; i += 1) {
+      if (!withinBudget()) break;
+      await sleep(unknownRetryMs);
+      if (!withinBudget()) break;
+      const nextRaw = await pane.read(SCREEN_LINES);
+      if (nextRaw === undefined) {
+        raw = undefined;
+        break;
+      }
+      raw = nextRaw;
+      if (isFeedbackPrompt(kind, raw)) {
+        if (!triedFeedbackDismiss) {
+          triedFeedbackDismiss = true;
+          raw = await tryDismissFeedbackScreen(pane, kind, raw, feedbackDismissMs, withinBudget, closed);
+          if (raw === undefined) break;
+        }
+        if (isFeedbackPrompt(kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
+      }
+      sc = readScreen(kind, raw);
+      if (sc.kind !== 'unknown') break;
+    }
+  }
+  if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
+  if (sc.kind === 'dialog') return { why: `${pane.where()}: it is asking a question in its terminal` };
+  if (sc.kind === 'working') return { why: `${pane.where()}: it is working` };
+  if (sc.kind === 'unknown') return { why: `its terminal shows an unrecognised screen; look at ${pane.where()}`, raw, logKind: 'unknown' };
+  if (sc.box !== '') {
+    const stale = opts.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(opts.staleFp.slice(0, 16)));
+    return { why: `${pane.where()}: ${stale ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal'}` };
+  }
+  return undefined;
+}
+
+function renderNonMediaBlock(c: Exclude<ContentBlock, { type: 'image' | 'file' | 'audio' }>): string {
+  switch (c.type) {
+    case 'text':
+      return c.text;
+    case 'quote':
+      return `> ${c.text.split('\n').join('\n> ')}`;
+    case 'transcript': {
+      const who = c.speaker ? `${c.speaker}: ` : '';
+      return `[transcript ${Math.round(c.startMs / 1000)}s-${Math.round(c.endMs / 1000)}s${c.stable ? '' : ' unstable'}] ${who}${c.text}`;
+    }
+    case 'ref':
+      return c.title ? `[ref ${c.title}](${c.uri})` : `[ref](${c.uri})`;
+    case 'event':
+      return `[event ${c.name}] ${JSON.stringify(c.data)}`;
+  }
+}
+
+function formatAttachmentLine(type: MediaBlock['type'], staged: { path: string; mime: string; name?: string }): string {
+  if (type === 'image') return `[Attached image (${staged.mime}): ${staged.path}]`;
+  const label = staged.name ? ` ${staged.name}` : '';
+  return `[Attached ${type}${label} (${staged.mime}): ${staged.path}]`;
+}
+
+function finalizeRenderedText(
+  parts: readonly string[],
+  where: string,
+  kind: ScreenKind,
+  opts: { maxBytes?: number; tooLongCode?: string; checkShellPrefixes?: boolean } = {},
+): string {
+  const text = sanitize(parts.join('\n\n')).trim();
+  if (!text) throw coded('input_unavailable', `the message has no text to type into ${where}; nothing was typed`);
+  if (opts.checkShellPrefixes !== false) {
+    // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode; agy and Codex also reserve `!` for shell mode.
+    if (text.startsWith('!')) {
+      const whose = kind === 'agy' ? "Antigravity's" : kind === 'codex' ? "Codex's" : "Claude Code's";
+      throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (${whose} bash mode); nothing was typed: start it with another character`);
+    }
+    if (kind === 'claude-code' && text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
+  }
+  const maxBytes = opts.maxBytes ?? INPUT_MAX;
+  if (Buffer.byteLength(text) > maxBytes) {
+    throw coded(opts.tooLongCode ?? 'input_too_long', `the message is longer than ${maxBytes / 1024} KiB; nothing was typed into ${where}: send a shorter one`);
+  }
+  return text;
+}
+
+/** Step 1: the inputs' text as typed (non-media blocks). Throws `input_unavailable` (media without stager) or `input_too_long`. */
 export function renderInput(inputs: readonly InputRecord[], where: string, kind: ScreenKind = 'claude-code'): string {
   const parts: string[] = [];
   for (const c of inputs.flatMap((i) => i.content)) {
-    if (c.type === 'text') parts.push(c.text);
-    else if (c.type === 'quote') parts.push(`> ${c.text.split('\n').join('\n> ')}`);
-    else throw coded('input_unavailable', `only text is typed into ${where} (this message has ${c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : c.type === 'event' ? 'an event' : `a ${c.type}`}); nothing was typed: send it as text`);
+    if (c.type === 'text' || c.type === 'quote' || c.type === 'transcript' || c.type === 'ref' || c.type === 'event') {
+      parts.push(renderNonMediaBlock(c));
+    } else {
+      throw coded('input_unavailable', `only text is typed into ${where} (this message has ${c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : `a ${c.type}`}); nothing was typed: send it as text`);
+    }
   }
-  const text = sanitize(parts.join('\n\n')).trim();
-  if (!text) throw coded('input_unavailable', `the message has no text to type into ${where}; nothing was typed`);
-  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode; agy and Codex also reserve `!` for shell mode.
-  if (text.startsWith('!')) {
-    const whose = kind === 'agy' ? "Antigravity's" : kind === 'codex' ? "Codex's" : "Claude Code's";
-    throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (${whose} bash mode); nothing was typed: start it with another character`);
+  return finalizeRenderedText(parts, where, kind);
+}
+
+/**
+ * Render `inputs` with optional media staging (`image`, `file`, `audio`) into plain path reference lines
+ * (never `@<path>`). Allows media-only messages; throws `input_unavailable` if staging is absent or fails.
+ */
+export async function renderInputWithAttachments(
+  inputs: readonly InputRecord[],
+  where: string,
+  kind: ScreenKind = 'claude-code',
+  stageAttachment?: StageAttachmentFn,
+  opts: { maxBytes?: number; tooLongCode?: string; checkShellPrefixes?: boolean; forLaunch?: boolean } = {},
+): Promise<{ text: string; imagePaths: string[] }> {
+  const parts: string[] = [];
+  const imagePaths: string[] = [];
+  for (const c of inputs.flatMap((i) => i.content)) {
+    if (c.type === 'text' || c.type === 'quote' || c.type === 'transcript' || c.type === 'ref' || c.type === 'event') {
+      parts.push(renderNonMediaBlock(c));
+    } else {
+      if (!stageAttachment) {
+        const what = c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : `a ${c.type}`;
+        if (opts.forLaunch) {
+          throw coded('input_unavailable', `the first message of an agent in a herdr tab is text only (this one has ${what}); nothing was started in ${where}: send it as text, the next message starts it`);
+        }
+        throw coded('input_unavailable', `attachments are unavailable for ${where} (this message has ${what}); nothing was typed: send it as text`);
+      }
+      let staged: { path: string; mime: string; name?: string };
+      try {
+        staged = await stageAttachment(c);
+      } catch (e) {
+        throw coded('input_unavailable', `cannot stage ${c.type} attachment for ${where}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      parts.push(formatAttachmentLine(c.type, staged));
+      if (c.type === 'image') imagePaths.push(staged.path);
+    }
   }
-  if (kind === 'claude-code' && text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
-  if (Buffer.byteLength(text) > INPUT_MAX) throw coded('input_too_long', `the message is longer than ${INPUT_MAX / 1024} KiB; nothing was typed into ${where}: send a shorter one`);
-  return text;
+  const text = finalizeRenderedText(parts, where, kind, opts);
+  return { text, imagePaths };
 }
 
 /** Control characters except `\n` and `\t` removed, and every bracketed-paste end mark (a paste never ends early). */
@@ -278,11 +449,14 @@ export class PaneInput {
 
   /** Steps 1-4 for one host turn: resolves once pasted (accepted); throws the refusal. `offset`: the transcript read so far. */
   async start(turnId: string, inputs: readonly InputRecord[], offset: number): Promise<void> {
-    const began = Date.now();
     const pane = this.o.pane();
     if (!pane || this.closed) throw coded('input_unavailable', 'no way to type into this terminal now');
     if (this.delivery && !this.delivery.done) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
-    const text = renderInput(inputs, pane.where(), this.kind);
+    const text = this.o.stageAttachment
+      ? (await renderInputWithAttachments(inputs, pane.where(), this.kind, this.o.stageAttachment)).text
+      : renderInput(inputs, pane.where(), this.kind);
+    if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
+    const began = Date.now();
     const check = await this.checkScreen(pane, { interactive: true, began });
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
@@ -329,79 +503,22 @@ export class PaneInput {
     });
   }
 
-  /** Attempt to dismiss a CLI feedback survey (`escape`, then literal `'0'` via `dismissFeedback`) within budget and `holds()`. */
-  private async tryDismissFeedback(pane: InputPane, raw: string, withinBudget: () => boolean): Promise<string | undefined> {
-    let cur: string | undefined = raw;
-    if (withinBudget() && (await pane.holds()) && withinBudget()) {
-      await pane.key('escape');
-      await sleep(this.pace.feedbackDismissMs);
-      if (!this.closed) cur = await pane.read(SCREEN_LINES);
-    }
-    if (cur !== undefined && isFeedbackPrompt(this.kind, cur) && pane.dismissFeedback && withinBudget() && (await pane.holds()) && withinBudget()) {
-      await pane.dismissFeedback();
-      await sleep(this.pace.feedbackDismissMs);
-      if (!this.closed) cur = await pane.read(SCREEN_LINES);
-    }
-    return cur;
-  }
-
   /**
    * Why the pane would not take a paste now (§5.3 step 2), or undefined.
    * When `interactive` is true (called from `start()`), attempts to dismiss a feedback survey and
    * retries transient `unknown` reads within `startBudgetMs`. Background `poll()` passes `interactive: false`.
    */
   private async checkScreen(pane: InputPane, opts: { interactive: boolean; began?: number }): Promise<{ why: string; raw?: string; logKind?: 'unknown' | 'feedback' } | undefined> {
-    // herdr's state is a hint the screen confirms; `unknown` (herdr says so for a moment around a turn's end) is no
-    // hint at all: the screen alone decides then (seen on herdr 0.9.3 with Claude Code 2.1).
-    const st = await pane.status();
-    if (st === 'working') return { why: `${pane.where()}: it is working` };
-    if (st === 'blocked' && this.kind !== 'agy') return { why: `${pane.where()}: it is asking a question in its terminal` };
-    let raw = await pane.read(SCREEN_LINES);
-    if (raw === undefined) return { why: st === 'blocked' ? `${pane.where()}: it is asking a question in its terminal` : `${pane.where()}: herdr did not show its screen` };
-    if (st === 'blocked' && !isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: it is asking a question in its terminal` };
-    const began = opts.began ?? Date.now();
-    const withinBudget = () => !this.closed && Date.now() - began <= this.pace.startBudgetMs;
-    let triedFeedbackDismiss = false;
-    if (isFeedbackPrompt(this.kind, raw)) {
-      if (!opts.interactive) return { why: `${pane.where()}: a feedback survey is showing in its terminal` };
-      triedFeedbackDismiss = true;
-      raw = await this.tryDismissFeedback(pane, raw, withinBudget);
-      if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
-      if (isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
-    }
-    let sc = readScreen(this.kind, raw);
-    if (sc.kind === 'unknown' && opts.interactive) {
-      for (let i = 0; i < this.pace.unknownRetries; i += 1) {
-        if (!withinBudget()) break;
-        await sleep(this.pace.unknownRetryMs);
-        if (!withinBudget()) break;
-        const nextRaw = await pane.read(SCREEN_LINES);
-        if (nextRaw === undefined) {
-          raw = undefined;
-          break;
-        }
-        raw = nextRaw;
-        if (isFeedbackPrompt(this.kind, raw)) {
-          if (!triedFeedbackDismiss) {
-            triedFeedbackDismiss = true;
-            raw = await this.tryDismissFeedback(pane, raw, withinBudget);
-            if (raw === undefined) break;
-          }
-          if (isFeedbackPrompt(this.kind, raw)) return { why: `${pane.where()}: a feedback survey is showing in its terminal`, raw, logKind: 'feedback' };
-        }
-        sc = readScreen(this.kind, raw);
-        if (sc.kind !== 'unknown') break;
-      }
-    }
-    if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
-    if (sc.kind === 'dialog') return { why: `${pane.where()}: it is asking a question in its terminal` };
-    if (sc.kind === 'working') return { why: `${pane.where()}: it is working` };
-    if (sc.kind === 'unknown') return { why: `its terminal shows an unrecognised screen; look at ${pane.where()}`, raw, logKind: 'unknown' };
-    if (sc.box !== '') {
-      const stale = this.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(this.staleFp.slice(0, 16)));
-      return { why: `${pane.where()}: ${stale ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal'}` };
-    }
-    return undefined;
+    return checkPaneIdleEmpty(this.kind, pane, {
+      interactive: opts.interactive,
+      ...(opts.began !== undefined ? { began: opts.began } : {}),
+      startBudgetMs: this.pace.startBudgetMs,
+      unknownRetries: this.pace.unknownRetries,
+      unknownRetryMs: this.pace.unknownRetryMs,
+      feedbackDismissMs: this.pace.feedbackDismissMs,
+      ...(this.staleFp !== undefined ? { staleFp: this.staleFp } : {}),
+      closed: () => this.closed,
+    });
   }
 
   private async blockedWhy(pane: InputPane): Promise<string | undefined> {

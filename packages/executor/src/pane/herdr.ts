@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { cleanMuxLabel, type HerdrStatus } from '../observe/herdr.js';
+import { cleanMuxLabel, sessionOf, type HerdrAgentSession, type HerdrStatus } from '../observe/herdr.js';
 
 /*
  * The machine's herdr, for agents agents-io starts in a tab (docs/design/session-placement §5.2,
@@ -379,15 +379,23 @@ export class PaneHerdr {
     return (await this.run(server, ['pane', 'send-keys', pane, ...keys], this.sendMs)).ok;
   }
 
-  /** herdr's state of the agent it detected in `pane` (`agent list`), when it detected one. */
-  async agentStatus(server: PaneServer, pane: string): Promise<HerdrStatus | undefined> {
+  /** herdr's state and detected session of the agent in `pane` (`agent list`). */
+  async agentInfo(server: PaneServer, pane: string): Promise<{ status?: HerdrStatus; session?: HerdrAgentSession }> {
     const r = await this.run(server, ['agent', 'list'], this.readMs);
-    if (!r.ok) return undefined;
+    if (!r.ok) return {};
     const v = resultOf(r.stdout);
     const agents = Array.isArray(v?.agents) ? (v!.agents as Json[]) : [];
     const a = agents.find((x) => str(x?.pane_id) === pane);
+    if (!a) return {};
     const s = str(a?.agent_status);
-    return s === 'idle' || s === 'working' || s === 'blocked' || s === 'done' || s === 'unknown' ? s : undefined;
+    const status: HerdrStatus | undefined = s === 'idle' || s === 'working' || s === 'blocked' || s === 'done' || s === 'unknown' ? s : undefined;
+    const session = sessionOf(a?.agent_session);
+    return { ...(status ? { status } : {}), ...(session ? { session } : {}) };
+  }
+
+  /** herdr's state of the agent it detected in `pane` (`agent list`), when it detected one. */
+  async agentStatus(server: PaneServer, pane: string): Promise<HerdrStatus | undefined> {
+    return (await this.agentInfo(server, pane)).status;
   }
 }
 

@@ -2746,6 +2746,50 @@
                         "sessionKind": {
                           "const": "subagent",
                           "type": "string"
+                        },
+                        "paneCaps": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "modelSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "effortSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "efforts": {
+                              "type": "array",
+                              "items": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "compact": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "plan": {
+                              "type": "boolean"
+                            }
+                          }
                         }
                       }
                     }
@@ -3171,6 +3215,10 @@
                         },
                         {
                           "const": "exited",
+                          "type": "string"
+                        },
+                        {
+                          "const": "idle",
                           "type": "string"
                         }
                       ]
@@ -5398,6 +5446,41 @@
               "type": "string"
             }
           }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "reqId",
+        "ref",
+        "offset",
+        "length"
+      ],
+      "properties": {
+        "t": {
+          "const": "blob.chunk.get",
+          "type": "string"
+        },
+        "reqId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "ref": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "length": {
+          "minimum": 1,
+          "maximum": 262144,
+          "type": "integer"
         }
       }
     },
