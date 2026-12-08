@@ -22,7 +22,7 @@
     },
     "packages/executor": {
       "role": "program",
-      "may": ["packages/protocol", "packages/keeper", "harness/jsonl-bridge", "harness/claude-code", "harness/codex"]
+      "may": ["packages/protocol", "packages/keeper", "harness/jsonl-bridge", "harness/claude-code", "harness/codex", "harness/acp"]
     },
     "harness/acp": { "role": "module", "may": ["packages/protocol"] },
     "harness/claude-code": { "role": "module", "may": ["packages/protocol"] },

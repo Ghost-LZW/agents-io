@@ -162,6 +162,7 @@ export type ExecutorConfigFile = Static<typeof ExecutorConfigSchema>;
  * test/single-file.local.test.ts). A new kind is a new line here.
  */
 const KINDS: Record<string, () => Promise<HarnessModule<any>>> = {
+  acp: async () => (await import('@agents-io/harness-acp')).acpHarnessModule,
   bridge: async () => (await import('@agents-io/harness-jsonl-bridge')).bridgeHarnessModule,
   'claude-code': async () => (await import('@agents-io/harness-claude-code')).claudeCodeHarnessModule,
   codex: async () => (await import('@agents-io/harness-codex')).codexHarnessModule,
@@ -580,7 +581,7 @@ async function resolveInstance(
     },
     fail,
   };
-  const resolved = module.resolve ? module.resolve(own, ctx) : { launch: own };
+  const resolved = module.resolve ? module.resolve(entry, ctx) : { launch: own };
   // Default `hold` on for driven headless `claude-code` instances on executors when not explicitly disabled.
   if (common.use === 'claude-code' && common.mode !== 'pane' && stateDir && resolved.launch && typeof resolved.launch === 'object') {
     const launchObj = resolved.launch as {

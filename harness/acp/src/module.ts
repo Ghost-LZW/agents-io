@@ -15,7 +15,7 @@ const Instance = Type.Object({
   command: Type.String({ minLength: 1 }),
   /** Its arguments, as written: other local users can read them (`ps`), so no secrets here. */
   args: Type.Optional(Type.Array(Type.String())),
-  /** Its quirks, by name (`generic`, `claude`). Default: picked by the agent's `initialize` answer. */
+  /** Its quirks, by name (`generic`, `claude`, `agy`). Default: picked by the agent's `initialize` answer. */
   flavor: Type.Optional(Type.String({ minLength: 1 })),
   /** How the host's MCP endpoint reaches the agent: `http` or `stdio-bridge`. Default: `http` when the agent advertises it. */
   mcp: Type.Optional(Type.Union([Type.Literal('http'), Type.Literal('stdio-bridge')])),
@@ -25,7 +25,7 @@ const Instance = Type.Object({
   planMode: Type.Optional(Type.String({ minLength: 1 })),
   /** The command that compacts a session's context (default: `/compact` once the agent advertises it). */
   compact: Type.Optional(Type.String({ minLength: 1 })),
-  /** Offer form elicitation, so the agent can ask questions. Default true. */
+  /** Offer form and URL elicitation, so the agent can ask questions or open URLs. Default true. */
   elicitation: Type.Optional(Type.Boolean()),
   /** Authenticate with this method (one of the agent's `authMethods`) after `initialize`. */
   authMethod: Type.Optional(Type.String({ minLength: 1 })),

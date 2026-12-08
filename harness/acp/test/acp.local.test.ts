@@ -130,7 +130,7 @@ describe('the acp harness kind', () => {
   it('resolves an entry: a path command against the config, a bare one on PATH; profiles only select a session mode; an unknown flavor fails', () => {
     expect(acpHarnessModule.resolve!({ use: 'acp', command: './agent', args: ['--acp'], cwd: 'work', flavor: 'claude', mcp: 'stdio-bridge', planMode: 'plan' }, ctx()).launch).toEqual({ command: '/cfg/./agent', args: ['--acp'], cwd: '/cfg/work', flavor: 'claude', mcp: 'stdio-bridge', planMode: 'plan' });
     expect(acpHarnessModule.resolve!({ use: 'acp', command: 'gemini' }, ctx()).launch).toEqual({ command: 'gemini' });
-    expect(() => acpHarnessModule.resolve!({ use: 'acp', command: 'x', flavor: 'zed' }, ctx())).toThrow('harnesses.a.flavor: unknown ACP flavor "zed" (known: generic, claude)');
+    expect(() => acpHarnessModule.resolve!({ use: 'acp', command: 'x', flavor: 'zed' }, ctx())).toThrow('harnesses.a.flavor: unknown ACP flavor "zed" (known: generic, claude, agy)');
     expect(() => acpHarnessModule.resolve!({ use: 'acp', command: 'x', profiles: { bypass: { mode: 'yolo', sandbox: 'none' } } }, ctx())).toThrow('harnesses.a.profiles.bypass: an acp profile has only `mode` (the session mode its turns run in), not `sandbox`');
     expect(() => acpHarnessModule.resolve!({ use: 'acp', command: 'x', profiles: { bypass: { mode: '' } } }, ctx())).toThrow(/profiles\.bypass\.mode: a session mode id/);
   });
