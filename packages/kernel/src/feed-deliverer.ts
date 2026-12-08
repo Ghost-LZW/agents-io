@@ -77,6 +77,9 @@ interface ReceiptMeta {
   secret?: boolean;
   mirrored?: boolean;
   viaWait?: boolean;
+  folded?: boolean;
+  burstSummary?: boolean;
+  foldedCount?: number;
   readOnly?: boolean;
   isCard?: boolean;
   shortNum?: number;
@@ -112,6 +115,7 @@ export interface RuleChannelNoticeStep {
   ruleId: string;
   target: RuleChannelDestination;
   label?: string;
+  burst?: { maxPerWindow: number; windowMs: number };
 }
 
 export interface DeliverRuleRequestStepsArgs {
@@ -229,7 +233,33 @@ export interface FeedDelivererDeps {
     turnId?: string;
     isTimedStep: boolean;
   }) => void;
+  /** Default notice burst-folding policy (default: 3 notices per 5m per destination+category). */
+  noticeBurst?: { maxPerWindow: number; windowMs: number };
 }
+
+interface NoticeBurstBucket {
+  key: string;
+  category: FeedDeliveryCategory;
+  windowStartAt: number;
+  windowEndAt: number;
+  windowMs: number;
+  windowSeq: number;
+  sentInWindow: number;
+  foldedCount: number;
+  /** First folded session key (empty string when multiple distinct sessions were folded). */
+  foldedSessionKey: string | undefined;
+  /** Human-readable display labels (up to 3) included in the `"+N more"` summary text. */
+  sampleLabels: string[];
+  lastRuleId: string;
+  target: string;
+  adapter: ChannelAdapter;
+  dest: ReplyRoute;
+  canonical: string | undefined;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_FEED_BURST_MAX = 3;
+const DEFAULT_FEED_BURST_WINDOW_MS = 5 * 60_000;
 
 function truncateUtf16(raw: string, maxUnits: number): string {
   const tw = (raw as unknown as { toWellFormed?: () => string }).toWellFormed;
@@ -464,6 +494,8 @@ export class FeedDeliverer {
   private readonly closingIds = new Set<string>();
   private readonly pendingOps = new Set<Promise<void>>();
   private readonly startupBuffer: BufferedEvent[] = [];
+  private readonly noticeBurstBuckets = new Map<string, NoticeBurstBucket>();
+  private burstWindowSeq = 0;
   private channelsReady = false;
   private sendingReconciled = false;
   private started = false;
@@ -688,11 +720,84 @@ export class FeedDeliverer {
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
     this.startupBuffer.length = 0;
+    // Flush any pending folded burst summaries before stopping so graceful shutdown / handover
+    // delivers queued "+N more" summaries rather than stranding folded feed_deliveries receipts.
+    for (const [key, bucket] of [...this.noticeBurstBuckets.entries()]) {
+      if (bucket.foldedCount > 0) {
+        this.flushNoticeBurst(key);
+      } else {
+        if (bucket.timer) {
+          clearTimeout(bucket.timer);
+          bucket.timer = undefined;
+        }
+        this.noticeBurstBuckets.delete(key);
+      }
+    }
+    this.stopped = true;
+    this.noticeBurstBuckets.clear();
     if (this.pendingOps.size > 0) {
       await Promise.allSettled([...this.pendingOps]);
     }
+  }
+
+  private flushNoticeBurst(bucketKey: string): void {
+    const bucket = this.noticeBurstBuckets.get(bucketKey);
+    if (!bucket) return;
+    if (bucket.timer) {
+      clearTimeout(bucket.timer);
+      bucket.timer = undefined;
+    }
+    this.noticeBurstBuckets.delete(bucketKey);
+    if (this.stopped || bucket.foldedCount <= 0) return;
+
+    const now = this.now();
+    const n = bucket.foldedCount;
+    const noun = n === 1 ? 'notice' : 'notices';
+    const dur = formatShortDuration(bucket.windowMs);
+    const sampleSuffix = bucket.sampleLabels.length > 0 ? ` (${bucket.sampleLabels.join(', ')})` : '';
+    const summaryText = `[agents-io] +${n} more ${bucket.category} ${noun} in the last ${dur}${sampleSuffix} — see inbox / aio notify`;
+    const itemKey = `burst:${bucket.category}:${bucket.windowStartAt}:${bucket.windowSeq}`;
+    const summarySessionKey = bucket.foldedSessionKey ?? '';
+    const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const operationId = `feed:${id}`;
+    const info = this.q.insert.run(
+      id,
+      itemKey,
+      'notice',
+      bucket.category,
+      summarySessionKey,
+      null,
+      null,
+      `burst:${bucket.windowStartAt}:${bucket.windowSeq}`,
+      bucket.lastRuleId,
+      bucket.target,
+      bucket.dest.channel,
+      bucket.dest.account,
+      bucket.dest.conversationId,
+      bucket.canonical ?? null,
+      bucket.dest.threadId ?? null,
+      null,
+      'sending',
+      now,
+      null,
+      null,
+      null,
+      JSON.stringify({ burstSummary: true, foldedCount: n } satisfies ReceiptMeta),
+    ) as { changes: number };
+    if (info.changes === 0) return;
+    const rec = this.getById(id);
+    if (rec) this.emitChange(rec);
+    this.trackOp(
+      this.sendNoticeReceipt(
+        id,
+        operationId,
+        summarySessionKey,
+        bucket.adapter,
+        bucket.dest,
+        summaryText,
+      ),
+    );
   }
 
   private drainStartupBuffer(): void {
@@ -1460,6 +1565,121 @@ export class FeedDeliverer {
         continue;
       }
 
+      // Channel-agnostic notice burst folding: fold excess non-critical notices per (destination, category)
+      // window into a single "+N more" summary while every notice remains intact in the owner's inbox.
+      let activeBurstBucket: NoticeBurstBucket | undefined;
+      if (!critical && !suppressUncertainNotice) {
+        const burstMax = step.burst?.maxPerWindow ?? this.d.noticeBurst?.maxPerWindow ?? DEFAULT_FEED_BURST_MAX;
+        const burstWindowMs = step.burst?.windowMs ?? this.d.noticeBurst?.windowMs ?? DEFAULT_FEED_BURST_WINDOW_MS;
+        const rawBurstKey = `${dest.channel}\0${dest.account}\0${dest.conversationId}\0${dest.threadId ?? ''}\0${category}`;
+        const burstKey = canonical
+          ? `${dest.channel}\0${dest.account}\0${canonical}\0${dest.threadId ?? ''}\0${category}`
+          : rawBurstKey;
+        const now = this.now();
+        // Lazily prune expired non-folding buckets so ephemeral threads/conversations do not leak memory.
+        for (const [k, b] of this.noticeBurstBuckets) {
+          if (b.foldedCount === 0 && now >= b.windowEndAt) {
+            if (b.timer) clearTimeout(b.timer);
+            this.noticeBurstBuckets.delete(k);
+          }
+        }
+        let bucket = this.noticeBurstBuckets.get(burstKey);
+        // Migrate raw conversationId bucket when canonical providerConversationId is learned mid-window.
+        if (!bucket && burstKey !== rawBurstKey) {
+          const rawBucket = this.noticeBurstBuckets.get(rawBurstKey);
+          if (rawBucket) {
+            this.noticeBurstBuckets.delete(rawBurstKey);
+            rawBucket.key = burstKey;
+            rawBucket.canonical = canonical;
+            this.noticeBurstBuckets.set(burstKey, rawBucket);
+            bucket = rawBucket;
+          }
+        }
+        if (bucket && now >= bucket.windowEndAt) {
+          if (bucket.foldedCount > 0) {
+            this.flushNoticeBurst(bucket.key);
+          } else {
+            if (bucket.timer) clearTimeout(bucket.timer);
+            this.noticeBurstBuckets.delete(bucket.key);
+          }
+          bucket = undefined;
+        }
+        if (!bucket) {
+          bucket = {
+            key: burstKey,
+            category,
+            windowStartAt: now,
+            windowEndAt: now + burstWindowMs,
+            windowMs: burstWindowMs,
+            windowSeq: ++this.burstWindowSeq,
+            sentInWindow: 0,
+            foldedCount: 0,
+            foldedSessionKey: undefined,
+            sampleLabels: [],
+            lastRuleId: step.ruleId,
+            target,
+            adapter,
+            dest,
+            canonical,
+          };
+          this.noticeBurstBuckets.set(burstKey, bucket);
+        }
+        if (bucket.sentInWindow >= burstMax) {
+          const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+          const info = this.q.insert.run(
+            id,
+            itemKey,
+            'notice',
+            category,
+            sessionKey,
+            null,
+            noticeSeqValue,
+            notice.eventId,
+            step.ruleId,
+            target,
+            dest.channel,
+            dest.account,
+            dest.conversationId,
+            canonical ?? null,
+            dest.threadId ?? null,
+            null,
+            'sent',
+            ts,
+            null,
+            null,
+            null,
+            JSON.stringify({ folded: true } satisfies ReceiptMeta),
+          ) as { changes: number };
+          if (info.changes > 0) {
+            const rec = this.getById(id);
+            if (rec) this.emitChange(rec);
+            bucket.foldedCount++;
+            bucket.lastRuleId = step.ruleId;
+            bucket.target = target;
+            bucket.adapter = adapter;
+            bucket.dest = dest;
+            bucket.canonical = canonical;
+            if (bucket.foldedSessionKey === undefined) {
+              bucket.foldedSessionKey = sessionKey;
+            } else if (bucket.foldedSessionKey !== sessionKey) {
+              bucket.foldedSessionKey = '';
+            }
+            const sessLabel = this.d.agentOf(sessionKey) ?? sessionKey;
+            if (sessLabel && bucket.sampleLabels.length < 3 && !bucket.sampleLabels.includes(sessLabel)) {
+              bucket.sampleLabels.push(sessLabel);
+            }
+            if (!bucket.timer) {
+              const bRef = bucket;
+              const delay = Math.max(1, bRef.windowEndAt - now);
+              bRef.timer = setTimeout(() => this.flushNoticeBurst(bRef.key), delay);
+              bRef.timer.unref?.();
+            }
+          }
+          continue;
+        }
+        activeBurstBucket = bucket;
+      }
+
       const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const operationId = `feed:${id}`;
       const info = this.q.insert.run(
@@ -1487,6 +1707,7 @@ export class FeedDeliverer {
         JSON.stringify({} satisfies ReceiptMeta),
       ) as { changes: number };
       if (info.changes === 0) continue;
+      if (activeBurstBucket) activeBurstBucket.sentInWindow++;
 
       const rec = this.getById(id);
       if (rec) this.emitChange(rec);

@@ -1720,7 +1720,7 @@ export class Gateway {
         const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
-      isOwnerObservedSession: (sessionKey) => this.isObservedSession(sessionKey) && !this.isSharedListenSession(sessionKey),
+      isOwnerObservedSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
       configuredAccounts: (channel) => this.configuredAccounts(channel),
@@ -1758,7 +1758,8 @@ export class Gateway {
       },
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key) => this.latestBindingOfSession(key),
-      isObservedSession: (key) => this.isObservedSession(key),
+      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
         return principals.some((p) => owners.has(p));
@@ -1781,8 +1782,9 @@ export class Gateway {
       hub: this.hub,
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
-      isOwnerObservedSession: (key) => this.isObservedSession(key) && !this.isSharedListenSession(key),
-      isObservedSession: (key) => this.isObservedSession(key),
+      isOwnerObservedSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
+      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
       isChannelReachable: (target) => {
@@ -9530,6 +9532,7 @@ ${a.summary}` }],
       ...(noticeCode !== undefined ? { noticeCode } : {}),
       text,
       ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(notice.wait !== null ? { fromWait: true } : {}),
     });
   }
 

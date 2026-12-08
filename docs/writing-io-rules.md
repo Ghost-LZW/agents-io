@@ -14,7 +14,7 @@ Each rule in `rules[]` has:
 - **`on`**: one or more event kinds:
   - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
   - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
-- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
 - **`steps`**: ordered list of 1–16 timed steps:
   - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
   - `target`:
@@ -25,6 +25,7 @@ Each rule in `rules[]` has:
     - `{ "kind": "expire" }` — expire an unanswered request and park its turn cleanly (never synthesizes `deny`).
   - `standing`: `"observe"` or `"answer"` (required on `agent` targets; defaults to `"answer"` for requests and `"observe"` for notices on `inbox` / `channel`; omitted on `default_answer` / `expire`).
   - `timeout`: time limit for `agent` + `standing: "answer"` steps (`"5s"` to `"15m"`, default `"2m"`). Timeout always passes the request on to the next step — it never answers.
+  - `burst` *(optional, `channel` steps only)*: `{ "maxPerWindow?": 3, "window?": "5m" }` (`maxPerWindow` in `1..100`, `window` in `1s..24h`). Controls channel-agnostic notice burst folding for excess non-critical notices per `(destination, category)` window into one `"+N more"` summary message while keeping every individual notice in the owner's inbox.
 
 ---
 
@@ -48,12 +49,17 @@ This setup keeps every request quiet in the owner's inbox at `0s`, pushes to `ch
     },
     {
       "id": "owner-notices",
-      "label": "Failed turns, letters, and long finished turns",
+      "label": "Hosted failed turns, letters, and long finished turns",
       "on": ["failed", "letter", "finished"],
-      "when": { "minDurationMs": 300000 },
+      "when": { "origin": ["hosted"], "minDurationMs": 300000 },
       "steps": [
         { "after": "0s", "target": { "kind": "inbox" }, "standing": "observe" },
-        { "after": "0s", "target": { "kind": "channel", "channel": "chat-channel" }, "standing": "observe" }
+        {
+          "after": "0s",
+          "target": { "kind": "channel", "channel": "chat-channel" },
+          "standing": "observe",
+          "burst": { "maxPerWindow": 3, "window": "5m" }
+        }
       ]
     }
   ]
@@ -110,6 +116,8 @@ aio rules list [--all] [--json]
 # Dry-run an event without mutating state or sending anything
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk low --json
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk high --json
+aio rules test --event failed --origin observed --json
+aio rules test --event failed --origin hosted --watched --json
 
 # Add a runtime rule from a JSON file or flags
 aio rules add --file ./rule.json --json
@@ -144,4 +152,7 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 - **No self-answering and no cycles**: an agent can never answer its own session (`self_resolution_forbidden`, exit `77`) and causal/live delegation cycles or `maxDelegationDepth` overflows are blocked.
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
+- **Quiet by default for merely-followed (`observed`) session failures & notice burst folding**:
+  - Failures (`failed`) of merely-followed (`observed`) terminal sessions route to the owner's inbox by default and suppress channel pushes (even under wildcard or legacy `feed.routes` rules) unless a rule explicitly opts in with `"when": { "origin": ["observed"] }`. Use `when.origin` (`["hosted"]` / `["observed"]`) and `when.watched` (`true` / `false`) to scope rules to hosted sessions, observed sessions, or actively watched sessions.
+  - Non-critical notice bursts sent to any channel are automatically folded per `(destination, category)` window (default `3` individual messages per `5m`, configurable per channel step via `burst: { maxPerWindow, window }`). Excess notices remain durable in the owner's inbox and emit one `"+N more"` summary message when the window closes; critical recovery notices and requests are never folded.
 - **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.

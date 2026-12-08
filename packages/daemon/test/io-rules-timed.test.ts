@@ -1209,4 +1209,253 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     await c.command({ type: 'resolve', sessionKey: 's:buf-now', requestId: 'req-buf-now', decision: { kind: 'deny' } });
     c.close();
   });
+
+  it('defaults merely-followed (observed) session failures to owner inbox only, honors when.origin opt-in and when.watched (including completing waits), and folds notice bursts generically #IR-1 #IR-2 #FD-1', async () => {
+    const chatChannel = new FakeChannel('chat-channel', DM_TEXT_CAPS);
+    const script: FakeTurnScript = async (t) => {
+      t.emit({ t: 'error', code: 'boom', message: 'simulated failure', retryable: false });
+      throw new Error('simulated failure');
+    };
+
+    const w = await daemon({
+      script,
+      harnessRegistry: coreRegistries().harnessRegistry,
+      moreChannels: [chatChannel],
+      raw: {
+        policy: { owners: ['chat-channel:alice', 'local:me'] },
+        agents: { 'worker-agent': { harness: EMBEDDED_HARNESS } },
+        defaultAgent: 'worker-agent',
+        rules: [
+          {
+            id: 'owner-failures',
+            label: 'chat-channel',
+            on: ['failed'],
+            steps: [
+              { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
+              {
+                after: '0s',
+                target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-owner' },
+                standing: 'observe',
+                burst: { maxPerWindow: 2, window: '1s' },
+              },
+            ],
+          },
+          {
+            id: 'watched-failures',
+            label: 'chat-channel',
+            on: ['failed'],
+            when: { origin: ['hosted'], watched: true },
+            steps: [
+              { after: '0s', target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-watched' }, standing: 'observe' },
+            ],
+          },
+        ],
+      },
+    });
+
+    const c = await w.client();
+
+    // 1. Dry-run `rules.test` reflects observed-failure inbox default and `when.origin`/`when.watched`
+    const dryObs = await c.rulesTest({ event: 'failed', sessionKey: 'observe:term-1' });
+    expect(dryObs.plan.inbox).toBe(true);
+    expect(dryObs.plan.channelSteps).toEqual([]);
+    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_inbox_only')).toBe(true);
+
+    // SQLite round-trip of `when.origin`, `when.watched`, and `step.burst` via `rules.add` -> `rules.list`
+    await c.rulesAdd({
+      id: 'roundtrip-e',
+      on: ['letter'],
+      when: { origin: ['hosted'], watched: true },
+      steps: [
+        {
+          after: '0s',
+          target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-rt' },
+          standing: 'observe',
+          burst: { maxPerWindow: 4, window: '30s' },
+        },
+      ],
+    });
+    const rtRule = (await c.rulesList()).rules.find((r) => r.id === 'roundtrip-e');
+    expect(rtRule?.when).toEqual({ origin: ['hosted'], watched: true });
+    expect(rtRule?.steps[0]?.burst).toEqual({ maxPerWindow: 4, window: 30_000 });
+    await c.rulesRemove('roundtrip-e');
+
+    // 2. Non-`observe:` merely-followed terminal session vs pane-hosted (`origin: 'pane'`) session:
+    // Seed an observed non-`observe:` session and a pane-hosted session in the session log/index.
+    w.gw.hub.append('term-adopted:1', {
+      ts: Date.now(),
+      body: {
+        t: 'session.bound',
+        harness: 'adopted-term',
+        nativeId: 'nat-obs-1',
+        observe: { origin: 'session', answers: 'screen' },
+      },
+    });
+    w.gw.hub.append('pane-hosted:1', {
+      ts: Date.now(),
+      body: {
+        t: 'session.bound',
+        harness: EMBEDDED_HARNESS,
+        nativeId: 'nat-pane-1',
+        observe: { origin: 'pane', answers: 'screen' },
+      },
+    });
+    // Merely-followed sessions (`observe:term-1` AND non-`observe:` `term-adopted:1`) stay inbox-only!
+    w.gw.waits.addOwnerNotice(
+      'obs-fail-1',
+      { code: 'turn.failed', text: 'Observed terminal turn failed' },
+      'observe:term-1',
+    );
+    w.gw.waits.addOwnerNotice(
+      'obs-fail-adopted',
+      { code: 'turn.failed', text: 'Adopted observed terminal failed' },
+      'term-adopted:1',
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(chatChannel.sent).toHaveLength(0);
+    const inbox1 = await c.noticesRead({ includeRead: true });
+    expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-1')).toBe(true);
+    expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-adopted')).toBe(true);
+
+    // Pane-hosted session (`observe.origin === 'pane'`) is treated as `hosted` and DOES push!
+    const dryPane = await c.rulesTest({ event: 'failed', sessionKey: 'pane-hosted:1' });
+    expect(dryPane.plan.channelSteps).toHaveLength(1);
+    expect(dryPane.plan.skipped.some((s) => s.code === 'observed_failure_inbox_only')).toBe(false);
+
+    // 3. Explicit opt-in rule with `when.origin: ['observed']` pushes observed failures to channel
+    await c.rulesAdd({
+      id: 'opt-in-observed-fail',
+      on: ['failed'],
+      when: { origin: ['observed'] },
+      steps: [
+        {
+          after: '0s',
+          target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-obs-optin' },
+          standing: 'observe',
+        },
+      ],
+    });
+    w.gw.waits.addOwnerNotice(
+      'obs-fail-2',
+      { code: 'turn.failed', text: 'Observed terminal turn failed after opt-in' },
+      'observe:term-1',
+    );
+    await until(() => chatChannel.sent.some((m) => m.route.conversationId === 'dm-obs-optin'), 3000);
+    expect(chatChannel.sent.filter((m) => m.route.conversationId === 'dm-owner')).toHaveLength(0);
+    await c.rulesRemove('opt-in-observed-fail');
+
+    // 4. Live one-shot wait (`until: 'turn'`): when the watched turn fails, `WaitRegistry.deliver()`
+    // transitions the wait to `'done'` BEFORE calling `onOwnerNotice`, yet `when: { watched: true }`
+    // MUST still match and push to `dm-watched`!
+    await c.waitAdd({
+      child: { sessionKey: 's:watched-turn' },
+      until: 'turn',
+      waiter: { person: 'local:me', route: 'none' },
+    });
+    await c.command({
+      type: 'input',
+      sessionKey: 's:watched-turn',
+      input: { content: [{ type: 'text', text: 'trigger watched failure' }] },
+      mode: 'queue',
+    });
+    await until(() => chatChannel.sent.some((m) => m.route.conversationId === 'dm-watched'), 4000);
+
+    // 5. Generic channel-agnostic notice burst folding on a real indexed session (with agent name):
+    // Emit 6 hosted `failed` notices on `s:watched-turn` (which has agent `worker-agent` in the index)
+    // inside a fresh window on a dedicated destination so counts are isolated:
+    await c.rulesAdd({
+      id: 'burst-isolated',
+      on: ['notice'],
+      steps: [
+        {
+          after: '0s',
+          target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-burst' },
+          standing: 'observe',
+          burst: { maxPerWindow: 2, window: '1s' },
+        },
+      ],
+    });
+    for (let i = 1; i <= 6; i++) {
+      w.gw.waits.addOwnerNotice(
+        `burst-note-${i}`,
+        { code: 'custom.note', text: `Hosted notice #${i}` },
+        's:watched-turn',
+      );
+    }
+    await until(() => chatChannel.sent.filter((m) => m.route.conversationId === 'dm-burst').length === 2, 3000);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(chatChannel.sent.filter((m) => m.route.conversationId === 'dm-burst')).toHaveLength(2);
+
+    // Wait for burst window (1s) to flush the single "+4 more" summary
+    await until(
+      () =>
+        chatChannel.sent.some(
+          (m) => m.route.conversationId === 'dm-burst' && m.msg.text.includes('+4 more notice notices'),
+        ),
+      3500,
+    );
+    const dmBurstMsgs = chatChannel.sent.filter((m) => m.route.conversationId === 'dm-burst');
+    expect(dmBurstMsgs).toHaveLength(3);
+    expect(dmBurstMsgs[2]!.msg.text).toContain('see inbox / aio notify');
+    expect(dmBurstMsgs[2]!.msg.text).toContain('(worker-agent)');
+
+    // Inspect SQLite `feed_deliveries` rows: folded notices have `meta.folded = true`,
+    // summary has `meta.burstSummary = true, foldedCount = 4`, and `session_key` is the REAL
+    // sessionKey `'s:watched-turn'` (NOT display label `'worker-agent'`)!
+    const rows = w.gw.records.db
+      .prepare(`SELECT session_key, status, meta_json FROM feed_deliveries WHERE conversation_id = 'dm-burst' ORDER BY sent_at ASC`)
+      .all() as Array<{ session_key: string; status: string; meta_json: string }>;
+    expect(rows).toHaveLength(7); // 2 sent + 4 folded + 1 summary
+    const foldedRows = rows.filter((r) => (JSON.parse(r.meta_json) as { folded?: boolean }).folded === true);
+    expect(foldedRows).toHaveLength(4);
+    expect(foldedRows.every((r) => r.status === 'sent' && r.session_key === 's:watched-turn')).toBe(true);
+    const summaryRow = rows.find((r) => (JSON.parse(r.meta_json) as { burstSummary?: boolean }).burstSummary === true);
+    expect(summaryRow).toBeDefined();
+    expect(summaryRow!.session_key).toBe('s:watched-turn');
+    expect((JSON.parse(summaryRow!.meta_json) as { foldedCount?: number }).foldedCount).toBe(4);
+
+    // Every single one of the 6 notices is intact in the owner inbox
+    const inboxAll = await c.noticesRead({ includeRead: true });
+    for (let i = 1; i <= 6; i++) {
+      expect(inboxAll.notices.some((n) => n.eventId === `burst-note-${i}`)).toBe(true);
+    }
+
+    // 6. Critical recovery notices (`delivery_uncertain`) are NEVER folded even inside a saturated burst window,
+    // and graceful `stop()` flushes pending folded summaries before shutdown!
+    w.gw.waits.addOwnerNotice('burst-w2-1', { code: 'custom.note', text: 'W2 #1' }, 's:watched-turn');
+    w.gw.waits.addOwnerNotice('burst-w2-2', { code: 'custom.note', text: 'W2 #2' }, 's:watched-turn');
+    w.gw.waits.addOwnerNotice('burst-w2-3', { code: 'custom.note', text: 'W2 #3 (folded)' }, 's:watched-turn');
+    w.gw.waits.addOwnerNotice(
+      'crit-uncertain-1',
+      { code: 'delivery_uncertain', text: 'Critical delivery uncertain alert' },
+      's:watched-turn',
+    );
+    await until(
+      () =>
+        chatChannel.sent.some(
+          (m) => m.route.conversationId === 'dm-owner' && m.msg.text.includes('Critical delivery uncertain alert'),
+        ),
+      3000,
+    );
+    await until(
+      () =>
+        chatChannel.sent.some(
+          (m) => m.route.conversationId === 'dm-burst' && m.msg.text.includes('Critical delivery uncertain alert'),
+        ) && chatChannel.sent.filter((m) => m.route.conversationId === 'dm-burst').length === 6,
+      3000,
+    );
+    expect(
+      chatChannel.sent.some(
+        (m) => m.route.conversationId === 'dm-burst' && m.msg.text.includes('W2 #3 (folded)'),
+      ),
+    ).toBe(false);
+    // Stop immediately BEFORE the 1s window expires: `stop()` flushes the pending `+1 more` summary cleanly!
+    c.close();
+    await w.gw.stop();
+    expect(
+      chatChannel.sent.some(
+        (m) => m.route.conversationId === 'dm-burst' && m.msg.text.includes('+1 more notice notice'),
+      ),
+    ).toBe(true);
+  });
 });

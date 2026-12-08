@@ -123,7 +123,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage owner-only unified IO rules and run read-only event routing dry-runs;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
@@ -2350,7 +2350,11 @@ function formatRuleStepBrief(step: IoRuleStep): string {
   const tgt = formatRuleTargetBrief(step.target);
   const st = step.standing ? `(${step.standing})` : '';
   const to = step.timeout !== undefined ? `[timeout:${formatRuleDuration(parseRuleDuration(step.timeout) ?? 0)}]` : '';
-  return `${when}->${tgt}${st}${to}`;
+  const br =
+    step.burst !== undefined
+      ? `[burst:${step.burst.maxPerWindow ?? 3}/${formatRuleDuration(parseRuleDuration(step.burst.window ?? 300_000) ?? 300_000)}]`
+      : '';
+  return `${when}->${tgt}${st}${to}${br}`;
 }
 
 function formatRuleLines(r: RulesListResult): string[] {
@@ -2361,6 +2365,8 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.sessions?.length) whenParts.push(`sessions=${rule.when.sessions.join(',')}`);
     if (rule.when?.agents?.length) whenParts.push(`agents=${rule.when.agents.join(',')}`);
     if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
+    if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
+    if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
     if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
     if (rule.when?.minRisk) whenParts.push(`minRisk=${rule.when.minRisk}`);
     if (rule.when?.maxRisk) whenParts.push(`maxRisk=${rule.when.maxRisk}`);
@@ -2393,7 +2399,8 @@ function formatRulesTestLines(r: RulesTestResult): string[] {
       const when = formatRuleDuration(s.afterMs);
       const tgt = formatRuleTargetBrief(s.target);
       const st = s.standing ? ` (${s.standing})` : '';
-      lines.push(`  - ${when} ${tgt}${st} [${s.ruleId}#${s.stepIndex}]`);
+      const br = s.burst !== undefined ? ` [burst:${s.burst.maxPerWindow}/${formatRuleDuration(s.burst.windowMs)}]` : '';
+      lines.push(`  - ${when} ${tgt}${st}${br} [${s.ruleId}#${s.stepIndex}]`);
     }
   }
   if (r.plan.skipped.length > 0) {
@@ -2454,6 +2461,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         'expires-at': { type: 'string' },
         // `test` options
         event: { type: 'string' },
+        origin: { type: 'string', multiple: true },
+        watched: { type: 'boolean' },
+        unwatched: { type: 'boolean' },
         'req-kind': { type: 'string' },
         risk: { type: 'string' },
         'duration-ms': { type: 'string' },
@@ -2475,9 +2485,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     'usage:\n' +
     '  aio rules [list] [--all] [--json]\n' +
     '  aio rules add --file <json|-> [--json]\n' +
-    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
+    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -2622,6 +2632,22 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         if (agents.length > 0) when.agents = agents;
         const bindings = nonEmptyList(values.binding, '--binding');
         if (bindings.length > 0) when.bindings = bindings;
+        const originsRaw = splitMulti(values.origin, '--origin');
+        if (originsRaw.length > 0) {
+          const origins: Array<'hosted' | 'observed'> = [];
+          for (const o of originsRaw) {
+            if (o !== 'hosted' && o !== 'observed') {
+              throw new ConfigError(`aio rules add: invalid --origin ${JSON.stringify(o)} (must be "hosted" or "observed")`);
+            }
+            if (!origins.includes(o)) origins.push(o);
+          }
+          when.origin = origins;
+        }
+        if (values.watched === true && values.unwatched === true) {
+          throw new ConfigError('aio rules add: specify either --watched or --unwatched, not both');
+        }
+        if (values.watched === true) when.watched = true;
+        else if (values.unwatched === true) when.watched = false;
         const kindsRaw = splitMulti(values.kinds, '--kinds');
         if (kindsRaw.length > 0) {
           const kinds: RequestKind[] = [];
@@ -2783,6 +2809,17 @@ async function runRulesCommand(argv: string[]): Promise<number> {
       if (values.defaults === true && values['no-defaults'] === true) {
         throw new ConfigError('aio rules test: specify either --defaults or --no-defaults, not both');
       }
+      if (values.watched === true && values.unwatched === true) {
+        throw new ConfigError('aio rules test: specify either --watched or --unwatched, not both');
+      }
+      const originRaw = singleFlag(values.origin, '--origin');
+      let origin: 'hosted' | 'observed' | undefined;
+      if (originRaw !== undefined) {
+        if (originRaw !== 'hosted' && originRaw !== 'observed') {
+          throw new ConfigError('aio rules test: --origin must be "hosted" or "observed"');
+        }
+        origin = originRaw;
+      }
       action = {
         kind: 'test',
         sample: {
@@ -2790,6 +2827,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(sessionKey !== undefined ? { sessionKey } : {}),
           ...(agent !== undefined ? { agent } : {}),
           ...(bindingId !== undefined ? { bindingId } : {}),
+          ...(origin !== undefined ? { origin } : {}),
+          ...(values.watched === true ? { watched: true } : {}),
+          ...(values.unwatched === true ? { watched: false } : {}),
           ...(requestKind !== undefined ? { requestKind } : {}),
           ...(riskLevel !== undefined ? { riskLevel } : {}),
           ...(values.secret === true ? { hasSecretQuestion: true } : {}),

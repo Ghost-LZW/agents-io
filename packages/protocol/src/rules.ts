@@ -80,6 +80,29 @@ export const IoEventKind = Type.Union([
 ]);
 export type IoEventKind = Static<typeof IoEventKind>;
 
+/**
+ * General session origin for IO rule scoping:
+ * - `'hosted'`: sessions started/owned by the host (local/remote headless or hosted panes `origin: 'pane'`).
+ * - `'observed'`: hand-opened sessions merely followed by an executor (`observe:*`).
+ */
+export const IoSessionOrigin = Type.Union([
+  Type.Literal('hosted'),
+  Type.Literal('observed'),
+]);
+export type IoSessionOrigin = Static<typeof IoSessionOrigin>;
+
+/** Optional per-step notice burst folding bounds on channel targets. */
+export const IoRuleBurst = Type.Object(
+  {
+    /** Maximum individual notices sent before folding into a "+N more" summary (default 3, bounds 1..100). */
+    maxPerWindow: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+    /** Burst window duration (default "5m", bounds 1s..24h). */
+    window: Type.Optional(RuleDuration),
+  },
+  { additionalProperties: false },
+);
+export type IoRuleBurst = Static<typeof IoRuleBurst>;
+
 export const IoRuleCondition = Type.Object(
   {
     /** Exact session keys or `prefix*` wildcards (e.g. `"worker-agent:*"`). */
@@ -88,6 +111,10 @@ export const IoRuleCondition = Type.Object(
     agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
     /** Binding IDs matched via `router.explain(firstInputId)` (supports static and host bindings). */
     bindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    /** Session origin filter (`'hosted'` started by host vs `'observed'` merely followed). */
+    origin: Type.Optional(Type.Array(IoSessionOrigin, { minItems: 1 })),
+    /** Whether the session has an active wait/watch (`true`) or is unwatched (`false`). */
+    watched: Type.Optional(Type.Boolean()),
     /** Specific request kinds (only meaningful when `on` includes request/approval/question). */
     kinds: Type.Optional(Type.Array(RequestKind, { minItems: 1 })),
     /** Inclusive risk bounds evaluated against `classifyRequestRisk(req)` (`RQ-6`). */
@@ -154,6 +181,8 @@ export const IoRuleStep = Type.Object(
      * Expiry always passes on to subsequent steps — NEVER answers.
      */
     timeout: Type.Optional(RuleDuration),
+    /** Optional notice burst-folding policy (`target.kind === 'channel'` only). */
+    burst: Type.Optional(IoRuleBurst),
   },
   { additionalProperties: false },
 );
@@ -209,6 +238,8 @@ export const IoRuleTestSample = Type.Object(
     sessionKey: Type.Optional(Type.String({ minLength: 1 })),
     agent: Type.Optional(Type.String({ minLength: 1 })),
     bindingId: Type.Optional(Type.String({ minLength: 1 })),
+    origin: Type.Optional(IoSessionOrigin),
+    watched: Type.Optional(Type.Boolean()),
     requestKind: Type.Optional(RequestKind),
     riskLevel: Type.Optional(RequestRiskLevel),
     hasSecretQuestion: Type.Optional(Type.Boolean()),
@@ -283,6 +314,13 @@ export const IoRulePlannedStep = Type.Object(
     legacyReminderIndex: Type.Optional(Type.Integer({ minimum: 1 })),
     /** For legacy `feed.routes` with `push: 'on_reminder'`, timed steps preserve `stage: 'reminder'`. */
     legacyForceReminderStage: Type.Optional(Type.Boolean()),
+    /** Normalized notice burst-folding policy for channel targets. */
+    burst: Type.Optional(
+      Type.Object({
+        maxPerWindow: Type.Integer({ minimum: 1, maximum: 100 }),
+        windowMs: Type.Integer({ minimum: 1_000 }),
+      }),
+    ),
   },
   { additionalProperties: true },
 );

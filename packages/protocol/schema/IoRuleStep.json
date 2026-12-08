@@ -133,6 +133,29 @@
           "type": "string"
         }
       ]
+    },
+    "burst": {
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "maxPerWindow": {
+          "minimum": 1,
+          "maximum": 100,
+          "type": "integer"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+(ms|s|m|h|d)$",
+              "type": "string"
+            }
+          ]
+        }
+      }
     }
   }
 }
