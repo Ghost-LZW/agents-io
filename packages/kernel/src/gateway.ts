@@ -1309,7 +1309,7 @@ export class Gateway {
               const checked = compatValidateHostAgentResolver(
                 this.ioRules,
                 {
-                  isObservedSession: (key) => this.isObservedSession(key),
+                  isObservedSession: (key) => this.hasObservedTerminal(key),
                   agentOfSession: (key) => this.agentOfSession(key),
                   bindingOfSession: (key, c) => this.bindingOfSessionForRules(key, c),
                   hasPendingAgentPath: (delegateKey, askingKey) =>
@@ -1791,8 +1791,8 @@ export class Gateway {
         const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
-      isOwnerObservedSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
-      isOwnerScreenSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
+      isOwnerObservedSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
+      isOwnerScreenSession: (sessionKey) => (this.hasObservedTerminal(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
       configuredAccounts: (channel) => this.configuredAccounts(channel),
@@ -1830,7 +1830,7 @@ export class Gateway {
       },
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key) => this.latestBindingOfSession(key),
-      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
@@ -1857,9 +1857,9 @@ export class Gateway {
       hub: this.hub,
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
-      isOwnerObservedSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
-      isOwnerScreenSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
-      isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
+      isOwnerObservedSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
+      isOwnerScreenSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
+      isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
       isSessionOwnerEligible: (key) => {
@@ -10325,7 +10325,7 @@ ${a.summary}` }],
       if (key.startsWith('run:')) {
         return { code: 'delegate_ineligible', reason: 'task run sessions ("run:*") cannot be granted answer standing' };
       }
-      if (this.isObservedSession(key)) {
+      if (this.hasObservedTerminal(key)) {
         return { code: 'delegate_ineligible', reason: `observed terminal session ${key} cannot be granted answer standing` };
       }
       if (this.isSharedListenSession(key)) {
@@ -12001,8 +12001,8 @@ ${a.summary}` }],
     if (this.isSharedListenSession(target) || this.moduleSessionIsolated.get(target) === true) {
       return failAnswer('delegate_ineligible');
     }
-    if (this.isObservedSession(target)) {
-      // Observed hand-opened terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
+    if (this.hasObservedTerminal(target)) {
+      // Observed / hand-resumed terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
       // stays pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
       return meta.standing === 'answer' ? failAnswer('delegate_ineligible') : 'deferred';
     }
@@ -13615,6 +13615,17 @@ ${a.summary}` }],
     if (row?.observe === undefined || row.observe.origin === 'pane') return false;
     if (this.isHostDrivenSession(sessionKey, row)) return false;
     return true;
+  }
+
+  /**
+   * Whether `sessionKey` is currently backed by a hand-opened or hand-resumed terminal (either a
+   * pure observed session or a host-driven session temporarily following an unowned terminal
+   * without `origin: 'pane'`). Used by RQ-6/RQ-8 delegation safety gates so neither pure observed
+   * sessions nor hand-resumed terminals can act as autonomous `standing: 'answer'` delegates or
+   * have their observed screen prompts delegated away from the owner.
+   */
+  private hasObservedTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    return this.isObservedSession(sessionKey, row) || (row?.observe !== undefined && row.observe.origin !== 'pane');
   }
 
   /**
