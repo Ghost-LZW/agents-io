@@ -53,6 +53,8 @@ import { agentSessionOf, type KernelWaits } from './waits.js';
 export interface TargetInfo {
   /** True when the session is an observed/adopted terminal pane (requires echo consent for pane typing). */
   observed: boolean;
+  /** True when agents-io projects turns for this target (hosted session, or adopted observed session with open lane). */
+  projected?: boolean;
   pane?: ObservePane;
   machine?: string;
   harnessKind?: string;
@@ -173,6 +175,8 @@ function madeBy(o: Origin): string {
 
 export class KernelListen {
   readonly manager: ListenManager;
+  /** Backing waits created for listener-only `session.ask` calls, keyed by asking session. */
+  private readonly listenerAskWaits = new Map<string, Set<string>>();
 
   constructor(private readonly d: KernelListenDeps) {
     this.manager = new ListenManager({
@@ -370,10 +374,11 @@ export class KernelListen {
     const from = self ?? f.from ?? madeBy(origin);
     const listenerSession = self ?? f.from;
     const hasFromListener = listenerSession !== undefined && this.manager.activeListeners(listenerSession, 'answer').length > 0;
-    if (!f.waiter && !hasFromListener) {
+    const effectiveWaiter: Waiter | undefined = f.waiter ?? (listenerSession !== undefined && hasFromListener ? { session: listenerSession } : undefined);
+    if (!effectiveWaiter) {
       return fail(
         'no_waiter',
-        'session.ask requires a waiter (pass `waiter`, or attach an active listener for `answer` on the asking session); use session.tell for a fire-and-forget notice',
+        'session.ask requires a waiter (pass `waiter`, or attach an active listener for `session,answer` on the asking session); use session.tell for a fire-and-forget notice',
       );
     }
 
@@ -384,6 +389,13 @@ export class KernelListen {
     }
     if (this.d.isSharedSession(f.target)) {
       return fail('shared_session', `${f.target} is a shared conversation; agent requests are refused (RF-16)`);
+    }
+    const info = this.d.targetInfo(f.target);
+    if (info && (info.projected ?? !info.observed) === false) {
+      return fail(
+        'not_answerable',
+        `session ${f.target} does not project turns; use aio tell; it can answer with aio tell <you>`,
+      );
     }
 
     // Dedup check BEFORE registering a backing wait so clientId retries never leak extra waits.
@@ -402,21 +414,18 @@ export class KernelListen {
       return ok(res);
     }
 
-    let waitId: string | undefined;
-    if (f.waiter) {
-      const wr = await this.d.waits.add(
-        origin,
-        {
-          child: { sessionKey: f.target },
-          waiter: f.waiter,
-          events: ['needs_you', 'turn', 'finished'],
-          until: 'turn',
-        },
-        { internal: true },
-      );
-      if (!wr.ok) return wr;
-      waitId = (wr.value as Wait).id;
-    }
+    const wr = await this.d.waits.add(
+      origin,
+      {
+        child: { sessionKey: f.target },
+        waiter: effectiveWaiter,
+        events: ['needs_you', 'turn', 'finished'],
+        until: 'turn',
+      },
+      { internal: true },
+    );
+    if (!wr.ok) return wr;
+    const waitId = (wr.value as Wait).id;
 
     const enq = this.manager.enqueue({
       target: f.target,
@@ -430,19 +439,27 @@ export class KernelListen {
       ...(f.hop !== undefined ? { hop: f.hop } : {}),
     });
     if (!enq.ok) {
-      if (waitId) this.d.waits.drop(waitId);
+      this.d.waits.drop(waitId);
       return fail(enq.code, enq.message);
     }
 
-    const effectiveWaiter: Waiter | undefined = f.waiter ?? (listenerSession !== undefined && hasFromListener ? { session: listenerSession } : undefined);
+    if (!f.waiter && listenerSession !== undefined && hasFromListener) {
+      let set = this.listenerAskWaits.get(listenerSession);
+      if (!set) {
+        set = new Set();
+        this.listenerAskWaits.set(listenerSession, set);
+      }
+      set.add(waitId);
+    }
+
     this.d.onAskDispatched?.({
       requestId,
       ...(listenerSession !== undefined ? { bySession: listenerSession } : {}),
       ...(origin.principal?.id !== undefined ? { byPrincipal: origin.principal.id } : isHost(origin) ? { byPrincipal: origin.via } : {}),
       target: f.target,
       line: f.line,
-      ...(waitId !== undefined ? { waitId } : {}),
-      ...(effectiveWaiter !== undefined ? { waiter: effectiveWaiter } : {}),
+      waitId,
+      waiter: effectiveWaiter,
     });
 
     const status = await this.observeDelivery(f.target, enq.item.id, 'ask');
@@ -451,7 +468,7 @@ export class KernelListen {
       requestId,
       itemId: enq.item.id,
       ...(status.listenerId ? { listenerId: status.listenerId } : {}),
-      ...(waitId ? { waitId } : {}),
+      waitId,
       ...(status.channel ? { channel: status.channel } : {}),
       ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
       ...(status.reason ? { reason: status.reason } : {}),
@@ -614,15 +631,27 @@ export class KernelListen {
   // ---- Echo-proved pane typing consent (OV-4, RF-17) ----------------------
 
   async consent(origin: Origin, f: ListenConsentRequest): Promise<Outcome> {
-    const authErr = await this.checkAccess(origin, f.target);
-    if (authErr) return authErr;
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (f.target !== self) {
+        return fail('forbidden', `session ${self} may only operate ${self}, not ${f.target}`);
+      }
+    } else if (!isHost(origin) && !isOwner(origin)) {
+      return fail('forbidden', `${origin.principal?.id ?? 'this connection'} may not manage pane typing consent for ${f.target}`);
+    }
 
     switch (f.op) {
       case 'status':
         return ok(this.manager.getConsent(f.target));
       case 'request': {
         const info = this.d.targetInfo(f.target);
-        return ok(this.manager.requestConsent(f.target, info?.pane));
+        if (!info?.pane) {
+          return fail(
+            'pane_required',
+            `pane typing consent on ${f.target} requires adopting the session with a known pane first (pull listening with \`aio listen add --for tell,ask\` works without adoption)`,
+          );
+        }
+        return ok(this.manager.requestConsent(f.target, info.pane));
       }
       case 'verify': {
         if (!f.code) return fail('bad_request', 'consent verification requires `code`');
@@ -953,6 +982,11 @@ export class KernelListen {
   private handleListenerEnded(listener: Listener): void {
     if (listener.waitIds?.length) this.stopWaitIds(listener.waitIds);
     if (listener.kinds.includes('answer') && this.manager.activeListeners(listener.target, 'answer').length === 0) {
+      const askWaits = this.listenerAskWaits.get(listener.target);
+      if (askWaits) {
+        this.listenerAskWaits.delete(listener.target);
+        this.dropWaitIds([...askWaits]);
+      }
       this.d.onAnswerListenerGone?.(listener.target);
     }
   }
@@ -981,6 +1015,13 @@ export class KernelListen {
   private onSessionWait(w: Wait, d: WaitDelivery): void {
     if (!('session' in w.waiter)) return;
     const target = w.waiter.session;
+    if (d.final) {
+      const set = this.listenerAskWaits.get(target);
+      if (set) {
+        set.delete(w.id);
+        if (set.size === 0) this.listenerAskWaits.delete(target);
+      }
+    }
     const event =
       d.event === 'needs_you'
         ? 'needs_you'

@@ -598,6 +598,7 @@ export class FrameConn implements Peer {
           machine: LOCAL_MACHINE,
           scope: 'owner',
           isolated: false,
+          via: 'local',
         },
       });
     }

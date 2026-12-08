@@ -1808,6 +1808,8 @@ export const CallerWhoamiAnswer = Type.Object({
   machine: Type.String(),
   scope: Type.Union([Type.Literal('session'), Type.Literal('owner')]),
   isolated: Type.Boolean(),
+  via: Type.Optional(Type.Union([Type.Literal('token'), Type.Literal('process'), Type.Literal('local')])),
+  harness: Type.Optional(Type.String({ minLength: 1 })),
 });
 export type CallerWhoamiAnswer = Static<typeof CallerWhoamiAnswer>;
 

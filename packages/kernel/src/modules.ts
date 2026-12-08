@@ -52,6 +52,7 @@ import type {
   InputRecord,
   InputSource,
   AdminContribution,
+  KernelAgentRpcRequest,
   KernelContext,
   KernelDatabase,
   KernelHold,
@@ -1337,7 +1338,7 @@ export interface KernelBackend {
   hostHeldBy(hook: 'outbound' | 'external'): string | undefined;
   hostExternal(args: ExternalCalloutArgs): Promise<ExternalCalloutAnswer>;
   isHostToken(token: string): boolean;
-  agentRpc?(req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }): ReturnType<NonNullable<KernelContext['agentRpc']>>;
+  agentRpc?(req: KernelAgentRpcRequest): ReturnType<NonNullable<KernelContext['agentRpc']>>;
   mintSessionToken?(args: { hostId: string; sessionKey: string; agent?: string; machineId: string; bid: string; esid?: string }): { token: string; tokenHash: string };
   bindSessionTokenEsid?(tokenHash: string, esid: string): void;
   hasActiveSessionToken?(sessionKey: string, bid: string): boolean;
