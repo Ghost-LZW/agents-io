@@ -1563,12 +1563,19 @@ Host config under `executors.observe.adopt` (default `"ask"` — off in the repo
 }
 ```
 
-- Evaluated on the host whenever an executor connects (`hello.observed`) or pushes an `observed`
-  frame. The executor itself still sends metadata only (OV-8).
+- Evaluated as a state-converging reconciler (`reconcileAutoAdopt`) over the host's stored observed
+  lists at start (for live machines), whenever a machine's link becomes live (`hello` / reconnect,
+  even if its list did not change), whenever a new `observed` frame arrives, and whenever predicate
+  inputs change (approval, trust/version change, un-forget). The executor itself still sends
+  metadata only (OV-8).
+- Bounded concurrency (`AUTO_ADOPT_MAX_CONCURRENT = 4` adoptions in flight at once across the host;
+  additional eligible entries queue deduplicated by `<machineId>/<nativeId>` and drain cleanly) and
+  idempotent across repeated evaluations.
 - `"mux"` adopts every bound entry with `where.mux !== "none"`; `"all"` adopts every bound entry.
 - **Forgotten sessions stay forgotten**: if the owner ran `aio observe forget <session>`, the row's
   `forgotten_at` prevents automatic re-adoption of that native id until explicitly adopted again.
-- Failures during background auto-adopt are logged once and do not disrupt discovery or other entries.
+- Failures during background auto-adopt are logged once (and recorded as `adoptError` until the
+  machine reconnects or the entry leaves/rebinds) and do not disrupt discovery or other entries.
 
 ### 15.4 Native transcript projection and per-harness capability matrix
 

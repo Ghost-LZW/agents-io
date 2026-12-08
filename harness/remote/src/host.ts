@@ -241,8 +241,8 @@ export class ExecutorHost {
   audit: (machineId: string, what: string, data: Record<string, unknown>) => void = () => {};
   /** A join waits for the owner (the `executors` feature sends the approve card). */
   joinWaiting: (j: WaitingJoin) => void = () => {};
-  /** A machine sent its `observed` list (hello or frame): used by auto-adopt policy (observe-only §15.3). */
-  onObserved: (machineName: string, list: ObservedView[]) => void = () => {};
+  /** Observed terminal lists or auto-adopt predicate inputs changed (for `reconcileAutoAdopt`, observe-only §15.3). */
+  onObserved: (machineId?: string) => void = () => {};
   /** Where invite links point (`executors.publicUrl`); set by the feature module while it listens. */
   publicUrl: string | undefined;
   /** A newer host process owns this database, or the epoch was raised too often: serve no executor (§4.4). */
@@ -273,6 +273,7 @@ export class ExecutorHost {
   private readonly watchers = new Map<string, Set<(state: 'ready' | 'away') => void>>();
   /** Per machine: when its last link went (the away period's identity); before any, this process's start. */
   private readonly awayAt = new Map<string, number>();
+  private readonly liveGen = new Map<string, number>();
   private readonly startedAt = Date.now();
   /** `stop` ran (the feature stops before the lanes detach): no machine is reported offline meanwhile. */
   stopping = false;
@@ -518,10 +519,17 @@ export class ExecutorHost {
     return this.execInfo(link.machineId)?.features?.includes(EXEC_FEATURES.agentRpc) ?? false;
   }
 
+  /** Monotonic generation incremented each time `machineId` becomes live (fences stale async auto-adopt errors). */
+  machineLiveGen(machineId: string): number {
+    return this.liveGen.get(machineId) ?? 0;
+  }
+
   /** The link finished its SYNC: commands go out; the queues waiting for the machine start again. */
   becameLive(link: LinkHandle): void {
     if (this.links.get(link.machineId) !== link || !link.live) return;
     this.awayAt.delete(link.machineId);
+    this.liveGen.set(link.machineId, (this.liveGen.get(link.machineId) ?? 0) + 1);
+    this.clearMachineAdoptErrors(link.machineId);
     this.tell(link.machineId, 'ready');
     try {
       this.onBecameLive?.(link.machineId);
@@ -1045,7 +1053,9 @@ export class ExecutorHost {
     if (opts.policy) {
       this.updatePolicy = { default: opts.policy.default, perMachine: { ...opts.policy.perMachine } };
     }
+    this.invalidateObserved();
     this.broadcastUpdateOffer();
+    this.notifyObservedChange();
   }
 
   /** Policy configured for a machine name (default `'offered'`). */
@@ -1744,22 +1754,32 @@ export class ExecutorHost {
     this.storeObserved(link.machineId, f.rev, f.list);
   }
 
+  private notifyObservedChange(machineId?: string): void {
+    try {
+      this.onObserved(machineId);
+    } catch {
+      // auto-adopt hook errors never break the executor link
+    }
+  }
+
+  /** A machine became approved: refresh cached observed views and re-evaluate auto-adopt. */
+  notifyApproved(machineId: string): void {
+    this.invalidateObserved();
+    this.notifyObservedChange(machineId);
+  }
+
   private storeObserved(machineId: string, rev: number, list: ExecObserved[]): void {
     // Defense-in-depth (EX-9): subagents are never stored as standalone observed agents.
     const filtered = list.filter((e) => !isObservedSubagent(e));
     this.db
       .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
       .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now());
-    const present = new Set(filtered.flatMap((e) => (e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
+    const present = new Set(filtered.flatMap((e) => (e.bound && e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
     for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
     this.invalidateObserved();
     const m = this.enroll.machineById(machineId);
-    if (m && m.state === 'approved') {
-      try {
-        this.onObserved(m.name, this.observedLists(m.name));
-      } catch {
-        // auto-adopt hook errors never break the executor link
-      }
+    if (m && m.state === 'approved' && this.isLive(machineId)) {
+      this.notifyObservedChange(machineId);
     }
   }
 
@@ -1856,8 +1876,19 @@ export class ExecutorHost {
 
   /** Clear any recorded auto-adopt refusal once the agent is adopted or forgotten. */
   clearAdoptError(machineId: string, nativeId: string): void {
-    this.adoptErrors.delete(`${machineId}/${nativeId}`);
-    this.invalidateObserved();
+    if (this.adoptErrors.delete(`${machineId}/${nativeId}`)) this.invalidateObserved();
+  }
+
+  /** Clear recorded auto-adopt refusals for a machine when its link reconnects. */
+  clearMachineAdoptErrors(machineId: string): void {
+    let changed = false;
+    for (const k of [...this.adoptErrors.keys()]) {
+      if (k.startsWith(`${machineId}/`)) {
+        this.adoptErrors.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) this.invalidateObserved();
   }
 
   /** Record an adoption (again: a re-follow of a forgotten or ended one starts a new life of the same session). */
@@ -1894,9 +1925,11 @@ export class ExecutorHost {
         }
       }
     }
+    const wasForgotten = row.forgotten_at !== null;
     this.db.prepare('UPDATE module_executors_observe SET ended_at = NULL, forgotten_at = NULL, adopted_by = ?, adopted_at = ? WHERE tenant = ? AND session_key = ?').run(o.by, Date.now(), TENANT, o.sessionKey);
     this.observedNative(o.sessionKey, o.nativeId);
     this.invalidateObserved();
+    if (wasForgotten) this.notifyObservedChange(o.machineId);
   }
 
   /** An active (non-forgotten) adoption row on `machineId` that already owns `nativeId`, other than `exceptSessionKey`. */

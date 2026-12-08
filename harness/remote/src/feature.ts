@@ -42,7 +42,7 @@ import {
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
-import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
+import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, clearAutoAdopt, observeAdapter, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
@@ -605,6 +605,11 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let url: string | undefined;
   let local: LocalChild | undefined;
   let localListen: { url: string } | { host: string; port: number; tls?: boolean } | undefined;
+  let observeReady = false;
+  const reconcile = (machineId?: string) => {
+    if (!host || !observeReady || kernel.stopping()) return;
+    reconcileAutoAdopt(kernel, host, cfg.observeAdopt, machineId);
+  };
   const cards = new ApproveCards(kernel, () => host);
   /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
   const act = (op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown => {
@@ -616,10 +621,15 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       const again = host.enroll.reenableLocal(name, hostname(), by);
       if (again) {
         const started = local && localListen ? local.start(host, localListen) : false;
+        host.notifyApproved(again.machineId);
         return { ...again, local: started ? 'started' : cfg.local ? 'not_started' : 'off' };
       }
     }
     const r = op === 'approve' ? host.enroll.approve(name, by) : op === 'reject' ? host.enroll.reject(name, by) : host.revoke(name, by);
+    if (op === 'approve') {
+      const approved = host.machine(name);
+      if (approved) host.notifyApproved(approved.machine_id);
+    }
     // Revoking this machine's own executor stops it now (it would only be refused); `approve local` starts it again.
     if (op === 'revoke' && name === LOCAL_MACHINE_NAME && local && cfg.local && localOptions) {
       const old = local;
@@ -653,10 +663,14 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
           : {}),
         onBecameLive: (machineId) => {
           kernel.retryDeferredListen?.();
-          if (!kernel.stopping()) reopenAdopted(kernel, host!, machineId);
+          if (!kernel.stopping() && observeReady) {
+            reopenAdopted(kernel, host!, machineId);
+            reconcile(machineId);
+          }
         },
       });
       host.stopping = false;
+      host.onObserved = (machineId) => reconcile(machineId);
       host.configureUpdate({
         ...(kernel.release?.version ? { version: kernel.release.version } : {}),
         ...(kernel.release?.root ? { releaseRoot: kernel.release.root } : {}),
@@ -704,6 +718,15 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       const named = host.enroll.list().find((m) => m.name === LOCAL_MACHINE_NAME && m.state !== 'revoked');
       if (named?.hostname && named.hostname !== hostname())
         kernel.log('warn', `executors: the machine named ${LOCAL_MACHINE_NAME} runs on ${named.hostname}, but ${LOCAL_MACHINE_NAME} is this host's own machine: placement shows its sessions and agents as this host's. Revoke it (aio executor revoke ${LOCAL_MACHINE_NAME}) and invite it under another name`);
+      // Provide the `observe` agent once the listener and `publicUrl` are ready, before starting the local executor or reconciling stored lists.
+      const h = host;
+      try {
+        kernel.agents.provide?.(OBSERVE_AGENT, observeAdapter(kernel, () => h));
+        observeReady = true;
+      } catch (e) {
+        observeReady = false;
+        kernel.log('warn', `executors: terminal agents cannot be followed here: ${(e as Error).message}`);
+      }
       // This machine as an executor (`executors.local`, session-placement §5.3): its herdr tabs, its terminal agents.
       if (cfg.local && listenTarget) {
         if (!localOptions) kernel.log('info', 'executors.local: this daemon cannot start aio-exec itself here, so this machine opens no herdr tabs');
@@ -718,33 +741,9 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         }
       }
       // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
-      const h = host;
-      const autoAdopt = (machineName: string, list: ObservedView[]) => {
-        const mode = cfg.observeAdopt.perMachine[machineName] ?? cfg.observeAdopt.default;
-        if (mode === 'ask' || kernel.stopping()) return;
-        for (const e of list) {
-          if (isObservedSubagent(e)) continue;
-          if (!h.isObserveTrusted(e.machineId)) continue;
-          if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) continue;
-          if (mode === 'mux' && e.where.mux === 'none') continue;
-          if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
-          if (h.drivenSessionForNative(e.machineId, e.nativeId) !== undefined) continue;
-          void adoptObservedSession(kernel, h, { ref: e.ref, machine: machineName, by: 'auto (config)', waitForBound: false }).then((r) => {
-            if (r.ok) {
-              h.clearAdoptError(e.machineId, e.nativeId!);
-            } else {
-              h.recordAdoptError(e.machineId, e.nativeId!, r.code, r.message);
-              kernel.log('warn', `observe: auto-adopt ${machineName}/${e.ref} (${e.nativeId}): ${r.code}: ${r.message}`);
-            }
-          });
-        }
-      };
-      h.onObserved = autoAdopt;
-      try {
-        kernel.agents.provide?.(OBSERVE_AGENT, observeAdapter(kernel, () => h));
+      if (observeReady && !kernel.stopping()) {
         reopenAdopted(kernel, h);
-      } catch (e) {
-        kernel.log('warn', `executors: terminal agents cannot be followed here: ${(e as Error).message}`);
+        reconcile();
       }
     },
     prepareHandover: async () => {
@@ -752,6 +751,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       local = undefined;
     },
     stop: async (o?: ModuleStopOptions) => {
+      observeReady = false;
+      clearAutoAdopt(kernel);
       running.delete(kernel);
       await local?.stop();
       local = undefined;

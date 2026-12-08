@@ -1,10 +1,13 @@
 import { createServer, type Server } from 'node:net';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXEC_FEATURES, EXEC_VERSION, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
+import { WebSocket } from 'ws';
+import { EXEC_FEATURES, EXEC_SUBPROTOCOL, EXEC_VERSION, type ExecObserved, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
 import type { ExecPaneTab } from '@agents-io/protocol';
 import { ExecutorHost, UNTRUSTED_OBSERVE_WARNING, type LinkHandle } from '../src/host.js';
+import { AUTO_ADOPT_MAX_CONCURRENT, reconcileAutoAdopt } from '../src/observe.js';
 import { ask, executorsInstance, executorsModule, panesClean, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, joinReq, newHost, tmp } from './helpers.js';
 
@@ -467,5 +470,372 @@ describe('feature module executors (host-executor §4.1)', () => {
     );
     host.observed(relLink, { t: 'observed', rev: 2, list: [relEntry] });
     await vi.waitFor(() => expect(opened).toEqual([`observe:${relId}/nat-rel-1`]));
+  });
+
+  it('auto-adopt converges at start over stored lists of live machines without any new frame', async () => {
+    const { k } = kernel();
+    const host = ExecutorHost.of(k.db);
+    host.publicUrl = 'http://127.0.0.1:7443';
+    const { machineId } = await enrolled(host, 'box-start-stored', 's'.repeat(22));
+    const { machineId: awayId } = await enrolled(host, 'box-start-away', 'a'.repeat(22));
+    const link = new FakeLink(host, machineId);
+    const awayLink = new FakeLink(host, awayId);
+    const mkEntry = (ref: string, nativeId: string, mux: 'herdr' | 'tmux' | 'none', bound = true): ExecObserved => ({
+      ref,
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      ...(bound ? { nativeId } : {}),
+      bound,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: mux === 'none' ? { mux: 'none', terminal: 'iTerm2' } : { mux, ...(mux === 'herdr' ? { server: 'default', pane: 'w1:p1' } : { pane: '%1' }) },
+      state: 'idle',
+      input: mux === 'herdr' ? 'pane' : 'none',
+    });
+    // Unbound duplicate carrying the same nativeId precedes the bound herdr entry (must not drop the bound sibling).
+    const unboundDupHerdr: ExecObserved = {
+      ...mkEntry('d_dup_unb_1', 'nat-herdr-1', 'herdr', false),
+      nativeId: 'nat-herdr-1',
+      note: 'the same conversation is open in another terminal',
+    };
+    const herdrEntry = mkEntry('d_h111111111', 'nat-herdr-1', 'herdr');
+    const tmuxEntry = mkEntry('d_t111111111', 'nat-tmux-1', 'tmux');
+    const noneEntry = mkEntry('d_n111111111', 'nat-none-1', 'none');
+    const forgotEntry = mkEntry('d_f111111111', 'nat-forgot-1', 'herdr');
+    const unboundEntry = mkEntry('d_u111111111', 'nat-unbound-1', 'herdr', false);
+    const awayEntry = mkEntry('d_away111111', 'nat-away-1', 'herdr');
+
+    // Pre-populate stored observed lists: one live machine and one away machine before executorsInstance.start().
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [unboundDupHerdr, herdrEntry, tmuxEntry, noneEntry, forgotEntry, unboundEntry], observedRev: 1 }));
+    awayLink.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [awayEntry], observedRev: 1 }));
+    awayLink.close(1000, 'away');
+    host.adoptObserved({ sessionKey: `observe:${machineId}/nat-forgot-1`, machineId, harness: 'observe-claude', nativeId: 'nat-forgot-1', by: 'owner' });
+    host.observeEnded(`observe:${machineId}/nat-forgot-1`, 'forgotten');
+
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          opened.push(sk);
+        },
+      },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    // Without any new observed frame, both mux entries (herdr + tmux) converge; away machine, none, forgotten, and unbound stay skipped.
+    await vi.waitFor(() => expect(opened.sort()).toEqual([`observe:${machineId}/nat-herdr-1`, `observe:${machineId}/nat-tmux-1`].sort()));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toHaveLength(2);
+  });
+
+  it('policy change at handover and reconnect with unchanged list converge via real WebSocket without any observed frame', async () => {
+    const dir = tmp('aio-handover-adopt-');
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dbFile = join(dir, 'state.db');
+
+    const muxEntry: ExecObserved = {
+      ref: 'd_ho_mux_1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: 'nat-handover-mux-1',
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p2' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const noneEntry: ExecObserved = {
+      ref: 'd_ho_none_1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: 'nat-handover-none-1',
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'none', terminal: 'iTerm2' },
+      state: 'idle',
+      input: 'none',
+    };
+
+    const connectWs = async (wsUrl: string, token: string, syncN: number) => {
+      const u = new URL(wsUrl);
+      u.hostname = '127.0.0.1';
+      const ws = new WebSocket(u.toString(), [EXEC_SUBPROTOCOL], { headers: { Authorization: `Bearer ${token}` } });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('error', reject);
+        ws.on('message', (raw) => {
+          const f = JSON.parse(raw.toString()) as { t?: string };
+          if (f.t === 'welcome') {
+            ws.send(
+              JSON.stringify(
+                hello({
+                  syncN,
+                  exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.observeReliable] },
+                  observed: [muxEntry, noneEntry],
+                  observedRev: 3,
+                }),
+              ),
+            );
+          } else if (f.t === 'resume') {
+            resolve();
+          }
+        });
+      });
+      return ws;
+    };
+
+    // Daemon 1: policy only covers `local`, not remote `box-a`.
+    const db1 = new DatabaseSync(dbFile);
+    cleanup.push(() => db1.close());
+    const log1 = new FakeLog();
+    const opened1: string[] = [];
+    const k1 = {
+      id: 'executors',
+      log: () => {},
+      db: db1,
+      events: (key: string, from?: number) => log1.events(key, from ?? 0),
+      appendNative: () => {},
+      stopping: () => false,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened1.includes(sk),
+        open: async (sk: string) => {
+          opened1.push(sk);
+        },
+      },
+      release: { version: '0.2.0' },
+    } as unknown as KernelContext;
+    const inst1 = executorsInstance(k1, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: { local: 'mux' } } }, { pollMs: 50 });
+    await inst1.start();
+    const host1 = ExecutorHost.of(db1);
+    const { machineId, token } = await enrolled(host1, 'box-a', 'h'.repeat(22));
+    const ws1 = await connectWs((inst1.status() as { wsUrl: string }).wsUrl, token, 0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(opened1).toEqual([]);
+    await inst1.stop({ handover: true });
+    ws1.close();
+
+    // Daemon 2 (after handover): policy changed to `"mux"`, same DB; `box-a` reconnects with unchanged list in `hello` (no `observed` frame).
+    const db2 = new DatabaseSync(dbFile);
+    cleanup.push(() => db2.close());
+    const log2 = new FakeLog();
+    const opened2: string[] = [];
+    const k2 = {
+      id: 'executors',
+      log: () => {},
+      db: db2,
+      events: (key: string, from?: number) => log2.events(key, from ?? 0),
+      appendNative: () => {},
+      stopping: () => false,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened2.includes(sk),
+        open: async (sk: string) => {
+          opened2.push(sk);
+        },
+      },
+      release: { version: '0.2.0' },
+    } as unknown as KernelContext;
+    const inst2 = executorsInstance(k2, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    await inst2.start();
+    cleanup.push(() => inst2.stop());
+    // While `box-a` is still away after handover, its stored list must NOT be adopted yet.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(opened2).toEqual([]);
+    const ws2 = await connectWs((inst2.status() as { wsUrl: string }).wsUrl, token, 1);
+    cleanup.push(() => ws2.close());
+
+    await vi.waitFor(() => expect(opened2).toEqual([`observe:${machineId}/nat-handover-mux-1`]));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(opened2).toEqual([`observe:${machineId}/nat-handover-mux-1`]);
+  });
+
+  it('auto-adopt is idempotent, reacts to trust/predicate changes, and bounds concurrency to AUTO_ADOPT_MAX_CONCURRENT', async () => {
+    const { k } = kernel();
+    const opened: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const releases: Array<() => void> = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise<void>((r) => releases.push(r));
+          inFlight -= 1;
+          opened.push(sk);
+        },
+      },
+      release: { version: '0.2.0' },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-burst', 'b'.repeat(22));
+    const entries: ExecObserved[] = Array.from({ length: 50 }, (_, i) => ({
+      ref: `d_burst_${String(i).padStart(3, '0')}`,
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: `nat-burst-${i}`,
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000 + i,
+      where: { mux: 'herdr', server: 'default', pane: `w1:p${i}` },
+      state: 'idle',
+      input: 'pane',
+    }));
+
+    // Initially untrusted (version 0.1.0 behind host 0.2.0 without observeReliable): nothing adopted.
+    const link = new FakeLink(host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [] }, observed: entries, observedRev: 1 }));
+    host.becameLive(link);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(releases).toHaveLength(0);
+    expect(opened).toHaveLength(0);
+
+    // Predicate change (host release version matches executor -> becomes trusted): triggers reconciliation without any new observed frame.
+    host.configureUpdate({ version: '0.1.0' });
+    await vi.waitFor(() => expect(releases.length).toBe(AUTO_ADOPT_MAX_CONCURRENT));
+    expect(maxInFlight).toBe(AUTO_ADOPT_MAX_CONCURRENT);
+
+    // Repeated reconciliations and identical observed frames while draining must stay idempotent and never exceed the bound.
+    reconcileAutoAdopt(kWithAgents, host, { default: 'mux', perMachine: {} });
+    host.observed(link, { t: 'observed', rev: 2, list: entries });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(maxInFlight).toBe(AUTO_ADOPT_MAX_CONCURRENT);
+    expect(releases.length).toBe(AUTO_ADOPT_MAX_CONCURRENT);
+
+    // Drain all 50 in waves and assert bounded concurrency and exact once-each convergence.
+    while (opened.length < 50) {
+      const batch = releases.splice(0, releases.length);
+      for (const r of batch) r();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(maxInFlight).toBe(AUTO_ADOPT_MAX_CONCURRENT);
+    expect(new Set(opened).size).toBe(50);
+    expect(opened).toHaveLength(50);
+
+    // One more reconcile + reconnect with unchanged list: still idempotent, 0 additional opens.
+    reconcileAutoAdopt(kWithAgents, host, { default: 'mux', perMachine: {} });
+    host.becameLive(link);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toHaveLength(50);
+  });
+
+  it('auto-adopt records error without spinning on same link, and retries cleanly after reconnect', async () => {
+    const { k } = kernel();
+    let fail = true;
+    let attempts = 0;
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          attempts += 1;
+          if (fail) throw Object.assign(new Error('transient busy'), { code: 'busy' });
+          opened.push(sk);
+        },
+      },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-retry', 'r'.repeat(22));
+    const entry: ExecObserved = {
+      ref: 'd_retry_1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: 'nat-retry-1',
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p9' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const link = new FakeLink(host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [entry], observedRev: 1 }));
+    host.becameLive(link);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    await vi.waitFor(() => expect(host.observedLists('box-retry')[0]?.adoptError?.code).toBe('busy'));
+
+    // Further observed frames on the same link do NOT spin retries while adoptError is set.
+    host.observed(link, { t: 'observed', rev: 2, list: [entry] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(attempts).toBe(1);
+
+    // Reconnect clears machine adoptErrors and retries cleanly once.
+    fail = false;
+    host.becameLive(link);
+    await vi.waitFor(() => expect(opened).toEqual([`observe:${machineId}/nat-retry-1`]));
+    expect(attempts).toBe(2);
+    expect(host.observedLists('box-retry')[0]?.adoptError).toBeUndefined();
+  });
+
+  it('stale in-flight auto-adopt failure across reconnect does not poison the new link and retries once settled', async () => {
+    const { k } = kernel();
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          calls += 1;
+          if (calls === 1) {
+            await new Promise<void>((r) => (releaseFirst = r));
+            throw Object.assign(new Error('old link dropped'), { code: 'away' });
+          }
+          opened.push(sk);
+        },
+      },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-gen', 'g'.repeat(22));
+    const entry: ExecObserved = {
+      ref: 'd_gen_1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: 'nat-gen-1',
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p5' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const link = new FakeLink(host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [entry], observedRev: 1 }));
+    host.becameLive(link);
+    await vi.waitFor(() => expect(calls).toBe(1));
+
+    // Reconnect happens while attempt 1 is still in flight; then attempt 1 fails with a stale error.
+    host.becameLive(link);
+    releaseFirst();
+
+    await vi.waitFor(() => expect(opened).toEqual([`observe:${machineId}/nat-gen-1`]));
+    expect(calls).toBe(2);
+    expect(host.observedLists('box-gen')[0]?.adoptError).toBeUndefined();
   });
 });

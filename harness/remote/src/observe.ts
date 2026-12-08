@@ -27,6 +27,15 @@ import { RemoteHarness } from './session.js';
 
 export const OBSERVE_AGENT = 'observe';
 
+/** Maximum concurrent automatic adoptions in flight per host (bounds bursts when many terminals appear). */
+export const AUTO_ADOPT_MAX_CONCURRENT = 4;
+
+/** Resolved automatic adoption policy (`executors.observe.adopt`). */
+export interface ObserveAdoptPolicy {
+  default: 'ask' | 'mux' | 'all';
+  perMachine: Record<string, 'ask' | 'mux' | 'all'>;
+}
+
 export type ObserveCommand =
   | { op: 'observed'; machine?: string }
   | { op: 'observed_warnings'; machine?: string }
@@ -125,6 +134,141 @@ export function chatAvailabilityOf(e: ObservedView): ChatAvailability {
 
 /** Coalesced in-flight adoptions per kernel+sessionKey so concurrent opens share one `lanes.open`. */
 const inFlightAdoptions = new WeakMap<KernelContext, Map<string, Promise<SessionAdoptAnswer>>>();
+
+interface AutoAdoptCandidate {
+  key: string;
+  machineId: string;
+  machineName: string;
+  ref: string;
+  nativeId: string;
+}
+
+interface AutoAdoptState {
+  policy: ObserveAdoptPolicy;
+  host: ExecutorHost;
+  active: Set<string>;
+  queued: Map<string, AutoAdoptCandidate>;
+  stopped: boolean;
+}
+
+const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
+
+/** Whether one observed terminal entry currently satisfies the host's auto-adopt policy. */
+function shouldAutoAdopt(host: ExecutorHost, policy: ObserveAdoptPolicy, e: ObservedView): boolean {
+  const mode = policy.perMachine[e.machine] ?? policy.default;
+  if (mode === 'ask') return false;
+  if (isObservedSubagent(e)) return false;
+  if (!host.isObserveTrusted(e.machineId)) return false;
+  if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) return false;
+  if (e.adoptError !== undefined) return false;
+  if (mode === 'mux' && e.where.mux === 'none') return false;
+  if (host.isForgottenNative(e.machineId, e.nativeId)) return false;
+  if (host.drivenSessionForNative(e.machineId, e.nativeId) !== undefined) return false;
+  return true;
+}
+
+function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
+  while (state.active.size < AUTO_ADOPT_MAX_CONCURRENT && state.queued.size > 0) {
+    if (state.stopped || kernel.stopping?.()) {
+      state.queued.clear();
+      return;
+    }
+    const next = state.queued.values().next().value;
+    if (!next) return;
+    state.queued.delete(next.key);
+    const matches = state.host
+      .observedLists(next.machineName)
+      .filter((e) => e.machineId === next.machineId && e.nativeId === next.nativeId && shouldAutoAdopt(state.host, state.policy, e));
+    const fresh = matches.find((e) => e.ref === next.ref) ?? matches[0];
+    if (!fresh) continue;
+    const startGen = state.host.machineLiveGen(fresh.machineId);
+    state.active.add(next.key);
+    void adoptObservedSession(kernel, state.host, {
+      ref: fresh.ref,
+      machine: fresh.machine,
+      by: 'auto (config)',
+      waitForBound: false,
+    })
+      .then((r) => {
+        if (state.stopped || kernel.stopping?.()) return;
+        if (r.ok) {
+          state.host.clearAdoptError(fresh.machineId, fresh.nativeId!);
+          if (!r.value.alreadyAdopted) {
+            kernel.log?.('info', `observe: auto-adopt ${fresh.machine}/${fresh.ref} -> ${r.value.sessionKey}`);
+          }
+        } else if (state.host.machineLiveGen(fresh.machineId) === startGen) {
+          state.host.recordAdoptError(fresh.machineId, fresh.nativeId!, r.code, r.message);
+          kernel.log?.('warn', `observe: auto-adopt ${fresh.machine}/${fresh.ref} (${fresh.nativeId}): ${r.code}: ${r.message}`);
+        }
+      })
+      .catch((err) => {
+        if (state.stopped || kernel.stopping?.()) return;
+        if (state.host.machineLiveGen(fresh.machineId) === startGen) {
+          const msg = err instanceof Error ? err.message : String(err);
+          state.host.recordAdoptError(fresh.machineId, fresh.nativeId!, 'failed', msg);
+          kernel.log?.('warn', `observe: auto-adopt ${fresh.machine}/${fresh.ref} (${fresh.nativeId}): ${msg}`);
+        }
+      })
+      .finally(() => {
+        state.active.delete(next.key);
+        if (state.stopped || kernel.stopping?.()) return;
+        if (state.host.machineLiveGen(fresh.machineId) !== startGen) {
+          reconcileAutoAdopt(kernel, state.host, state.policy, fresh.machineId);
+          return;
+        }
+        drainAutoAdopt(kernel, state);
+      });
+  }
+}
+
+/**
+ * Converge live observed terminals to the host's `executors.observe.adopt` policy (observe-only §15.3).
+ *
+ * One idempotent, bounded reconciler called on host start (over stored lists of live machines),
+ * when a machine's link comes up, when a list arrives, and when anything in the predicate changes.
+ * At most `AUTO_ADOPT_MAX_CONCURRENT` adoptions run at once; any additional candidates queue
+ * deduplicated by `<machineId>/<nativeId>` and drain as in-flight adoptions settle.
+ */
+export function reconcileAutoAdopt(
+  kernel: KernelContext,
+  host: ExecutorHost,
+  policy: ObserveAdoptPolicy,
+  machineId?: string,
+): void {
+  if (kernel.stopping?.()) return;
+  let state = autoAdoptStates.get(kernel);
+  if (!state || state.stopped) {
+    state = { policy, host, active: new Set(), queued: new Map(), stopped: false };
+    autoAdoptStates.set(kernel, state);
+  } else {
+    state.policy = policy;
+    state.host = host;
+  }
+  const list = host.observedLists();
+  for (const e of list) {
+    if (machineId !== undefined && e.machineId !== machineId) continue;
+    if (!shouldAutoAdopt(host, policy, e)) continue;
+    const key = `${e.machineId}/${e.nativeId!}`;
+    if (state.active.has(key)) continue;
+    state.queued.set(key, {
+      key,
+      machineId: e.machineId,
+      machineName: e.machine,
+      ref: e.ref,
+      nativeId: e.nativeId!,
+    });
+  }
+  drainAutoAdopt(kernel, state);
+}
+
+/** Stop draining queued auto-adoptions for `kernel` (called on `executors` module stop). */
+export function clearAutoAdopt(kernel: KernelContext): void {
+  const state = autoAdoptStates.get(kernel);
+  if (!state) return;
+  state.stopped = true;
+  state.queued.clear();
+  autoAdoptStates.delete(kernel);
+}
 
 function paneMatches(e: ObservedView, pane: NonNullable<SessionAdoptArgs['pane']>): boolean {
   const w = e.where;
