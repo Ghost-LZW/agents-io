@@ -348,11 +348,12 @@ describe('ACP server: requests, cancel and the loop guard', () => {
     expect(resolved.by.via).toBeUndefined();
     expect(texts(z.updates, 'agent_message_chunk')).toBe('picked {"a":"y"}');
 
-    // A turn someone else started in a session the client reads: its question names that person, not the client.
+    // A turn someone else started in a session the client reads: its question names that person (expanded across owner principals per FD-4), not the client.
     const local = await w.client();
     await local.input('S1', 'which?');
     const opened = await until(() => w.gw.hub.log.read('S1', 0).find((e) => e.body.t === 'request.opened'));
-    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['me'] } });
+    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['me', 'fake:alice'] } });
+    expect((opened.body as { resolver?: { principals?: string[] } }).resolver?.principals).not.toContain('external:zed');
     await z.agent.request(methods.agent.session.load, { sessionId: 'S1', cwd: '/tmp', mcpServers: [] });
     await until(() => z.updates.some((u) => u.sessionId === 'S1' && (u.update as { toolCallId?: string }).toolCallId === 'request:q1'));
     await local.command({ type: 'resolve', sessionKey: 'S1', requestId: 'q1', decision: { kind: 'answer', answers: { a: 'x' } } });

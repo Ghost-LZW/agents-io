@@ -1,11 +1,17 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type {
+  AppointedDecision,
+  AppointedDecisionsListQuery,
+  Decision,
+  OverturnStatus,
   ParkedRequest,
   RequestKind,
   RequestNextAction,
   RequestPassUp,
   RequestRiskLevel,
   RequestWaitState,
+  ResolvedBy,
 } from '@agents-io/protocol';
 import {
   buildResumeHint,
@@ -155,6 +161,222 @@ export interface RecordExecutedStepsArgs {
   kind?: RequestKind;
   title?: string;
   updatedAt?: number;
+}
+
+export interface RequestGrantScope {
+  ruleId: string;
+  stepIndex: number;
+  kinds: RequestKind[];
+  maxRisk: 'low' | 'medium';
+  legacyAppointmentId?: string;
+  isLegacyAppointment?: boolean;
+}
+
+export interface SetPendingAgentGrantArgs {
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  openedAt: number;
+  waitingSince?: number;
+  riskLevel: RequestRiskLevel;
+  agentSessionKey: string;
+  ruleId: string;
+  appointmentId?: string;
+  appointedBy: string;
+  stepIndex: number;
+  agentDeadlineAt: number;
+  grantScope: RequestGrantScope;
+  reviewTokenHash?: string;
+  reviewInputId?: string;
+  dispatchId?: string;
+  kind?: RequestKind;
+  title?: string;
+  updatedAt?: number;
+}
+
+export interface RecordAgentAnswerArgs {
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  requestKind: RequestKind;
+  requestTitle: string;
+  riskLevel: RequestRiskLevel;
+  ruleId: string;
+  appointmentId: string;
+  appointedBy: string;
+  delegateSessionKey: string;
+  delegateAgent?: string;
+  by: Exclude<ResolvedBy, string>;
+  decision: Decision;
+  note?: string;
+  decidedAt: number;
+  openedAt?: number;
+  waitingSince?: number;
+}
+
+export interface AgentAnswerLookup {
+  source: 'wait_state' | 'legacy_table';
+  decision: AppointedDecision;
+}
+
+export interface UpdateAgentAnswerOverturnArgs {
+  source: 'wait_state' | 'legacy_table';
+  id: string;
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  status: OverturnStatus;
+  at: number;
+  by: string;
+  note?: string;
+  inputId?: string;
+}
+
+interface StoredAnsweredByJson {
+  id: string;
+  ruleId: string;
+  appointmentId: string;
+  appointedBy: string;
+  delegateSessionKey: string;
+  delegateAgent?: string;
+  by?: Exclude<ResolvedBy, string>;
+}
+
+interface LegacyAppointedDecisionRow {
+  id: string;
+  session_key: string;
+  turn_key: string;
+  request_id: string;
+  request_kind: RequestKind;
+  request_title: string;
+  risk_level: RequestRiskLevel;
+  appointment_id: string;
+  appointed_by: string;
+  delegate_session_key: string;
+  delegate_agent: string | null;
+  decision_json: string;
+  note: string | null;
+  decided_at: number;
+  overturn_status: OverturnStatus | null;
+  overturned_at: number | null;
+  overturned_by: string | null;
+  overturn_note: string | null;
+  overturn_input_id: string | null;
+}
+
+export function parseGrantScope(raw: string | undefined): RequestGrantScope | undefined {
+  if (!raw) return undefined;
+  try {
+    const v = JSON.parse(raw) as Partial<RequestGrantScope>;
+    if (!v || typeof v !== 'object') return undefined;
+    if (typeof v.ruleId !== 'string' || !v.ruleId) return undefined;
+    if (typeof v.stepIndex !== 'number' || !Number.isInteger(v.stepIndex) || v.stepIndex < 0) return undefined;
+    if (!Array.isArray(v.kinds) || v.kinds.length === 0) return undefined;
+    if (v.maxRisk !== 'low' && v.maxRisk !== 'medium') return undefined;
+    return {
+      ruleId: v.ruleId,
+      stepIndex: v.stepIndex,
+      kinds: v.kinds.filter((k): k is RequestKind => typeof k === 'string'),
+      maxRisk: v.maxRisk,
+      ...(typeof v.legacyAppointmentId === 'string' && v.legacyAppointmentId ? { legacyAppointmentId: v.legacyAppointmentId } : {}),
+      ...(v.isLegacyAppointment === true ? { isLegacyAppointment: true } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function waitRowToAppointedDecision(r: StoredWaitRow): AppointedDecision | undefined {
+  if (!r.answered_by_json || !r.decision_json) return undefined;
+  let meta: Partial<StoredAnsweredByJson>;
+  try {
+    meta = JSON.parse(r.answered_by_json) as Partial<StoredAnsweredByJson>;
+  } catch {
+    return undefined;
+  }
+  let decision: Decision;
+  try {
+    decision = JSON.parse(r.decision_json) as Decision;
+  } catch {
+    decision = { kind: 'deny', message: 'unparseable decision record' };
+  }
+  const turnId = parseTurnId(r.turn_key);
+  const id = typeof meta.id === 'string' && meta.id ? meta.id : `apd_${sha256Hex(`${r.session_key}:${r.turn_key}:${r.request_id}`).slice(0, 20)}`;
+  const ruleId = typeof meta.ruleId === 'string' && meta.ruleId ? meta.ruleId : (r.appointment_id ?? 'unknown');
+  const appointmentId = typeof meta.appointmentId === 'string' && meta.appointmentId ? meta.appointmentId : (r.appointment_id ?? ruleId);
+  const appointedBy = typeof meta.appointedBy === 'string' && meta.appointedBy ? meta.appointedBy : (r.appointed_by ?? 'owner');
+  const delegateSessionKey =
+    typeof meta.delegateSessionKey === 'string' && meta.delegateSessionKey
+      ? meta.delegateSessionKey
+      : (r.agent_session_key ?? 'agent');
+  const delegateAgent = typeof meta.delegateAgent === 'string' && meta.delegateAgent ? meta.delegateAgent : undefined;
+  const decidedAt = r.settled_at ?? r.updated_at;
+  const overturnStatus =
+    r.overturn_status === 'overturned' ||
+    r.overturn_status === 'overturned_interrupted' ||
+    r.overturn_status === 'post_hoc_correction_only'
+      ? r.overturn_status
+      : undefined;
+  return {
+    id,
+    sessionKey: r.session_key,
+    turnKey: r.turn_key,
+    ...(turnId !== undefined ? { turnId } : {}),
+    requestId: r.request_id,
+    requestKind: r.request_kind ?? 'tool_approval',
+    requestTitle: r.request_title ?? r.request_id,
+    riskLevel: r.risk_level,
+    appointmentId,
+    ruleId,
+    appointedBy,
+    delegateSessionKey,
+    ...(delegateAgent !== undefined ? { delegateAgent } : {}),
+    decision,
+    ...(r.answer_note !== null && r.answer_note !== undefined ? { note: r.answer_note } : {}),
+    decidedAt,
+    ...(overturnStatus !== undefined ? { overturnStatus } : {}),
+    ...(r.overturned_at !== null && r.overturned_at !== undefined ? { overturnedAt: r.overturned_at } : {}),
+    ...(r.overturned_by !== null && r.overturned_by !== undefined ? { overturnedBy: r.overturned_by } : {}),
+    ...(r.overturn_note !== null && r.overturn_note !== undefined ? { overturnNote: r.overturn_note } : {}),
+    ...(r.overturn_input_id !== null && r.overturn_input_id !== undefined ? { overturnInputId: r.overturn_input_id } : {}),
+  };
+}
+
+function legacyRowToAppointedDecision(r: LegacyAppointedDecisionRow): AppointedDecision {
+  const turnId = parseTurnId(r.turn_key);
+  let decision: Decision;
+  try {
+    decision = JSON.parse(r.decision_json) as Decision;
+  } catch {
+    decision = { kind: 'deny', message: 'unparseable decision record' };
+  }
+  return {
+    id: r.id,
+    sessionKey: r.session_key,
+    turnKey: r.turn_key,
+    ...(turnId !== undefined ? { turnId } : {}),
+    requestId: r.request_id,
+    requestKind: r.request_kind,
+    requestTitle: r.request_title,
+    riskLevel: r.risk_level,
+    appointmentId: r.appointment_id,
+    ruleId: r.appointment_id,
+    appointedBy: r.appointed_by,
+    delegateSessionKey: r.delegate_session_key,
+    ...(r.delegate_agent !== null ? { delegateAgent: r.delegate_agent } : {}),
+    decision,
+    ...(r.note !== null ? { note: r.note } : {}),
+    decidedAt: r.decided_at,
+    ...(r.overturn_status !== null ? { overturnStatus: r.overturn_status } : {}),
+    ...(r.overturned_at !== null ? { overturnedAt: r.overturned_at } : {}),
+    ...(r.overturned_by !== null ? { overturnedBy: r.overturned_by } : {}),
+    ...(r.overturn_note !== null ? { overturnNote: r.overturn_note } : {}),
+    ...(r.overturn_input_id !== null ? { overturnInputId: r.overturn_input_id } : {}),
+  };
 }
 
 export interface SetAgentPendingArgs {
@@ -360,7 +582,10 @@ export class RequestWaitStore {
   private readonly q: Record<
     | 'upsertOpen'
     | 'setAgentPending'
+    | 'setPendingAgentGrant'
     | 'clearAgentReview'
+    | 'findActiveGrantExact'
+    | 'findActiveGrantLatest'
     | 'findActiveByReviewTokenHash'
     | 'listPendingAgentAll'
     | 'listPendingAgentBySession'
@@ -375,6 +600,11 @@ export class RequestWaitStore {
     | 'upsertSettled'
     | 'markExpiredParked'
     | 'upsertExpiredParked'
+    | 'recordAgentAnswerUpdate'
+    | 'recordAgentAnswerInsert'
+    | 'getAgentAnswerExact'
+    | 'getAgentAnswerLatest'
+    | 'updateWaitStateOverturn'
     | 'hasActiveBySessionReq'
     | 'hasActiveByReq'
     | 'latestBySessionReq'
@@ -499,6 +729,10 @@ export class RequestWaitStore {
             WHEN excluded.state = 'pending_agent' THEN request_wait_state.review_token_hash
             ELSE NULL
           END,
+          grant_scope_json = CASE
+            WHEN excluded.state = 'pending_agent' THEN request_wait_state.grant_scope_json
+            ELSE NULL
+          END,
           pass_up_note = COALESCE(excluded.pass_up_note, request_wait_state.pass_up_note),
           pass_up_reason = COALESCE(excluded.pass_up_reason, request_wait_state.pass_up_reason),
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
@@ -530,14 +764,52 @@ export class RequestWaitStore {
           request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
           updated_at = excluded.updated_at
       `),
+      setPendingAgentGrant: this.db.prepare(`
+        INSERT INTO request_wait_state (
+          session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
+          next_action, next_action_at, reminder_stage,
+          agent_session_key, appointment_id, appointed_by, rule_step_index, agent_deadline_at,
+          grant_scope_json, review_token_hash, review_input_id, dispatch_id,
+          request_kind, request_title, updated_at
+        ) VALUES (?, ?, ?, 'pending_agent', ?, ?, ?, 'agent_timeout', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
+          state = 'pending_agent',
+          risk_level = excluded.risk_level,
+          next_action = 'agent_timeout',
+          next_action_at = excluded.next_action_at,
+          agent_session_key = excluded.agent_session_key,
+          appointment_id = excluded.appointment_id,
+          appointed_by = excluded.appointed_by,
+          rule_step_index = excluded.rule_step_index,
+          agent_deadline_at = excluded.agent_deadline_at,
+          grant_scope_json = excluded.grant_scope_json,
+          review_token_hash = excluded.review_token_hash,
+          review_input_id = excluded.review_input_id,
+          dispatch_id = excluded.dispatch_id,
+          request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
+          request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
+          updated_at = excluded.updated_at
+      `),
       clearAgentReview: this.db.prepare(`
         UPDATE request_wait_state
         SET review_token_hash = NULL,
             agent_deadline_at = NULL,
+            grant_scope_json = NULL,
             pass_up_note = COALESCE(?, pass_up_note),
             pass_up_reason = COALESCE(?, pass_up_reason),
             updated_at = ?
         WHERE session_key = ? AND turn_key = ? AND request_id = ?
+      `),
+      findActiveGrantExact: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE session_key = ? AND turn_key = ? AND request_id = ? AND state = 'pending_agent'
+        LIMIT 1
+      `),
+      findActiveGrantLatest: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE session_key = ? AND request_id = ? AND state = 'pending_agent'
+        ORDER BY opened_at DESC, updated_at DESC
+        LIMIT 1
       `),
       findActiveByReviewTokenHash: this.db.prepare(`
         SELECT * FROM request_wait_state
@@ -612,6 +884,7 @@ export class RequestWaitStore {
             next_action_at = NULL,
             agent_deadline_at = NULL,
             review_token_hash = NULL,
+            grant_scope_json = NULL,
             settled_at = ?,
             settled_reason = ?,
             request_kind = COALESCE(?, request_kind),
@@ -631,6 +904,7 @@ export class RequestWaitStore {
           next_action_at = NULL,
           agent_deadline_at = NULL,
           review_token_hash = NULL,
+          grant_scope_json = NULL,
           settled_at = excluded.settled_at,
           settled_reason = excluded.settled_reason,
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
@@ -644,6 +918,7 @@ export class RequestWaitStore {
             next_action_at = NULL,
             agent_deadline_at = NULL,
             review_token_hash = NULL,
+            grant_scope_json = NULL,
             parked_resume_hint = ?,
             settled_at = ?,
             settled_reason = ?,
@@ -664,12 +939,64 @@ export class RequestWaitStore {
           next_action_at = NULL,
           agent_deadline_at = NULL,
           review_token_hash = NULL,
+          grant_scope_json = NULL,
           parked_resume_hint = excluded.parked_resume_hint,
           settled_at = excluded.settled_at,
           settled_reason = excluded.settled_reason,
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
           request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
           updated_at = excluded.updated_at
+      `),
+      recordAgentAnswerUpdate: this.db.prepare(`
+        UPDATE request_wait_state
+        SET state = 'answered',
+            next_action = NULL,
+            next_action_at = NULL,
+            agent_deadline_at = NULL,
+            review_token_hash = NULL,
+            grant_scope_json = NULL,
+            agent_session_key = COALESCE(agent_session_key, ?),
+            appointment_id = COALESCE(appointment_id, ?),
+            appointed_by = COALESCE(appointed_by, ?),
+            settled_at = COALESCE(settled_at, ?),
+            settled_reason = COALESCE(settled_reason, 'appointed_agent'),
+            request_kind = COALESCE(request_kind, ?),
+            request_title = COALESCE(request_title, ?),
+            answered_by_json = ?,
+            decision_json = ?,
+            answer_note = ?,
+            updated_at = ?
+        WHERE session_key = ? AND turn_key = ? AND request_id = ? AND answered_by_json IS NULL
+      `),
+      recordAgentAnswerInsert: this.db.prepare(`
+        INSERT OR IGNORE INTO request_wait_state (
+          session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
+          next_action, next_action_at, reminder_stage,
+          agent_session_key, appointment_id, appointed_by,
+          settled_at, settled_reason, request_kind, request_title,
+          answered_by_json, decision_json, answer_note, updated_at
+        ) VALUES (?, ?, ?, 'answered', ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, 'appointed_agent', ?, ?, ?, ?, ?, ?)
+      `),
+      getAgentAnswerExact: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE session_key = ? AND turn_key = ? AND request_id = ? AND answered_by_json IS NOT NULL
+        LIMIT 1
+      `),
+      getAgentAnswerLatest: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE session_key = ? AND request_id = ? AND answered_by_json IS NOT NULL
+        ORDER BY COALESCE(settled_at, updated_at) DESC, updated_at DESC
+        LIMIT 1
+      `),
+      updateWaitStateOverturn: this.db.prepare(`
+        UPDATE request_wait_state
+        SET overturn_status = ?,
+            overturned_at = ?,
+            overturned_by = ?,
+            overturn_note = ?,
+            overturn_input_id = ?,
+            updated_at = ?
+        WHERE session_key = ? AND turn_key = ? AND request_id = ?
       `),
       hasActiveBySessionReq: this.db.prepare(
         `SELECT 1 FROM request_wait_state
@@ -714,6 +1041,13 @@ export class RequestWaitStore {
 
   close(): void {
     if (this.ownsDb) this.db.close();
+  }
+
+  /** Read-only existence check for legacy pre-upgrade tables (`TS-7` rollback safety). */
+  tableExists(name: string): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
+    );
   }
 
   upsertOpen(args: UpsertOpenRequestWait): void {
@@ -775,8 +1109,37 @@ export class RequestWaitStore {
     );
   }
 
-  /** Clear `review_token_hash` (and optionally record pass-up findings) on reply, timeout, preemption, withdrawal, or restart. */
-  clearAgentReview(
+  /**
+   * Persist an active single-request standing grant in `request_wait_state` (`io.rules` §3.4).
+   * Stores optional SHA-256 `review_token_hash` only when a legacy review token was minted.
+   */
+  setPendingAgentGrant(args: SetPendingAgentGrantArgs): void {
+    const now = args.updatedAt ?? this.now();
+    this.q.setPendingAgentGrant.run(
+      args.sessionKey,
+      args.turnKey,
+      args.requestId,
+      args.openedAt,
+      args.waitingSince ?? args.openedAt,
+      args.riskLevel,
+      args.agentDeadlineAt,
+      args.agentSessionKey,
+      args.appointmentId ?? args.ruleId,
+      args.appointedBy,
+      args.stepIndex,
+      args.agentDeadlineAt,
+      JSON.stringify(args.grantScope),
+      args.reviewTokenHash ?? null,
+      args.reviewInputId ?? null,
+      args.dispatchId ?? null,
+      args.kind ?? null,
+      args.title ?? null,
+      now,
+    );
+  }
+
+  /** Clear single-request grant columns (and optionally record pass-up findings) on reply, timeout, preemption, revocation, or restart. */
+  clearPendingAgentGrant(
     sessionKey: string,
     turnKey: string,
     requestId: string,
@@ -793,10 +1156,241 @@ export class RequestWaitStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  /** Alias for `clearPendingAgentGrant`. */
+  clearAgentReview(
+    sessionKey: string,
+    turnKey: string,
+    requestId: string,
+    passUp?: { note?: string; reason?: string },
+  ): boolean {
+    return this.clearPendingAgentGrant(sessionKey, turnKey, requestId, passUp);
+  }
+
+  /** Find an active `pending_agent` grant for `(sessionKey, requestId)` (optionally scoped to `turnKey`). */
+  findActiveGrant(sessionKey: string, requestId: string, turnKey?: string): RequestWaitRecord | undefined {
+    const row = (
+      turnKey !== undefined
+        ? this.q.findActiveGrantExact.get(sessionKey, turnKey, requestId)
+        : this.q.findActiveGrantLatest.get(sessionKey, requestId)
+    ) as StoredWaitRow | undefined;
+    return row ? rowToRecord(row) : undefined;
+  }
+
+  /** Look up the latest `request_wait_state` row for `(sessionKey, requestId)` regardless of state. */
+  findLatestBySessionReq(sessionKey: string, requestId: string): RequestWaitRecord | undefined {
+    const row = this.q.latestBySessionReq.get(sessionKey, requestId) as StoredWaitRow | undefined;
+    return row ? rowToRecord(row) : undefined;
+  }
+
   /** Find an active `pending_agent` row matching `review_token_hash`. Returns `undefined` for non-active or unknown hashes. */
   findActiveByReviewTokenHash(hash: string): RequestWaitRecord | undefined {
     const row = this.q.findActiveByReviewTokenHash.get(hash) as StoredWaitRow | undefined;
     return row ? rowToRecord(row) : undefined;
+  }
+
+  /**
+   * Record durable agent-answer audit data onto `request_wait_state.{answered_by_json, decision_json, answer_note}`
+   * (exempted from `prune()` via `AND answered_by_json IS NULL`). Idempotent per `(sessionKey, turnKey, requestId)`.
+   */
+  recordAgentAnswer(args: RecordAgentAnswerArgs): AppointedDecision | undefined {
+    const id = `apd_${sha256Hex(`${args.sessionKey}:${args.turnKey}:${args.requestId}`).slice(0, 20)}`;
+    const answeredBy: StoredAnsweredByJson = {
+      id,
+      ruleId: args.ruleId,
+      appointmentId: args.appointmentId,
+      appointedBy: args.appointedBy,
+      delegateSessionKey: args.delegateSessionKey,
+      ...(args.delegateAgent !== undefined ? { delegateAgent: args.delegateAgent } : {}),
+      by: args.by,
+    };
+    const answeredByJson = JSON.stringify(answeredBy);
+    const decisionJson = JSON.stringify(args.decision);
+    const now = this.now();
+    const res = this.q.recordAgentAnswerUpdate.run(
+      args.delegateSessionKey,
+      args.appointmentId,
+      args.appointedBy,
+      args.decidedAt,
+      args.requestKind,
+      args.requestTitle,
+      answeredByJson,
+      decisionJson,
+      args.note ?? null,
+      now,
+      args.sessionKey,
+      args.turnKey,
+      args.requestId,
+    );
+    if (Number(res.changes ?? 0) === 0) {
+      this.q.recordAgentAnswerInsert.run(
+        args.sessionKey,
+        args.turnKey,
+        args.requestId,
+        args.openedAt ?? args.decidedAt,
+        args.waitingSince ?? args.openedAt ?? args.decidedAt,
+        args.riskLevel,
+        args.delegateSessionKey,
+        args.appointmentId,
+        args.appointedBy,
+        args.decidedAt,
+        args.requestKind,
+        args.requestTitle,
+        answeredByJson,
+        decisionJson,
+        args.note ?? null,
+        now,
+      );
+    }
+    const row = this.q.getAgentAnswerExact.get(args.sessionKey, args.turnKey, args.requestId) as StoredWaitRow | undefined;
+    return row ? waitRowToAppointedDecision(row) : undefined;
+  }
+
+  /**
+   * List durable agent-answered requests from `request_wait_state` (where `answered_by_json IS NOT NULL`),
+   * merging any pre-upgrade rows from legacy `appointed_decisions` if that table exists (`TS-7`).
+   */
+  listAgentAnswers(query: AppointedDecisionsListQuery = {}): AppointedDecision[] {
+    const limit = Math.max(1, Math.min(500, Math.trunc(query.limit ?? 50)));
+    const waitClauses: string[] = ['answered_by_json IS NOT NULL'];
+    const waitParams: (string | number)[] = [];
+    if (query.sessionKey !== undefined) {
+      waitClauses.push('session_key = ?');
+      waitParams.push(query.sessionKey);
+    }
+    if (query.delegateSessionKey !== undefined) {
+      waitClauses.push('agent_session_key = ?');
+      waitParams.push(query.delegateSessionKey);
+    }
+    if (query.since !== undefined) {
+      waitClauses.push('COALESCE(settled_at, updated_at) >= ?');
+      waitParams.push(query.since);
+    }
+    const waitSql = `SELECT * FROM request_wait_state WHERE ${waitClauses.join(' AND ')} ORDER BY COALESCE(settled_at, updated_at) DESC, updated_at DESC`;
+    const waitRows = this.db.prepare(waitSql).all(...waitParams) as unknown as StoredWaitRow[];
+
+    const byKey = new Map<string, AppointedDecision>();
+    const matchesQuery = (d: AppointedDecision): boolean => {
+      if (query.sessionKey !== undefined && d.sessionKey !== query.sessionKey) return false;
+      if (query.delegateSessionKey !== undefined && d.delegateSessionKey !== query.delegateSessionKey) return false;
+      if (query.since !== undefined && d.decidedAt < query.since) return false;
+      if (query.appointmentId !== undefined) {
+        if (d.appointmentId !== query.appointmentId && d.ruleId !== query.appointmentId) return false;
+      }
+      return true;
+    };
+
+    for (const r of waitRows) {
+      const dec = waitRowToAppointedDecision(r);
+      if (!dec || !matchesQuery(dec)) continue;
+      byKey.set(`${dec.sessionKey}\0${dec.turnKey}\0${dec.requestId}`, dec);
+    }
+
+    if (this.tableExists('appointed_decisions')) {
+      try {
+        const legClauses: string[] = [];
+        const legParams: (string | number)[] = [];
+        if (query.sessionKey !== undefined) {
+          legClauses.push('session_key = ?');
+          legParams.push(query.sessionKey);
+        }
+        if (query.appointmentId !== undefined) {
+          legClauses.push('appointment_id = ?');
+          legParams.push(query.appointmentId);
+        }
+        if (query.delegateSessionKey !== undefined) {
+          legClauses.push('delegate_session_key = ?');
+          legParams.push(query.delegateSessionKey);
+        }
+        if (query.since !== undefined) {
+          legClauses.push('decided_at >= ?');
+          legParams.push(query.since);
+        }
+        const legWhere = legClauses.length > 0 ? `WHERE ${legClauses.join(' AND ')}` : '';
+        const legRows = this.db
+          .prepare(`SELECT * FROM appointed_decisions ${legWhere} ORDER BY decided_at DESC, id DESC`)
+          .all(...legParams) as unknown as LegacyAppointedDecisionRow[];
+        for (const lr of legRows) {
+          const dec = legacyRowToAppointedDecision(lr);
+          const key = `${dec.sessionKey}\0${dec.turnKey}\0${dec.requestId}`;
+          if (!byKey.has(key) && matchesQuery(dec)) {
+            byKey.set(key, dec);
+          }
+        }
+      } catch {
+        // Pre-upgrade table may have unexpected schema; ignore safely.
+      }
+    }
+
+    return [...byKey.values()]
+      .sort((a, b) => (b.decidedAt !== a.decidedAt ? b.decidedAt - a.decidedAt : b.id.localeCompare(a.id)))
+      .slice(0, limit);
+  }
+
+  /** Look up one durable agent-answered request (checking `request_wait_state` first, then legacy `appointed_decisions`). */
+  getAgentAnswer(sessionKey: string, requestId: string, turnKey?: string): AgentAnswerLookup | undefined {
+    const waitRow = (
+      turnKey !== undefined
+        ? this.q.getAgentAnswerExact.get(sessionKey, turnKey, requestId)
+        : this.q.getAgentAnswerLatest.get(sessionKey, requestId)
+    ) as StoredWaitRow | undefined;
+    if (waitRow) {
+      const dec = waitRowToAppointedDecision(waitRow);
+      if (dec) return { source: 'wait_state', decision: dec };
+    }
+    if (this.tableExists('appointed_decisions')) {
+      try {
+        const legRow = (
+          turnKey !== undefined
+            ? this.db
+                .prepare('SELECT * FROM appointed_decisions WHERE session_key = ? AND turn_key = ? AND request_id = ? LIMIT 1')
+                .get(sessionKey, turnKey, requestId)
+            : this.db
+                .prepare('SELECT * FROM appointed_decisions WHERE session_key = ? AND request_id = ? ORDER BY decided_at DESC, id DESC LIMIT 1')
+                .get(sessionKey, requestId)
+        ) as LegacyAppointedDecisionRow | undefined;
+        if (legRow) {
+          return { source: 'legacy_table', decision: legacyRowToAppointedDecision(legRow) };
+        }
+      } catch {
+        // Ignore legacy read errors
+      }
+    }
+    return undefined;
+  }
+
+  /** Update overturn columns on an agent-answered request (`request_wait_state` or legacy `appointed_decisions`). */
+  updateAgentAnswerOverturn(args: UpdateAgentAnswerOverturnArgs): AppointedDecision | undefined {
+    if (args.source === 'wait_state') {
+      this.q.updateWaitStateOverturn.run(
+        args.status,
+        args.at,
+        args.by,
+        args.note ?? null,
+        args.inputId ?? null,
+        this.now(),
+        args.sessionKey,
+        args.turnKey,
+        args.requestId,
+      );
+      const row = this.q.getAgentAnswerExact.get(args.sessionKey, args.turnKey, args.requestId) as StoredWaitRow | undefined;
+      return row ? waitRowToAppointedDecision(row) : undefined;
+    }
+    if (this.tableExists('appointed_decisions')) {
+      try {
+        this.db
+          .prepare(
+            'UPDATE appointed_decisions SET overturn_status = ?, overturned_at = ?, overturned_by = ?, overturn_note = ?, overturn_input_id = ? WHERE id = ?',
+          )
+          .run(args.status, args.at, args.by, args.note ?? null, args.inputId ?? null, args.id);
+        const row = this.db
+          .prepare('SELECT * FROM appointed_decisions WHERE id = ? LIMIT 1')
+          .get(args.id) as LegacyAppointedDecisionRow | undefined;
+        return row ? legacyRowToAppointedDecision(row) : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   /**

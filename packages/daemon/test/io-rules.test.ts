@@ -22,7 +22,7 @@ async function connectSessionClient(w: World, sessionKey: string, agent: string)
 }
 
 describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, and aio rules CLI', () => {
-  it('config parsing validates rules[], substitutes env: vars, rejects duplicates/invalid rules, lowers legacy sections, and logs deprecation once #RQ-6 #RQ-7 #FD-1', async () => {
+  it('config parsing validates rules[], substitutes env: vars, rejects duplicates/invalid rules, lowers legacy sections, and logs deprecation once #IR-1 #IR-5 #RQ-6 #RQ-7 #FD-1', async () => {
     const dir = tmp('aio-rules-cfg-');
 
     // Valid config rules + env substitution + legacy sections
@@ -304,8 +304,22 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       }),
     ).rejects.toMatchObject({ code: 'conflict' });
 
-    // Also insert a pre-existing legacy runtime appointment directly into `request_appointments`
+    // Also seed a legacy `request_appointments` table (as on a pre-upgrade v1 DB)
     // to verify idempotent read-migration on next boot without dropping `request_appointments` (`TS-7`).
+    w1.gw.records.db.exec(`
+      CREATE TABLE IF NOT EXISTS request_appointments (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        appointed_by TEXT NOT NULL,
+        delegate_session_key TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        timeout_ms INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        revoked_by TEXT
+      ) WITHOUT ROWID
+    `);
     w1.gw.records.db
       .prepare(
         `INSERT INTO request_appointments
@@ -348,7 +362,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(legacyTableRow).toEqual({ id: 'migrated-apt' });
   });
 
-  it('enforces strict owner/host ACLs (ID-10, PB-1, PB-7, session tokens, KernelContext.rules) and non-session passOn refusal #ID-10 #PB-1 #PB-7 #PR-1', async () => {
+  it('enforces strict owner/host ACLs (ID-10, PB-1, PB-7, session tokens, KernelContext.rules) and non-session passOn refusal #IR-1 #ID-10 #PB-1 #PB-7 #PR-1', async () => {
     let modCtx!: KernelContext;
     let noOwnerByCtx!: KernelContext;
     const probeModule: ModuleManifest<Record<string, unknown>> = {
@@ -568,7 +582,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     });
   });
 
-  it('CLI `aio rules` supports list, add (--file and flags), test, remove, and error exit codes #RQ-7 #FD-1', async () => {
+  it('CLI `aio rules` supports list, add (--file and flags), test, remove, and error exit codes #IR-1 #RQ-7 #FD-1', async () => {
     const w = await daemon();
     const sock = ['--socket', w.config.socketPath];
 
@@ -740,9 +754,23 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       c1.rulesAdd({ id: 'ephemeral-cfg', on: ['request'], steps: [{ target: { kind: 'inbox' } }] }),
     ).rejects.toMatchObject({ code: 'conflict' });
 
-    // Seed legacy `request_appointments` rows:
+    // Seed legacy `request_appointments` table & rows (as on a pre-upgrade v1 DB):
     // - 1 valid row with BOTH `sessions` AND `agents` (must preserve OR semantics after migration!)
     // - 5 invalid rows (bare "*", empty scope, timeout too small, timeout too large, run:* delegate, high maxRisk)
+    w1.gw.records.db.exec(`
+      CREATE TABLE IF NOT EXISTS request_appointments (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        appointed_by TEXT NOT NULL,
+        delegate_session_key TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        timeout_ms INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        revoked_by TEXT
+      ) WITHOUT ROWID
+    `);
     const insApt = w1.gw.records.db.prepare(
       `INSERT INTO request_appointments
         (id, source, appointed_by, delegate_session_key, scope_json, timeout_ms, created_at)
@@ -865,7 +893,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(reused.rule).toMatchObject({ id: 'ephemeral-cfg', source: 'runtime', enabled: true });
   });
 
-  it('rules.test enriches live session context (agent, binding, isolated owner gate, pending-agent cycle, ended delegate) #RQ-6 #ID-10', async () => {
+  it('rules.test enriches live session context (agent, binding, isolated owner gate, pending-agent cycle, ended delegate) #IR-1 #RQ-6 #ID-10', async () => {
     const w = await daemon({
       raw: {
         policy: { owners: ['fake:alice'] },

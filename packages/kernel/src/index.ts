@@ -24,7 +24,7 @@ export * from './dispatches.js';
 export * from './request-wait.js';
 export * from './io-rules-plan.js';
 export * from './io-rules.js';
-export * from './appointed.js';
+export * from './io-rules-compat.js';
 export * from './feed-deliverer.js';
 export * from './records.js';
 export * from './token.js';

@@ -12,7 +12,7 @@ import { Waiter } from './wait.js';
  */
 
 /** Event kinds a listener can subscribe to. */
-export const LISTEN_KINDS = ['tell', 'session', 'timer', 'ask', 'answer', 'mail', 'ref.read'] as const;
+export const LISTEN_KINDS = ['tell', 'session', 'timer', 'ask', 'answer', 'mail', 'ref.read', 'request'] as const;
 export const ListenKind = Type.Union([
   Type.Literal('tell'),
   Type.Literal('session'),
@@ -21,6 +21,7 @@ export const ListenKind = Type.Union([
   Type.Literal('answer'),
   Type.Literal('mail'),
   Type.Literal('ref.read'),
+  Type.Literal('request'),
 ]);
 export type ListenKind = Static<typeof ListenKind>;
 
@@ -77,6 +78,8 @@ export const LISTEN_LIMITS = {
   lineMaxChars: 240,
   /** Maximum length of an optional body. */
   bodyMaxChars: 4096,
+  /** Maximum length of a bounded system IO rule prompt body in `listen_items`. */
+  ruleBodyMaxChars: 16_384,
   /** Maximum length of a framed line typed into a consented pane. */
   paneLineMaxChars: 200,
   /** Maximum length of a timer note. */
@@ -133,7 +136,7 @@ export const ListenItem = Type.Object({
   expect: ListenExpect,
   from: Type.String({ minLength: 1, maxLength: 512 }),
   summary: Type.String({ maxLength: LISTEN_LIMITS.lineMaxChars }),
-  body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.bodyMaxChars })),
+  body: Type.Optional(Type.String({ maxLength: LISTEN_LIMITS.ruleBodyMaxChars })),
   child: Type.Optional(Type.String({ maxLength: 512 })),
   event: Type.Optional(Type.String({ maxLength: 64 })),
   requestId: Type.Optional(Type.String({ maxLength: 128 })),
@@ -375,7 +378,7 @@ export function formatListenLine(items: readonly Pick<ListenItem, 'kind' | 'expe
   if (!items.length) return '[aio wake] pending items — run aio listen --once --json';
   const tail = ' — run aio listen --once --json';
   const latest = items[items.length - 1]!;
-  const tag = latest.expect === 'reply' ? '[aio request]' : latest.kind === 'timer' ? '[aio timer]' : latest.kind === 'session' ? '[aio session]' : '[aio notice]';
+  const tag = latest.expect === 'reply' || latest.kind === 'request' ? '[aio request]' : latest.kind === 'timer' ? '[aio timer]' : latest.kind === 'session' ? '[aio session]' : '[aio notice]';
   const from = cleanOneLine(latest.from, 40).replaceAll('"', "'");
   const countPrefix = items.length > 1 ? `${items.length} items (latest from ${from}): "` : `from ${from}: "`;
   const head = `${tag} ${countPrefix}`;

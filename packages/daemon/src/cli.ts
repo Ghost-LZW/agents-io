@@ -109,11 +109,11 @@ local ends (as the local principal)
   aio notify    [--all] [--follow] [--json] [--no-ack]                (what the runs and sessions you wait on did; marks it read unless
                                                                        --no-ack; --json: one notice per line)
   aio requests  [--session <key>] [--parked | --by-agent [--since <dur>] [--limit <n>]] [--json]
-  aio requests  overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-appointment] [--json]
+  aio requests  overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-rule | --revoke-appointment] [--json]
                                                                       (open pending requests across sessions, oldest first;
                                                                        --parked: also show recently expired/parked requests with resume hints;
-                                                                       --by-agent: list decisions answered by appointed agents;
-                                                                       overturn: record owner correction/override of an appointed-agent decision;
+                                                                       --by-agent: list decisions answered by delegate agents;
+                                                                       overturn: record owner correction/override of an agent-answered decision;
                                                                        --json: { requests, parked? } / { decisions } / overturn result; 65 not_found, 69 older daemon, 77 not allowed)
   aio appoint   add --delegate <sessionKey> (--agent <name>… | --session <key>…) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]
   aio appoint   list [--all] [--json] | remove <id> [--json]
@@ -147,10 +147,12 @@ local ends (as the local principal)
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
                                                                        pane typing (line/observed input) requires echo-proved consent from inside that pane)
-  aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--json]
-                                                                      (answers what a child you wait on asks, as you; --always: allow it
-                                                                       for the rest of the session; --choose: the options as numbered, one
-                                                                       question; ";" between questions; 1 not answered (it says why))
+  aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
+                                                                      (answers an open request as owner, or as a delegated agent session under a rule grant;
+                                                                       --always: owner-only allow for the rest of the session; --pass-on: delegated agent
+                                                                       sessions only (hands back to next step / owner); --note: optional rationale (<=1000 chars);
+                                                                       --choose: the options as numbered, one question; ";" between questions;
+                                                                       65 refused/grant_expired/out_of_rule_scope/decision_not_allowed, 77 forbidden/self_resolution_forbidden)
   aio stop      [--session <key>] [--clear] [--op-id <id>] [--dry-run] [--json]
                                                                       (stops the session's running turn, as /interrupt in aio attach; --clear also
                                                                        drops its queued inputs; nothing running: exit 0, "nothing running";
@@ -601,11 +603,13 @@ export function parseCli(argv: string[]): CliArgs {
         'max-risk': { type: 'string' },
         token: { type: 'string' },
         'pass-up': { type: 'boolean' },
+        'pass-on': { type: 'boolean' },
         'by-agent': { type: 'boolean' },
         since: { type: 'string' },
         answer: { type: 'string' },
         interrupt: { type: 'boolean' },
         'revoke-appointment': { type: 'boolean' },
+        'revoke-rule': { type: 'boolean' },
       },
     });
   } catch (e) {
@@ -1949,7 +1953,7 @@ async function appointedSupported(client: LocalClient): Promise<boolean> {
 }
 
 async function requestsOverturnCmd(a: CliArgs, rest: string[]): Promise<number> {
-  const usage = 'usage: aio requests overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-appointment] [--json]';
+  const usage = 'usage: aio requests overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-rule | --revoke-appointment] [--json]';
   const [sessionKey, requestId, ...extra] = rest;
   if (!sessionKey || !requestId || extra.length > 0) throw new ConfigError(usage);
   const allow = a.values.allow === true;
@@ -1984,6 +1988,7 @@ async function requestsOverturnCmd(a: CliArgs, rest: string[]): Promise<number> 
     ...(note !== undefined ? { note } : {}),
     ...(a.values.interrupt === true ? { interrupt: true } : {}),
     ...(a.values['revoke-appointment'] === true ? { revokeAppointment: true } : {}),
+    ...(a.values['revoke-rule'] === true ? { revokeRule: true } : {}),
   };
   let client: LocalClient;
   try {
@@ -2879,6 +2884,8 @@ async function requestCmd(a: CliArgs): Promise<number> {
         return emitCliError(a, e, 77);
       }
       if (
+        e.code === 'grant_expired' ||
+        e.code === 'out_of_rule_scope' ||
         e.code === 'review_expired' ||
         e.code === 'out_of_appointment_scope' ||
         e.code === 'decision_not_allowed' ||
@@ -4989,15 +4996,35 @@ function formatDispatchesTable(rows: DispatchRecord[]): string[] {
  */
 async function answerCmd(a: CliArgs): Promise<number> {
   const [first, requestId, ...why] = a.rest;
-  const usage = 'usage: aio answer <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>)';
+  const sessionTokenMode = Boolean(sessionTokenFromEnv());
+  const usage = sessionTokenMode
+    ? 'usage: aio answer <session key> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]'
+    : 'usage: aio answer <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--note <text>] [--json]';
   if (!first || !requestId) throw new ConfigError(usage);
   const choose = str(a, 'choose');
   const text = str(a, 'text');
+  const note = str(a, 'note');
+  if (note !== undefined && note.length > 1000) {
+    return emitCliError(a, new CommandError('bad_request', '--note must be at most 1000 characters'), 65);
+  }
+  const passOn = a.values['pass-on'] === true;
   // --always: allow for the rest of the session (`allow_session`, /approve <id> always in aio attach); alone or with --allow.
   const always = a.values.always === true;
+  if (!sessionTokenMode && passOn) {
+    return emitCliError(a, new CommandError('bad_request', `${usage}: --pass-on is only available to delegated agent sessions`), 65);
+  }
+  if (sessionTokenMode && always) {
+    return emitCliError(a, new CommandError('decision_not_allowed', 'delegate agents cannot use --always (allow_session is forbidden)'), 65);
+  }
   const allow = a.values.allow === true || always;
-  const given = [allow, a.values.deny === true, choose !== undefined, text !== undefined].filter(Boolean).length;
-  if (given !== 1) throw new ConfigError(`${usage}: give exactly one of --allow (--always), --deny, --choose, --text`);
+  const given = [allow, a.values.deny === true, choose !== undefined, text !== undefined, passOn].filter(Boolean).length;
+  if (given !== 1) {
+    throw new ConfigError(
+      sessionTokenMode
+        ? `${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-on`
+        : `${usage}: give exactly one of --allow (--always), --deny, --choose, --text`,
+    );
+  }
   if (why.length && a.values.deny !== true) throw new ConfigError(usage);
   let client: LocalClient;
   try {
@@ -5007,6 +5034,81 @@ async function answerCmd(a: CliArgs): Promise<number> {
     throw e;
   }
   try {
+    if (client.isSessionTokenMode) {
+      let resolveCmd:
+        | { type: 'resolve'; sessionKey: string; requestId: string; passOn: true; note?: string }
+        | { type: 'resolve'; sessionKey: string; requestId: string; decision: Decision; note?: string };
+      if (passOn) {
+        resolveCmd = {
+          type: 'resolve',
+          sessionKey: first,
+          requestId,
+          passOn: true,
+          ...(note !== undefined ? { note } : {}),
+        };
+      } else {
+        let decision: Decision;
+        if (allow) decision = { kind: 'allow_once' };
+        else if (a.values.deny === true) decision = { kind: 'deny', ...(why.length ? { message: why.join(' ') } : {}) };
+        else if (choose !== undefined) decision = { kind: 'answer', answers: { '*choose': choose } };
+        else {
+          const rawText = text!;
+          if (rawText.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(rawText) as unknown;
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new ConfigError('aio answer: --text JSON must be an object keyed by question id');
+              }
+              decision = { kind: 'answer', answers: parsed as Record<string, string | string[]> };
+            } catch (e) {
+              if (e instanceof ConfigError) throw e;
+              throw new ConfigError('aio answer: --text must be plain text or a JSON object');
+            }
+          } else {
+            decision = { kind: 'answer', answers: { '*': rawText } };
+          }
+        }
+        resolveCmd = {
+          type: 'resolve',
+          sessionKey: first,
+          requestId,
+          decision,
+          ...(note !== undefined ? { note } : {}),
+        };
+      }
+      try {
+        const res = await client.command<{
+          ok?: boolean;
+          action?: string;
+          sessionKey?: string;
+          requestId?: string;
+          settled?: boolean;
+          escalated?: boolean;
+        }>(resolveCmd);
+        if (a.values.json) print(res);
+        else console.log(`${res.action ?? (passOn ? 'pass_on' : 'answer')}\t${res.sessionKey ?? first}\t${res.requestId ?? requestId}`);
+        return 0;
+      } catch (e) {
+        if (!(e instanceof CommandError)) throw e;
+        if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'self_resolution_forbidden') {
+          return emitCliError(a, e, 77);
+        }
+        if (
+          e.code === 'grant_expired' ||
+          e.code === 'out_of_rule_scope' ||
+          e.code === 'review_expired' ||
+          e.code === 'out_of_appointment_scope' ||
+          e.code === 'decision_not_allowed' ||
+          e.code === 'high_risk_human_only' ||
+          e.code === 'bad_request' ||
+          e.code === 'request_expired'
+        ) {
+          return emitCliError(a, e, 65);
+        }
+        return emitCliError(a, e);
+      }
+    }
+
     let child: string | undefined;
     try {
       const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
@@ -5053,7 +5155,13 @@ async function answerCmd(a: CliArgs): Promise<number> {
       decision = { kind: 'answer', answers };
     }
     try {
-      await client.command({ type: 'resolve', sessionKey: child, requestId, decision });
+      await client.command({
+        type: 'resolve',
+        sessionKey: child,
+        requestId,
+        decision,
+        ...(note !== undefined ? { note } : {}),
+      });
     } catch (e) {
       if (e instanceof CommandError) {
         if (e.code === 'request_expired') {
@@ -5065,12 +5173,25 @@ async function answerCmd(a: CliArgs): Promise<number> {
           }
           return 65;
         }
+        if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'self_resolution_forbidden') {
+          return emitCliError(a, e, 77);
+        }
+        if (
+          e.code === 'grant_expired' ||
+          e.code === 'out_of_rule_scope' ||
+          e.code === 'review_expired' ||
+          e.code === 'out_of_appointment_scope' ||
+          e.code === 'decision_not_allowed' ||
+          e.code === 'high_risk_human_only'
+        ) {
+          return emitCliError(a, e, 65);
+        }
         console.error(`aio answer: not answered: ${e.code}${e.message && e.message !== e.code ? ` (${e.message})` : ''}`);
         return 1;
       }
       throw e;
     }
-    if (a.values.json) print({ sessionKey: child, requestId, decision: decision.kind, answered: true });
+    if (a.values.json) print({ sessionKey: child, requestId, decision: decision.kind, answered: true, ...(note !== undefined ? { note } : {}) });
     console.error(`answered ${requestId} in ${child}`);
     return 0;
   } finally {
@@ -6527,10 +6648,16 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 export function exitCodeFor(e: unknown): number {
   if (e instanceof ConfigError) return 2;
   if (e instanceof DaemonUnavailable || e instanceof TokenError) return 69;
-  if (e instanceof CommandError && (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session')) return 77;
+  if (e instanceof CommandError && (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session' || e.code === 'self_resolution_forbidden')) return 77;
   // A daemon without feature `waits` is as unavailable as no daemon; too many waits: try again later (EX_TEMPFAIL).
   if (e instanceof CommandError && e.code === 'no_waits') return 69;
   if (e instanceof CommandError && (e.retryable === true || e.code === 'limit' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy')) return 75;
+  if (
+    e instanceof CommandError &&
+    ['grant_expired', 'out_of_rule_scope', 'review_expired', 'out_of_appointment_scope', 'decision_not_allowed', 'high_risk_human_only', 'request_expired'].includes(e.code)
+  ) {
+    return 65;
+  }
   if (e instanceof CommandError && ['unknown_agent', 'not_task_agent', 'bad_cwd', 'bad_env', 'bad_run_id', 'invalid_frame', 'invalid', 'task_agent', 'unknown_agent', 'conflict', 'empty_input', 'bad_override', 'bad_input_id', 'bad_correlation', 'input_id_taken', 'unknown_backend', 'key_exists'].includes(e.code)) return 2;
   return 1;
 }

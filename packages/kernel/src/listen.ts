@@ -31,10 +31,13 @@ import {
   ListenManager,
   OWNER_LABEL,
   waitNoticeLine,
+  type EnqueueItemResult,
+  type EnqueueRuleItemInput,
   type Hub,
   type ListenLimits,
   type ListenTimerChange,
   type PushDeliveryOutcome,
+  type RuleListenItemMeta,
   type TimerDeliveryOutcome,
   type WaitDelivery,
 } from '@agents-io/session';
@@ -72,6 +75,8 @@ export interface KernelListenDeps {
   targetInfo(target: string): TargetInfo | undefined;
   /** Whether `target` is a hosted session eligible for direct self-wake timer delivery (false for hand-opened observed terminals). */
   isHostedTarget?(target: string): boolean;
+  /** Whether `target` is a hand-opened observed terminal (`RF-17`). */
+  isObservedTarget?(target: string): boolean;
   /** Classify whether a hosted target can be resumed for a due follow-up timer (aligned with `adoptRunningTurns`). */
   canResumeForTimer?(target: string): TimerResumeCheck;
   /**
@@ -111,6 +116,16 @@ export interface KernelListenDeps {
     channelContext: Record<string, string | number | boolean>,
     markDelivered?: () => void,
   ): Promise<TimerDeliveryOutcome>;
+  /**
+   * Deliver ONE IO rule `kind === 'request'` item directly as a queued hosted `system` input
+   * (`origin.adapter = 'rule'`, `WN-3` atomic `Hub.batch` via `markDelivered`).
+   */
+  deliverRuleItem?(
+    target: string,
+    item: ListenItem,
+    meta: RuleListenItemMeta,
+    markDelivered: () => void,
+  ): Promise<PushDeliveryOutcome>;
   /** Type ONE framed line (≤ 200 chars) into an echo-consented observed pane via the checked OV-4 path. */
   deliverPaneLine(target: string, line: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
   /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
@@ -165,8 +180,10 @@ export class KernelListen {
       ...(d.now ? { now: d.now } : {}),
       ...(d.limits ? { limits: d.limits } : {}),
       ...(d.isHostedTarget ? { isHostedTarget: (target) => d.isHostedTarget!(target) } : {}),
+      ...(d.isObservedTarget ? { isObservedTarget: (target) => d.isObservedTarget!(target) } : {}),
       onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),
       ...(d.deliverTimerInput ? { onDeliverTimer: (item, timer, markDelivered) => this.handleDeliverTimer(item, timer, markDelivered) } : {}),
+      ...(d.deliverRuleItem ? { onDeliverRuleItem: (item, meta, markDelivered) => d.deliverRuleItem!(item.target, item, meta, markDelivered) } : {}),
       onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
       onSelfWakeLimit: (target, count, pausedCount, trippedAt) => this.handleSelfWakeLimit(target, count, pausedCount, trippedAt),
       ...(d.onTimerChange ? { onTimerChange: (ev) => d.onTimerChange!(ev) } : {}),
@@ -203,6 +220,16 @@ export class KernelListen {
   /** Reset consecutive self-wake streak for `target` (e.g. human input, external event, or owner resume). */
   resetStreak(target: string): void {
     this.manager.resetStreak(target);
+  }
+
+  /** Enqueue a bounded IO rule item (`kind: 'request'`, `skipRateCheck: true`, body up to 16_384 chars). */
+  enqueueRuleItem(input: EnqueueRuleItemInput): EnqueueItemResult {
+    return this.manager.enqueueRuleItem(input);
+  }
+
+  /** Drop a pending listen item if not yet delivered or claimed in-flight. */
+  dropPendingItem(itemId: string): boolean {
+    return this.manager.dropPendingItem(itemId);
   }
 
   /** Write one wait-free owner feed notice (`WN-9`) for a timer that could not be delivered. */

@@ -3,7 +3,6 @@ import {
   checkCompactedBody,
   checkLaunchRecord,
   classifyRequestRisk,
-  riskRank,
   routeKey,
   type AgentResolver,
   type BodyOf,
@@ -73,50 +72,41 @@ export interface ModelReviewArgs {
  */
 export type ModelReviewer = (args: ModelReviewArgs) => Promise<Decision | { escalate: true; reason?: string; resolver?: Resolver }>;
 
-/** Default maximum causal delegation chain depth for appointed-agent reviews (`RQ-8`). */
+/** Default maximum causal delegation chain depth for agent delegation rules (`RQ-8`, `io.rules`). */
 export const DEFAULT_MAX_DELEGATION_DEPTH = 3;
 
-export interface AgentReviewArgs {
-  sessionKey: string;
+/** Read-only snapshot of an open pending request inside `Lane`. */
+export interface PendingRequestSnapshot {
+  requestId: string;
+  body: BodyOf<'request.opened'>;
+  resolver: Resolver;
   turnId?: string;
   turnKey: string;
-  request: BodyOf<'request.opened'>;
-  ctx: TurnContext;
-  resolver: AgentResolver;
-  /** Effective causal chain including `sessionKey`: `[...(ctx.delegationChain ?? []), sessionKey]`. */
-  chain: string[];
   openedAt: number;
-  deadlineAt: number;
+  waitingSince: number;
   riskLevel: RequestRiskLevel;
-  /** The harness's own form of the request (its `request.opened` event's `native`). */
-  native?: unknown;
-  signal: AbortSignal;
+  waitState: RequestWaitState;
+  screen?: boolean;
+  confirmed?: boolean;
+  agentSessionKey?: string;
+  appointmentId?: string;
+  appointedBy?: string;
+  agentDeadlineAt?: number;
+  passUp?: RequestPassUp;
 }
 
-export type AgentReviewOutcome =
-  | {
-      action: 'answer';
-      decision: Decision;
-      by: {
-        id: string;
-        where?: string;
-        appointedBy: string;
-        appointmentId: string;
-      };
-      note?: string;
-    }
-  | {
-      action: 'pass_up';
-      reason: string;
-      note?: string;
-      by?: string;
-    };
-
-/**
- * Host-provided appointed-agent reviewer (`RQ-8`). Invokes the appointed interactive agent session
- * and resolves either with a scoped `answer` or a `pass_up` (with findings) to escalate to `human`.
- */
-export type AgentReviewer = (args: AgentReviewArgs) => Promise<AgentReviewOutcome>;
+/** Options for `Lane.reopenRequest` when transitioning a pending request to a new resolver. */
+export interface ReopenRequestOptions {
+  passUp?: RequestPassUp;
+  waitingSince?: number;
+  agentDeadlineAt?: number;
+  appendPassUpNote?: boolean;
+  notice?: {
+    code: BodyOf<'notice'>['code'];
+    message: string;
+    level?: 'detail' | 'primary';
+  };
+}
 
 /** Policy parameters governing request reminders, expiry/parking, and declared question defaults (`RQ-7`). */
 export interface RequestWaitPolicy {
@@ -387,8 +377,6 @@ export interface LaneOptions {
   mcp?: LaneMcp | ((args: { sessionKey: string; generation: number; harnessId: string }) => LaneMcp | undefined);
   harnessOptions?: Record<string, unknown>;
   modelReviewer?: ModelReviewer;
-  /** Appointed-agent reviewer invoked for `resolver.kind === 'agent'` (`RQ-8`). */
-  agentReviewer?: AgentReviewer;
   /** Maximum causal delegation chain depth before escalating to `human` (default `3`, `RQ-8`). */
   maxDelegationDepth?: number;
   /** Owner principals eligible to preempt a `pending_agent` request directly (`RQ-8`). */
@@ -1545,26 +1533,80 @@ export class Lane {
   }
 
   /**
-   * Deterministically pass up any open `pending_agent` requests to `human` (e.g. before two-slot
-   * handover so a rolled-back binary never encounters an unrecognized `resolver.kind === 'agent'`,
-   * TS-7 / RQ-8).
+   * Re-open a pending request with a new resolver (e.g. transitioning from `agent` to the next
+   * `agent` step or to `human` waiting). Preserves immutable `openedAt` & `turnKey` in the log,
+   * updates `waitingSince` & `passUp`, emits `request.opened`, and re-arms `requestScheduler`
+   * inside `Lane.serial()`.
    */
-  passUpPendingAgentRequests(reason = 'host_handover'): Promise<string[]> {
+  reopenRequest(requestId: string, resolver: Resolver, opts?: ReopenRequestOptions): Promise<boolean> {
     return this.serial(async () => {
-      if (this.closed) return [];
-      const escalated: string[] = [];
-      for (const [id, p] of [...this.requests]) {
-        if (p.resolver.kind !== 'agent') continue;
-        const ctx = this.context(p.turnId);
-        const note =
-          reason === 'host_handover'
-            ? 'Host handover in progress; escalated to human.'
-            : `Escalated to human (${reason}).`;
-        await this.escalateFromAgent(id, p, { by: p.resolver.sessionKey, reason, note }, ctx, this.generation);
-        escalated.push(id);
-      }
-      return escalated;
+      if (this.closed) return false;
+      const p = this.requests.get(requestId);
+      if (!p) return false;
+      return this.applyReopenRequest(requestId, p, resolver, opts, this.generation);
     });
+  }
+
+  /**
+   * Resolve a pending request inside `Lane.serial()`, with optional `byOverride` (used by `Gateway`
+   * when an authorized session caller resolves a rule-delegated request with `by.kind = 'agent'`).
+   * `Lane.settle()` still enforces `RQ-6` high-risk refusal, `allow_session`/`native` refusal, and
+   * observed screen-card human-only refusal.
+   */
+  resolveRequest(
+    requestId: string,
+    decision: Decision,
+    origin: Origin,
+    opts?: { onBehalfOf?: string; byOverride?: ResolvedBy; reason?: string; expectedTurnKey?: string },
+  ): Promise<CommandResult> {
+    return this.serial(() => {
+      if (this.closed) return Promise.resolve({ ok: false, reason: 'closed' } as const);
+      return this.resolveCommand(
+        requestId,
+        decision,
+        origin,
+        opts?.onBehalfOf,
+        opts?.byOverride,
+        opts?.reason,
+        opts?.expectedTurnKey,
+      );
+    });
+  }
+
+  /** Read-only snapshot of a pending request currently held by this lane. */
+  pendingRequest(requestId: string): PendingRequestSnapshot | undefined {
+    const p = this.requests.get(requestId);
+    return p ? this.toPendingSnapshot(requestId, p) : undefined;
+  }
+
+  /** Read-only snapshots of all pending requests currently held by this lane. */
+  pendingRequests(): PendingRequestSnapshot[] {
+    const out: PendingRequestSnapshot[] = [];
+    for (const [id, p] of this.requests) {
+      out.push(this.toPendingSnapshot(id, p));
+    }
+    return out;
+  }
+
+  private toPendingSnapshot(requestId: string, p: PendingRequest): PendingRequestSnapshot {
+    return {
+      requestId,
+      body: p.body,
+      resolver: p.resolver,
+      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+      turnKey: requestTurnKey(p.turnId, p.openedAt),
+      openedAt: p.openedAt,
+      waitingSince: p.waitingSince,
+      riskLevel: p.riskLevel,
+      waitState: p.waitState,
+      ...(p.screen ? { screen: true } : {}),
+      ...(p.confirmed !== undefined ? { confirmed: p.confirmed } : {}),
+      ...(p.agentSessionKey !== undefined ? { agentSessionKey: p.agentSessionKey } : {}),
+      ...(p.appointmentId !== undefined ? { appointmentId: p.appointmentId } : {}),
+      ...(p.appointedBy !== undefined ? { appointedBy: p.appointedBy } : {}),
+      ...(p.agentDeadlineAt !== undefined ? { agentDeadlineAt: p.agentDeadlineAt } : {}),
+      ...(p.passUp !== undefined ? { passUp: p.passUp } : {}),
+    };
   }
 
   /**
@@ -2048,11 +2090,15 @@ export class Lane {
     const o = this.observeDeclaration();
     if (!o) return undefined;
     if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
-    // A tab agents-io started (`origin === 'pane'`) accepts trusted kernel system wakes (listen, timer, schedule, host).
+    // A tab agents-io started (`origin === 'pane'`) accepts trusted kernel system wakes (listen, timer, schedule, rule, host).
     if (
       o.origin === 'pane' &&
       input.origin.kind === 'system' &&
-      (input.origin.adapter === 'listen' || input.origin.adapter === 'timer' || input.origin.adapter === 'schedule' || input.origin.adapter === 'host')
+      (input.origin.adapter === 'listen' ||
+        input.origin.adapter === 'timer' ||
+        input.origin.adapter === 'schedule' ||
+        input.origin.adapter === 'rule' ||
+        input.origin.adapter === 'host')
     ) {
       return undefined;
     }
@@ -3671,17 +3717,33 @@ export class Lane {
           }
           if (existing.resolver.kind === 'agent') {
             // Deterministic restart rule (RQ-8, RS-7): pass up any previously `pending_agent` request
-            // immediately to `human` so no appointed review is ever stranded across SIGKILL.
+            // immediately to `human` so no agent delegation is ever stranded across SIGKILL.
             const ctx = this.context(existing.turnId ?? e.turnId);
-            await this.escalateFromAgent(
+            const now = Date.now();
+            const passUp: RequestPassUp = {
+              by: existing.resolver.sessionKey,
+              at: now,
+              reason: HOST_RESTARTED,
+              note: 'Host restarted while appointed agent review was pending.',
+            };
+            const next = await this.resolveEscalatedFromAgent(
+              existing.body,
+              ctx,
+              existing.resolver.escalate,
+              this.turn?.owner ?? ctx.owner ?? null,
+            );
+            await this.applyReopenRequest(
               b.requestId,
               existing,
+              next,
               {
-                by: existing.resolver.sessionKey,
-                reason: HOST_RESTARTED,
-                note: 'Host restarted while appointed agent review was pending.',
+                passUp,
+                waitingSince: now,
+                notice: {
+                  code: 'request_appointed_escalated',
+                  message: `Escalated request "${existing.body.title}" from ${passUp.by} (${passUp.reason}): ${passUp.note}`,
+                },
               },
-              ctx,
               gen,
             );
             return;
@@ -3799,45 +3861,18 @@ export class Lane {
     if (resolver.kind === 'model' && !this.o.modelReviewer) resolver = resolver.escalate ?? (await this.escalate(b, ctx));
 
     const riskLevel = classifyRequestRisk(b);
-    let effectiveChain: string[] | undefined;
     if (resolver.kind === 'agent') {
-      const maxDepth = Math.max(1, Math.floor(this.o.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH));
-      const chain: string[] = [];
-      const seenChain = new Set<string>();
-      for (const sk of [...(ctx.delegationChain ?? []), ...(resolver.chain ?? [])]) {
-        if (sk && !seenChain.has(sk)) {
-          seenChain.add(sk);
-          chain.push(sk);
-        }
-      }
-      if (!seenChain.has(this.sessionKey)) chain.push(this.sessionKey);
-
+      // Passive defense-in-depth guards (`RQ-6`, `RQ-8`): Lane never orchestrates agent reviews,
+      // but never leaves an obviously high-risk or self-targeted request in `pending_agent`.
       let refusalCode: string | undefined;
       let refusalDetail: string | undefined;
-      if (!this.o.agentReviewer) {
-        refusalCode = 'agent_reviewer_unavailable';
-        refusalDetail = 'no appointed-agent reviewer is configured';
-      } else if (riskLevel === 'high') {
+      if (riskLevel === 'high' || b.kind === 'permissions') {
         refusalCode = 'high_risk_human_only';
-        refusalDetail = `high-risk request "${b.title}" (${b.kind}) cannot be delegated to an appointed agent`;
+        refusalDetail = `high-risk request "${b.title}" (${b.kind}) cannot be delegated to an agent`;
       } else if (resolver.sessionKey === this.sessionKey) {
         refusalCode = 'self_resolution_forbidden';
         refusalDetail = `session ${this.sessionKey} cannot resolve its own request "${b.title}"`;
-      } else if (
-        b.kind === 'permissions' ||
-        !resolver.kinds.includes(b.kind) ||
-        riskRank(riskLevel) > riskRank(resolver.maxRisk)
-      ) {
-        refusalCode = 'out_of_appointment_scope';
-        refusalDetail = `request "${b.title}" (${b.kind}, risk ${riskLevel}) is outside appointment ${resolver.appointmentId} scope`;
-      } else if (chain.includes(resolver.sessionKey)) {
-        refusalCode = 'delegation_cycle';
-        refusalDetail = `delegation cycle detected (${[...chain, resolver.sessionKey].join(' -> ')})`;
-      } else if (chain.length >= maxDepth) {
-        refusalCode = 'delegation_depth_exceeded';
-        refusalDetail = `delegation chain depth ${chain.length} reached limit ${maxDepth}`;
       }
-
       if (refusalCode !== undefined) {
         this.emit({
           ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}),
@@ -3850,8 +3885,6 @@ export class Lane {
           },
         });
         resolver = await this.resolveEscalatedFromAgent(b, ctx, resolver.escalate, owner);
-      } else {
-        effectiveChain = chain;
       }
     }
 
@@ -3935,7 +3968,7 @@ export class Lane {
         this.startReview(b.requestId, p, resolver, ctx, owner, gen, e.native);
         return;
       case 'agent':
-        this.startAgentReview(b.requestId, p, resolver, ctx, gen, effectiveChain!, e.native);
+        // Passive `resolver.kind === 'agent'` marker: IO Rules engine drives delivery, grant, timeout, and pass-on.
         this.refreshState();
         return;
       case 'human':
@@ -4085,160 +4118,18 @@ export class Lane {
   }
 
   /**
-   * Invoke the appointed-agent reviewer outside `serial()` with a bounded `agent_timeout` timer.
-   * Timeout, error, abort, or explicit `pass_up` always escalates to `human` (`RQ-8`).
+   * Re-open an existing pending request with a new resolver inside `Lane.serial()`.
+   * Preserves immutable `openedAt` & `turnId`, updates `waitingSince` & `passUp`, emits an
+   * optional notice and re-emits `request.opened`, and arms `requestScheduler` for human/host resolvers.
    */
-  private startAgentReview(
+  private async applyReopenRequest(
     id: string,
     p: PendingRequest,
-    r: AgentResolver,
-    ctx: TurnContext,
+    resolver: Resolver,
+    opts: ReopenRequestOptions | undefined,
     gen: number,
-    effectiveChain: string[],
-    native: unknown,
-  ): void {
-    const abort = new AbortController();
-    p.abort = abort;
-    const deadlineAt = p.agentDeadlineAt ?? Date.now() + r.timeoutMs;
-    this.armAgentTimeout(id, p, ctx, gen, deadlineAt);
-    const reviewer = this.o.agentReviewer!;
-    void reviewer({
-      sessionKey: this.sessionKey,
-      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
-      turnKey: requestTurnKey(p.turnId, p.openedAt),
-      request: p.body,
-      ctx,
-      resolver: r,
-      chain: [...effectiveChain],
-      openedAt: p.openedAt,
-      deadlineAt,
-      riskLevel: p.riskLevel,
-      ...(native !== undefined ? { native } : {}),
-      signal: abort.signal,
-    })
-      .catch(
-        (err: unknown): AgentReviewOutcome => ({
-          action: 'pass_up',
-          reason: abort.signal.aborted ? 'agent_aborted' : 'agent_turn_failed',
-          note: errMsg(err),
-          by: r.sessionKey,
-        }),
-      )
-      .then((out) =>
-        this.serial(async () => {
-          if (this.closed || this.requests.get(id) !== p) return; // already settled, preempted, timed out, or withdrawn
-          if (out.action === 'answer') {
-            if (p.timer) {
-              clearTimeout(p.timer);
-              p.timer = undefined;
-            }
-            const risk = classifyRequestRisk(p.body);
-            const decisionKindOk =
-              out.decision.kind === 'allow_once' || out.decision.kind === 'deny' || out.decision.kind === 'answer';
-            if (
-              risk === 'high' ||
-              p.body.kind === 'permissions' ||
-              !r.kinds.includes(p.body.kind) ||
-              riskRank(risk) > riskRank(r.maxRisk) ||
-              !decisionKindOk ||
-              !decisionAllowed(p.body, out.decision)
-            ) {
-              const reason = risk === 'high' ? 'high_risk_human_only' : !decisionKindOk ? 'decision_not_allowed' : 'out_of_appointment_scope';
-              await this.escalateFromAgent(
-                id,
-                p,
-                {
-                  by: r.sessionKey,
-                  reason,
-                  note: `Appointed agent decision (${out.decision.kind}) rejected: ${reason}.`,
-                },
-                ctx,
-                gen,
-              );
-              return;
-            }
-            const whereClean = sanitizeWhere(out.by.where ?? `appointed:${r.sessionKey}`);
-            const by: ResolvedBy = {
-              kind: 'agent',
-              id: out.by.id,
-              ...(whereClean ? { where: whereClean } : {}),
-              appointedBy: out.by.appointedBy || r.appointedBy,
-              appointmentId: out.by.appointmentId || r.appointmentId,
-            };
-            const settled = await this.settle(id, out.decision, by, 'appointed_agent');
-            if (!settled && this.requests.get(id) === p) {
-              await this.escalateFromAgent(
-                id,
-                p,
-                {
-                  by: r.sessionKey,
-                  reason: 'agent_settle_rejected',
-                  note: 'Appointed agent decision could not be applied.',
-                },
-                ctx,
-                gen,
-              );
-            }
-            return;
-          }
-          await this.escalateFromAgent(
-            id,
-            p,
-            {
-              by: out.by ?? r.sessionKey,
-              reason: out.reason || 'agent_pass_up',
-              ...(out.note !== undefined ? { note: out.note } : {}),
-            },
-            ctx,
-            gen,
-          );
-        }),
-      )
-      .catch(() => undefined); // failures are recorded inside; never an unhandled rejection
-  }
-
-  /** Arm bounded `agent_timeout` timer for an active `pending_agent` review (always escalates to `human`, never answers). */
-  private armAgentTimeout(id: string, p: PendingRequest, ctx: TurnContext, gen: number, deadlineAt: number): void {
-    if (p.timer) {
-      clearTimeout(p.timer);
-      p.timer = undefined;
-    }
-    const ms = Math.min(MAX_TIMER_MS, Math.max(0, deadlineAt - Date.now()));
-    p.timer = setTimeout(() => {
-      void this.serial(async () => {
-        if (this.closed || this.requests.get(id) !== p) return;
-        if (Date.now() < deadlineAt) {
-          this.armAgentTimeout(id, p, ctx, gen, deadlineAt);
-          return;
-        }
-        const by = p.resolver.kind === 'agent' ? p.resolver.sessionKey : p.agentSessionKey ?? 'agent';
-        await this.escalateFromAgent(
-          id,
-          p,
-          { by, reason: 'agent_timeout', note: 'Appointed agent review timed out.' },
-          ctx,
-          gen,
-        );
-      }).catch(() => undefined);
-    }, ms);
-    p.timer.unref?.();
-  }
-
-  /**
-   * Escalate an open `pending_agent` request to `human` (`RQ-8`): clears the agent timer, aborts
-   * the delegate review, preserves original `openedAt`, resets `waitingSince = now`, attaches
-   * bounded `passUp` findings, re-emits `request.opened`, and arms Part A human milestones.
-   */
-  private async escalateFromAgent(
-    id: string,
-    p: PendingRequest,
-    info: { by: string; reason: string; note?: string },
-    ctx: TurnContext,
-    gen: number,
-  ): Promise<void> {
-    if (this.closed || this.requests.get(id) !== p) return;
-    if (p.resolver.kind !== 'agent') return;
-    const agentResolver = p.resolver;
+  ): Promise<boolean> {
+    if (this.closed || this.requests.get(id) !== p) return false;
     if (p.timer) {
       clearTimeout(p.timer);
       p.timer = undefined;
@@ -4246,22 +4137,23 @@ export class Lane {
     p.abort?.abort();
     p.abort = undefined;
 
-    const escalatedAt = Date.now();
-    const clippedNote = info.note ? clipPassUpNote(info.note, 1000) : undefined;
-    const passUp: RequestPassUp = {
-      by: info.by || agentResolver.sessionKey,
-      at: escalatedAt,
-      reason: info.reason,
-      ...(clippedNote ? { note: clippedNote } : {}),
-    };
+    const now = opts?.waitingSince ?? Date.now();
+    const passUp = opts?.passUp
+      ? {
+          ...opts.passUp,
+          ...(opts.passUp.note !== undefined ? { note: clipPassUpNote(opts.passUp.note, 1000) } : {}),
+        }
+      : p.passUp;
+    const ctx = this.context(p.turnId);
 
-    const owner = this.turn?.owner ?? ctx.owner ?? null;
-    let next = await this.resolveEscalatedFromAgent(p.body, ctx, agentResolver.escalate, owner);
+    let next: Resolver = resolver;
     if (next.kind === 'human') {
-      next = {
-        ...next,
-        note: formatPassUpHumanNote(next.note, passUp),
-      };
+      if (passUp && opts?.appendPassUpNote !== false) {
+        next = {
+          ...next,
+          note: formatPassUpHumanNote(next.note, passUp),
+        };
+      }
       const t = this.turn && (!p.turnId || this.turn.turnId === p.turnId) ? this.turn : undefined;
       if (t) {
         const control = t.live?.controlRoute;
@@ -4279,52 +4171,77 @@ export class Lane {
 
     const waitPolicy = this.resolveWaitPolicy(p.body, ctx, next);
     const declaredDefaults = !p.screen ? validateDeclaredDefaults(p.body) : undefined;
-    const expiresAt = p.screen ? undefined : this.computeEffectiveExpireAt(p.body, escalatedAt, waitPolicy);
+    const expiresAt = p.screen ? undefined : this.computeEffectiveExpireAt(p.body, now, waitPolicy);
     const defaultAt = p.screen
       ? undefined
-      : this.computeDefaultAt(p.body, escalatedAt, declaredDefaults, waitPolicy, expiresAt);
+      : this.computeDefaultAt(p.body, now, declaredDefaults, waitPolicy, expiresAt);
+    const nextAgent = next.kind === 'agent' ? next : undefined;
+    const nextAgentDeadlineAt = nextAgent
+      ? opts?.agentDeadlineAt ??
+        (p.body.expiresAt !== undefined && Number.isFinite(p.body.expiresAt)
+          ? Math.min(now + nextAgent.timeoutMs, p.body.expiresAt)
+          : now + nextAgent.timeoutMs)
+      : undefined;
 
     const q: PendingRequest = {
       body: p.body,
       resolver: next,
       turnId: p.turnId,
       audience: audienceFor(next, 'approval'),
-      confirmed: true,
+      confirmed: p.confirmed,
       openedAt: p.openedAt,
-      waitingSince: escalatedAt,
+      waitingSince: now,
       ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
       ...(p.screen ? { screen: true } : {}),
       riskLevel: p.riskLevel,
-      waitState: 'open',
+      waitState: nextAgent ? 'pending_agent' : 'open',
       reminderStage: 0,
       remindedAt: [],
       ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
       ...(defaultAt !== undefined ? { defaultAt } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
-      agentSessionKey: agentResolver.sessionKey,
-      appointmentId: agentResolver.appointmentId,
-      appointedBy: agentResolver.appointedBy,
-      passUp,
+      ...(nextAgent
+        ? {
+            nextAction: 'agent_timeout' as const,
+            nextActionAt: nextAgentDeadlineAt,
+            agentSessionKey: nextAgent.sessionKey,
+            appointmentId: nextAgent.appointmentId,
+            appointedBy: nextAgent.appointedBy,
+            agentDeadlineAt: nextAgentDeadlineAt,
+          }
+        : {
+            ...(p.agentSessionKey !== undefined ? { agentSessionKey: p.agentSessionKey } : {}),
+            ...(p.appointmentId !== undefined ? { appointmentId: p.appointmentId } : {}),
+            ...(p.appointedBy !== undefined ? { appointedBy: p.appointedBy } : {}),
+          }),
+      ...(passUp !== undefined ? { passUp } : {}),
       waitPolicy,
       waitTracked: true,
     };
     this.requests.set(id, q);
 
-    const preNotified =
-      next.kind === 'human' || next.kind === 'host' ? this.prepareInitialWaitState(q) : false;
+    let preNotified = false;
+    if (nextAgent) {
+      this.notifyWaitState(q, { updated: true });
+      preNotified = true;
+    } else if (next.kind === 'human' || next.kind === 'host') {
+      preNotified = this.prepareInitialWaitState(q);
+    }
 
-    this.emit({
-      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
-      level: 'detail',
-      audience: 'status',
-      body: {
-        t: 'notice',
-        code: 'request_appointed_escalated',
-        message: `Escalated request "${p.body.title}" from ${passUp.by} (${passUp.reason})${passUp.note ? `: ${passUp.note}` : ''}`,
-      },
-    });
+    if (opts?.notice) {
+      this.emit({
+        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+        level: opts.notice.level ?? 'detail',
+        audience: 'status',
+        body: {
+          t: 'notice',
+          code: opts.notice.code,
+          message: opts.notice.message,
+        },
+      });
+    }
 
-    // Re-open with the escalated resolver; `log.ts` preserves original `pendingMeta[id].openedAt`.
+    // Re-open with the updated resolver; `log.ts` preserves original `pendingMeta[id].openedAt`.
     this.emit({
       ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
       ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
@@ -4335,10 +4252,13 @@ export class Lane {
 
     if (next.kind === 'auto') {
       await this.settle(id, next.decision, { kind: 'auto' });
-      return;
+      return true;
     }
-    await this.arm(id, q, { initial: true, preNotified });
+    if ((next.kind === 'human' || next.kind === 'host') && q.confirmed !== false) {
+      await this.arm(id, q, { initial: true, preNotified });
+    }
     this.refreshState();
+    return true;
   }
 
   private async resolveEscalatedFromAgent(
@@ -5058,7 +4978,15 @@ export class Lane {
     return true;
   }
 
-  private async resolveCommand(requestId: string, decision: Decision, origin: Origin, onBehalfOf?: string): Promise<CommandResult> {
+  private async resolveCommand(
+    requestId: string,
+    decision: Decision,
+    origin: Origin,
+    onBehalfOf?: string,
+    byOverride?: ResolvedBy,
+    reason?: string,
+    expectedTurnKey?: string,
+  ): Promise<CommandResult> {
     const p = this.requests.get(requestId);
     if (!p) {
       const memExpired = this.expiredByRequest.get(requestId);
@@ -5101,9 +5029,29 @@ export class Lane {
     let by: ResolvedBy;
     const whereRaw = sanitizeWhere(origin.adapter);
     const whereObj = whereRaw ? { where: whereRaw } : {};
-    // A host relays a principal's answer: only a host connection may (system origin through the host adapter;
-    // the gateway checks this too), and a human request still checks the principal.
-    if (onBehalfOf !== undefined) {
+    if (byOverride !== undefined) {
+      if (typeof byOverride === 'object' && byOverride.kind === 'agent') {
+        if (p.screen) return { ok: false, reason: 'not_eligible' };
+        if (p.resolver.kind !== 'agent') {
+          return { ok: false, reason: 'grant_expired' };
+        }
+        if (origin.principal?.id !== `session:${p.resolver.sessionKey}`) {
+          return { ok: false, reason: 'grant_expired' };
+        }
+        if (expectedTurnKey !== undefined && requestTurnKey(p.turnId, p.openedAt) !== expectedTurnKey) {
+          return { ok: false, reason: 'grant_expired' };
+        }
+        if (classifyRequestRisk(p.body) === 'high' || p.body.kind === 'permissions' || p.body.requireHuman === true) {
+          return { ok: false, reason: 'high_risk_human_only' };
+        }
+        if (decision.kind === 'allow_session' || decision.kind === 'native') {
+          return { ok: false, reason: 'decision_not_allowed' };
+        }
+      }
+      by = byOverride;
+    } else if (onBehalfOf !== undefined) {
+      // A host relays a principal's answer: only a host connection may (system origin through the host adapter;
+      // the gateway checks this too), and a human request still checks the principal.
       if (origin.kind !== 'system' || origin.adapter !== 'host' || !onBehalfOf) return { ok: false, reason: 'not_eligible' };
       const via = origin.principal?.id ?? origin.via;
       if (p.resolver.kind === 'human') {
@@ -5116,11 +5064,16 @@ export class Lane {
       else return { ok: false, reason: 'not_awaiting_resolve' };
     } else if (p.resolver.kind === 'human') {
       const id = origin.principal?.id;
-      if (!id || (!p.resolver.principals.includes(id) && !(p.screen && (await this.canAnswerScreen(origin))))) return { ok: false, reason: 'not_eligible' };
+      const answerableScreenCard =
+        p.screen === true &&
+        p.body.allowedDecisions.length > 0 &&
+        this.observeDeclaration()?.answers === 'screen';
+      if (!id || (!p.resolver.principals.includes(id) && !(answerableScreenCard && (await this.canAnswerScreen(origin))))) {
+        return { ok: false, reason: 'not_eligible' };
+      }
       by = { kind: 'human', id, ...whereObj };
     } else if (p.resolver.kind === 'agent') {
-      // Owner preemption (`RQ-8`): an eligible owner may directly answer a `pending_agent` request;
-      // `settle()` aborts `p.abort` so the delegate review cleans up deterministically.
+      // Owner preemption (`RQ-8`): an eligible owner may directly answer a `pending_agent` request.
       const id = origin.principal?.id;
       if (origin.kind !== 'human' || !id || !this.canPreemptAgentRequest(p.resolver, id, origin)) {
         return { ok: false, reason: 'not_eligible' };
@@ -5133,8 +5086,8 @@ export class Lane {
       by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}), ...whereObj };
     } else return { ok: false, reason: 'not_awaiting_resolve' };
     if (!decisionAllowed(p.body, decision)) return { ok: false, reason: 'decision_not_allowed' };
-    await this.settle(requestId, decision, by);
-    return { ok: true };
+    const settled = await this.settle(requestId, decision, by, reason);
+    return settled ? { ok: true } : { ok: false, reason: 'not_eligible' };
   }
 }
 

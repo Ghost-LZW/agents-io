@@ -95,6 +95,10 @@
                 {
                   "const": "ref.read",
                   "type": "string"
+                },
+                {
+                  "const": "request",
+                  "type": "string"
                 }
               ]
             }

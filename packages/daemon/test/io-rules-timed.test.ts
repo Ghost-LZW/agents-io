@@ -33,7 +33,7 @@ const asyncUntil = async <T>(fn: () => Promise<T | undefined | false>, ms = 5000
 };
 
 describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, screen cards, headless guard, and FD-5 close', () => {
-  it('runs the owner worked example (0s inbox -> 0.7s chat-channel initial -> 1.6s reminder -> 2.8s expire & park + FD-5 close) #RQ-6 #RQ-7 #FD-5', async () => {
+  it('runs the owner worked example (0s inbox -> 0.7s chat-channel initial -> 1.6s reminder -> 2.8s expire & park + FD-5 close) #IR-2 #RQ-6 #RQ-7 #FD-5', async () => {
     const chatChannel = new FakeChannel('chat-channel', CARD_CAPS);
     const harnessDecisions: Array<{ id: string; decision: unknown }> = [];
     const script: FakeTurnScript = async (t) => {
@@ -158,7 +158,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c.close();
   });
 
-  it('cancels pending channel steps cleanly when the owner answers before step delay #RQ-7 #FD-5', async () => {
+  it('cancels pending channel steps cleanly when the owner answers before step delay #IR-2 #RQ-7 #FD-5', async () => {
     const chatChannel = new FakeChannel('chat-channel', CARD_CAPS);
     const script: FakeTurnScript = async (t) => {
       t.emit({
@@ -237,7 +237,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c.close();
   });
 
-  it('catches up multi-destination overdue steps with exactly 1 latest push per destination and enforces expire > default > steps precedence #RQ-7 #FD-5', async () => {
+  it('catches up multi-destination overdue steps with exactly 1 latest push per destination and enforces expire > default > steps precedence #IR-2 #RQ-7 #FD-5', async () => {
     const chatChannel = new FakeChannel('chat-channel', CARD_CAPS);
     const botChannel = new FakeChannel('bot-channel', CARD_CAPS);
 
@@ -543,7 +543,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c.close();
   });
 
-  it('preserves empty-config headless auto-deny (default rule never triggers upgrade) while native channel/inbox rules do #ID-10 #RQ-7', async () => {
+  it('preserves empty-config headless auto-deny (default rule never triggers upgrade) while native channel/inbox rules do #IR-1 #ID-10 #RQ-7', async () => {
     const outcomes1: Array<unknown> = [];
     const script1: FakeTurnScript = async (t) => {
       t.emit({

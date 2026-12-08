@@ -1,0 +1,147 @@
+# Writing IO Rules
+
+**IO Rules** (`rules` in `aio.config.json`, feature `io.rules`) provide one generic way to declare which events go to whom, after how long, and with what standing (`observe` or `answer`).
+
+Channels, the owner's inbox, and other agent sessions are all targets in the same rule model — there are no hardcoded channel escalation delays and no special-purpose proxy-answering subsystem.
+
+---
+
+## Rule Anatomy
+
+Each rule in `rules[]` has:
+
+- **`id`** *(optional in runtime `aio rules add`, unique in config)*: identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (`default:` and `legacy:` prefixes are reserved).
+- **`on`**: one or more event kinds:
+  - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
+  - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+- **`steps`**: ordered list of 1–16 timed steps:
+  - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
+  - `target`:
+    - `{ "kind": "inbox" }` — owner's durable inbox (`aio requests`, `aio notify`, display clients).
+    - `{ "kind": "channel", "channel": "<channel-id>", "account?": "...", "conversationId?": "...", "threadId?": "..." }` — any configured channel (`env:VAR` supported in config).
+    - `{ "kind": "agent", "sessionKey": "<session-key>" }` — another agent session (delivered via `listen_items` + `WN-3`).
+    - `{ "kind": "default_answer" }` — assume validated declared defaults on eligible non-high-risk questions.
+    - `{ "kind": "expire" }` — expire an unanswered request and park its turn cleanly (never synthesizes `deny`).
+  - `standing`: `"observe"` or `"answer"` (required on `agent` targets; defaults to `"answer"` for requests and `"observe"` for notices on `inbox` / `channel`; omitted on `default_answer` / `expire`).
+  - `timeout`: time limit for `agent` + `standing: "answer"` steps (`"5s"` to `"15m"`, default `"2m"`). Timeout always passes the request on to the next step — it never answers.
+
+---
+
+## Worked Example: Quiet Inbox → 30s Chat Channel → 2h Reminder → 24h Park
+
+This setup keeps every request quiet in the owner's inbox at `0s`, pushes to `chat-channel` only if unanswered after `30s`, sends one reminder on `chat-channel` at `2h`, and expires & parks the turn at `24h`. Answering in the inbox within `30s` cancels the channel push completely.
+
+```json
+{
+  "rules": [
+    {
+      "id": "owner-requests",
+      "label": "Inbox first, escalate to chat-channel after 30s",
+      "on": ["request"],
+      "steps": [
+        { "after": "0s",  "target": { "kind": "inbox" }, "standing": "answer" },
+        { "after": "30s", "target": { "kind": "channel", "channel": "chat-channel" }, "standing": "answer" },
+        { "after": "2h",  "target": { "kind": "channel", "channel": "chat-channel" }, "standing": "answer" },
+        { "after": "24h", "target": { "kind": "expire" } }
+      ]
+    },
+    {
+      "id": "owner-notices",
+      "label": "Failed turns, letters, and long finished turns",
+      "on": ["failed", "letter", "finished"],
+      "when": { "minDurationMs": 300000 },
+      "steps": [
+        { "after": "0s", "target": { "kind": "inbox" }, "standing": "observe" },
+        { "after": "0s", "target": { "kind": "channel", "channel": "chat-channel" }, "standing": "observe" }
+      ]
+    }
+  ]
+}
+```
+
+### Adding Bounded Agent Triage
+
+To let `helper-agent:main` triage low-risk requests from `worker-agent` before falling through to the owner's inbox and `chat-channel` schedule above, add one more rule:
+
+```json
+{
+  "id": "helper-low-risk",
+  "label": "Helper agent triages low-risk worker requests",
+  "on": ["request"],
+  "when": {
+    "agents": ["worker-agent"],
+    "kinds": ["tool_approval", "file_change", "question"],
+    "maxRisk": "low"
+  },
+  "steps": [
+    {
+      "after": "0s",
+      "target": { "kind": "agent", "sessionKey": "helper-agent:main" },
+      "standing": "answer",
+      "timeout": "2m"
+    }
+  ]
+}
+```
+
+What happens when `worker-agent` opens a request:
+
+1. **High-risk requests** (`elevated`, `permissions`, `secret` questions, etc.) skip `helper-low-risk` automatically (`RQ-6`) and enter `owner-requests` (`0s` inbox → `30s` `chat-channel` → `2h` reminder → `24h` park).
+2. **Low-risk requests** are delivered to `helper-agent:main` with a server-side single-request grant. `helper-agent:main` answers with the ordinary CLI command (or the opt-in `answer_request` MCP tool if enabled on that agent):
+   ```bash
+   aio answer worker-agent:1 req_42 --allow --note "Safe workspace read"
+   # or pass on to the owner with a note:
+   aio answer worker-agent:1 req_42 --pass-on --note "Needs owner confirmation"
+   ```
+3. If `helper-agent:main` answers, `owner-requests` channel steps never fire, the answer is recorded honestly as `by.kind = "agent"` with `ruleId: "helper-low-risk"`, and the owner can audit (`aio requests --by-agent`) or overturn it (`aio requests overturn <sessionKey> <requestId> [--revoke-rule]`).
+4. If `helper-agent:main` passes on, finishes without answering, fails, or hits its `2m` timeout, the grant is revoked and the request enters human waiting with a fresh `waitingSince` clock (`0s` inbox with the pass-on note → `30s` `chat-channel` → `2h` reminder → `24h` park).
+
+---
+
+## Managing & Dry-Running Rules at Runtime
+
+All `aio rules` commands are strictly **owner-only** (`ID-10`):
+
+```bash
+# List active rules (config, runtime, lowered legacy, and built-in defaults)
+aio rules list [--all] [--json]
+
+# Dry-run an event without mutating state or sending anything
+aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk low --json
+aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk high --json
+
+# Add a runtime rule from a JSON file or flags
+aio rules add --file ./rule.json --json
+
+# Remove a runtime rule or revoke a static/legacy rule (built-in default:* rules cannot be removed)
+aio rules remove helper-low-risk --json
+```
+
+---
+
+## Built-In Defaults & Migrating Legacy Config
+
+When `rules` is omitted, two built-in rules keep existing deployments behaving identically:
+
+- `default:request-lifecycle`: `0s` inbox (`answer`), `10m` `default_answer` (eligible non-high-risk questions with declared defaults), `24h` `expire`.
+- `default:owner-inbox`: `0s` inbox (`observe`) for owner notices.
+
+Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requests`), and `policy.appointments` remain supported throughout `v1.x` as `source: "legacy"` lowered rules (deprecated; removal no earlier than `v2.0`):
+
+| Legacy Config | Equivalent in `rules[]` |
+|---|---|
+| `feed.routes` (`push: "immediate"`) | `{ after: "0s", target: { kind: "channel", ... } }` + timed reminder steps |
+| `feed.routes` (`push: "on_reminder"`) | Timed `{ after: "10m" / "2h", target: { kind: "channel", ... } }` steps (quiet at `0s`) |
+| `policy.requests` / `agents.*.requests` / `bindings[].requests` | Scoped `when` + timed `channel` / `default_answer` / `expire` steps |
+| `policy.appointments` | `{ when: { sessions/agents, kinds, maxRisk }, steps: [{ after: "0s", target: { kind: "agent", sessionKey }, standing: "answer", timeout }] }` |
+
+---
+
+## Safety Guarantees
+
+- **High-risk requests and hand-opened terminal screen cards** are always human-only (`RQ-6`).
+- **No self-answering and no cycles**: an agent can never answer its own session (`self_resolution_forbidden`, exit `77`) and causal/live delegation cycles or `maxDelegationDepth` overflows are blocked.
+- **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
+- **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
+- **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.
