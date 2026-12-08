@@ -362,6 +362,10 @@ export class PaneSession implements HarnessSession {
   private command: PaneCommand | undefined;
   /** Its private settings overlay (a resolved model's settings file): the terminal UI reads it at its start and again later; removed when this session ends. */
   private settingsFile: string | undefined;
+
+  get activeSettingsFile(): string | undefined {
+    return this.settingsFile;
+  }
   /** The host's turn whose input is the initial prompt, until the transcript's first turn takes its id (its receipt). */
   private hostTurn: { turnId: string; mapped?: string; done?: boolean } | undefined;
   private parser: ClaudeTranscriptParser | undefined;

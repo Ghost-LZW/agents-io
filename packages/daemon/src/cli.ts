@@ -6531,6 +6531,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   if (first === 'appoint') return runAppointCommand(argv);
   if (first === 'rules') return runRulesCommand(argv);
   if (first === 'secret') return runSecretCommand(argv, env);
+  const directKindCli = first !== undefined && first === argv[0] ? builtinHarnesses.cliCommand(first) : undefined;
+  if (directKindCli) return directKindCli({ argv: argv.slice(1), env: cliEnv() });
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');

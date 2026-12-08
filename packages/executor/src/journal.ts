@@ -56,6 +56,11 @@ export type JournalRecord =
   | { k: 'ack'; bid: string; x: number }
   | { k: 'rack'; bid: string; n: number }
   | { k: 'turn'; bid: string; turnId: string; state: 'lost' }
+  /**
+   * Executor handover adoption (EU-4): advances an open turn's state to `'running'` owned by this
+   * `inst` (never leaving `state === 'intent'` with `t.inst === this.instanceId`).
+   */
+  | { k: 'turn.adopt'; bid: string; turnId: string; inst: string }
   | { k: 'sync'; syncN: number }
   | { k: 'epoch'; he: number }
   | { k: 'forget'; bid: string }
@@ -564,6 +569,14 @@ export class Journal {
       case 'turn': {
         const t = b.turns.get(rec.turnId);
         if (t && isOpen(t)) t.state = rec.state;
+        return;
+      }
+      case 'turn.adopt': {
+        const t = b.turns.get(rec.turnId);
+        if (t && isOpen(t)) {
+          t.state = 'running';
+          t.inst = rec.inst;
+        }
         return;
       }
       case 'end':

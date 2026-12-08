@@ -227,6 +227,8 @@ export interface SessionInit {
     stateDir: string;
     /** MCP servers map to push via `query.setMcpServers()` once `initialize` resolves on reattach. */
     refreshMcpServers?: Options['mcpServers'];
+    /** Active `--settings` overlay file path to persist in `HoldTurnSnapshot` across handover. */
+    settingsFile?: string;
   };
 }
 
@@ -306,6 +308,7 @@ export class ClaudeCodeSession implements HarnessSession {
   private detached = false;
   private exited = false;
   private pumpDone: Promise<void> = Promise.resolve();
+  private reattachReady: Promise<void> = Promise.resolve();
   private idleWaiters: (() => void)[] = [];
   private readonly itemDiffListeners = new Set<(diff: CapturedItemDiff) => void>();
   private holdClient: HoldProcessClient | undefined;
@@ -373,6 +376,18 @@ export class ClaudeCodeSession implements HarnessSession {
     else this.endHooks.push(f);
   }
 
+  get isDetached(): boolean {
+    return this.detached;
+  }
+
+  get settingsFile(): string | undefined {
+    return this.init.hold?.settingsFile;
+  }
+
+  whenReattachReady(): Promise<void> {
+    return this.reattachReady;
+  }
+
   setHoldClient(client: HoldProcessClient): void {
     this.holdClient = client;
   }
@@ -383,27 +398,29 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   /**
-   * Detach this session from `aio-hold` during graceful daemon shutdown (`RS-3`).
+   * Detach this session from `aio-hold` during graceful daemon/executor handover (`RS-3`).
    * - Active turn or open requests: flushes `HoldTurnSnapshot`, flips `HoldProcessClient` into
    *   detached mode BEFORE closing `Query` (preventing SDK `ProcessTransport.close()` and
-   *   `i_.killAll()` from EOFing or killing the held CLI), and keeps the held CLI alive.
-   * - Idle session (`!turn && requests.size === 0`): terminates the idle worker so graceful
-   *   stops never orphan idle CLIs inside `aio-hold`.
+   *   `i_.killAll()` from EOFing or killing the held CLI), awaits socket detach flush, and keeps
+   *   the held CLI alive.
+   * - Idle session (`!turn && requests.size === 0`): terminates the idle worker (awaiting socket
+   *   flush) so stops never orphan idle CLIs inside `aio-hold`.
    */
-  detach(): void {
+  async detach(): Promise<void> {
     if (this.detached) return;
     this.detached = true;
     const idle = !this.turn && this.requests.size === 0 && this.adoptedOpenRequestIds.size === 0;
+    let flush: Promise<void> | undefined;
     if (idle) {
       this.clearHoldSnapshot();
-      this.holdClient?.killAndDetach('SIGTERM');
+      flush = this.holdClient?.killAndDetachAsync('SIGTERM');
     } else {
       if (this.turn) {
         this.disarm(this.turn);
         this.idleClear(this.turn);
         this.persistHoldSnapshot();
       }
-      this.holdClient?.detach();
+      flush = this.holdClient?.detachAsync();
     }
     this.init.prompt.close();
     try {
@@ -411,6 +428,8 @@ export class ClaudeCodeSession implements HarnessSession {
     } catch {
       // already closed
     }
+    await flush;
+    await Promise.race([this.pumpDone, delay(500)]);
   }
 
   /** Called once by the adapter after `query()` returned. */
@@ -439,19 +458,25 @@ export class ClaudeCodeSession implements HarnessSession {
     if (this.init.adopt) {
       const servers = this.init.hold?.refreshMcpServers;
       const needMcp = !!servers && typeof q.setMcpServers === 'function';
-      if (this.adoptedOpenRequestIds.size > 0 || needMcp) {
-        const waitInit = typeof q.initializationResult === 'function' ? q.initializationResult() : Promise.resolve();
-        void waitInit
-          .then(async () => {
-            if (this.closing || this.exited || this.detached) return;
-            this.withdrawUnconfirmedRequests();
-            if (needMcp) await q.setMcpServers!(servers!);
-          })
-          .catch(() => {
-            // If worker exited before initialize completed (e.g. alive: false drain),
-            // `finish()` / `pump()` withdraws any remaining unconfirmed requests.
-          });
-      }
+      const waitInit = typeof q.initializationResult === 'function' ? q.initializationResult() : Promise.resolve();
+      this.reattachReady = (async () => {
+        try {
+          await Promise.race([waitInit.catch(() => this.pumpDone), this.pumpDone]);
+          if (this.holdClient && !this.holdClient.remoteAlive) {
+            await this.pumpDone;
+          } else {
+            await new Promise<void>((r) => setImmediate(r));
+          }
+          if (this.closing || this.exited || this.detached) return;
+          this.withdrawUnconfirmedRequests();
+        } catch {
+          // If worker exited before initialize completed (e.g. alive: false drain),
+          // `finish()` / `pump()` withdraws any remaining unconfirmed requests.
+        }
+        if (needMcp && !this.closing && !this.exited && !this.detached) {
+          void q.setMcpServers!(servers!).catch(() => undefined);
+        }
+      })();
     }
   }
 
@@ -566,6 +591,7 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
+    if (this.detached || this.holdClient?.detached) throw Object.assign(new Error('claude-code session is detached'), { code: 'detached' });
     if (this.exited || this.closing) throw new Error('claude-code session is closed');
     if (this.turn) throw new Error(`startTurn(${turnId}) while turn ${this.turn.turnId} is active: the session layer owns the queue`);
     if (!inputs.length) throw new Error('startTurn needs at least one input');
@@ -623,6 +649,7 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   async steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult> {
+    if (this.detached || this.holdClient?.detached) throw Object.assign(new Error('claude-code session is detached'), { code: 'detached' });
     const t = this.turn;
     if (!t) return 'no_active_turn';
     if (t.turnId !== expectedTurnId) return 'stale';
@@ -661,6 +688,7 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   async interrupt(turnId: string, o: { keepQueued?: boolean } = {}): Promise<void> {
+    if (this.detached || this.holdClient?.detached) throw Object.assign(new Error('claude-code session is detached'), { code: 'detached' });
     const t = this.turn;
     if (!t || t.turnId !== turnId) return;
     t.interrupting = true;
@@ -689,6 +717,7 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   async respond(requestId: string, decision: Decision): Promise<void> {
+    if (this.detached || this.holdClient?.detached) throw Object.assign(new Error('claude-code session is detached'), { code: 'detached' });
     const req = this.requests.get(requestId);
     if (!req) return; // already answered (first wins) or cancelled by the CLI
     this.requests.delete(requestId);
@@ -703,15 +732,20 @@ export class ClaudeCodeSession implements HarnessSession {
     if (this.turn) this.idleArm(this.turn);
   }
 
-  async close(_reason: string): Promise<void> {
+  async close(reason: string): Promise<void> {
     if (this.detached) return this.pumpDone;
     if (this.closing) return this.pumpDone;
     this.closing = true;
     if (this.carried.size) this.giveUpCarried();
+    for (const r of [...this.requests.values()]) this.cancelRequest(r, 'runtime_cancelled');
     const t = this.turn;
     if (t && !this.exited) {
-      await Promise.race([this.interrupt(t.turnId).catch(() => undefined), delay(2000)]);
-      await Promise.race([this.whenIdle(), delay(3000)]);
+      const interruptWaitMs = reason === 'shutdown' ? 800 : 2000;
+      const idleWaitMs = reason === 'shutdown' ? 800 : 3000;
+      await Promise.race([this.interrupt(t.turnId).catch(() => undefined), delay(interruptWaitMs)]);
+      if (this.turn && !this.exited) {
+        await Promise.race([this.whenIdle(), delay(idleWaitMs)]);
+      }
     }
     this.init.prompt.close();
     if (!this.holdClient) {
@@ -723,7 +757,7 @@ export class ClaudeCodeSession implements HarnessSession {
       // already gone
     }
     if (this.holdClient && !this.holdClient.detached) {
-      this.holdClient.kill('SIGTERM');
+      await this.holdClient.killAsync('SIGTERM');
     }
     this.clearHoldSnapshot();
     await this.pumpDone;
@@ -2180,6 +2214,7 @@ export class ClaudeCodeSession implements HarnessSession {
         seenMessageUuids: [...this.seenMessageUuids],
         seenToolUseIds: [...this.seenToolUseIds],
         ...(this.seenToolResultIds.size ? { seenToolResultIds: [...this.seenToolResultIds] } : {}),
+        ...(h.settingsFile ? { settingsFile: h.settingsFile } : {}),
         updatedAt: Date.now(),
       });
     } catch {

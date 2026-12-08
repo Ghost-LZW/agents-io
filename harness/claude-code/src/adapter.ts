@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
 import {
@@ -229,7 +229,39 @@ export class ClaudeCodeHarness implements HarnessAdapter {
   private async detachAll(): Promise<void> {
     const sessions = [...this.activeSessions];
     this.activeSessions.clear();
-    for (const s of sessions) s.detach();
+    await Promise.all(sessions.map((s) => s.detach()));
+  }
+
+  /**
+   * Stops any remaining sessions and terminates the `spawn: 'own'` `aio-hold` daemon cleanly
+   * on non-handover shutdown (`drain { reason: 'shutdown' }`). Never called after `detach()`.
+   */
+  async dispose(): Promise<void> {
+    const sessions = [...this.activeSessions];
+    this.activeSessions.clear();
+    await Promise.all(sessions.map((s) => s.close('shutdown').catch(() => undefined)));
+    const h = this.config.hold;
+    if (!isHoldEnabled(h) || (h?.spawn ?? 'own') !== 'own') return;
+    const stateDir = h?.stateDir ?? defaultHoldStateDir();
+    let holdPid: number | undefined;
+    try {
+      const rec = JSON.parse(readFileSync(join(stateDir, 'hold.json'), 'utf8')) as { pid?: unknown };
+      if (typeof rec.pid === 'number' && Number.isSafeInteger(rec.pid) && rec.pid > 1) holdPid = rec.pid;
+    } catch {
+      // No hold.json record.
+    }
+    const stopped = stopOwnHoldDaemon(stateDir);
+    if (stopped && holdPid !== undefined) {
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(holdPid, 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EPERM') break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
   }
 
   /** Stops the `spawn: 'own'` `aio-hold` daemon recorded for this harness (tests / ops cleanup). */
@@ -381,8 +413,12 @@ export class ClaudeCodeHarness implements HarnessAdapter {
 
     // Hold supervision is strictly instance-level (`ClaudeCodeHarnessConfig.hold` / `harnesses.<name>.hold`)
     // so `adopts`, `detach`, and `open()` never disagree.
+    const adoptOnly = options.adoptOnly === true;
     const hold = c.hold;
     const holdActive = isHoldEnabled(hold) && !options.sdk?.spawnClaudeCodeProcess && !this.config.query;
+    if (adoptOnly && (!holdActive || !args.resume)) {
+      throw Object.assign(new Error('adoptOnly requires active hold supervision and a resume session id'), { code: 'adopt_unavailable' });
+    }
     const holdStateDir = hold?.stateDir ?? defaultHoldStateDir();
     const holdSocketPath = hold?.socketPath ?? defaultHoldSocketPath(holdStateDir);
     const holdSpawn = hold?.spawn ?? 'own';
@@ -417,6 +453,10 @@ export class ClaudeCodeHarness implements HarnessAdapter {
             removeHoldTurnSnapshot(holdStateDir, args.resume);
           }
         }
+      }
+
+      if (!reattachState && adoptOnly) {
+        throw Object.assign(new Error(`adoptOnly: no live held Claude Code turn to adopt for ${args.resume}`), { code: 'adopt_unavailable' });
       }
 
       if (!reattachState) {
@@ -471,6 +511,26 @@ export class ClaudeCodeHarness implements HarnessAdapter {
           }
         : undefined;
 
+    // A resolved model's settings file laid over the instance's in a private session file (feature `models`, PL-2, PL-8):
+    // the instance's own settings in the isolated posture are none, the catalog's routing still applies. Removed when the session ends.
+    // The base is the settings the CLI would get without the model: `options.sdk.settings` wins over the instance's (not in the isolated posture).
+    // When reattaching to an already-running held CLI, skip writing a spare unused overlay file and reuse `snap.settingsFile`.
+    const own = (!isolated && options.sdk?.settings !== undefined ? options.sdk.settings : c.settings) as string | Record<string, unknown> | undefined;
+    const sources = isolated ? [] : (options.sdk?.settingSources ?? c.settingSources);
+    const layered = reattachState
+      ? {
+          ok: true as const,
+          settings: reattachState.snap.settingsFile ?? (isolated ? undefined : own),
+          ...(reattachState.snap.settingsFile ? { file: reattachState.snap.settingsFile } : {}),
+        }
+      : settingsOverlay(own, args, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
+    if (!layered.ok) {
+      reattachState?.conn.destroy();
+      freshHold?.conn.destroy();
+      throw Object.assign(new Error(layered.message), { code: 'model_unavailable', detail: { reason: 'settings_overlay' } });
+    }
+    const activeSettingsFile = reattachState ? reattachState.snap.settingsFile : layered.file;
+
     const session: ClaudeCodeSession = new ClaudeCodeSession({
       args,
       options,
@@ -490,10 +550,17 @@ export class ClaudeCodeHarness implements HarnessAdapter {
               holdId: reattachState.snap.holdId,
               stateDir: holdStateDir,
               ...(refreshMcpServers ? { refreshMcpServers } : {}),
+              ...(activeSettingsFile ? { settingsFile: activeSettingsFile } : {}),
             },
           }
         : freshHold
-          ? { hold: { holdId: freshHold.holdId, stateDir: freshHold.stateDir } }
+          ? {
+              hold: {
+                holdId: freshHold.holdId,
+                stateDir: freshHold.stateDir,
+                ...(activeSettingsFile ? { settingsFile: activeSettingsFile } : {}),
+              },
+            }
           : {}),
     });
 
@@ -598,14 +665,6 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     })();
     const filteredConfigExtra = filterExtraArgs(c.extraArgs);
     const claudePath = this.claudePath();
-
-    // A resolved model's settings file laid over the instance's in a private session file (feature `models`, PL-2, PL-8):
-    // the instance's own settings in the isolated posture are none, the catalog's routing still applies. Removed when the session ends.
-    // The base is the settings the CLI would get without the model: `options.sdk.settings` wins over the instance's (not in the isolated posture).
-    const own = (!isolated && options.sdk?.settings !== undefined ? options.sdk.settings : c.settings) as string | Record<string, unknown> | undefined;
-    const sources = isolated ? [] : (options.sdk?.settingSources ?? c.settingSources);
-    const layered = settingsOverlay(own, args, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
-    if (!layered.ok) throw Object.assign(new Error(layered.message), { code: 'model_unavailable', detail: { reason: 'settings_overlay' } });
     const sdkOptions: Options = {
       ...(layered.settings !== undefined ? { settings: layered.settings } : {}),
       ...(isolated ? { settingSources: [] } : c.settingSources ? { settingSources: c.settingSources } : {}),
@@ -709,17 +768,37 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     try {
       const query = this.config.query ?? (await loadQuery());
       session.attach(query({ prompt, options: sdkOptions }));
+      if (reattachState) {
+        const barrierMs = options.reattachTimeoutMs ?? 45_000;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            session.whenReattachReady(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`claude-code reattach barrier timed out after ${barrierMs} ms`)), barrierMs);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (err) {
+          if (adoptOnly) {
+            await session.detach().catch(() => undefined);
+            throw err;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
     } catch (e) {
       reattachState?.conn.destroy();
       freshHold?.conn.destroy();
-      removeSessionFile(layered.file);
+      if (!reattachState) removeSessionFile(layered.file);
       throw e;
     }
     this.activeSessions.add(session);
-    // The overlay lives as long as the session's CLI (it reads its settings at start and again later); gone with it.
+    // The overlay lives as long as the session's CLI (it reads its settings at start and again later); gone with it (preserved while detached).
     session.onEnded(() => {
       this.activeSessions.delete(session);
-      if (layered.file) removeSessionFile(layered.file);
+      if (!session.isDetached && activeSettingsFile) removeSessionFile(activeSettingsFile);
     });
     return session;
   }

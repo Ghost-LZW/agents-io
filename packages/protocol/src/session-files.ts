@@ -25,13 +25,19 @@ export function sessionFilesDir(stateDir: string): string {
  * agents-io's own) and every entry in it removed (a terminal UI a restarted executor follows again
  * gets its file written anew). Returns how many were removed.
  */
-export function resetSessionFiles(dir: string): number {
+export function resetSessionFiles(dir: string, keep?: ReadonlySet<string>): number {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!lstatSync(dir).isDirectory()) throw new Error(`${dir} is not a directory`);
   chmodSync(dir, 0o700);
   const names = readdirSync(dir);
-  for (const name of names) rmSync(join(dir, name), { recursive: true, force: true });
-  return names.length;
+  let removed = 0;
+  for (const name of names) {
+    const full = join(dir, name);
+    if (keep && (keep.has(full) || keep.has(name))) continue;
+    rmSync(full, { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
 }
 
 /** Whether process `pid` is alive (another user's counts: it cannot be signalled, yet it runs). */

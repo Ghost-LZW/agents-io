@@ -1,6 +1,6 @@
 export * from './adapter.js';
 export * from './hold-protocol.js';
-export { HoldDaemon, type HoldDaemonOptions } from './hold-daemon.js';
+export { HOLD_DAEMON_COMMAND, HoldDaemon, runHoldDaemonCli, type HoldDaemonOptions } from './hold-daemon.js';
 export {
   HoldConnection,
   HoldProcessClient,
@@ -11,6 +11,7 @@ export {
   ensurePrivateHoldDir,
   loadHoldTurnSnapshot,
   removeHoldTurnSnapshot,
+  resolveHoldDaemonCommand,
   saveHoldTurnSnapshot,
   stopOwnHoldDaemon,
   type HoldDaemonRecord,

@@ -39,6 +39,11 @@ export interface HoldOptions {
   ringMaxLines?: number;
   /** How long exited workers stay reattachable so buffered results can drain (default 5 min). */
   exitGraceMs?: number;
+  /**
+   * Explicit command + prefix args to spawn `aio-hold` (e.g. `{ command: process.execPath, args: ['aio-exec', 'hold-daemon'] }`).
+   * Injected by the runtime so single-file builds never resolve scripts relative to module URLs.
+   */
+  daemonCommand?: { command: string; args: string[] };
 }
 
 /** Durable per-session snapshot written atomically under `stateDir/turns/` so a restarted host can reattach. */
@@ -58,6 +63,8 @@ export interface HoldTurnSnapshot {
   seenMessageUuids: string[];
   seenToolUseIds: string[];
   seenToolResultIds?: string[];
+  /** Active settings overlay file path (`--settings`) to preserve across handover and clean up on end. */
+  settingsFile?: string;
   updatedAt: number;
 }
 

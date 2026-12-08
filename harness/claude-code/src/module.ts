@@ -2,6 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import type { HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
 import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
 import { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
+import { HOLD_DAEMON_COMMAND, runHoldDaemonCli } from './hold-daemon.js';
 import type { HoldOptions } from './hold-protocol.js';
 
 /*
@@ -97,8 +98,11 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   launchMaterial: CLAUDE_CODE_LAUNCH_MATERIAL,
   // The adapter reads them from the open options (`ClaudeCodeOptions.profiles`), as it always has.
   profilesInOpen: true,
-  // The terminal UI's bridge (`takeover`): its MCP config starts `aio tui-bridge` as the TUI's child.
-  cli: { [TUI_BRIDGE_COMMAND]: ({ env }) => tuiBridge(env) },
+  // The terminal UI's bridge (`takeover`) and detached `aio-hold` supervisor (`HoldOptions`).
+  cli: {
+    [TUI_BRIDGE_COMMAND]: ({ env }) => tuiBridge(env),
+    [HOLD_DAEMON_COMMAND]: ({ argv }) => runHoldDaemonCli(argv),
+  },
   legacy: {
     schema: LegacySection,
     envPrefixes: ['ANTHROPIC_', 'CLAUDE_'],

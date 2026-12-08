@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, rmdirSync } from 'node:fs';
+import { lstatSync, realpathSync, rmdirSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
+  MAX_UNIX_SOCKET_PATH_BYTES,
   readPackageVersionFromRoot,
   readReleaseVersion,
   resolvePackageRoot,
@@ -118,6 +119,50 @@ export function reachSocketPath(stateDir: string): { path: string; cleanup(): vo
       }
     },
   };
+}
+
+/** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
+export function selfCommand(p: { execPath: string; execArgv: readonly string[]; argv: readonly string[] } = process): string[] {
+  const script = p.argv[1];
+  try {
+    if (script && statSync(script).isFile()) return [p.execPath, ...p.execArgv, script];
+  } catch {}
+  return [p.execPath];
+}
+
+function canonicalPath(dir: string): string {
+  const abs = resolve(dir);
+  const trailing: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return trailing.length > 0 ? join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      trailing.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Deterministic AF_UNIX socket path for `aio-hold`:
+ * uses `<holdStateDir>/hold.sock` (default `<stateDir>/claude-hold/hold.sock`) when UTF-8 bytes
+ * `<= MAX_UNIX_SOCKET_PATH_BYTES` (103 macOS / 107 Linux), else
+ * `/tmp/aio-h-<uid>-<sha256(realpath(holdStateDir)).slice(0,12)>/h.sock`.
+ * Pure path calculation (no directory creation; `turns/` snapshots always stay under `holdStateDir`).
+ */
+export function holdSocketPath(stateDir: string, holdStateDir: string = join(resolve(stateDir), 'claude-hold')): string {
+  const dir = resolve(holdStateDir);
+  const direct = join(dir, 'hold.sock');
+  if (Buffer.byteLength(direct, 'utf8') <= MAX_UNIX_SOCKET_PATH_BYTES) {
+    return direct;
+  }
+  const hash12 = createHash('sha256').update(canonicalPath(dir)).digest('hex').slice(0, 12);
+  const uid = process.getuid?.() ?? 0;
+  return join('/tmp', `aio-h-${uid}-${hash12}`, 'h.sock');
 }
 
 /** `~` and `~/…` against the home directory; anything else as given. */
