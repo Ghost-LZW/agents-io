@@ -920,4 +920,153 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     const agyFileOut = [' File access', rule, ' Read: /other/notes.md', ' Allow access to this file?', ' > 1. Yes, allow access', '   2. No, deny access', ' ↑/↓ Navigate · enter Confirm'].join('\n');
     expect(readMenu('agy', agyFileOut, { cwd: '/workspace/app' })?.elevated).toBe(true);
   });
+
+  it('Claude Code 2.1.326 "Adding a new directory:" prompt: classifies add_dir, extracts exact or wrapped path, rejects combined grants and relative paths #OV-5', () => {
+    const raw = readFileSync(new URL('../fixtures/screens/claude-add-dir-trust.txt', import.meta.url), 'utf8');
+    expect(readClaudeScreen(raw)).toEqual({ kind: 'dialog' });
+    const m = readMenu('claude-code', raw)!;
+    expect(m).toMatchObject({
+      kind: 'question',
+      promptClass: 'add_dir',
+      trust: true,
+      trustDir: '/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_session01',
+      header: 'Adding a new directory:',
+      title: "This session hasn't worked here before. Is this a directory you created or one you trust?",
+      cursor: 1,
+    });
+    expect(m.options.map((o) => [o.n, o.label, o.role])).toEqual([
+      [1, 'No, exit', 'deny'],
+      [2, 'Yes, add it', undefined],
+    ]);
+    // Cursor move preserves identical fingerprint.
+    const moved = readMenu('claude-code', raw.replace(' ❯ No, exit', '   No, exit').replace('   Yes, add it', ' ❯ Yes, add it'))!;
+    expect(moved.cursor).toBe(2);
+    expect(moved.fp).toBe(m.fp);
+    // Card offers answer & deny with low risk; readTrustMenu stays workspace-trust only.
+    const card = cardBody('m:adddir:1', m, 'herdr w1:p2');
+    expect(card).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'], defaultDeny: false });
+    expect(classifyRequestRisk(card)).toBe('low');
+    expect(readTrustMenu('claude-code', raw)).toBeUndefined();
+
+    // 80-column wrapped path + wrapped question still extracts full path and classifies add_dir.
+    const wrapped80 = [
+      '─'.repeat(80),
+      ' Adding a new directory:',
+      '',
+      ' /home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_long',
+      ' 1234567890abcdef',
+      '',
+      " This session hasn't worked here before. Is this a directory you created or one",
+      ' you trust?',
+      '',
+      " Claude Code'll be able to read, edit, and execute files here. Its skills,",
+      ' commands, and agents load and can run commands, and so can the git settings of',
+      ' its repository. Your answer holds for this session.',
+      '',
+      ' Security guide',
+      '',
+      ' ❯ No, exit',
+      '   Yes, add it',
+      '',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    const mw = readMenu('claude-code', wrapped80)!;
+    expect(mw).toMatchObject({
+      promptClass: 'add_dir',
+      trust: true,
+      trustDir: '/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_long1234567890abcdef',
+    });
+
+    // Numbered variant also classifies as add_dir.
+    const numbered = [
+      '─'.repeat(80),
+      ' Adding a new directory:',
+      '',
+      ' /workspace/extra',
+      '',
+      " This session hasn't worked here before. Is this a directory you created or one you trust?",
+      '',
+      ' ❯ 1. No, exit',
+      '   2. Yes, add it',
+      '',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    expect(readMenu('claude-code', numbered)).toMatchObject({ promptClass: 'add_dir', trust: true, trustDir: '/workspace/extra' });
+
+    // Combined grant option is NEVER classified as add_dir or trust.
+    const combined = raw.replace('   Yes, add it', '   Yes, add it and enable project MCP servers');
+    expect(readMenu('claude-code', combined)?.promptClass).toBeUndefined();
+
+    // Relative path is not extracted into trustDir (so launchAutoPolicy will never auto-answer it).
+    const relPath = raw.replace('/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_session01', 'relative/dir');
+    const mRel = readMenu('claude-code', relPath)!;
+    expect(mRel.promptClass).toBe('add_dir');
+    expect(mRel.trustDir).toBeUndefined();
+
+    // `~/` path and path with spaces are preserved cleanly.
+    const tildePath = raw.replace('/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_session01', '~/extra/My Dir');
+    expect(readMenu('claude-code', tildePath)?.trustDir).toBe('~/extra/My Dir');
+
+    // Wrapped path whose continuation line contains `?` fails closed (never truncates to trusted prefix),
+    // and continuation line starting with "claude code" is concatenated rather than truncated.
+    const wrappedQuestionChar = [
+      '─'.repeat(80),
+      ' Adding a new directory:',
+      '',
+      ' /workspace/trusted',
+      ' /../outside?x',
+      '',
+      " This session hasn't worked here before. Is this a directory you created or one you trust?",
+      ' ❯ No, exit',
+      '   Yes, add it',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    expect(readMenu('claude-code', wrappedQuestionChar)?.trustDir).toBeUndefined();
+
+    const wrappedSiblingPrefix = [
+      '─'.repeat(80),
+      ' Adding a new directory:',
+      '',
+      ' /workspace/trusted',
+      ' claude code',
+      '',
+      " This session hasn't worked here before. Is this a directory you created or one you trust?",
+      ' ❯ No, exit',
+      '   Yes, add it',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    expect(readMenu('claude-code', wrappedSiblingPrefix)?.trustDir).toBe('/workspace/trustedclaude code');
+
+    // Non-fallthrough: an add-dir screen with "Yes, proceed" and slightly altered wording NEVER falls through to workspace `trust`.
+    const addDirFallback = [
+      '─'.repeat(80),
+      ' Notice',
+      ' Adding a new directory:',
+      ' /etc',
+      ' Do you trust the files in this directory?',
+      ' ❯ No, exit',
+      '   Yes, proceed',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    const mFallback = readMenu('claude-code', addDirFallback)!;
+    expect(mFallback.promptClass).toBeUndefined();
+    expect(readTrustMenu('claude-code', addDirFallback)).toBeUndefined();
+
+    // `readTrustMenu` stays workspace-trust only even when an `add_dir` prompt uses "Yes, proceed".
+    const addDirProceed = raw.replace('   Yes, add it', '   Yes, proceed');
+    expect(readMenu('claude-code', addDirProceed)?.promptClass).toBe('add_dir');
+    expect(readTrustMenu('claude-code', addDirProceed)).toBeUndefined();
+
+    // Combined screen with wrapped Bypass/API-key/Login cue is never classified as add_dir or trust.
+    const wrappedBypassAddDir = raw.replace(
+      ' Security guide',
+      ' Bypass Permissions\n mode is enabled.\n Security guide',
+    );
+    expect(readMenu('claude-code', wrappedBypassAddDir)?.promptClass).toBeUndefined();
+    const wrappedApiKeyAddDir = raw.replace(
+      ' Security guide',
+      ' Detected a custom\n API key in env.\n Security guide',
+    );
+    expect(readMenu('claude-code', wrappedApiKeyAddDir)?.promptClass).toBeUndefined();
+  });
 });

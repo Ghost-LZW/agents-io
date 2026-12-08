@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -40,7 +41,12 @@ interface ManifestFixture {
   menu: ManifestMenu | null;
   cardRisk: 'low' | 'medium' | 'high' | null;
   allowedDecisions: string[] | null;
-  launchPolicy: 'idle' | 'auto' | 'request' | 'terminal' | { default: 'request' | 'auto'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto'; trustedRoot?: 'auto' };
+  launchPolicy:
+    | 'idle'
+    | 'auto'
+    | 'request'
+    | 'terminal'
+    | { default: 'request' | 'auto'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto'; trustedRoot?: 'auto'; ownAttachmentsDir?: 'auto' };
   surfaceOutcome: 'policy' | 'request' | 'terminal';
 }
 
@@ -153,14 +159,51 @@ describe('confirmations contract (docs/CONFIRMATIONS.md + fixtures/screens/manif
           assertAutoTarget(entry.file, m, launchAutoPolicy(m, { permissionMode: 'bypassPermissions' }));
           expect(launchAutoPolicy(m, { permissionMode: 'bypassPermissions', isolatedPosture: true }).action, `${entry.file}: launchAutoPolicy isolatedPosture blocks bypass`).toBe('request');
         }
+        if (entry.launchPolicy.ownAttachmentsDir) {
+          const base = mkdtempSync(join(tmpdir(), 'aio-contract-add-dir-'));
+          try {
+            const stateDir = join(base, 'session-files');
+            const ownAttach = join(stateDir, 'attachments', 'b_session01');
+            mkdirSync(ownAttach, { recursive: true });
+            const ownMenu = { ...m, trustDir: ownAttach };
+            assertAutoTarget(entry.file, ownMenu, launchAutoPolicy(ownMenu, { cwd: entry.cwd, attachmentsDir: ownAttach, sessionFilesDir: stateDir }));
+            assertAutoTarget(
+              entry.file,
+              ownMenu,
+              launchAutoPolicy(ownMenu, { cwd: entry.cwd, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: ['/workspace'] } }),
+            );
+            expect(
+              launchAutoPolicy(ownMenu, { cwd: entry.cwd, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trust: 'ask' } }).action,
+              `${entry.file}: trust ask overrides ownAttachmentsDir`,
+            ).toBe('request');
+            expect(
+              launchAutoPolicy(m, { cwd: entry.cwd, attachmentsDir: ownAttach, sessionFilesDir: stateDir }).action,
+              `${entry.file}: non-matching path stays request`,
+            ).toBe('request');
+          } finally {
+            rmSync(base, { recursive: true, force: true });
+          }
+        }
         if (entry.launchPolicy.trustedRoot) {
-          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'] } }));
-          expect(launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'] } }).action, `${entry.file}: outside trustRoots asks`).toBe('request');
-          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: [] } }).action, `${entry.file}: empty trustRoots asks`).toBe('request');
-          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trust: 'ask' } }).action, `${entry.file}: trust ask asks`).toBe('request');
-          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'ask' } }).action, `${entry.file}: explicit trust ask overrides trustRoots`).toBe('request');
-          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trust: 'auto' } }));
-          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'], trust: 'auto' } }));
+          if (m.promptClass === 'add_dir') {
+            const insideMenu = { ...m, trustDir: '/workspace/extra' };
+            const outsideMenu = { ...m, trustDir: '/untrusted/other' };
+            assertAutoTarget(entry.file, insideMenu, launchAutoPolicy(insideMenu, { cwd: '/untrusted/cwd', policy: { trustRoots: ['/workspace'] } }));
+            expect(launchAutoPolicy(outsideMenu, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'] } }).action, `${entry.file}: outside trustRoots asks even when cwd is trusted`).toBe('request');
+            expect(launchAutoPolicy(insideMenu, { cwd: entry.cwd, policy: { trustRoots: [] } }).action, `${entry.file}: empty trustRoots asks`).toBe('request');
+            expect(launchAutoPolicy(insideMenu, { cwd: entry.cwd, policy: { trust: 'ask' } }).action, `${entry.file}: trust ask asks`).toBe('request');
+            expect(launchAutoPolicy(insideMenu, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'ask' } }).action, `${entry.file}: explicit trust ask overrides trustRoots`).toBe('request');
+            assertAutoTarget(entry.file, outsideMenu, launchAutoPolicy(outsideMenu, { cwd: entry.cwd, policy: { trust: 'auto' } }));
+            assertAutoTarget(entry.file, outsideMenu, launchAutoPolicy(outsideMenu, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'auto' } }));
+          } else {
+            assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'] } }));
+            expect(launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'] } }).action, `${entry.file}: outside trustRoots asks`).toBe('request');
+            expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: [] } }).action, `${entry.file}: empty trustRoots asks`).toBe('request');
+            expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trust: 'ask' } }).action, `${entry.file}: trust ask asks`).toBe('request');
+            expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'ask' } }).action, `${entry.file}: explicit trust ask overrides trustRoots`).toBe('request');
+            assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trust: 'auto' } }));
+            assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'], trust: 'auto' } }));
+          }
         }
       }
     }

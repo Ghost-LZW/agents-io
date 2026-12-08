@@ -45,6 +45,7 @@ const CLAUDE_DIALOG = [
   /Yes, and don't ask again/i,
   /Do you trust the files in this folder/i,
   /Quick safety check:.*trust/i,
+  /Adding a new directory:/i,
 ];
 const CLAUDE_WORKING = /esc to interrupt/i;
 const CLAUDE_SUGGESTION = /^Try "[^"]*"$/;
@@ -333,7 +334,7 @@ export function boxHolds(box: string, text: string): boolean {
 
 export type MenuRole = 'allow_once' | 'allow_session' | 'deny';
 export type MenuHeld = 'persists' | 'free_text' | 'mode';
-export type PromptClass = 'trust' | 'login' | 'cosmetic' | 'bypass_warning' | 'api_key';
+export type PromptClass = 'trust' | 'add_dir' | 'login' | 'cosmetic' | 'bypass_warning' | 'api_key';
 export interface ReadMenuOptions {
   cwd?: string;
 }
@@ -351,6 +352,8 @@ export interface PaneMenu {
   kind: 'permission' | 'question';
   target?: 'file' | 'command' | 'url' | 'tool';
   trust?: boolean;
+  /** Directory path named on an `add_dir` trust screen (extracted from the prompt body, never `cwd`). */
+  trustDir?: string;
   promptClass?: PromptClass;
   denyKey?: 'escape' | 'option';
   allowDeny?: boolean;
@@ -389,7 +392,10 @@ const BYPASS_CUE = /\bBypass Permissions mode\b/i;
 const API_KEY_CUE = /\b(?:Detected a custom API key|Do you want to use this API key\?)\b/i;
 const TRUST_QUESTION = /\b(?:do you trust\b|trust this folder\b|quick safety check:.*trust)/i;
 const TRUST_YES = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
-const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust)|back to agent command center)\b/i;
+const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust|cancel)|back to agent command center)\b/i;
+const ADD_DIR_HEADER = /^adding a new directory:?$/i;
+const ADD_DIR_QUESTION = /\b(?:is this a directory you created or one you trust|do you trust this directory|trust this directory)\b/i;
+const ADD_DIR_YES = /^yes,?\s*(?:add it|i trust this directory|proceed|continue)\.?$/i;
 
 const CODEX_FREE_TEXT = /^(?:none of the above|type something\b|type here\b|type your own\b|other \(type|write-in\b|yes,\s*and tell\b)/i;
 const CODEX_ALWAYS_DENY = /^no,\s*(?:and\s+)?(?:always deny|never allow)\b/i;
@@ -600,19 +606,48 @@ function collectAbove(raw: string[], lines: string[], endIdx: number, kind: Scre
   return { above, ruleAt };
 }
 
+const ADD_DIR_QUESTION_OPENER = /^(?:this session hasn'?t worked here before\b|is this a directory you created or one you trust\b|do you trust (?:this|the files in this) directory\b)/i;
+
+function extractAddDirPath(above: readonly string[]): string | undefined {
+  const hdrIdx = above.findIndex((l) => ADD_DIR_HEADER.test(l));
+  if (hdrIdx < 0) return undefined;
+  let i = hdrIdx + 1;
+  while (i < above.length && above[i] === '') i += 1;
+  if (i >= above.length) return undefined;
+  const first = above[i]!;
+  if (!/^(?:\/|~(?:\/|$))/.test(first) || first.includes('?')) return undefined;
+  const parts = [first];
+  for (let j = i + 1; j < above.length; j += 1) {
+    const line = above[j]!;
+    if (line === '') break;
+    if (ADD_DIR_QUESTION_OPENER.test(line)) break;
+    // Fail closed if an unexpected question line runs directly into the path paragraph.
+    if (line.includes('?')) return undefined;
+    parts.push(line);
+  }
+  const joined = parts.join('').trim();
+  if (!joined || /[\r\n\t\x00-\x1f]/.test(joined)) return undefined;
+  return /^(?:\/|~(?:\/|$))/.test(joined) ? joined : undefined;
+}
+
 function detectPromptClass(
   header: string | undefined,
   title: string,
   preview: string | undefined,
   options: readonly MenuOption[],
   footerText = '',
-): { promptClass?: PromptClass; trust?: boolean; elevated?: boolean } {
+  above?: readonly string[],
+): { promptClass?: PromptClass; trust?: boolean; trustDir?: string; elevated?: boolean } {
   // Never scan `preview` for login/bypass/api-key cues so a file diff or bash command preview cannot hijack a permission card.
-  const heading = [header ?? '', title].join('\n');
+  const heading = [header ?? '', title].join('\n').replace(/\s+/g, ' ');
   if (LOGIN_CUE.test(heading) || options.some((o) => LOGIN_OPTION.test(o.label))) return { promptClass: 'login' };
   if (BYPASS_CUE.test(heading)) return { promptClass: 'bypass_warning', elevated: true };
   if (API_KEY_CUE.test(heading)) return { promptClass: 'api_key', elevated: true };
-  if (isTrustContent(header, title, preview, options)) return { promptClass: 'trust', trust: true };
+  if (isAddDirTrustContent(header, title, preview, options, above)) {
+    const trustDir = above ? extractAddDirPath(above) : undefined;
+    return { promptClass: 'add_dir', trust: true, ...(trustDir ? { trustDir } : {}) };
+  }
+  if (isTrustContent(header, title, preview, options, above)) return { promptClass: 'trust', trust: true };
   if (/^\s*Syntax theme:/i.test(footerText) || /\bchoose the text style that looks best\b/i.test(title)) return { promptClass: 'cosmetic' };
   return {};
 }
@@ -736,7 +771,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
   if (t < 0 || RULE.test(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
   if (grammar.working && lines.slice(t).some((l) => grammar.working!.test(l) && !(grammar.dialogFooter?.test(l) ?? false))) return undefined;
 
-  const { above, ruleAt } = collectAbove(raw, lines, firstOpt, grammar.kind);
+  const { above, ruleAt } = collectAbove(raw, lines, firstOpt, grammar.kind, 20);
   if (!above.length) return undefined;
 
   let aboveRuleHeader: string | undefined;
@@ -751,7 +786,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
   const { header, title, preview } = extractTitleHeaderPreview(above, grammar, aboveRuleHeader);
   const options: MenuOption[] = optsList.map((o) => ({ n: o.n, label: o.label, ...(o.desc.length ? { description: o.desc.join(' ') } : {}) }));
   const cursor = cursors[0]!.n;
-  const special = detectPromptClass(header, title, preview, options, rest.join(' '));
+  const special = detectPromptClass(header, title, preview, options, rest.join(' '), above);
   const trust = special.trust === true;
 
   const hasFooter = grammar.dialogFooter ? rest.some((l) => grammar.dialogFooter!.test(l)) : false;
@@ -801,6 +836,7 @@ function readNumberedMenu(raw: string[], lines: string[], grammar: ScreenGrammar
     kind,
     ...(target ? { target } : {}),
     ...(trust ? { trust: true } : {}),
+    ...(special.trustDir ? { trustDir: special.trustDir } : {}),
     ...(special.promptClass ? { promptClass: special.promptClass } : {}),
     ...(elevated ? { elevated: true } : {}),
     ...(network ? { network: true } : {}),
@@ -882,7 +918,7 @@ function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): P
   for (let i = first; i <= last; i += 1) {
     options.push({ n: i - first + 1, label: i === cur ? cursorRe.exec(lines[i]!)![2]!.trim() : parseSibling(lines[i]!)! });
   }
-  const { above } = collectAbove(raw, lines, first, kind, 16);
+  const { above } = collectAbove(raw, lines, first, kind, 20);
   if (!above.length) return undefined;
   if (kind === 'codex') {
     const footerSlice = lines.slice(footerStart);
@@ -900,7 +936,7 @@ function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): P
   const after = above.slice(qIdx + 1).filter((l) => l !== '');
   const header = before[0] || undefined;
   const preview = [...before.slice(1), ...after, ...(fencePreview ?? [])].join('\n').trim() || undefined;
-  const special = detectPromptClass(header, title, preview, options, lines[footerStart]!);
+  const special = detectPromptClass(header, title, preview, options, lines[footerStart]!, above);
   const trust = special.trust === true;
   const subject = [header ?? '', title].join('\n');
   options.forEach((o) => {
@@ -915,6 +951,7 @@ function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): P
   return {
     kind: 'question',
     ...(trust ? { trust: true } : {}),
+    ...(special.trustDir ? { trustDir: special.trustDir } : {}),
     ...(special.promptClass ? { promptClass: special.promptClass } : {}),
     ...(special.elevated ? { elevated: true } : {}),
     denyKey,
@@ -990,16 +1027,39 @@ function readContinuePrompt(ansiRaw: string[], raw: string[], lines: string[], k
   return { kind: 'question', ...(cosmetic ? { promptClass: 'cosmetic' as const } : {}), allowDeny: false, ...(header ? { header } : {}), title, ...(preview ? { preview } : {}), options, cursor: 1, fp: menuFingerprint('question', header, title, preview, options) };
 }
 
-function isTrustContent(header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[]): boolean {
-  const joined = [header ?? '', title, preview ?? ''].join('\n');
-  if (LOGIN_CUE.test(joined) || BYPASS_CUE.test(joined) || API_KEY_CUE.test(joined)) return false;
-  return options.some((o) => TRUST_YES.test(o.label)) && options.some((o) => TRUST_NO.test(o.label)) && TRUST_QUESTION.test(joined);
+function isAddDirTrustContent(
+  header: string | undefined,
+  title: string,
+  preview: string | undefined,
+  options: readonly MenuOption[],
+  above?: readonly string[],
+): boolean {
+  if (!header || !ADD_DIR_HEADER.test(header.trim())) return false;
+  const joined = above ? above.join('\n') : [header, title, preview ?? ''].join('\n');
+  const normalized = joined.replace(/\s+/g, ' ');
+  if (LOGIN_CUE.test(normalized) || BYPASS_CUE.test(normalized) || API_KEY_CUE.test(normalized)) return false;
+  return options.some((o) => ADD_DIR_YES.test(o.label)) && options.some((o) => TRUST_NO.test(o.label)) && ADD_DIR_QUESTION.test(normalized);
+}
+
+function isTrustContent(
+  header: string | undefined,
+  title: string,
+  preview: string | undefined,
+  options: readonly MenuOption[],
+  above?: readonly string[],
+): boolean {
+  const joined = above ? above.join('\n') : [header ?? '', title, preview ?? ''].join('\n');
+  const normalized = joined.replace(/\s+/g, ' ');
+  if (LOGIN_CUE.test(normalized) || BYPASS_CUE.test(normalized) || API_KEY_CUE.test(normalized)) return false;
+  // Never let an add-directory prompt fall through to workspace folder trust (which evaluates against `cwd`).
+  if (/\badding a new directory\b/i.test(normalized)) return false;
+  return options.some((o) => TRUST_YES.test(o.label)) && options.some((o) => TRUST_NO.test(o.label)) && TRUST_QUESTION.test(normalized);
 }
 
 /** Folder-trust confirmation at launch (`origin: "pane"`). */
 export function readTrustMenu(kind: ScreenKind, text: string): { menu: PaneMenu; acceptOption: number } | undefined {
   const menu = readMenu(kind, text);
-  const yes = menu?.trust ? menu.options.find((o) => TRUST_YES.test(o.label) && !o.held) : undefined;
+  const yes = menu?.promptClass === 'trust' ? menu.options.find((o) => TRUST_YES.test(o.label) && !o.held) : undefined;
   return menu && yes ? { menu, acceptOption: yes.n } : undefined;
 }
 

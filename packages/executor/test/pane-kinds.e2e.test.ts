@@ -284,10 +284,12 @@ beforeAll(async () => {
       harnesses: {
         // Default headless fallback targets when testing genericAcp/bridge fallback without machine-local default
         localFake: { use: 'bridge', command: process.execPath, args: [...loader, join(root, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs')] },
+        remoteClaude: { use: 'remote', machine: 'box-claude', target: 'claude' },
         remoteCodex: { use: 'remote', machine: 'box-codex', target: 'codex' },
       },
       agents: {
         default: { harness: 'localFake' },
+        eventClaude: { harness: 'remoteClaude', sessionParams: { cwdRoots: [realpathSync(tmpdir())], envKeys: [] } },
         eventCodex: { harness: 'remoteCodex', sessionParams: { cwdRoots: [realpathSync(tmpdir())], envKeys: [] } },
       },
       executors: { listen: { host: '127.0.0.1', port }, publicUrl: `http://127.0.0.1:${port}` },
@@ -332,9 +334,13 @@ async function putBlob(bytes: Buffer, mime: string, name: string): Promise<strin
 }
 
 describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, and mid-turn restart/update e2e #PL-9 #PL-7 #OV-4 #OV-5 #HX-5', () => {
-  it('claude-code: attachments (image+file 0600 copies, --add-dir), real permission screen -> respond, /compact, mid-session /model+/effort+/plan, close & --resume', async () => {
+  it('claude-code: attachments (image+file 0600 copies, --add-dir), real add-dir startup screen auto-answered (including event-started session), real permission screen -> respond, /compact, mid-session /model+/effort+/plan, close & --resume', async () => {
     const m = makeMachineEnv('claude', {
-      claudeEnv: { STUB_APPROVAL_SCREEN: join(SCREENS, 'claude-bash-command.txt') },
+      paneConfig: { default: 'pane' },
+      claudeEnv: {
+        STUB_ADD_DIR_SCREEN: join(SCREENS, 'claude-add-dir-trust.txt'),
+        STUB_APPROVAL_SCREEN: join(SCREENS, 'claude-bash-command.txt'),
+      },
     });
     machinesToCleanup.push(m);
     await joinMachine('box-claude', m);
@@ -445,7 +451,25 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     expect(st2.argv).toContain('--resume');
     expect(st2.argv[st2.argv.indexOf('--resume') + 1]).toBe(uuid);
     expect(herdrOf(m).panes).toHaveLength(1);
-  }, 120_000);
+
+    // Event-started Claude Code session (scheduled timer, no CLI caller) on a machine showing Claude 2.1.326's
+    // "Adding a new directory:" startup prompt for aio-exec's own attachmentsDir: runs without any request.
+    const evDir = join(m.work, 'event-claude-dir');
+    mkdirSync(evDir, { recursive: true });
+    const evKey = 's:eventClaude:add-dir-e2e';
+    await hostClient.call('session.prepare', { sessionKey: evKey, agent: 'eventClaude', launch: { cwd: evDir } });
+    await hostClient.schedulePut({
+      id: 'ev_claude_add_dir_e2e',
+      when: { at: Date.now() + 200 },
+      action: 'turn',
+      target: { sessionKey: evKey },
+      text: 'event claude add-dir turn 1',
+    });
+    await waitFor('event-started claude add-dir turn complete', () => events(evKey).some((e) => e.body.t === 'turn.completed' && (e.body as { status?: string }).status === 'completed'), 45_000, () => diag(m));
+    expect(events(evKey).filter((e) => e.body.t === 'request.opened')).toEqual([]);
+    expect(events(evKey).some((e) => e.body.t === 'text.snapshot' && String((e.body as { text?: string }).text).includes('event claude add-dir turn 1'))).toBe(true);
+    expect(events(evKey).some((e) => e.body.t === 'session.bound' && (e.body as { observe?: { origin?: string } }).observe?.origin === 'pane')).toBe(true);
+  }, 150_000);
 
   it('codex: -i image Turn 1, real codex-folder-trust auto-answered by default (no policy) for CLI and event-started sessions, post-launch nativeId proof, real codex-shell-approval -> respond, Turn 2 file, /compact, honest caps, resume', async () => {
     const m = makeMachineEnv('codex', {

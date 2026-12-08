@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   execCid,
   mergePaneStartupPolicy,
@@ -342,6 +342,12 @@ export interface LaunchAutoContext {
   injectedApiKey?: boolean;
   /** Working directory of the pane session (matched against `policy.trustRoots`). */
   cwd?: string;
+  /** Executor-created per-session attachments directory passed via `--add-dir`. */
+  attachmentsDir?: string;
+  /** Executor's session-files root directory (bounds `attachmentsDir` realpath verification). */
+  sessionFilesDir?: string;
+  /** Directories explicitly passed via `--add-dir` on the launch command line (guards against mid-session `/add-dir` during startup). */
+  launchAddDirs?: readonly string[];
   /** Composed machine + agent startup prompt policy (default: auto-answer folder trust unless restricted). */
   policy?: PaneStartupPolicy;
 }
@@ -349,25 +355,140 @@ export interface LaunchAutoContext {
 export type LaunchPolicyDecision = { action: 'terminal' } | { action: 'request' } | { action: 'auto'; targetOption: number };
 
 const TRUST_YES_LABEL = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
+const ADD_DIR_YES_LABEL = /^yes,?\s*(?:add it|i trust this directory|proceed|continue)\.?$/i;
 
-function canonicalDir(p: string): string {
+/**
+ * Resolve `p` to its canonical real path, peeling only truly nonexistent (`ENOENT`) trailing
+ * segments. Fails closed (`undefined`) on broken symlinks, symlink loops (`ELOOP`), or unreadable
+ * paths (`EACCES`) so they can never masquerade as paths inside a trusted root.
+ */
+function canonicalDir(p: string): string | undefined {
   const abs = resolve(expandHome(p));
+  let cur = abs;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail) : real;
+    } catch {
+      try {
+        // `cur` exists (e.g. broken symlink or unreadable target) — fail closed.
+        lstatSync(cur);
+        return undefined;
+      } catch (lsErr) {
+        if ((lsErr as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function stripTrailingSlashes(p: string): string {
+  const trimmed = p.replace(/\/+$/, '');
+  return trimmed || '/';
+}
+
+function hasDotSegments(p: string): boolean {
+  return p.split('/').some((seg) => seg === '.' || seg === '..');
+}
+
+/** Verify no path component from `child` up to (exclusively) `ancestor` is a symlink. */
+function noSymlinkComponentsUnder(child: string, ancestor: string): boolean {
+  const prefix = ancestor.endsWith(sep) ? ancestor : ancestor + sep;
+  if (!child.startsWith(prefix)) return false;
+  let cur = child;
+  while (cur !== ancestor) {
+    const st = lstatSync(cur);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+  return true;
+}
+
+/**
+ * True iff `namedDir` and `attachmentsDir` both exist as real (non-symlink) directories, resolve
+ * to the exact same real path without `.`/`..` or external intermediate symlinks, and (when
+ * `sessionFilesDir` is given) live strictly inside the real `sessionFilesDir` tree with no
+ * symlinked intermediate components inside `sessionFilesDir`.
+ */
+export function isOwnAttachmentsDir(
+  namedDir: string | undefined,
+  attachmentsDir: string | undefined,
+  sessionFilesDir?: string,
+): boolean {
+  if (!namedDir || !attachmentsDir) return false;
+  const expNamed = expandHome(namedDir.trim());
+  const expAttach = expandHome(attachmentsDir.trim());
+  if (!isAbsolute(expNamed) || !isAbsolute(expAttach)) return false;
+  if (hasDotSegments(expNamed) || hasDotSegments(expAttach)) return false;
+  const cleanNamed = stripTrailingSlashes(expNamed);
+  const cleanAttach = stripTrailingSlashes(expAttach);
   try {
-    return realpathSync(abs);
+    const stNamed = lstatSync(cleanNamed);
+    const stAttach = lstatSync(cleanAttach);
+    if (!stNamed.isDirectory() || stNamed.isSymbolicLink()) return false;
+    if (!stAttach.isDirectory() || stAttach.isSymbolicLink()) return false;
+    const realNamed = realpathSync(cleanNamed);
+    const realAttach = realpathSync(cleanAttach);
+    if (realNamed !== realAttach) return false;
+    // Allow logical path matching `attachmentsDir` or its realpath (e.g. macOS `/var` -> `/private/var`),
+    // but reject external intermediate symlinks pointing into `attachments`.
+    if (cleanNamed !== cleanAttach && cleanNamed !== realAttach) return false;
+    if (sessionFilesDir !== undefined) {
+      const expState = expandHome(sessionFilesDir.trim());
+      if (!isAbsolute(expState) || hasDotSegments(expState)) return false;
+      const cleanState = stripTrailingSlashes(expState);
+      const realState = realpathSync(cleanState);
+      const prefix = realState.endsWith(sep) ? realState : realState + sep;
+      if (!realAttach.startsWith(prefix)) return false;
+      const anchor = cleanAttach.startsWith(cleanState === sep ? sep : cleanState + sep)
+        ? cleanState
+        : cleanAttach.startsWith(prefix)
+          ? realState
+          : undefined;
+      if (!anchor || !noSymlinkComponentsUnder(cleanAttach, anchor)) return false;
+    }
+    return true;
   } catch {
-    return abs;
+    return false;
   }
 }
 
 /** True iff `cwd` is equal to or strictly inside one of `roots` (after `~` expansion and realpath). */
 export function isTrustedDir(cwd: string | undefined, roots: readonly string[] | undefined): boolean {
   if (!cwd || !roots?.length) return false;
-  const realCwd = canonicalDir(cwd);
+  const expCwd = expandHome(cwd.trim());
+  if (!isAbsolute(expCwd)) return false;
+  const realCwd = canonicalDir(expCwd);
+  if (realCwd === undefined) return false;
   for (const root of roots) {
     if (!root) continue;
-    const realRoot = canonicalDir(root);
+    const expRoot = expandHome(root.trim());
+    if (!isAbsolute(expRoot)) continue;
+    const realRoot = canonicalDir(expRoot);
+    if (realRoot === undefined) continue;
     const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
     if (realCwd === realRoot || realCwd.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function matchesLaunchAddDir(namedDir: string, launchAddDirs: readonly string[]): boolean {
+  const expNamed = expandHome(namedDir.trim());
+  if (!isAbsolute(expNamed)) return false;
+  const realNamed = canonicalDir(expNamed);
+  if (realNamed === undefined) return false;
+  for (const dir of launchAddDirs) {
+    if (!dir) continue;
+    const expDir = expandHome(dir.trim());
+    if (!isAbsolute(expDir)) continue;
+    const realDir = canonicalDir(expDir);
+    if (realDir !== undefined && realDir === realNamed) return true;
   }
   return false;
 }
@@ -378,6 +499,10 @@ export function isTrustedDir(cwd: string | undefined, roots: readonly string[] |
  * Folder trust is auto-answered by default and under `trust: 'auto'`, asked under `trust: 'ask'`,
  * and when `trust` is unset with `trustRoots` given, auto-answered inside those roots and asked
  * outside (falling back to a request whenever no non-held "yes" option is found).
+ * Add-directory trust is auto-answered at launch only for directories passed via `--add-dir` when
+ * `trust !== 'ask'` and either the named directory resolves to this session's executor-created
+ * attachments directory (exact real-path match inside the state directory) or another launch
+ * `--add-dir` directory is allowed by `trust: 'auto'` or `trustRoots`.
  */
 export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): LaunchPolicyDecision {
   if (menu.promptClass === 'login') return { action: 'terminal' };
@@ -387,6 +512,18 @@ export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): Launch
     const allowed = policy?.trust === 'auto' || policy?.trustRoots === undefined || isTrustedDir(ctx.cwd, policy.trustRoots);
     if (!allowed) return { action: 'request' };
     const yes = menu.options.find((o) => TRUST_YES_LABEL.test(o.label) && !o.held);
+    return yes ? { action: 'auto', targetOption: yes.n } : { action: 'request' };
+  }
+  if (menu.promptClass === 'add_dir') {
+    if (policy?.trust === 'ask') return { action: 'request' };
+    if (!menu.trustDir) return { action: 'request' };
+    const isOwnAttach = isOwnAttachmentsDir(menu.trustDir, ctx.attachmentsDir, ctx.sessionFilesDir);
+    if (!isOwnAttach) {
+      if (ctx.launchAddDirs !== undefined && !matchesLaunchAddDir(menu.trustDir, ctx.launchAddDirs)) return { action: 'request' };
+      const allowed = policy?.trust === 'auto' || isTrustedDir(menu.trustDir, policy?.trustRoots);
+      if (!allowed) return { action: 'request' };
+    }
+    const yes = menu.options.find((o) => ADD_DIR_YES_LABEL.test(o.label) && !o.held);
     return yes ? { action: 'auto', targetOption: yes.n } : { action: 'request' };
   }
   if (menu.promptClass === 'cosmetic') {
@@ -1414,6 +1551,9 @@ export class PaneSession implements HarnessSession {
     const launchCtx: LaunchAutoContext = {
       isolatedPosture: this.o.args.isolatedPosture,
       cwd: this.realCwd,
+      ...(this.attachDir !== undefined ? { attachmentsDir: this.attachDir } : {}),
+      ...(deps.sessionFiles !== undefined ? { sessionFilesDir: deps.sessionFiles } : {}),
+      launchAddDirs: this.command?.addDirs ?? [],
       ...(startupPolicy ? { policy: startupPolicy } : {}),
       ...(this.command?.permissionMode !== undefined ? { permissionMode: this.command.permissionMode } : {}),
       ...(this.command?.injectedApiKey !== undefined ? { injectedApiKey: this.command.injectedApiKey } : {}),
@@ -1465,10 +1605,11 @@ export class PaneSession implements HarnessSession {
           !this.herdrBlocked;
         if ((proved || idleNow) && lastScreen !== undefined && lastMenu === undefined && !lastDialog && !this.cards.isAnswering) break;
       }
-      if (!this.followed && lastMenu && port?.key && this.tab && !this.cards.isAnswering && this.cards.card?.fp !== lastMenu.fp) {
+      const transcriptAdvanced = typeof this.readFrom === 'number' && this.transcriptSize() > this.readFrom;
+      if (!this.followed && !transcriptAdvanced && lastMenu && port?.key && this.tab && !this.cards.isAnswering && this.cards.card?.fp !== lastMenu.fp) {
         const policy = launchAutoPolicy(lastMenu, launchCtx);
         if (policy.action === 'auto' && !this.autoAnsweredFps.has(lastMenu.fp)) {
-          const cid = `l:${this.uuid ?? this.launchId ?? 'pane'}:${lastMenu.promptClass ?? 'launch'}:${lastMenu.fp}`;
+          const cid = `l:${this.launchId ?? this.uuid ?? 'pane'}:${lastMenu.promptClass ?? 'launch'}:${lastMenu.fp}`;
           if (port.keyed?.(cid)) {
             this.autoAnsweredFps.add(lastMenu.fp);
           } else {

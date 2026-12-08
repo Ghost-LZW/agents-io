@@ -30,7 +30,6 @@ try {
 } catch {}
 const writeReg = (status) =>
   writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status, procStart }));
-writeReg('busy');
 
 const paneNum = process.env.HERDR_PANE_ID ? process.env.HERDR_PANE_ID.split('p')[1] : undefined;
 const typed = paneNum ? join(dirname(record), `pane-${paneNum}.typed`) : undefined;
@@ -42,6 +41,23 @@ const setAgent = (agent_status) => {
     writeFileSync(agentFile, JSON.stringify({ agent: 'claude', agent_status }));
   }
 };
+
+const addDirArg = flag('--add-dir');
+let pendingAddDir = null;
+const renderAddDir = (template, dirPath, cursor) => {
+  const withPath = template.replace('/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_session01', dirPath);
+  if (cursor === 1) return withPath;
+  return withPath.replace(' ❯ No, exit', '   No, exit').replace('   Yes, add it', ' ❯ Yes, add it');
+};
+if (process.env.STUB_ADD_DIR_SCREEN && screenFile && (process.env.STUB_ADD_DIR_PATH || addDirArg)) {
+  const template = readFileSync(process.env.STUB_ADD_DIR_SCREEN, 'utf8');
+  const dirPath = process.env.STUB_ADD_DIR_PATH || addDirArg;
+  pendingAddDir = { template, dirPath, cursor: 1 };
+  writeFileSync(screenFile, renderAddDir(template, dirPath, 1));
+  if (agentFile) writeFileSync(agentFile, JSON.stringify({ agent: 'claude', agent_status: 'blocked' }));
+} else {
+  writeReg('busy');
+}
 
 const folder = join(dir, 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'));
 const transcript = join(folder, `${id}.jsonl`);
@@ -125,12 +141,14 @@ const handleText = (text) => {
   ]);
 };
 
-if (prompt) handleText(prompt);
-let taken = 0;
-if (!pendingHold && !pendingApproval) {
-  writeReg('idle');
-  setAgent('idle');
+if (!pendingAddDir) {
+  if (prompt) handleText(prompt);
+  if (!pendingHold && !pendingApproval) {
+    writeReg('idle');
+    setAgent('idle');
+  }
 }
+let taken = 0;
 const quit = `${record}.quit`;
 // SIGTERM (a close, session-placement §5.7) ends it as /exit would: its registry file removed, the
 // last line written, exit 0, unless the test said to ignore it (`.ignore-term`). `.crash-<pid>` ends it at
@@ -142,6 +160,40 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 const t = setInterval(() => {
+  if (pendingAddDir && keysFile && existsSync(keysFile)) {
+    const lines = readFileSync(keysFile, 'utf8').split('\n').filter(Boolean);
+    const newKeys = lines.slice(keysTaken).flatMap((l) => JSON.parse(l));
+    keysTaken = lines.length;
+    for (const k of newKeys) {
+      if (!pendingAddDir) break;
+      if (k === 'down') {
+        pendingAddDir.cursor = 2;
+        writeFileSync(screenFile, renderAddDir(pendingAddDir.template, pendingAddDir.dirPath, 2));
+      } else if (k === 'up') {
+        pendingAddDir.cursor = 1;
+        writeFileSync(screenFile, renderAddDir(pendingAddDir.template, pendingAddDir.dirPath, 1));
+      } else if (k === 'escape' || (k === 'enter' && pendingAddDir.cursor === 1)) {
+        rmSync(screenFile, { force: true });
+        process.exit(0);
+      } else if (k === 'enter' && pendingAddDir.cursor === 2) {
+        pendingAddDir = null;
+        rmSync(screenFile, { force: true });
+        writeReg('busy');
+        if (prompt) handleText(prompt);
+        if (!pendingHold && !pendingApproval) {
+          writeReg('idle');
+          setAgent('idle');
+        }
+      }
+    }
+  }
+  if (pendingAddDir) {
+    if (existsSync(`${record}.crash-${process.pid}`)) process.exit(1);
+    if (!existsSync(quit)) return;
+    clearInterval(t);
+    rmSync(reg, { force: true });
+    process.exit(0);
+  }
   if (pendingHold && existsSync(`${record}.release`)) {
     const h = pendingHold;
     pendingHold = null;
