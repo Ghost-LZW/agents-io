@@ -575,6 +575,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     anyChecked: StatementSync;
     upTo: StatementSync;
     snapGet: StatementSync;
+    snapSeq: StatementSync;
     snapPut: StatementSync;
     del: StatementSync;
     sessions: StatementSync;
@@ -702,6 +703,7 @@ export class SqliteSessionLog extends BaseSessionLog {
         anyChecked: this.db.prepare('SELECT 1 FROM events WHERE session_key = ? AND (json LIKE ? OR json LIKE ?) LIMIT 1'),
         upTo: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? AND seq <= ? ORDER BY seq'),
         snapGet: this.db.prepare('SELECT seq, json FROM snapshots WHERE session_key = ?'),
+        snapSeq: this.db.prepare('SELECT seq FROM snapshots WHERE session_key = ?'),
         snapPut: this.db.prepare(
           'INSERT INTO snapshots (session_key, seq, json) VALUES (?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET seq = excluded.seq, json = excluded.json',
         ),
@@ -1676,7 +1678,8 @@ export class SqliteSessionLog extends BaseSessionLog {
   }
 
   floor(sessionKey: string): number {
-    return this.storedSnapshot(sessionKey)?.seq ?? 0;
+    const row = this.q.snapSeq.get(sessionKey) as { seq: number } | undefined;
+    return row ? row.seq : 0;
   }
 
   /**

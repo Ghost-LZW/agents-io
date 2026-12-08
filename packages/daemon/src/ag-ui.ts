@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type { ContentBlock, KernelContext, ModuleManifest, ModuleResolveContext, SessionEvent } from '@agents-io/protocol';
 import { isLoopback } from '@agents-io/host-mcp';
-import { ExternalView, replay } from '@agents-io/kernel';
+import { ExternalView, replay, sourceHasChecked } from '@agents-io/kernel';
 import { EventType, type RunAgentInput } from '@ag-ui/core';
 import { RunAgentInputSchema } from '@ag-ui/core/schemas';
 import { AgUiProjection, type AgUiEvent } from './ag-ui-projection.js';
@@ -380,6 +380,20 @@ export class AgUiEndpoint {
  * (`AgUiProjection.resume`) to go on with a turn still open at the seq. Empty when none is.
  */
 function openTurnAt(k: KernelContext, sessionKey: string, fromSeq: number): SessionEvent[] {
+  if (typeof k.historyExternal === 'function' && !sourceHasChecked(k, sessionKey)) {
+    let before = fromSeq + 1;
+    let collected: SessionEvent[] = [];
+    for (;;) {
+      const page = k.historyExternal(sessionKey, { before, limit: 200 });
+      if (!page.events.length) break;
+      const start = page.events.findLastIndex((e) => e.body.t === 'turn.started' || e.body.t === 'turn.adopted');
+      if (start >= 0) return [...page.events.slice(start), ...collected];
+      collected = [...page.events, ...collected];
+      if (!page.more || page.from === undefined) break;
+      before = page.from + 1;
+    }
+    return [];
+  }
   const r = replay(k, sessionKey, 0);
   const shown = r.shown.filter((e) => e.seq <= fromSeq);
   const start = shown.findLastIndex((e) => e.body.t === 'turn.started' || e.body.t === 'turn.adopted');

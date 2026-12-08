@@ -2405,6 +2405,7 @@ export class Gateway {
       log,
       events: (key, fromSeq) => gw().hub.log.read(key, fromSeq),
       head: (key) => gw().hub.log.head(key),
+      hasChecked: (key) => gw().hub.log.hasChecked?.(key) ?? true,
       subscribe: (key, fromSeq) => moduleSubscription(gw().hub.subscribe({ sessionKey: key, tier: 'full', ...(fromSeq !== undefined ? { fromSeq } : {}) })),
       historyExternal: (key, o) => gw().sessionHistoryExternal(key, o),
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),

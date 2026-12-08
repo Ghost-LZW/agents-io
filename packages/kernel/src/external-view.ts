@@ -1,5 +1,5 @@
 import { SESSION_HISTORY_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, type KernelContext, type KernelSubscription, type SessionEvent, type SessionHistoryPage, type Tier } from '@agents-io/protocol';
-import { passes, withholding, withholdingFold, type SessionLog } from '@agents-io/session';
+import { passes, withholdingFold, type SessionLog, type WithholdingFold } from '@agents-io/session';
 
 /*
  * A session's events as a reader outside the daemon may see them while they come (the north
@@ -15,8 +15,31 @@ import { passes, withholding, withholdingFold, type SessionLog } from '@agents-i
  * ephemeral event (a text delta) is decided without reading the log.
  */
 
+/** Internal symbol attached to `KernelContext` by `kernelContext()` so built-in readers can query `hasChecked` in O(1). */
+export const EXTERNAL_HAS_CHECKED = Symbol.for('agents-io.kernel.hasChecked');
+
 /** What the gate reads of the kernel: a session's log, and its events as they come (`KernelContext.events` / `subscribe`). */
-export type ExternalSource = Pick<KernelContext, 'events' | 'subscribe'>;
+export type ExternalSource = Pick<KernelContext, 'events' | 'subscribe'> & {
+  /** Optional O(1) session head seq (`SessionLog.head`). */
+  head?(sessionKey: string): number;
+  /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). When `false`, no durable event in the log so far is checked. */
+  hasChecked?(sessionKey: string): boolean;
+};
+
+/** Pre-folded withholding state produced by `replayWithFold` so `ExternalView` never scans a checked session twice. */
+export interface ExternalPreFold {
+  fold: WithholdingFold;
+  folded: number;
+  active: boolean;
+}
+
+/** Whether `k` reports that `sessionKey` may contain a U20 exit-check event (fail-closed `true` when unsupported). */
+export function sourceHasChecked(k: ExternalSource, sessionKey: string): boolean {
+  if (typeof k.hasChecked === 'function') return k.hasChecked(sessionKey);
+  const sym = (k as { [EXTERNAL_HAS_CHECKED]?: (sessionKey: string) => boolean })[EXTERNAL_HAS_CHECKED];
+  if (typeof sym === 'function') return sym(sessionKey);
+  return true;
+}
 
 /** Events that a checked turn may make withheld (`withholding`); every other kind never is. */
 const MAY_WITHHOLD = new Set<string>(['text.delta', 'text.snapshot', 'item.started', 'item.completed', 'item.progress', 'diff.updated', 'headline', 'native', 'request.opened', 'input.admitted', 'session.compacted']);
@@ -28,20 +51,55 @@ function checks(e: SessionEvent): boolean {
   return b.t === 'topic.changed' && b.check !== undefined;
 }
 
-function replayEvents(all: readonly SessionEvent[], fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
+function replayEventsWithFold(
+  all: readonly SessionEvent[],
+  fromSeq: number,
+): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number; preFold: ExternalPreFold } {
   const head = all.at(-1)?.seq ?? 0;
   const from = all.filter((e) => e.seq > fromSeq && passes(e, 'full'));
-  const w = withholding(all);
-  if (w.none) return { shown: from, waiting: [], head };
+  const fold = withholdingFold();
+  let active = false;
+  for (const e of all) {
+    fold.push(e);
+    if (!active && checks(e)) active = true;
+  }
+  const preFold: ExternalPreFold = { fold, folded: head, active };
+  if (fold.none) return { shown: from, waiting: [], head, preFold };
   const shown: SessionEvent[] = [];
   const waiting: SessionEvent[] = [];
   for (const e of from) {
-    const s = w.of(e);
+    const s = fold.of(e);
     // In the log's order: after the first one still checking, everything waits.
     if (waiting.length || s === 'checking') waiting.push(e);
     else if (s === undefined) shown.push(e);
   }
+  return { shown, waiting, head, preFold };
+}
+
+function replayEvents(all: readonly SessionEvent[], fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
+  const { shown, waiting, head } = replayEventsWithFold(all, fromSeq);
   return { shown, waiting, head };
+}
+
+/**
+ * Like `replay`, and when a checked session had to be folded from seq 0 also returns `preFold` so
+ * an immediately following `ExternalView` reuses it instead of scanning the log a second time.
+ *
+ * When `k` provides O(1) `head` and `hasChecked` and the session has no U20 exit-check markers,
+ * reads only events with `seq > fromSeq` (O(window) instead of O(session length)).
+ */
+export function replayWithFold(
+  k: ExternalSource,
+  sessionKey: string,
+  fromSeq: number,
+): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number; preFold?: ExternalPreFold } {
+  if (typeof k.head === 'function' && !sourceHasChecked(k, sessionKey)) {
+    const tail = k.events(sessionKey, fromSeq);
+    const head = tail.at(-1)?.seq ?? k.head(sessionKey);
+    const shown = tail.filter((e) => passes(e, 'full'));
+    return { shown, waiting: [], head };
+  }
+  return replayEventsWithFold(k.events(sessionKey, 0), fromSeq);
 }
 
 /**
@@ -51,7 +109,8 @@ function replayEvents(all: readonly SessionEvent[], fromSeq: number): { shown: S
  * (`KernelContext.subscribe`'s default visibility), a replay does not either.
  */
 export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
-  return replayEvents(k.events(sessionKey, 0), fromSeq);
+  const { shown, waiting, head } = replayWithFold(k, sessionKey, fromSeq);
+  return { shown, waiting, head };
 }
 
 /**
@@ -116,10 +175,12 @@ export function historyExternal(
 export class ExternalView implements AsyncIterable<SessionEvent> {
   private readonly sub: KernelSubscription;
   /** What the log withholds, folded as far as it was read: up to `folded`, its last seq. */
-  private readonly fold = withholdingFold();
+  private fold: WithholdingFold;
   private folded = 0;
   /** Some event folded in is checked: from then on events go through the gate. */
   private active = false;
+  /** Whether `fold` has been populated from seq 0 (`false` on clean sessions until a live checked event arrives). */
+  private hydrated = false;
   private readonly waiting: SessionEvent[] = [];
   private closed = false;
 
@@ -130,9 +191,23 @@ export class ExternalView implements AsyncIterable<SessionEvent> {
   constructor(
     private readonly k: ExternalSource,
     private readonly sessionKey: string,
-    o: { fromSeq?: number; waiting?: readonly SessionEvent[] } = {},
+    o: { fromSeq?: number; waiting?: readonly SessionEvent[]; preFold?: ExternalPreFold } = {},
   ) {
-    this.read();
+    if (o.preFold) {
+      this.fold = o.preFold.fold;
+      this.folded = o.preFold.folded;
+      this.active = o.preFold.active;
+      this.hydrated = true;
+    } else if (typeof k.head === 'function' && !sourceHasChecked(k, sessionKey) && !(o.waiting?.length)) {
+      this.fold = withholdingFold();
+      this.folded = k.head(sessionKey);
+      this.active = false;
+      this.hydrated = false;
+    } else {
+      this.fold = withholdingFold();
+      this.hydrated = true;
+      this.read();
+    }
     this.waiting.push(...(o.waiting ?? []));
     this.sub = k.subscribe(sessionKey, o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {});
   }
@@ -152,6 +227,14 @@ export class ExternalView implements AsyncIterable<SessionEvent> {
     for (const e of this.k.events(this.sessionKey, this.folded)) this.take(e);
   }
 
+  /** One-time full hydration when a previously clean session receives its first live checked event. */
+  private hydrate(): void {
+    this.fold = withholdingFold();
+    this.folded = 0;
+    this.hydrated = true;
+    this.read();
+  }
+
   private take(e: SessionEvent): void {
     if (e.seq <= this.folded) return;
     this.folded = e.seq;
@@ -167,6 +250,17 @@ export class ExternalView implements AsyncIterable<SessionEvent> {
    */
   private advance(e: SessionEvent): void {
     if (e.seq <= this.folded) return;
+    if (!this.hydrated) {
+      if (e.durability !== 'ephemeral' && e.seq === this.folded + 1) {
+        if (checks(e)) this.hydrate();
+        else this.folded = e.seq;
+        return;
+      }
+      const added = this.k.events(this.sessionKey, this.folded);
+      if (added.some(checks)) this.hydrate();
+      else if (added.length) this.folded = added.at(-1)!.seq;
+      return;
+    }
     if (e.durability !== 'ephemeral' && e.seq === this.folded + 1) this.take(e);
     else this.read();
   }

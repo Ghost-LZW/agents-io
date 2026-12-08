@@ -18,7 +18,7 @@ import {
   type TurnContext,
 } from '@agents-io/protocol';
 import { PROTOCOL_VERSION, RequestError, agent, methods, type AgentContext, type ClientCapabilities, type ContentBlock, type SessionUpdate } from '@agentclientprotocol/sdk';
-import { ExternalView, replay } from '@agents-io/kernel';
+import { ExternalView, replayWithFold, type ExternalPreFold } from '@agents-io/kernel';
 import { AcpProjection, permissionDecision, questionDecision, type AcpOut } from './acp-projection.js';
 import {
   PeerRefusal,
@@ -327,8 +327,8 @@ class AcpLink {
     const head = this.k.head(sessionId);
     const from = Math.max(0, head - REPLAY_MAX_EVENTS);
     // Read and subscribe with nothing in between: no event falls between the replay and the live view.
-    const r = replay(this.k, sessionId, from);
-    const b = this.bind(sessionId, undefined, r.head, r.waiting);
+    const r = replayWithFold(this.k, sessionId, from);
+    const b = this.bind(sessionId, undefined, r.head, r.waiting, r.preFold);
     b.deferred = new Map();
     /** The turn each replayed request was opened in. */
     const turnOf = new Map<string, string>();
@@ -363,9 +363,9 @@ class AcpLink {
   }
 
   /** Bind a session to this connection, its live view from `fromSeq` (the caller starts its pump). */
-  private bind(key: string, agentName: string | undefined, fromSeq: number, waiting: SessionEvent[] = []): Bound {
+  private bind(key: string, agentName: string | undefined, fromSeq: number, waiting: SessionEvent[] = [], preFold?: ExternalPreFold): Bound {
     const b: Bound = { key, ...(agentName !== undefined ? { agent: agentName } : {}), projection: new AcpProjection({ principal: this.c.principal.id }), prompts: new Map(), asking: new Map() };
-    b.view = new ExternalView(this.k, key, { fromSeq, waiting });
+    b.view = new ExternalView(this.k, key, { fromSeq, waiting, ...(preFold ? { preFold } : {}) });
     this.sessions.set(key, b);
     return b;
   }
