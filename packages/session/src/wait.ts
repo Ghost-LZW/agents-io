@@ -1,5 +1,6 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { waitActionId, type FeedNoticeBlock, type ReplyRoute, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import type { OwnerFeedGroup } from './identity.js';
 import type { SessionLog } from './log.js';
 
 /*
@@ -51,9 +52,11 @@ export interface WaitRegistryOptions {
   /** Share an open database (`SqliteSessionLog.db`); the registry then never closes it. */
   db?: DatabaseSync;
   now?: () => number;
+  /** Map any principal alias of a person to that person's single canonical feed principal. */
+  canonicalPerson?: (person: string) => string;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'ackEvent' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
 
 /** `waits.rate.perChild`: at most `count` channel notices per (waiter, child) in `windowMs`; past it one digest line per window. */
 export interface WaitRate {
@@ -65,6 +68,7 @@ export class WaitRegistry {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private readonly now: () => number;
+  private readonly canon: (person: string) => string;
   private readonly waits = new Map<string, Wait>();
   private readonly q: Record<Q, StatementSync>;
   private depth = 0;
@@ -73,6 +77,7 @@ export class WaitRegistry {
     this.ownsDb = !o.db;
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.now = o.now ?? Date.now;
+    this.canon = o.canonicalPerson ?? ((p) => p);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, child TEXT NOT NULL, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS wait_delivered (
@@ -111,6 +116,7 @@ export class WaitRegistry {
       unreadOf: p('SELECT 1 AS x FROM wait_notices WHERE wait_id = ? AND read_at IS NULL LIMIT 1'),
       ack: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND read_at IS NULL'),
       ackWait: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND seq <= ? AND wait_id = ? AND read_at IS NULL'),
+      ackEvent: p('UPDATE wait_notices SET read_at = ? WHERE principal = ? AND event_id = ? AND read_at IS NULL'),
       pruneClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       // Only read rows: an unread one is what someone has not been told yet (WN-2), kept until read.
       pruneNotices: p('DELETE FROM wait_notices WHERE read_at IS NOT NULL AND read_at < ?'),
@@ -144,6 +150,91 @@ export class WaitRegistry {
         CREATE INDEX IF NOT EXISTS wait_notices_principal ON wait_notices (principal, seq);
       `);
     });
+  }
+
+  /** Resolve `person` to the person's single canonical feed principal. */
+  canonicalPerson(person: string): string {
+    return this.canon(person);
+  }
+
+  /**
+   * Fold existing `wait_notices` rows belonging to alias principals of each owner person into that
+   * person's single `canonical` principal, without emitting notifications or minting new seqs.
+   *
+   * - For duplicated wait-free rows (`wait_id IS NULL`, same `event_id`), if ANY copy across the
+   *   person's principals has `read_at IS NOT NULL`, the surviving canonical row inherits the
+   *   earliest `read_at` (`MIN(read_at)`); otherwise it stays unread (`NULL`). Duplicate alias
+   *   rows are deleted.
+   * - Alias-only rows (wait-free or wait-backed) are rehomed in place to `principal = canonical`,
+   *   preserving their `seq`, `at`, `read_at`, and `block`.
+   * - Uses `wait_notices_principal (principal, seq)` and `wait_notices_free_event (principal, event_id)`:
+   *   zero full-table scan and idempotent on repeated startups.
+   */
+  foldPrincipals(groups: readonly OwnerFeedGroup[]): { folded: number; rehomed: number } {
+    let folded = 0;
+    let rehomed = 0;
+    const byAlias = this.db.prepare('SELECT seq, wait_id, event_id, read_at FROM wait_notices WHERE principal = ? ORDER BY seq ASC');
+    const findCanonicalFree = this.db.prepare('SELECT seq, read_at FROM wait_notices WHERE principal = ? AND wait_id IS NULL AND event_id = ?');
+    const setReadAt = this.db.prepare('UPDATE wait_notices SET read_at = ? WHERE seq = ?');
+    const rehomeRow = this.db.prepare('UPDATE wait_notices SET principal = ?, read_at = ? WHERE seq = ?');
+    const rehomeWaitRow = this.db.prepare('UPDATE wait_notices SET principal = ? WHERE seq = ?');
+    const delRow = this.db.prepare('DELETE FROM wait_notices WHERE seq = ?');
+
+    this.tx(() => {
+      for (const g of groups) {
+        const aliases = [...new Set(g.principals)].filter((p) => p !== g.canonical);
+        if (aliases.length === 0) continue;
+        // Group alias wait-free rows by event_id so multi-alias duplicates also fold cleanly.
+        const freeByEvent = new Map<string, Array<{ seq: number; readAt: number | null }>>();
+        const waitSeqs: number[] = [];
+        for (const alias of aliases) {
+          const rows = byAlias.all(alias) as Array<{ seq: number; wait_id: string | null; event_id: string; read_at: number | null }>;
+          for (const r of rows) {
+            const seq = Number(r.seq);
+            const readAt = r.read_at === null ? null : Number(r.read_at);
+            if (r.wait_id === null) {
+              const list = freeByEvent.get(r.event_id) ?? [];
+              list.push({ seq, readAt });
+              freeByEvent.set(r.event_id, list);
+            } else {
+              waitSeqs.push(seq);
+            }
+          }
+        }
+        for (const [eventId, aliasRows] of freeByEvent) {
+          aliasRows.sort((a, b) => a.seq - b.seq);
+          const existing = findCanonicalFree.get(g.canonical, eventId) as { seq: number; read_at: number | null } | undefined;
+          let earliestRead: number | null = existing && existing.read_at !== null ? Number(existing.read_at) : null;
+          for (const r of aliasRows) {
+            if (r.readAt !== null && (earliestRead === null || r.readAt < earliestRead)) earliestRead = r.readAt;
+          }
+          if (existing) {
+            const canonSeq = Number(existing.seq);
+            const canonRead = existing.read_at === null ? null : Number(existing.read_at);
+            if (earliestRead !== null && (canonRead === null || earliestRead < canonRead)) {
+              setReadAt.run(earliestRead, canonSeq);
+            }
+            for (const r of aliasRows) {
+              delRow.run(r.seq);
+              folded++;
+            }
+          } else {
+            const [winner, ...dups] = aliasRows;
+            rehomeRow.run(g.canonical, earliestRead, winner!.seq);
+            rehomed++;
+            for (const d of dups) {
+              delRow.run(d.seq);
+              folded++;
+            }
+          }
+        }
+        for (const seq of waitSeqs) {
+          rehomeWaitRow.run(g.canonical, seq);
+          rehomed++;
+        }
+      }
+    });
+    return { folded, rehomed };
   }
 
   get(id: string): Wait | undefined {
@@ -193,7 +284,7 @@ export class WaitRegistry {
    */
   deliver(w: Wait, d: WaitDelivery, cursor: number): number | undefined {
     if (!('person' in w.waiter)) throw new Error('deliver: not a person waiter');
-    const person = w.waiter.person;
+    const person = this.canon(w.waiter.person);
     const now = this.now();
     const next: Wait = { ...w, cursor, ...(d.final ? { state: 'done' as const, endedAt: now } : {}) };
     let seq: number | undefined;
@@ -234,7 +325,7 @@ export class WaitRegistry {
   putNotice(principal: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
     const now = this.now();
     const full: FeedNoticeBlock = { event: 'notice', ...block };
-    const r = this.q.freeNotice.run(principal, now, eventId, child, JSON.stringify(full));
+    const r = this.q.freeNotice.run(this.canon(principal), now, eventId, child, JSON.stringify(full));
     return Number(r.changes) > 0 ? Number(r.lastInsertRowid) : undefined;
   }
 
@@ -261,10 +352,11 @@ export class WaitRegistry {
   }
 
   notices(person: string, o: NoticeQuery = {}): WaitNotice[] {
+    const canonical = this.canon(person);
     const after = o.after ?? 0;
     const all = o.all ? 1 : 0;
     const limit = o.limit ?? 100;
-    const rows = (o.wait !== undefined ? this.q.readWait.all(person, after, all, o.wait, limit) : this.q.read.all(person, after, all, limit)) as {
+    const rows = (o.wait !== undefined ? this.q.readWait.all(canonical, after, all, o.wait, limit) : this.q.read.all(canonical, after, all, limit)) as {
       seq: number;
       at: number;
       wait_id: string | null;
@@ -291,14 +383,29 @@ export class WaitRegistry {
   }
 
   unread(person: string): number {
-    return Number((this.q.unread.get(person) as { n: number }).n);
+    return Number((this.q.unread.get(this.canon(person)) as { n: number }).n);
   }
 
   /** Mark rows read: `seq <= upTo` (all without it), only `wait`'s when given. Returns how many were marked now. */
   ack(person: string, o: { upTo?: number; wait?: string } = {}): number {
+    const canonical = this.canon(person);
     const upTo = o.upTo ?? Number.MAX_SAFE_INTEGER;
-    const r = o.wait !== undefined ? this.q.ackWait.run(this.now(), person, upTo, o.wait) : this.q.ack.run(this.now(), person, upTo);
+    const r = o.wait !== undefined ? this.q.ackWait.run(this.now(), canonical, upTo, o.wait) : this.q.ack.run(this.now(), canonical, upTo);
     return Number(r.changes);
+  }
+
+  /** Mark unread rows for `person` matching any of `eventIds` as read (e.g. a `needs_you` request answered). */
+  ackEventIds(person: string, eventIds: readonly string[]): number {
+    if (!eventIds.length) return 0;
+    const canonical = this.canon(person);
+    const now = this.now();
+    let total = 0;
+    this.tx(() => {
+      for (const id of eventIds) {
+        total += Number(this.q.ackEvent.run(now, canonical, id).changes);
+      }
+    });
+    return total;
   }
 
   /**
@@ -564,10 +671,11 @@ export class WaitDispatcher {
 
   /** Write a wait-free feed row (WN-9) for `person` and wake any long-poll on their feed. */
   addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
-    const seq = this.registry.putNotice(person, eventId, block, child);
+    const canonical = this.registry.canonicalPerson(person);
+    const seq = this.registry.putNotice(canonical, eventId, block, child);
     if (seq !== undefined) {
-      this.wakeFeed(person);
-      this.notifyFeed(person, seq);
+      this.wakeFeed(canonical);
+      this.notifyFeed(canonical, seq);
     }
     return seq;
   }
@@ -577,11 +685,12 @@ export class WaitDispatcher {
    * aborts) for one.
    */
   async notices(person: string, q: NoticeQuery, waitMs = 0, signal?: AbortSignal): Promise<WaitNotice[]> {
-    let rows = this.registry.notices(person, q);
+    const canonical = this.registry.canonicalPerson(person);
+    let rows = this.registry.notices(canonical, q);
     if (rows.length || waitMs <= 0 || this.stopped || signal?.aborted) return rows;
     await new Promise<void>((resolve) => {
-      const set = this.feedWaiters.get(person) ?? new Set();
-      this.feedWaiters.set(person, set);
+      const set = this.feedWaiters.get(canonical) ?? new Set();
+      this.feedWaiters.set(canonical, set);
       const done = () => {
         clearTimeout(t);
         set.delete(done);
@@ -592,7 +701,7 @@ export class WaitDispatcher {
       set.add(done);
       signal?.addEventListener('abort', done, { once: true });
     });
-    rows = this.registry.notices(person, q);
+    rows = this.registry.notices(canonical, q);
     return rows;
   }
 
@@ -685,7 +794,7 @@ export class WaitDispatcher {
         w = this.registry.get(w.id)!;
         if (advance) cursor = seq;
         if (told !== undefined) {
-          const person = (w.waiter as { person: string }).person;
+          const person = this.registry.canonicalPerson((w.waiter as { person: string }).person);
           this.wakeFeed(person);
           this.notifyFeed(person, told);
           this.onTold(w, d);

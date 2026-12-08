@@ -617,6 +617,10 @@ describe('open with pane, through aio-exec run #PL-9', () => {
       return t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid));
     };
     expect(await ask({ cwd: t.app, target: 'claude', pane: true })).toMatchObject({ ok: true, value: { target: 'claude', kind: 'claude-code', pane: { state: 'ready', server: 'default' } } });
+    // Running server with zero workspaces reports `herdr_unavailable` (`reason: 'no_workspace'`) without opening a tab.
+    t.herdr.workspaces = [];
+    expect(await ask({ cwd: t.app, target: 'claude', pane: true })).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'no_workspace', server: 'default', cwd: realpathSync(t.app) } } });
+    t.herdr.workspaces = undefined;
     expect(await ask({ target: 'fake', pane: true })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'bridge' } } });
     expect(await ask({ target: 'claude', pane: true, server: 'nope' })).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'server_unknown' } } });
     t.herdr.running = false;
@@ -637,6 +641,12 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     expect((await off.host.hello()).pane).toMatchObject({ state: 'off' });
     const missing = await start({ herdr: { installed: false } });
     expect((await missing.host.hello()).pane).toMatchObject({ state: 'not_installed' });
+    const noWs = await start({ paneDefault: 'pane', herdr: { workspaces: [] } });
+    expect((await noWs.host.hello()).pane).toEqual({ state: 'no_workspace', servers: ['default'], default: 'pane', kinds: ['claude-code', 'codex', 'acp'] });
+    // open with pane on a server with zero workspaces fails with herdr_unavailable (no_workspace) before calling tab create.
+    const openNoWs = await noWs.host.cmd({ ...paneOpen(1, 1), cwd: noWs.app });
+    expect(openNoWs).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'no_workspace', server: 'default' } } });
+    expect(noWs.herdr.tabs).toEqual([]);
   }, 30_000);
 
   it('aio exec pane default writes pane.default into this machine\'s config (every other key kept) and says it; hello reads it again at the next connection; a bad value is a usage error', async () => {
@@ -694,7 +704,7 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     await new Promise((r) => setTimeout(r, 200));
     expect(bodies(t.host).filter((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9')).toHaveLength(1);
     expect(t.herdr.tabs).toHaveLength(1);
-    expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']));
+    expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'workspace list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']));
   }, 15_000);
 });
 

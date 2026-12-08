@@ -36,7 +36,7 @@ const PANE = { mux: 'herdr', server: 'default', id: 'w1:p3' };
 function boxA(
   o: {
     features?: string[];
-    herdr?: 'ready' | 'not_running' | 'off';
+    herdr?: 'ready' | 'not_running' | 'off' | 'no_workspace';
     mode?: Mode;
     kinds?: string[];
     pane?: PlacementPane;
@@ -143,7 +143,7 @@ function boxA(
           asked.push(args);
           // As an executor answers it: the kinds it runs in panes first (Claude Code in step 1a), then its herdr.
           if (args.pane === true && !supportedPaneKinds.has(String(args.kind))) throw Object.assign(new Error(`${String(args.kind)} cannot run in a pane on this machine (pane.kinds: ${[...supportedPaneKinds].join(', ')})`), { code: 'pane_unsupported', detail: { reason: 'kind', kind: args.kind } });
-          if (args.pane === true && (o.herdr ?? 'ready') !== 'ready') throw Object.assign(new Error('herdr is not running on this machine'), { code: 'herdr_unavailable', detail: { reason: o.herdr, cwd: '~/src/app' } });
+          if (args.pane === true && (o.herdr ?? 'ready') !== 'ready') throw Object.assign(new Error(o.herdr === 'no_workspace' ? 'herdr has no workspace on this machine' : 'herdr is not running on this machine'), { code: 'herdr_unavailable', detail: { reason: o.herdr, cwd: '~/src/app' } });
           const target = local ? String(args.target) : machine.instances![0]!.target;
           const matchedModel = typeof args.namedModel === 'string' ? o.models?.find((m) => m.name === args.namedModel) : undefined;
           return {
@@ -282,10 +282,15 @@ describe('session.create with pane', () => {
 
     const failing = boxA({ mode: 'fail' });
     const w3 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, failing.module]) });
-    const failed = await cli(['new', '--socket', w3.config.socketPath, '--on', 'box-a', '--pane', 'x']);
+    // Only --pane-required may fail with exit 70 when tab creation fails at start time.
+    const failed = await cli(['new', '--socket', w3.config.socketPath, '--on', 'box-a', '--pane-required', 'x']);
     expect(failed.code).toBe(70);
     expect(failed.out).toMatch(/^s:coder:[a-z2-7]{12} /);
     expect(failed.err).toMatch(/^pane_start_failed: .*never reached its prompt/);
+    // Non-required --pane falls back to headless and says why (paneSkipped), exit 0.
+    const fallback = await cli(['new', '--socket', w3.config.socketPath, '--on', 'box-a', '--pane', '--detach', 'x']);
+    expect(fallback.code, fallback.err).toBe(0);
+    expect(fallback.out).toMatch(/ {2}headless \(.*never reached its prompt/);
   });
 
   it('the placement line of aio new for each answer #PL-9', () => {
@@ -832,5 +837,95 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     });
     expect((box.closed[0]!.opts as { force?: boolean }).force).toBeUndefined();
     expect(w.gw.lanes.has(key)).toBe(true);
+  });
+
+  it('start-time tab refusal falls back to headless with paneSkipped for default, explicit pane:true, local executor, and event-started sessions; only pane:required fails; no_workspace falls back before trying #PL-9', async () => {
+    // 1. Machine reports pane.state = 'no_workspace': default falls back before trying tab create; required refuses.
+    const noWs = boxA({ herdr: 'no_workspace', pane: { mux: 'herdr', state: 'no_workspace', servers: ['default'], default: 'pane', kinds: ['claude-code'] } });
+    const wNoWs = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, noWs.module]) });
+    const cNoWs = await wNoWs.client();
+    const defNoWs = await cNoWs.createSession({ machine: 'box-a', declares: ['session.pane'], input: hi });
+    expect(defNoWs).toMatchObject({
+      created: true,
+      hosting: 'headless',
+      paneSkipped: { reason: 'no_workspace', message: expect.stringContaining('no workspace') },
+    });
+    expect(defNoWs.paneStart).toBeUndefined();
+    await until(() => wNoWs.gw.hub.log.read(defNoWs.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+    expect(noWs.opened.every((o) => o.pane === undefined)).toBe(true);
+    await expect(cNoWs.createSession({ machine: 'box-a', pane: 'required', input: hi })).rejects.toMatchObject({ code: 'herdr_unavailable' });
+
+    // 2. Stand-in passes place.check (pane.state = 'ready') but refuses tab create at start time:
+    //    - machine default (`pane.default: 'pane'`) falls back to headless with paneSkipped and completes the turn!
+    //    - explicit `pane: true` falls back to headless with paneSkipped and completes the turn!
+    //    - `pane: 'required'` fails with paneStart.state = 'failed' and does NOT fall back!
+    const refusing = boxA({ mode: 'fail', pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'pane', kinds: ['claude-code'] } });
+    const wRefuse = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, refusing.module]) });
+    const cRefuse = await wRefuse.client();
+
+    const byDefault = await cRefuse.createSession({ machine: 'box-a', declares: ['session.pane'], input: hi });
+    expect(byDefault).toMatchObject({
+      created: true,
+      hosting: 'headless',
+      paneSkipped: { reason: 'pane_start_failed', message: expect.stringContaining('started headless') },
+      placement: { machine: 'box-a', hosting: 'headless' },
+    });
+    expect(byDefault.paneStart).toBeUndefined();
+    await until(() => wRefuse.gw.hub.log.read(byDefault.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+    // First attempt tried pane, fallback retried headless on a new generation.
+    const defOpens = refusing.opened.filter((o) => o.args.sessionKey === byDefault.sessionKey);
+    expect(defOpens).toHaveLength(2);
+    expect(defOpens[0]!.pane).toBeDefined();
+    expect(defOpens[1]!.pane).toBeUndefined();
+    expect(defOpens[1]!.args.generation).toBeGreaterThan(defOpens[0]!.args.generation);
+
+    const byExplicit = await cRefuse.createSession({ machine: 'box-a', pane: true, input: hi });
+    expect(byExplicit).toMatchObject({
+      created: true,
+      hosting: 'headless',
+      paneSkipped: { reason: 'pane_start_failed', message: expect.stringContaining('started headless') },
+    });
+    await until(() => wRefuse.gw.hub.log.read(byExplicit.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+
+    const byRequired = await cRefuse.createSession({ machine: 'box-a', pane: 'required', input: hi });
+    expect(byRequired).toMatchObject({
+      created: true,
+      hosting: 'pane',
+      paneStart: { state: 'failed', error: { code: 'pane_start_failed' } },
+    });
+    expect(wRefuse.gw.hub.log.read(byRequired.sessionKey, 0).some((e) => e.body.t === 'turn.completed')).toBe(false);
+
+    // 3. Event-started session (inbound chat message via laneAfterClose -> ensureDefaultPanePlacement) when tab create is refused at start time:
+    //    falls back to headless and completes the turn!
+    const evBox = boxA({ name: 'local', mode: 'fail', pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'pane', kinds: ['claude-code'] } });
+    const wEv = await daemon({
+      raw: raw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, evBox.module]),
+    });
+    await wEv.chat.inject({
+      sender: { channelUserId: 'alice', evidence: 'platform_signed' },
+      text: 'hello from event',
+    });
+    await until(() =>
+      wEv.gw
+        .sessions()
+        .some((s) => wEv.gw.hub.log.read(s.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed')),
+    );
+    const evSession = wEv.gw.sessions().find((s) => wEv.gw.hub.log.read(s.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'))!;
+    expect(wEv.gw.placement(evSession.sessionKey)).toMatchObject({ machine: 'local', hosting: 'headless', harness: { instance: 'cc' } });
+    expect(evBox.opened.some((o) => o.args.sessionKey === evSession.sessionKey && o.pane !== undefined)).toBe(true);
+
+    // 4. Local machine (`local` executor pane-only instance) falls back cleanly to in-process local headless when tab create fails.
+    const localBox = boxA({ name: 'local', mode: 'fail', pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'pane', kinds: ['claude-code'] } });
+    const wLocal = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, localBox.module]) });
+    const cLocal = await wLocal.client();
+    const localCreate = await cLocal.createSession({ machine: 'local', declares: ['session.pane'], input: hi });
+    expect(localCreate).toMatchObject({
+      created: true,
+      hosting: 'headless',
+      paneSkipped: { reason: 'pane_start_failed', message: expect.stringContaining('started headless') },
+      placement: { machine: 'local', hosting: 'headless' },
+    });
+    await until(() => wLocal.gw.hub.log.read(localCreate.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
   });
 });

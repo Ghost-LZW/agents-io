@@ -60,6 +60,74 @@ export function ownerPrincipalsOf(layers: readonly (readonly IdentityEntry[])[])
   return [...out];
 }
 
+/** One owner person's durable feed: one canonical principal plus all principals representing that same person. */
+export interface OwnerFeedGroup {
+  /** Single canonical principal under which this owner person's notices live in `wait_notices`. */
+  canonical: string;
+  /** All principals representing this same owner person (starts with `canonical`). */
+  principals: string[];
+}
+
+/**
+ * Group effective owner principals into distinct owner people (one durable feed per person).
+ *
+ * - Each distinct `principal` carrying `OWNER_LABEL` across `layers` (applied in order, later
+ *   layers overriding earlier ones for the same `channel:channelUserId`) defines one owner person.
+ *   Multiple channel accounts mapped to the same `principal` in `identities` belong to that one
+ *   person; two people who are both owners have distinct `principal`s and stay separate.
+ * - Any raw `channel:channelUserId` key whose effective entry maps to an owner `principal` (e.g.
+ *   prior rows written before an `identities` entry unified it) is included as an alias of that
+ *   owner's group unless it is itself another owner's canonical principal.
+ * - When `localPrincipal` carries `OWNER_LABEL`:
+ *   - Zero configured owners: `localPrincipal.id` is the sole owner person.
+ *   - Exactly one configured owner `C`: `localPrincipal.id` belongs to that same owner person
+ *     (canonical is `localPrincipal.id` unless it is the generic `'local:owner'`, in which case `C`
+ *     wins so named principals stay canonical).
+ *   - Two or more configured owners: `localPrincipal.id` joins the group it matches (if any), else
+ *     stays its own separate group so distinct owners are never merged.
+ */
+export function ownerFeedGroups(layers: readonly (readonly IdentityEntry[])[], localPrincipal?: Principal): OwnerFeedGroup[] {
+  const byKey = new Map<string, IdentityEntry>();
+  for (const layer of layers) {
+    for (const e of layer) byKey.set(identityKey(e.channel, e.channelUserId), e);
+  }
+  const canonicals: string[] = [];
+  const rawAliases = new Map<string, string[]>();
+  for (const [key, e] of byKey) {
+    if (!e.labels.includes(OWNER_LABEL)) continue;
+    if (!rawAliases.has(e.principal)) {
+      canonicals.push(e.principal);
+      rawAliases.set(e.principal, []);
+    }
+    if (key !== e.principal) rawAliases.get(e.principal)!.push(key);
+  }
+  const canonicalSet = new Set(canonicals);
+  const localId = localPrincipal && localPrincipal.labels.includes(OWNER_LABEL) ? localPrincipal.id : undefined;
+
+  if (canonicals.length === 0) {
+    return localId !== undefined ? [{ canonical: localId, principals: [localId] }] : [];
+  }
+  if (canonicals.length === 1) {
+    const c = canonicals[0]!;
+    const aliases = (rawAliases.get(c) ?? []).filter((a) => a !== c && a !== localId);
+    if (localId !== undefined && localId !== c) {
+      const canonical = localId !== 'local:owner' ? localId : c;
+      const other = canonical === localId ? c : localId;
+      return [{ canonical, principals: [canonical, other, ...aliases] }];
+    }
+    return [{ canonical: c, principals: [c, ...aliases] }];
+  }
+  const groups: OwnerFeedGroup[] = canonicals.map((c) => {
+    const aliases = (rawAliases.get(c) ?? []).filter((a) => a !== c && !canonicalSet.has(a));
+    return { canonical: c, principals: [c, ...aliases] };
+  });
+  if (localId !== undefined && !canonicalSet.has(localId)) {
+    const matched = groups.find((g) => g.principals.includes(localId));
+    if (!matched) groups.push({ canonical: localId, principals: [localId] });
+  }
+  return groups;
+}
+
 /** Throws `IdentityError('conflict')` when one channel identity is mapped twice. */
 export function checkIdentities(entries: IdentityEntry[]): void {
   const seen = new Map<string, string>();

@@ -209,7 +209,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(h.lines![0]!.line).toMatch(/^ exec '.+' 'pane-launch' '--socket' '[^']+' l_[a-z2-7]{26}$/);
     expect(h.calls!.map((c) => c.filter((a) => !a.startsWith(' exec')).slice(0, 2).join(' '))).toEqual(expect.arrayContaining(['session list', 'tab create', 'pane process-info', 'pane run']));
     for (const c of h.calls!) {
-      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|tab create|pane process-info|pane run|agent list|pane list|pane read|pane send-text|pane send-keys)$/);
+      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|workspace list|tab create|pane process-info|pane run|agent list|pane list|pane read|pane send-text|pane send-keys)$/);
       for (const f of ['--env', '--machine', '--remote', '--focus']) expect(c.filter((a) => !a.startsWith(' exec'))).not.toContain(f);
     }
 
@@ -296,12 +296,31 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(soft.out.split('\n')[0]).toMatch(/ {2}headless \(box-a: herdr is not running on this machine\)$/);
     expect(herdr().panes).toHaveLength(1);
 
-    await setHerdr({ running: true, tabFail: true });
-    const failed = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane', 'x']);
+    await setHerdr({ running: true, workspaces: [] });
+    const noWsReq = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', 'x']);
+    expect(noWsReq.code, noWsReq.out + noWsReq.err).toBe(65);
+    expect(noWsReq.err).toMatch(/^herdr_unavailable: box-a: herdr has no workspace on this machine/);
+    const noWsSoft = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane']);
+    expect(noWsSoft.code, noWsSoft.out + noWsSoft.err).toBe(0);
+    expect(noWsSoft.out.split('\n')[0]).toMatch(/ {2}headless \(box-a: herdr has no workspace on this machine\)$/);
+
+    await setHerdr({ running: true, workspaces: [{ workspace_id: 'w1', label: 'default' }], tabFail: true });
+    const failed = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', 'x']);
     expect(failed.code, failed.out + failed.err + logs()).toBe(70);
     expect(failed.out).toMatch(/^s:default:[a-z2-7]{12} /);
     expect(failed.err).toMatch(/^pane_start_failed: .*a tab may have opened/);
     expect(herdr().calls!.filter((c) => c[0] === 'tab' && c[1] === 'create')).toHaveLength(2);
     expect(starts()).toHaveLength(1);
+
+    // Non-required `--pane` falls back to headless when `tab create` is refused at start time and starts its turn headless.
+    const fallback = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane', '--detach', 'x']);
+    expect(fallback.code, fallback.out + fallback.err + logs()).toBe(0);
+    const fbFirst = fallback.out.split('\n')[0]!;
+    expect(fbFirst).toMatch(/ {2}headless \(.*herdr refused tab create/);
+    const fbKey = fbFirst.split(/\s+/)[0]!;
+    await waitFor('fallback headless turn started', () => events(fbKey).some((e) => e.body.t === 'turn.started'), 30_000, logs);
+    expect(events(fbKey).some((e) => e.body.t === 'notice' && String((e.body as { message?: string }).message ?? '').includes('started headless'))).toBe(true);
+    const fbInfo = (JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[]).find((x) => x.sessionKey === fbKey)!;
+    expect(fbInfo.placement).toMatchObject({ machine: 'box-a', hosting: 'headless' });
   }, 150_000);
 });

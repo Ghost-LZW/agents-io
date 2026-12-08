@@ -291,7 +291,9 @@ import {
   defaultPolicy,
   trustedWakeStanding,
   OWNER_LABEL,
+  ownerFeedGroups,
   ownerPrincipalsOf,
+  type OwnerFeedGroup,
   parseQuestionActionId,
   questionTextAnswer,
   type AddWatchResult,
@@ -919,6 +921,8 @@ export class Gateway {
   private readonly remoteReopen = new Map<string, string>();
   /** Single-flight deduplication for automatic `pane.default` placement on event-started sessions. */
   private readonly pendingAutoPlace = new Map<string, Promise<void>>();
+  /** Start-time pane fallback reasons recorded per session when an optional pane failed to open and ran headless instead. */
+  private readonly paneFallbackSkipped = new Map<string, { reason: string; message: string }>();
   /** The chat commands: the kernel's, then the active modules'. */
   private readonly commandTable: CommandTable;
   /** Extra identity map entries by who set them (each module's: the stranger approval's guests), merged into the router's. */
@@ -1492,6 +1496,12 @@ export class Gateway {
     this.host = new HostService({
       token: this.token,
       router,
+      onHostTableChanged: () => {
+        const folded = this.waits.foldOwners();
+        if (folded.folded > 0 || folded.rehomed > 0) {
+          this.log('info', `folded owner notices after host bindings update: ${folded.folded} duplicate row(s) removed, ${folded.rehomed} row(s) rehomed`);
+        }
+      },
       queue: this.hostQueue,
       records: this.records,
       runs: this.runs,
@@ -1603,6 +1613,7 @@ export class Gateway {
       // mirrored there, one end line through the outbox.
       ownerRoute: () => this.ownerRoute(),
       owners: () => this.ownerPrincipals(),
+      ownerGroups: () => this.ownerFeedGroups(),
       mirrorable: (child, turnId, route) => this.mirrorableForWait(child, turnId, route),
       mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
       send: (route, l) => this.sendWaitLine(route, l),
@@ -2018,10 +2029,22 @@ export class Gateway {
           this.ioRuleEngine.clearReplyNote(e.sessionKey, e.body.requestId, e.turnId);
         }
         this.reconcileResolvedWaitState(e.sessionKey, e.body, e.ts, e.turnId);
+        if (typeof e.body.by === 'object' && e.body.by.kind === 'human' && e.body.by.id !== undefined && e.body.decision !== null) {
+          this.waits.ackRequestNotice(e.body.by.id, e.sessionKey, e.body.requestId, e.turnId);
+        }
         this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason, e.turnId);
       }
     });
-    this.onOwnerNotice(this.localOrigin(''), (notice) => {
+    const recentInternalNotice = new Set<string>();
+    this.waits.onNotice((person, notice) => {
+      if (!this.ownerFeedGroups().some((g) => g.canonical === person)) return;
+      const dedupeKey = `${notice.wait ?? 'notice'}|${notice.eventId}`;
+      if (recentInternalNotice.has(dedupeKey)) return;
+      recentInternalNotice.add(dedupeKey);
+      if (recentInternalNotice.size > 512) {
+        const first = recentInternalNotice.values().next().value;
+        if (first !== undefined) recentInternalNotice.delete(first);
+      }
       const durationMs = this.pendingTurnNoticeDuration.get(notice.eventId);
       if (durationMs !== undefined) this.pendingTurnNoticeDuration.delete(notice.eventId);
       const upstream = this.pendingNoticeUpstream.get(notice.eventId);
@@ -2870,6 +2893,11 @@ export class Gateway {
       gw.runs.settleAllDangling();
       // Settle any pre-turn.started dangling run dispatches left active by a crashed daemon.
       gw.dispatches.settleDanglingRuns();
+      // Fold existing duplicate owner feed rows before waits/deliverer start (silent, no re-notification).
+      const folded = gw.waits.foldOwners();
+      if (folded.folded > 0 || folded.rehomed > 0) {
+        gw.log('info', `folded owner notices at start: ${folded.folded} duplicate row(s) removed, ${folded.rehomed} row(s) rehomed`);
+      }
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
       gw.healObservedAgents();
@@ -4315,6 +4343,7 @@ export class Gateway {
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
       onOpened: (info) => this.recordSessionStarted(sessionKey, info),
+      onOpenFallback: (err, run) => this.paneOpenFallback(sessionKey, agent, err, run),
       onItemDiff: (key, diff: CapturedItemDiff) => this.index.putItemDiff(key, diff),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
@@ -10542,110 +10571,44 @@ ${a.summary}` }],
     });
   }
 
-  /** Owner principals whose durable feeds an owner-origin module reads/acks. */
-  private ownerFeedPersons(origin: Origin): string[] {
-    const owners = this.ownerPrincipals();
+  /** Canonical owner person whose durable feed an owner-origin module reads/acks/subscribes to. */
+  private ownerFeedPerson(origin: Origin): string | undefined {
+    const groups = this.ownerFeedGroups();
     const id = origin.principal?.id;
-    if (owners.length) return owners;
-    return id ? [id] : [];
-  }
-
-  /** Read every row of one person's durable feed by paging past the 100-row registry default. */
-  private readAllNoticesFor(person: string): WaitNotice[] {
-    const out: WaitNotice[] = [];
-    let after = 0;
-    for (;;) {
-      const batch = this.waits.readFor(person, { all: true, after, limit: 500 }).notices;
-      if (batch.length === 0) break;
-      out.push(...batch);
-      const last = batch[batch.length - 1]!.seq;
-      if (batch.length < 500 || last <= after) break;
-      after = last;
+    const hasOwnerLabel = (origin.principal?.labels ?? []).includes(OWNER_LABEL);
+    if (id !== undefined) {
+      const matched = groups.find((g) => g.principals.includes(id));
+      if (matched) return matched.canonical;
     }
-    return out;
+    if (hasOwnerLabel && groups.length === 1) return groups[0]!.canonical;
+    if (groups.length === 0 && hasOwnerLabel) return id;
+    return undefined;
   }
 
-  /** Read the owner's durable feed across owner principals (`KernelContext.notices.read`), deduplicating before cursor/limit pagination. */
+  /** Read the caller's owner person's durable feed (`KernelContext.notices.read`). */
   noticesReadOwner(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    const persons = this.ownerFeedPersons(origin);
-    if (!persons.length) return fail('bad_request', 'no owner feed configured');
-    // Gather all rows across owner principals first so identical logical notices (same wait+eventId)
-    // collapse onto one canonical minimum seq before applying `after` and `limit` (oldest-first).
-    const byLogical = new Map<string, { notice: WaitNotice; anyUnread: boolean }>();
-    for (const p of persons) {
-      for (const n of this.readAllNoticesFor(p)) {
-        const key = `${n.wait ?? 'notice'}|${n.eventId}`;
-        const prev = byLogical.get(key);
-        if (!prev) {
-          byLogical.set(key, { notice: n, anyUnread: !n.read });
-        } else {
-          const anyUnread = prev.anyUnread || !n.read;
-          const winner = n.seq < prev.notice.seq ? n : prev.notice;
-          byLogical.set(key, { notice: { ...winner, read: !anyUnread }, anyUnread });
-        }
-      }
-    }
-    const logical = [...byLogical.values()].map((v) => v.notice).sort((a, b) => a.seq - b.seq);
-    const unread = logical.filter((n) => !n.read).length;
-    const after = opts?.after ?? 0;
-    const filtered = logical.filter((n) => (opts?.all ? true : !n.read) && n.seq > after);
-    const limit = opts?.limit;
-    const notices = limit !== undefined ? filtered.slice(0, limit) : filtered;
-    const value: NoticesReadResult = { person: persons[0]!, notices, unread };
+    const person = this.ownerFeedPerson(origin);
+    if (person === undefined) return fail('bad_request', 'no owner feed configured');
+    const value: NoticesReadResult = this.waits.readFor(person, opts ?? {});
     return { ok: true, value };
   }
 
-  /** Ack rows in the owner's durable feed (`KernelContext.notices.ack`), covering all copies of logical notices up to `upTo`. */
+  /** Ack rows in the caller's owner person's durable feed (`KernelContext.notices.ack`). */
   noticesAckOwner(origin: Origin, opts: { upTo?: number; seq?: number }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    const persons = this.ownerFeedPersons(origin);
-    if (!persons.length) return fail('bad_request', 'no owner feed configured');
+    const person = this.ownerFeedPerson(origin);
+    if (person === undefined) return fail('bad_request', 'no owner feed configured');
     const upTo = opts.upTo ?? opts.seq;
-    let acked = 0;
-    if (upTo === undefined) {
-      for (const p of persons) acked += this.waits.ackFor(p, {}).acked;
-    } else {
-      // Find all logical keys whose canonical (minimum) seq is <= upTo, and ack up to the highest copy seq of those logical keys per person.
-      const coveredKeys = new Set<string>();
-      const perPersonAll = persons.map((p) => ({ person: p, rows: this.readAllNoticesFor(p) }));
-      const minSeq = new Map<string, number>();
-      for (const { rows } of perPersonAll) {
-        for (const n of rows) {
-          const key = `${n.wait ?? 'notice'}|${n.eventId}`;
-          const prev = minSeq.get(key);
-          if (prev === undefined || n.seq < prev) minSeq.set(key, n.seq);
-        }
-      }
-      for (const [k, s] of minSeq) if (s <= upTo) coveredKeys.add(k);
-      for (const { person, rows } of perPersonAll) {
-        let maxSeq = upTo;
-        for (const n of rows) {
-          const key = `${n.wait ?? 'notice'}|${n.eventId}`;
-          if (coveredKeys.has(key) && n.seq > maxSeq) maxSeq = n.seq;
-        }
-        acked += this.waits.ackFor(person, { upTo: maxSeq }).acked;
-      }
-    }
-    const post = this.noticesReadOwner(origin, { all: true });
-    const unread = post.ok ? (post.value as NoticesReadResult).unread : 0;
+    const { acked, unread } = this.waits.ackFor(person, { ...(upTo !== undefined ? { upTo } : {}) });
     return { ok: true, value: { acked, unread } };
   }
 
-  /** Subscribe to new rows appended to the owner's durable feed (`KernelContext.notices.onChange`). */
+  /** Subscribe to new rows appended to the caller's owner person's durable feed (`KernelContext.notices.onChange`). */
   onOwnerNotice(origin: Origin, fn: (notice: WaitNotice) => void): () => void {
-    const persons = new Set(this.ownerFeedPersons(origin));
-    const recent = new Set<string>();
     return this.waits.onNotice((person, notice) => {
-      if (!persons.has(person)) return;
-      const dedupeKey = `${notice.wait ?? 'notice'}|${notice.eventId}`;
-      if (recent.has(dedupeKey)) return;
-      recent.add(dedupeKey);
-      if (recent.size > 512) {
-        const first = recent.values().next().value;
-        if (first !== undefined) recent.delete(first);
-      }
-      fn(notice);
+      const target = this.ownerFeedPerson(origin);
+      if (target !== undefined && person === target) fn(notice);
     });
   }
 
@@ -10996,14 +10959,24 @@ ${a.summary}` }],
     return this.waits.routesOf(sessionKey).find((r) => routeKey(r) === key);
   }
 
-  /** Effective configured and active-host owner principal ids (excluding `local.principal`). */
-  private configuredOwnerPrincipals(): string[] {
+  /** Effective configured and active-host identity layers (excluding `local.principal` and module extras). */
+  private ownerIdentityLayers(): readonly (readonly IdentityEntry[])[] {
     if (this.o.policy?.admit) {
       const base = configTable(this.o.config)?.identities ?? [];
       const host = this.router.hostTable();
-      return ownerPrincipalsOf([base, host?.active ? host.table.identities : []]);
+      return [base, host?.active ? host.table.identities : []];
     }
-    return this.router.ownerPrincipals();
+    return this.router.identityLayers();
+  }
+
+  /** Effective configured and active-host owner principal ids (excluding `local.principal`). */
+  private configuredOwnerPrincipals(): string[] {
+    return ownerPrincipalsOf(this.ownerIdentityLayers());
+  }
+
+  /** Distinct owner people and their principals for durable notice feeds (one feed per person). */
+  private ownerFeedGroups(): OwnerFeedGroup[] {
+    return ownerFeedGroups(this.ownerIdentityLayers(), this.o.config.local.principal);
   }
 
   /** Principal ids that are owners: effective owner identities (config + active host table) and the local person when labelled owner. */
@@ -13850,27 +13823,154 @@ ${a.summary}` }],
       input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
     }
     // Feature `session.pane`: said only to a create that declared `session.pane` or passed `pane`.
-    // A pane start is answered once the terminal UI is up, waits at a startup screen, or failed (bounded); without a first message it starts with the first one.
+    // A pane start is answered once the terminal UI is up, waits at a startup screen, fell back to headless, or failed (bounded); without a first message it starts with the first one.
     let pane: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped'> = {};
-    const saysPane = (args.pane !== undefined || (args.declares ?? []).includes('session.pane')) && (plan ? plan.hosting !== undefined : args.pane !== undefined || args.machine !== undefined || prior?.pane !== undefined);
+    const saysPane = (args.pane !== undefined || (args.declares ?? []).includes('session.pane')) && (plan ? plan.hosting !== undefined : args.pane !== undefined || args.machine !== undefined || prior?.pane !== undefined || this.paneFallbackSkipped.has(sessionKey));
     if (saysPane) {
       const inPane = plan ? plan.hosting?.pane === true : prior?.pane !== undefined;
-      const skipped = plan?.hosting && !plan.hosting.pane ? plan.hosting.skipped : undefined;
+      const skipped = (plan?.hosting && !plan.hosting.pane ? plan.hosting.skipped : undefined) ?? this.paneFallbackSkipped.get(sessionKey);
       if (!inPane) pane = { hosting: 'headless', ...(skipped ? { paneSkipped: skipped } : {}) };
-      else pane = { hosting: 'pane', paneStart: input && input.disposition !== 'rejected' ? await this.paneStarted(sessionKey, input.inputId, PANE_CREATE_WAIT_MS) : { state: 'pending' } };
+      else if (input && input.disposition !== 'rejected') {
+        const started = await this.paneStarted(sessionKey, input.inputId, PANE_CREATE_WAIT_MS);
+        pane = 'fallback' in started ? { hosting: 'headless', paneSkipped: started.skipped } : { hosting: 'pane', paneStart: started };
+      } else {
+        pane = { hosting: 'pane', paneStart: { state: 'pending' } };
+      }
     }
     const placement = this.placement(sessionKey);
-    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.place.pane ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
+    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${pane.hosting === 'pane' || (pane.hosting === undefined && this.placeRecord(sessionKey)?.pane) ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
     return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane } satisfies SessionCreateAnswer };
+  }
+
+  /** Whether this session has ever started a pane-hosted binding (never switch a previously-running pane session to headless). */
+  private hasPaneEverStarted(sessionKey: string): boolean {
+    const row = this.index.get(sessionKey);
+    if (row && (Object.keys(row.natives).length > 0 || row.observe?.origin === 'pane' || row.pane !== undefined)) return true;
+    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'session.bound' && e.body.observe?.origin === 'pane');
+  }
+
+  /**
+   * Start-time fallback from optional pane hosting (`pane: true`, machine default `pane.default: "pane"`,
+   * or event-started placement) to headless when tab creation fails on first open.
+   * Never runs for `--pane-required` (`place.pane.required === true`) or non-pane errors.
+   */
+  private async paneOpenFallback(
+    sessionKey: string,
+    agent: AgentConfig,
+    err: unknown,
+    run: RunSpec,
+  ): Promise<{ run: RunSpec; onSucceeded: () => void; onFailed: () => void } | undefined> {
+    const place = this.placeRecord(sessionKey);
+    if (!place?.pane || place.pane.required === true) return undefined;
+    if (this.hasPaneEverStarted(sessionKey)) return undefined;
+    const code = err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string' ? (err as { code: string }).code : undefined;
+    if (code !== 'pane_start_failed' && code !== 'herdr_unavailable' && code !== 'pane_unsupported') return undefined;
+    const rawDetail = err && typeof err === 'object' ? (err as { detail?: unknown }).detail : undefined;
+    const detail = rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail) ? (rawDetail as Record<string, unknown>) : undefined;
+    const reason = typeof detail?.reason === 'string' && detail.reason ? detail.reason : code;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = rawMsg.replace(/; started headless$/, '');
+    const skipped = { reason, message: `${cleanMsg}; started headless` };
+
+    const isLocal = place.machine === LOCAL_MACHINE;
+    const headlessInstance = isLocal ? (place.target ?? agent.harness) : place.instance;
+    const { pane: _dropPane, ...rest } = place;
+    const headlessPlace: PlaceRecord = isLocal
+      ? {
+          machine: LOCAL_MACHINE,
+          instance: headlessInstance,
+          ...(place.kind !== undefined ? { kind: place.kind } : {}),
+          ...(place.by !== undefined ? { by: place.by } : {}),
+          ...(place.creator !== undefined ? { creator: place.creator } : {}),
+        }
+      : { ...rest };
+
+    let nextRun: RunSpec = { ...run, harness: headlessInstance };
+    const override = this.runOverride(sessionKey);
+    const prevLocalModel = this.localModels.get(sessionKey);
+    const hadPlannedNamed = this.plannedNamed.has(sessionKey);
+    const prevPlannedNamed = this.plannedNamed.get(sessionKey);
+    if (isLocal) {
+      const own = this.o.config.harnesses[headlessInstance];
+      const inst = own ? agentRun({}, own) : undefined;
+      if (override.named?.source === 'catalog') {
+        const resolved = await this.localResolve(override.named.name, headlessInstance);
+        if (!resolved.ok) return undefined;
+        this.localModels.set(sessionKey, resolved.value);
+        // Never copy ModelResolution.profile into RunSpec.profile (policy/permission profile).
+        const model = resolved.value.model ?? (inst?.model || undefined) ?? run.model;
+        const effort = override.effort ?? resolved.value.effort ?? inst?.effort ?? run.effort;
+        nextRun = { ...nextRun, model, ...(effort !== undefined ? { effort } : {}) };
+      } else {
+        const set = this.overridePreset(override);
+        const useAgentDefaults = !set && namedInstance(override) === undefined;
+        const sameAsAgent = useAgentDefaults && (own?.name === agent.harness || (place.kind !== undefined && place.kind === this.agentKind(agent)));
+        const model = (override.model || undefined) ?? set?.preset.model ?? (sameAsAgent ? agent.model : undefined) ?? (inst?.model || undefined) ?? run.model;
+        const effort = override.effort ?? set?.preset.effort ?? (sameAsAgent ? agent.effort : undefined) ?? inst?.effort ?? run.effort;
+        nextRun = { ...nextRun, model, ...(effort !== undefined ? { effort } : {}) };
+      }
+    }
+
+    const prevPlaceJson = this.records.flag(placeFlag(sessionKey));
+    this.records.setFlag(placeFlag(sessionKey), JSON.stringify(headlessPlace));
+    if (isLocal) this.plannedNamed.delete(sessionKey);
+
+    return {
+      run: nextRun,
+      onSucceeded: () => {
+        this.paneFallbackSkipped.set(sessionKey, skipped);
+        if (this.paneFallbackSkipped.size > 512) {
+          const oldest = this.paneFallbackSkipped.keys().next().value;
+          if (oldest !== undefined) this.paneFallbackSkipped.delete(oldest);
+        }
+        this.log('warn', `${sessionKey}: pane start failed (${reason}); started headless: ${cleanMsg}`);
+        this.hub.append(sessionKey, {
+          ts: Date.now(),
+          level: 'detail',
+          audience: 'status',
+          durability: 'durable',
+          visibility: 'participants',
+          body: { t: 'notice', code: 'other', message: skipped.message },
+        });
+        if (isLocal) {
+          this.hub.append(sessionKey, {
+            ts: Date.now(),
+            level: 'detail',
+            audience: 'status',
+            durability: 'durable',
+            body: {
+              t: 'session.placed',
+              ...(agent.configured ? { agent: agent.name } : {}),
+              machine: headlessPlace.machine,
+              ...(place.shown !== undefined ? { cwd: place.shown } : {}),
+              ...(headlessPlace.kind !== undefined ? { kind: headlessPlace.kind } : {}),
+              instance: headlessPlace.instance,
+            },
+          });
+        }
+      },
+      onFailed: () => {
+        if (prevPlaceJson !== undefined) this.records.setFlag(placeFlag(sessionKey), prevPlaceJson);
+        if (isLocal) {
+          if (prevLocalModel !== undefined) this.localModels.set(sessionKey, prevLocalModel);
+          else this.localModels.delete(sessionKey);
+          if (hadPlannedNamed) this.plannedNamed.set(sessionKey, prevPlannedNamed);
+        }
+      },
+    };
   }
 
   /**
    * How a pane-hosted session's start went (feature `session.pane`, §5.2 steps 6-7), from its log:
-   * `session.bound` of its pane (`started`, or `waiting` at a startup screen), the first message
-   * rejected or its turn failing before that (`failed`, the error as `pane_start_failed`); past
-   * `ms`, `pending` (still starting).
+   * `session.bound` of its pane (`started`, or `waiting` at a startup screen), a start-time fallback
+   * to headless (`fallback` with `paneSkipped`), the first message rejected or its turn failing
+   * before that (`failed`, the error as `pane_start_failed`); past `ms`, `pending` (still starting).
    */
-  private async paneStarted(sessionKey: string, inputId: string, ms: number): Promise<NonNullable<SessionCreateAnswer['paneStart']>> {
+  private async paneStarted(
+    sessionKey: string,
+    inputId: string,
+    ms: number,
+  ): Promise<NonNullable<SessionCreateAnswer['paneStart']> | { fallback: true; skipped: { reason: string; message: string } }> {
     const deadline = Date.now() + ms;
     let seq = 0;
     let turnId: string | undefined;
@@ -13879,13 +13979,23 @@ ${a.summary}` }],
       error: { code: code === 'pane_start_failed' || code === 'herdr_unavailable' || code === 'pane_unsupported' ? code : 'pane_start_failed', message, ...(detail ? { detail } : {}) },
     });
     for (;;) {
+      const fb = this.paneFallbackSkipped.get(sessionKey);
+      if (fb) return { fallback: true, skipped: fb };
       for (const e of this.hub.log.read(sessionKey, seq)) {
         seq = Math.max(seq, e.seq);
         const b = e.body;
         if (b.t === 'session.bound' && b.observe?.origin === 'pane') return { state: b.observe.starting ? 'waiting' : 'started', ...(b.observe.pane ? { pane: b.observe.pane } : {}) };
         if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
-        if (b.t === 'input.rejected' && b.inputIds.includes(inputId)) return failed(b.reason);
-        if (b.t === 'turn.completed' && turnId !== undefined && b.turnId === turnId) return failed(b.error?.message ?? `the first turn ended ${b.status}`, b.error?.code);
+        if (b.t === 'input.rejected' && b.inputIds.includes(inputId)) {
+          const fbNow = this.paneFallbackSkipped.get(sessionKey);
+          if (fbNow) return { fallback: true, skipped: fbNow };
+          return failed(b.reason);
+        }
+        if (b.t === 'turn.completed' && turnId !== undefined && b.turnId === turnId) {
+          const fbNow = this.paneFallbackSkipped.get(sessionKey);
+          if (fbNow) return { fallback: true, skipped: fbNow };
+          return failed(b.error?.message ?? `the first turn ended ${b.status}`, b.error?.code);
+        }
       }
       if (Date.now() >= deadline || this.stopped) return { state: 'pending' };
       await new Promise((r) => setTimeout(r, 100));
@@ -14129,13 +14239,14 @@ ${a.summary}` }],
       hosting = { ...(no ? { pane: false as const, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true as const }), ...(defaulted ? { defaulted: true as const } : {}) };
     }
     const paneLabel = (args.title ?? agent.name).slice(0, 40);
+    const paneSpec: PlaceRecord['pane'] = hosting?.pane ? { label: paneLabel, ...(wantPane === 'required' ? { required: true as const } : {}) } : undefined;
     const place: PlaceRecord =
       local && !(hosting?.pane && paneCwd !== undefined)
         ? { machine, instance: harness.target, kind: harness.kind }
         : local
           ? // On this machine in a tab: the local child's pane-only instance of the same name, as on any other machine.
-            { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, cwd: paneCwd!, shown: shortenHome(paneCwd!), pane: { label: paneLabel } }
-          : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
+            { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, cwd: paneCwd!, shown: shortenHome(paneCwd!), ...(paneSpec ? { pane: paneSpec } : {}) }
+          : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(paneSpec ? { pane: paneSpec } : {}) };
     const run: RunOverride = {};
     if (model?.ok) {
       run.named =
@@ -14535,7 +14646,7 @@ ${a.summary}` }],
     const f = a.flags;
     if (f.on === '') {
       // Feature `session.pane`: "pane: herdr" where a new herdr tab can open (its executor said so at its last hello).
-      const pane = (m: PlacementMachine) => (m.pane ? ` · pane: herdr${m.pane.state && m.pane.state !== 'ready' ? ` (${m.pane.state.replace('_', ' ')})` : ''}${m.pane.default === 'pane' ? ' by default' : ''}` : '');
+      const pane = (m: PlacementMachine) => (m.pane ? ` · pane: herdr${m.pane.state && m.pane.state !== 'ready' ? ` (${m.pane.state.replaceAll('_', ' ')})` : ''}${m.pane.default === 'pane' ? ' by default' : ''}` : '');
       const lines = this.machines().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}${pane(m)}`);
       return { reply: ['Machines:', ...lines, '/new --on <machine> [--cwd <dir>] [--model <name>] [--pane | --headless] [title] starts a topic there.'].join('\n'), listed: true };
     }

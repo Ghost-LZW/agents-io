@@ -58,8 +58,13 @@ if (verb === 'session list') {
 if (!state.running) done(1);
 const here = dirname(fileURLToPath(import.meta.url));
 switch (verb) {
+  case 'workspace list': {
+    const workspaces = state.workspaces ?? [{ workspace_id: 'w1', label: 'default' }];
+    out({ id: '1', result: { workspaces } });
+    done();
+  }
   case 'tab create': {
-    if (state.tabFail) done(1);
+    if (state.tabFail || (Array.isArray(state.workspaces) && state.workspaces.length === 0)) done(1);
     const n = (state.next ?? 2);
     state.next = n + 1;
     const pane = `w1:p${n}`;

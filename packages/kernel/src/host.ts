@@ -59,6 +59,8 @@ export type { InboundReadResult };
 export interface HostServiceDeps {
   token: string;
   router: Router;
+  /** Optional hook run after `bindings.put` updates the host table (e.g. fold newly unified owner feeds). */
+  onHostTableChanged?(): void;
   queue: HostQueue;
   records: DaemonRecords;
   runs: Runs;
@@ -352,6 +354,7 @@ export class HostService implements HostFrames {
       case 'bindings.put':
         try {
           const r = this.d.router.putHostTable(f.table);
+          this.d.onHostTableChanged?.();
           const st = this.d.router.hostTable();
           return ok({ ...r, active: st?.active ?? false, ...(st?.suspended ? { suspended: st.suspended } : {}) });
         } catch (e) {
@@ -787,6 +790,7 @@ export class HostService implements HostFrames {
       if (hooks.has('outbound.scoped')) this.putScope(name, f.outboundScope!.routes);
       else this.d.records.setFlag(SCOPE_FLAG, undefined);
       this.d.router.setHostConnected(true);
+      if (this.d.router.hostTable()?.active) this.d.onHostTableChanged?.();
       if (f.consumer !== undefined) this.host.push = this.startPush(peer, f.consumer);
       this.d.log('info', `host ${name} connected${f.consumer !== undefined ? `, consuming as ${f.consumer}` : ''}${hooks.size ? `, answering callouts (${[...hooks].join(', ')})` : ''}`);
     }

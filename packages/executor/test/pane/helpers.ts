@@ -30,8 +30,12 @@ export interface FakeHerdrState {
   installed: boolean;
   running: boolean;
   servers: { name: string; default: boolean; id?: string }[];
+  /** Workspaces reported by `workspace list` (default one workspace `w1`; `[]` reports `no_workspace`; `undefined` keeps default). */
+  workspaces?: { workspace_id: string; label?: string }[];
   /** `tab create` times out (it may still have opened one). */
   tabTimeout: boolean;
+  /** `tab create` fails non-zero (refused). */
+  tabRefused?: boolean;
   /** `pane process-info` reports another foreground process this many times first (an rc file); Infinity: never at its prompt. */
   busy: number;
   /** The shell pid it reports (default this process: the in-process launcher reports `process.pid`). */
@@ -123,7 +127,12 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     if (verb === 'session list') return state.running ? ok({ sessions: state.servers.map((s) => ({ name: s.name, default: s.default, running: true, ...(s.id ? { id: s.id } : {}) })) }) : { ok: false, missing: false, timedOut: false };
     if (!state.running) return { ok: false, missing: false, timedOut: false };
     switch (verb) {
+      case 'workspace list': {
+        const ws = state.workspaces ?? [{ workspace_id: 'w1', label: 'default' }];
+        return ok({ id: '1', result: { workspaces: ws } });
+      }
       case 'tab create': {
+        if (state.tabRefused) return { ok: false, missing: false, timedOut: false };
         const pane = `w1:p${n++}`;
         state.tabs.push({ server, cwd: args[args.indexOf('--cwd') + 1]!, label: args[args.indexOf('--label') + 1]!, pane });
         state.terminals[`term-${n}`] = pane;

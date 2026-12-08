@@ -294,6 +294,8 @@ async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOp
   const check = await d.herdr.check(want);
   if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
   const server = check.server;
+  const hasWs = await d.herdr.hasWorkspace(server);
+  if (hasWs === false) throw coded('herdr_unavailable', 'herdr has no workspace on this machine', { reason: 'no_workspace', server: server.name });
   // 2. Tab: one per command, never asked again (the binding allows a start again one per open, PL-9).
   const label = (opt.pane.label || opt.instance.name).slice(0, 40);
   opt.hooks.tab(cid);

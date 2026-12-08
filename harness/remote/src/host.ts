@@ -188,6 +188,7 @@ export class RemoteError extends Error {
     readonly code: string,
     message: string,
     readonly retryable = false,
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
   }

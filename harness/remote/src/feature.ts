@@ -1682,7 +1682,7 @@ function render(cmd: ExecutorCommand, v: unknown): string {
           // A join waits (a new machine, or a re-join of an approved one): say how to let it in.
           const waits = m.pendingSince !== undefined ? `\t(join waiting: aio executor approve ${m.name})` : '';
           // Feature `session.pane`: `pane: herdr ready (default headless)`.
-          const pane = m.pane ? `\tpane: herdr ${m.pane.state.replace('_', ' ')} (default ${m.pane.default})` : '';
+          const pane = m.pane ? `\tpane: herdr ${m.pane.state.replaceAll('_', ' ')} (default ${m.pane.default})` : '';
           // Executor update status: `v0.1.0 (behind, offered)` or `v0.2.0 (current, automatic)`.
           let ver = '';
           if (m.version) {

@@ -46,8 +46,10 @@ export interface PlaceRecord {
   /**
    * Feature `session.pane`: it runs its harness's own terminal UI in a new herdr tab on its machine
    * (docs/design/session-placement §5), labelled so (its title, else its agent's name).
+   * `required: true` only when the caller passed `pane: "required"` (`--pane-required`); absent for
+   * `pane: true`, machine defaults, and event-started sessions so a start-time tab failure falls back to headless.
    */
-  pane?: { label?: string };
+  pane?: { label?: string; required?: true };
 }
 
 export const placeFlag = (sessionKey: string): string => `place:${sessionKey}`;

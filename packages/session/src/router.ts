@@ -419,13 +419,18 @@ export class Router {
     this.identitiesExpireAt = host?.expiresAt;
   }
 
+  /** Active config and host identity layers in precedence order (module extra identities excluded). */
+  identityLayers(): readonly (readonly IdentityEntry[])[] {
+    return [this.config?.identities ?? [], this.activeHost()?.identities ?? []];
+  }
+
   /**
    * Principal ids carrying `OWNER_LABEL` in the active config and host identity maps
    * (host entries replace config entries for the same channel identity; module extra
    * identities are excluded so a module never grants owner standing).
    */
   ownerPrincipals(): string[] {
-    return ownerPrincipalsOf([this.config?.identities ?? [], this.activeHost()?.identities ?? []]);
+    return ownerPrincipalsOf(this.identityLayers());
   }
 
   private identitiesExpireAt: number | undefined;
