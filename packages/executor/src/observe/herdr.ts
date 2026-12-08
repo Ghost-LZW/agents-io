@@ -161,10 +161,12 @@ export interface HerdrMatch extends HerdrPane {
   detected: boolean;
 }
 
-/** One scan's answer: the matches by process pid, and the servers that did not answer. */
+/** One scan's answer: the matches by process pid, and whether any server/pane lookup was incomplete. */
 export interface HerdrScan {
   /** herdr answered `session list` (it runs, and is new enough). */
   answered: boolean;
+  /** True if any `agent list`, `pane list`, or `pane process-info` call failed, timed out, or hit `budgetMs`. */
+  incomplete?: boolean;
   byPid: Map<number, HerdrMatch>;
 }
 
@@ -295,15 +297,20 @@ export class HerdrClient {
 
   /** The pane's shell pid (`pane process-info --pane <id>`), cached by the pane's revision. */
   async shellPid(server: HerdrServer, p: HerdrPane, deadline = Infinity): Promise<number | undefined> {
+    return (await this.shellPidStatus(server, p, deadline)).shellPid;
+  }
+
+  private async shellPidStatus(server: HerdrServer, p: HerdrPane, deadline = Infinity): Promise<{ shellPid: number | undefined; failed: boolean }> {
     const key = `${server.name}\0${p.pane}`;
     const cached = this.shells.get(key);
-    if (cached && p.revision !== undefined && cached.revision === p.revision) return cached.shellPid;
+    if (cached && p.revision !== undefined && cached.revision === p.revision) return { shellPid: cached.shellPid, failed: false };
     const r = resultOf(await this.run(server, ['pane', 'process-info', '--pane', p.pane], deadline));
-    const info = r?.process_info && typeof r.process_info === 'object' ? (r.process_info as Json) : r;
+    if (!r) return { shellPid: undefined, failed: true };
+    const info = r.process_info && typeof r.process_info === 'object' ? (r.process_info as Json) : r;
     const shellPid = num(info?.shell_pid);
     // A call that did not answer is not cached: the next scan asks again.
-    if (r) this.shells.set(key, { revision: p.revision, shellPid });
-    return shellPid;
+    this.shells.set(key, { revision: p.revision, shellPid });
+    return { shellPid, failed: false };
   }
 
   /**
@@ -329,6 +336,7 @@ export class HerdrClient {
     const byPid = new Map<number, HerdrMatch>();
     const servers = await this.servers(deadline);
     if (!servers) return { answered: false, byPid };
+    let incomplete = false;
     const chains = new Map(pids.map((pid) => [pid, ancestors(pid)]));
     const seen = new Set<string>();
     const paneTabsByServer = new Map<string, Map<string, string>>();
@@ -340,7 +348,8 @@ export class HerdrClient {
         if (p.tabId) pt.set(p.pane, p.tabId);
         if (seen.has(`${server.name}\0${p.pane}`)) continue;
         if (![...chains.keys()].some((pid) => !byPid.has(pid))) return;
-        const shell = await this.shellPid(server, p, deadline);
+        const { shellPid: shell, failed } = await this.shellPidStatus(server, p, deadline);
+        if (failed) incomplete = true;
         if (shell === undefined) continue;
         seen.add(`${server.name}\0${p.pane}`);
         for (const [pid, chain] of chains) {
@@ -352,12 +361,14 @@ export class HerdrClient {
     };
     for (const s of servers) {
       const agents = await this.agents(s, deadline);
-      if (agents) await assign(s, agents, true);
+      if (!agents) incomplete = true;
+      else await assign(s, agents, true);
     }
     for (const s of servers) {
       if (![...chains.keys()].some((pid) => !byPid.has(pid))) break;
       const panes = await this.panes(s, deadline);
-      if (panes) await assign(s, panes, false);
+      if (!panes) incomplete = true;
+      else await assign(s, panes, false);
     }
     // Enrich matched panes with workspace & tab labels (one workspace list + tab list per matched server, within budgetMs; OV-8/OV-9).
     if (byPid.size > 0) {
@@ -387,6 +398,6 @@ export class HerdrClient {
         }
       }
     }
-    return { answered: true, byPid };
+    return { answered: true, ...(incomplete ? { incomplete: true } : {}), byPid };
   }
 }

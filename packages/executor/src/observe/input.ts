@@ -624,6 +624,18 @@ export class PaneInput {
     this.close();
   }
 
+  /** The terminal switched or left this conversation: settle any pending delivery and stop typing. */
+  cleared(where: string, why: string): void {
+    const d = this.delivery;
+    if (d && !d.done && !d.found) {
+      this.settle(d, 'unconfirmed', 'ambiguous', 'conversation_cleared', `the agent in ${where} ${why} before its transcript showed the message; nothing else will be typed`);
+    }
+    const a = this.awaitTurn;
+    this.awaitTurn = undefined;
+    if (a) this.o.emit([withRes(ev({ t: 'turn.completed', turnId: a.host, status: 'completed' }, a.host), { step: 'res', turnId: a.host, state: 'done' })]);
+    this.close();
+  }
+
   close(): void {
     this.closed = true;
     this.ready = undefined;

@@ -18,7 +18,7 @@ import {
   type Decision,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
 /*
@@ -259,6 +259,15 @@ export class RemoteHarness implements HarnessAdapter {
    */
   async open(args: HarnessOpenArgs): Promise<HarnessSession> {
     const host = this.host;
+    if (this.o.observe) {
+      const obs = host.observeRow(args.sessionKey);
+      if (obs?.forgotten_at !== null && obs?.forgotten_at !== undefined) {
+        throw new RemoteError('observe_gone', 'this session was forgotten and no longer follows its terminal; nothing was typed — adopt it again from aio observe or type in its terminal');
+      }
+      if (obs?.ended_at !== null && obs?.ended_at !== undefined) {
+        throw new RemoteError('observe_gone', "this conversation ended (the terminal exited, cleared, or started a new conversation); nothing was typed — open the pane's new conversation or type in its terminal");
+      }
+    }
     const launch = this.o.observe ? this.o.observe.launchFor(args.sessionKey) : this.o.launch;
     if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
     const { machine: name, target } = launch;
@@ -350,6 +359,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   onEnd: (() => void) | undefined;
   /** End the stream once what is queued was pulled (the executor's journal was reset). */
   private ending = false;
+  private observeEndCause: ObserveCloseCause | undefined;
 
   constructor(
     private readonly host: ExecutorHost,
@@ -571,6 +581,25 @@ export class RemoteSession implements HarnessSession, BindingSession {
         }
       }
       const fx = out.effects;
+      if (this.observe && fx.nativeId !== undefined && known !== undefined && fx.nativeId !== known) {
+        // Legacy executor switched conversations in-place: end the old session without stealing the new native id.
+        this.host.droppedX(this.bid, ev.x);
+        this.host.observeEnded(this.sessionKey, 'ended');
+        const newSessionKey = VALID_NATIVE_ID.test(fx.nativeId) ? observeSessionKey(this.machine.machine_id, fx.nativeId) : undefined;
+        yield this.hostNotice(
+          'session_ended',
+          newSessionKey
+            ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
+            : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
+        );
+        const closeCid = execCid.close(this.bid, this.host.hostEpoch, this.gen);
+        if (!this.host.hasCommand(this.bid, closeCid)) {
+          this.host.enqueue(this.bid, 'close', closeCid, { gen: this.gen, reason: 'switched conversation' });
+        }
+        this.host.pump();
+        this.end();
+        return;
+      }
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
       if (((!this.observe && !this.pane) || isRequireHumanOpen) && out.event?.body.t === 'request.opened') {
@@ -611,12 +640,18 @@ export class RemoteSession implements HarnessSession, BindingSession {
           this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
         }
       }
+      const observeCloseNotice =
+        this.observe && out.event?.body.t === 'notice' && out.event.body.code === 'other'
+          ? parseObserveCloseNotice(out.event.body.message)
+          : undefined;
+      if (observeCloseNotice && !ev.closed && (observeCloseNotice.kind === 'switched' || observeCloseNotice.kind === 'unbound')) {
+        this.observeEndCause = observeCloseNotice;
+      }
       const redundantObserveExit =
-        ev.closed &&
         this.observe &&
         out.event?.body.t === 'notice' &&
         out.event.body.code === 'other' &&
-        out.event.body.message === 'the terminal agent exited';
+        (ev.closed ? observeCloseNotice !== undefined : observeCloseNotice?.kind === 'switched' || observeCloseNotice?.kind === 'unbound');
       if (!out.event || redundantObserveExit) {
         this.host.droppedX(this.bid, ev.x);
       } else {
@@ -634,15 +669,28 @@ export class RemoteSession implements HarnessSession, BindingSession {
         if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);
       }
-      if (this.observe && fx.nativeId !== undefined && known !== undefined && fx.nativeId !== known) {
-        // Another conversation in the same terminal (`/clear`): the same host session goes on; the host says so (§2.3).
-        this.host.observedNative(this.sessionKey, fx.nativeId);
-        yield this.hostNotice('continuity', `the terminal started another conversation (${fx.nativeId}); this session follows it`);
-      }
       if (ev.closed && this.observe) {
-        // The terminal agent exited (§2.5): the session ended for good; waits on it report `finished`.
+        const cause = observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice);
         this.host.observeEnded(this.sessionKey, 'ended');
-        yield this.hostNotice('session_ended', `the terminal agent on ${this.machine.name} exited`);
+        if (cause?.kind === 'switched') {
+          const newSessionKey = VALID_NATIVE_ID.test(cause.newNativeId) ? observeSessionKey(this.machine.machine_id, cause.newNativeId) : undefined;
+          yield this.hostNotice(
+            'session_ended',
+            newSessionKey
+              ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
+              : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
+          );
+        } else if (cause?.kind === 'unbound') {
+          const cleanNote = sanitizeObserveNote(cause.note);
+          yield this.hostNotice(
+            'session_ended',
+            cleanNote
+              ? `the terminal on ${this.machine.name} left this conversation and its new conversation is not proved yet (${cleanNote}); this session ended and its history is kept. Send a message in the terminal or reopen it with its session id to follow the new conversation`
+              : `the terminal on ${this.machine.name} left this conversation and its new conversation is not proved yet; this session ended and its history is kept. Send a message in the terminal or reopen it with its session id to follow the new conversation`,
+          );
+        } else {
+          yield this.hostNotice('session_ended', `the terminal agent on ${this.machine.name} exited`);
+        }
       }
       if (ev.closed) {
         // The harness ended by itself on the executor: the stream ends, the lane's onHarnessClosed applies.
@@ -651,4 +699,22 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
     }
   }
+}
+
+type ObserveCloseCause = { kind: 'exited' } | { kind: 'switched'; newNativeId: string } | { kind: 'unbound'; note: string };
+
+const VALID_NATIVE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const UNSAFE_NOTE_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f]/g;
+
+function sanitizeObserveNote(note: string): string {
+  return note.replace(/[\r\n]+/g, ' ').replace(UNSAFE_NOTE_CHARS, '').trim().slice(0, 512);
+}
+
+function parseObserveCloseNotice(message: string): ObserveCloseCause | undefined {
+  if (message === 'the terminal agent exited') return { kind: 'exited' };
+  const sw = /^switched to conversation ([^:]+):/.exec(message);
+  if (sw) return { kind: 'switched', newNativeId: sw[1]! };
+  const unb = /^left conversation without proving a new one \((.+)\): this session ended/s.exec(message);
+  if (unb) return { kind: 'unbound', note: sanitizeObserveNote(unb[1]!) };
+  return undefined;
 }

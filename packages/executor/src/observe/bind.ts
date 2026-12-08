@@ -40,6 +40,8 @@ export interface BindProc {
   unlisted?: string;
   /** A live registry file that names no usable session id: unbound with this note, never guessed (OV-2). */
   blocked?: string;
+  /** True when the process's evidence source transiently failed (e.g. herdr did not answer or open-file lookup timed out). */
+  evidenceUnavailable?: boolean;
   /** What discovery could not find, said when it stays unbound ("no registry file: …"). */
   note?: string;
 }
@@ -87,7 +89,11 @@ const WINDOW_SEC = 5;
 export class Binder {
   /** realpath → owner, or `""`: retired (taken once, owned by nobody now). */
   readonly claims = new Map<string, string>();
-  readonly bound = new Map<string, { kind: ObservedKind; nativeId: string; path: string }>();
+  readonly bound = new Map<string, { kind: ObservedKind; nativeId: string; path: string; explicit: boolean }>();
+  /** Owners that have been bound at least once while live (`explicit` vs initial `guess`). */
+  readonly hadBound = new Set<string>();
+  private readonly hadExplicit = new Set<string>();
+  private readonly hadCleared = new Set<string>();
   /** `kind:nativeId` → the owner holding it explicitly, this round. */
   readonly explicit = new Map<string, string>();
 
@@ -105,6 +111,13 @@ export class Binder {
     const live = new Set(procs.map((p) => p.owner));
     // Gone owners: their paths are retired, their bindings dropped.
     for (const owner of [...this.bound.keys()]) if (!live.has(owner)) this.drop(owner);
+    for (const owner of [...this.hadBound]) {
+      if (!live.has(owner)) {
+        this.hadBound.delete(owner);
+        this.hadExplicit.delete(owner);
+        this.hadCleared.delete(owner);
+      }
+    }
     for (const [path, owner] of this.claims) if (owner && !live.has(owner)) this.claims.set(path, '');
 
     // Excluded first, before any claim is taken this round.
@@ -131,7 +144,12 @@ export class Binder {
       if (p.argvId === p.explicitId) excl.delete(key(p.kind, p.explicitId));
       else (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io drives this session' }));
     }
-    for (const owner of hidden) this.drop(owner);
+    for (const owner of hidden) {
+      this.drop(owner);
+      this.hadBound.delete(owner);
+      this.hadExplicit.delete(owner);
+      this.hadCleared.delete(owner);
+    }
 
     // 1. Explicit ids, for everyone (hidden ones too: their ids are reserved, never a candidate). Two
     // live holders of one id: the one started first has it, whatever order `ps` printed them in.
@@ -154,7 +172,7 @@ export class Binder {
         out.set(p.owner, { owner: p.owner, listed: true, bound: false, kind: p.kind, nativeId: id, note: 'starting: no transcript yet' });
         continue;
       }
-      this.claim(p.owner, path, { kind: p.kind, nativeId: id, path });
+      this.claim(p.owner, path, { kind: p.kind, nativeId: id, path, explicit: true });
       out.set(p.owner, { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: id, path });
     }
 
@@ -167,11 +185,43 @@ export class Binder {
         continue;
       }
       const b = this.bound.get(p.owner);
-      if (b && this.claims.get(b.path) === p.owner && files.exists(b.path)) {
-        out.set(p.owner, { owner: p.owner, listed: true, bound: true, ...b });
+      let keepSticky = b !== undefined && this.claims.get(b.path) === p.owner && files.exists(b.path) && (!b.explicit || p.evidenceUnavailable === true);
+      if (keepSticky && b && !b.explicit && p.cwd !== undefined) {
+        const cands = files.candidates(p);
+        const cur = cands.find((c) => c.path === b.path);
+        const curMtime = cur?.mtimeSec ?? p.startSec;
+        const newerCompete = cands.some(
+          (c) =>
+            c.path !== b.path &&
+            !c.empty &&
+            !c.sidechain &&
+            !c.notOurs &&
+            !this.claims.has(c.path) &&
+            !this.explicit.has(key(p.kind, c.nativeId)) &&
+            !excl.has(key(p.kind, c.nativeId)) &&
+            c.birthSec >= p.startSec - WINDOW_SEC &&
+            c.mtimeSec > curMtime,
+        );
+        if (newerCompete) {
+          keepSticky = false;
+          this.hadCleared.add(p.owner);
+        }
+      }
+      if (keepSticky && b) {
+        out.set(p.owner, { owner: p.owner, listed: true, bound: true, kind: b.kind, nativeId: b.nativeId, path: b.path });
         continue;
       }
       if (b) this.drop(p.owner);
+      if (this.hadBound.has(p.owner)) {
+        const defaultNote =
+          this.hadExplicit.has(p.owner) || this.hadCleared.has(p.owner)
+            ? 'its previous conversation ended or was cleared: waiting for the process to prove its new conversation'
+            : p.kind === 'codex'
+              ? 'no conversation of its own yet (Codex writes its rollout after the first message)'
+              : 'no conversation of its own yet';
+        out.set(p.owner, { owner: p.owner, listed: true, bound: false, kind: p.kind, note: p.note ?? defaultNote });
+        continue;
+      }
       out.set(p.owner, this.guess(p, procs, hidden, files, excl));
     }
     return out;
@@ -235,17 +285,19 @@ export class Binder {
           : `its conversation did not start with it: can't tell whose it is`,
       );
     }
-    this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path });
+    this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path, explicit: false });
     return { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: c.nativeId, path: c.path };
   }
 
   /** Take `path` for `owner`: every other path it held is retired; an owner that had `path` loses its binding. */
-  private claim(owner: string, path: string, b: { kind: ObservedKind; nativeId: string; path: string }): void {
+  private claim(owner: string, path: string, b: { kind: ObservedKind; nativeId: string; path: string; explicit: boolean }): void {
     for (const [p, o] of this.claims) if (o === owner && p !== path) this.claims.set(p, '');
     const prev = this.claims.get(path);
     if (prev && prev !== owner) this.bound.delete(prev);
     this.claims.set(path, owner);
     this.bound.set(owner, b);
+    this.hadBound.add(owner);
+    if (b.explicit) this.hadExplicit.add(owner);
   }
 
   /** The owner holds nothing now: its paths are retired. */

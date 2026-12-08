@@ -1,10 +1,10 @@
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
 import { Discovery } from '../../src/observe/discover.js';
 import { Observer } from '../../src/observe/observer.js';
-import { OBSERVE_CURSOR_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
+import { OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
 import { claudeDir, fixture, psText, tmp, type FakeProc } from './helpers.js';
 
 /*
@@ -287,6 +287,100 @@ describe('a blocked period across an executor restart (observe-only §6)', () =>
     const place = await d.resolveTabPlace('default', 't1');
     expect(place).toEqual({ id: 't1', workspaceId: 'w1', workspaceLabel: 'Backend Services', label: 'API Server' });
     expect(m.h.calls().length).toBe(callsBefore);
+  });
+
+  it('partial herdr timeout (incomplete: true) sets evidenceUnavailable (never blocked) and does not end a live or reopened agy session', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy-partial');
+    const agId = '55555555-6666-4777-8888-999999999999';
+    const logs = join(agyHome, 'brain', agId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(
+      join(logs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T10:00:00Z', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-12-08T10:00:01Z', content: 'working' }),
+      ].join('\n') + '\n',
+    );
+    const ps = () =>
+      psText([
+        { pid: 50, ppid: 1, startSec: T - 1000, command: 'herdr server' },
+        { pid: 101, ppid: 50, startSec: T - 60, command: '-zsh' },
+        { pid: 4001, ppid: 101, startSec: T, command: 'agy' },
+      ]);
+    let processInfoFails = false;
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              {
+                pane_id: 'w1:p1',
+                terminal_id: 'term_1',
+                revision: processInfoFails ? 2 : 1,
+                agent: 'agy',
+                agent_status: 'working',
+                cwd: CWD,
+                agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: agId },
+              },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        if (processInfoFails) return undefined;
+        return JSON.stringify({ result: { process_info: { shell_pid: 101 } } });
+      }
+      return undefined;
+    };
+
+    const observer = new Observer({ claudeConfigDirs: [], agyHomes: [agyHome], ps, herdrExec, scanMs: 25 });
+    const agyHarness = new ObserveHarness({ name: 'observe-agy', kind: 'agy', observer, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => true });
+    stops.push(() => agyHarness.dispose());
+    const agyRun = { harness: 'observe-agy', model: '', profile: 'default' };
+
+    const s = await agyHarness.open({ sessionKey: 'b-ag-partial', generation: 1, cwd: '/', run: agyRun, resume: agId });
+    const evs = reader(s);
+    const init = await evs.until((e) => e.filter((x) => x.body.t === 'turn.started'));
+    const cursor = (init[0]!.native as { obs: ObsCursor }).obs;
+
+    // Partial herdr timeout on pane process-info: HerdrScan reports incomplete: true, Discovery marks evidenceUnavailable (never blocked), live session stays alive!
+    processInfoFails = true;
+    const scanPartial = await observer.scan();
+    expect(scanPartial[0]!.evidenceUnavailable).toBe(true);
+    expect(scanPartial[0]!.blocked).toBeUndefined();
+    expect(scanPartial[0]!.entry.note).toBe('herdr did not answer');
+    const herdrRes = await observer.discovery.herdr!.scan([4001], () => [4001, 101, 50]);
+    expect(herdrRes.answered).toBe(true);
+    expect(herdrRes.incomplete).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(evs.all.filter((x) => x.body.t === 'turn.completed')).toEqual([]);
+
+    // Also on a fresh reopen during a partial herdr timeout (no sticky bound yet in new Discovery): waits instead of ending!
+    const observer2 = new Observer({ claudeConfigDirs: [], agyHomes: [agyHome], ps, herdrExec, scanMs: 25 });
+    const agyHarness2 = new ObserveHarness({ name: 'observe-agy', kind: 'agy', observer: observer2, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => true });
+    stops.push(() => agyHarness2.dispose());
+    const s2 = await agyHarness2.open({ sessionKey: 'b-ag-partial', generation: 2, cwd: '/', run: agyRun, resume: agId, options: { [OBSERVE_CURSOR_OPTION]: cursor, [OBSERVE_REOPEN_OPTION]: true } });
+    const evs2 = reader(s2);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(evs2.all.filter((x) => x.body.t === 'turn.completed')).toEqual([]);
+
+    // Once herdr recovers and transcript completes, s continues and finishes cleanly.
+    processInfoFails = false;
+    await observer.scan();
+    writeFileSync(
+      join(logs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T10:00:00Z', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T10:00:01Z', content: 'all done' }),
+      ].join('\n') + '\n',
+    );
+    const done = await evs.until((e) => e.filter((x) => x.body.t === 'turn.completed'));
+    expect(done[0]!.body).toMatchObject({ status: 'completed' });
+    await s.close('test');
+    await s2.close('test');
   });
 });
 

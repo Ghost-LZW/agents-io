@@ -426,6 +426,8 @@ export interface ObservedLocal {
   owner: string;
   /** True when binding was permanently blocked (not a transient startup gap). */
   blocked?: boolean;
+  /** True when the process's evidence source transiently failed (e.g. herdr did not answer / incomplete, or open-file lookup failed). */
+  evidenceUnavailable?: boolean;
   /** The bound transcript (realpath). */
   path?: string;
   cwd?: string;
@@ -612,6 +614,8 @@ export class Discovery {
   private hiddenOwnersSet = new Set<string>();
   /** Latest observed scan entries formatted for read-only proof lookup (RF-18). */
   private latestList: LatestObservedEntry[] = [];
+  /** Owners of Codex processes that have held at least one non-subagent open rollout FD while live. */
+  private readonly codexSawOpenRollout = new Set<string>();
   private rev = 0;
 
   /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
@@ -663,6 +667,7 @@ export class Discovery {
     if (uid === undefined) throw new Error('this platform has no user id to list processes by');
     const rows = parsePs(this.o.ps ? this.o.ps() : runPs(uid));
     this.liveOwnersSet = new Set(rows.map((r) => `pid:${r.pid}:${r.startSec}`));
+    for (const owner of [...this.codexSawOpenRollout]) if (!this.liveOwnersSet.has(owner)) this.codexSawOpenRollout.delete(owner);
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
@@ -671,13 +676,65 @@ export class Discovery {
     const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
     const herdr = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
-    // Batch open-file / cwd lookup once per scan for Codex processes (id, cwd, and open subagent rollouts; async, non-blocking).
+    // Batch open-file / cwd lookup once per scan for Codex processes (including same-kind descendants
+    // such as npm wrapper `node .../codex.js` -> native `codex` binary; async, non-blocking).
+    const codexAgents = agents.filter((a) => !a.anc.agentsIo && harnessOf(a.row.command) === 'codex');
+    const codexNonTty = rows
+      .filter((row) => row.tty === null && harnessOf(row.command) === 'codex')
+      .map((row) => ({ row, anc: ancestry(row, byPid) }))
+      .filter((a) => !a.anc.agentsIo && a.anc.parentHarnessPid !== undefined);
+    const codexByPid = new Map([...codexAgents, ...codexNonTty].map((a) => [a.row.pid, a]));
+    const ttyCodexOuter = new Set(codexAgents.filter((a) => !a.anc.parentSame).map((a) => a.row.pid));
+    const codexOuterOf = (pid: number): number => {
+      let cur = pid;
+      for (let i = 0; i < 30; i++) {
+        const a = codexByPid.get(cur);
+        if (!a?.anc.parentHarnessPid) return cur;
+        cur = a.anc.parentHarnessPid;
+      }
+      return cur;
+    };
     const codexLookupPids: number[] = [];
-    for (const { row, anc } of agents) {
-      if (anc.parentSame || anc.agentsIo || harnessOf(row.command) !== 'codex') continue;
+    const codexTreePids = new Map<number, number[]>();
+    for (const { row, anc } of codexAgents) {
       codexLookupPids.push(row.pid);
+      const outer = codexOuterOf(row.pid);
+      const tree = codexTreePids.get(outer) ?? [];
+      if (!anc.parentSame) tree.unshift(row.pid);
+      else tree.push(row.pid);
+      codexTreePids.set(outer, tree);
     }
-    const codexOpenMap = codexLookupPids.length ? await this.readCodexOpenFilesBatch(codexLookupPids) : undefined;
+    for (const { row } of codexNonTty) {
+      const outer = codexOuterOf(row.pid);
+      if (!ttyCodexOuter.has(outer)) continue;
+      codexLookupPids.push(row.pid);
+      const tree = codexTreePids.get(outer) ?? [];
+      tree.push(row.pid);
+      codexTreePids.set(outer, tree);
+    }
+    const codexRawOpen = codexLookupPids.length ? await this.readCodexOpenFilesBatchWithStatus(codexLookupPids) : undefined;
+    const codexOpenMap = new Map<number, OpenProcessFiles>();
+    if (codexRawOpen) {
+      for (const [outer, treePids] of codexTreePids) {
+        let foundAny = false;
+        let cwd: string | undefined;
+        const files: string[] = [];
+        const seen = new Set<string>();
+        for (const pid of treePids) {
+          const info = codexRawOpen.map.get(pid);
+          if (!info) continue;
+          foundAny = true;
+          if (!cwd && info.cwd) cwd = info.cwd;
+          for (const f of info.files) {
+            if (!seen.has(f)) {
+              seen.add(f);
+              files.push(f);
+            }
+          }
+        }
+        if (foundAny) codexOpenMap.set(outer, { ...(cwd ? { cwd } : {}), files });
+      }
+    }
     // Live subagent children discovered from process inspection / open FDs during this scan (attributed to parents below).
     const detectedChildren: Array<{ kind: ObservedKind; child: ExecObservedChild }> = [];
     const openCodexSubagentPaths = new Set<string>();
@@ -755,6 +812,7 @@ export class Discovery {
           } else if (keepParentClaude && prevBound) {
             p.explicitId = prevBound.nativeId;
           } else {
+            if (!found && anc.where.mux === 'herdr' && this.herdr !== undefined && (!herdr?.answered || herdr.incomplete)) p.evidenceUnavailable = true;
             p.note = found
               ? "its registry file is from another process (stale): can't tell which conversation is its"
               : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
@@ -803,9 +861,12 @@ export class Discovery {
           } else if (anc.where.mux !== 'herdr') {
             p.blocked = 'agy outside herdr has no session id: run agy inside a herdr pane so agents-io can bind its transcript';
           } else if (!pane) {
-            p.blocked = herdr?.answered
-              ? 'herdr does not show this agy pane: wait for herdr to detect it or check the pane'
-              : 'herdr did not answer: start herdr so agents-io can read this agy session id';
+            if (herdr?.answered && !herdr.incomplete) {
+              p.blocked = 'herdr does not show this agy pane: wait for herdr to detect it or check the pane';
+            } else {
+              p.evidenceUnavailable = true;
+              p.note = 'herdr did not answer: start herdr so agents-io can read this agy session id';
+            }
           } else {
             p.blocked = 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration';
           }
@@ -847,78 +908,93 @@ export class Discovery {
               },
             });
           }
-          if (herdrId) p.explicitId = herdrId;
-          else if (keepParentCodex && prevBound) p.explicitId = prevBound.nativeId;
-          else if (hint) p.explicitId = hint;
           if (pane?.cwd) {
             p.cwd = pane.cwd;
             try {
               p.cwdReal = realpathSync(pane.cwd);
             } catch {}
           }
-          if (!anc.agentsIo) {
-            const open = codexOpenMap?.get(row.pid);
-            if (open) {
-              if (!p.cwd && open.cwd) {
-                p.cwd = open.cwd;
-                try {
-                  p.cwdReal = realpathSync(open.cwd);
-                } catch {}
+          const held = new Map<string, { path: string; cwd?: string }>();
+          const openSubagents: Array<{ path: string; meta: CodexRolloutMeta }> = [];
+          const open = !anc.agentsIo ? codexOpenMap.get(row.pid) : undefined;
+          if (open) {
+            if (!p.cwd && open.cwd) {
+              p.cwd = open.cwd;
+              try {
+                p.cwdReal = realpathSync(open.cwd);
+              } catch {}
+            }
+            if (open.files.length) {
+              for (const f of open.files) {
+                const real = realFile(f);
+                if (!real || !this.isCodexRolloutPath(real)) continue;
+                const m = codexRolloutMeta(real);
+                if (!m?.id || m.notOurs || !SESSION_ID.test(m.id)) continue;
+                if (m.subagent) {
+                  openSubagents.push({ path: real, meta: m });
+                  openCodexSubagentPaths.add(real);
+                  continue;
+                }
+                if (!held.has(m.id)) held.set(m.id, { path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
               }
-              if (open.files.length) {
-                const held = new Map<string, { path: string; cwd?: string }>();
-                const openSubagents: Array<{ path: string; meta: CodexRolloutMeta }> = [];
-                for (const f of open.files) {
-                  const real = realFile(f);
-                  if (!real || !this.isCodexRolloutPath(real)) continue;
-                  const m = codexRolloutMeta(real);
-                  if (!m?.id || m.notOurs || !SESSION_ID.test(m.id)) continue;
-                  if (m.subagent) {
-                    openSubagents.push({ path: real, meta: m });
-                    openCodexSubagentPaths.add(real);
-                    continue;
-                  }
-                  if (!held.has(m.id)) held.set(m.id, { path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
-                }
-                for (const sub of openSubagents) {
-                  if (sub.meta.parentId && sub.meta.id) {
-                    let stMtime = now;
-                    try {
-                      stMtime = statSync(sub.path).mtimeMs;
-                    } catch {}
-                    detectedChildren.push({
-                      kind: 'codex',
-                      child: {
-                        id: sub.meta.id,
-                        kind: 'subagent',
-                        parent: sub.meta.parentId,
-                        state: codexSubagentState(sub.path, stMtime, now, true),
-                        ...(sub.meta.role ? { role: sub.meta.role } : {}),
-                        ...(sub.meta.metaSec !== undefined ? { startedAt: Math.floor(sub.meta.metaSec * 1000) } : {}),
-                      },
-                    });
-                  }
-                }
-                if (!p.explicitId) {
-                  if (held.size === 1) {
-                    const [id, info] = [...held.entries()][0]!;
-                    p.explicitId = id;
-                    openPath = info.path;
-                    if (!p.cwd && info.cwd) {
-                      p.cwd = info.cwd;
-                      try {
-                        p.cwdReal = realpathSync(info.cwd);
-                      } catch {}
-                    }
-                  } else if (held.size > 1) {
-                    p.blocked = `this codex process has ${held.size} rollouts open at once: can't tell which conversation is active; reopen with \`codex resume <id>\``;
-                  } else if (openSubagents.length > 0) {
-                    // Process holds only subagent rollout(s): it is a child harness process, never a standalone agent.
-                    p.notOurs = 'subagent';
-                  }
+              for (const sub of openSubagents) {
+                if (sub.meta.parentId && sub.meta.id) {
+                  let stMtime = now;
+                  try {
+                    stMtime = statSync(sub.path).mtimeMs;
+                  } catch {}
+                  detectedChildren.push({
+                    kind: 'codex',
+                    child: {
+                      id: sub.meta.id,
+                      kind: 'subagent',
+                      parent: sub.meta.parentId,
+                      state: codexSubagentState(sub.path, stMtime, now, true),
+                      ...(sub.meta.role ? { role: sub.meta.role } : {}),
+                      ...(sub.meta.metaSec !== undefined ? { startedAt: Math.floor(sub.meta.metaSec * 1000) } : {}),
+                    },
+                  });
                 }
               }
             }
+          }
+          if (held.size > 0) this.codexSawOpenRollout.add(owner);
+          const openClosedAll = this.codexSawOpenRollout.has(owner) && !codexRawOpen?.unavailable && open !== undefined && held.size === 0;
+          if (held.size === 1) {
+            const [id, info] = [...held.entries()][0]!;
+            p.explicitId = id;
+            openPath = info.path;
+            if (!p.cwd && info.cwd) {
+              p.cwd = info.cwd;
+              try {
+                p.cwdReal = realpathSync(info.cwd);
+              } catch {}
+            }
+          } else if (held.size > 1) {
+            if (!codexPaneSub && herdrId && held.has(herdrId)) {
+              const heldInfo = held.get(herdrId)!;
+              p.explicitId = herdrId;
+              openPath = heldInfo.path;
+              if (!p.cwd && heldInfo.cwd) {
+                p.cwd = heldInfo.cwd;
+                try {
+                  p.cwdReal = realpathSync(heldInfo.cwd);
+                } catch {}
+              }
+            } else {
+              p.blocked = `this codex process has ${held.size} rollouts open at once: can't tell which conversation is active; reopen with \`codex resume <id>\``;
+            }
+          } else if (!codexPaneSub && herdrId && (!openClosedAll || herdrId !== prevBound?.nativeId)) {
+            p.explicitId = herdrId;
+          } else if (keepParentCodex && !openClosedAll && prevBound) {
+            p.explicitId = prevBound.nativeId;
+          } else if (openSubagents.length > 0) {
+            // Process holds only subagent rollout(s): it is a child harness process, never a standalone agent.
+            p.notOurs = 'subagent';
+          } else if (hint && !openClosedAll) {
+            p.explicitId = hint;
+          } else if (codexRawOpen?.unavailable || (anc.where.mux === 'herdr' && this.herdr !== undefined && (!herdr?.answered || herdr.incomplete) && !openClosedAll)) {
+            p.evidenceUnavailable = true;
           }
           if (!p.notOurs && !p.explicitId && !p.cwd && !p.blocked) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its; start in a herdr pane or with `codex resume <id>`';
         }
@@ -995,7 +1071,7 @@ export class Discovery {
       const registryState: ObservedEntry['state'] = status === 'busy' || status === 'shell' ? 'running' : status === 'idle' ? 'idle' : 'unknown';
       // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
       const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
-      const silent = m.herdrSilent ? (herdr?.answered ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
+      const silent = m.herdrSilent ? (herdr?.answered && !herdr.incomplete ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
       const note = b.bound ? silent : [b.note, silent && !b.note.toLowerCase().includes('herdr') ? silent : undefined].filter(Boolean).join('; ');
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
@@ -1013,7 +1089,7 @@ export class Discovery {
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
       };
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
+      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
@@ -1490,16 +1566,21 @@ export class Discovery {
    * Read open rollout paths (under `<codexHome>/sessions/`) and cwd for all listed Codex pids in one
    * async batch without touching process environments, credentials, or settings (OV-1).
    */
-  private async readCodexOpenFilesBatch(pids: readonly number[]): Promise<Map<number, OpenProcessFiles>> {
+  private async readCodexOpenFilesBatchWithStatus(pids: readonly number[]): Promise<{ map: Map<number, OpenProcessFiles>; unavailable: boolean }> {
     if (this.o.openFiles) {
-      const out = new Map<number, OpenProcessFiles>();
+      const map = new Map<number, OpenProcessFiles>();
+      let unavailable = false;
       for (const pid of pids) {
-        const r = this.o.openFiles(pid);
-        if (r) out.set(pid, r);
+        try {
+          const r = this.o.openFiles(pid);
+          if (r) map.set(pid, r);
+        } catch {
+          unavailable = true;
+        }
       }
-      return out;
+      return { map, unavailable };
     }
-    return readProcOpenCodexFilesBatch(pids, this.getCodexDirs());
+    return readProcOpenCodexFilesBatchWithStatus(pids, this.getCodexDirs());
   }
 
   /** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
@@ -2067,8 +2148,16 @@ function decodeLsofPath(raw: string): string {
  * non-blocking). Never reads process environment, credentials, or unrelated files (OV-1).
  */
 export async function readProcOpenCodexFilesBatch(pids: readonly number[], codexDirs: readonly string[]): Promise<Map<number, OpenProcessFiles>> {
+  return (await readProcOpenCodexFilesBatchWithStatus(pids, codexDirs)).map;
+}
+
+async function readProcOpenCodexFilesBatchWithStatus(
+  pids: readonly number[],
+  codexDirs: readonly string[],
+): Promise<{ map: Map<number, OpenProcessFiles>; unavailable: boolean }> {
   const out = new Map<number, OpenProcessFiles>();
-  if (!pids.length) return out;
+  let unavailable = false;
+  if (!pids.length) return { map: out, unavailable };
   const roots = codexSessionRoots(codexDirs);
   const isRollout = (p: string): boolean => {
     if (!p.endsWith('.jsonl') || !basename(p).startsWith('rollout-')) return false;
@@ -2088,26 +2177,34 @@ export async function readProcOpenCodexFilesBatch(pids: readonly number[], codex
             if (isRollout(target)) files.push(target);
           } catch {}
         }
-      } catch {}
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'EACCES' || code === 'EPERM') unavailable = true;
+      }
       if (cwd || files.length) out.set(pid, { ...(cwd ? { cwd } : {}), files });
     }
-    return out;
+    return { map: out, unavailable };
   }
   if (process.platform === 'darwin') {
-    const text = await new Promise<string | undefined>((done) => {
+    const res = await new Promise<{ text: string | undefined; failed: boolean }>((done) => {
       try {
         const child = execFile(
           'lsof',
           ['-n', '-P', '-a', '-p', pids.join(','), '-d', 'cwd,0-9999', '-Fn'],
           { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/bin' }, timeout: 1500, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 },
-          (err, stdout) => done(err && !stdout ? undefined : stdout),
+          (err, stdout) => {
+            const failed = Boolean(err && !stdout && (err.killed || Boolean(err.signal) || typeof (err as NodeJS.ErrnoException).code === 'string'));
+            done({ text: err && !stdout ? undefined : stdout, failed });
+          },
         );
         child.stdin?.end();
       } catch {
-        done(undefined);
+        done({ text: undefined, failed: true });
       }
     });
-    if (!text) return out;
+    if (res.failed) unavailable = true;
+    const text = res.text;
+    if (!text) return { map: out, unavailable };
     let curPid: number | undefined;
     let fd = '';
     for (const line of text.split('\n')) {
@@ -2132,9 +2229,9 @@ export async function readProcOpenCodexFilesBatch(pids: readonly number[], codex
         }
       }
     }
-    return out;
+    return { map: out, unavailable };
   }
-  return out;
+  return { map: out, unavailable };
 }
 
 export interface CodexRolloutMeta {
