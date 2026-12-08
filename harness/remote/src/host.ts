@@ -429,6 +429,9 @@ export class ExecutorHost {
     if (this.stopping || !this.agentRpcHandler) {
       return { ok: false, code: 'host_unreachable', message: 'host is not serving agent RPCs', retryable: true };
     }
+    if (!rpc.token) {
+      return { ok: false, code: 'unsupported', message: 'host does not support witnessed agent RPC', retryable: false };
+    }
     try {
       return await this.agentRpcHandler({
         token: rpc.token,

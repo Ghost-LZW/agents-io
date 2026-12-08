@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { basename } from 'node:path';
-import { ensurePrivateDir, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
+import { ensurePrivateDir, EXEC_HOST_FEATURES, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
@@ -14,7 +14,8 @@ import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
 import { journalDir, reachSocketPath, readExecutorVersion, selfCommand, tokenPath } from './paths.js';
-import { ReachServer } from './reach-server.js';
+import { ReachServer, type ReachServerWitnessHost } from './reach-server.js';
+import { proveCallerProcess, type ProofSource, type PsRunner } from './reach-proof.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
@@ -50,7 +51,7 @@ export interface RunOptions {
   timers?: DialerOptions['timers'];
   adapterDeadlineMs?: { open: number; other: number };
   /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`), typed input's pace. */
-  observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
+  observe?: { ps?: () => string; proofPs?: PsRunner; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
@@ -94,11 +95,37 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     dialers,
   });
   updateClient.pruneStale();
+  const witnessHosts = new Map<string, ReachServerWitnessHost>();
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
   const launcher = new LaunchServer(sock.path, o.log);
   const reach = reachSocketPath(o.stateDir);
-  const reachServer = new ReachServer(reach.path, dialers, o.log);
+  const reachServer = new ReachServer(reach.path, dialers, o.log, {
+    observeEnabled: () => observer !== undefined,
+    hosts: witnessHosts,
+    isAnchorLive: (anchor) => observer?.discovery.liveOwners().has(anchor) ?? false,
+    prove: async (pid, nonce) => {
+      if (!observer) {
+        return {
+          ok: false,
+          code: 'unmapped',
+          message: 'terminal agent observation is disabled',
+          retryable: false,
+        };
+      }
+      const obs = observer;
+      const source: ProofSource = {
+        latestEntries: () => obs.discovery.latestEntries(),
+        hiddenHostedOwners: () => obs.discovery.hiddenHostedOwners(),
+        lastScanAt: () => obs.discovery.lastScanAt(),
+        scanRev: () => obs.rev,
+        rescan: async () => {
+          await obs.scan();
+        },
+      };
+      return proveCallerProcess(pid, nonce, source, o.observe?.proofPs ? { ps: o.observe.proofPs } : {});
+    },
+  });
   try {
     const config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
     for (const w of config.warnings ?? []) o.log('warn', w);
@@ -113,7 +140,17 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     // Terminal UIs agents-io started in herdr tabs (pane bindings), §5.2 step 4: from the journals'
     // `launch` records, the uuid and the pid it runs as; never listed as hand-started (§5.2 step 4).
     const launched = function* () {
-      for (const r of runtimes.values()) for (const p of r.journal.panes.values()) if (p.uuid !== undefined) yield { id: `claude-code:${p.uuid}`, ...(p.pid !== undefined ? { pid: p.pid } : {}) };
+      for (const r of runtimes.values()) {
+        for (const p of r.journal.panes.values()) {
+          if (p.uuid !== undefined || p.pid !== undefined) {
+            yield {
+              id: p.uuid !== undefined ? `claude-code:${p.uuid}` : '',
+              ...(p.pid !== undefined ? { pid: p.pid } : {}),
+              ...(p.start !== undefined ? { startSec: p.start } : {}),
+            };
+          }
+        }
+      }
     };
     // One herdr client for tabs and for typed input (its own timeouts, outside the observe scan's budget).
     const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });
@@ -209,6 +246,12 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       });
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);
+      witnessHosts.set(hostId, {
+        supportsWitness: () => runtime.hasHostFeature(EXEC_HOST_FEATURES.agentRpcAs),
+        flushObservedIfNeeded: (minRev) => {
+          runtime.flushObservedIfNeeded(minRev);
+        },
+      });
     }
     if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
   } catch (e) {

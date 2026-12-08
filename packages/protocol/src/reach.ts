@@ -1,4 +1,9 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
+import type { CallerWhoamiAnswer } from './client.js';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
 import { Waiter } from './wait.js';
@@ -409,4 +414,159 @@ export function formatListenSystemInput(items: readonly ListenItem[]): string {
     }
   }
   return lines.join('\n');
+}
+
+// ---- Reach socket path & process-proof handshake (RF-18) ------------------
+
+export const REACH_SOCKET_SUN_PATH_MAX = 99;
+export const REACH_CHALLENGE_TTL_MS = 10_000;
+export const REACH_CHALLENGE_NONCE_PATTERN = /^aioc_[0-9a-f]{32}$/;
+
+/**
+ * Pure deterministic AF_UNIX path for the executor reach socket (`<= 99` UTF-8 bytes for macOS
+ * `sun_path`). Returns `<stateDir>/reach.sock` when short enough, else a deterministic fallback
+ * path under `os.tmpdir()` (or `/tmp` if `os.tmpdir()` is too long). Performs no filesystem or
+ * directory creation side effects.
+ */
+export function reachSocketPathFor(stateDir: string): string {
+  const resolved = resolve(stateDir);
+  const inState = join(resolved, 'reach.sock');
+  if (Buffer.byteLength(inState, 'utf8') <= REACH_SOCKET_SUN_PATH_MAX) {
+    return inState;
+  }
+  const hash12 = createHash('sha256').update(resolved).digest('hex').slice(0, 12);
+  const uid = process.getuid?.() ?? 0;
+  const sub = `aio-r-${uid}-${hash12}`;
+  const sysTmpCandidate = join(tmpdir(), sub);
+  const dir =
+    Buffer.byteLength(join(sysTmpCandidate, 's.sock'), 'utf8') <= REACH_SOCKET_SUN_PATH_MAX
+      ? sysTmpCandidate
+      : join('/tmp', sub);
+  const sock = join(dir, 's.sock');
+  if (Buffer.byteLength(sock, 'utf8') > REACH_SOCKET_SUN_PATH_MAX) {
+    throw new Error(`reach socket path exceeds ${REACH_SOCKET_SUN_PATH_MAX} bytes: ${sock}`);
+  }
+  return sock;
+}
+
+/** Reach-socket-only handshake request `session.challenge` (not part of `ClientFrame`). */
+export const SessionChallengeRequest = Type.Object({});
+export type SessionChallengeRequest = Static<typeof SessionChallengeRequest>;
+
+/** Reach-socket-only handshake response `session.challenge`. */
+export const SessionChallengeResult = Type.Object({
+  nonce: Type.String({ pattern: '^aioc_[0-9a-f]{32}$' }),
+  ttlMs: Type.Integer({ minimum: 1 }),
+});
+export type SessionChallengeResult = Static<typeof SessionChallengeResult>;
+
+/** Reach-socket-only handshake request `session.prove` (not part of `ClientFrame`). */
+export const SessionProveRequest = Type.Object({
+  nonce: Type.String({ pattern: '^aioc_[0-9a-f]{32}$' }),
+  pid: Type.Integer({ minimum: 1 }),
+});
+export type SessionProveRequest = Static<typeof SessionProveRequest>;
+
+/**
+ * POSIX `/bin/sh` child command used by `proveByChild`: keeps `<nonce>` visible in argv without
+ * exec-ing `sleep` directly, and exits immediately without leaving an orphan `sleep` on `SIGTERM`/`SIGINT`.
+ */
+export const PROVE_CHILD_SCRIPT = 'trap "kill \\$p 2>/dev/null; exit 0" TERM INT; sleep 15 & p=$!; wait $p';
+
+/**
+ * Prove caller process ancestry on POSIX via a short-lived child process carrying the single-use
+ * challenge nonce in its command line. Always terminates the child in `finally` so it never leaks
+ * `sleep` or delays Node exit.
+ */
+export async function proveByChild<T = CallerWhoamiAnswer>(
+  request: (op: string, body?: unknown) => Promise<unknown>,
+  opts?: { spawnTimeoutMs?: number; exitTimeoutMs?: number },
+): Promise<T> {
+  if (process.platform === 'win32') {
+    throw new Error('process proof is only supported on POSIX platforms');
+  }
+  const challenge = (await request('session.challenge', {})) as Partial<SessionChallengeResult> | undefined;
+  const nonce = challenge?.nonce;
+  if (typeof nonce !== 'string' || !REACH_CHALLENGE_NONCE_PATTERN.test(nonce)) {
+    throw new Error('invalid session.challenge response');
+  }
+
+  const child = spawn('/bin/sh', ['-c', PROVE_CHILD_SCRIPT, '_', nonce], { stdio: 'ignore' });
+  const spawnTimeoutMs = opts?.spawnTimeoutMs ?? 5_000;
+  const exitTimeoutMs = opts?.exitTimeoutMs ?? 500;
+  let exited = false;
+  child.once('exit', () => {
+    exited = true;
+  });
+  child.once('error', () => {
+    exited = true;
+  });
+
+  try {
+    await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.off('spawn', onSpawn);
+        child.off('error', onError);
+        child.off('exit', onExitBeforeSpawn);
+        if (err) rejectSpawn(err);
+        else resolveSpawn();
+      };
+      const onSpawn = () => done();
+      const onError = (err: Error) => done(err);
+      const onExitBeforeSpawn = (code: number | null, signal: NodeJS.Signals | null) =>
+        done(new Error(`proof child exited before spawn (code=${code}, signal=${signal})`));
+      const timer = setTimeout(() => done(new Error(`proof child did not spawn within ${spawnTimeoutMs} ms`)), spawnTimeoutMs);
+      timer.unref();
+      child.once('spawn', onSpawn);
+      child.once('error', onError);
+      child.once('exit', onExitBeforeSpawn);
+    });
+
+    if (child.pid === undefined) {
+      throw new Error('proof child spawned without a pid');
+    }
+    const res = await request('session.prove', { nonce, pid: child.pid });
+    return res as T;
+  } finally {
+    if (child.pid !== undefined && !exited && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      await new Promise<void>((resolveExit) => {
+        if (exited || child.exitCode !== null || child.signalCode !== null) {
+          child.unref();
+          return resolveExit();
+        }
+        let killTimer: NodeJS.Timeout | undefined;
+        let giveUpTimer: NodeJS.Timeout | undefined;
+        const finish = () => {
+          clearTimeout(termTimer);
+          clearTimeout(killTimer);
+          clearTimeout(giveUpTimer);
+          child.off('exit', onExit);
+          child.unref();
+          resolveExit();
+        };
+        const onExit = () => finish();
+        child.once('exit', onExit);
+        const termTimer = setTimeout(() => {
+          if (exited || child.exitCode !== null || child.signalCode !== null) return finish();
+          try {
+            child.kill('SIGKILL');
+          } catch {}
+          killTimer = setTimeout(finish, exitTimeoutMs);
+          killTimer.unref();
+        }, exitTimeoutMs);
+        termTimer.unref();
+        giveUpTimer = setTimeout(finish, exitTimeoutMs * 2 + 50);
+        giveUpTimer.unref();
+      });
+    } else {
+      child.unref();
+    }
+  }
 }

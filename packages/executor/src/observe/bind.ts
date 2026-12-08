@@ -48,6 +48,7 @@ export interface BindProc {
 export interface LaunchedPane {
   id: string;
   pid?: number;
+  startSec?: number;
 }
 
 export interface BindCandidate {
@@ -123,7 +124,7 @@ export class Binder {
       hidden.add(p.owner);
       out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io started it in a pane' });
     }
-    for (const l of mine) excl.add(l.id);
+    for (const l of mine) if (l.id) excl.add(l.id);
     for (const p of procs) {
       if (hidden.has(p.owner) || p.explicitId === undefined || !excl.has(key(p.kind, p.explicitId))) continue;
       // A person resuming it by hand (the id came by argv, no agents-io ancestor): it is theirs now.

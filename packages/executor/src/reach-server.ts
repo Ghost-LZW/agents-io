@@ -1,18 +1,50 @@
+import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import {
+  check,
   checkPrivateDir,
   EXEC_RPC_LIMITS,
   parseSessionTokenHostId,
   PROTOCOL_VERSION,
+  REACH_CHALLENGE_TTL_MS,
+  SessionProveRequest,
+  type ExecRpcAs,
   type ExecRpcError,
   type ExecSessionToken,
 } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
 import type { Dialer } from './link.js';
+import type { ProofResult } from './reach-proof.js';
 
 const MAX_RAW_LINE_BYTES = EXEC_RPC_LIMITS.maxRequestBytes + 4096;
+const DEFAULT_CHALLENGE_LIMIT_PER_MIN = 20;
+const CHALLENGE_WINDOW_MS = 60_000;
+
+export interface ReachServerWitnessHost {
+  /** True when the host's `welcome.features` advertised `agent.rpc.as`. */
+  supportsWitness(): boolean;
+  /** Flush `{ t: 'observed' }` synchronously on the host link ahead of a witnessed RPC. */
+  flushObservedIfNeeded(minRev?: number): void;
+}
+
+export interface ReachServerOptions {
+  /** Process-proof evaluator (wraps `proveCallerProcess`). */
+  prove?: (pid: number, nonce: string) => Promise<ProofResult>;
+  /** Returns true while the proved anchor (`pid:<pid>:<startSec>`) remains live in the last scan. */
+  isAnchorLive?: (anchor: string) => boolean;
+  /** Whether terminal agent observation is enabled on this executor. */
+  observeEnabled?: boolean | (() => boolean);
+  /** Per-host witness capabilities and observed-list flush hooks, keyed by `hostId`. */
+  hosts?: ReadonlyMap<string, ReachServerWitnessHost>;
+  /** Clock for challenge expiry and rate limiting (defaults to `Date.now`). */
+  now?: () => number;
+  /** Challenge rate limit per minute across this reach server (defaults to 20). */
+  challengeLimitPerMin?: number;
+  /** Challenge TTL in ms (defaults to `REACH_CHALLENGE_TTL_MS`). */
+  challengeTtlMs?: number;
+}
 
 interface ClientState {
   socket: Socket;
@@ -64,11 +96,14 @@ export class ReachServer {
   private server: Server | undefined;
   private readonly clients = new Set<ClientState>();
   private inFlight = 0;
+  private proveInFlight = false;
+  private readonly challengeTimestamps: number[] = [];
 
   constructor(
     readonly path: string,
     private readonly dialers: ReadonlyMap<string, Dialer>,
     private readonly log: ExecLog = () => undefined,
+    private readonly options: ReachServerOptions = {},
   ) {}
 
   async start(): Promise<void> {
@@ -127,12 +162,87 @@ export class ReachServer {
     } catch {}
   }
 
+  private nowMs(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  private isObserveEnabled(): boolean {
+    const opt = this.options.observeEnabled;
+    if (typeof opt === 'function') return opt();
+    if (typeof opt === 'boolean') return opt;
+    return this.options.prove !== undefined;
+  }
+
+  private resolveWitnessHost():
+    | { ok: true; hostId: string; dialer: Dialer; host: ReachServerWitnessHost }
+    | { ok: false; error: ExecRpcError } {
+    if (!this.isObserveEnabled() || !this.options.prove) {
+      return {
+        ok: false,
+        error: {
+          code: 'unsupported',
+          message: 'terminal agent observation is disabled on this executor',
+          retryable: false,
+        },
+      };
+    }
+    if (this.dialers.size > 1) {
+      return {
+        ok: false,
+        error: {
+          code: 'ambiguous_host',
+          message: 'executor is joined to more than one host; process proof cannot select a host',
+          retryable: false,
+        },
+      };
+    }
+    const first = this.dialers.entries().next();
+    if (first.done) {
+      return {
+        ok: false,
+        error: {
+          code: 'unsupported',
+          message: 'no host is configured on this executor',
+          retryable: false,
+        },
+      };
+    }
+    const [targetHostId, dialer] = first.value;
+    if (dialer.status !== 'live') {
+      return {
+        ok: false,
+        error: {
+          code: 'host_unreachable',
+          message: 'host link is disconnected',
+          retryable: true,
+        },
+      };
+    }
+    const host = this.options.hosts?.get(targetHostId);
+    if (!host?.supportsWitness()) {
+      return {
+        ok: false,
+        error: {
+          code: 'unsupported',
+          message: 'the host does not support witnessed agent RPC (agent.rpc.as)',
+          retryable: false,
+        },
+      };
+    }
+    return { ok: true, hostId: targetHostId, dialer, host };
+  }
+
   private onConnection(socket: Socket): void {
     const state: ClientState = { socket, controllers: new Set() };
     this.clients.add(state);
 
-    let sessionToken: ExecSessionToken | undefined;
-    let hostId: string | undefined;
+    let auth:
+      | { mode: 'token'; token: ExecSessionToken; hostId: string }
+      | { mode: 'witness'; hostId: string; as: ExecRpcAs; anchor: string; scanRev: number }
+      | undefined;
+    let pendingChallenge: { nonce: string; expiresAt: number } | undefined;
+    let attemptedHello = false;
+    let attemptedChallenge = false;
     let helloRejected = false;
     let buffer: Buffer = Buffer.alloc(0);
     let closed = false;
@@ -208,56 +318,240 @@ export class ReachServer {
         return;
       }
 
-      if (!sessionToken || !hostId) {
-        if (type !== 'session.hello') {
-          write(
-            resultFrame(id, {
-              ok: false,
-              error: { code: 'unauthorized', message: 'session.hello required first', retryable: false },
-            }),
-          );
+      if (!auth) {
+        if (type === 'session.challenge') {
+          if (attemptedHello) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'forbidden', message: 'cannot mix session.hello with process proof', retryable: false },
+              }),
+            );
+            return;
+          }
+          attemptedChallenge = true;
+          const target = this.resolveWitnessHost();
+          if (!target.ok) {
+            write(resultFrame(id, target));
+            return;
+          }
+          const now = this.nowMs();
+          const cutoff = now - CHALLENGE_WINDOW_MS;
+          while (this.challengeTimestamps.length > 0 && this.challengeTimestamps[0]! <= cutoff) {
+            this.challengeTimestamps.shift();
+          }
+          const limit = this.options.challengeLimitPerMin ?? DEFAULT_CHALLENGE_LIMIT_PER_MIN;
+          if (this.challengeTimestamps.length >= limit) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: {
+                  code: 'rate_limited',
+                  message: 'too many process-proof challenges; try again shortly',
+                  retryable: true,
+                },
+              }),
+            );
+            return;
+          }
+          const ttlMs = this.options.challengeTtlMs ?? REACH_CHALLENGE_TTL_MS;
+          const nonce = `aioc_${randomBytes(16).toString('hex')}`;
+          this.challengeTimestamps.push(now);
+          pendingChallenge = { nonce, expiresAt: now + ttlMs };
+          write(resultFrame(id, { ok: true, value: { nonce, ttlMs } }));
           return;
         }
-        const rawTok = typeof f.token === 'string' ? f.token : '';
-        const parsedHost = parseSessionTokenHostId(rawTok);
-        const dialer = parsedHost ? this.dialers.get(parsedHost) : undefined;
-        if (!parsedHost || !dialer) {
-          helloRejected = true;
-          write(
-            resultFrame(id, {
-              ok: false,
-              error: { code: 'unauthorized', message: 'invalid or unknown host session token', retryable: false },
-            }),
-          );
-          return;
-        }
-        const ac = new AbortController();
-        state.controllers.add(ac);
-        const ans = await dialer.callRpc(rawTok, 'caller.whoami', {}, EXEC_RPC_LIMITS.defaultDeadlineMs, ac.signal);
-        state.controllers.delete(ac);
-        if (closed) return;
-        if (!ans.ok) {
-          if (!ans.error.retryable) helloRejected = true;
+
+        if (type === 'session.prove') {
+          if (attemptedHello) {
+            pendingChallenge = undefined;
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'forbidden', message: 'cannot mix session.hello with process proof', retryable: false },
+              }),
+            );
+            return;
+          }
+          attemptedChallenge = true;
+          const challenge = pendingChallenge;
+          pendingChallenge = undefined;
+          const req = { nonce: f.nonce, pid: f.pid };
+          if (!check(SessionProveRequest, req)) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'unproven', message: 'session.prove requires valid nonce and pid', retryable: false },
+              }),
+            );
+            return;
+          }
+          const now = this.nowMs();
+          if (!challenge || challenge.nonce !== req.nonce || now > challenge.expiresAt) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: {
+                  code: 'unproven',
+                  message: !challenge
+                    ? 'no active challenge on this connection'
+                    : challenge.nonce !== req.nonce
+                      ? 'challenge nonce does not match this connection'
+                      : 'challenge nonce expired',
+                  retryable: false,
+                },
+              }),
+            );
+            return;
+          }
+          if (this.proveInFlight) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'rate_limited', message: 'another process proof is already in flight', retryable: true },
+              }),
+            );
+            return;
+          }
+          const target = this.resolveWitnessHost();
+          if (!target.ok) {
+            write(resultFrame(id, target));
+            return;
+          }
+          this.proveInFlight = true;
+          let proof: ProofResult;
+          try {
+            proof = await this.options.prove!(req.pid, req.nonce);
+          } catch (err) {
+            this.log('error', `reach proof error: ${err instanceof Error ? err.message : String(err)}`);
+            if (!closed) {
+              write(
+                resultFrame(id, {
+                  ok: false,
+                  error: { code: 'unproven', message: 'process proof failed', retryable: false },
+                }),
+              );
+            }
+            return;
+          } finally {
+            this.proveInFlight = false;
+          }
+          if (closed) return;
+          if (!proof.ok) {
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: proof.code, message: proof.message, retryable: proof.retryable },
+              }),
+            );
+            return;
+          }
+
+          const as: ExecRpcAs = { ref: proof.ref, nativeId: proof.nativeId };
+          target.host.flushObservedIfNeeded(proof.scanRev);
+          const ac = new AbortController();
+          state.controllers.add(ac);
+          const ans = await target.dialer.callRpc({ as }, 'caller.whoami', {}, EXEC_RPC_LIMITS.defaultDeadlineMs, ac.signal);
+          state.controllers.delete(ac);
+          if (closed) return;
+          if (!ans.ok) {
+            write(resultFrame(id, ans));
+            return;
+          }
+          auth = { mode: 'witness', hostId: target.hostId, as, anchor: proof.anchor, scanRev: proof.scanRev };
           write(resultFrame(id, ans));
           return;
         }
-        sessionToken = rawTok;
-        hostId = parsedHost;
-        write(resultFrame(id, ans));
-        return;
-      }
 
-      if (type === 'session.hello' || type === 'host.hello' || type.startsWith('host.') || type === 'module.connect') {
+        if (type === 'session.hello') {
+          if (pendingChallenge || attemptedChallenge) {
+            pendingChallenge = undefined;
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'forbidden', message: 'cannot mix session.hello with process proof', retryable: false },
+              }),
+            );
+            return;
+          }
+          attemptedHello = true;
+          const rawTok = typeof f.token === 'string' ? f.token : '';
+          const parsedHost = parseSessionTokenHostId(rawTok);
+          const dialer = parsedHost ? this.dialers.get(parsedHost) : undefined;
+          if (!parsedHost || !dialer) {
+            helloRejected = true;
+            write(
+              resultFrame(id, {
+                ok: false,
+                error: { code: 'unauthorized', message: 'invalid or unknown host session token', retryable: false },
+              }),
+            );
+            return;
+          }
+          const ac = new AbortController();
+          state.controllers.add(ac);
+          const ans = await dialer.callRpc({ token: rawTok }, 'caller.whoami', {}, EXEC_RPC_LIMITS.defaultDeadlineMs, ac.signal);
+          state.controllers.delete(ac);
+          if (closed) return;
+          if (!ans.ok) {
+            if (!ans.error.retryable) helloRejected = true;
+            write(resultFrame(id, ans));
+            return;
+          }
+          auth = { mode: 'token', token: rawTok, hostId: parsedHost };
+          write(resultFrame(id, ans));
+          return;
+        }
+
         write(
           resultFrame(id, {
             ok: false,
-            error: { code: 'forbidden', message: `operation ${type} is forbidden for session tokens`, retryable: false },
+            error: { code: 'unauthorized', message: 'session.hello or session.prove required first', retryable: false },
           }),
         );
         return;
       }
 
-      const dialer = this.dialers.get(hostId);
+      if (type === 'session.prove') {
+        write(
+          resultFrame(id, {
+            ok: false,
+            error: { code: 'unproven', message: 'connection is already authenticated', retryable: false },
+          }),
+        );
+        return;
+      }
+
+      if (
+        type === 'session.challenge' ||
+        type === 'session.hello' ||
+        type === 'host.hello' ||
+        type.startsWith('host.') ||
+        type === 'module.connect'
+      ) {
+        write(
+          resultFrame(id, {
+            ok: false,
+            error: {
+              code: 'forbidden',
+              message: `operation ${type} is forbidden for ${auth.mode === 'token' ? 'session tokens' : 'witnessed sessions'}`,
+              retryable: false,
+            },
+          }),
+        );
+        return;
+      }
+
+      if (auth.mode === 'witness' && this.options.isAnchorLive && !this.options.isAnchorLive(auth.anchor)) {
+        failAndClose(id, {
+          code: 'unauthorized',
+          message: 'the terminal agent ended',
+          retryable: false,
+        });
+        return;
+      }
+
+      const dialer = this.dialers.get(auth.hostId);
       if (!dialer) {
         write(
           resultFrame(id, {
@@ -266,6 +560,20 @@ export class ReachServer {
           }),
         );
         return;
+      }
+
+      let witnessHost: ReachServerWitnessHost | undefined;
+      if (auth.mode === 'witness') {
+        witnessHost = this.options.hosts?.get(auth.hostId);
+        if (!witnessHost?.supportsWitness()) {
+          write(
+            resultFrame(id, {
+              ok: false,
+              error: { code: 'unsupported', message: 'the host does not support witnessed agent RPC (agent.rpc.as)', retryable: false },
+            }),
+          );
+          return;
+        }
       }
 
       if (this.inFlight >= EXEC_RPC_LIMITS.maxInFlightPerLink) {
@@ -307,8 +615,10 @@ export class ReachServer {
       const ac = new AbortController();
       state.controllers.add(ac);
       this.inFlight += 1;
+      if (auth.mode === 'witness') witnessHost?.flushObservedIfNeeded(auth.scanRev);
+      const rpcAuth = auth.mode === 'token' ? { token: auth.token } : { as: auth.as };
       void dialer
-        .callRpc(sessionToken, type, body, deadlineMs, ac.signal)
+        .callRpc(rpcAuth, type, body, deadlineMs, ac.signal)
         .then((ans) => {
           if (!closed) write(resultFrame(id, ans));
         })

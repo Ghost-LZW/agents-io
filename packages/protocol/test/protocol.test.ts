@@ -1039,4 +1039,54 @@ describe('waiting requests risk classification and additive schemas', () => {
     expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.test', id: 'r4', sample })).toEqual([]);
     expect(check(ClientFrame, { v: PROTOCOL_VERSION, type: 'rules.remove', id: 'r5', ruleId: 'bad id' })).toBe(false);
   });
+
+  it('Part 1 process-proof ExecRpc.as, agent.rpc.as feature, challenge/prove frames, and pure reachSocketPathFor validate cleanly #RF-18', async () => {
+    const {
+      EXEC_HOST_FEATURES,
+      ExecRpc,
+      SessionChallengeResult,
+      SessionProveRequest,
+      hasValidExecRpcAuth,
+      parseExecRpc,
+      reachSocketPathFor,
+    } = await import('../src/index.js');
+
+    expect(EXEC_HOST_FEATURES.agentRpcAs).toBe('agent.rpc.as');
+    expect(errors(ExecRpc, { t: 'rpc', id: '1', as: { ref: 'obs_1', nativeId: 'nat_1' }, op: 'caller.whoami', body: {} })).toEqual([]);
+    expect(hasValidExecRpcAuth({ token: 'aios_h_aaaaaaaaaaaaaaaa_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' })).toBe(true);
+    expect(hasValidExecRpcAuth({ as: { ref: 'obs_1', nativeId: 'nat_1' } })).toBe(true);
+    expect(hasValidExecRpcAuth({})).toBe(false);
+    expect(
+      hasValidExecRpcAuth({
+        token: 'aios_h_aaaaaaaaaaaaaaaa_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        as: { ref: 'obs_1', nativeId: 'nat_1' },
+      }),
+    ).toBe(false);
+
+    expect(parseExecRpc({ t: 'rpc', id: '1', as: { ref: 'obs_1', nativeId: 'nat_1' }, op: 'caller.whoami', body: {} }).ok).toBe(true);
+    expect(parseExecRpc({ t: 'rpc', id: '1', op: 'caller.whoami', body: {} }).ok).toBe(false);
+    expect(
+      parseExecRpc({
+        t: 'rpc',
+        id: '1',
+        token: 'aios_h_aaaaaaaaaaaaaaaa_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        as: { ref: 'obs_1', nativeId: 'nat_1' },
+        op: 'caller.whoami',
+        body: {},
+      }).ok,
+    ).toBe(false);
+
+    expect(errors(SessionChallengeResult, { nonce: `aioc_${'a'.repeat(32)}`, ttlMs: 10_000 })).toEqual([]);
+    expect(errors(SessionProveRequest, { nonce: `aioc_${'b'.repeat(32)}`, pid: 42 })).toEqual([]);
+    expect(check(SessionProveRequest, { nonce: 'bad', pid: 42 })).toBe(false);
+    expect(check(SessionProveRequest, { nonce: `aioc_${'b'.repeat(32)}`, pid: 0 })).toBe(false);
+
+    const shortPath = reachSocketPathFor('/tmp/aio-short');
+    expect(shortPath.endsWith('/reach.sock')).toBe(true);
+    expect(Buffer.byteLength(shortPath, 'utf8')).toBeLessThanOrEqual(99);
+
+    const longPath = reachSocketPathFor(`/tmp/${'segment/'.repeat(20)}state`);
+    expect(Buffer.byteLength(longPath, 'utf8')).toBeLessThanOrEqual(99);
+    expect(longPath).toBe(reachSocketPathFor(`/tmp/${'segment/'.repeat(20)}state`));
+  });
 });
