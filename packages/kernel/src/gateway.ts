@@ -131,6 +131,8 @@ import {
   type HarnessDeclarations,
   type HarnessFactoryInit,
   type HarnessKernel,
+  type HarnessRequestFingerprint,
+  type HarnessTurnView,
   type HarnessTakeover,
   type HarnessTakeoverArgs,
   type Origin,
@@ -1074,6 +1076,7 @@ export class Gateway {
       o.log ??
       new SqliteSessionLog({
         path: c.logPath,
+        log: (level, msg) => this.log(level, msg),
         ...(o.schemaVersion !== undefined ? { schemaVersion: o.schemaVersion } : {}),
         ...(o.minReaderVersion !== undefined ? { minReaderVersion: o.minReaderVersion } : {}),
       });
@@ -3109,37 +3112,71 @@ export class Gateway {
   private persistedCatalogModel(sessionKey: string, instanceName: string): string | undefined {
     const snap = this.hub.snapshot(sessionKey);
     if (snap.turn) {
-      const evs = this.hub.log.read(sessionKey, 0);
-      let turnStartIdx = -1;
-      for (let i = evs.length - 1; i >= 0; i--) {
-        const b = evs[i]!.body;
-        if (b.t === 'turn.started' && b.turnId === snap.turn.turnId) {
-          turnStartIdx = i;
-          break;
-        }
-      }
-      if (turnStartIdx >= 0) {
+      const turnStart = this.hub.log.laneContext?.(sessionKey)?.turnStart;
+      if (turnStart && turnStart.turnId === snap.turn.turnId && this.hub.log.readBefore) {
+        const tail = this.hub.log.read(sessionKey, Math.max(0, turnStart.seq - 1));
         let changedAfter = false;
-        for (let i = turnStartIdx + 1; i < evs.length; i++) {
-          if (evs[i]!.body.t === 'config.changed') {
+        for (const e of tail) {
+          if (e.seq > turnStart.seq && e.body.t === 'config.changed') {
             changedAfter = true;
             break;
           }
         }
         if (changedAfter) {
-          for (let i = turnStartIdx - 1; i >= 0; i--) {
-            const b = evs[i]!.body;
-            if (b.t === 'config.changed') {
-              return b.modelSource === 'catalog' && typeof b.model === 'string' ? b.model : undefined;
+          let cursor = turnStart.seq;
+          let hasSessionStarted = false;
+          let fallbackModel: string | undefined;
+          while (cursor > 0) {
+            const page = this.hub.log.readBefore(sessionKey, cursor, 128);
+            if (!page.events.length) break;
+            for (let i = page.events.length - 1; i >= 0; i--) {
+              const b = page.events[i]!.body;
+              if (b.t === 'config.changed') {
+                return b.modelSource === 'catalog' && typeof b.model === 'string' ? b.model : undefined;
+              }
+              if (!hasSessionStarted && b.t === 'session.started' && b.instance === instanceName) {
+                hasSessionStarted = true;
+                fallbackModel = b.modelSource === 'catalog' && typeof b.modelName === 'string' ? b.modelName : undefined;
+              }
+            }
+            if (!page.more) break;
+            cursor = page.events[0]!.seq;
+          }
+          return hasSessionStarted ? fallbackModel : undefined;
+        }
+      } else {
+        const evs = this.hub.log.read(sessionKey, 0);
+        let turnStartIdx = -1;
+        for (let i = evs.length - 1; i >= 0; i--) {
+          const b = evs[i]!.body;
+          if (b.t === 'turn.started' && b.turnId === snap.turn.turnId) {
+            turnStartIdx = i;
+            break;
+          }
+        }
+        if (turnStartIdx >= 0) {
+          let changedAfter = false;
+          for (let i = turnStartIdx + 1; i < evs.length; i++) {
+            if (evs[i]!.body.t === 'config.changed') {
+              changedAfter = true;
+              break;
             }
           }
-          for (let i = turnStartIdx - 1; i >= 0; i--) {
-            const b = evs[i]!.body;
-            if (b.t === 'session.started' && b.instance === instanceName) {
-              return b.modelSource === 'catalog' && typeof b.modelName === 'string' ? b.modelName : undefined;
+          if (changedAfter) {
+            for (let i = turnStartIdx - 1; i >= 0; i--) {
+              const b = evs[i]!.body;
+              if (b.t === 'config.changed') {
+                return b.modelSource === 'catalog' && typeof b.model === 'string' ? b.model : undefined;
+              }
             }
+            for (let i = turnStartIdx - 1; i >= 0; i--) {
+              const b = evs[i]!.body;
+              if (b.t === 'session.started' && b.instance === instanceName) {
+                return b.modelSource === 'catalog' && typeof b.modelName === 'string' ? b.modelName : undefined;
+              }
+            }
+            return undefined;
           }
-          return undefined;
         }
       }
     }
@@ -3235,7 +3272,40 @@ export class Gateway {
         return gw.records.db;
       },
       events: (key, fromSeq) => gw.hub.log.read(key, fromSeq ?? 0),
+      head: (key) => gw.hub.log.head(key),
+      get turnView() {
+        const log = gw.hub?.log;
+        if (!log?.turnStatus || !log.hasNativeTurn || !log.lookupRequest || !log.openSessionRequests) return undefined;
+        return (key: string) => gw.makeHarnessTurnView(key);
+      },
       moduleOn: (id) => gw.modules.isOn(id),
+    };
+  }
+
+  private makeHarnessTurnView(sessionKey: string): HarnessTurnView {
+    const log = this.hub.log;
+    return {
+      opened: (turnId) => (log.turnStatus!(sessionKey, turnId)?.openedSeq ?? 0) > 0,
+      settled: (turnId) => log.turnStatus!(sessionKey, turnId)?.status ?? undefined,
+      nativeTurn: (nativeTurnId) => log.hasNativeTurn!(sessionKey, nativeTurnId),
+      activeTurn: () => this.hub.snapshot(sessionKey).turn?.turnId,
+      openTurn: () => {
+        const t = this.hub.snapshot(sessionKey).turn;
+        return t ? { turnId: t.turnId, inputIds: [...t.inputIds] } : undefined;
+      },
+      resolvedRequest: (requestId, turnId) => {
+        const rec = log.lookupRequest!({ sessionKey, turnKey: turnId ?? '', requestId });
+        if (!rec || rec.resolvedSeq === null) return undefined;
+        const decision =
+          rec.decision?.kind === 'allow_session' && rec.allowSessionAs === 'allow_once'
+            ? ({ kind: 'allow_once' } as const)
+            : rec.decision;
+        return {
+          decision,
+          ...(rec.fingerprintJson !== null ? { fingerprint: JSON.parse(rec.fingerprintJson) as HarnessRequestFingerprint } : {}),
+        };
+      },
+      openRequests: () => log.openSessionRequests!(sessionKey),
     };
   }
 
@@ -6080,7 +6150,8 @@ ${a.summary}` }],
    * not restored into a live lane's queue are settled explicitly so no ghost IDs remain (RS-6).
    */
   private settleObservedLeftoverInputs(): void {
-    for (const key of this.hub.log.sessions()) {
+    const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
+    for (const key of keys) {
       if (key.startsWith('run:') || !this.isObservedSession(key)) continue;
       const snap = this.hub.snapshot(key);
       const inLane = new Set(this.lanes.get(key)?.queued() ?? []);
@@ -6104,7 +6175,7 @@ ${a.summary}` }],
    * to its observe agent automatically.
    */
   private healObservedAgents(): void {
-    for (const key of this.hub.log.sessions()) {
+    for (const key of this.index.observedKeys()) {
       if (key.startsWith('run:')) continue;
       const row = this.index.get(key);
       if (!row?.observe || row.observe.origin === 'pane') continue;
@@ -6123,7 +6194,8 @@ ${a.summary}` }],
    * whose configured agent was removed (`agent_unavailable`, FC-1).
    */
   private async adoptRunningTurns(): Promise<void> {
-    for (const key of this.hub.log.sessions()) {
+    const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
+    for (const key of keys) {
       if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
       // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
       // observe adapter once modules start; leftover queued inputs are settled after `modules.start()`.
@@ -6232,7 +6304,7 @@ ${a.summary}` }],
    * Only sessions created in a tab on a machine's executor that ran there (a native id), not archived.
    */
   private reopenPaneSessions(): void {
-    for (const key of this.hub.log.sessions()) {
+    for (const key of this.index.paneKeys()) {
       if (key.startsWith('run:')) continue;
       const place = this.placeRecord(key);
       if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) continue;
@@ -6247,7 +6319,9 @@ ${a.summary}` }],
   }
 
   private wasTurnCutOnRestart(sessionKey: string, turnId: string): boolean {
-    const evs = this.hub.log.read(sessionKey, 0);
+    const evs = this.hub.log.readBefore
+      ? this.hub.log.readBefore(sessionKey, this.hub.log.head(sessionKey) + 1, 32).events
+      : this.hub.log.read(sessionKey, 0);
     for (let i = evs.length - 1; i >= 0; i--) {
       const b = evs[i]!.body;
       if (b.t === 'turn.completed' && b.turnId === turnId) {

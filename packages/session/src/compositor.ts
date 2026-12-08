@@ -746,8 +746,16 @@ export class Compositor {
     if (!routes.length) return;
     const anchors = new Map<string, string>();
     const pending = new Set(snapshot.pendingRequests.map((req) => req.requestId));
-    for (const e of this.o.hub.log.read(this.o.sessionKey, 0)) {
-      if (e.body.t === 'render.anchor' && e.body.turnId === turn.turnId) anchors.set(routeKey(e.body.route), e.body.providerMessageId);
+    const turnStart = this.o.hub.log.laneContext?.(this.o.sessionKey)?.turnStart;
+    const fromSeq = turnStart && turnStart.turnId === turn.turnId ? Math.max(0, turnStart.seq - 1) : 0;
+    const slice = this.o.hub.log.read(this.o.sessionKey, fromSeq);
+    const pendingQuestions: BodyOf<'request.opened'>[] = [];
+    for (const e of slice) {
+      if (e.body.t === 'render.anchor' && e.body.turnId === turn.turnId) {
+        anchors.set(routeKey(e.body.route), e.body.providerMessageId);
+      } else if (e.turnId === turn.turnId && e.body.t === 'request.opened' && e.body.kind === 'question' && pending.has(e.body.requestId)) {
+        pendingQuestions.push(e.body);
+      }
     }
     for (const route of routes) {
       const base = `${this.o.sessionKey}:${turn.turnId}:${routeKey(route)}`;
@@ -757,9 +765,8 @@ export class Compositor {
       this.track(turn.turnId, route, Date.now(), messageId ?? null, turn.checked === true);
       const r = this.routes.get(this.key(turn.turnId, route));
       if (!r) continue;
-      for (const e of this.o.hub.log.read(this.o.sessionKey, 0)) {
-        if (e.turnId !== turn.turnId || e.body.t !== 'request.opened' || e.body.kind !== 'question' || !pending.has(e.body.requestId)) continue;
-        this.sendQuestion(r, e.body);
+      for (const req of pendingQuestions) {
+        this.sendQuestion(r, req);
       }
     }
   }

@@ -19,6 +19,7 @@ import {
   type ExecResume,
   type ExecRpc,
   type HarnessEvent,
+  type HarnessTurnView,
   type KernelAgentRpcResult,
   type KernelDatabase,
   type SessionEvent,
@@ -148,6 +149,10 @@ export interface ExecutorHostOptions {
   log?: HostLog;
   /** A session's durable log events after `fromSeq` (the kernel's read). */
   events?: (sessionKey: string, fromSeq: number) => SessionEvent[];
+  /** Optional O(1) durable head seq lookup for a session (`HarnessKernel.head`). */
+  head?: (sessionKey: string) => number;
+  /** Optional O(1) indexed turn/request view (`HarnessKernel.turnView`). */
+  turnView?: (sessionKey: string) => HarnessTurnView;
 }
 
 /** An error the host's harness kind throws, with a code the session layer reports. */
@@ -181,6 +186,8 @@ export class ExecutorHost {
       hosts.set(db, h);
     }
     if (o.events && !h.events) h.events = o.events;
+    if (o.head && !h.head) h.head = o.head;
+    if (o.turnView && !h.turnView) h.turnView = o.turnView;
     if (o.log && h.log === noLog) h.log = o.log;
     return h;
   }
@@ -205,6 +212,8 @@ export class ExecutorHost {
   ackDelayMs = 50;
 
   private events: ExecutorHostOptions['events'];
+  private head: ExecutorHostOptions['head'];
+  private turnView: ExecutorHostOptions['turnView'];
   private readonly links = new Map<string, LinkHandle>();
   private readonly routes = new Map<string, Route>();
   /** Recent automatic follow/adopt refusals per `<machineId>/<nativeId>`, surfaced so refusals are never silent. */
@@ -262,6 +271,8 @@ export class ExecutorHost {
   ) {
     if (o.log) this.log = o.log;
     this.events = o.events;
+    this.head = o.head;
+    this.turnView = o.turnView;
     ensureTables(db);
     this.hostId = this.hostIdentity();
     this.hostEpoch = this.raiseEpoch();
@@ -436,13 +447,22 @@ export class ExecutorHost {
    * running it, so the proxy adopts it (`turn.adopted`, queued before anything the executor
    * replays) instead of letting the lane settle it `host_restarted`. Once per binding and turn.
    */
+  /** Indexed O(1) turn view when wired by `HarnessKernel.turnView`. */
+  turnViewFor(sessionKey: string): HarnessTurnView | undefined {
+    return this.turnView?.(sessionKey);
+  }
+
   adoptOpenTurn(r: Route): void {
-    if (!this.events) return;
+    if (!this.turnView && !this.events) return;
     let open: { turnId: string; inputIds: string[] } | undefined;
-    for (const e of this.events(r.sessionKey, 0)) {
-      const b = e.body;
-      if (b.t === 'turn.started' || b.t === 'turn.adopted') open = { turnId: b.turnId, inputIds: [...b.inputIds] };
-      else if (b.t === 'turn.completed' && open?.turnId === b.turnId) open = undefined;
+    if (this.turnView) {
+      open = this.turnView(r.sessionKey).openTurn();
+    } else {
+      for (const e of this.events!(r.sessionKey, 0)) {
+        const b = e.body;
+        if (b.t === 'turn.started' || b.t === 'turn.adopted') open = { turnId: b.turnId, inputIds: [...b.inputIds] };
+        else if (b.t === 'turn.completed' && open?.turnId === b.turnId) open = undefined;
+      }
     }
     if (!open || this.adopted.has(`${r.bid}:${open.turnId}`)) return;
     const row = this.db
@@ -728,12 +748,18 @@ export class ExecutorHost {
    * executor provably never got (`queued`, or `sent` and not listed at SYNC).
    */
   private abandon(row: OutboxRow): boolean {
-    if (row.op !== 'startTurn' || !row.turn_id || !this.events) return false;
+    if (row.op !== 'startTurn' || !row.turn_id || (!this.turnView && !this.events)) return false;
     const r = this.routes.get(row.bid) ?? this.route(row.bid);
     if (!r) return false;
-    let turns = this.logTurns.get(r.sessionKey);
-    if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events, r.sessionKey)));
-    if (turns.refresh().settled(row.turn_id) === undefined) return false;
+    let settled: string | undefined;
+    if (this.turnView) {
+      settled = this.turnView(r.sessionKey).settled(row.turn_id);
+    } else {
+      let turns = this.logTurns.get(r.sessionKey);
+      if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events!, r.sessionKey)));
+      settled = turns.refresh().settled(row.turn_id);
+    }
+    if (settled === undefined) return false;
     this.setState(row.bid, row.n, 'abandoned');
     return true;
   }
@@ -976,10 +1002,16 @@ export class ExecutorHost {
    * resolves as withdrawn (`decision: null, by: 'runtime_cancelled', reason`), never as answered (HX-11).
    */
   private withdrawOpenRequests(r: Route, held: ReadonlySet<string>, reason: string): void {
-    if (!this.events || this.observeRow(r.sessionKey)) return;
-    let turns = this.logTurns.get(r.sessionKey);
-    if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events, r.sessionKey)));
-    for (const req of turns.refresh().openRequests()) {
+    if ((!this.turnView && !this.events) || this.observeRow(r.sessionKey)) return;
+    let openReqs: Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }>;
+    if (this.turnView) {
+      openReqs = this.turnView(r.sessionKey).openRequests();
+    } else {
+      let turns = this.logTurns.get(r.sessionKey);
+      if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events!, r.sessionKey)));
+      openReqs = turns.refresh().openRequests();
+    }
+    for (const req of openReqs) {
       if (held.has(req.requestId)) continue;
       this.own(r, {
         ts: Date.now(),
@@ -1447,7 +1479,8 @@ export class ExecutorHost {
     r.jid = jid;
     r.appliedX = appliedX;
     // A new journal: rows written under the old one never count again.
-    if (this.events) r.logSeq = Math.max(r.logSeq, ...this.events(r.sessionKey, r.logSeq).map((e) => e.seq));
+    if (this.head) r.logSeq = Math.max(r.logSeq, this.head(r.sessionKey));
+    else if (this.events) r.logSeq = Math.max(r.logSeq, ...this.events(r.sessionKey, r.logSeq).map((e) => e.seq));
     this.writeCursor(r);
   }
 

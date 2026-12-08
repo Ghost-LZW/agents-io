@@ -1,9 +1,10 @@
 import type { TObject } from '@sinclair/typebox';
 import type { AdminContribution } from './admin-module.js';
-import type { SessionEvent } from './events.js';
+import type { BodyOf, SessionEvent } from './events.js';
 import type { HarnessAdapter, HarnessFactoryInit } from './harness.js';
 import type { KernelDatabase } from './module.js';
 import type { LaunchMaterialSupport } from './launch-material.js';
+import type { Decision } from './requests.js';
 
 /*
  * A harness kind as a module (core-slimming G3): its config shape, defaults and construction,
@@ -77,6 +78,35 @@ export interface HarnessModuleInit<L = unknown> extends HarnessFactoryInit {
   kernel?: HarnessKernel;
 }
 
+/** Content fingerprint of a `request.opened` body used to confirm a re-offer is the same request (RQ-1, RS-7). */
+export interface HarnessRequestFingerprint {
+  kind: BodyOf<'request.opened'>['kind'];
+  title: string;
+  inputPreview?: string;
+  questionsJson?: string;
+  allowedDecisionsJson: string;
+  allowAlways: boolean;
+  itemId?: string;
+}
+
+/** Indexed O(1) view of a session's turns and requests exposed by `HarnessKernel.turnView`. */
+export interface HarnessTurnView {
+  /** The log holds this turn's `turn.started` or `turn.adopted`. */
+  opened(turnId: string): boolean;
+  /** The status of this turn's `turn.completed` in the log, if it has one. */
+  settled(turnId: string): string | undefined;
+  /** A non-`o:` host turn in the log carries this `nativeTurnId`. */
+  nativeTurn(nativeTurnId: string): boolean;
+  /** The currently active unsettled turn id in the log, if any. */
+  activeTurn(): string | undefined;
+  /** The currently open turn (`turnId` and `inputIds`) in the log, if any. */
+  openTurn(): { turnId: string; inputIds: string[] } | undefined;
+  /** The logged resolution of `(turnId, requestId)`, if `request.resolved` already exists for that turn. */
+  resolvedRequest(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: HarnessRequestFingerprint } | undefined;
+  /** Requests currently open in the log (not resolved and whose turn is not settled). */
+  openRequests(): Array<{ requestId: string; turnId?: string; audience?: SessionEvent['audience']; seq?: number }>;
+}
+
 /**
  * The host's records a harness kind that declares `HarnessModule.needsKernel` reaches (a harness on
  * another machine, docs/design/host-executor §12.2): the session log's database, so what the adapter
@@ -93,6 +123,10 @@ export interface HarnessKernel {
   readonly db: KernelDatabase;
   /** A session's durable log events with `seq > fromSeq` (default 0), oldest first. */
   events(sessionKey: string, fromSeq?: number): SessionEvent[];
+  /** Last durable seq of `sessionKey` (0 when empty). Optional O(1) fast path over `events()`. */
+  head?(sessionKey: string): number;
+  /** Optional O(1) indexed turn/request view for `sessionKey`, avoiding full-session `events(key, 0)` scans. */
+  turnView?(sessionKey: string): HarnessTurnView;
   /**
    * Whether the feature module `id` is on in this daemon's config (set up, whether or not it has
    * started or is stopping): a kind whose instances need a companion module (`remote` needs

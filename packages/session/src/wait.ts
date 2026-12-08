@@ -93,6 +93,7 @@ export class WaitRegistry {
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS wait_notices_wait_event ON wait_notices (wait_id, event_id) WHERE wait_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS wait_notices_free_event ON wait_notices (principal, event_id) WHERE wait_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_wait_notices_free_at ON wait_notices(at) WHERE wait_id IS NULL;
     `);
     const p = (sql: string) => this.db.prepare(sql);
     const cols = 'seq, at, wait_id, source, event_id, event, child, final, block, read_at';

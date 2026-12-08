@@ -58,6 +58,8 @@ export interface TurnView {
   nativeTurn?(nativeTurnId: string): boolean;
   /** The currently active unsettled turn in the log, if any (used to align omitted `turnId` on request events). */
   activeTurn?(): string | undefined;
+  /** The currently open turn (`turnId` and `inputIds`) in the log, if any. */
+  openTurn?(): { turnId: string; inputIds: string[] } | undefined;
   /** The logged resolution of `(turnId, requestId)`, if `request.resolved` already exists for that turn in the log (RQ-1). */
   resolvedRequest?(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: RequestFingerprint } | undefined;
   /** Requests opened in the log with no `request.resolved` yet (and whose turn is not settled). */
@@ -431,6 +433,7 @@ export class LogTurns implements TurnView {
   private readonly resolvedReqs = new Map<string, { decision: Decision | null; fingerprint?: RequestFingerprint }>();
   private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience']; allowSessionAs?: 'allow_once'; fingerprint: RequestFingerprint; seq: number }>();
   private currentTurn: string | undefined;
+  private currentTurnInputIds: string[] | undefined;
 
   constructor(
     private readonly read: (sessionKey: string, fromSeq: number) => SessionEvent[],
@@ -445,10 +448,14 @@ export class LogTurns implements TurnView {
       if (b.t === 'turn.started' || b.t === 'turn.adopted') {
         this.open.add(b.turnId);
         this.currentTurn = b.turnId;
+        this.currentTurnInputIds = [...b.inputIds];
         if (b.nativeTurnId !== undefined && !b.turnId.startsWith('o:')) this.natives.add(b.nativeTurnId);
       } else if (b.t === 'turn.completed') {
         this.done.set(b.turnId, b.status);
-        if (this.currentTurn === b.turnId) this.currentTurn = undefined;
+        if (this.currentTurn === b.turnId) {
+          this.currentTurn = undefined;
+          this.currentTurnInputIds = undefined;
+        }
         for (const [k, r] of [...this.openReqs]) if (r.turnId === b.turnId) this.openReqs.delete(k);
       } else if (b.t === 'request.opened') {
         const turnId = e.turnId ?? this.currentTurn;
@@ -495,6 +502,10 @@ export class LogTurns implements TurnView {
     return this.currentTurn;
   }
 
+  openTurn(): { turnId: string; inputIds: string[] } | undefined {
+    return this.currentTurn !== undefined ? { turnId: this.currentTurn, inputIds: [...(this.currentTurnInputIds ?? [])] } : undefined;
+  }
+
   nativeTurn(nativeTurnId: string): boolean {
     return this.natives.has(nativeTurnId);
   }
@@ -511,4 +522,9 @@ export class LogTurns implements TurnView {
       seq,
     }));
   }
+}
+
+/** Refresh a `TurnView` if it is a stateful `LogTurns` scanner; live indexed views are already current. */
+export function refreshTurnView(view: TurnView): TurnView {
+  return view instanceof LogTurns ? view.refresh() : view;
 }

@@ -37,7 +37,21 @@ import {
   type TurnProvenance,
 } from '@agents-io/protocol';
 import type { Hub } from './hub.js';
-import type { EventDraft, SessionSnapshot, SessionState, Visibility } from './log.js';
+import {
+  buildResumeHint,
+  CONTEXT_DEFAULTS,
+  fingerprintOf,
+  observeContentHash,
+  PARTICIPANTS_MAX,
+  type EventDraft,
+  type Participant,
+  type RequestFingerprint,
+  type SessionLog,
+  type SessionSnapshot,
+  type SessionState,
+  type Visibility,
+} from './log.js';
+export { buildResumeHint, CONTEXT_DEFAULTS, PARTICIPANTS_MAX, type Participant } from './log.js';
 import { withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
 import { GROUPISH } from './watch.js';
 import { LoopGuard, loopGuardMessage, turnCause, type LoopGuardOptions, type LoopGuardStats, type TurnCause } from './loop-guard.js';
@@ -224,19 +238,6 @@ export type LookupExpiredRequest = (query: {
 /** Stable turn key for `request_wait_state` and `feed_deliveries`: `turnId` or `idle:<openedAt>`. */
 export function requestTurnKey(turnId: string | undefined, openedAt: number): string {
   return turnId !== undefined ? turnId : `idle:${openedAt}`;
-}
-
-/** Concrete resume instruction returned when an expired request is parked or answered late. */
-export function buildResumeHint(sessionKey: string, title?: string, unparkable = false): string {
-  if (sessionKey.startsWith('run:')) {
-    return 'This task run timed out waiting for a response and cannot be resumed in place. Start a new run to try again.';
-  }
-  if (unparkable) {
-    return 'Request expired and the session was closed. Send a new message to continue.';
-  }
-  return title
-    ? `Request "${title}" expired unanswered and the turn was parked. Send a message in this conversation to resume.`
-    : 'Request expired unanswered and the turn was parked. Send a message in this conversation to resume.';
 }
 
 /**
@@ -488,29 +489,6 @@ interface Queued {
   at?: number;
 }
 
-/** Bounds of the context handed to one turn. */
-export const CONTEXT_DEFAULTS = { maxItems: 50, maxChars: 20_000 } as const;
-
-/** How many distinct senders a session remembers for `Lane.participants` (most recent kept). */
-export const PARTICIPANTS_MAX = 50;
-
-/**
- * Someone who wrote in this session's conversations (a dispatched or context input from a
- * channel message): what the output tools offer as people to @ (`get_channel_context`, `mention`).
- */
-export interface Participant {
-  /** Channel id (`origin.adapter`). */
-  channel: string;
-  /** The sender's id on the channel (`channelContext.senderId`): what an adapter turns into a platform mention. */
-  userId: string;
-  name?: string;
-  /** Principal id the gateway stamped, when it recognised the sender. */
-  principal?: string;
-  isBot?: boolean;
-  /** Conversation the message was in (`channelContext.conversationId`). */
-  conversationId?: string;
-}
-
 /** A context-only input recorded but not yet handed to a turn. */
 interface PendingContext {
   /** Latest revision. */
@@ -638,29 +616,6 @@ interface PendingRequest {
   agentDeadlineAt?: number;
   /** Findings carried when an appointed agent passed this request up to a person. */
   passUp?: RequestPassUp;
-}
-
-/** Content fingerprint of a `request.opened` body used to confirm a re-offer is the very same request (RQ-1, RS-7). */
-interface RequestFingerprint {
-  kind: BodyOf<'request.opened'>['kind'];
-  title: string;
-  inputPreview?: string;
-  questionsJson?: string;
-  allowedDecisionsJson: string;
-  allowAlways: boolean;
-  itemId?: string;
-}
-
-function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): RequestFingerprint {
-  return {
-    kind: b.kind,
-    title: b.title,
-    ...(b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
-    ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
-    allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
-    allowAlways: b.allowAlways === true,
-    ...(itemId !== undefined ? { itemId } : {}),
-  };
 }
 
 function sameRequestFingerprint(a: RequestFingerprint, b: RequestFingerprint): boolean {
@@ -839,6 +794,10 @@ export class Lane {
   private restored = false;
   /** The queue `restoreQueued` took back was told about already (an `executor_away` notice after the last turn began): the away period goes on. */
   private awayToldBefore = false;
+  /** True when the lane hydrated from v4 fast-start indexes instead of full-log `rebuildContext`. */
+  private readonly fastHydrated: boolean;
+  /** True when the durable log already contains at least one non-observe_only admission (survives live rollback). */
+  private hasDispatchedFromLog = false;
 
   constructor(private readonly o: LaneOptions) {
     this.sessionKey = o.sessionKey;
@@ -846,23 +805,117 @@ export class Lane {
     this.policy = withDefaults(o.policy);
     this.newId = o.newId ?? ((p) => `${p}_${randomUUID()}`);
     this.guard = o.loopGuard === false ? undefined : new LoopGuard(o.loopGuard ?? {});
+    this.ctxLimits = {
+      maxItems: Math.max(0, o.context?.maxItems ?? CONTEXT_DEFAULTS.maxItems),
+      maxChars: Math.max(1, o.context?.maxChars ?? CONTEXT_DEFAULTS.maxChars),
+    };
     // A log written by an earlier host: continue its generations, and remember a turn it left open
     // so the harness can adopt it (turn.adopted) or the next turn settles it as ambiguous.
     const snap = o.hub.snapshot(o.sessionKey);
     this.generation = snap.generation;
     this.lastRun = snap.turn?.run;
+    const log = o.hub.log;
+    this.fastHydrated = Boolean(
+      log.laneContext &&
+        log.readBySeqs &&
+        log.turnRequests &&
+        log.hasInput &&
+        log.inputMeta &&
+        log.observedInputs &&
+        log.lookupRequest &&
+        this.ctxLimits.maxItems === CONTEXT_DEFAULTS.maxItems,
+    );
+    if (this.fastHydrated) {
+      if (snap.seq > 0) this.hydrateFast(snap);
+      else this.observeDecl = null;
+    }
     // An observed (hand-opened) terminal session's turn is owned by that terminal, never settled
     // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
     // when the transcript says so (or `process_exited` if the terminal exited).
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
     this.dangling = observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ? { ...snap.turn } : undefined);
-    this.ctxLimits = {
-      maxItems: Math.max(0, o.context?.maxItems ?? CONTEXT_DEFAULTS.maxItems),
-      maxChars: Math.max(1, o.context?.maxChars ?? CONTEXT_DEFAULTS.maxChars),
-    };
     // Context recorded but not handed over before the previous host stopped is still handed to the next turn;
     // the ids it admitted stay known.
-    if (snap.seq > 0) this.rebuildContext(o.hub.log.read(o.sessionKey, 0));
+    if (!this.fastHydrated && snap.seq > 0) this.rebuildContext(log.read(o.sessionKey, 0));
+  }
+
+  private hydrateFast(snap: SessionSnapshot): void {
+    const log = this.o.hub.log;
+    const ctx = log.laneContext!(this.sessionKey);
+    this.hasDispatchedFromLog = ctx.hasDispatched;
+    this.ctxDropped = ctx.ctxDropped;
+    this.ctxSeen = { ...ctx.ctxSeen };
+    this.awayToldBefore = ctx.awayToldBefore;
+    this.observeDecl = this.o.observable ? ctx.observeDecl : null;
+    for (const p of ctx.people) {
+      this.people.set(`${p.channel}\u0000${p.userId}`, p);
+    }
+    if (ctx.pendingCtx.length > 0) {
+      const evs = log.readBySeqs!(this.sessionKey, ctx.pendingCtx.map((p) => p.seq));
+      const bySeq = new Map(evs.map((e) => [e.seq, e]));
+      for (const p of ctx.pendingCtx) {
+        const e = bySeq.get(p.seq);
+        if (e?.body.t === 'input.admitted' && e.body.input) {
+          this.pendingCtx.set(p.inputId, { input: e.body.input, handId: p.handId, revised: p.revised });
+        }
+      }
+    }
+    const reqs = snap.turn
+      ? log.turnRequests!(this.sessionKey, snap.turn.turnId)
+      : log.turnRequests!(this.sessionKey, '', { resolvedAfterSeq: ctx.lastTurnStartSeq });
+    for (const r of reqs) {
+      if (r.resolvedSeq === null || r.fingerprintJson === null) continue;
+      const reqTurnId = r.turnKey === '' ? undefined : r.turnKey;
+      const k = turnReqKey(reqTurnId, r.requestId);
+      this.replayableResolved.set(k, {
+        turnId: reqTurnId,
+        decision: r.decision,
+        ...(r.reason !== null ? { reason: r.reason } : {}),
+        ...(r.allowSessionAs ? { allowSessionAs: r.allowSessionAs } : {}),
+        ...(r.secret ? { secret: true } : {}),
+        fingerprint: JSON.parse(r.fingerprintJson) as RequestFingerprint,
+        fromLog: true,
+      });
+      if (r.state === 'expired_parked' || r.state === 'expired_unparkable') {
+        this.expiredByRequest.set(r.requestId, {
+          turnId: reqTurnId,
+          resumeHint: r.resumeHint ?? buildResumeHint(this.sessionKey, r.title ?? undefined, r.state === 'expired_unparkable'),
+          ...(r.resolvedTs !== null ? { expiredAt: r.resolvedTs } : {}),
+        });
+      }
+    }
+  }
+
+  private isKnownInput(inputId: string): boolean {
+    return this.known.has(inputId) || (this.fastHydrated && this.o.hub.log.hasInput?.(this.sessionKey, inputId)?.hasDispatched === true);
+  }
+
+  private hasObservedInput(inputId: string): boolean {
+    return this.observedInputs.has(inputId) || (this.fastHydrated && this.o.hub.log.hasInput?.(this.sessionKey, inputId)?.hasObserve === true);
+  }
+
+  private isResolvedInTurn(turnId: string | undefined, requestId: string): boolean {
+    const k = turnReqKey(turnId, requestId);
+    if (this.resolvedByTurn.has(k)) return true;
+    if (!this.fastHydrated) return false;
+    const rec = this.o.hub.log.lookupRequest?.({ sessionKey: this.sessionKey, turnKey: turnId ?? '', requestId });
+    if (rec && rec.resolvedSeq !== null) {
+      this.resolvedByTurn.add(k);
+      return true;
+    }
+    return false;
+  }
+
+  private unsettledInputs(turnId: string, inputIds: string[]): string[] {
+    const log = this.o.hub.log;
+    if (this.fastHydrated && log.turnStatus && log.inputMeta) {
+      const info = log.turnStatus(this.sessionKey, turnId);
+      if (info) {
+        const tail = log.read(this.sessionKey, Math.max(0, info.openedSeq - 1));
+        return unsettledInputsOfFast(tail, log, this.sessionKey, turnId, inputIds);
+      }
+    }
+    return unsettledInputsOf(log.read(this.sessionKey, 0), turnId, inputIds);
   }
 
   // ---- public API ---------------------------------------------------------
@@ -883,7 +936,14 @@ export class Lane {
       // The same message again (a redelivery, also after a restart): not a revision. A message this
       // session first got from the conversation's history is the same message, whatever its rendering.
       const prior = this.observedInputs.get(input.inputId);
-      if (prior && (sameContent(prior, input) || prior.channelContext.history !== undefined)) return { ok: true, disposition: 'duplicate' } as const;
+      if (prior) {
+        if (sameContent(prior, input) || prior.channelContext.history !== undefined) return { ok: true, disposition: 'duplicate' } as const;
+      } else if (this.fastHydrated) {
+        const meta = this.o.hub.log.hasInput?.(this.sessionKey, input.inputId);
+        if (meta?.hasObserve && (meta.observeIsHistory || meta.observeContentHash === observeContentHash(input))) {
+          return { ok: true, disposition: 'duplicate' } as const;
+        }
+      }
       this.recordContext(input, hooks?.decided);
       this.indexCause(input);
       return { ok: true, disposition: 'observe_only' } as const;
@@ -896,7 +956,7 @@ export class Lane {
    * The same input id again is ignored.
    */
   heldNotice(input: InputRecord): void {
-    if (this.closed || this.observedInputs.has(input.inputId)) return;
+    if (this.closed || this.hasObservedInput(input.inputId)) return;
     this.recordContext(input);
   }
 
@@ -933,7 +993,7 @@ export class Lane {
       if (this.closed || (scope === 'chat' && this.dispatched())) return [];
       const out: string[] = [];
       for (const r of records) {
-        if (this.known.has(r.inputId) || this.observedInputs.has(r.inputId)) continue;
+        if (this.isKnownInput(r.inputId) || this.hasObservedInput(r.inputId)) continue;
         this.recordContext({ ...r, channelContext: { ...r.channelContext, history: scope } });
         out.push(r.inputId);
       }
@@ -943,7 +1003,7 @@ export class Lane {
 
   /** Whether this session ever admitted an input to start or join a turn (across restarts: from its log). */
   dispatched(): boolean {
-    return this.known.size > 0;
+    return this.hasDispatchedFromLog || this.known.size > 0;
   }
 
   /**
@@ -1045,7 +1105,32 @@ export class Lane {
 
   /** Latest revision of every observe-only input, in first-seen order. */
   observed(): InputRecord[] {
-    return [...this.observedInputs.values()];
+    if (!this.fastHydrated) return [...this.observedInputs.values()];
+    const log = this.o.hub.log;
+    const entries = log.observedInputs!(this.sessionKey);
+    const missingSeqs: number[] = [];
+    for (const e of entries) {
+      if (!this.observedInputs.has(e.inputId)) missingSeqs.push(e.observeLastSeq);
+    }
+    const fetchedBySeq = new Map<number, InputRecord>();
+    if (missingSeqs.length > 0) {
+      for (const ev of log.readBySeqs!(this.sessionKey, missingSeqs)) {
+        if (ev.body.t === 'input.admitted' && ev.body.input) fetchedBySeq.set(ev.seq, ev.body.input);
+      }
+    }
+    const out: InputRecord[] = [];
+    const seen = new Set<string>();
+    for (const e of entries) {
+      const rec = this.observedInputs.get(e.inputId) ?? fetchedBySeq.get(e.observeLastSeq);
+      if (rec) {
+        out.push(rec);
+        seen.add(e.inputId);
+      }
+    }
+    for (const [id, rec] of this.observedInputs) {
+      if (!seen.has(id)) out.push(rec);
+    }
+    return out;
   }
 
   /** Id of the adapter the session is (or was last) bound to; `harness` before the first open. */
@@ -1536,7 +1621,7 @@ export class Lane {
     return this.serial(async () => {
       if (this.closed) return { ok: false, reason: 'closed' };
       if (!isNativeCommand(input)) return { ok: false, reason: 'not_a_command' };
-      if (this.known.has(input.inputId)) return { ok: true, disposition: 'duplicate' };
+      if (this.isKnownInput(input.inputId)) return { ok: true, disposition: 'duplicate' };
       if (this.turn || this.queue.length || this.requests.size || this.live || this.dangling) return { ok: false, reason: 'busy' };
       this.known.add(input.inputId);
       await this.enqueue(input);
@@ -1815,7 +1900,7 @@ export class Lane {
 
   /** `decided` (`CommandHooks`): with its admission, or its rejection when a policy hook threw. */
   private async input(input: InputRecord, mode: InputMode, expectedTurnId?: string, decided?: CommandHooks['decided']): Promise<CommandResult> {
-    if (this.known.has(input.inputId)) return { ok: true, disposition: 'duplicate' };
+    if (this.isKnownInput(input.inputId)) return { ok: true, disposition: 'duplicate' };
     this.known.add(input.inputId);
     this.notePerson(input);
     // An observed terminal agent (docs/design/observe-only §5.5): typed input only where it takes any, and only from an owner.
@@ -2138,7 +2223,7 @@ export class Lane {
     }
     // A revision of one an earlier turn already saw is handed again, under a fresh id
     // (harnesses key their messages by input id).
-    const revised = this.handedCtx.has(id);
+    const revised = this.handedCtx.has(id) || (this.fastHydrated && this.o.hub.log.hasInput?.(this.sessionKey, id)?.wasHanded === true);
     const entry: PendingContext = { input, handId: revised ? `${id}@${seq}` : id, revised };
     const at = input.channelContext.history !== undefined ? this.sentBefore(input) : -1;
     if (at < 0) this.pendingCtx.set(id, entry);
@@ -2458,7 +2543,7 @@ export class Lane {
       turnId: d.turnId,
       body: { t: 'turn.completed', turnId: d.turnId, status: 'ambiguous', error: { code: 'host_restarted', retryable: false, message: 'turn was running when the previous host stopped' } },
     });
-    const left = unsettledInputsOf(this.o.hub.log.read(this.sessionKey, 0), d.turnId, d.inputIds);
+    const left = this.unsettledInputs(d.turnId, d.inputIds);
     if (left.length) this.emit({ body: { t: 'input.rejected', inputIds: left, reason: HOST_RESTARTED } });
   }
 
@@ -2813,19 +2898,38 @@ export class Lane {
       ]);
       const ids = snap.queued.filter((id) => !held.has(id));
       if (!ids.length) return [];
-      const want = new Set(ids);
       const first = new Map<string, { input?: InputRecord; at: number; seq: number; admissions: number }>();
       let told = false;
-      for (const e of this.o.hub.log.read(this.sessionKey, 0)) {
-        const b = e.body;
-        if (b.t === 'notice' && b.code === 'executor_away') told = true;
-        else if (b.t === 'turn.started' || b.t === 'turn.adopted') told = false;
-        if (b.t !== 'input.admitted' || !want.has(b.inputId) || (b.disposition !== 'queued' && b.disposition !== 'new_turn')) continue;
-        const f = first.get(b.inputId);
-        if (!f) first.set(b.inputId, { ...(b.input ? { input: b.input } : {}), at: e.ts, seq: e.seq, admissions: 1 });
-        else {
-          f.admissions++;
-          if (!f.input && b.input) f.input = b.input;
+      const log = this.o.hub.log;
+      if (this.fastHydrated && log.inputMeta && log.readBySeqs && log.laneContext) {
+        const metaMap = log.inputMeta(this.sessionKey, ids);
+        const recordSeqs: number[] = [];
+        for (const id of ids) {
+          const m = metaMap.get(id);
+          if (m && m.queueRecordSeq !== null) recordSeqs.push(m.queueRecordSeq);
+        }
+        const bySeq = new Map(log.readBySeqs(this.sessionKey, recordSeqs).map((e) => [e.seq, e]));
+        for (const id of ids) {
+          const m = metaMap.get(id);
+          if (!m || m.queueFirstSeq === null || m.queueAdmissions <= 0) continue;
+          const ev = m.queueRecordSeq !== null ? bySeq.get(m.queueRecordSeq) : undefined;
+          const input = ev?.body.t === 'input.admitted' ? ev.body.input : undefined;
+          first.set(id, { ...(input ? { input } : {}), at: m.queueFirstTs ?? 0, seq: m.queueFirstSeq, admissions: m.queueAdmissions });
+        }
+        told = log.laneContext(this.sessionKey).awayToldBefore;
+      } else {
+        const want = new Set(ids);
+        for (const e of log.read(this.sessionKey, 0)) {
+          const b = e.body;
+          if (b.t === 'notice' && b.code === 'executor_away') told = true;
+          else if (b.t === 'turn.started' || b.t === 'turn.adopted') told = false;
+          if (b.t !== 'input.admitted' || !want.has(b.inputId) || (b.disposition !== 'queued' && b.disposition !== 'new_turn')) continue;
+          const f = first.get(b.inputId);
+          if (!f) first.set(b.inputId, { ...(b.input ? { input: b.input } : {}), at: e.ts, seq: e.seq, admissions: 1 });
+          else {
+            f.admissions++;
+            if (!f.input && b.input) f.input = b.input;
+          }
         }
       }
       const restored: Queued[] = [];
@@ -3061,7 +3165,7 @@ export class Lane {
         if (p && e.turnId !== undefined && p.turnId !== undefined && e.turnId !== p.turnId) return; // stale turn cannot close a newer turn's reused requestId
         const reqTurnId = e.turnId ?? p?.turnId ?? this.turn?.turnId;
         const k = turnReqKey(reqTurnId, b.requestId);
-        if (!p && this.resolvedByTurn.has(k)) return; // we already answered it in this turn (first wins)
+        if (!p && this.isResolvedInTurn(reqTurnId, b.requestId)) return; // we already answered it in this turn (first wins)
         if (p) this.dropPending(b.requestId, p);
         // Secret question answers must never enter the durable log or external streams, even if resolved harness-side.
         const secret = p?.body.questions?.some((q) => q.secret) ? true : undefined;
@@ -3373,7 +3477,7 @@ export class Lane {
     if (t.adopted?.size) {
       const open = [...t.adopted].filter((id) => !t.consumed.has(id));
       const mine = new Set(t.inputs.map((i) => i.inputId)); // steered in by this process: settled above
-      if (open.length) rejected.push(...unsettledInputsOf(this.o.hub.log.read(this.sessionKey, 0), t.turnId, open).filter((id) => !mine.has(id)));
+      if (open.length) rejected.push(...this.unsettledInputs(t.turnId, open).filter((id) => !mine.has(id)));
     }
     if (rejected.length) {
       const reason = status === 'completed' || status === 'failed' ? 'not_consumed' : status;
@@ -4713,11 +4817,33 @@ export class Lane {
   private async resolveCommand(requestId: string, decision: Decision, origin: Origin, onBehalfOf?: string): Promise<CommandResult> {
     const p = this.requests.get(requestId);
     if (!p) {
-      const expired =
-        this.expiredByRequest.get(requestId) ??
-        (!this.nonExpiredResolvedIds.has(requestId)
-          ? this.o.lookupExpiredRequest?.({ sessionKey: this.sessionKey, requestId })
-          : undefined);
+      const memExpired = this.expiredByRequest.get(requestId);
+      if (memExpired) {
+        return { ok: false, reason: 'request_expired', message: memExpired.resumeHint };
+      }
+      if (!this.nonExpiredResolvedIds.has(requestId) && this.fastHydrated) {
+        const rec = this.o.hub.log.lookupRequest?.({ sessionKey: this.sessionKey, requestId });
+        if (rec) {
+          if (rec.state === 'expired_parked' || rec.state === 'expired_unparkable') {
+            return {
+              ok: false,
+              reason: 'request_expired',
+              message: rec.resumeHint ?? buildResumeHint(this.sessionKey, rec.title ?? undefined, rec.state === 'expired_unparkable'),
+            };
+          }
+          if (rec.state === 'resolved') {
+            return { ok: false, reason: 'already_resolved' };
+          }
+          if (this.resolvedIds.has(requestId)) {
+            return { ok: false, reason: 'already_resolved' };
+          }
+          const priorResolved = this.o.hub.log.lookupRequest?.({ sessionKey: this.sessionKey, requestId, resolvedOnly: true });
+          return { ok: false, reason: priorResolved ? 'already_resolved' : 'unknown_request' };
+        }
+      }
+      const expired = !this.nonExpiredResolvedIds.has(requestId)
+        ? this.o.lookupExpiredRequest?.({ sessionKey: this.sessionKey, requestId })
+        : undefined;
       if (expired) {
         return { ok: false, reason: 'request_expired', message: expired.resumeHint };
       }
@@ -4891,6 +5017,46 @@ function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: str
   for (const e of events) {
     const b = e.body;
     if (b.t === 'input.consumed' || b.t === 'input.rejected' || b.t === 'input.cancelled') for (const id of b.inputIds) ids.delete(id);
+  }
+  return [...ids];
+}
+
+/** Fast-start equivalent of `unsettledInputsOf`: scans only `seq >= turnStartSeq` and resolves `observe_only` vs `dispatched` membership via `session_inputs`. */
+function unsettledInputsOfFast(
+  tailEvents: SessionEvent[],
+  log: SessionLog,
+  sessionKey: string,
+  turnId: string,
+  inputIds: string[],
+): string[] {
+  const ids = new Set(inputIds.filter((id) => !id.startsWith('ctxo_')));
+  for (const e of tailEvents) {
+    const b = e.body;
+    if (b.t === 'input.admitted' && b.disposition === 'steer' && e.turnId === turnId) {
+      ids.add(b.inputId);
+    }
+  }
+  if (ids.size > 0) {
+    const candidates = new Set<string>();
+    for (const id of ids) {
+      candidates.add(id);
+      const base = id.replace(/@\d+$/, '');
+      if (base !== id) candidates.add(base);
+    }
+    const meta = log.inputMeta!(sessionKey, [...candidates]);
+    for (const id of [...ids]) {
+      const m = meta.get(id);
+      if (m?.hasDispatched) continue;
+      const base = id.replace(/@\d+$/, '');
+      const mb = meta.get(base);
+      if (m?.hasObserve || (!mb?.hasDispatched && mb?.hasObserve)) ids.delete(id);
+    }
+  }
+  for (const e of tailEvents) {
+    const b = e.body;
+    if (b.t === 'input.consumed' || b.t === 'input.rejected' || b.t === 'input.cancelled') {
+      for (const id of b.inputIds) ids.delete(id);
+    }
   }
   return [...ids];
 }

@@ -120,7 +120,15 @@ export class DaemonRecords implements OutboxStore, OpStore {
         DROP TABLE daemon_causes_v1;
       `);
     }
-    this.db.exec('CREATE TABLE IF NOT EXISTS daemon_causes (input_id TEXT NOT NULL, session_key TEXT NOT NULL, chain TEXT, hop INTEGER, at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (input_id, session_key)) WITHOUT ROWID;');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_causes (input_id TEXT NOT NULL, session_key TEXT NOT NULL, chain TEXT, hop INTEGER, at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (input_id, session_key)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_daemon_inputs_at ON daemon_inputs(at);
+      CREATE INDEX IF NOT EXISTS idx_daemon_outbox_live_at ON daemon_outbox(at) WHERE at > 0;
+      CREATE INDEX IF NOT EXISTS idx_daemon_outbound_prune ON daemon_outbound(at) WHERE backend IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_daemon_outbound_backend ON daemon_outbound(operation_id) WHERE backend IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_daemon_outbound_parts_at ON daemon_outbound_parts(at);
+      CREATE INDEX IF NOT EXISTS idx_daemon_causes_at ON daemon_causes(at);
+    `);
     const p = (sql: string) => this.db.prepare(sql);
     this.q = {
       // First copy wins: a redelivered message keeps the record of its first arrival.

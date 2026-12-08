@@ -338,6 +338,13 @@ export class Runs {
    * before settling the turn `ambiguous`. Called at start, before anything opens them.
    */
   settleAllDangling(): void {
+    if (this.d.hub.log.activeSessions) {
+      for (const { sessionKey: key, snapshot: snap } of this.d.hub.log.activeSessions('run:')) {
+        if (!snap.turn && snap.pendingRequests.length === 0) continue;
+        this.settleDangling(key, key.slice(4));
+      }
+      return;
+    }
     for (const key of this.d.hub.log.sessions()) {
       if (!key.startsWith('run:')) continue;
       const snap = this.d.hub.snapshot(key);

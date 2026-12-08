@@ -21,21 +21,21 @@ function sha256File(path: string): string {
 }
 
 describe('SQLite schema compatibility gate, monotonic metadata, and online backup', () => {
-  it('fresh DB initializes aio_schema_meta (3, 1), user_version = 3, and busy_timeout = 5000 #TS-7', () => {
-    expect(SCHEMA_VERSION).toBe(3);
+  it('fresh DB initializes aio_schema_meta (4, 1), user_version = 4, and busy_timeout = 5000 #TS-7', () => {
+    expect(SCHEMA_VERSION).toBe(4);
     expect(MIN_READER_VERSION).toBe(1);
 
     const dbPath = join(root, 'fresh.sqlite');
-    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v3' });
+    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v4' });
     try {
       const meta = log.getSchemaMeta();
-      expect(meta.schemaVersion).toBe(3);
+      expect(meta.schemaVersion).toBe(4);
       expect(meta.minReaderVersion).toBe(1);
-      expect(meta.writtenBy).toBe('test-v3');
+      expect(meta.writtenBy).toBe('test-v4');
       expect(meta.updatedAt).toBeGreaterThan(0);
 
       const uv = log.db.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(uv.user_version).toBe(3);
+      expect(uv.user_version).toBe(4);
 
       const bt = log.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
       expect(bt.timeout ?? bt.busy_timeout).toBe(5000);
@@ -84,9 +84,9 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
     v1.append('s1', draft({ t: 'headline', text: 'before-upgrade' }));
     v1.close();
 
-    // Upgrade to default v3 binary (SCHEMA_VERSION = 3, MIN_READER_VERSION = 1) and add additive tables + rows.
-    const v3 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:3.0.0' });
-    expect(v3.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1, writtenBy: 'slot-b:3.0.0' });
+    // Upgrade to default v4 binary (SCHEMA_VERSION = 4, MIN_READER_VERSION = 1) and add additive tables + rows.
+    const v3 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:4.0.0' });
+    expect(v3.getSchemaMeta()).toMatchObject({ schemaVersion: 4, minReaderVersion: 1, writtenBy: 'slot-b:4.0.0' });
     v3.db.exec(`
       CREATE TABLE IF NOT EXISTS request_wait_state (
         session_key TEXT NOT NULL,
@@ -141,18 +141,18 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
     v3.append('s1', draft({ t: 'headline', text: 'during-v3' }));
     v3.close();
 
-    // Roll back to v2 reader (v3 -> v2): must open cleanly, preserve data, and keep metadata monotonic at 3.
+    // Roll back to v2 reader (v4 -> v2): must open cleanly, preserve data, and keep metadata monotonic at 4.
     const v2Back = new SqliteSessionLog({ path: dbPath, schemaVersion: 2, minReaderVersion: 1, writtenBy: 'slot-a:2.0.0' });
     try {
       expect(v2Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['before-upgrade', 'during-v3']);
       v2Back.append('s1', draft({ t: 'headline', text: 'after-v2-rollback' }));
-      expect(v2Back.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1 });
-      expect((v2Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3);
+      expect(v2Back.getSchemaMeta()).toMatchObject({ schemaVersion: 4, minReaderVersion: 1 });
+      expect((v2Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4);
     } finally {
       v2Back.close();
     }
 
-    // Roll back further to v1 reader (v3 -> v1): must open cleanly and keep reading/writing.
+    // Roll back further to v1 reader (v4 -> v1): must open cleanly and keep reading/writing.
     const v1Back = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
     try {
       expect(v1Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual([
@@ -161,8 +161,8 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
         'after-v2-rollback',
       ]);
       v1Back.append('s1', draft({ t: 'headline', text: 'after-v1-rollback' }));
-      expect(v1Back.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1 });
-      expect((v1Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3);
+      expect(v1Back.getSchemaMeta()).toMatchObject({ schemaVersion: 4, minReaderVersion: 1 });
+      expect((v1Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4);
     } finally {
       v1Back.close();
     }
