@@ -227,6 +227,10 @@ import {
   type ModelProcessSettings,
   type ModelResolution,
   type ModelSourceResult,
+  CredentialProxy,
+  SecretStore,
+  resolveSecretsDir,
+  wrapSessionWithCredProxy,
 } from '@agents-io/protocol';
 import {
   Compositor,
@@ -1208,7 +1212,25 @@ export class Gateway {
       // The router's identity maps (the owners config; a host's map once one is pushed).
       identify: async (a) => router.identify(a),
       // The modules' resolvers first (the stranger approval: a guest's turn asks the owner, in their chat, decision 15).
-      resolve: async (req, ctx, extra) => modules.resolver(ctx, req, extra?.native) ?? base.resolve(req, ctx, extra),
+      resolve: async (req, ctx, extra) => {
+        const modRes = modules.resolver(ctx, req, extra?.native);
+        if (modRes !== undefined) {
+          if (req.requireHuman === true) {
+            const ownerIds = new Set(this.ownerPrincipals());
+            for (const i of ctx.inputs) {
+              if (i.origin.kind === 'human' && (i.origin.principal?.labels ?? []).includes(OWNER_LABEL) && i.origin.principal?.id) {
+                ownerIds.add(i.origin.principal.id);
+              }
+            }
+            const allowedHuman = modRes.kind === 'human' && modRes.principals.every((p) => ownerIds.has(p));
+            const allowedDeny = modRes.kind === 'auto' && modRes.decision.kind === 'deny';
+            if (allowedHuman || allowedDeny) return modRes;
+          } else {
+            return modRes;
+          }
+        }
+        return base.resolve(req, ctx, extra);
+      },
       // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
       control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
       watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
@@ -1251,7 +1273,18 @@ export class Gateway {
           }
         };
         const waited = this.waits.resolveStep(req, ctx, await chain());
-        const fed = this.feedDeliverer.resolveStep(req, ctx, waited, { hostDenied });
+        let fed = this.feedDeliverer.resolveStep(req, ctx, waited, { hostDenied });
+        if (req.requireHuman === true && fed.kind === 'human' && fed.principals.length === 0 && !hostDenied) {
+          const owners = this.ownerPrincipals();
+          if (owners.length > 0) {
+            fed = { ...fed, principals: owners };
+          } else {
+            return {
+              kind: 'auto',
+              decision: { kind: 'deny', message: 'Explicit owner approval required, but no owner principal is configured.' },
+            };
+          }
+        }
         if (!hostDenied && !hostForcedHuman) {
           const owners = this.ownerPrincipals();
           const ownersSet = new Set(owners);
@@ -3432,6 +3465,7 @@ export class Gateway {
         harness: (name) => this.otherInstance(name),
         kernel: this.harnessKernel(),
         ...(this.sessionFiles !== undefined ? { sessionFiles: this.sessionFiles } : {}),
+        dataDir: this.o.config.dataDir,
       });
       // Launch material (PL-12): only with the section, only for a kind whose module says how it takes it; an embedder's own adapter (`buildHarness` option) never.
       const support = this.harnessRegistry.get(inst.kind)?.launchMaterial;
@@ -3439,7 +3473,7 @@ export class Gateway {
     }
     const a = this.moduleAdapters.get(inst.name);
     if (!a) throw new Error(inst.unavailable ? `harness instance ${inst.name} is unavailable: ${inst.unavailable}` : `harness instance ${inst.name}: its module was not loaded`);
-    return new InstanceHarness(inst, a);
+    return new InstanceHarness(inst, a, undefined, undefined, undefined, undefined, this.o.config.dataDir);
   }
 
   /**
@@ -14194,7 +14228,7 @@ const OWNER_DM_FLAG = 'owner-dm-route';
  */
 export function withAgent(a: HarnessAdapter, agent: AgentConfig, cwd: string | undefined): HarnessAdapter {
   if (!(a instanceof InstanceHarness)) return a;
-  return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, a.env, agent.instructions ?? a.instructions, a.profilesInOpen, a.launch);
+  return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, a.env, agent.instructions ?? a.instructions, a.profilesInOpen, a.launch, a.dataDir);
 }
 
 /** What the outbox takes when a delivery starts (`OutboxOptions.atSend`), kept in its in-flight mark (JSON data). */
@@ -14221,7 +14255,7 @@ interface LaunchAdapters {
  * get the env through their open args; their cwd is the lane's.
  */
 export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Record<string, string> | undefined): HarnessAdapter {
-  if (a instanceof InstanceHarness) return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, env, a.instructions, a.profilesInOpen, a.launch);
+  if (a instanceof InstanceHarness) return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, env, a.instructions, a.profilesInOpen, a.launch, a.dataDir);
   return env ? new LaunchEnvHarness(a, env) : a;
 }
 
@@ -14232,7 +14266,7 @@ export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Reco
 function withExtraInstructions(a: HarnessAdapter, extra: string): HarnessAdapter {
   if (a instanceof InstanceHarness) {
     const combined = a.instructions ? `${a.instructions}\n\n${extra}` : extra;
-    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen, a.launch);
+    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen, a.launch, a.dataDir);
   }
   return new ExtraInstructionsHarness(a, extra);
 }
@@ -14577,6 +14611,8 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
     profilesInOpen?: boolean,
     /** Launch material (PL-12), applied innermost: after every instruction layer, on the arguments the kind's adapter gets. */
     readonly launch?: InProcessLaunch,
+    /** Data directory used to default `<dataDir>/secrets` for `credentials.storeDir`. */
+    readonly dataDir?: string,
   ) {
     super();
     this.id = instance.name;
@@ -14585,7 +14621,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
 
   /** The same instance with launch material (the gateway's, when its config has the section). */
   withLaunch(launch: InProcessLaunch): InstanceHarness {
-    return new InstanceHarness(this.instance, this.inner, this.env, this.instructions, this.profilesInOpen, launch);
+    return new InstanceHarness(this.instance, this.inner, this.env, this.instructions, this.profilesInOpen, launch, this.dataDir);
   }
 
   // Read through when asked: an adapter that learns them from its harness (`HarnessModule.probeAtStart`, a bridge) has them only after its first probe.
@@ -14604,7 +14640,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
   /** The same instance on the kind's adapter's own process (`HarnessAdapter.ownProcess`), present only when it has one. */
   get ownProcess(): ((o: { env: Record<string, string>; cwd?: string }) => InstanceHarness) | undefined {
     const inner = this.inner;
-    return typeof inner.ownProcess === 'function' ? (o) => new InstanceHarness(this.instance, inner.ownProcess!(o), undefined, this.instructions, this.profilesInOpen, this.launch) : undefined;
+    return typeof inner.ownProcess === 'function' ? (o) => new InstanceHarness(this.instance, inner.ownProcess!(o), undefined, this.instructions, this.profilesInOpen, this.launch, this.dataDir) : undefined;
   }
 
   /** The kind's takeover by its terminal UI (`HarnessAdapter.takeover`), present only when its adapter has one. */
@@ -14621,7 +14657,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
     return this.inner.nativeClient?.(nativeId);
   }
 
-  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+  async open(args: HarnessOpenArgs): Promise<HarnessSession> {
     const i = this.instance;
     const options = this.profilesInOpen ? { ...i.options, profiles: i.profiles } : i.options;
     // A module harness runs in the daemon's process: the instance's env reaches it through the open args.
@@ -14637,7 +14673,74 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
       ...(env ? { env } : {}),
       ...(instructions !== undefined ? { instructions } : {}),
     };
-    return this.launch ? this.openWithLaunch(opened, this.launch) : this.inner.open(opened);
+    if (!i.credentials) {
+      return this.launch ? this.openWithLaunch(opened, this.launch) : this.inner.open(opened);
+    }
+
+    const refused = sessionEnvRefused(i.name, this.inner.sessionEnv);
+    if (refused) {
+      throw Object.assign(new Error(`launch_unsupported: ${refused}; cannot enable credential proxy`), { code: 'launch_unsupported' });
+    }
+
+    let launchArgs = opened;
+    let launchEvents: readonly HarnessEvent[] | undefined;
+    if (this.launch) {
+      const prepared = await this.prepareWithLaunch(opened, this.launch);
+      launchArgs = prepared.args;
+      launchEvents = prepared.prepend;
+    }
+
+    const storeDir = resolveSecretsDir({
+      dir: i.credentials.storeDir,
+      fallbackDir: this.dataDir ? join(this.dataDir, 'secrets') : undefined,
+    });
+    const proxy = new CredentialProxy({
+      config: { ...i.credentials, storeDir },
+      store: new SecretStore(storeDir),
+    });
+    await proxy.start();
+
+    let ownAdapter: HarnessAdapter | undefined;
+    try {
+      const proxyEnv = proxy.env();
+      const proxyKeys = new Set(Object.keys(proxyEnv));
+      const filteredUnset = launchArgs.unsetEnv?.filter((k) => !proxyKeys.has(k));
+      let preparedArgs: HarnessOpenArgs = {
+        ...launchArgs,
+        env: { ...(launchArgs.env ?? {}), ...proxyEnv },
+      };
+      if (filteredUnset?.length) preparedArgs.unsetEnv = filteredUnset;
+      else delete preparedArgs.unsetEnv;
+
+      let targetAdapter: HarnessAdapter = this.inner;
+      if (this.inner.sessionEnv === 'own-process') {
+        if (typeof this.inner.ownProcess !== 'function') {
+          throw Object.assign(new Error(`harness instance ${i.name} declares sessionEnv: 'own-process' without ownProcess()`), {
+            code: 'launch_unsupported',
+          });
+        }
+        ownAdapter = this.inner.ownProcess({
+          env: preparedArgs.env ?? {},
+          ...(preparedArgs.cwd ? { cwd: preparedArgs.cwd } : {}),
+          ...(preparedArgs.unsetEnv?.length ? { unsetEnv: preparedArgs.unsetEnv } : {}),
+          ...(preparedArgs.launchArgs?.length ? { launchArgs: preparedArgs.launchArgs } : {}),
+        });
+        targetAdapter = ownAdapter;
+        const { env: _dropEnv, unsetEnv: _dropUnset, launchArgs: _dropLaunchArgs, ...strippedArgs } = preparedArgs;
+        preparedArgs = strippedArgs;
+      }
+
+      const rawSession = await targetAdapter.open(preparedArgs);
+      const session = launchEvents ? sessionWithEvents(rawSession, launchEvents) : rawSession;
+      return wrapSessionWithCredProxy(session, proxy, {
+        ...(ownAdapter ? { ownAdapter } : {}),
+        ...(args.run?.profile !== undefined ? { defaultProfile: args.run.profile } : {}),
+      });
+    } catch (err) {
+      await ownAdapter?.dispose?.().catch(() => undefined);
+      await proxy.close().catch(() => undefined);
+      throw err;
+    }
   }
 
   /**
@@ -14646,15 +14749,14 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
    * the session's stream (through the lane, like the harness's own events), with one notice per
    * reason when skipped; `onFail: "refuse"` throws `launch_material_failed` and opens nothing.
    */
-  private async openWithLaunch(args: HarnessOpenArgs, launch: InProcessLaunch): Promise<HarnessSession> {
+  private async prepareWithLaunch(args: HarnessOpenArgs, launch: InProcessLaunch): Promise<{ args: HarnessOpenArgs; prepend?: readonly HarnessEvent[] }> {
     const r = await prepareLaunch(launch.source, args, { kind: this.instance.kind, support: launch.support, hosting: 'headless', ephemeral: args.options?.ephemeral === true });
     if (!r.ok) {
       launch.log('warn', `${args.sessionKey}: launch material refused the open of ${this.instance.name}: ${r.error.detail.reason}`);
       throw Object.assign(new Error(r.error.message), { code: r.error.code, detail: r.error.detail });
     }
-    const s = await this.inner.open(r.args);
     const o = r.outcome;
-    if (!o) return s;
+    if (!o) return { args: r.args };
     let notice = false;
     if (o.state === 'applied') launch.noticed.delete(args.sessionKey);
     else if (launch.noticed.get(args.sessionKey) !== o.reason) {
@@ -14664,7 +14766,13 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
       launch.log('warn', `${args.sessionKey}: launch material skipped (${o.reason})`);
       notice = true;
     }
-    return sessionWithEvents(s, launchMaterialEvents(o, notice));
+    return { args: r.args, prepend: launchMaterialEvents(o, notice) };
+  }
+
+  private async openWithLaunch(args: HarnessOpenArgs, launch: InProcessLaunch): Promise<HarnessSession> {
+    const prepared = await this.prepareWithLaunch(args, launch);
+    const s = await this.inner.open(prepared.args);
+    return prepared.prepend ? sessionWithEvents(s, prepared.prepend) : s;
   }
 }
 
@@ -14690,7 +14798,7 @@ export interface InProcessLaunch {
 export function buildHarness(
   i: HarnessInstance,
   blobs?: BlobAccess,
-  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness']; kernel?: HarnessKernel; sessionFiles?: string } = {},
+  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness']; kernel?: HarnessKernel; sessionFiles?: string; dataDir?: string } = {},
 ): InstanceHarness {
   if (i.unavailable) throw new Error(`harness instance ${i.name} is unavailable: ${i.unavailable}`);
   if (i.kind === 'module') throw new Error(`harness instance ${i.name} is a module harness; the gateway loads it at start`);
@@ -14714,7 +14822,7 @@ export function buildHarness(
     // Only a kind that declares it gets the host's records (`HarnessModule.needsKernel`).
     ...(kind.needsKernel === true && o.kernel ? { kernel: o.kernel } : {}),
   });
-  return new InstanceHarness(i, adapter, undefined, undefined, kind.profilesInOpen === true);
+  return new InstanceHarness(i, adapter, undefined, undefined, kind.profilesInOpen === true, undefined, o.dataDir);
 }
 
 /** The variables an env map sets (`undefined` removes one from a child's env; in-process there is nothing to remove). */

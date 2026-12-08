@@ -681,7 +681,7 @@ interface PendingRequest {
 }
 
 function sameRequestFingerprint(a: RequestFingerprint, b: RequestFingerprint): boolean {
-  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways) return false;
+  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways || a.requireHuman !== b.requireHuman) return false;
   if (a.allowedDecisionsJson !== b.allowedDecisionsJson) return false;
   if (a.questionsJson !== b.questionsJson) return false;
   if (a.itemId !== undefined && b.itemId !== undefined && a.itemId !== b.itemId) return false;
@@ -1462,7 +1462,7 @@ export class Lane {
       const resolver = req.resolver;
       if (!resolver) continue;
       const meta = snap.pendingMeta?.[req.requestId];
-      const screen = observed?.answers === 'none' || observed?.answers === 'screen';
+      const screen = req.requireHuman !== true && (observed?.answers === 'none' || observed?.answers === 'screen');
       const openedAt = meta?.openedAt ?? Date.now();
       const turnId = meta?.turnId;
       const tKey = requestTurnKey(turnId, openedAt);
@@ -3576,7 +3576,7 @@ export class Lane {
     if (canReplay) {
       if (already.replayedGen === gen) return;
       already.replayedGen = gen;
-      if (observed && (observed.answers === 'none' || observed.answers === 'screen')) return;
+      if (observed && (observed.answers === 'none' || observed.answers === 'screen') && b.requireHuman !== true) return;
       // Mid-expiry SIGKILL safety (RQ-7, RS-7): NEVER replay `{ kind: 'deny' }` on an expired-parked request.
       // Instead mark `parkReason` and interrupt the turn cleanly so the model never sees a fake refusal.
       if (already.reason === 'expired_parked' || already.reason === 'expired_unparkable') {
@@ -3723,7 +3723,7 @@ export class Lane {
             }
           } else if (
             (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
-            !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed)
+            !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed && existing.body.requireHuman !== true)
           ) {
             existing.waitTracked = true;
             await this.arm(b.requestId, existing);
@@ -3731,7 +3731,8 @@ export class Lane {
             this.o.requestScheduler &&
             existing.resolver.kind === 'human' &&
             existing.resolver.principals.length === 0 &&
-            observed
+            observed &&
+            existing.body.requireHuman !== true
           ) {
             existing.screen = true;
             if (this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(existing, Date.now())) !== undefined) {
@@ -3752,8 +3753,8 @@ export class Lane {
     // or its turn ends; never denied for want of someone to ask.
     // A pane's menu card (`answers: "screen"`) has choices; a request without any there (the executor's
     // choiceless "waiting in its terminal") is answered in the terminal only, as with `none`.
-    if (observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
-    if (observed && (observed.answers === 'none' || observed.answers === 'screen')) {
+    if (b.requireHuman !== true && observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
+    if (b.requireHuman !== true && observed && (observed.answers === 'none' || observed.answers === 'screen')) {
       const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
       const now = Date.now();
       const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;

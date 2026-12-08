@@ -93,6 +93,7 @@ export const remoteHarnessModule: HarnessModule<RemoteLaunch> = {
     if (x.cwd !== undefined) ctx.fail(`${ctx.where}.cwd: a remote harness runs on ${x.machine}; give its working directory there as remoteCwd`);
     if (nonEmpty(x.env)) ctx.fail(`${ctx.where}.env: a remote harness runs on ${x.machine}; set its env in the executor config there`);
     if (nonEmpty(x.options)) ctx.fail(`${ctx.where}.options: a remote harness takes no options; its executor config on ${x.machine} has them`);
+    if (x.credentials !== undefined) ctx.fail(`${ctx.where}.credentials: a remote harness runs on ${x.machine}; configure credentials in the executor config on that machine`);
     const profiles = validateRemoteProfiles(x.profiles, x.machine, ctx.where, ctx.fail);
     return {
       launch: {

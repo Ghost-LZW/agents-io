@@ -62,9 +62,26 @@ describe('aio exec status --json', () => {
     dirs.push(dir);
     const r = await capture(() => main(['pane', 'default', '--json', '--config', join(dir, 'c.json')]));
     expect(r.code).toBe(2);
-    expect(r.err).toMatch(/--json is an option of observe, status and panes clean/);
+    expect(r.err).toMatch(/--json is an option of observe, status, panes clean, secret/);
     const f = await capture(() => main(['status', '--follow', 'x', '--config', join(dir, 'c.json')]));
     expect(f.code).toBe(2);
     expect(f.err).toMatch(/--follow is an option of observe/);
+  });
+
+  it('secret rejects unrelated aio-exec flags with usage exit code 2', async () => {
+    const dir = tmp();
+    dirs.push(dir);
+    for (const flag of ['--follow', 'x', '--dry-run', '--list', 'cmd', '--resolve', 'cmd', '--timeout', '5', '--no-run', '--config', join(dir, 'c.json'), '--socket', join(dir, 's'), '--verbose']) {
+      // Paired flags take a value; boolean flags are standalone.
+      const argv = ['--follow', '--list', '--resolve', '--timeout', '--config', '--socket'].includes(flag)
+        ? ['secret', 'list', flag, 'val']
+        : flag === 'x' || flag === 'cmd' || flag === '5' || flag === 'val' || flag.endsWith('.json') || flag.endsWith('s')
+          ? null
+          : ['secret', 'list', flag];
+      if (!argv) continue;
+      const res = await capture(() => main(argv));
+      expect(res.code).toBe(2);
+      expect(res.err).toMatch(/unsupported option/);
+    }
   });
 });

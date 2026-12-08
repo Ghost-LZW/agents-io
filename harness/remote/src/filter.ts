@@ -20,6 +20,7 @@ export interface RequestFingerprint {
   questionsJson?: string;
   allowedDecisionsJson: string;
   allowAlways: boolean;
+  requireHuman?: true;
   itemId?: string;
 }
 
@@ -31,12 +32,13 @@ function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): RequestFin
     ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
     allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
     allowAlways: b.allowAlways === true,
+    ...(b.requireHuman === true ? { requireHuman: true as const } : {}),
     ...(itemId !== undefined ? { itemId } : {}),
   };
 }
 
 function sameRequestFingerprint(a: RequestFingerprint, b: RequestFingerprint): boolean {
-  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways) return false;
+  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways || a.requireHuman !== b.requireHuman) return false;
   if (a.allowedDecisionsJson !== b.allowedDecisionsJson) return false;
   if (a.questionsJson !== b.questionsJson) return false;
   if (a.itemId !== undefined && b.itemId !== undefined && a.itemId !== b.itemId) return false;
@@ -63,7 +65,7 @@ export interface TurnView {
   /** The logged resolution of `(turnId, requestId)`, if `request.resolved` already exists for that turn in the log (RQ-1). */
   resolvedRequest?(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: RequestFingerprint } | undefined;
   /** Requests opened in the log with no `request.resolved` yet (and whose turn is not settled). */
-  openRequests?(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }>;
+  openRequests?(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number; requireHuman?: true }>;
 }
 
 export interface FilterContext {
@@ -431,7 +433,7 @@ export class LogTurns implements TurnView {
   private readonly done = new Map<string, string>();
   private readonly natives = new Set<string>();
   private readonly resolvedReqs = new Map<string, { decision: Decision | null; fingerprint?: RequestFingerprint }>();
-  private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience']; allowSessionAs?: 'allow_once'; fingerprint: RequestFingerprint; seq: number }>();
+  private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience']; allowSessionAs?: 'allow_once'; requireHuman?: true; fingerprint: RequestFingerprint; seq: number }>();
   private currentTurn: string | undefined;
   private currentTurnInputIds: string[] | undefined;
 
@@ -467,6 +469,7 @@ export class LogTurns implements TurnView {
           ...(turnId !== undefined ? { turnId } : {}),
           ...(e.audience !== undefined ? { audience: e.audience } : {}),
           ...(allowSessionAs ? { allowSessionAs } : {}),
+          ...(b.requireHuman === true ? { requireHuman: true as const } : {}),
           fingerprint: fingerprintOf(b, e.itemId),
           seq: e.seq,
         });
@@ -514,11 +517,12 @@ export class LogTurns implements TurnView {
     return this.resolvedReqs.get(turnReqKey(turnId, requestId));
   }
 
-  openRequests(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }> {
-    return [...this.openReqs.values()].map(({ requestId, turnId, audience, seq }) => ({
+  openRequests(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number; requireHuman?: true }> {
+    return [...this.openReqs.values()].map(({ requestId, turnId, audience, seq, requireHuman }) => ({
       requestId,
       ...(turnId !== undefined ? { turnId } : {}),
       ...(audience !== undefined ? { audience } : {}),
+      ...(requireHuman === true ? { requireHuman: true as const } : {}),
       seq,
     }));
   }

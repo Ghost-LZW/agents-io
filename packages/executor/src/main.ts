@@ -3,6 +3,7 @@ import { accessSync, constants as fsConstants, existsSync, readFileSync, realpat
 import { basename, delimiter, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { runSecretCli } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
 import { readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
 import { runExecutor } from './executor.js';
@@ -47,10 +48,10 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json]   [--state <dir>] [--config <file>] [--verbose]
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json] | secret (set <name> | list [--json] | rm <name>) [--dir <path>]   [--state <dir>] [--config <file>] [--verbose]
 exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
 
-const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload']);
+const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload', 'secret']);
 const TIMEOUT_COMMANDS = new Set(['models', 'update', 'rollback', 'keeper-reload']);
 const SLOTS_COMMANDS = new Set(['keep', 'status', 'update', 'rollback', 'keeper-reload']);
 const WAIT_COMMANDS = new Set(['update', 'rollback']);
@@ -87,6 +88,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
         resolve: { type: 'string' },
         timeout: { type: 'string' },
         'dry-run': { type: 'boolean' },
+        dir: { type: 'string' },
       },
     });
   } catch (e) {
@@ -101,13 +103,48 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     if (!values.socket || rest.length !== 1) return (process.stderr.write(`usage: ${prog} pane-launch --socket <path> <launch id>\n`), 2);
     return paneLaunch({ socket: values.socket, id: rest[0]! });
   }
+  const stateDir = values.state ?? defaultStateDir(env);
+  if (cmd === 'secret') {
+    const unsupported = ([
+      'follow',
+      'dry-run',
+      'list',
+      'resolve',
+      'timeout',
+      'no-run',
+      'config',
+      'socket',
+      'verbose',
+      'slots-dir',
+      'seed',
+      'link',
+      'probation',
+      'sha256',
+      'force',
+      'retry',
+      'wait',
+      'wait-probation',
+    ] as const).find((flag) => values[flag] !== undefined);
+    if (unsupported) {
+      process.stderr.write(`${prog} secret: unsupported option --${unsupported}\n${USAGE}\n`);
+      return 2;
+    }
+    const secretArgv = [
+      ...rest,
+      ...(values.dir !== undefined ? ['--dir', values.dir] : []),
+      ...(values.json ? ['--json'] : []),
+      ...(values.help ? ['--help'] : []),
+    ];
+    return runSecretCli(secretArgv, { stateDir, env });
+  }
   if (values.help || !cmd) {
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
+  if (values.dir !== undefined) return (process.stderr.write(`${prog}: --dir is an option of secret\n${USAGE}\n`), 2);
   if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
-  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status and panes clean (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, panes clean, secret (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
   if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
   if (!SLOTS_COMMANDS.has(cmd) && values['slots-dir'] !== undefined) return (process.stderr.write(`${prog}: --slots-dir is an option of keep, status, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
@@ -125,7 +162,6 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if ((cmd === 'update' || cmd === 'join') && rest.length > 1) {
     return (process.stderr.write(`${prog} ${cmd}: unexpected argument ${JSON.stringify(rest[1])}\n`), 2);
   }
-  const stateDir = values.state ?? defaultStateDir(env);
   const configPath = values.config ?? defaultConfigPath(env);
   const log: ExecLog = (level, msg) => {
     if (level === 'debug' && !values.verbose) return;
@@ -487,6 +523,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
                                                the model names this machine resolves (a command you configure)
   aio exec panes clean [--dry-run] [--json]    with the executor stopped: close the herdr tabs agents-io
                                                opened here whose agent ended
+  aio secret (set <name> | list [--json] | rm <name>) [--dir <path>]
+                                               manage this machine's named-secret store (values on stdin only)
   aio exec --help                              the options`;
 
 /** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */
@@ -529,6 +567,7 @@ export function shadowedAio(path: string | undefined, self: string): string | un
 /** `aio …` on a machine with only the executor: `aio exec <op> …` is this program's `<op> …`; agent reach ops run over `AIO_SOCKET`; anything else gets the help. */
 export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
   if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
+  if (argv[0] === 'secret') return main(argv, env, 'aio');
   if (argv[0] && REACH_CLI_COMMANDS.has(argv[0])) return runReachCli(argv, env);
   const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);
   const write = help ? (o.out ?? ((s) => void process.stdout.write(s))) : (o.err ?? ((s) => void process.stderr.write(s)));

@@ -884,7 +884,7 @@ export class SqliteSessionLog extends BaseSessionLog {
       reqByTurnAfter: p(
         `SELECT ${reqCols} FROM session_requests WHERE session_key = ? AND turn_key = ? AND resolved_seq IS NOT NULL AND resolved_seq > ?`,
       ),
-      reqSessionOpen: p("SELECT request_id, turn_key, audience, opened_seq FROM session_requests WHERE session_key = ? AND state = 'open'"),
+      reqSessionOpen: p("SELECT request_id, turn_key, audience, opened_seq, fingerprint_json FROM session_requests WHERE session_key = ? AND state = 'open'"),
       turnOpen: p(`
         INSERT INTO session_turns (session_key, turn_id, opened_seq, status, native_turn_id)
         VALUES (?, ?, ?, NULL, ?)
@@ -1748,13 +1748,25 @@ export class SqliteSessionLog extends BaseSessionLog {
       turn_key: string;
       audience: string | null;
       opened_seq: number;
+      fingerprint_json: string | null;
     }[];
-    return rows.map((r) => ({
-      requestId: r.request_id,
-      ...(r.turn_key !== '' ? { turnId: r.turn_key } : {}),
-      ...(r.audience !== null ? { audience: r.audience as SessionEvent['audience'] } : {}),
-      seq: r.opened_seq,
-    }));
+    return rows.map((r) => {
+      let requireHuman = false;
+      if (r.fingerprint_json !== null) {
+        try {
+          requireHuman = (JSON.parse(r.fingerprint_json) as { requireHuman?: unknown }).requireHuman === true;
+        } catch {
+          requireHuman = false;
+        }
+      }
+      return {
+        requestId: r.request_id,
+        ...(r.turn_key !== '' ? { turnId: r.turn_key } : {}),
+        ...(r.audience !== null ? { audience: r.audience as SessionEvent['audience'] } : {}),
+        seq: r.opened_seq,
+        ...(requireHuman ? { requireHuman: true as const } : {}),
+      };
+    });
   }
 
   private v4TurnStatus(sessionKey: string, turnId: string): TurnIndexInfo | undefined {

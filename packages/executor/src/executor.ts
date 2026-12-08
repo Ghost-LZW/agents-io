@@ -103,7 +103,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const reach = reachSocketPath(o.stateDir);
   const reachServer = new ReachServer(reach.path, dialers, o.log);
   try {
-    const config = await loadConfig(o.configPath, process.env, { sessionFiles });
+    const config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir });
     for (const w of config.warnings ?? []) o.log('warn', w);
     // The sessions agents-io drives here itself are never listed as terminal agents (§3.5).
     const driven = function* () {

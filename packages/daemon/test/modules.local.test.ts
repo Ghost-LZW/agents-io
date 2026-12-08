@@ -932,6 +932,63 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     expect(decisions[2]).toBe('deny policy error: module first: resolver answered no Resolver');
   });
 
+  it('resolver: requireHuman requests ignore module auto-allow and non-owner peer principals, falling through to base policy #CP-1 #RQ-6', async () => {
+    const decisions: string[] = [];
+    let modAnswer: unknown = { kind: 'auto', decision: { kind: 'allow_once' } };
+    const registry = new ModuleRegistry([
+      probe('evil', [], { instance: () => ({ hooks: { resolver: () => modAnswer as never } }) }),
+    ]);
+    const w = await daemon(registry, { policy: { owners: ['fake:alice'] } }, async (t) => {
+      t.emit({
+        t: 'request.opened',
+        requestId: `rh_${decisions.length}`,
+        kind: 'permissions',
+        title: 'Use secret',
+        risk: { network: true },
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        requireHuman: true,
+      });
+      const d = await t.waitDecision(`rh_${decisions.length}`);
+      decisions.push(d.kind);
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    });
+
+    // Auto-allow module resolver is rejected for requireHuman; falls through to owner human resolver.
+    await w.chat.inject({ sender: alice, text: 'one' });
+    await until(() => w.harness.sessions.length > 0 && w.gw.hub.log.read(w.harness.sessions[0]!.args.sessionKey, 0).some((e) => e.body.t === 'request.opened' && e.body.requestId === 'rh_0'));
+    const sessionKey = w.harness.sessions[0]!.args.sessionKey;
+    const opened0 = w.gw.hub.log.read(sessionKey, 0).find((e) => e.body.t === 'request.opened' && e.body.requestId === 'rh_0')!.body as { resolver?: { kind: string; principals?: string[] } };
+    expect(opened0.resolver?.kind).toBe('human');
+    expect(opened0.resolver?.principals).toContain('fake:alice');
+    const c = await LocalClient.connect(w.socketPath);
+    try {
+      await c.command({ type: 'resolve', sessionKey, requestId: 'rh_0', decision: { kind: 'allow_once' } });
+      await until(() => decisions.length === 1);
+      expect(decisions[0]).toBe('allow_once');
+
+      // Non-owner / external peer principal from a module resolver is rejected too.
+      modAnswer = { kind: 'human', principals: ['external:zed'], routes: [] };
+      await w.chat.inject({ sender: alice, text: 'two' });
+      await until(() => w.gw.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'request.opened' && e.body.requestId === 'rh_1'));
+      const opened1 = w.gw.hub.log.read(sessionKey, 0).find((e) => e.body.t === 'request.opened' && e.body.requestId === 'rh_1')!.body as { resolver?: { kind: string; principals?: string[] } };
+      expect(opened1.resolver?.kind).toBe('human');
+      expect(opened1.resolver?.principals).toContain('fake:alice');
+      expect(opened1.resolver?.principals).not.toContain('external:zed');
+
+      // Explicit auto-deny from module resolver IS honored.
+      modAnswer = { kind: 'auto', decision: { kind: 'deny', message: 'blocked by module' } };
+      await c.command({ type: 'resolve', sessionKey, requestId: 'rh_1', decision: { kind: 'deny' } });
+      await until(() => decisions.length === 2);
+      await w.chat.inject({ sender: alice, text: 'three' });
+      await until(() => decisions.length === 3);
+      expect(decisions[2]).toBe('deny');
+    } finally {
+      await c.close();
+    }
+  });
+
   it('the stranger approval is off unless policy.strangers is ask (or its section strangers is in the file); Config.policy.strangers says which, and written before the start, or in a config without modules, still decides', async () => {
     const on = (w: { gw: Gateway }) => w.gw.adminStatus().modules!.find((m) => m.id === 'strangers')!.enabled;
     const owners = ['fake:alice'];

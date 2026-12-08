@@ -1658,6 +1658,7 @@ Under feature `requests.appointed` (advertised in `host.hello.features` and `cli
 | `aio host keeper-reload [--timeout <dur>] [--slots-dir <dir>] [--json]` | Keep the active daemon serving via `0600` `adopt.sock` handoff (falling back to drain for legacy daemons), unlink `keeper.sock`, `process.execve` keeper from `slots/current`, adopt the running child with zero consumer gap, and poll until `steady` with `keeperRestartNeeded: false` |
 | `aio host version [--json]` / `aio --version` (`-V`) | Print binary `version`, `protocolVersion`, `schemaVersion`, `minReaderVersion`, `keeperProtocol`, and `keeperFingerprint` (`-v` remains `--verbose`) |
 | `aio acp --client <名> [--token-file <路径>] [--session <键>]` | 不是宿主命令：编辑器或 t3code 起它当 ACP agent（§4.11），以 `acpServer` 的一个客户端的身份经 `module.connect` 连 socket |
+| `aio secret (set <名> \| list [--json] \| rm <名>) [--dir <路径>]` | 本机命名密钥库管理（`0700`/`0600`，`set` 严格从 `stdin` 读取值，从不打印值；见 [CREDENTIAL-PROXY.md](CREDENTIAL-PROXY.md)）。配置在 `harnesses.<名>.credentials`（`use: "remote"` 与非本地租户拒绝，按实例缺省关闭；`aio exec secret` 用于仅执行端机器） |
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ClaudeLaunch } from '@agents-io/harness-claude-code';
 import { launchFlags, type CodexLaunch } from '@agents-io/harness-codex';
-import { ConfigError, defaultInstance, findEnvFile } from '@agents-io/kernel';
+import { ConfigError, defaultInstance, findEnvFile, tenantRefusals } from '@agents-io/kernel';
 import { loadConfig, resolveConfig } from '../src/defaults.js';
 
 const dirs: string[] = [];
@@ -343,5 +343,35 @@ describe('config', () => {
     for (const tag of ['x'.repeat(129), '', 5]) {
       expect(bad({ bindings: [{ id: 'r0', match: {}, on: 'host', tag: 'fine' }, { id: 'r1', match: {}, on: 'host', tag }] })).toBe('bindings: config table config, binding "r1": tag must be a string of 1 to 128 characters');
     }
+  });
+
+  it('refuses credentials on remote harnesses (HX-2) and untrusted tenants (TN-3) #HX-2 #TN-3 #CP-1', () => {
+    const creds = {
+      rules: [
+        {
+          host: 'api.example.com',
+          secret: 'api_token',
+        },
+      ],
+    };
+    // Remote harness refuses credentials at resolve time (HX-2).
+    expect(() =>
+      resolve({
+        harnesses: {
+          r1: { use: 'remote', machine: 'box-a', target: 'claude', credentials: creds },
+        },
+      }),
+    ).toThrow(/harnesses\.r1\.credentials/);
+
+    // Non-local tenant refuses harnesses.<name>.credentials (TN-3).
+    const rawTenant = {
+      harnesses: {
+        r1: { use: 'remote', machine: 'box-a', target: 'claude', credentials: creds },
+      },
+    };
+    const refused = tenantRefusals(rawTenant, { name: 't1', local: false });
+    expect(refused).toEqual([expect.stringContaining('harnesses.r1.credentials')]);
+    // Local tenant is allowed to configure credentials on its own harnesses.
+    expect(tenantRefusals(rawTenant, { name: 'tlocal', local: true })).toEqual([]);
   });
 });

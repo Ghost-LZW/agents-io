@@ -14,6 +14,8 @@ agents-io 的 agent IO 层（多端输入 / 多端输出 / 过程可见 / 可扩
 
 **通道行为：[CHANNELS.md](CHANNELS.md)**：每个通道里 agent 能看到什么、它的输出怎么被渲染，以及和原生启动 harness 的区别。
 
+**凭据代理与密钥库：[CREDENTIAL-PROXY.md](CREDENTIAL-PROXY.md)**：按实例关闭缺省、由执行端/宿主本地持有的 loopback HTTP 凭据代理与 `aio secret set|list|rm` 密钥库，以及诚实的安全边界说明。
+
 **再读：[RECOMMENDATION.md](RECOMMENDATION.md)**：边界内的设计，包括对比表、问题解答、架构、核心类型、实时端处理、批评取舍和 MVP 路线（r1 已按定位修订）。
 
 ## research/：参考项目与原生协议调研

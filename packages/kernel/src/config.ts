@@ -9,6 +9,7 @@ import {
   Binding,
   Evidence,
   FeedRouteCategory,
+  HarnessCredentialsSchema,
   IdentityEntry,
   IoRuleDraft,
   ScheduleDraft,
@@ -16,12 +17,14 @@ import {
   WatchAgentEventSource,
   WatchDraft,
   errors,
+  validateCredentialsConfig,
   type AppointmentMaxRisk as AppointmentMaxRiskType,
   type AppointmentRequestKind as AppointmentRequestKindType,
   type BindingTable,
   type ChannelResolveContext,
   type ChannelValidateContext,
   type HarnessChildSecrets,
+  type HarnessCredentials,
   type HarnessModule,
   type HarnessResolveContext,
   type IoRule,
@@ -102,6 +105,8 @@ const LegacySection = {
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   /** Feature `session.context.limit` (SI-8): operator-declared context window size in tokens for sessions on this harness instance. */
   contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Optional per-instance credential proxy & named-secret rules (`CP-1`; off by default). */
+  credentials: Type.Optional(HarnessCredentialsSchema),
 };
 
 const InstanceCommon = {
@@ -120,6 +125,8 @@ const InstanceCommon = {
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   /** Feature `session.context.limit` (SI-8): operator-declared context window size in tokens for sessions on this harness instance. */
   contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Optional per-instance credential proxy & named-secret rules (`CP-1`; off by default). */
+  credentials: Type.Optional(HarnessCredentialsSchema),
 };
 
 /**
@@ -893,6 +900,8 @@ interface InstanceBase {
   cwd?: string;
   /** Over the gateway's environment; `undefined` removes a variable. SECRET: never log values. */
   env: Record<string, string | undefined>;
+  /** Optional per-instance credential proxy & named-secret rules (`CP-1`; off by default). */
+  credentials?: HarnessCredentials;
   /** Why this instance cannot be built (a missing "env:NAME"); names the variable, never a value. */
   unavailable?: string;
 }
@@ -1471,6 +1480,9 @@ export function tenantRefusals(raw: unknown, tenant: TenantContext, regs: Partia
   if (raw.harness !== undefined) refuse('harness', 'the older harness block runs on the host; give `harnesses` of a tenantSafe kind (remote)');
   if (isRecord(raw.harnesses)) {
     for (const [name, e] of Object.entries(raw.harnesses)) {
+      if (isRecord(e) && e.credentials !== undefined) {
+        refuse(`harnesses.${name}.credentials`, 'a tenant cannot configure host-side credential proxies or secret stores');
+      }
       const use = isRecord(e) ? e.use : undefined;
       if (typeof use !== 'string') continue;
       const kind = use === 'module' ? undefined : kinds.get(use);
@@ -2548,10 +2560,27 @@ function resolveInstance(name: string, raw: unknown, env: Record<string, string 
       envOut[k] = v;
     },
   };
+  let credentials: HarnessCredentials | undefined;
+  const rawCredentials = (raw as { credentials?: unknown }).credentials;
+  if (rawCredentials !== undefined) {
+    if ((raw as { mode?: unknown }).mode === 'observe') {
+      fail(`${where}.credentials: credential proxy cannot be enabled on mode "observe" instances`);
+    }
+    try {
+      const validated = validateCredentialsConfig(rawCredentials);
+      credentials = {
+        ...validated,
+        ...(validated.storeDir !== undefined ? { storeDir: path(validated.storeDir) } : {}),
+      };
+    } catch (e) {
+      fail(`${where}.credentials: ${(e as Error).message}`);
+    }
+  }
   const common = {
     ...base(name, kind, raw as Section),
     env: envOut,
     ...((raw as { cwd?: string }).cwd ? { cwd: path((raw as { cwd: string }).cwd) } : {}),
+    ...(credentials !== undefined ? { credentials } : {}),
   };
   if (!kind) {
     const x = raw as Static<typeof ModuleInstance>;

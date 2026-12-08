@@ -110,6 +110,7 @@ export function isCredential(doc: Json, at: Path, channels: CredentialMarks = NO
   if (s.slice(0, -1).some((x) => x === 'headers' || x === 'http_headers' || /(^|\.)http_headers$/.test(x))) return true;
   if (s[0] === 'harnesses' && s.length >= 4) {
     const rest = s.slice(2);
+    if (rest[0] === 'credentials') return false;
     if (rest[0] === 'env') return true;
     if (rest[0] === 'mcpServers' && rest[2] === 'env') return true;
     if (rest[0] === 'settings' && rest[1] === 'env') return true;

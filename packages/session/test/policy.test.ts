@@ -199,3 +199,134 @@ describe('defaultPolicy owner evidence', () => {
     expect(await p.outbound!({ from: { sessionKey: 's', turnId: 't', run: { harness: 'default', model: 'default', profile: 'restricted' }, inputs: [otherWake], replyRoute: null, deliveries: [] }, to: otherRoute })).toBe('deny');
   });
 });
+
+describe('defaultPolicy.resolve requireHuman', () => {
+  it('requireHuman prevents bypass auto-allow, honors owner-standing scheduled wakes, and restricts guest/idle turns to owners #CP-1 #RQ-6', async () => {
+    const rp = defaultPolicy({ owners: ['fake:alice'] });
+    const req = {
+      t: 'request.opened' as const,
+      requestId: 'cred:r1:abcd',
+      kind: 'permissions' as const,
+      title: 'Use secret "api_token"',
+      risk: { network: true, elevated: true },
+      allowedDecisions: ['allow_once', 'deny'] as ('allow_once' | 'deny')[],
+      allowAlways: false,
+      defaultDeny: true,
+      requireHuman: true,
+    };
+    const ownerInput = input('o1', { principal: 'fake:alice' });
+    const guestRoute = route('guest-chat', 'guest');
+    const guestInput = { ...input('g1', { principal: null }), replyRoute: guestRoute };
+    const timerOrigin: Origin = {
+      kind: 'system',
+      principal: { id: 'system:timer', labels: ['system'] },
+      evidence: 'device_only',
+      via: 'timer:lt_1',
+      adapter: 'timer',
+    };
+    const ownerWake: InputRecord = { ...input('w1'), origin: timerOrigin, wakeStanding: { kind: 'owner', timerId: 'lt_1' } };
+    const selfWake: InputRecord = { ...input('w2'), origin: timerOrigin, wakeStanding: { kind: 'self', profile: 'bypass', timerId: 'lt_2' } };
+
+    // Bypass owner turn: NEVER auto-allows; resolves to owner human + owner route.
+    const ownerRoute = route('owner-dm');
+    expect(
+      await rp.resolve(req, {
+        sessionKey: 's',
+        turnId: 't1',
+        run: { harness: 'fake', model: 'm', profile: 'bypass' },
+        inputs: [ownerInput],
+        replyRoute: ownerRoute,
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: ['fake:default:owner-dm'],
+    });
+
+    // Owner-standing scheduled wake on bypass: keeps owner route, never auto-allows.
+    expect(
+      await rp.resolve(req, {
+        sessionKey: 's',
+        turnId: 't2',
+        run: { harness: 'fake', model: 'm', profile: 'bypass' },
+        inputs: [ownerWake],
+        replyRoute: ownerRoute,
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: ['fake:default:owner-dm'],
+    });
+
+    // Self-wake (even with bypass profile): NOT owner standing -> routes: [], owner principals only.
+    expect(
+      await rp.resolve(req, {
+        sessionKey: 's',
+        turnId: 't3',
+        run: { harness: 'fake', model: 'm', profile: 'bypass' },
+        inputs: [selfWake],
+        replyRoute: guestRoute,
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: [],
+    });
+
+    // Guest / stranger turn (even if ctx.owner is set or ctx.live has a stranger starter): NEVER routes to stranger and NEVER includes stranger principal.
+    expect(
+      await rp.resolve(req, {
+        sessionKey: 's',
+        turnId: 't4',
+        run: { harness: 'fake', model: 'm', profile: 'restricted' },
+        inputs: [guestInput],
+        replyRoute: guestRoute,
+        owner: 'fake:stranger',
+        live: { liveId: 'L1', startedBy: 'fake:stranger', controlRoute: guestRoute },
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: [],
+    });
+
+    // Idle turn (no inputs): routes: [], owner principals only.
+    expect(
+      await rp.resolve(req, {
+        sessionKey: 's',
+        turnId: 't5',
+        run: { harness: 'fake', model: 'm', profile: 'bypass' },
+        inputs: [],
+        replyRoute: guestRoute,
+      }),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: [],
+    });
+
+    // A `question` carrying `requireHuman: true` on a guest/live turn routes ONLY to owner principals, never to the guest/stranger.
+    expect(
+      await rp.resolve(
+        {
+          ...req,
+          kind: 'question',
+          questions: [{ id: 'q1', text: 'Proceed?', options: [{ label: 'yes' }, { label: 'no' }] }],
+        },
+        {
+          sessionKey: 's',
+          turnId: 't6',
+          run: { harness: 'fake', model: 'm', profile: 'restricted' },
+          inputs: [guestInput],
+          replyRoute: guestRoute,
+          owner: 'fake:stranger',
+          live: { liveId: 'L1', startedBy: 'fake:stranger', controlRoute: guestRoute },
+        },
+      ),
+    ).toEqual({
+      kind: 'human',
+      principals: ['fake:alice'],
+      routes: [],
+    });
+  });
+});

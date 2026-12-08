@@ -404,6 +404,20 @@ describe('Fast start on large logs (kernel layer, A1/A3)', () => {
       },
       { turnId: 't1', audience: 'approval' },
     );
+    add(
+      {
+        t: 'request.opened',
+        requestId: 'r3_proxy',
+        kind: 'permissions',
+        title: 'Use secret',
+        risk: { network: true },
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        requireHuman: true,
+      },
+      { turnId: 't1', audience: 'approval' },
+    );
 
     const view = kernel.turnView!(key);
     const ref = new LogTurns((k, from) => hub.log.read(k, from), key).refresh();
@@ -424,6 +438,8 @@ describe('Fast start on large logs (kernel layer, A1/A3)', () => {
     expect(view.resolvedRequest('r1', 't1')?.decision).toEqual({ kind: 'allow_once' });
     expect(view.resolvedRequest('r1', 't1')).toEqual(ref.resolvedRequest('r1', 't1'));
     expect(view.openRequests()).toEqual(ref.openRequests());
+    expect(view.openRequests().find((r) => r.requestId === 'r3_proxy')?.requireHuman).toBe(true);
+    expect(view.openRequests().find((r) => r.requestId === 'r2')?.requireHuman).toBeUndefined();
   });
 
   it('A3: Gateway.persistedCatalogModel() bounds reads to current turn and uses readBefore() only when mid-turn config.changed exists #PL-4 #RS-7', async () => {
