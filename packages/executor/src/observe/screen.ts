@@ -388,7 +388,7 @@ const LOGIN_OPTION = /^(?:sign in (?:with|another way)\b|log\s*in with\b|claude 
 const BYPASS_CUE = /\bBypass Permissions mode\b/i;
 const API_KEY_CUE = /\b(?:Detected a custom API key|Do you want to use this API key\?)\b/i;
 const TRUST_QUESTION = /\b(?:do you trust\b|trust this folder\b|quick safety check:.*trust)/i;
-const TRUST_YES = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\b/i;
+const TRUST_YES = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
 const TRUST_NO = /^(?:no,?\s*(?:exit|quit|don'?t trust)|back to agent command center)\b/i;
 
 const CODEX_FREE_TEXT = /^(?:none of the above|type something\b|type here\b|type your own\b|other \(type|write-in\b|yes,\s*and tell\b)/i;
@@ -607,12 +607,12 @@ function detectPromptClass(
   options: readonly MenuOption[],
   footerText = '',
 ): { promptClass?: PromptClass; trust?: boolean; elevated?: boolean } {
-  if (isTrustContent(header, title, preview, options)) return { promptClass: 'trust', trust: true };
   // Never scan `preview` for login/bypass/api-key cues so a file diff or bash command preview cannot hijack a permission card.
   const heading = [header ?? '', title].join('\n');
   if (LOGIN_CUE.test(heading) || options.some((o) => LOGIN_OPTION.test(o.label))) return { promptClass: 'login' };
   if (BYPASS_CUE.test(heading)) return { promptClass: 'bypass_warning', elevated: true };
   if (API_KEY_CUE.test(heading)) return { promptClass: 'api_key', elevated: true };
+  if (isTrustContent(header, title, preview, options)) return { promptClass: 'trust', trust: true };
   if (/^\s*Syntax theme:/i.test(footerText) || /\bchoose the text style that looks best\b/i.test(title)) return { promptClass: 'cosmetic' };
   return {};
 }
@@ -992,6 +992,7 @@ function readContinuePrompt(ansiRaw: string[], raw: string[], lines: string[], k
 
 function isTrustContent(header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[]): boolean {
   const joined = [header ?? '', title, preview ?? ''].join('\n');
+  if (LOGIN_CUE.test(joined) || BYPASS_CUE.test(joined) || API_KEY_CUE.test(joined)) return false;
   return options.some((o) => TRUST_YES.test(o.label)) && options.some((o) => TRUST_NO.test(o.label)) && TRUST_QUESTION.test(joined);
 }
 

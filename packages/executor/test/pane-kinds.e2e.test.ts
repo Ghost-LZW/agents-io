@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -130,7 +131,6 @@ function makeMachineEnv(
   tag: string,
   opts: {
     paneConfig?: Record<string, unknown>;
-    trustWork?: boolean;
     claudeEnv?: Record<string, string>;
     codexEnv?: Record<string, string>;
     agyEnv?: Record<string, string>;
@@ -223,7 +223,6 @@ rl.on('close', () => process.exit(0));
         startTimeoutMs: 10_000,
         closeWaitMs: 5_000,
         closeExitedMs: 500,
-        ...(opts.trustWork ? { startupPolicy: { trustRoots: [work] } } : {}),
         ...opts.paneConfig,
       },
     }),
@@ -285,6 +284,11 @@ beforeAll(async () => {
       harnesses: {
         // Default headless fallback targets when testing genericAcp/bridge fallback without machine-local default
         localFake: { use: 'bridge', command: process.execPath, args: [...loader, join(root, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs')] },
+        remoteCodex: { use: 'remote', machine: 'box-codex', target: 'codex' },
+      },
+      agents: {
+        default: { harness: 'localFake' },
+        eventCodex: { harness: 'remoteCodex', sessionParams: { cwdRoots: [realpathSync(tmpdir())], envKeys: [] } },
       },
       executors: { listen: { host: '127.0.0.1', port }, publicUrl: `http://127.0.0.1:${port}` },
     }),
@@ -443,9 +447,9 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     expect(herdrOf(m).panes).toHaveLength(1);
   }, 120_000);
 
-  it('codex: -i image Turn 1, real codex-folder-trust auto-answered via startupPolicy.trustRoots, post-launch nativeId proof, real codex-shell-approval -> respond, Turn 2 file, /compact, honest caps, resume', async () => {
+  it('codex: -i image Turn 1, real codex-folder-trust auto-answered by default (no policy) for CLI and event-started sessions, post-launch nativeId proof, real codex-shell-approval -> respond, Turn 2 file, /compact, honest caps, resume', async () => {
     const m = makeMachineEnv('codex', {
-      trustWork: true,
+      paneConfig: { default: 'pane' },
       codexEnv: {
         STUB_TRUST_SCREEN: join(SCREENS, 'codex-folder-trust.txt'),
         STUB_APPROVAL_SCREEN: join(SCREENS, 'codex-shell-approval.txt'),
@@ -541,7 +545,26 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     const dd = st2.argv.indexOf('--');
     expect(st2.argv[dd + 1]).toBe(st1.id);
     expect(st2.argv[dd + 2]).toBe('resume codex');
-  }, 120_000);
+
+    // Event-started session (scheduled timer, no CLI caller) in a new directory with NO startupPolicy:
+    // opens in a herdr pane via pane.default: 'pane', auto-answers real codex-folder-trust.txt, runs without any request.
+    const evDir = join(m.work, 'event-new-dir');
+    mkdirSync(evDir, { recursive: true });
+    const evKey = 's:eventCodex:new-dir-e2e';
+    await hostClient.call('session.prepare', { sessionKey: evKey, agent: 'eventCodex', launch: { cwd: evDir } });
+    await hostClient.schedulePut({
+      id: 'ev_codex_trust_e2e',
+      when: { at: Date.now() + 200 },
+      action: 'turn',
+      target: { sessionKey: evKey },
+      text: 'event turn 1',
+    });
+    await waitFor('event-started codex turn complete', () => events(evKey).some((e) => e.body.t === 'turn.completed' && (e.body as { status?: string }).status === 'completed'), 45_000, () => diag(m));
+    expect(events(evKey).filter((e) => e.body.t === 'request.opened')).toEqual([]);
+    expect(events(evKey).some((e) => e.body.t === 'text.snapshot' && String((e.body as { text?: string }).text).includes('event turn 1'))).toBe(true);
+    expect(events(evKey).some((e) => e.body.t === 'session.bound' && (e.body as { observe?: { origin?: string } }).observe?.origin === 'pane')).toBe(true);
+    expect(readJsonl<{ cwd: string }>(m.codexRecord).some((s) => s.cwd === realpathSync(evDir))).toBe(true);
+  }, 150_000);
 
   it('acp (agy flavor) + unsupported generic acp/bridge fallback: real agy-folder-trust & agy-question screens, in-place rewrite, attachments, /compact, resume', async () => {
     const m = makeMachineEnv('agy', {
@@ -571,7 +594,7 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     const refImg1 = await putBlob(img1, 'image/png', 'agy1.png');
     const refFile2 = await putBlob(file2, 'text/markdown', 'readme.md');
 
-    // agy Turn 1 with image attachment (trust screen asks by default -> answered via resolve)
+    // agy Turn 1 with image attachment (trust screen auto-answered by default with no policy -> no trust request)
     const created = await owner.createSession({
       machine: 'box-agy',
       harness: 'agy',
@@ -585,14 +608,11 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
         ],
       },
     });
-    expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'waiting' } });
+    expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'started' } });
     const key = created.sessionKey;
 
-    const trustReq = await waitFor('agy trust card', () => events(key).find((e) => e.body.t === 'request.opened'), 30_000, () => diag(m));
-    const trustReqId = (trustReq.body as { requestId: string }).requestId;
-    await owner.command({ type: 'resolve', sessionKey: key, requestId: trustReqId, decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } } });
-
     await waitFor('agy turn 1 complete', () => events(key).find((e) => e.body.t === 'turn.completed'), 30_000, () => diag(m));
+    expect(events(key).filter((e) => e.body.t === 'request.opened')).toEqual([]);
     const st1 = readJsonl<{ argv: string[]; id: string }>(m.agyRecord)[0]!;
     expect(st1.argv).toContain('--prompt-interactive');
 
@@ -603,7 +623,7 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     await owner.input(key, 'trigger-question');
     const reqOpened = await waitFor(
       'agy question card',
-      () => events(key).find((e) => e.body.t === 'request.opened' && (e.body as { requestId: string }).requestId !== trustReqId),
+      () => events(key).find((e) => e.body.t === 'request.opened'),
       30_000,
       () => diag(m),
     );

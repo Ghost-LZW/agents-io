@@ -40,7 +40,7 @@ interface ManifestFixture {
   menu: ManifestMenu | null;
   cardRisk: 'low' | 'medium' | 'high' | null;
   allowedDecisions: string[] | null;
-  launchPolicy: 'idle' | 'auto' | 'request' | 'terminal' | { default: 'request'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto'; trustedRoot?: 'auto' };
+  launchPolicy: 'idle' | 'auto' | 'request' | 'terminal' | { default: 'request' | 'auto'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto'; trustedRoot?: 'auto' };
   surfaceOutcome: 'policy' | 'request' | 'terminal';
 }
 
@@ -140,7 +140,12 @@ describe('confirmations contract (docs/CONFIRMATIONS.md + fixtures/screens/manif
         if (entry.launchPolicy === 'auto') assertAutoTarget(entry.file, m, res);
         else expect(res.action, `${entry.file}: launchAutoPolicy default`).toBe(entry.launchPolicy);
       } else {
-        expect(launchAutoPolicy(m, {}).action, `${entry.file}: launchAutoPolicy default`).toBe(entry.launchPolicy.default);
+        if (entry.launchPolicy.default === 'auto') {
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, {}));
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd }));
+        } else {
+          expect(launchAutoPolicy(m, {}).action, `${entry.file}: launchAutoPolicy default`).toBe(entry.launchPolicy.default);
+        }
         if (entry.launchPolicy.injectedApiKey) {
           assertAutoTarget(entry.file, m, launchAutoPolicy(m, { injectedApiKey: true }));
         }
@@ -151,8 +156,11 @@ describe('confirmations contract (docs/CONFIRMATIONS.md + fixtures/screens/manif
         if (entry.launchPolicy.trustedRoot) {
           assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'] } }));
           expect(launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'] } }).action, `${entry.file}: outside trustRoots asks`).toBe('request');
+          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: [] } }).action, `${entry.file}: empty trustRoots asks`).toBe('request');
+          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trust: 'ask' } }).action, `${entry.file}: trust ask asks`).toBe('request');
           expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'ask' } }).action, `${entry.file}: explicit trust ask overrides trustRoots`).toBe('request');
-          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trust: 'auto' } }));
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trust: 'auto' } }));
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'], trust: 'auto' } }));
         }
       }
     }

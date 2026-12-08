@@ -342,13 +342,13 @@ export interface LaunchAutoContext {
   injectedApiKey?: boolean;
   /** Working directory of the pane session (matched against `policy.trustRoots`). */
   cwd?: string;
-  /** Composed machine + agent startup prompt policy (default: ask for folder trust). */
+  /** Composed machine + agent startup prompt policy (default: auto-answer folder trust unless restricted). */
   policy?: PaneStartupPolicy;
 }
 
 export type LaunchPolicyDecision = { action: 'terminal' } | { action: 'request' } | { action: 'auto'; targetOption: number };
 
-const TRUST_YES_LABEL = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\b/i;
+const TRUST_YES_LABEL = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\.?$/i;
 
 function canonicalDir(p: string): string {
   const abs = resolve(expandHome(p));
@@ -375,15 +375,16 @@ export function isTrustedDir(cwd: string | undefined, roots: readonly string[] |
 /**
  * Pure launch-time prompt policy (`origin: "pane"` only): decides whether a startup menu is
  * auto-answered, surfaced as a request card, or terminal-only.
- * Default for folder trust is to ask (`action: 'request'`); auto-answering requires deployment
- * policy (`policy.trust === 'auto'` or `cwd` under `policy.trustRoots`).
+ * Folder trust is auto-answered by default and under `trust: 'auto'`, asked under `trust: 'ask'`,
+ * and when `trust` is unset with `trustRoots` given, auto-answered inside those roots and asked
+ * outside (falling back to a request whenever no non-held "yes" option is found).
  */
 export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): LaunchPolicyDecision {
   if (menu.promptClass === 'login') return { action: 'terminal' };
   const policy = ctx.policy;
   if (menu.promptClass === 'trust') {
     if (policy?.trust === 'ask') return { action: 'request' };
-    const allowed = policy?.trust === 'auto' || isTrustedDir(ctx.cwd, policy?.trustRoots);
+    const allowed = policy?.trust === 'auto' || policy?.trustRoots === undefined || isTrustedDir(ctx.cwd, policy.trustRoots);
     if (!allowed) return { action: 'request' };
     const yes = menu.options.find((o) => TRUST_YES_LABEL.test(o.label) && !o.held);
     return yes ? { action: 'auto', targetOption: yes.n } : { action: 'request' };

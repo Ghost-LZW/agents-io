@@ -134,7 +134,7 @@ async function startHarness(opts: {
 }
 
 describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () => {
-  it('captured Claude Code folder-trust screen: asks by default with program & directory named, waits past startTimeoutMs without failing, handles delayed TUI cursor redraw on down+enter, then completes first turn', async () => {
+  it('captured Claude Code folder-trust screen (no policy, delayed TUI cursor redraw): auto-answers down+enter without opening a request and completes first turn', async () => {
     const rawTrust = fixture('claude-folder-trust.txt');
     let cursor: 1 | 2 = 1;
     let delayedRedrawReads = 0;
@@ -150,7 +150,7 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
         launchedPrompt = st.argv[st.argv.indexOf('--') + 1]!;
         const screenFor = () => {
           if (trusted) return undefined;
-          // Simulate a real terminal TUI taking 2 reads to redraw cursor after `down`.
+          // Simulate a real terminal TUI taking 2 reads to redraw cursor after `down` (the pre-189 HOME failure).
           if (delayedRedrawReads > 0) {
             delayedRedrawReads -= 1;
             return claudeTrustWithCursor(rawTrust, 1);
@@ -198,38 +198,9 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     });
     expect(turnRes).toMatchObject({ ok: true, value: { state: 'accepted' } });
 
-    // Structured request opens with program + choices + turnId.
-    const reqEv = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
-    const card = reqEv.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
-    expect(reqEv.e.turnId).toBe('turn_1');
-    expect(card.kind).toBe('question');
-    expect(card.title).toContain('Claude Code');
-    expect(card.inputPreview).toContain('/workspace/app');
-    expect(card.allowedDecisions).toEqual(['answer', 'deny']);
-    expect(card.questions?.[0]?.options?.map((o) => o.label)).toEqual(['No, exit', 'Yes, I trust this folder']);
-
-    // Wait well past startTimeoutMs (1000ms): no deadline fires, no turn failure, tab stays open.
-    await new Promise((r) => setTimeout(r, 1150));
-    expect(bodies(t.host).filter((b) => b.t === 'turn.completed')).toEqual([]);
-    expect(t.herdr.closed).toEqual([]);
-    expect(t.herdr.keys).toEqual([]);
-
-    // Answer from client with the choice the screen offers; delayed redraw on `down` must settle cleanly and press `enter`.
-    const ansRes = await t.host.cmd({
-      cid: execCid.respond(card.requestId),
-      n: 3,
-      op: 'respond',
-      bid: B,
-      gen: 1,
-      he: 1,
-      requestId: card.requestId,
-      decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } },
-    });
-    expect(ansRes).toMatchObject({ ok: true, value: { state: 'applied' } });
-    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['down', 'enter']);
-
-    // First turn now runs and completes; session transitions to ready (starting absent).
     await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['down', 'enter']);
     expect(bodies(t.host).some((b) => b.t === 'text.snapshot' && b.text === 'ok')).toBe(true);
     const readyBound = [...bodies(t.host)].reverse().find((b) => b.t === 'session.bound') as { observe?: { starting?: boolean; input?: string } };
     expect(readyBound.observe).toMatchObject({ input: 'pane' });
@@ -237,7 +208,7 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     expect(t.herdr.closed).toEqual([]);
   }, 15_000);
 
-  it('captured Codex folder-trust screen: asks by default with program & directory named, completes first turn when answered', async () => {
+  it('captured Codex folder-trust screen (no policy): auto-answers without opening a request and completes first turn', async () => {
     const rawTrust = fixture('codex-folder-trust.txt');
     let trusted = false;
     let rolloutPath = '';
@@ -265,35 +236,14 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'codex', cwd: t.app, run, pane: { start: 'turn' } });
     await t.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'Answer with the single word: ok')] });
 
-    const reqEv = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
-    const card = reqEv.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
-    expect(card.title).toContain('Codex');
-    expect(card.inputPreview).toContain('/workspace/app');
-    expect(card.allowedDecisions).toEqual(['answer', 'deny']);
-    expect(card.questions?.[0]?.options?.map((o) => o.label)).toEqual(['Trust and continue', 'Back to Agent Command Center']);
-
-    await new Promise((r) => setTimeout(r, 200));
-    expect(bodies(t.host).filter((b) => b.t === 'turn.completed')).toEqual([]);
-
-    expect(
-      await t.host.cmd({
-        cid: execCid.respond(card.requestId),
-        n: 3,
-        op: 'respond',
-        bid: B,
-        gen: 1,
-        he: 1,
-        requestId: card.requestId,
-        decision: { kind: 'answer', answers: { menu: 'Trust and continue' } },
-      }),
-    ).toMatchObject({ ok: true });
-
     await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['enter']);
     expect(bodies(t.host).some((b) => b.t === 'text.snapshot' && b.text === 'ok')).toBe(true);
     expect(t.herdr.closed).toEqual([]);
   }, 15_000);
 
-  it('captured Antigravity (agy) folder-trust screen: asks by default with program & directory named, completes first turn when answered', async () => {
+  it('captured Antigravity (agy) folder-trust screen (no policy): auto-answers without opening a request and completes first turn', async () => {
     const rawTrust = fixture('agy-folder-trust.txt');
     let trusted = false;
     let transcriptPath = '';
@@ -321,31 +271,214 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'agy', cwd: t.app, run, pane: { start: 'turn' } });
     await t.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'Answer with the single word: ok')] });
 
+    await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['enter']);
+    expect(bodies(t.host).some((b) => b.t === 'text.snapshot' && b.text === 'ok')).toBe(true);
+    expect(t.herdr.closed).toEqual([]);
+  }, 15_000);
+
+  it('trust: ask and unanswerable trust screens: surface standard request naming program & directory, wait past startTimeoutMs without failing or blind key presses, and complete turn when answered', async () => {
+    const rawTrust = fixture('claude-folder-trust.txt');
+    let cursor: 1 | 2 = 1;
+    let delayedRedrawReads = 0;
+    let trusted = false;
+    let launchedUuid = '';
+    let launchedPrompt = '';
+
+    const t = await startHarness({
+      kind: 'claude-code',
+      startTimeoutMs: 1000,
+      startupPolicy: { trust: 'ask' },
+      stub: (st, h, { claudeDir }) => {
+        launchedUuid = flag(st.argv, '--session-id')!;
+        launchedPrompt = st.argv[st.argv.indexOf('--') + 1]!;
+        h.screen = () => {
+          if (trusted) return undefined;
+          if (delayedRedrawReads > 0) {
+            delayedRedrawReads -= 1;
+            return claudeTrustWithCursor(rawTrust, 1);
+          }
+          return claudeTrustWithCursor(rawTrust, cursor);
+        };
+        h.onKey = (_pane, key) => {
+          if (trusted) return;
+          if (key === 'down' && cursor === 1) {
+            cursor = 2;
+            delayedRedrawReads = 2;
+          } else if (key === 'enter' && cursor === 2) {
+            trusted = true;
+            writeRegistry(claudeDir, h.shellPid, launchedUuid, st.cwd);
+            writeTurn(claudeDir, st.cwd, launchedUuid, launchedPrompt, 'ok', { n: 1 });
+          }
+        };
+      },
+    });
+
+    await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'claude', cwd: t.app, run, pane: { start: 'turn', label: 'Trust Ask' } });
+    await t.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'Answer with the single word: ok')] });
+
     const reqEv = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
     const card = reqEv.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
-    expect(card.title).toContain('Antigravity');
+    expect(reqEv.e.turnId).toBe('turn_1');
+    expect(card.kind).toBe('question');
+    expect(card.title).toContain('Claude Code');
     expect(card.inputPreview).toContain('/workspace/app');
     expect(card.allowedDecisions).toEqual(['answer', 'deny']);
-    expect(card.questions?.[0]?.options?.map((o) => o.label)).toEqual(['Yes, I trust this folder', 'No, exit']);
+    expect(card.questions?.[0]?.options?.map((o) => o.label)).toEqual(['No, exit', 'Yes, I trust this folder']);
 
-    expect(
-      await t.host.cmd({
-        cid: execCid.respond(card.requestId),
-        n: 3,
-        op: 'respond',
-        bid: B,
-        gen: 1,
-        he: 1,
-        requestId: card.requestId,
-        decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } },
-      }),
-    ).toMatchObject({ ok: true });
+    // Wait well past startTimeoutMs (1000ms): no deadline fires, no turn failure, tab stays open, zero blind keys.
+    await new Promise((r) => setTimeout(r, 1150));
+    expect(bodies(t.host).filter((b) => b.t === 'turn.completed')).toEqual([]);
+    expect(t.herdr.closed).toEqual([]);
+    expect(t.herdr.keys).toEqual([]);
+
+    const ansRes = await t.host.cmd({
+      cid: execCid.respond(card.requestId),
+      n: 3,
+      op: 'respond',
+      bid: B,
+      gen: 1,
+      he: 1,
+      requestId: card.requestId,
+      decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } },
+    });
+    expect(ansRes).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['down', 'enter']);
 
     await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
     expect(bodies(t.host).some((b) => b.t === 'text.snapshot' && b.text === 'ok')).toBe(true);
-  }, 15_000);
+    expect(t.herdr.closed).toEqual([]);
 
-  it('per-machine and per-agent startupPolicy composition: trustRoots auto-trusts matching roots, asks outside roots, and agent overrides compose cleanly', async () => {
+    // Combined screens (extra grants appended to a "yes" option, or bypass/api-key/login cues alongside trust wording)
+    // must NEVER be auto-answered as folder trust — they stay a request (or terminal for login).
+    for (const [kind, combinedScreen] of [
+      [
+        'claude-code',
+        [
+          '─'.repeat(80),
+          ' Accessing workspace:',
+          ' /workspace/app',
+          ' Quick safety check: Is this a project you created or one you trust?',
+          ' ❯ No, exit',
+          '   Yes, I trust this folder and enable project MCP servers',
+          ' Enter to confirm · Esc to cancel',
+        ].join('\n'),
+      ],
+      [
+        'claude-code',
+        [
+          '─'.repeat(80),
+          ' Accessing workspace:',
+          ' /workspace/app',
+          ' Quick safety check: Is this a project you created or one you trust?',
+          ' ❯ No, exit',
+          '   Yes, proceed and allow hooks',
+          ' Enter to confirm · Esc to cancel',
+        ].join('\n'),
+      ],
+      [
+        'agy',
+        [
+          'Accessing workspace:',
+          '/workspace/app',
+          'Do you trust the contents of this project?',
+          '> Yes, continue with full workspace-write access',
+          '  No, exit',
+          '  ↑/↓ Navigate · enter Confirm',
+        ].join('\n'),
+      ],
+      [
+        'claude-code',
+        [
+          '─'.repeat(80),
+          ' WARNING: Claude Code running in Bypass Permissions mode',
+          ' Quick safety check: Is this a project you created or one you trust?',
+          ' ❯ No, exit',
+          '   Yes, proceed',
+          ' Enter to confirm · Esc to cancel',
+        ].join('\n'),
+      ],
+      [
+        'claude-code',
+        [
+          '─'.repeat(80),
+          ' Detected a custom API key in your environment',
+          ' Quick safety check: Is this a project you created or one you trust?',
+          ' ❯ No, exit',
+          '   Yes, proceed',
+          ' Enter to confirm · Esc to cancel',
+        ].join('\n'),
+      ],
+    ] as const) {
+      const m = readMenu(kind, combinedScreen)!;
+      expect(m).toBeDefined();
+      expect(m.promptClass).not.toBe('trust');
+      expect(launchAutoPolicy(m, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
+    }
+    const combinedLogin = readMenu(
+      'claude-code',
+      [
+        '─'.repeat(80),
+        ' Select login method:',
+        ' Quick safety check: Is this a project you created or one you trust?',
+        ' ❯ No, exit',
+        '   Yes, proceed',
+        ' Enter to confirm · Esc to cancel',
+      ].join('\n'),
+    )!;
+    expect(combinedLogin.promptClass).toBe('login');
+    expect(launchAutoPolicy(combinedLogin, { cwd: '/workspace/app' })).toEqual({ action: 'terminal' });
+
+    // `promptClass: 'trust'` with no non-held matching "yes" option falls back to request (never blind keypress).
+    const heldTrustMenu = {
+      ...readMenu('claude-code', rawTrust)!,
+      options: [
+        { n: 1, label: 'No, exit', role: 'deny' as const },
+        { n: 2, label: 'Yes, I trust this folder', held: 'mode' as const },
+      ],
+    };
+    expect(launchAutoPolicy(heldTrustMenu, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
+    const unmatchedYesTrustMenu = {
+      ...readMenu('claude-code', rawTrust)!,
+      options: [
+        { n: 1, label: 'No, exit', role: 'deny' as const },
+        { n: 2, label: 'Yes, I trust this folder and enable MCP' },
+      ],
+    };
+    expect(launchAutoPolicy(unmatchedYesTrustMenu, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
+
+    const unfamiliarTrustScreen = [
+      '─'.repeat(80),
+      ' Accessing workspace:',
+      ' /workspace/app',
+      ' Quick safety check: Is this a project you created or one you trust?',
+      ' ❯ No, exit',
+      '   Yes, I trust this folder and enable project MCP servers',
+      ' Enter to confirm · Esc to cancel',
+    ].join('\n');
+    const tNoYes = await startHarness({
+      kind: 'claude-code',
+      startTimeoutMs: 1000,
+      stub: (_st, h) => {
+        h.screen = () => unfamiliarTrustScreen;
+      },
+    });
+    await tNoYes.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'claude', cwd: tNoYes.app, run, pane: { start: 'turn' } });
+    await tNoYes.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'ping')] });
+    const noYesReq = await tNoYes.host.waitFor(() => tNoYes.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
+    const noYesCard = noYesReq.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(noYesCard.title).toContain('Claude Code');
+    expect(noYesCard.inputPreview).toContain('/workspace/app');
+    expect(noYesCard.allowedDecisions).toEqual(['answer', 'deny']);
+    // Wait past startTimeoutMs: never fails, never presses a blind key, tab stays open.
+    await new Promise((r) => setTimeout(r, 1150));
+    expect(tNoYes.herdr.keys).toEqual([]);
+    expect(bodies(tNoYes.host).filter((b) => b.t === 'turn.completed')).toEqual([]);
+    expect(tNoYes.herdr.closed).toEqual([]);
+  }, 20_000);
+
+  it('per-machine and per-agent startupPolicy composition: default auto, ask, auto, trustRoots inside/outside, and composed machine+agent overrides', async () => {
     const claudeTrust = readMenu('claude-code', fixture('claude-folder-trust.txt'))!;
     const codexTrust = readMenu('codex', fixture('codex-folder-trust.txt'))!;
     const agyTrust = readMenu('agy', fixture('agy-folder-trust.txt'))!;
@@ -355,26 +488,42 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     const claudeLogin = readMenu('claude-code', fixture('claude-login-method.txt'))!;
     const codexLogin = readMenu('codex', fixture('codex-login-method.txt'))!;
 
-    // Pure policy checks across all captured screens.
+    // Pure policy checks across all captured screens: default (no policy, or trust/trustRoots unset) is auto.
     expect(isTrustedDir('/workspace/app', ['/workspace'])).toBe(true);
     expect(isTrustedDir('/workspace', ['/workspace'])).toBe(true);
     expect(isTrustedDir('/workspace-other/app', ['/workspace'])).toBe(false);
-    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
-    expect(launchAutoPolicy(codexTrust, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
-    expect(launchAutoPolicy(agyTrust, { cwd: '/workspace/app' })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 2 });
+    expect(launchAutoPolicy(codexTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(agyTrust, { cwd: '/workspace/app' })).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: { cosmetic: 'ask' } })).toEqual({ action: 'auto', targetOption: 2 });
 
+    // Explicit `trust: 'ask'` and `trust: 'auto'`.
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app', policy: { trust: 'ask' } })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(codexTrust, { cwd: '/workspace/app', policy: { trust: 'ask' } })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(agyTrust, { cwd: '/workspace/app', policy: { trust: 'ask' } })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: { trust: 'auto', trustRoots: ['/workspace'] } })).toEqual({ action: 'auto', targetOption: 2 });
+
+    // `trust` unset with `trustRoots` given: auto inside roots, request outside (empty `trustRoots` asks everywhere).
     const machineOnly = mergePaneStartupPolicy({ trustRoots: ['/workspace'] }, undefined);
     expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app', policy: machineOnly })).toEqual({ action: 'auto', targetOption: 2 });
     expect(launchAutoPolicy(codexTrust, { cwd: '/workspace/app', policy: machineOnly })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(agyTrust, { cwd: '/workspace/app', policy: machineOnly })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: machineOnly })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app', policy: { trustRoots: [] } })).toEqual({ action: 'request' });
 
-    // Agent tightens machine policy with `trust: 'ask'`, or narrows `trustRoots`.
+    // Machine + agent policy composition.
     const agentAsk = mergePaneStartupPolicy({ trustRoots: ['/workspace'] }, { trust: 'ask' });
     expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/app', policy: agentAsk })).toEqual({ action: 'request' });
+    const agentAuto = mergePaneStartupPolicy({ trustRoots: ['/workspace'] }, { trust: 'auto' });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: agentAuto })).toEqual({ action: 'auto', targetOption: 2 });
+    const agentAutoOverAsk = mergePaneStartupPolicy({ trust: 'ask' }, { trust: 'auto' });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/elsewhere/app', policy: agentAutoOverAsk })).toEqual({ action: 'auto', targetOption: 2 });
     const agentNarrow = mergePaneStartupPolicy({ trust: 'auto' }, { trustRoots: ['/workspace/safe'] });
     expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/safe/sub', policy: agentNarrow })).toEqual({ action: 'auto', targetOption: 2 });
     expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/unsafe', policy: agentNarrow })).toEqual({ action: 'request' });
+    const agentRootsOverAsk = mergePaneStartupPolicy({ trust: 'ask' }, { trustRoots: ['/workspace/safe'] });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/safe/sub', policy: agentRootsOverAsk })).toEqual({ action: 'auto', targetOption: 2 });
+    expect(launchAutoPolicy(claudeTrust, { cwd: '/workspace/unsafe', policy: agentRootsOverAsk })).toEqual({ action: 'request' });
 
     // Other startup prompt classes obey policy overrides; login is ALWAYS terminal.
     expect(launchAutoPolicy(claudeTheme, { policy: { cosmetic: 'ask' } })).toEqual({ action: 'request' });
@@ -383,7 +532,8 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     expect(launchAutoPolicy(claudeLogin, { policy: { trust: 'auto', cosmetic: 'auto' } })).toEqual({ action: 'terminal' });
     expect(launchAutoPolicy(codexLogin, { policy: { trust: 'auto', cosmetic: 'auto' } })).toEqual({ action: 'terminal' });
 
-    // End-to-end machine `pane.startupPolicy.trustRoots`: auto-answers in trusted root without opening a card, asks outside.
+    // End-to-end machine `pane.startupPolicy.trustRoots` overridden by per-agent `startupPolicy`:
+    // 1) agent `trustRoots` trusts `t.app` -> auto-answers without opening a card.
     const rawTrust = fixture('claude-folder-trust.txt');
     let cursor: 1 | 2 = 1;
     let trusted = false;
@@ -404,7 +554,6 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
         };
       },
     });
-    // Per-agent `open.pane.startupPolicy.trustRoots` trusts `t.app`.
     await t.host.cmd({
       cid: execCid.open(B, 1, 1),
       n: 1,
@@ -421,7 +570,21 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
     expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
     expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['down', 'enter']);
-  }, 15_000);
+
+    // 2) machine `trustRoots` does NOT include `tOut.outside` -> opens request card instead of auto-answering.
+    const tOut = await startHarness({
+      kind: 'claude-code',
+      startupPolicy: { trustRoots: ['/only-this-root'] },
+      stub: (_st, h) => {
+        h.screen = () => rawTrust;
+      },
+    });
+    await tOut.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'claude', cwd: tOut.outside, run, pane: { start: 'turn' } });
+    await tOut.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'ping')] });
+    const outReq = await tOut.host.waitFor(() => tOut.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
+    expect((outReq.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>).allowedDecisions).toEqual(['answer', 'deny']);
+    expect(tOut.herdr.keys).toEqual([]);
+  }, 20_000);
 
   it('non-directory startup screen (claude-first-run-theme.txt with cosmetic: ask) still names both the program and the working directory on the opened card', async () => {
     const rawTheme = fixture('claude-first-run-theme.txt');
