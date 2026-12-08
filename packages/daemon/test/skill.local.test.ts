@@ -1,0 +1,494 @@
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  REACH_SKILL_NAME,
+  REACH_SKILL_SHA256,
+  REACH_SKILL_TEXT,
+  SkillStateError,
+  installSkill,
+  removeSkill,
+  resolveSkillStatePath,
+  statusSkill,
+} from '@agents-io/protocol';
+import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
+import { exitCodeFor, main } from '../src/cli.js';
+import { collectDaemonSkillOptions, serveSkillHint } from '../src/skill-cmd.js';
+import { cli } from './cli-helpers.js';
+import { cleanups, tmp } from './helpers.js';
+
+function makeHomeEnv(prefix = 'aio-skill-'): { root: string; home: string; stateHome: string; env: Record<string, string> } {
+  const root = realpathSync(tmp(prefix));
+  const home = join(root, 'home');
+  const stateHome = join(root, 'xdg-state');
+  mkdirSync(home, { recursive: true, mode: 0o755 });
+  return {
+    root,
+    home,
+    stateHome,
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: stateHome },
+  };
+}
+
+function sha(s: string): string {
+  return createHash('sha256').update(s, 'utf8').digest('hex');
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('aio skill install / status / remove & hardening #SK-1', () => {
+  it('installs, reports status, upgrades, records matching unrecorded copies, and removes cleanly without touching missing harness config dirs #SK-1', () => {
+    const { home, stateHome, env } = makeHomeEnv();
+    const specs = claudeCodeHarnessModule.defaults?.skillDirs ?? [];
+    const sharedSkill = join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md');
+    const claudeDir = join(home, '.claude');
+    const claudeSkill = join(claudeDir, 'skills', REACH_SKILL_NAME, 'SKILL.md');
+    const stateFile = resolveSkillStatePath({ home, env });
+
+    expect(stateFile).toBe(join(stateHome, 'agents-io', 'skills.json'));
+
+    // Absent before install, and ~/.claude is NOT created.
+    expect(statusSkill({ home, env, specs })).toEqual({ targets: [{ path: sharedSkill, state: 'absent' }] });
+    expect(existsSync(claudeDir)).toBe(false);
+
+    // Install creates ~/.agents/skills/aio-reach/SKILL.md and 0700/0600 skills.json; no extra files in skill dir.
+    const installed = installSkill({ home, env, specs });
+    expect(installed).toEqual({ targets: [{ path: sharedSkill, state: 'installed' }] });
+    expect(readFileSync(sharedSkill, 'utf8')).toBe(REACH_SKILL_TEXT);
+    expect(readdirSync(join(home, '.agents', 'skills', REACH_SKILL_NAME))).toEqual(['SKILL.md']);
+    expect(existsSync(claudeDir)).toBe(false);
+
+    const stateDirStat = lstatSync(join(stateHome, 'agents-io'));
+    expect(stateDirStat.mode & 0o777).toBe(0o700);
+    const stateFileStat = lstatSync(stateFile);
+    expect(stateFileStat.mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual({ [sharedSkill]: REACH_SKILL_SHA256 });
+    expect(readdirSync(join(stateHome, 'agents-io'))).toEqual(['skills.json']);
+
+    // Re-running install is unchanged.
+    expect(installSkill({ home, env, specs })).toEqual({ targets: [{ path: sharedSkill, state: 'unchanged' }] });
+    expect(statusSkill({ home, env, specs })).toEqual({ targets: [{ path: sharedSkill, state: 'current' }] });
+
+    // Once ~/.claude exists, it becomes an active target.
+    mkdirSync(claudeDir, { mode: 0o755 });
+    expect(statusSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'current' },
+        { path: claudeSkill, state: 'absent' },
+      ],
+    });
+
+    // If an unrecorded file has exact current text, install records it as unchanged.
+    mkdirSync(join(claudeDir, 'skills', REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    writeFileSync(claudeSkill, REACH_SKILL_TEXT, 'utf8');
+    expect(installSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'unchanged' },
+        { path: claudeSkill, state: 'unchanged' },
+      ],
+    });
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))[claudeSkill]).toBe(REACH_SKILL_SHA256);
+
+    // Simulate an older version whose sha256 matches the recorded hash -> status outdated, install upgrades.
+    const oldText = '---\nname: aio-reach\ndescription: old\n---\nold body\n';
+    writeFileSync(claudeSkill, oldText, 'utf8');
+    const records = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, string>;
+    records[claudeSkill] = sha(oldText);
+    writeFileSync(stateFile, JSON.stringify(records, null, 2) + '\n', 'utf8');
+
+    expect(statusSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'current' },
+        { path: claudeSkill, state: 'outdated' },
+      ],
+    });
+    expect(installSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'unchanged' },
+        { path: claudeSkill, state: 'updated' },
+      ],
+    });
+    expect(readFileSync(claudeSkill, 'utf8')).toBe(REACH_SKILL_TEXT);
+
+    // Remove deletes our files, drops empty aio-reach dirs, and prunes state.
+    expect(removeSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'removed' },
+        { path: claudeSkill, state: 'removed' },
+      ],
+    });
+    expect(existsSync(join(home, '.agents', 'skills', REACH_SKILL_NAME))).toBe(false);
+    expect(existsSync(join(claudeDir, 'skills', REACH_SKILL_NAME))).toBe(false);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual({});
+    expect(removeSkill({ home, env, specs })).toEqual({
+      targets: [
+        { path: sharedSkill, state: 'absent' },
+        { path: claudeSkill, state: 'absent' },
+      ],
+    });
+  });
+
+  it('never overwrites or removes a user-edited or foreign SKILL.md #SK-1', () => {
+    const { home, env } = makeHomeEnv();
+    const sharedSkill = join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md');
+
+    expect(installSkill({ home, env }).targets).toEqual([{ path: sharedSkill, state: 'installed' }]);
+
+    const custom = `${REACH_SKILL_TEXT}\n# my custom note\n`;
+    writeFileSync(sharedSkill, custom, 'utf8');
+
+    expect(statusSkill({ home, env })).toEqual({
+      targets: [{ path: sharedSkill, state: 'modified', note: 'left as is' }],
+    });
+    expect(installSkill({ home, env })).toEqual({
+      targets: [{ path: sharedSkill, state: 'modified', note: 'left as is' }],
+    });
+    expect(readFileSync(sharedSkill, 'utf8')).toBe(custom);
+
+    expect(removeSkill({ home, env })).toEqual({
+      targets: [{ path: sharedSkill, state: 'modified', note: 'left as is' }],
+    });
+    expect(readFileSync(sharedSkill, 'utf8')).toBe(custom);
+  });
+
+  it('refuses symlinks, 0o022 writable dirs/files, foreign uid, and unsafe skills.json state dir/file #SK-1', () => {
+    const { root, home, stateHome, env } = makeHomeEnv();
+    const decoy = join(root, 'decoy');
+    mkdirSync(decoy, { recursive: true });
+
+    // 1. Symlink base dir -> unsafe.
+    mkdirSync(join(home, '.agents'), { recursive: true });
+    symlinkSync(decoy, join(home, '.agents', 'skills'));
+    const symBase = installSkill({ home, env });
+    expect(symBase.targets[0]?.state).toBe('unsafe');
+    expect(symBase.targets[0]?.note).toBe('not ours');
+    expect(existsSync(join(decoy, REACH_SKILL_NAME))).toBe(false);
+
+    // 2. Symlink skill folder -> unsafe.
+    const customBase = join(root, 'custom-base');
+    mkdirSync(customBase, { mode: 0o755 });
+    symlinkSync(decoy, join(customBase, REACH_SKILL_NAME));
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [customBase] }).targets[0]?.state).toBe('unsafe');
+
+    // 3. Symlink SKILL.md -> unsafe.
+    const symFileBase = join(root, 'sym-file-base');
+    mkdirSync(join(symFileBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    const realFile = join(decoy, 'real.md');
+    writeFileSync(realFile, 'do not touch', 'utf8');
+    symlinkSync(realFile, join(symFileBase, REACH_SKILL_NAME, 'SKILL.md'));
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [symFileBase] }).targets[0]?.state).toBe('unsafe');
+    expect(readFileSync(realFile, 'utf8')).toBe('do not touch');
+
+    // 4. 0o022 group/world-writable base dir -> unsafe.
+    const writableBase = join(root, 'writable-base');
+    mkdirSync(writableBase, { mode: 0o777 });
+    chmodSync(writableBase, 0o775);
+    const wRes = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableBase] });
+    expect(wRes.targets[0]?.state).toBe('unsafe');
+    expect(wRes.targets[0]?.note).toContain('unsafe dir');
+
+    // 5. Foreign uid -> not ours.
+    const cleanBase = join(root, 'foreign-base');
+    mkdirSync(cleanBase, { mode: 0o755 });
+    const realGetuid = process.getuid;
+    vi.spyOn(process, 'getuid').mockImplementation(() => (realGetuid ? realGetuid.call(process) + 1 : 99999));
+    const uidRes = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] });
+    expect(uidRes.targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    vi.restoreAllMocks();
+
+    // 6. Unsafe state dir (0777) or symlinked skills.json throws SkillStateError.
+    const badStateDir = join(stateHome, 'agents-io');
+    mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
+    chmodSync(badStateDir, 0o777);
+    expect(() => installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] })).toThrow(SkillStateError);
+
+    chmodSync(badStateDir, 0o700);
+    symlinkSync(realFile, join(badStateDir, 'skills.json'));
+    expect(() => installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] })).toThrow(SkillStateError);
+  });
+
+  it('daemon CLI supports install/status/remove --dir --json without config, uses aio.config.json harness configDir, enforces non-local --tenant guard, and prints serve hint #SK-1', async () => {
+    const { root, home, env } = makeHomeEnv();
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.HOME = home;
+    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevXdg;
+    });
+
+    // No aio.config.json in cwd or --config -> still succeeds.
+    const customDir = join(root, 'explicit-skills');
+    const missingConfig = join(root, 'does-not-exist.json');
+    const res1 = await cli(['skill', 'install', '--config', missingConfig, '--dir', customDir, '--json']);
+    expect(res1.code).toBe(0);
+    const parsed1 = JSON.parse(res1.out) as { targets: { path: string; state: string }[] };
+    expect(parsed1.targets).toEqual([
+      { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
+      { path: join(customDir, REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
+    ]);
+
+    // Hint disappears once current skill is installed, reappears after remove.
+    expect(serveSkillHint({ configPath: missingConfig, env })).toBeUndefined();
+
+    // Config with custom claude-code instance configDir adds <configDir>/skills when it exists.
+    const instConfigDir = join(root, 'claude-instance');
+    mkdirSync(instConfigDir, { mode: 0o755 });
+    const cfgPath = join(root, 'aio.config.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: join(root, 'data'),
+        harnesses: {
+          main: { use: 'claude-code', configDir: instConfigDir },
+          absent: { use: 'claude-code', configDir: join(root, 'missing-instance') },
+        },
+      }),
+    );
+
+    const statusRes = await cli(['skill', 'status', '--config', cfgPath, '--json']);
+    expect(statusRes.code).toBe(0);
+    const statusParsed = JSON.parse(statusRes.out) as { targets: { path: string; state: string }[] };
+    expect(statusParsed.targets).toEqual([
+      { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'current' },
+      { path: join(instConfigDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'absent' },
+    ]);
+
+    const rmRes = await cli(['skill', 'remove', '--config', cfgPath, '--dir', customDir, '--json']);
+    expect(rmRes.code).toBe(0);
+    expect(serveSkillHint({ configPath: cfgPath, env })).toContain('aio skill install');
+
+    // Help works.
+    const helpRes = await cli(['skill', '--help']);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.out).toContain('aio skill');
+
+    // Non-local --tenant: refuses host-home writes without --dir, allows explicit --dir without touching host home.
+    const hostCfg = join(root, 'host.config.json');
+    const tenantHome = join(root, 'tenants', 'bob');
+    mkdirSync(tenantHome, { recursive: true, mode: 0o700 });
+    writeFileSync(join(tenantHome, '.env.live'), '', { mode: 0o600 });
+    writeFileSync(join(tenantHome, 'aio.config.json'), JSON.stringify({ dataDir: '.', harnesses: { main: { use: 'remote', machine: 'm', target: 'claude-code' } } }));
+    writeFileSync(
+      hostCfg,
+      JSON.stringify({
+        dataDir: root,
+        harnesses: { main: { use: 'remote', machine: 'm', target: 'claude-code' } },
+        tenants: { dir: join(root, 'tenants') },
+      }),
+    );
+
+    const errInstall = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install'], env).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(exitCodeFor(errInstall)).toBe(77);
+    expect(existsSync(join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
+
+    const errRemove = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'remove'], env).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(exitCodeFor(errRemove)).toBe(77);
+
+    const tenantSkillDir = join(root, 'bob-skills');
+    const okTenant = await cli(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install', '--dir', tenantSkillDir, '--json']);
+    expect(okTenant.code).toBe(0);
+    expect(JSON.parse(okTenant.out)).toEqual({
+      targets: [{ path: join(tenantSkillDir, REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' }],
+    });
+    expect(existsSync(join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(tenantHome, 'skills.json'))).toBe(true);
+
+    // Non-local --tenant: status without --dir is refused, and --dir ~/... is rejected & contained.
+    const errStatus = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'status'], env).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(exitCodeFor(errStatus)).toBe(77);
+
+    const errTildeInstall = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install', '--dir', '~/escaped'], env).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(exitCodeFor(errTildeInstall)).toBe(77);
+    expect(existsSync(join(home, 'escaped'))).toBe(false);
+
+    const errTildeStatus = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'status', '--dir', '~/escaped'], env).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(exitCodeFor(errTildeStatus)).toBe(77);
+
+    const collectedNonLocal = collectDaemonSkillOptions({
+      configPath: hostCfg,
+      dir: '~/contained',
+      env,
+      tenant: { name: 'bob', path: join(tenantHome, 'aio.config.json'), local: false },
+    });
+    expect(collectedNonLocal.home).toBe(tenantHome);
+    expect(collectedNonLocal.includeDefaultTargets).toBe(false);
+  });
+
+  it('hardens remove/status against symlinks, 0o022 modes, unsafe existing parents, ENOTDIR ancestors, non-empty dirs, and reconciles state #SK-1', () => {
+    const { root, home, stateHome, env } = makeHomeEnv('aio-skill-hard-');
+    const decoy = join(root, 'decoy');
+    mkdirSync(decoy, { recursive: true, mode: 0o755 });
+    const decoyFile = join(decoy, 'target.md');
+    writeFileSync(decoyFile, 'keep me', 'utf8');
+
+    // 1. removeSkill leaves non-empty aio-reach/ folder intact when another file exists inside it.
+    const nonEmptyBase = join(root, 'non-empty');
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [nonEmptyBase] }).targets[0]?.state).toBe('installed');
+    const extraInside = join(nonEmptyBase, REACH_SKILL_NAME, 'notes.txt');
+    writeFileSync(extraInside, 'user note', 'utf8');
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [nonEmptyBase] }).targets[0]?.state).toBe('removed');
+    expect(existsSync(join(nonEmptyBase, REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
+    expect(readFileSync(extraInside, 'utf8')).toBe('user note');
+
+    // 2. removeSkill and statusSkill against symlinked skill dir and symlinked SKILL.md.
+    const symDirBase = join(root, 'sym-skill-dir');
+    mkdirSync(symDirBase, { mode: 0o755 });
+    symlinkSync(decoy, join(symDirBase, REACH_SKILL_NAME));
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [symDirBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [symDirBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+
+    const symFileBase = join(root, 'sym-skill-file');
+    mkdirSync(join(symFileBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    symlinkSync(decoyFile, join(symFileBase, REACH_SKILL_NAME, 'SKILL.md'));
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [symFileBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [symFileBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(readFileSync(decoyFile, 'utf8')).toBe('keep me');
+
+    // 3. 0o022 writable aio-reach dir and 0o022 writable SKILL.md.
+    const writableDirBase = join(root, 'writable-skill-dir');
+    mkdirSync(join(writableDirBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    writeFileSync(join(writableDirBase, REACH_SKILL_NAME, 'SKILL.md'), REACH_SKILL_TEXT, 'utf8');
+    chmodSync(join(writableDirBase, REACH_SKILL_NAME), 0o775);
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableDirBase] }).targets[0]?.state).toBe('unsafe');
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableDirBase] }).targets[0]?.state).toBe('unsafe');
+    expect(existsSync(join(writableDirBase, REACH_SKILL_NAME, 'SKILL.md'))).toBe(true);
+
+    const writableFileBase = join(root, 'writable-skill-file');
+    mkdirSync(join(writableFileBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    const writableFile = join(writableFileBase, REACH_SKILL_NAME, 'SKILL.md');
+    writeFileSync(writableFile, REACH_SKILL_TEXT, 'utf8');
+    chmodSync(writableFile, 0o664);
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableFileBase] }).targets[0]?.state).toBe('unsafe');
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableFileBase] }).targets[0]?.state).toBe('unsafe');
+    expect(existsSync(writableFile)).toBe(true);
+
+    // 4. Symlinked and 0o022 writable parent dir when <base> exists!
+    const symParentReal = join(root, 'sym-parent-real');
+    mkdirSync(join(symParentReal, 'skills', REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    writeFileSync(join(symParentReal, 'skills', REACH_SKILL_NAME, 'SKILL.md'), REACH_SKILL_TEXT, 'utf8');
+    const symParentLink = join(root, 'sym-parent-link');
+    symlinkSync(symParentReal, symParentLink);
+    const symParentBase = join(symParentLink, 'skills');
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+
+    const writableParent = join(root, 'writable-parent');
+    const writableParentBase = join(writableParent, 'skills');
+    mkdirSync(join(writableParentBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    writeFileSync(join(writableParentBase, REACH_SKILL_NAME, 'SKILL.md'), REACH_SKILL_TEXT, 'utf8');
+    chmodSync(writableParent, 0o775);
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableParentBase] }).targets[0]?.state).toBe('unsafe');
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableParentBase] }).targets[0]?.state).toBe('unsafe');
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableParentBase] }).targets[0]?.state).toBe('unsafe');
+
+    // 5. ENOTDIR parent file -> unsafe without throwing, and ENOTDIR state parent -> SkillStateError.
+    const parentFile = join(root, 'parent-is-file');
+    writeFileSync(parentFile, 'not a dir', 'utf8');
+    const enotdirBase = join(parentFile, 'skills', 'nested');
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
+    expect(() => statusSkill({ home, env, stateFile: join(parentFile, 'agents-io', 'skills.json'), includeDefaultTargets: false, extraDirs: [nonEmptyBase] })).toThrow(SkillStateError);
+
+    // 6. Vanished record pruning (missing + ENOTDIR) and stale-hash + current-text reconciliation.
+    const stateFile = resolveSkillStatePath({ home, env });
+    const reconcileBase = join(root, 'reconcile');
+    const reconcileSkill = join(reconcileBase, REACH_SKILL_NAME, 'SKILL.md');
+    mkdirSync(join(reconcileBase, REACH_SKILL_NAME), { recursive: true, mode: 0o755 });
+    writeFileSync(reconcileSkill, REACH_SKILL_TEXT, 'utf8');
+    const vanishedMissing = join(root, 'vanished', 'aio-reach', 'SKILL.md');
+    const vanishedEnotdir = join(parentFile, 'old', 'aio-reach', 'SKILL.md');
+    mkdirSync(join(stateHome, 'agents-io'), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        [vanishedMissing]: sha('old'),
+        [vanishedEnotdir]: sha('old'),
+        [reconcileSkill]: sha('stale-old-version'),
+      }),
+      { mode: 0o600 },
+    );
+    const reconciled = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [reconcileBase] });
+    expect(reconciled).toEqual({ targets: [{ path: reconcileSkill, state: 'unchanged' }] });
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual({
+      [reconcileSkill]: REACH_SKILL_SHA256,
+    });
+  });
+
+  it('daemon CLI returns exit 1 on state/IO error with --json and exit 2 on invalid args or disallowed flags #SK-1', async () => {
+    const { root, home, stateHome, env } = makeHomeEnv('aio-skill-cli-err-');
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.HOME = home;
+    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevXdg;
+    });
+
+    // Exit 1 on state/IO error with --json.
+    const badStateDir = join(stateHome, 'agents-io');
+    mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
+    chmodSync(badStateDir, 0o777);
+    const errRes = await cli(['skill', 'install', '--json']);
+    expect(errRes.code).toBe(1);
+    expect(JSON.parse(errRes.out)).toMatchObject({
+      ok: false,
+      error: { code: 'skill_io_failed' },
+    });
+    expect(errRes.err).toContain('aio skill:');
+
+    // Exit 2 cases.
+    const exit2Cases: string[][] = [
+      ['skill'],
+      ['skill', 'bogus'],
+      ['skill', 'install', 'extra'],
+      ['skill', 'install', '--dir', ''],
+      ['skill', 'install', '--force'],
+      ['skill', 'status', '--dry-run'],
+    ];
+    for (const argv of exit2Cases) {
+      const thrown = await main(argv, env).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(exitCodeFor(thrown), `expected exit 2 for ${argv.join(' ')}`).toBe(2);
+    }
+  });
+});

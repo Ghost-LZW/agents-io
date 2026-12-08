@@ -25,6 +25,7 @@ import {
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 import { DAEMON_REPO_ROOT, readReleaseVersion, resolveReleaseRoot } from './release.js';
+import { serveSkillHint } from './skill-cmd.js';
 import { Tenants, type TenantsHealthProbe } from './tenants.js';
 
 export { readReleaseVersion, resolveReleaseRoot };
@@ -905,6 +906,12 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       `[aio] serving (keeper slot ${process.env.AIO_SLOT ?? '?'} v${info.version}) on ${c.socketPath} (host token in ${tokenPath(c.socketPath)})`,
     );
     if (gw.console) console.error(`[aio] console API on ${gw.console.url}`);
+    try {
+      const skillHint = serveSkillHint({ configPath: c.source?.path, env: process.env });
+      if (skillHint) console.error(skillHint);
+    } catch {
+      // Best-effort hint only.
+    }
 
     // Run default harness version probe asynchronously AFTER `serving` so it never blocks cutover.
     void gw
