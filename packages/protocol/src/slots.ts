@@ -79,6 +79,25 @@ export const HandoverMetrics = Type.Object({
 });
 export type HandoverMetrics = Static<typeof HandoverMetrics>;
 
+/** Replay progress reported by the host and its modules on health probes. */
+export const ReplayProgress = Type.Object({
+  eventsApplied: NonNegInt,
+  queuedEvents: NonNegInt,
+  unackedBytes: NonNegInt,
+});
+export type ReplayProgress = Static<typeof ReplayProgress>;
+
+/** Latest health telemetry reported by the active daemon over the keeper probe. */
+export const HostHealthSnapshot = Type.Object({
+  at: Type.Number(),
+  ok: Type.Boolean(),
+  eventLoopLagMs: NonNegNum,
+  maxEventLoopDelayMs: Type.Optional(NonNegNum),
+  replay: Type.Optional(ReplayProgress),
+  unresponsiveSince: Type.Optional(Type.Number()),
+});
+export type HostHealthSnapshot = Static<typeof HostHealthSnapshot>;
+
 /** Active probation window state while a newly promoted slot proves health. */
 export const ProbationState = Type.Object({
   version: Type.String({ minLength: 1 }),
@@ -89,6 +108,7 @@ export const ProbationState = Type.Object({
   remainingMs: NonNegNum,
   healthyProbes: NonNegInt,
   consecutiveMisses: NonNegInt,
+  unresponsiveSince: Type.Optional(Type.Number()),
 });
 export type ProbationState = Static<typeof ProbationState>;
 
@@ -112,6 +132,7 @@ export const HostSlotsStatus = Type.Object({
     b: Type.Optional(SlotEntry),
   }),
   probation: Type.Optional(ProbationState),
+  health: Type.Optional(HostHealthSnapshot),
   failed: Type.Array(FailedVersion),
   lastHandover: Type.Optional(HandoverMetrics),
   degradedReason: Type.Optional(Type.String()),
@@ -256,6 +277,8 @@ export const DaemonHealthyMsg = Type.Object({
   ok: Type.Boolean(),
   reason: Type.Optional(Type.String()),
   eventLoopLagMs: NonNegNum,
+  maxEventLoopDelayMs: Type.Optional(NonNegNum),
+  replay: Type.Optional(ReplayProgress),
   sqliteOk: Type.Boolean(),
   channelsFailed: NonNegInt,
   channelsDisconnected: NonNegInt,

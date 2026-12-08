@@ -32,6 +32,7 @@ import type {
   AdminModule,
   AdminSession,
   AdminStatus,
+  ReplayProgress,
   BodyOf,
   ChannelAdapter,
   ClientCommand,
@@ -893,6 +894,27 @@ export class ModuleHost {
   /** `GET /api/status` `modules`: every registered module; `status` from a module that runs. */
   status(): AdminModule[] {
     return this.report().modules;
+  }
+
+  /** Aggregate replay progress across all started modules that implement `replayProgress()`. */
+  replayProgress(): ReplayProgress | undefined {
+    let replay: ReplayProgress | undefined;
+    for (const m of this.all) {
+      if (!m.started || typeof m.instance?.replayProgress !== 'function') continue;
+      try {
+        const r = m.instance.replayProgress();
+        if (!replay) {
+          replay = { eventsApplied: r.eventsApplied, queuedEvents: r.queuedEvents, unackedBytes: r.unackedBytes };
+        } else {
+          replay.eventsApplied += r.eventsApplied;
+          replay.queuedEvents += r.queuedEvents;
+          replay.unackedBytes += r.unackedBytes;
+        }
+      } catch {
+        // Ignore transient module replay telemetry errors during health probe.
+      }
+    }
+    return replay;
   }
 
   /**

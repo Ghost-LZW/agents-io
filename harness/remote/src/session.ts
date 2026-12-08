@@ -581,24 +581,42 @@ export class RemoteSession implements HarnessSession, BindingSession {
         }
       }
       const fx = out.effects;
-      if (this.observe && fx.nativeId !== undefined && known !== undefined && fx.nativeId !== known) {
-        // Legacy executor switched conversations in-place: end the old session without stealing the new native id.
-        this.host.droppedX(this.bid, ev.x);
-        this.host.observeEnded(this.sessionKey, 'ended');
-        const newSessionKey = VALID_NATIVE_ID.test(fx.nativeId) ? observeSessionKey(this.machine.machine_id, fx.nativeId) : undefined;
-        yield this.hostNotice(
-          'session_ended',
-          newSessionKey
-            ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
-            : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
-        );
-        const closeCid = execCid.close(this.bid, this.host.hostEpoch, this.gen);
-        if (!this.host.hasCommand(this.bid, closeCid)) {
-          this.host.enqueue(this.bid, 'close', closeCid, { gen: this.gen, reason: 'switched conversation' });
+      if (this.observe && fx.nativeId !== undefined && fx.nativeId !== known) {
+        const switchedKnown = known !== undefined;
+        const foreignOwner = !switchedKnown && !this.host.observedNative(this.sessionKey, fx.nativeId);
+        if (switchedKnown || foreignOwner) {
+          // Legacy executor switched conversations in-place or bound to a native id already owned by another session:
+          // end the old session cleanly without stealing the new native id, and drain/ack queued frames.
+          const drainDropped = () => {
+            while (r.queue.length > 0) {
+              const q = r.queue.shift()!;
+              if ('ev' in q) {
+                if (r.pulledJid !== q.jid) {
+                  r.pulledJid = q.jid;
+                  r.pulledX = 0;
+                }
+                if (q.ev.x > r.pulledX) r.pulledX = q.ev.x;
+                this.host.droppedX(this.bid, q.ev.x);
+              }
+            }
+          };
+          this.host.droppedX(this.bid, ev.x);
+          drainDropped();
+          this.host.observeEnded(this.sessionKey, 'ended');
+          const newSessionKey = VALID_NATIVE_ID.test(fx.nativeId) ? observeSessionKey(this.machine.machine_id, fx.nativeId) : undefined;
+          try {
+            yield this.hostNotice(
+              'session_ended',
+              newSessionKey
+                ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
+                : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
+            );
+          } finally {
+            drainDropped();
+            void this.close(switchedKnown ? 'switched conversation' : 'native id owned by another session');
+          }
+          return;
         }
-        this.host.pump();
-        this.end();
-        return;
       }
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);

@@ -56,6 +56,19 @@ const probationStatus = {
     remainingMs: 540000,
     healthyProbes: 30,
     consecutiveMisses: 0,
+    unresponsiveSince: 1733600050000,
+  },
+  health: {
+    at: 1733600060000,
+    ok: true,
+    eventLoopLagMs: 12,
+    maxEventLoopDelayMs: 42,
+    replay: {
+      eventsApplied: 500,
+      queuedEvents: 12,
+      unackedBytes: 4096,
+    },
+    unresponsiveSince: 1733600050000,
   },
   failed: [{ version: '0.1.9', at: 1733550000000, stage: 'probation', reason: 'health probe missed 3x' }],
   lastHandover: {
@@ -131,6 +144,8 @@ describe('two-slot protocol schemas', () => {
     expect(check(HostSlotsStatus, { ...probationStatus, probation: { ...probationStatus.probation, consecutiveMisses: -1 } })).toBe(false);
     expect(check(HostSlotsStatus, { ...probationStatus, lastHandover: { ...probationStatus.lastHandover, handoverMs: -5 } })).toBe(false);
     expect(check(HostSlotsStatus, { ...steadyStatus, slots: { a: { ...slotA, schemaVersion: 1.5 } } })).toBe(false);
+    expect(check(HostSlotsStatus, { ...probationStatus, health: { ...probationStatus.health, eventLoopLagMs: -1 } })).toBe(false);
+    expect(check(HostSlotsStatus, { ...probationStatus, health: { ...probationStatus.health, replay: { eventsApplied: -1, queuedEvents: 0, unackedBytes: 0 } } })).toBe(false);
   });
 
   it('validates KeeperToDaemonMsg and DaemonToKeeperMsg IPC unions and rejects malformed frames #TS-10 #PR-1', () => {
@@ -186,6 +201,8 @@ describe('two-slot protocol schemas', () => {
         id: 'h_1',
         ok: true,
         eventLoopLagMs: 4.5,
+        maxEventLoopDelayMs: 28,
+        replay: { eventsApplied: 100, queuedEvents: 0, unackedBytes: 0 },
         sqliteOk: true,
         channelsFailed: 0,
         channelsDisconnected: 0,

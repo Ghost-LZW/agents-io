@@ -46,9 +46,13 @@ export function observeAdapter(kernel: KernelContext, host: () => ExecutorHost):
   });
 }
 
-/** Reopen the adopted sessions' lanes (eagerly: their events flow without a turn), at the feature's start. */
-export function reopenAdopted(kernel: KernelContext, host: ExecutorHost): void {
+/** Reopen the adopted sessions' lanes (eagerly: their events flow without a turn), at start or on machine reconnect. */
+export function reopenAdopted(kernel: KernelContext, host: ExecutorHost, machineId?: string): void {
+  const inFlight = inFlightAdoptions.get(kernel);
   for (const row of host.observeRows()) {
+    if (machineId !== undefined && row.machine_id !== machineId) continue;
+    if (host.hasLiveObserveSession(row.session_key, OBSERVE_AGENT)) continue;
+    if (inFlight?.has(row.session_key)) continue;
     let lastNative: string | undefined;
     try {
       const ids = JSON.parse(row.native_ids) as unknown;

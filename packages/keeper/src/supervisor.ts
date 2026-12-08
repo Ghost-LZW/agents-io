@@ -24,6 +24,7 @@ import {
   type DaemonServingChannel,
   type DaemonServingMsg,
   type DaemonToKeeperMsg,
+  type HostHealthSnapshot,
   type HostSlotsStatus,
   type KeeperDrainReason,
   type KeeperToDaemonMsg,
@@ -103,6 +104,7 @@ export interface KeeperTimingConfig {
   probationMs: number;
   healthIntervalMs: number;
   healthTimeoutMs: number;
+  healthUnresponsiveMs: number;
   healthMisses: number;
   channelGraceMs: number;
   steadyHealthIntervalMs: number;
@@ -180,6 +182,7 @@ export function resolveKeeperTimingConfig(opts: Partial<KeeperTimingConfig> = {}
     probationMs: opts.probationMs ?? readEnvInt('AIO_KEEPER_PROBATION_MS') ?? 600_000,
     healthIntervalMs: opts.healthIntervalMs ?? readEnvInt('AIO_KEEPER_HEALTH_INTERVAL_MS') ?? 2_000,
     healthTimeoutMs: opts.healthTimeoutMs ?? readEnvInt('AIO_KEEPER_HEALTH_TIMEOUT_MS') ?? 5_000,
+    healthUnresponsiveMs: opts.healthUnresponsiveMs ?? readEnvInt('AIO_KEEPER_HEALTH_UNRESPONSIVE_MS') ?? 60_000,
     healthMisses: opts.healthMisses ?? readEnvInt('AIO_KEEPER_HEALTH_MISSES') ?? 3,
     channelGraceMs: opts.channelGraceMs ?? readEnvInt('AIO_KEEPER_CHANNEL_GRACE_MS') ?? 30_000,
     steadyHealthIntervalMs: opts.steadyHealthIntervalMs ?? readEnvInt('AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS') ?? 30_000,
@@ -414,6 +417,7 @@ class ManagedChild {
   serving: DaemonServingMsg | null = null;
   released: DaemonReleasedMsg | null = null;
   fatal: DaemonFatalMsg | null = null;
+  onHealthy: ((msg: DaemonHealthyMsg, at: number) => void) | null = null;
 
   private readonly transport: ChildTransport;
   private readonly waiters = new Set<(msg: DaemonToKeeperMsg) => void>();
@@ -439,6 +443,7 @@ class ManagedChild {
       else if (raw.t === 'serving') this.serving = raw;
       else if (raw.t === 'released') this.released = raw;
       else if (raw.t === 'fatal') this.fatal = raw;
+      else if (raw.t === 'healthy') this.onHealthy?.(raw, Date.now());
       for (const listener of [...this.waiters]) {
         listener(raw);
       }
@@ -570,6 +575,9 @@ interface ActiveProbation {
   prevConnectedChannels: Set<string>;
   hadConnectedChannels: boolean;
   disconnectSince: number | null;
+  unresponsiveSince: number | null;
+  lastHealthyAt: number | null;
+  wakeSleep?: () => void;
   cancelled: boolean;
   cancelReason?: string;
   donePromise: Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled'>;
@@ -577,8 +585,6 @@ interface ActiveProbation {
 }
 
 // ---- KeeperSupervisor -----------------------------------------------------
-
-const EVENT_LOOP_LAG_LIMIT_MS = 5_000;
 
 export class KeeperSupervisor {
   readonly slotsDir: string;
@@ -609,6 +615,9 @@ export class KeeperSupervisor {
   private steadyHealthTimer: NodeJS.Timeout | null = null;
   private autoReloadTimer: NodeJS.Timeout | null = null;
   private steadyUnhealthySince: number | null = null;
+  private steadyUnresponsiveSince: number | null = null;
+  private lastHealth: HostHealthSnapshot | null = null;
+  private readonly pendingHealthProbes = new Set<string>();
   private consecutiveQuickCrashes = 0;
   private lastKnownConnectedChannels = new Set<string>();
   private lastKnownHadConnectedChannels = false;
@@ -757,6 +766,7 @@ export class KeeperSupervisor {
     if (this.probation) {
       this.probation.cancelled = true;
       this.probation.cancelReason = 'shutdown';
+      this.probation.wakeSleep?.();
       this.probation.resolveDone('cancelled');
       this.probation = null;
     }
@@ -835,8 +845,18 @@ export class KeeperSupervisor {
         remainingMs: Math.max(0, p.endsAt - Date.now()),
         healthyProbes: p.healthyProbes,
         consecutiveMisses: p.consecutiveMisses,
+        ...(p.unresponsiveSince !== null ? { unresponsiveSince: p.unresponsiveSince } : {}),
       };
     }
+
+    const activeUnresponsiveSince =
+      this.probation?.unresponsiveSince ?? (this.state === 'steady' ? this.steadyUnresponsiveSince : null);
+    const healthView: HostHealthSnapshot | undefined = this.lastHealth
+      ? {
+          ...this.lastHealth,
+          ...(activeUnresponsiveSince !== null ? { unresponsiveSince: activeUnresponsiveSince } : {}),
+        }
+      : undefined;
 
     const status: HostSlotsStatus = {
       keeperVersion: this.keeperVersion,
@@ -857,6 +877,7 @@ export class KeeperSupervisor {
     };
 
     if (probationView) status.probation = probationView;
+    if (healthView) status.health = healthView;
     if (this.keeperState.lastHandover) status.lastHandover = this.keeperState.lastHandover;
     if (this.degradedReason) status.degradedReason = this.degradedReason;
     if (this.backupPath) status.backupPath = this.backupPath;
@@ -928,14 +949,16 @@ export class KeeperSupervisor {
       socket = await connectUnixSocket(expectedAdoptSock, handshakeTimeoutMs);
 
       const gen = ++this.gen;
-      const child = ManagedChild.fromAdopted(
-        adopt.slot,
-        meta.version,
-        gen,
-        adopt.pid,
-        adopt.at,
-        socket,
-        this.profile.isExpectedProcess,
+      const child = this.attachHealthObserver(
+        ManagedChild.fromAdopted(
+          adopt.slot,
+          meta.version,
+          gen,
+          adopt.pid,
+          adopt.at,
+          socket,
+          this.profile.isExpectedProcess,
+        ),
       );
       if (!child.send({ t: 'keeper.adopt', token: adopt.token, gen })) {
         throw new Error('failed to send keeper.adopt frame');
@@ -990,6 +1013,9 @@ export class KeeperSupervisor {
 
   private enterDegraded(reason: string, backupPath?: string): void {
     this.stopSteadyHealthLoop();
+    this.steadyUnhealthySince = null;
+    this.steadyUnresponsiveSince = null;
+    this.lastHealth = null;
     this.activeSlot = null;
     this.activeMeta = null;
     this.activeChild = null;
@@ -1038,7 +1064,12 @@ export class KeeperSupervisor {
       stdio,
     });
 
-    return ManagedChild.fromSpawned(slot, meta.version, gen, proc);
+    return this.attachHealthObserver(ManagedChild.fromSpawned(slot, meta.version, gen, proc));
+  }
+
+  private attachHealthObserver(child: ManagedChild): ManagedChild {
+    child.onHealthy = (msg, at) => this.handleIncomingHealthy(child, msg, at);
+    return child;
   }
 
   /**
@@ -1109,16 +1140,24 @@ export class KeeperSupervisor {
     return { released: finalReleased, forcedKill };
   }
 
-  private async probeHealth(child: ManagedChild): Promise<DaemonHealthyMsg> {
+  private async probeHealth(
+    child: ManagedChild,
+    timeoutMs = this.config.healthTimeoutMs,
+  ): Promise<DaemonHealthyMsg> {
     const id = nextId('h');
-    const sent = child.send({ t: 'health', id });
-    if (!sent) {
-      throw new Error('daemon IPC channel disconnected');
+    this.pendingHealthProbes.add(id);
+    try {
+      const sent = child.send({ t: 'health', id });
+      if (!sent) {
+        throw new Error('daemon IPC channel disconnected');
+      }
+      return await child.waitForMessage(
+        (m): m is DaemonHealthyMsg => m.t === 'healthy' && m.id === id,
+        timeoutMs,
+      );
+    } finally {
+      this.pendingHealthProbes.delete(id);
     }
-    return child.waitForMessage(
-      (m): m is DaemonHealthyMsg => m.t === 'healthy' && m.id === id,
-      this.config.healthTimeoutMs,
-    );
   }
 
   private isProbeHealthy(msg: DaemonHealthyMsg): { ok: boolean; immediate?: boolean; reason?: string } {
@@ -1131,13 +1170,43 @@ export class KeeperSupervisor {
     if (!msg.sqliteOk) {
       return { ok: false, reason: 'sqlite health check failed' };
     }
-    if (msg.eventLoopLagMs >= EVENT_LOOP_LAG_LIMIT_MS) {
-      return { ok: false, reason: `event loop lag ${msg.eventLoopLagMs}ms >= ${EVENT_LOOP_LAG_LIMIT_MS}ms` };
-    }
     if (!msg.ok) {
       return { ok: false, reason: msg.reason ?? 'daemon reported unhealthy' };
     }
     return { ok: true };
+  }
+
+  private recordLastHealth(msg: DaemonHealthyMsg, ok: boolean, at: number): void {
+    this.lastHealth = {
+      at,
+      ok,
+      eventLoopLagMs: msg.eventLoopLagMs,
+      ...(msg.maxEventLoopDelayMs !== undefined ? { maxEventLoopDelayMs: msg.maxEventLoopDelayMs } : {}),
+      ...(msg.replay !== undefined ? { replay: msg.replay } : {}),
+    };
+  }
+
+  private handleIncomingHealthy(child: ManagedChild, msg: DaemonHealthyMsg, at: number): void {
+    if (this.stopping || this.activeChild !== child) return;
+    // Live replies whose probe ID is still in `pendingHealthProbes` are evaluated when `probeHealth` resolves;
+    // late replies to timed-out probes still clear unresponsiveness, update `lastHealth`, and evaluate failures.
+    if (this.pendingHealthProbes.has(msg.id)) return;
+
+    if (this.probation && !this.probation.cancelled && this.state === 'probation') {
+      const prob = this.probation;
+      const res = this.applyProbationHealth(prob, msg, at);
+      if (res !== 'ok') {
+        prob.cancelled = true;
+        prob.wakeSleep?.();
+        const failP = this.failProbation(prob, child, res.failReason);
+        this.backgroundOp = this.backgroundOp.catch(() => {}).then(() => failP);
+      }
+      return;
+    }
+
+    if (this.state === 'steady') {
+      this.applySteadyHealth(child, msg, at);
+    }
   }
 
   private recordConnectedChannelsFromServing(serving: DaemonServingMsg): void {
@@ -1163,10 +1232,7 @@ export class KeeperSupervisor {
     if ((!this.lastKnownUsesChannelKeys && this.lastKnownHadConnectedChannels) || !child || child.exited) return;
     try {
       const quickTimeout = Math.min(1_000, this.config.healthTimeoutMs);
-      const msg = await Promise.race([
-        this.probeHealth(child),
-        sleep(quickTimeout).then(() => null),
-      ]);
+      const msg = await this.probeHealth(child, quickTimeout).catch(() => null);
       if (msg) this.recordConnectedChannelsFromHealth(msg);
     } catch {
       // Best-effort pre-cutover probe.
@@ -1196,12 +1262,7 @@ export class KeeperSupervisor {
         throw new Error('one or more channels entered failed state at startup');
       }
       const remaining = Math.max(500, this.config.readyTimeoutMs - (Date.now() - startAt));
-      const health = await Promise.race([
-        this.probeHealth(child),
-        sleep(remaining).then(() => {
-          throw new Error(`readiness health probe timed out after ${this.config.readyTimeoutMs}ms`);
-        }),
-      ]);
+      const health = await this.probeHealth(child, remaining);
       const check = this.isProbeHealthy(health);
       if (!check.ok) {
         throw new Error(`initial health probe failed: ${check.reason}`);
@@ -1268,6 +1329,7 @@ export class KeeperSupervisor {
       this.persistKeeperState();
       this.recordConnectedChannelsFromServing(serving);
       this.recordConnectedChannelsFromHealth(health);
+      this.recordLastHealth(health, true, Date.now());
 
       const elapsed = Date.now() - pending.at;
       const remainingProbationMs = Math.max(this.config.healthIntervalMs, this.config.probationMs - elapsed);
@@ -1309,6 +1371,7 @@ export class KeeperSupervisor {
     this.activeChild = child;
     this.degradedReason = undefined;
     this.steadyUnhealthySince = null;
+    this.steadyUnresponsiveSince = null;
 
     this.keeperState.active = slot;
     this.keeperState.activePid = child.pid;
@@ -1320,7 +1383,10 @@ export class KeeperSupervisor {
     this.persistKeeperState();
 
     this.recordConnectedChannelsFromServing(serving);
-    if (health) this.recordConnectedChannelsFromHealth(health);
+    if (health) {
+      this.recordConnectedChannelsFromHealth(health);
+      this.recordLastHealth(health, true, Date.now());
+    }
     this.setState('steady');
     this.watchSteadyChildExit(child);
     this.startSteadyHealthLoop();
@@ -1408,26 +1474,23 @@ export class KeeperSupervisor {
     this.clearAutoReloadTimer();
   }
 
-  private async runSteadyHealthTick(child: ManagedChild): Promise<void> {
-    if (this.stopping || this.state !== 'steady' || this.activeChild !== child) return;
-    try {
-      const msg = await this.probeHealth(child);
-      if (this.state !== 'steady' || this.activeChild !== child) return;
-      const res = this.isProbeHealthy(msg);
-      if (res.ok) {
-        this.steadyUnhealthySince = null;
-        this.recordConnectedChannelsFromHealth(msg);
-        if (Date.now() - child.startedAt >= this.config.rescueQuickCrashWindowMs) {
-          this.consecutiveQuickCrashes = 0;
-        }
-        return;
+  private applySteadyHealth(child: ManagedChild, msg: DaemonHealthyMsg, at: number): void {
+    const res = this.isProbeHealthy(msg);
+    this.recordLastHealth(msg, res.ok, at);
+    this.steadyUnresponsiveSince = null;
+    if (res.ok) {
+      this.steadyUnhealthySince = null;
+      this.recordConnectedChannelsFromHealth(msg);
+      if (Date.now() - child.startedAt >= this.config.rescueQuickCrashWindowMs) {
+        this.consecutiveQuickCrashes = 0;
       }
-      this.steadyUnhealthySince ??= Date.now();
-    } catch {
-      if (this.state !== 'steady' || this.activeChild !== child) return;
-      this.steadyUnhealthySince ??= Date.now();
+      return;
     }
+    this.steadyUnhealthySince ??= at;
+    this.maybeTriggerSteadyRescue();
+  }
 
+  private maybeTriggerSteadyRescue(): void {
     if (
       this.steadyUnhealthySince !== null &&
       Date.now() - this.steadyUnhealthySince >= this.config.rescueTimeoutMs
@@ -1437,6 +1500,23 @@ export class KeeperSupervisor {
           `active slot unhealthy continuously for >= ${this.config.rescueTimeoutMs}ms`,
         ),
       );
+    }
+  }
+
+  private async runSteadyHealthTick(child: ManagedChild): Promise<void> {
+    if (this.stopping || this.state !== 'steady' || this.activeChild !== child) return;
+    const probeStartedAt = Date.now();
+    try {
+      const msg = await this.probeHealth(child);
+      if (this.state !== 'steady' || this.activeChild !== child) return;
+      this.applySteadyHealth(child, msg, Date.now());
+      return;
+    } catch {
+      if (this.state !== 'steady' || this.activeChild !== child) return;
+      const now = Date.now();
+      this.steadyUnhealthySince ??= now;
+      this.steadyUnresponsiveSince ??= probeStartedAt;
+      this.maybeTriggerSteadyRescue();
     }
   }
 
@@ -1526,6 +1606,7 @@ export class KeeperSupervisor {
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
         this.recordConnectedChannelsFromHealth(health);
+        this.recordLastHealth(health, true, Date.now());
 
         this.startProbation({
           slot: candidate.slot,
@@ -1619,17 +1700,82 @@ export class KeeperSupervisor {
       prevConnectedChannels: params.prevConnectedChannels,
       hadConnectedChannels: params.hadConnectedChannels,
       disconnectSince: initialDisconnectSince,
+      unresponsiveSince: null,
+      lastHealthyAt: null,
       cancelled: false,
       donePromise,
       resolveDone,
     };
 
+    this.steadyUnhealthySince = null;
+    this.steadyUnresponsiveSince = null;
     this.probation = prob;
     this.setState('probation');
 
     const child = this.activeChild!;
     void this.runProbationLoop(prob, child);
     return prob;
+  }
+
+  private applyProbationHealth(
+    prob: ActiveProbation,
+    msg: DaemonHealthyMsg,
+    at: number,
+  ): 'ok' | { failReason: string } {
+    const health = this.isProbeHealthy(msg);
+    this.recordLastHealth(msg, health.ok, at);
+    const wasUnresponsive = prob.unresponsiveSince !== null;
+    prob.unresponsiveSince = null;
+    prob.lastHealthyAt = Math.max(prob.lastHealthyAt ?? 0, at);
+
+    if (!health.ok) {
+      if (health.immediate) {
+        return { failReason: health.reason ?? 'immediate health failure' };
+      }
+      prob.consecutiveMisses++;
+      this.syncStatusToDaemon();
+      if (prob.consecutiveMisses >= this.config.healthMisses) {
+        return { failReason: `health probe failed ${prob.consecutiveMisses}x: ${health.reason ?? 'unhealthy'}` };
+      }
+      return 'ok';
+    }
+
+    // Check channel disconnect regression (`channelGraceMs`).
+    let hasDisconnectRegression = false;
+    let disconnectDetail = '';
+    if (msg.connectedChannelKeys !== undefined) {
+      if (prob.prevConnectedChannels.size > 0) {
+        const currentKeys = new Set(msg.connectedChannelKeys);
+        const missing = [...prob.prevConnectedChannels].filter((k) => !currentKeys.has(k));
+        if (missing.length > 0) {
+          hasDisconnectRegression = true;
+          disconnectDetail = `missing=${missing.join(',')}`;
+        }
+      }
+    } else {
+      hasDisconnectRegression =
+        msg.channelsDisconnected > 0 && (prob.hadConnectedChannels || prob.prevConnectedChannels.size > 0);
+      if (hasDisconnectRegression) {
+        disconnectDetail = `disconnected=${msg.channelsDisconnected}`;
+      }
+    }
+
+    if (hasDisconnectRegression) {
+      prob.disconnectSince ??= at;
+      if (at - prob.disconnectSince > this.config.channelGraceMs) {
+        return { failReason: `channel disconnected > ${this.config.channelGraceMs}ms (${disconnectDetail})` };
+      }
+    } else {
+      prob.disconnectSince = null;
+      this.recordConnectedChannelsFromHealth(msg);
+    }
+
+    prob.consecutiveMisses = 0;
+    prob.healthyProbes++;
+    if (wasUnresponsive) {
+      this.syncStatusToDaemon();
+    }
+    return 'ok';
   }
 
   private async runProbationLoop(prob: ActiveProbation, child: ManagedChild): Promise<void> {
@@ -1651,22 +1797,52 @@ export class KeeperSupervisor {
           }
           // Do not confirm probation while a previously-connected channel is actively disconnected;
           // keep polling until it reconnects or exceeds `channelGraceMs`.
-        } else {
+        } else if (prob.unresponsiveSince !== null) {
+          const elapsedUnresp = Date.now() - prob.unresponsiveSince;
+          if (elapsedUnresp >= this.config.healthUnresponsiveMs) {
+            await this.failProbation(
+              prob,
+              child,
+              `daemon unresponsive to health probes for >= ${this.config.healthUnresponsiveMs}ms`,
+            );
+            return;
+          }
+          // Do not confirm probation while daemon is unresponsive; wait for late/next reply or timeout.
+        } else if (prob.consecutiveMisses === 0) {
           await this.confirmProbation(prob, child);
           return;
         }
       }
 
-      const waitMs =
-        remaining > 0
-          ? Math.min(this.config.healthIntervalMs, remaining)
-          : Math.min(
-              this.config.healthIntervalMs,
-              Math.max(10, this.config.channelGraceMs - (Date.now() - (prob.disconnectSince ?? Date.now())) + 5),
-            );
+      let waitMs = this.config.healthIntervalMs;
+      if (remaining > 0) {
+        waitMs = Math.min(this.config.healthIntervalMs, remaining);
+      } else {
+        const caps: number[] = [this.config.healthIntervalMs];
+        if (prob.disconnectSince !== null) {
+          caps.push(Math.max(10, this.config.channelGraceMs - (Date.now() - prob.disconnectSince) + 5));
+        }
+        if (prob.unresponsiveSince !== null) {
+          caps.push(Math.max(10, this.config.healthUnresponsiveMs - (Date.now() - prob.unresponsiveSince) + 5));
+        }
+        waitMs = Math.min(...caps);
+      }
+
+      const sleepCancelable = new Promise<null>((resolveSleep) => {
+        const timer = setTimeout(() => {
+          prob.wakeSleep = undefined;
+          resolveSleep(null);
+        }, waitMs);
+        prob.wakeSleep = () => {
+          clearTimeout(timer);
+          prob.wakeSleep = undefined;
+          resolveSleep(null);
+        };
+      });
+
       const exitedInfo = await Promise.race([
         exitWatcher.then((info) => info ?? null),
-        sleep(waitMs).then(() => null),
+        sleepCancelable,
       ]);
 
       if (prob.cancelled || this.stopping || this.probation !== prob) return;
@@ -1680,79 +1856,32 @@ export class KeeperSupervisor {
       }
 
       // Run a probation health probe.
+      const probeStartedAt = Date.now();
       try {
         const msg = await this.probeHealth(child);
         if (prob.cancelled || this.stopping || this.probation !== prob) return;
 
-        const health = this.isProbeHealthy(msg);
-        if (!health.ok) {
-          if (health.immediate) {
-            await this.failProbation(prob, child, health.reason ?? 'immediate health failure');
-            return;
-          }
-          prob.consecutiveMisses++;
-          this.syncStatusToDaemon();
-          if (prob.consecutiveMisses >= this.config.healthMisses) {
-            await this.failProbation(
-              prob,
-              child,
-              `health probe failed ${prob.consecutiveMisses}x: ${health.reason ?? 'unhealthy'}`,
-            );
-            return;
-          }
-          continue;
+        const res = this.applyProbationHealth(prob, msg, Date.now());
+        if (res !== 'ok') {
+          await this.failProbation(prob, child, res.failReason);
+          return;
         }
-
-        // Check channel disconnect regression (`channelGraceMs`).
-        let hasDisconnectRegression = false;
-        let disconnectDetail = '';
-        if (msg.connectedChannelKeys !== undefined) {
-          if (prob.prevConnectedChannels.size > 0) {
-            const currentKeys = new Set(msg.connectedChannelKeys);
-            const missing = [...prob.prevConnectedChannels].filter((k) => !currentKeys.has(k));
-            if (missing.length > 0) {
-              hasDisconnectRegression = true;
-              disconnectDetail = `missing=${missing.join(',')}`;
-            }
-          }
-        } else {
-          hasDisconnectRegression =
-            msg.channelsDisconnected > 0 && (prob.hadConnectedChannels || prob.prevConnectedChannels.size > 0);
-          if (hasDisconnectRegression) {
-            disconnectDetail = `disconnected=${msg.channelsDisconnected}`;
-          }
-        }
-
-        if (hasDisconnectRegression) {
-          prob.disconnectSince ??= Date.now();
-          if (Date.now() - prob.disconnectSince > this.config.channelGraceMs) {
-            await this.failProbation(
-              prob,
-              child,
-              `channel disconnected > ${this.config.channelGraceMs}ms (${disconnectDetail})`,
-            );
-            return;
-          }
-        } else {
-          prob.disconnectSince = null;
-          this.recordConnectedChannelsFromHealth(msg);
-        }
-
-        prob.consecutiveMisses = 0;
-        prob.healthyProbes++;
       } catch (err) {
         if (prob.cancelled || this.stopping || this.probation !== prob) return;
         if (child.exited) {
           await this.failProbation(prob, child, `process exited during health probe: ${(err as Error).message}`);
           return;
         }
-        prob.consecutiveMisses++;
-        this.syncStatusToDaemon();
-        if (prob.consecutiveMisses >= this.config.healthMisses) {
+        const hadUnresponsive = prob.unresponsiveSince !== null;
+        prob.unresponsiveSince ??= Math.max(probeStartedAt, prob.lastHealthyAt ?? 0);
+        if (!hadUnresponsive) {
+          this.syncStatusToDaemon();
+        }
+        if (Date.now() - prob.unresponsiveSince >= this.config.healthUnresponsiveMs) {
           await this.failProbation(
             prob,
             child,
-            `health probe missed ${prob.consecutiveMisses}x: ${(err as Error).message}`,
+            `daemon unresponsive to health probes for >= ${this.config.healthUnresponsiveMs}ms (${(err as Error).message})`,
           );
           return;
         }
@@ -1872,6 +2001,8 @@ export class KeeperSupervisor {
     reason: string;
   }): Promise<'stepped_back' | 'degraded'> {
     this.stopSteadyHealthLoop();
+    this.steadyUnhealthySince = null;
+    this.steadyUnresponsiveSince = null;
     this.setState('stepping_back');
     const startedAt = Date.now();
 
@@ -2330,12 +2461,7 @@ export class KeeperSupervisor {
             throw new Error('one or more channels entered failed state on activate');
           }
           const remainingReady = Math.max(500, this.config.readyTimeoutMs - (Date.now() - activateStart));
-          initialHealth = await Promise.race([
-            this.probeHealth(spareChild),
-            sleep(remainingReady).then(() => {
-              throw new Error(`readiness gate timed out after ${this.config.readyTimeoutMs}ms`);
-            }),
-          ]);
+          initialHealth = await this.probeHealth(spareChild, remainingReady);
           const healthCheck = this.isProbeHealthy(initialHealth);
           if (!healthCheck.ok) {
             throw new Error(`initial health probe failed: ${healthCheck.reason}`);
@@ -2390,6 +2516,7 @@ export class KeeperSupervisor {
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
         this.recordConnectedChannelsFromHealth(initialHealth);
+        this.recordLastHealth(initialHealth, true, now);
 
         const prob = this.startProbation({
           slot: targetSlot,
@@ -2482,6 +2609,7 @@ export class KeeperSupervisor {
 
       prob.cancelled = true;
       prob.cancelReason = 'operator_rollback';
+      prob.wakeSleep?.();
       this.probation = null;
 
       ctx.emit({ event: 'stepping_back', state: 'stepping_back', message: `rolling back to slot ${targetSlot}` });
@@ -2575,6 +2703,7 @@ export class KeeperSupervisor {
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
         this.recordConnectedChannelsFromHealth(health);
+        this.recordLastHealth(health, true, now);
 
         const prob = this.startProbation({
           slot: targetSlot,

@@ -45,8 +45,12 @@ interface FakeDaemonBehavior {
     channelsTotal?: number;
     tenantsFailed?: number;
     eventLoopLagMs?: number;
+    maxEventLoopDelayMs?: number;
+    replay?: { eventsApplied: number; queuedEvents: number; unackedBytes: number };
     delayMs?: number;
   };
+  /** Delay health replies by `delayMs` starting from the Nth probe (1-indexed, optionally up to `to`). */
+  delayFromProbe?: { from: number; to?: number; delayMs: number };
   /** Fail health probes starting from the Nth probe (1-indexed; 1 is readiness gate, 2+ are probation). */
   failHealthFromProbe?: number;
   /** Report channelsFailed=1 starting from Nth probe. */
@@ -324,6 +328,8 @@ if (args[0] === 'host' && args[1] === 'check') {
           ok,
           reason: ok ? undefined : 'injected unhealthy',
           eventLoopLagMs: h.eventLoopLagMs ?? 1,
+          ...(h.maxEventLoopDelayMs !== undefined ? { maxEventLoopDelayMs: h.maxEventLoopDelayMs } : {}),
+          ...(h.replay !== undefined ? { replay: h.replay } : {}),
           sqliteOk: h.sqliteOk ?? true,
           channelsFailed,
           channelsDisconnected,
@@ -331,7 +337,13 @@ if (args[0] === 'host' && args[1] === 'check') {
           tenantsFailed,
         });
       };
-      if (h.delayMs && h.delayMs > 0) setTimeout(sendReply, h.delayMs);
+      const probeDelay =
+        cur.delayFromProbe &&
+        probeCount >= cur.delayFromProbe.from &&
+        (cur.delayFromProbe.to === undefined || probeCount <= cur.delayFromProbe.to)
+          ? cur.delayFromProbe.delayMs
+          : (h.delayMs ?? 0);
+      if (probeDelay > 0) setTimeout(sendReply, probeDelay);
       else sendReply();
     } else if (msg.t === 'drain') {
       cleanupAdopt();
@@ -1247,5 +1259,123 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(res.ok).toBe(false);
     expect(keeper.getStatus().activeSlot).toBe('a');
     expect(keeper.getStatus().lastHandover?.outcome).toBe('stepped_back');
+  });
+
+  it('tolerates slow/high-lag busy health answers and late healthy replies under healthUnresponsiveMs while reporting health telemetry #TS-6 #TS-10', async () => {
+    const root = makeShortTempDir();
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'sqlite-data');
+
+    const slotA = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+    });
+    // Candidate reports high eventLoopLagMs (8000ms > old 5000ms cutoff) AND delays probation replies
+    // past healthTimeoutMs (60ms) so probes time out and late healthy replies arrive before healthUnresponsiveMs.
+    const slotB = makeFakeDaemonRelease(join(root, 'slot-b'), {
+      version: '1.1.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+      health: {
+        eventLoopLagMs: 8_000,
+        maxEventLoopDelayMs: 9_200,
+        replay: { eventsApplied: 1_234, queuedEvents: 56, unackedBytes: 7_890 },
+      },
+      delayFromProbe: { from: 2, to: 5, delayMs: 85 },
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: slotA,
+      keeperVersion: '1.0.0',
+      ...fastTimings({
+        probationMs: 360,
+        healthIntervalMs: 25,
+        healthTimeoutMs: 55,
+        healthUnresponsiveMs: 450,
+        healthMisses: 3,
+      }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const res = await client.update({ source: slotB, wait: true, waitProbation: true });
+    expect(res.ok).toBe(true);
+
+    const status = keeper.getStatus();
+    expect(status.state).toBe('steady');
+    expect(status.activeSlot).toBe('b');
+    expect(status.failed).toEqual([]);
+    expect(status.health).toBeDefined();
+    expect(status.health?.ok).toBe(true);
+    expect(status.health?.eventLoopLagMs).toBe(8_000);
+    expect(status.health?.maxEventLoopDelayMs).toBe(9_200);
+    expect(status.health?.replay).toEqual({ eventsApplied: 1_234, queuedEvents: 56, unackedBytes: 7_890 });
+    expect(status.health?.unresponsiveSince).toBeUndefined();
+  });
+
+  it('steps back and quarantines on continuous silence past healthUnresponsiveMs and on late unhealthy replies #TS-6', async () => {
+    const root = makeShortTempDir();
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'sqlite-data');
+
+    const slotA = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+    });
+    // 1. Continuous silence past healthUnresponsiveMs (even with probationMs < healthUnresponsiveMs).
+    const slotSilent = makeFakeDaemonRelease(join(root, 'slot-silent'), {
+      version: '1.1.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+      timeoutHealthFromProbe: 2,
+    });
+    // 2. Late unhealthy reply (channelsFailed=1 arriving after probeHealth timed out) must NOT be ignored.
+    const slotLateFail = makeFakeDaemonRelease(join(root, 'slot-late-fail'), {
+      version: '1.2.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+      delayFromProbe: { from: 2, to: 5, delayMs: 85 },
+      channelFailFromProbe: 2,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: slotA,
+      keeperVersion: '1.0.0',
+      ...fastTimings({
+        probationMs: 120,
+        healthIntervalMs: 25,
+        healthTimeoutMs: 50,
+        healthUnresponsiveMs: 220,
+        healthMisses: 3,
+      }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const rSilent = await client.update({ source: slotSilent, wait: true, waitProbation: true });
+    expect(rSilent.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    const silentFail = keeper.getStatus().failed.find((f) => f.version === '1.1.0');
+    expect(silentFail?.reason).toContain('unresponsive');
+
+    const rLateFail = await client.update({ source: slotLateFail, wait: true, waitProbation: true, probationMs: 500 });
+    expect(rLateFail.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    const lateFail = keeper.getStatus().failed.find((f) => f.version === '1.2.0');
+    expect(lateFail?.reason).toContain('channelsFailed=1');
   });
 });

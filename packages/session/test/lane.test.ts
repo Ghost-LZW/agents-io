@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FakeHarness, assertConformingStream, fakeHarnessCaps } from '@agents-io/testkit';
 import type { BodyOf, Decision, HarnessAdapter, HarnessOpenArgs, InputRecord, RunSpec } from '@agents-io/protocol';
@@ -3463,4 +3466,125 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
     expect(activeEntry?.nextActionAt).toBeUndefined();
     await lane.close();
   });
+
+  it('yields macrotasks on time budget during a 20,000-event replay burst while preserving exact order #LN-1', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-lane-yield-'));
+    try {
+      const log = new SqliteSessionLog(join(dir, 'events.sqlite'));
+      const hub = new Hub(log);
+      const h = new ManualHarness();
+      const lane = new Lane({
+        sessionKey: 's_burst',
+        harness: h,
+        hub,
+        policy: policy(),
+        thinkingHeadline: null,
+      });
+
+      await lane.command({ type: 'input', sessionKey: 's_burst', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const sess = h.session!;
+      const turnId = sess.starts[0]!.turnId;
+
+      const TOTAL = 20_000;
+      for (let k = 0; k < TOTAL; k++) {
+        sess.push(
+          { t: 'notice', code: 'other', message: `m-${k}` },
+          { turnId, durability: 'durable', src: { bid: 'b1', x: k + 1 } },
+        );
+      }
+
+      // Sample event-loop `setTimeout(0)` probe latencies concurrently while Lane.consume() drains.
+      const probeDelays: number[] = [];
+      let sampling = true;
+      const sampler = (async () => {
+        while (sampling) {
+          const t0 = performance.now();
+          await new Promise<void>((r) => setTimeout(r, 0));
+          probeDelays.push(performance.now() - t0);
+        }
+      })();
+
+      await until(() => log.head('s_burst') >= TOTAL + 2, 15_000);
+      sampling = false;
+      await sampler;
+
+      const messages = log
+        .read('s_burst', 0, TOTAL + 10)
+        .filter((e) => e.body.t === 'notice' && e.body.message.startsWith('m-'))
+        .map((e) => (e.body as { message: string }).message);
+      expect(messages).toHaveLength(TOTAL);
+      for (let k = 0; k < TOTAL; k++) {
+        if (messages[k] !== `m-${k}`) {
+          throw new Error(`out of order at index ${k}: got ${messages[k]}`);
+        }
+      }
+      probeDelays.sort((a, b) => a - b);
+      const p95DelayMs = probeDelays[Math.floor(probeDelays.length * 0.95)] ?? 0;
+      const maxProbeDelayMs = probeDelays.at(-1) ?? 0;
+      expect(probeDelays.length).toBeGreaterThanOrEqual(10);
+      expect(p95DelayMs).toBeLessThan(250);
+      expect(maxProbeDelayMs).toBeLessThan(1_000);
+
+      sess.complete(turnId, ['i1']);
+      await lane.whenIdle();
+      await lane.close();
+
+      // Concurrent multi-lane burst with >=1.5ms sync work per event must still yield repeatedly (no cross-lane starvation).
+      const busySync = (ms: number) => {
+        const end = performance.now() + ms;
+        while (performance.now() < end) {
+          // simulate slow synchronous persistence/hook work
+        }
+      };
+      const hA = new ManualHarness();
+      const hB = new ManualHarness();
+      const laneA = new Lane({
+        sessionKey: 's_multi_a',
+        harness: hA,
+        hub,
+        policy: policy(),
+        thinkingHeadline: null,
+        onHarnessEvent: () => busySync(1.5),
+      });
+      const laneB = new Lane({
+        sessionKey: 's_multi_b',
+        harness: hB,
+        hub,
+        policy: policy(),
+        thinkingHeadline: null,
+        onHarnessEvent: () => busySync(1.5),
+      });
+      await laneA.command({ type: 'input', sessionKey: 's_multi_a', input: input('go-a', { id: 'ia' }), mode: 'queue' });
+      await laneB.command({ type: 'input', sessionKey: 's_multi_b', input: input('go-b', { id: 'ib' }), mode: 'queue' });
+      await until(() => hA.session?.starts.length === 1 && hB.session?.starts.length === 1);
+      const tA = hA.session!.starts[0]!.turnId;
+      const tB = hB.session!.starts[0]!.turnId;
+      for (let k = 0; k < 80; k++) {
+        hA.session!.push({ t: 'notice', code: 'other', message: `a-${k}` }, { turnId: tA, durability: 'durable' });
+        hB.session!.push({ t: 'notice', code: 'other', message: `b-${k}` }, { turnId: tB, durability: 'durable' });
+      }
+      const multiDelays: number[] = [];
+      let multiSampling = true;
+      const multiSampler = (async () => {
+        while (multiSampling) {
+          const t0 = performance.now();
+          await new Promise<void>((r) => setTimeout(r, 0));
+          multiDelays.push(performance.now() - t0);
+        }
+      })();
+      await until(() => log.head('s_multi_a') >= 82 && log.head('s_multi_b') >= 82, 10_000);
+      multiSampling = false;
+      await multiSampler;
+      expect(multiDelays.length).toBeGreaterThanOrEqual(5);
+      expect(Math.max(...multiDelays)).toBeLessThan(200);
+      hA.session!.complete(tA, ['ia']);
+      hB.session!.complete(tB, ['ib']);
+      await Promise.all([laneA.whenIdle(), laneB.whenIdle()]);
+      await Promise.all([laneA.close(), laneB.close()]);
+      log.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

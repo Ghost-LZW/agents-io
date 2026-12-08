@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, formatRuleDuration, parseRuleDuration, runSecretCli } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, flushAndExit, formatRuleDuration, installStdioEpipeGuard, parseRuleDuration, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -6788,10 +6788,11 @@ export function errorHint(code: number, argv: readonly string[]): string | undef
 
 /** Run the CLI and exit the process with its code (the `aio` bin). */
 export function run(argv: string[]): void {
+  installStdioEpipeGuard();
   // `aio exec`: this process becomes the executor where it can (exec.ts, `execve`); `main` runs it as a child.
   const execve = process.platform === 'win32' || typeof process.execve !== 'function' ? undefined : (file: string, args: string[], env: NodeJS.ProcessEnv) => process.execve!(file, args, env);
   (argv[0] === 'exec' ? handOver(argv.slice(1), execve ? { execve } : {}) : main(argv)).then(
-    (code) => process.exit(code),
+    (code) => flushAndExit(code),
     (e: Error) => {
       const code = exitCodeFor(e);
       if (argv.includes('--json') && e instanceof CommandError) {
@@ -6800,7 +6801,7 @@ export function run(argv: string[]): void {
       console.error(code === 1 && !(e instanceof CommandError) ? (e.stack ?? e.message) : `aio: ${e.message}`);
       const hint = errorHint(code, argv);
       if (hint) console.error(hint);
-      process.exit(code);
+      flushAndExit(code);
     },
   );
 }

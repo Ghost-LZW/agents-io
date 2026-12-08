@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { EXEC_CLOSE, EXEC_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
 import { ExecutorHost } from '../src/host.js';
 import { HostLink } from '../src/link.js';
@@ -641,5 +641,280 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
 
     intercept = false;
     ws.close();
+  });
+
+  it('superseded open failure does not end live session, only marks its row failed, and cleans up reopening and pendingOpenTokens #HX-5', async () => {
+    const a = await machine();
+    const mintedHashes: string[] = [];
+    a.host.setReachCallbacks({
+      sessionTokens: {
+        mintSessionToken: () => {
+          const id = `tok_${mintedHashes.length + 1}`;
+          mintedHashes.push(id);
+          return { token: `raw_${id}`, tokenHash: id };
+        },
+        bindSessionTokenEsid: () => {},
+        hasActiveSessionToken: () => false,
+        revokeMachineTokens: () => {},
+        revokeBindingTokens: () => {},
+      },
+    });
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.agentRpc] } }));
+
+    const lost = vi.fn();
+    a.host.attach(a.bid, { wake: () => {}, end: () => {}, lost });
+
+    // Case 1: open #1 is sent (minting a pendingOpenToken), then open #2 supersedes it before #1 answers with failure.
+    const cid1 = execCid.open(a.bid, a.host.hostEpoch, 1);
+    const cid2 = execCid.open(a.bid, a.host.hostEpoch, 2);
+    a.host.enqueue(a.bid, 'open', cid1, { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    a.host.pump();
+    await Promise.resolve();
+    expect((a.host as unknown as { pendingOpenTokens: Map<string, string> }).pendingOpenTokens.has(cid1)).toBe(true);
+
+    a.host.enqueue(a.bid, 'open', cid2, { gen: 2, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    a.host.answer(a.link, { t: 'res', cid: cid1, ok: false, error: { code: 'refused', message: 'superseded fail', retryable: false } });
+
+    expect(lost).not.toHaveBeenCalled();
+    expect(rows(a.db, a.bid).map((r) => [r.n, r.state])).toEqual([
+      [1, 'failed'],
+      [2, 'queued'],
+    ]);
+    expect((a.host as unknown as { pendingOpenTokens: Map<string, string> }).pendingOpenTokens.has(cid1)).toBe(false);
+
+    // Case 2: superseded reopen_needed open failure cleans up reopening without failing the turn or ending the session.
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: cid2, ok: true, value: { esid: `e_${'s'.repeat(26)}`, mode: 'opened', nativeId: 'nat-1' } });
+    a.host.enqueue(a.bid, 'startTurn', 't:t1', { gen: 2, turnId: 't1', inputs: [] }, 't1');
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: 't:t1', ok: false, error: { code: 'reopen_needed', message: 'switch', retryable: false } });
+    a.host.pump();
+    await Promise.resolve();
+
+    const reopenOpen = rows(a.db, a.bid).find((r) => r.op === 'open' && r.cid.includes(':r:t1'))!;
+    expect(reopenOpen).toBeDefined();
+    const reopeningMap = (a.host as unknown as { reopening: Map<string, unknown> }).reopening;
+    expect(reopeningMap.has(reopenOpen.cid)).toBe(true);
+
+    // Enqueue a newer open (superseding the reopen open) and answer the reopen open with failure.
+    const cid4 = execCid.open(a.bid, a.host.hostEpoch, 3);
+    a.host.enqueue(a.bid, 'open', cid4, { gen: 3, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    a.host.answer(a.link, { t: 'res', cid: reopenOpen.cid, ok: false, error: { code: 'refused', message: 'reopen fail', retryable: false } });
+
+    expect(lost).not.toHaveBeenCalled();
+    expect(reopeningMap.has(reopenOpen.cid)).toBe(false);
+    const failedRow = rows(a.db, a.bid).find((r) => r.n === reopenOpen.n)!;
+    expect(failedRow.state).toBe('failed');
+    // No turn.completed failed emitted for the superseded reopen.
+    const ownBodies = a.host.route(a.bid)!.queue.map((item) => ('own' in item ? item.own.body : undefined));
+    expect(ownBodies.some((b) => b?.t === 'turn.completed' && b.status === 'failed')).toBe(false);
+  });
+
+  it('marks stale-epoch sent and queued open rows abandoned on sync() and sendQueued() and never resends them #HX-5', async () => {
+    const file = join(tmp(), 'stale-open.db');
+    const h1 = newHost({ file });
+    const { machineId } = await enrolled(h1.host);
+    const m = h1.host.machine('box-a')!;
+    const bid = h1.host.pin(KEY, 'claude-a', m).bid;
+    const cidSent = execCid.open(bid, h1.host.hostEpoch, 1);
+    const cidQueued = execCid.open(bid, h1.host.hostEpoch, 2);
+
+    h1.host.enqueue(bid, 'open', cidSent, { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    const link1 = new FakeLink(h1.host, machineId);
+    link1.connect(hello());
+    h1.host.pump();
+    await Promise.resolve();
+    expect(rows(h1.db, bid).map((r) => [r.n, r.state])).toEqual([[1, 'sent']]);
+    link1.close(1006, 'dropped');
+
+    // Enqueue a second epoch-1 open while offline so it stays 'queued'.
+    h1.host.enqueue(bid, 'open', cidQueued, { gen: 2, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    expect(rows(h1.db, bid).map((r) => [r.n, r.state])).toEqual([
+      [1, 'sent'],
+      [2, 'queued'],
+    ]);
+
+    // Restart host at epoch 2.
+    const h2 = newHost({ file });
+    expect(h2.host.hostEpoch).toBe(2);
+    const link2 = new FakeLink(h2.host, machineId);
+    link2.connect(hello({ syncN: 1, bindings: [{ bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 0, ackX: 0, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+    h2.host.pump();
+    await Promise.resolve();
+
+    expect(rows(h2.db, bid).map((r) => [r.n, r.state])).toEqual([
+      [1, 'abandoned'],
+      [2, 'abandoned'],
+    ]);
+    expect(link2.frames('cmd')).toEqual([]);
+  });
+
+  it('orders newer-epoch open ahead of older startTurn on sync() and sendQueued() without inverting intervening close #HX-5', async () => {
+    // Path 1: sync() path — n=1 (open, ep1, sent), n=2 (startTurn, ep1, sent), n=3 (open, ep2, queued)
+    {
+      const file = join(tmp(), 'b1-sync.db');
+      const h1 = newHost({ file });
+      const { machineId } = await enrolled(h1.host);
+      const m = h1.host.machine('box-a')!;
+      const bid = h1.host.pin(KEY, 'claude-a', m).bid;
+      h1.host.enqueue(bid, 'open', execCid.open(bid, 1, 1), { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      h1.host.enqueue(bid, 'startTurn', execCid.startTurn('t1'), { gen: 1, turnId: 't1', inputs: [] }, 't1');
+      const link1 = new FakeLink(h1.host, machineId);
+      link1.connect(hello());
+      h1.host.pump();
+      await Promise.resolve();
+      link1.close(1006, 'dropped');
+
+      const h2 = newHost({ file });
+      h2.host.enqueue(bid, 'open', execCid.open(bid, 2, 1), { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      const link2 = new FakeLink(h2.host, machineId);
+      link2.connect(hello({ syncN: 1, bindings: [{ bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 0, ackX: 0, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+      h2.host.pump();
+      await Promise.resolve();
+
+      expect(rows(h2.db, bid).map((r) => [r.n, r.op, r.state])).toEqual([
+        [1, 'open', 'abandoned'],
+        [2, 'startTurn', 'sent'],
+        [3, 'open', 'sent'],
+      ]);
+      expect(link2.frames('cmd').map((c) => [c.n, c.op])).toEqual([
+        [3, 'open'],
+        [2, 'startTurn'],
+      ]);
+    }
+
+    // Path 2: sendQueued() path — n=1 (open, ep1, queued), n=2 (startTurn, ep1, queued), n=3 (open, ep2, queued)
+    {
+      const file = join(tmp(), 'b1-queued.db');
+      const h1 = newHost({ file });
+      const { machineId } = await enrolled(h1.host);
+      const m = h1.host.machine('box-a')!;
+      const bid = h1.host.pin(KEY, 'claude-a', m).bid;
+      h1.host.enqueue(bid, 'open', execCid.open(bid, 1, 1), { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      h1.host.enqueue(bid, 'startTurn', execCid.startTurn('t2'), { gen: 1, turnId: 't2', inputs: [] }, 't2');
+
+      const h2 = newHost({ file });
+      h2.host.enqueue(bid, 'open', execCid.open(bid, 2, 1), { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      const link2 = new FakeLink(h2.host, machineId);
+      link2.connect(hello());
+      h2.host.pump();
+      await Promise.resolve();
+
+      expect(rows(h2.db, bid).map((r) => [r.n, r.op, r.state])).toEqual([
+        [1, 'open', 'abandoned'],
+        [2, 'startTurn', 'sent'],
+        [3, 'open', 'sent'],
+      ]);
+      expect(link2.frames('cmd').map((c) => [c.n, c.op])).toEqual([
+        [3, 'open'],
+        [2, 'startTurn'],
+      ]);
+    }
+
+    // Path 3: close + open ordering preservation — n=1 (close, sent), n=2 (open, ep1, sent), n=3 (open, ep2, queued)
+    // must NEVER invert n=3 (open) ahead of n=1 (close)!
+    {
+      const file = join(tmp(), 'close-open-sync.db');
+      const h1 = newHost({ file });
+      const { machineId } = await enrolled(h1.host);
+      const m = h1.host.machine('box-a')!;
+      const bid = h1.host.pin(KEY, 'claude-a', m).bid;
+      h1.host.enqueue(bid, 'close', execCid.close(bid, 1), { reason: 'reopen' });
+      h1.host.enqueue(bid, 'open', execCid.open(bid, 1, 2), { gen: 2, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      const link1 = new FakeLink(h1.host, machineId);
+      link1.connect(hello());
+      h1.host.pump();
+      await Promise.resolve();
+      link1.close(1006, 'dropped');
+
+      const h2 = newHost({ file });
+      h2.host.enqueue(bid, 'open', execCid.open(bid, 2, 2), { gen: 2, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+      const link2 = new FakeLink(h2.host, machineId);
+      link2.connect(hello({ syncN: 1, bindings: [{ bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 0, ackX: 0, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+      h2.host.pump();
+      await Promise.resolve();
+
+      expect(link2.frames('cmd').map((c) => [c.n, c.op])).toEqual([
+        [1, 'close'],
+        [3, 'open'],
+      ]);
+    }
+  });
+
+  it('superseded open success answer marks only its own row done without overwriting esid/nativeId or re-enqueuing startTurn #HX-5', async () => {
+    const a = await machine();
+    const boundTokens: Array<{ tokenHash: string; esid: string }> = [];
+    a.host.setReachCallbacks({
+      sessionTokens: {
+        mintSessionToken: () => ({ token: 'raw_tok', tokenHash: 'hash_sup' }),
+        bindSessionTokenEsid: (tokenHash, esid) => boundTokens.push({ tokenHash, esid }),
+        hasActiveSessionToken: () => false,
+        revokeMachineTokens: () => {},
+        revokeBindingTokens: () => {},
+      },
+    });
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.agentRpc] } }));
+    const cid1 = execCid.open(a.bid, a.host.hostEpoch, 1);
+    const cid2 = execCid.open(a.bid, a.host.hostEpoch, 2);
+    a.host.enqueue(a.bid, 'open', cid1, { gen: 1, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.enqueue(a.bid, 'open', cid2, { gen: 2, harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: cid2, ok: true, value: { esid: `e_${'b'.repeat(26)}`, mode: 'opened', nativeId: 'nat-new' } });
+    // Now late ok=true answer arrives for superseded open #1.
+    a.host.answer(a.link, { t: 'res', cid: cid1, ok: true, value: { esid: `e_${'a'.repeat(26)}`, mode: 'opened', nativeId: 'nat-old' } });
+
+    const route = a.host.route(a.bid)!;
+    expect(route.esid).toBe(`e_${'b'.repeat(26)}`);
+    expect(route.nativeId).toBe('nat-new');
+    expect(rows(a.db, a.bid).find((r) => r.cid === cid1)?.state).toBe('done');
+    expect((a.host as unknown as { pendingOpenTokens: Map<string, string> }).pendingOpenTokens.has(cid1)).toBe(false);
+    expect(boundTokens.some((t) => t.esid === `e_${'a'.repeat(26)}`)).toBe(false);
+  });
+
+  it('replayProgress() tracks unackedBytes, queuedEvents, and eventsApplied without subtracting post-hello live events #TS-10', async () => {
+    const a = await machine();
+    const ev1 = ev(a.bid, 1, { t: 'notice', code: 'other', message: 'first' });
+    const ev2 = ev(a.bid, 2, { t: 'notice', code: 'other', message: 'second' });
+    const bytes1 = JSON.stringify(ev1.e).length;
+    const bytes2 = JSON.stringify(ev2.e).length;
+    const totalBytes = bytes1 + bytes2;
+
+    a.link.connect(
+      hello({
+        buffer: { state: 'ok', unackedBytes: totalBytes },
+        bindings: [{ bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 2, ackX: 0, he: 1, floorN: 0, maxN: 0, turns: [] }],
+      }),
+    );
+    expect(a.host.replayProgress()).toEqual({ eventsApplied: 0, queuedEvents: 0, unackedBytes: totalBytes });
+
+    a.host.event(a.link, ev1);
+    a.host.event(a.link, ev2);
+    expect(a.host.replayProgress()).toEqual({ eventsApplied: 0, queuedEvents: 2, unackedBytes: totalBytes });
+
+    // Apply event 1: shift from queue, write to log, signal handled.
+    const route = a.host.route(a.bid)!;
+    route.queue.shift();
+    a.log.append(KEY, { ...ev1.e, src: execSrc(JID, a.bid, 1) });
+    a.host.handled(a.bid);
+    expect(a.host.replayProgress()).toEqual({ eventsApplied: 1, queuedEvents: 1, unackedBytes: totalBytes - bytes1 });
+
+    // A live post-hello event (x=3 > replayTargetX=2) must NOT prematurely subtract from unackedBytes.
+    const ev3 = ev(a.bid, 3, { t: 'notice', code: 'other', message: 'live-after-hello' });
+    a.host.event(a.link, ev3);
+    expect(route.evBytes.has(3)).toBe(false);
+
+    // Apply event 2 (completing replayTargetX=2) and event 3.
+    route.queue.shift();
+    a.log.append(KEY, { ...ev2.e, src: execSrc(JID, a.bid, 2) });
+    a.host.handled(a.bid);
+    route.queue.shift();
+    a.log.append(KEY, { ...ev3.e, src: execSrc(JID, a.bid, 3) });
+    a.host.handled(a.bid);
+    expect(a.host.replayProgress()).toEqual({ eventsApplied: 3, queuedEvents: 0, unackedBytes: 0 });
   });
 });

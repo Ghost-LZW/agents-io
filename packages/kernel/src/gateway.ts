@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import {
   AppointedReplyArgs,
   ClientCommand as ClientCommandSchema,
@@ -58,6 +59,7 @@ import {
   type SessionGitStatusQuery,
   type SessionItemDiffQuery,
   type Attention,
+  type ReplayProgress,
   type BackendAccess,
   type DispatchRecord,
   type DispatchState,
@@ -595,6 +597,8 @@ export interface GatewayHealthProbe {
   ok: boolean;
   reason?: string;
   eventLoopLagMs: number;
+  maxEventLoopDelayMs?: number;
+  replay?: ReplayProgress;
   sqliteOk: boolean;
   channelsFailed: number;
   channelsDisconnected: number;
@@ -1064,12 +1068,15 @@ export class Gateway {
   private readonly recentSessionTurnErrors = new Map<string, { code?: string; message?: string; at: number }>();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Event-loop delay histogram sampled across health probes (TS-6). */
+  private readonly eld: ReturnType<typeof monitorEventLoopDelay> = monitorEventLoopDelay({ resolution: 10 });
 
   protected constructor(
     private readonly o: GatewayOptions,
     modules: ModuleHost,
     hostLock?: HostLock,
   ) {
+    this.eld.enable();
     this.hostLock = hostLock;
     const c = o.config;
     // Launch material (PL-12): before any instance is built (each takes it at its build).
@@ -2823,12 +2830,18 @@ export class Gateway {
   /**
    * Liveness and readiness probe for two-slot probation and steady-state monitoring (TS-6).
    * Measures event-loop lag, checks SQLite readability, verifies core listener state, and reports
-   * per-channel live connectivity.
+   * per-channel live connectivity and module replay progress.
    */
-  async healthProbe(): Promise<GatewayHealthProbe> {
-    const t0 = performance.now();
-    await new Promise<void>((r) => setTimeout(r, 0));
-    const eventLoopLagMs = Math.max(0, Math.round(performance.now() - t0));
+  async healthProbe(opts?: { skipDelaySample?: boolean }): Promise<GatewayHealthProbe> {
+    let eventLoopLagMs = 0;
+    if (!opts?.skipDelaySample) {
+      const t0 = performance.now();
+      await new Promise<void>((r) => setTimeout(r, 0));
+      eventLoopLagMs = Math.max(0, Math.round(performance.now() - t0));
+    }
+    const eldMaxMs = Math.max(0, Math.round(this.eld.max / 1e6));
+    const maxEventLoopDelayMs = Math.max(eventLoopLagMs, Number.isFinite(eldMaxMs) ? eldMaxMs : 0);
+    this.eld.reset();
 
     let sqliteOk = true;
     let sqliteErr: string | undefined;
@@ -2867,9 +2880,6 @@ export class Gateway {
     } else if (!sqliteOk) {
       ok = false;
       reason = `sqlite probe failed: ${sqliteErr ?? 'unknown error'}`;
-    } else if (eventLoopLagMs >= 5000) {
-      ok = false;
-      reason = `event loop lag ${eventLoopLagMs}ms >= 5000ms`;
     } else if (this.o.listen !== false && this.server && !this.server.listening) {
       ok = false;
       reason = 'local server is not listening';
@@ -2878,10 +2888,14 @@ export class Gateway {
       reason = `${channelsFailed} channel(s) failed`;
     }
 
+    const replay = this.modules.replayProgress();
+
     return {
       ok,
       ...(reason !== undefined ? { reason } : {}),
       eventLoopLagMs,
+      maxEventLoopDelayMs,
+      ...(replay !== undefined ? { replay } : {}),
       sqliteOk,
       channelsFailed,
       channelsDisconnected,
@@ -14489,6 +14503,11 @@ ${a.summary}` }],
       await within(new Promise(() => {}), 50);
       return { clean: timedOut.length === 0, timedOut, channelsClosedAt };
     } finally {
+      try {
+        this.eld.disable();
+      } catch {
+        // ignore
+      }
       this.closeStoresAndCheckpoint();
       await this.hostLock?.release().catch((err: unknown) =>
         this.log('warn', `host.lock release failed: ${(err as Error)?.message ?? String(err)}`),

@@ -254,6 +254,7 @@ export class HostRuntime {
   private synced = false;
   private maxFrame: number = EXEC_LIMITS.maxFrame;
   private window: { events: number; bytes: number } = { ...EXEC_LIMITS.window };
+  private pumpCursor = 0;
   /** Per binding: the highest `x` sent on this link. */
   private readonly sentX = new Map<string, number>();
   /** Per binding: the highest `x` known to be on disk. */
@@ -3031,35 +3032,98 @@ export class HostRuntime {
     if (link) for (const f of q) link.send(f);
   }
 
-  /** Send journaled, fsynced events above what this link has sent, binding by binding, while the window allows. */
+  /** Send journaled, fsynced events above what this link has sent, with per-binding fair share while the window allows. */
   private pump(): void {
     const link = this.link;
     if (!link || !this.synced) return;
-    let inflightEvents = 0;
-    let inflightBytes = 0;
-    for (const b of this.journal.bindings.values()) {
-      const sent = this.sentX.get(b.bid) ?? b.ackX;
-      for (const e of b.events) {
-        if (e.x > sent) break;
-        inflightEvents += 1;
-        inflightBytes += eventBytes(e);
-      }
+    let totalEv = 0;
+    let totalBytes = 0;
+    interface BindingPumpState {
+      b: BindingState;
+      sent: number;
+      durable: number;
+      bInflightEv: number;
+      bInflightBytes: number;
+      nextIdx: number;
     }
+    const active: BindingPumpState[] = [];
     for (const b of this.journal.bindings.values()) {
-      let sent = this.sentX.get(b.bid) ?? b.ackX;
+      const sent = Math.max(this.sentX.get(b.bid) ?? b.ackX, b.ackX);
+      if (this.sentX.get(b.bid) !== sent) this.sentX.set(b.bid, sent);
       const durable = this.durableX.get(b.bid) ?? 0;
-      for (const e of b.events) {
-        if (e.x <= sent) continue;
-        if (e.x > durable) break;
-        const bytes = eventBytes(e);
-        if (inflightEvents >= this.window.events || (inflightBytes + bytes > this.window.bytes && inflightEvents > 0)) break;
-        link.send(evFrame(e, this.hostFeatures));
-        sent = e.x;
-        inflightEvents += 1;
-        inflightBytes += bytes;
+      let bInflightEv = 0;
+      let bInflightBytes = 0;
+      let nextIdx = 0;
+      for (; nextIdx < b.events.length; nextIdx++) {
+        const e = b.events[nextIdx]!;
+        if (e.x > sent) break;
+        bInflightEv += 1;
+        bInflightBytes += eventBytes(e);
       }
-      this.sentX.set(b.bid, sent);
+      totalEv += bInflightEv;
+      totalBytes += bInflightBytes;
+      const hasUnsent = nextIdx < b.events.length && b.events[nextIdx]!.x <= durable;
+      if (bInflightEv > 0 || hasUnsent) {
+        active.push({ b, sent, durable, bInflightEv, bInflightBytes, nextIdx });
+      }
     }
+    const activeCount = active.length;
+    if (activeCount === 0) {
+      this.checkReplays();
+      return;
+    }
+    const fairEv = Math.max(1, Math.floor(this.window.events / activeCount));
+    const fairBytes = Math.max(1, Math.floor(this.window.bytes / activeCount));
+    const start = this.pumpCursor % activeCount;
+    this.pumpCursor = (start + 1) % activeCount;
+
+    const hasNext = (s: BindingPumpState): boolean => s.nextIdx < s.b.events.length && s.b.events[s.nextIdx]!.x <= s.durable;
+    const sendOne = (s: BindingPumpState, e: EvRecord, bytes: number): void => {
+      link.send(evFrame(e, this.hostFeatures));
+      s.sent = e.x;
+      s.nextIdx += 1;
+      s.bInflightEv += 1;
+      s.bInflightBytes += bytes;
+      totalEv += 1;
+      totalBytes += bytes;
+    };
+
+    // Pass 1: anti-starvation fair share with bounded global overshoot ceiling.
+    for (let i = 0; i < activeCount; i++) {
+      const s = active[(start + i) % activeCount]!;
+      while (hasNext(s)) {
+        const e = s.b.events[s.nextIdx]!;
+        const bytes = eventBytes(e);
+        if (s.bInflightEv >= fairEv || (s.bInflightBytes + bytes > fairBytes && s.bInflightEv > 0)) break;
+        const withinOvershoot =
+          totalEv < this.window.events * 2 && (totalBytes + bytes <= this.window.bytes * 2 || totalEv === 0);
+        if (!withinOvershoot) break;
+        sendOne(s, e, bytes);
+      }
+    }
+
+    // Pass 2: work-conserving excess round-robin, capped at 50% per binding when multiple are active.
+    const maxPerBindingEv = activeCount > 1 ? Math.max(fairEv, Math.floor(this.window.events / 2)) : this.window.events;
+    const maxPerBindingBytes = activeCount > 1 ? Math.max(fairBytes, Math.floor(this.window.bytes / 2)) : this.window.bytes;
+    while (totalEv < this.window.events) {
+      let progressed = false;
+      for (let i = 0; i < activeCount && totalEv < this.window.events; i++) {
+        const s = active[(start + i) % activeCount]!;
+        if (!hasNext(s)) continue;
+        const e = s.b.events[s.nextIdx]!;
+        const bytes = eventBytes(e);
+        if (totalBytes + bytes > this.window.bytes && totalEv > 0) continue;
+        if (activeCount > 1) {
+          if (s.bInflightEv >= maxPerBindingEv) continue;
+          if (s.bInflightBytes + bytes > maxPerBindingBytes && s.bInflightEv > 0) continue;
+        }
+        sendOne(s, e, bytes);
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
+
+    for (const s of active) this.sentX.set(s.b.bid, s.sent);
     this.checkReplays();
   }
 

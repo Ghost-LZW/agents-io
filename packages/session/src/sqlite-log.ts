@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -79,6 +79,10 @@ export interface SqliteLogOptions extends LogOptions {
   writtenBy?: string;
   /** Optional logger for one-time v4 index backfill notifications. */
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+  /** Outermost commits before scheduling a deferred `PASSIVE` WAL checkpoint (default `500`, `0` disables). */
+  walCheckpointCommits?: number;
+  /** WAL file size in bytes before scheduling a deferred `PASSIVE` checkpoint (default `4 MiB`, `0` disables). */
+  walCheckpointBytes?: number;
 }
 
 const V4_TABLES_DDL = `
@@ -373,9 +377,17 @@ interface V4Statements {
   metaSet: StatementSync;
 }
 
+interface DirtyHead {
+  seq: number;
+  fold: SessionSnapshot;
+  ctx: LaneContextSnapshot;
+  hasChecked: boolean;
+}
+
 interface V4UndoEntry {
   fold: SessionSnapshot | undefined;
   ctx: LaneContextSnapshot | undefined;
+  dirtyHead?: DirtyHead | undefined;
 }
 
 interface InputFlagsLookup {
@@ -579,6 +591,14 @@ export class SqliteSessionLog extends BaseSessionLog {
   private readonly cleanSessions = new Set<string>();
   /** Depth of `transaction` calls in progress (names their savepoints). */
   private savepoints = 0;
+  /** Coalesced `session_heads` updates deferred until outermost commit or SQL read. */
+  private readonly dirtyHeads = new Map<string, DirtyHead>();
+  private readonly dbPath: string;
+  private readonly walCheckpointCommits: number;
+  private readonly walCheckpointBytes: number;
+  private commitsSinceCheckpoint = 0;
+  private checkpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
 
   /** Optional v4 fast-index methods (assigned ONLY when `this.schemaVersion >= 4`). */
   activeSessions?: (prefix?: string) => ActiveSessionEntry[];
@@ -610,6 +630,9 @@ export class SqliteSessionLog extends BaseSessionLog {
     this.minReaderVersion = minReaderVersion;
 
     const dbPath = opts.path ?? ':memory:';
+    this.dbPath = dbPath;
+    this.walCheckpointCommits = opts.walCheckpointCommits ?? 500;
+    this.walCheckpointBytes = opts.walCheckpointBytes ?? 4 * 1024 * 1024;
     // Pre-open read-only compatibility gate (TS-7): refuse incompatible DBs before touching RW handles or WAL sidecars.
     if (dbPath !== ':memory:' && existsSync(dbPath)) {
       const preMeta = readSchemaMeta(dbPath);
@@ -649,6 +672,10 @@ export class SqliteSessionLog extends BaseSessionLog {
           updated_at INTEGER NOT NULL
         );
       `);
+
+      if (dbPath !== ':memory:') {
+        this.db.exec('PRAGMA wal_autocheckpoint = 0;');
+      }
 
       // Monotonic schema metadata update (TS-7): never downgrade schema_version, min_reader_version, or user_version on step-back.
       const now = Date.now();
@@ -1089,6 +1116,36 @@ export class SqliteSessionLog extends BaseSessionLog {
     );
   }
 
+  private flushDirtyHeads(sessionKey?: string): void {
+    const q4 = this.q4;
+    if (!q4 || this.dirtyHeads.size === 0) return;
+    const now = Date.now();
+    const frame = this.v4Frames.at(-1);
+    const recordFrameBeforeFlush = (key: string, dirty: DirtyHead): void => {
+      if (!frame || frame.has(key)) return;
+      const curFold = this.durableFolds.get(key);
+      const curCtx = this.laneCtxs.get(key);
+      frame.set(key, {
+        fold: curFold ? structuredClone(curFold) : undefined,
+        ctx: curCtx ? structuredClone(curCtx) : undefined,
+        dirtyHead: dirty,
+      });
+    };
+    if (sessionKey !== undefined) {
+      const dirty = this.dirtyHeads.get(sessionKey);
+      if (!dirty) return;
+      recordFrameBeforeFlush(sessionKey, dirty);
+      this.writeSessionHead(q4, sessionKey, dirty.seq, dirty.fold, dirty.ctx, dirty.hasChecked, dirty.seq, now);
+      this.dirtyHeads.delete(sessionKey);
+      return;
+    }
+    for (const [key, dirty] of this.dirtyHeads) {
+      recordFrameBeforeFlush(key, dirty);
+      this.writeSessionHead(q4, key, dirty.seq, dirty.fold, dirty.ctx, dirty.hasChecked, dirty.seq, now);
+    }
+    this.dirtyHeads.clear();
+  }
+
   private backfillV4(): void {
     const q4 = this.q4!;
     const hasExistingData =
@@ -1325,6 +1382,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     let fold = this.durableFolds.get(sessionKey);
     let ctx = this.laneCtxs.get(sessionKey);
     if (fold && ctx) return { fold, ctx };
+    if (this.dirtyHeads.has(sessionKey)) this.flushDirtyHeads(sessionKey);
     const q4 = this.q4!;
     const row = q4.headGet.get(sessionKey) as
       | {
@@ -1379,6 +1437,8 @@ export class SqliteSessionLog extends BaseSessionLog {
       else this.durableFolds.delete(key);
       if (before.ctx) this.laneCtxs.set(key, before.ctx);
       else this.laneCtxs.delete(key);
+      if (before.dirtyHead) this.dirtyHeads.set(key, before.dirtyHead);
+      else this.dirtyHeads.delete(key);
       this.cleanSessions.delete(key);
     }
   }
@@ -1395,7 +1455,38 @@ export class SqliteSessionLog extends BaseSessionLog {
     if (!CHECKPOINT_MODES.has(mode)) {
       throw new RangeError(`invalid checkpoint mode: ${String(mode)}`);
     }
+    this.commitsSinceCheckpoint = 0;
     this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+  }
+
+  private noteCommit(): void {
+    this.commitsSinceCheckpoint++;
+    this.maybeScheduleCheckpoint();
+  }
+
+  private maybeScheduleCheckpoint(): void {
+    if (this.closed || this.dbPath === ':memory:' || this.checkpointTimer !== null) return;
+    let shouldCheckpoint =
+      this.walCheckpointCommits > 0 && this.commitsSinceCheckpoint >= this.walCheckpointCommits;
+    if (!shouldCheckpoint && this.walCheckpointBytes > 0 && this.commitsSinceCheckpoint % 64 === 0) {
+      try {
+        shouldCheckpoint = statSync(`${this.dbPath}-wal`).size >= this.walCheckpointBytes;
+      } catch {
+        // WAL file may not exist yet or may have been removed.
+      }
+    }
+    if (!shouldCheckpoint) return;
+    this.checkpointTimer = setTimeout(() => {
+      this.checkpointTimer = null;
+      this.commitsSinceCheckpoint = 0;
+      if (this.closed) return;
+      try {
+        this.checkpoint('PASSIVE');
+      } catch {
+        // Ignore transient checkpoint errors; subsequent commits will reschedule.
+      }
+    }, 0);
+    this.checkpointTimer.unref?.();
   }
 
   /**
@@ -1445,6 +1536,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     if (!q4) {
       // The primary key makes a duplicate seq (two writers) fail loudly instead of forking the log.
       this.q.insert.run(e.sessionKey, e.seq, JSON.stringify(e));
+      if (!this.db.isTransaction) this.noteCommit();
       return;
     }
 
@@ -1466,12 +1558,15 @@ export class SqliteSessionLog extends BaseSessionLog {
     };
     const newlyHanded = applyLaneContextEvent(nextCtx, e, lookup);
 
+    const deferHead = this.savepoints > 0;
     const nested = this.db.isTransaction;
     this.db.exec(nested ? 'SAVEPOINT aio_persist' : 'BEGIN IMMEDIATE');
     try {
       this.q.insert.run(key, e.seq, JSON.stringify(e));
       this.applyV4TableWrites(q4, e, activeTurnBefore, newlyHanded);
-      this.writeSessionHead(q4, key, e.seq, nextFold, nextCtx, isCheckedEvent(e), e.seq, Date.now());
+      if (!deferHead) {
+        this.writeSessionHead(q4, key, e.seq, nextFold, nextCtx, isCheckedEvent(e), e.seq, Date.now());
+      }
       this.db.exec(nested ? 'RELEASE aio_persist' : 'COMMIT');
     } catch (err) {
       try {
@@ -1485,15 +1580,27 @@ export class SqliteSessionLog extends BaseSessionLog {
       throw err;
     }
 
+    const prevDirty = this.dirtyHeads.get(key);
     const frame = this.v4Frames.at(-1);
     if (frame && !frame.has(key)) {
       frame.set(key, {
         fold: hadFold ? structuredClone(curFold) : undefined,
         ctx: hadCtx ? structuredClone(curCtx) : undefined,
+        dirtyHead: prevDirty,
       });
     }
     this.durableFolds.set(key, nextFold);
     this.laneCtxs.set(key, nextCtx);
+    if (deferHead) {
+      this.dirtyHeads.set(key, {
+        seq: e.seq,
+        fold: nextFold,
+        ctx: nextCtx,
+        hasChecked: Boolean(prevDirty?.hasChecked) || isCheckedEvent(e),
+      });
+    } else if (!nested) {
+      this.noteCommit();
+    }
   }
 
   protected load(sessionKey: string, fromSeq: number, limit: number): SessionEvent[] {
@@ -1519,6 +1626,7 @@ export class SqliteSessionLog extends BaseSessionLog {
     if (super.hasChecked(sessionKey)) return true;
     if (this.cleanSessions.has(sessionKey)) return false;
     if (this.q4) {
+      if (this.dirtyHeads.has(sessionKey)) this.flushDirtyHeads(sessionKey);
       const row = this.q4.headChecked.get(sessionKey) as { has_checked: number; checked_seq: number; head_seq: number } | undefined;
       if (!row) {
         this.cleanSessions.add(sessionKey);
@@ -1550,6 +1658,7 @@ export class SqliteSessionLog extends BaseSessionLog {
 
   protected restore(sessionKey: string) {
     if (this.q4) {
+      if (this.dirtyHeads.has(sessionKey)) this.flushDirtyHeads(sessionKey);
       const row = this.q4.headGet.get(sessionKey) as
         | { head_seq: number; snapshot_seq: number; snapshot_json: string | null }
         | undefined;
@@ -1588,8 +1697,12 @@ export class SqliteSessionLog extends BaseSessionLog {
     this.beginMemory();
     try {
       const r = fn();
+      if (this.savepoints === 1 && this.q4 && this.dirtyHeads.size > 0) {
+        this.flushDirtyHeads();
+      }
       this.db.exec(nested ? `RELEASE ${sp}` : 'COMMIT');
       this.commitMemory();
+      if (!nested) this.noteCommit();
       return r;
     } catch (err) {
       // A failed statement may have ended the transaction already; the first error is the one to report.
@@ -1626,15 +1739,19 @@ export class SqliteSessionLog extends BaseSessionLog {
         if (nextCtx.pendingCtx.length > 0) {
           nextCtx.pendingCtx = nextCtx.pendingCtx.filter((p) => p.seq > cut);
         }
-        const headSeq = this.head(sessionKey);
-        q4.headRestoreAfterCompact.run(headSeq, JSON.stringify(curFold), JSON.stringify(nextCtx), Date.now(), sessionKey);
         const frame = this.v4Frames.at(-1);
         if (frame && !frame.has(sessionKey)) {
           frame.set(sessionKey, {
             fold: hadFold ? structuredClone(curFold) : undefined,
             ctx: hadCtx ? structuredClone(curCtx) : undefined,
+            dirtyHead: this.dirtyHeads.get(sessionKey),
           });
         }
+        if (this.dirtyHeads.has(sessionKey)) {
+          this.flushDirtyHeads(sessionKey);
+        }
+        const headSeq = this.head(sessionKey);
+        q4.headRestoreAfterCompact.run(headSeq, JSON.stringify(curFold), JSON.stringify(nextCtx), Date.now(), sessionKey);
         this.laneCtxs.set(sessionKey, nextCtx);
       }
     });
@@ -1642,6 +1759,7 @@ export class SqliteSessionLog extends BaseSessionLog {
 
   sessions(): string[] {
     if (this.q4) {
+      if (this.dirtyHeads.size > 0) this.flushDirtyHeads();
       return (this.q4.headSessions.all() as { session_key: string }[]).map((r) => r.session_key);
     }
     return (this.q.sessions.all() as { session_key: string }[]).map((r) => r.session_key);
@@ -1653,6 +1771,7 @@ export class SqliteSessionLog extends BaseSessionLog {
    */
   heads(): Map<string, number> {
     if (this.q4) {
+      if (this.dirtyHeads.size > 0) this.flushDirtyHeads();
       const rows = this.q4.headAll.all() as { session_key: string; head: number }[];
       return new Map(rows.map((r) => [r.session_key, r.head]));
     }
@@ -1665,6 +1784,7 @@ export class SqliteSessionLog extends BaseSessionLog {
   // ---- v4 fast-start index query implementations --------------------------
 
   private v4ActiveSessions(prefix?: string): ActiveSessionEntry[] {
+    if (this.dirtyHeads.size > 0) this.flushDirtyHeads();
     const rows = this.q4!.headActive.all() as { session_key: string; snapshot_json: string | null }[];
     const out: ActiveSessionEntry[] = [];
     for (const r of rows) {
@@ -1784,6 +1904,7 @@ export class SqliteSessionLog extends BaseSessionLog {
   private v4LaneContext(sessionKey: string): LaneContextSnapshot {
     const cached = this.laneCtxs.get(sessionKey);
     if (cached) return structuredClone(cached);
+    if (this.dirtyHeads.has(sessionKey)) this.flushDirtyHeads(sessionKey);
     const row = this.q4!.headGet.get(sessionKey) as { lane_ctx_json: string | null } | undefined;
     const ctx = row?.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
     this.laneCtxs.set(sessionKey, ctx);
@@ -1811,6 +1932,11 @@ export class SqliteSessionLog extends BaseSessionLog {
   }
 
   close(): void {
+    this.closed = true;
+    if (this.checkpointTimer !== null) {
+      clearTimeout(this.checkpointTimer);
+      this.checkpointTimer = null;
+    }
     this.db.close();
   }
 }
