@@ -2,12 +2,12 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { constants as osConstants } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { constants as osConstants, homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, formatRuleDuration, parseRuleDuration } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, formatRuleDuration, parseRuleDuration, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -78,6 +78,8 @@ command; aio <command> --help (or aio help <command>): that command's usage, an 
 
 daemon
   aio serve     [--harness <instance>] [--token-file <path>]   (stable host token: read, or generated 0600)
+  aio secret    (set <name> | list [--json] | rm <name>) [--dir <path>]
+                                                               (manage this machine's named-secret store; values via stdin only)
 
 local ends (as the local principal)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
@@ -6399,6 +6401,58 @@ async function configModuleCommand(name: string, argv: string[]): Promise<Module
   }
 }
 
+async function runSecretCommand(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const rest: string[] = [];
+  let configPath: string | undefined;
+  let hasDir = false;
+  let skippedCmd = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (!skippedCmd && arg === 'secret') {
+      skippedCmd = true;
+      continue;
+    }
+    if (arg === '--config') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) throw new ConfigError('--config requires a path');
+      configPath = val;
+    } else if (arg.startsWith('--config=')) {
+      const val = arg.slice('--config='.length);
+      if (!val) throw new ConfigError('--config requires a path');
+      configPath = val;
+    } else if (arg === '--env-file') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) throw new ConfigError('--env-file requires a path');
+    } else if (arg.startsWith('--env-file=')) {
+      // accepted common flag; secret values never come from env files
+    } else {
+      if (arg === '--dir' || arg.startsWith('--dir=')) hasDir = true;
+      rest.push(arg);
+    }
+  }
+  let dataDir: string | undefined;
+  if (!hasDir && !env.AIO_SECRETS_DIR?.trim()) {
+    const resolveCfgPath = (baseDir: string, p: string): string => {
+      const home = p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p;
+      return isAbsolute(home) ? home : resolve(baseDir, home);
+    };
+    if (cliTenant) {
+      const { path: cfgPath, raw } = readConfigFile({ path: cliTenant.path, env });
+      if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { dataDir?: unknown }).dataDir === 'string') {
+        dataDir = resolveCfgPath(dirname(cfgPath), (raw as { dataDir: string }).dataDir);
+      } else {
+        dataDir = dirname(cfgPath);
+      }
+    } else {
+      const { path: cfgPath, raw } = readConfigFile({ ...(configPath !== undefined ? { path: configPath } : {}), env });
+      if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { dataDir?: unknown }).dataDir === 'string') {
+        dataDir = resolveCfgPath(dirname(cfgPath), (raw as { dataDir: string }).dataDir);
+      }
+    }
+  }
+  return runSecretCli(rest, { ...(dataDir !== undefined ? { dataDir } : {}), env });
+}
+
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   // The executor's operations: everything after `exec` is its own (options too), handed over as is.
   if (argv[0] === 'exec') return handOver(argv.slice(1));
@@ -6428,6 +6482,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   // `aio appoint ...` and `aio rules ...` parse repeatable options without changing global single-string flags.
   if (first === 'appoint') return runAppointCommand(argv);
   if (first === 'rules') return runRulesCommand(argv);
+  if (first === 'secret') return runSecretCommand(argv, env);
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');

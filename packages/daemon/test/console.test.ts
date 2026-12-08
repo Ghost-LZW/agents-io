@@ -840,3 +840,71 @@ describe('console allowed hosts', () => {
     expect((await rawGet(w.url, '/api/status', { Host: `0.0.0.0:${port}`, Authorization: auth })).status).toBe(403);
   });
 });
+
+describe('console credentials config redaction', () => {
+  it('GET/PUT preserves harnesses.<name>.credentials secret names while still redacting harnesses.credentials.env.* #CP-1', async () => {
+    const w = await consoleDaemon();
+    const secretsDir = join(w.dir, 'secrets');
+    const cfgPath = join(w.dir, 'aio.config.json');
+    const rawCfg = {
+      dataDir: w.dir,
+      console: { port: 0 },
+      harnesses: {
+        claude: {
+          use: 'claude-code',
+          credentials: {
+            storeDir: secretsDir,
+            rules: [
+              {
+                id: 'api-rule',
+                host: 'api.example.com',
+                pathPrefix: '/v1',
+                header: 'Authorization',
+                template: 'Bearer {secret}',
+                secret: 'api_token',
+              },
+            ],
+          },
+        },
+        credentials: {
+          use: 'claude-code',
+          env: {
+            MY_API_KEY: 'literal-secret-value',
+          },
+        },
+      },
+    };
+    writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2), { mode: 0o600 });
+    const doc = await w.api('/api/config');
+    expect(doc.status).toBe(200);
+    // Secret *names* and storeDir in harnesses.<name>.credentials MUST NOT be falsely redacted.
+    expect(doc.body.config.harnesses.claude.credentials).toEqual({
+      storeDir: secretsDir,
+      rules: [
+        {
+          id: 'api-rule',
+          host: 'api.example.com',
+          pathPrefix: '/v1',
+          header: 'Authorization',
+          template: 'Bearer {secret}',
+          secret: 'api_token',
+        },
+      ],
+    });
+    // A harness literally named "credentials" MUST STILL redact its env.* entries.
+    expect(doc.body.config.harnesses.credentials.env.MY_API_KEY).toBe(ADMIN_REDACTED);
+
+    // Round-tripping PUT preserves both the unredacted secret name and the stored env secret.
+    const next = structuredClone(doc.body.config);
+    next.harnesses.claude.credentials.rules[0].secret = 'rotated_token';
+    const put = await w.api('/api/config', {
+      method: 'PUT',
+      json: { config: next, ifRevision: doc.body.revision },
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.issues?.filter((i: { severity: string }) => i.severity === 'error')).toEqual([]);
+    const saved = JSON.parse(readFileSync(join(w.dir, 'aio.config.json'), 'utf8'));
+    expect(saved.harnesses.claude.credentials.rules[0].secret).toBe('rotated_token');
+    expect(saved.harnesses.credentials.env.MY_API_KEY).toBe('literal-secret-value');
+  });
+});

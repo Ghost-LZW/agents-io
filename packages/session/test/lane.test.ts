@@ -2541,6 +2541,58 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
     await lane.close();
   });
 
+  it('request fingerprint distinguishes requireHuman on adoption re-offer #CP-1 #RQ-1', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    log.append('s_fp_rh', {
+      ts: 1,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      turnId: 't1',
+      body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+    });
+    log.append('s_fp_rh', {
+      ts: 2,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't1',
+      body: { ...req('r_fp'), requireHuman: true, resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+    });
+    log.append('s_fp_rh', {
+      ts: 3,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't1',
+      body: { t: 'request.resolved', requestId: 'r_fp', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'fake:alice' } },
+    });
+
+    const h = new ManualHarness();
+    (h as unknown as { adopts: boolean }).adopts = true;
+    const origOpen = h.open.bind(h);
+    h.open = async (args) => {
+      const s = await origOpen(args);
+      s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+      // Re-offer same requestId without `requireHuman: true` -> fingerprint mismatch must NOT replay the old resolution.
+      s.push(req('r_fp'), { turnId: 't1' });
+      return s;
+    };
+
+    const lane = new Lane({ sessionKey: 's_fp_rh', harness: h, hub, policy: humanPolicy });
+    await lane.open();
+    await until(() => h.session?.responses.length === 1 || bodies(log.read('s_fp_rh', 0), 'request.opened').length === 2, 2000);
+    // Old resolution was NOT replayed; a fresh request.opened was logged instead.
+    expect(h.session!.responses).toEqual([]);
+    expect(bodies(log.read('s_fp_rh', 0), 'request.opened')).toHaveLength(2);
+    await lane.close();
+  });
+
   it('declared defaults on question requests: valid single & multiSelect assume at defaultAt with log notice; invalid, partial, short expiresAt, and elicitation rejected #RQ-6 #RQ-7', async () => {
     const humanPolicy = policy({
       resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),

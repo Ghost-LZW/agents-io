@@ -9,6 +9,7 @@ import {
   EXEC_FEATURES,
   EXEC_QUERY_OPS,
   PROTOCOL_VERSION,
+  resolveSecretsDir,
   type AdminContext,
   type AdminRoute,
   type ExecObservedChild,
@@ -273,7 +274,9 @@ export function executorsModuleWith(local: LocalChildOptions): ModuleManifest<Ex
  */
 function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx: Parameters<NonNullable<ModuleManifest<ExecutorsConfig>['config']>['resolve']>[1]): LocalChildConfig {
   const dataDir = ctx.valueAt('dataDir');
-  const dir = join(ctx.path(typeof dataDir === 'string' ? dataDir : join(homedir(), '.agents-io', 'aio')), 'local-exec');
+  const resolvedDataDir = ctx.path(typeof dataDir === 'string' ? dataDir : join(homedir(), '.agents-io', 'aio'));
+  const dir = join(resolvedDataDir, 'local-exec');
+  const defaultSecretsDir = join(resolvedDataDir, 'secrets');
   const written = ctx.valueAt('harnesses') as Record<string, Record<string, unknown> | undefined> | undefined;
   const instances: Record<string, Record<string, unknown>> = {};
   const childEnv: Record<string, string> = {};
@@ -315,6 +318,16 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
       for (const k of ['plugins', 'additionalDirectories'] as const) if (paths(e[k])) out[k] = paths(e[k]);
       if (e.env && typeof e.env === 'object') out.env = { ...(e.env as Record<string, string | null>) };
       refs(out);
+      if (e.credentials && typeof e.credentials === 'object' && !Array.isArray(e.credentials)) {
+        const creds = e.credentials as Record<string, unknown>;
+        const explicitStore = str(creds.storeDir);
+        const storeDir = resolveSecretsDir({
+          ...(explicitStore ? { dir: ctx.path(explicitStore) } : {}),
+          env: ctx.env,
+          fallbackDir: defaultSecretsDir,
+        });
+        out.credentials = { ...creds, storeDir };
+      }
       instances[name] = out;
     }
   } else if (ctx.harnesses.includes('claude-code')) {

@@ -375,11 +375,67 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     ]);
     a.log.append(KEY, { ts: 3, turnId: 't1', level: 'detail', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_kept', decision: null, by: 'runtime_cancelled', reason: 'executor_restarted' } });
 
-    // 3. Machine revocation -> open request withdrawn with reason 'executor_revoked'.
+    // 3. Pane rebind (`hosting: 'pane'`): preserves terminal screen cards (no `requireHuman`) and withdraws only vanished `requireHuman: true` proxy requests.
+    const openProxyReq = (requestId: string) => {
+      a.log.append(KEY, {
+        ts: 4,
+        turnId: 't2',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: {
+          t: 'request.opened',
+          requestId,
+          kind: 'permissions',
+          title: `Proxy ${requestId}`,
+          risk: { network: true },
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+          requireHuman: true,
+        },
+      });
+    };
+    openReq('r_screen_card');
+    openProxyReq('r_proxy_kept');
+    openProxyReq('r_proxy_gone');
+    a.host.enqueue(a.bid, 'open', 'o:pane-1', { gen: 3, pane: { start: 'turn' } });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, {
+      t: 'res',
+      cid: 'o:pane-1',
+      ok: true,
+      value: { mode: 'rebound', hosting: 'pane', esid: `e_${'3'.repeat(26)}`, openRequests: ['r_proxy_kept'] },
+    });
+    const paneWithdrawn = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+    expect(paneWithdrawn).toEqual([
+      { t: 'request.resolved', requestId: 'r_proxy_gone', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' },
+    ]);
+    a.log.append(KEY, { ts: 5, turnId: 't2', level: 'detail', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_proxy_gone', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' } });
+
+    // Pane rebind with `openRequests: []` withdraws remaining vanished proxy request while still preserving `r_screen_card`.
+    a.host.enqueue(a.bid, 'open', 'o:pane-2', { gen: 4, pane: { start: 'turn' } });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, {
+      t: 'res',
+      cid: 'o:pane-2',
+      ok: true,
+      value: { mode: 'rebound', hosting: 'pane', esid: `e_${'3'.repeat(26)}`, openRequests: [] },
+    });
+    const paneWithdrawnAllProxy = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+    expect(paneWithdrawnAllProxy).toEqual([
+      { t: 'request.resolved', requestId: 'r_proxy_kept', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' },
+    ]);
+    a.log.append(KEY, { ts: 6, turnId: 't2', level: 'detail', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_proxy_kept', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' } });
+
+    // 4. Machine revocation -> remaining open screen request withdrawn with reason 'executor_revoked'.
     openReq('r_rev');
     a.host.revoke('box-a', 'owner');
     const revoked = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
     expect(revoked).toContainEqual({ t: 'request.resolved', requestId: 'r_rev', decision: null, by: 'runtime_cancelled', reason: 'executor_revoked' });
+    expect(revoked).toContainEqual({ t: 'request.resolved', requestId: 'r_screen_card', decision: null, by: 'runtime_cancelled', reason: 'executor_revoked' });
   });
 
   it('advances appliedX and ack via droppedX when a remote executor re-offers an already-open request #HX-11 #RS-7', async () => {

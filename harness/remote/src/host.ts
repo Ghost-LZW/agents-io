@@ -1001,9 +1001,9 @@ export class ExecutorHost {
    * holds (after an executor reset, a fresh/rebuilt open, a rebind without it, or revocation)
    * resolves as withdrawn (`decision: null, by: 'runtime_cancelled', reason`), never as answered (HX-11).
    */
-  private withdrawOpenRequests(r: Route, held: ReadonlySet<string>, reason: string): void {
+  private withdrawOpenRequests(r: Route, held: ReadonlySet<string>, reason: string, requireHumanOnly = false): void {
     if ((!this.turnView && !this.events) || this.observeRow(r.sessionKey)) return;
-    let openReqs: Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }>;
+    let openReqs: Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number; requireHuman?: true }>;
     if (this.turnView) {
       openReqs = this.turnView(r.sessionKey).openRequests();
     } else {
@@ -1012,6 +1012,7 @@ export class ExecutorHost {
       openReqs = turns.refresh().openRequests();
     }
     for (const req of openReqs) {
+      if (requireHumanOnly && req.requireHuman !== true) continue;
       if (held.has(req.requestId)) continue;
       this.own(r, {
         ts: Date.now(),
@@ -1147,7 +1148,9 @@ export class ExecutorHost {
           if (value.mode === 'opened' || value.mode === 'rebuilt') {
             this.withdrawOpenRequests(r, new Set(), 'executor_restarted');
           } else if (value.mode === 'rebound' && Array.isArray(value.openRequests)) {
-            this.withdrawOpenRequests(r, new Set(value.openRequests.filter((x): x is string => typeof x === 'string')), 'harness_closed');
+            const held = new Set(value.openRequests.filter((x): x is string => typeof x === 'string'));
+            const isPaneRebind = value.hosting === 'pane' || (JSON.parse(row.body_json) as { pane?: unknown }).pane !== undefined;
+            this.withdrawOpenRequests(r, held, 'harness_closed', isPaneRebind);
           }
         }
         if (row.op === 'respond' && value?.state === 'already_resolved' && !this.observeRow(r.sessionKey)) {

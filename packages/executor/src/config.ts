@@ -3,8 +3,22 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { badLaunchMaterial, badModelSource, ExecHostId, LaunchMaterialSection, launchMaterialSection, ModelSourceSection, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
-import { expandHome } from './paths.js';
+import {
+  badLaunchMaterial,
+  badModelSource,
+  ExecHostId,
+  HarnessCredentialsSchema,
+  LaunchMaterialSection,
+  launchMaterialSection,
+  ModelSourceSection,
+  resolveSecretsDir,
+  validateCredentialsConfig,
+  type HarnessAdapter,
+  type HarnessCredentials,
+  type HarnessModule,
+  type HarnessResolveContext,
+} from '@agents-io/protocol';
+import { defaultStateDir, expandHome } from './paths.js';
 
 /*
  * The executor config (docs/design/host-executor §4.7): what runs on this machine. The host only
@@ -18,7 +32,7 @@ export class ConfigError extends Error {
 }
 
 /** The keys every instance has, beside its kind's own. */
-const COMMON_KEYS = ['use', 'env', 'run', 'profiles', 'options', 'mode'] as const;
+const COMMON_KEYS = ['use', 'env', 'run', 'profiles', 'options', 'mode', 'credentials'] as const;
 
 const InstanceEntry = Type.Object({
   use: Type.String({ minLength: 1 }),
@@ -42,6 +56,8 @@ const InstanceEntry = Type.Object({
    * run in a pane).
    */
   mode: Type.Optional(Type.Literal('pane')),
+  /** Optional per-instance credential proxy & named-secret rules (`CP-1`; off by default). */
+  credentials: Type.Optional(HarnessCredentialsSchema),
 });
 
 export const ExecutorConfigSchema = Type.Object(
@@ -192,6 +208,8 @@ export interface Instance {
   profiles: Record<string, Record<string, unknown>>;
   options: Record<string, unknown>;
   run: { model?: string; effort?: string };
+  /** Optional per-instance credential proxy & named-secret rules (`CP-1`; off by default). */
+  credentials?: HarnessCredentials;
   /** What the kind's `resolve` made of the entry (Claude Code: `claudePath`, `configDir`): a pane's command line reads it. */
   launch?: unknown;
   /** The adapter, built once. */
@@ -280,13 +298,14 @@ export function readConfigFile(path: string): ExecutorConfigFile {
 }
 
 /** Read the config and resolve every instance (kinds load here). `env` is the executor's own environment. */
-export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env, o: { sessionFiles?: string } = {}): Promise<ExecutorConfig> {
+export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env, o: { sessionFiles?: string; stateDir?: string } = {}): Promise<ExecutorConfig> {
   const file = readConfigFile(path);
   const base = dirname(path);
   const fromConfig = (p: string) => {
     const e = expandHome(p);
     return isAbsolute(e) ? resolve(e) : resolve(base, e);
   };
+  const fallbackSecretsDir = join(resolve(expandHome(o.stateDir ?? defaultStateDir(env))), 'secrets');
   const instances = new Map<string, Instance>();
   const warnings: string[] = [];
   for (const [name, entry] of Object.entries(file.harnesses)) {
@@ -294,7 +313,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
       warnings.push(`harnesses.${name}: names starting "${OBSERVE_PREFIX}" are this executor's observe instances; this one is skipped`);
       continue;
     }
-    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles));
+    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles, fallbackSecretsDir));
   }
   const observe = observeSettings(file, env, fromConfig);
   const pane = paneSettings(file, fromConfig);
@@ -462,16 +481,34 @@ async function resolveInstance(
   procEnv: Readonly<Record<string, string | undefined>>,
   path: (p: string) => string,
   sessionFiles?: string,
+  fallbackSecretsDir?: string,
 ): Promise<Instance> {
   const where = `harnesses.${name}`;
   const fail = (msg: string): never => {
     throw new ConfigError(msg);
   };
+  if ((entry as { mode?: unknown }).mode === 'observe' && entry.credentials !== undefined) {
+    fail(`${where}.credentials: credential proxy cannot be enabled on mode "observe" instances`);
+  }
   if (!Value.Check(InstanceEntry, entry)) {
     const first = [...Value.Errors(InstanceEntry, entry)][0];
     fail(`${where}${first?.path ?? ''}: ${first?.message ?? 'invalid'}`);
   }
   const common = entry as Static<typeof InstanceEntry>;
+  let credentials: HarnessCredentials | undefined;
+  if (common.credentials !== undefined) {
+    try {
+      const validated = validateCredentialsConfig(common.credentials);
+      const storeDir = resolveSecretsDir({
+        ...(validated.storeDir !== undefined ? { dir: path(validated.storeDir) } : {}),
+        env: procEnv,
+        ...(fallbackSecretsDir ? { fallbackDir: fallbackSecretsDir } : {}),
+      });
+      credentials = { ...validated, storeDir };
+    } catch (err) {
+      fail(`${where}.credentials: ${(err as Error).message}`);
+    }
+  }
   const load = KINDS[common.use];
   if (!load) fail(`${where}.use: unknown kind "${common.use}" (this executor runs ${Object.keys(KINDS).join(', ')})`);
   const module = await load!();
@@ -531,6 +568,7 @@ async function resolveInstance(
     profiles,
     options: common.options ?? {},
     run: common.run ?? {},
+    ...(credentials !== undefined ? { credentials } : {}),
     launch: resolved.launch,
     adapter(log) {
       adapter ??= module.create({

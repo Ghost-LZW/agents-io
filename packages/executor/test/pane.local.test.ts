@@ -1486,4 +1486,54 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(req!.allowedDecisions).toEqual([]);
     expect(req!.questions![0]!.text).toContain('Visit https://example.test/auth to continue');
   }, 20_000);
+
+  it('pane binding respond with esid never dispatches to terminal key-presser when proxy request is gone or evicted #CP-1 #HX-11', async () => {
+    const t = await start();
+    const opened = (await t.host.cmd(paneOpen(1, 1))) as { value: { esid: string } };
+    const esid = opened.value.esid;
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+
+    // Rebind on live pane without proxy requests -> returns `openRequests: []`.
+    expect(await t.host.cmd(paneOpen(3, 2, { esid }))).toMatchObject({ ok: true, value: { esid, mode: 'rebound', hosting: 'pane', openRequests: [] } });
+
+    // Simulate a queued proxy respond (`c.esid !== undefined`) arriving when credProxy is absent or no longer owns the request.
+    const rt = t.exec.runtimes.get(HOST_ID)!;
+    const live = (rt as unknown as { live: Map<string, { answeredRequests: Set<string> }> }).live.get(B)!;
+    live.answeredRequests.add('cred:req_answered:1234');
+
+    const keysBefore = t.herdr.keys.length;
+    const noticesBefore = bodies(t.host).filter((b) => b.t === 'notice').length;
+
+    expect(
+      await t.host.cmd({
+        cid: execCid.respond('cred:req_answered:1234', 'turn_1'),
+        n: 4,
+        op: 'respond',
+        bid: B,
+        gen: 2,
+        esid,
+        he: 1,
+        requestId: 'cred:req_answered:1234',
+        decision: { kind: 'allow_once' },
+      }),
+    ).toMatchObject({ ok: true, value: { state: 'already_resolved' } });
+
+    expect(
+      await t.host.cmd({
+        cid: execCid.respond('cred:req_missing:5678', 'turn_1'),
+        n: 5,
+        op: 'respond',
+        bid: B,
+        gen: 2,
+        esid,
+        he: 1,
+        requestId: 'cred:req_missing:5678',
+        decision: { kind: 'allow_once' },
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'unknown_request' } });
+
+    expect(t.herdr.keys).toHaveLength(keysBefore);
+    expect(bodies(t.host).filter((b) => b.t === 'notice')).toHaveLength(noticesBefore);
+  }, 20_000);
 });

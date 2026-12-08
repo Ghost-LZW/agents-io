@@ -19,7 +19,7 @@ export interface HarnessAdminContribution {
 }
 
 /** `HarnessInstance`'s own fields (and `module`, a module instance's alias): never a kind's launch alias. */
-const INSTANCE_FIELDS = new Set(['name', 'kind', 'launch', 'run', 'profiles', 'options', 'cwd', 'env', 'unavailable', 'module']);
+const INSTANCE_FIELDS = new Set(['name', 'kind', 'launch', 'run', 'profiles', 'options', 'cwd', 'env', 'credentials', 'unavailable', 'module']);
 
 /**
  * The harness kinds a deployment's config may `use` (besides `module`), each a `HarnessModule`,

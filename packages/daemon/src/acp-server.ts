@@ -176,9 +176,9 @@ export const acpServerModule: ModuleManifest<AcpServerConfig> = {
       },
       hooks: approvers.length
         ? {
-            // A client with `approvals` is asked the requests of the turns it alone started (never a bypass turn's: the policy allows those).
-            resolver: (ctx: TurnContext): Resolver | undefined => {
-              if (ctx.run.profile === 'bypass' || !ctx.inputs.length) return undefined;
+            // A client with `approvals` is asked the requests of the turns it alone started (never a bypass turn's or an explicit owner-gated `requireHuman` request: the policy decides those).
+            resolver: (ctx: TurnContext, req?: BodyOf<'request.opened'>): Resolver | undefined => {
+              if (req?.requireHuman === true || ctx.run.profile === 'bypass' || !ctx.inputs.length) return undefined;
               const first = ctx.inputs[0]!.origin;
               const c = approvers.find((x) => first.kind === 'peer' && first.adapter === ENDPOINT && first.principal?.id === x.principal.id);
               if (!c || !ctx.inputs.every((i) => i.origin.kind === 'peer' && i.origin.adapter === ENDPOINT && i.origin.principal?.id === c.principal.id)) return undefined;

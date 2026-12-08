@@ -180,6 +180,7 @@ export interface OpenRequestRecord {
   requestId: string;
   turnId?: string;
   audience?: HarnessEvent['audience'];
+  proxy?: true;
 }
 
 /** A journaled `respond` intent (before calling a driven headless harness; cleared once `res` is written). */
@@ -528,6 +529,7 @@ export class Journal {
             requestId: body.requestId,
             ...(activeTurn !== undefined ? { turnId: activeTurn } : {}),
             ...(rec.e.audience !== undefined ? { audience: rec.e.audience } : {}),
+            ...(body.requireHuman === true ? { proxy: true } : {}),
           });
         } else if (body.t === 'request.resolved') {
           b.openRequests.delete(body.requestId);

@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs
 import { join } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
+  CredentialProxy,
   EXEC_ERRORS,
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
@@ -9,6 +10,7 @@ import {
   EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
   EXEC_OBSERVED_LIMITS,
   KeyfileError,
+  SecretStore,
   applyScopeAndSecretsToPatches,
   ensurePrivateDir,
   execError,
@@ -18,6 +20,7 @@ import {
   paginateDiffFiles,
   parseSessionTokenHostId,
   readPrivateFile,
+  resolveSecretsDir,
   type CapturedItemDiff,
   type DiffFilePatch,
   type ExecAck,
@@ -191,6 +194,8 @@ interface Live {
   openRequests: Map<string, HarnessEvent>;
   /** Driven headless requests already answered (non-null decision) on this live compute binding, so duplicate `respond` answers `already_resolved`. */
   answeredRequests: Set<string>;
+  /** Per-binding loopback HTTP credential proxy when `credentials` is configured on this instance. */
+  credProxy?: CredentialProxy;
 }
 
 export interface HostRuntimeOptions {
@@ -377,12 +382,14 @@ export class HostRuntime {
   }
 
   /**
-   * Inject `{ AIO_SOCKET, AIO_SESSION_PASS }` after `withModel` and `withLaunchMaterial` (P0-7):
+   * Inject `{ AIO_SOCKET, AIO_SESSION_PASS }` and per-session credential proxy env (`HTTP_PROXY`,
+   * `http_proxy`, `AIO_CRED_PROXY`) after `withModel` and `withLaunchMaterial`:
    * - `pane` or `declares.sessionEnv === 'open'` (or undefined): merge into `args.env` (filtering from `unsetEnv`).
    * - `!pane && declares.sessionEnv === 'own-process'` with `ownProcess`: run per-binding `ownProcess` with merged env.
-   * - `!pane && typeof declares.sessionEnv === 'object'`: skip `args.env` to avoid crashing shared servers and warn once.
+   * - `!pane && typeof declares.sessionEnv === 'object'`: fail closed if `credentials` is enabled;
+   *   otherwise skip `args.env` and warn once for reach env.
    */
-  private async withReachEnv(
+  private async withSessionEnv(
     bid: string,
     baseInst: Instance,
     inst: Instance,
@@ -390,63 +397,128 @@ export class HostRuntime {
     pane: boolean,
     resolution: Resolution | undefined,
     token: string | undefined,
-  ): Promise<{ instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> }> {
-    if (!token || !this.reachSocket || baseInst.mode === 'observe') return { instance: inst, args };
-    const reachVars: Record<string, string> = { AIO_SOCKET: this.reachSocket, AIO_SESSION_PASS: token };
-    const filteredUnset = args.unsetEnv?.filter((k) => k !== 'AIO_SOCKET' && k !== 'AIO_SESSION_PASS');
-    const baseArgs: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> = {
-      ...args,
-      ...(args.unsetEnv !== undefined ? (filteredUnset?.length ? { unsetEnv: filteredUnset } : {}) : {}),
-    };
-    if (args.unsetEnv !== undefined && !filteredUnset?.length) delete baseArgs.unsetEnv;
+    o: { skipCredProxy?: boolean } = {},
+  ): Promise<
+    | { ok: true; instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>; credProxy?: CredentialProxy }
+    | { ok: false; error: ExecError }
+  > {
+    if (baseInst.mode === 'observe') return { ok: true, instance: inst, args };
+    const creds = !o.skipCredProxy ? baseInst.credentials : undefined;
+    const hasReach = Boolean(token && this.reachSocket);
+    if (!creds && !hasReach) return { ok: true, instance: inst, args };
 
-    if (pane) {
-      return { instance: inst, args: { ...baseArgs, env: { ...(baseArgs.env ?? {}), ...reachVars } } };
-    }
-
-    const declares = await this.declaresOf(baseInst);
-    if (declares.sessionEnv === undefined || declares.sessionEnv === 'open') {
-      return { instance: inst, args: { ...baseArgs, env: { ...(baseArgs.env ?? {}), ...reachVars } } };
-    }
-
-    if (declares.sessionEnv === 'own-process') {
-      const base = baseInst.adapter(this.log);
-      if (typeof base.ownProcess === 'function') {
-        if (inst !== baseInst) await this.dropModelInstance(inst.name);
-        const s = resolution?.settings;
-        const ownUnset = (s?.unset ?? []).filter((k) => k !== 'AIO_SOCKET' && k !== 'AIO_SESSION_PASS');
-        const env: Record<string, string> = { ...(s?.env ?? {}), ...reachVars };
-        const launchArgs = s?.launchArgs ?? [];
-        const name = `${baseInst.name}#${bid}#${++this.ownSeq}`;
-        let adapter: ReturnType<Instance['adapter']> | undefined;
-        const own: Instance = {
-          ...baseInst,
-          name,
-          adapter: () =>
-            (adapter ??= base.ownProcess!({
-              env,
-              cwd: baseArgs.cwd,
-              ...(ownUnset.length ? { unsetEnv: ownUnset } : {}),
-              ...(launchArgs.length ? { launchArgs: [...launchArgs] } : {}),
-            })),
+    const declares = !pane ? await this.declaresOf(baseInst) : undefined;
+    if (declares && typeof declares.sessionEnv === 'object' && 'refused' in declares.sessionEnv) {
+      if (creds) {
+        return {
+          ok: false,
+          error: execError('start_failed', `cannot enable credential proxy on ${baseInst.name}: ${declares.sessionEnv.refused}`),
         };
-        this.modelInstances.set(name, own);
-        this.ownServed.set(bid, name);
-        const { env: _dropEnv, unsetEnv: _dropUnset, ...restArgs } = baseArgs;
-        return { instance: own, args: restArgs };
       }
-    }
-
-    if (typeof declares.sessionEnv === 'object' && 'refused' in declares.sessionEnv) {
       const warnKey = `${baseInst.name}:${bid}`;
       if (!this.reachRefusedWarned.has(warnKey)) {
         this.reachRefusedWarned.add(warnKey);
         this.log('warn', `binding ${bid}: ${baseInst.name} (${declares.sessionEnv.refused}) does not support per-session env; AIO_SESSION_PASS not injected`);
       }
-      return { instance: inst, args: baseArgs };
+      return { ok: true, instance: inst, args };
     }
 
-    return { instance: inst, args: baseArgs };
+    let credProxy: CredentialProxy | undefined;
+    if (creds) {
+      const storeDir = resolveSecretsDir({
+        dir: creds.storeDir,
+        fallbackDir: this.stateDir ? join(this.stateDir, 'secrets') : undefined,
+      });
+      credProxy = new CredentialProxy({
+        config: { ...creds, storeDir },
+        store: new SecretStore(storeDir),
+        onEvent: (ev) => {
+          const currentInstance = this.live.get(bid)?.instance;
+          if (!currentInstance) return;
+          this.onEvent(currentInstance, bid, ev, true);
+        },
+        onDebugLog: (msg) => this.log('debug', `binding ${bid}: ${msg}`),
+      });
+      try {
+        await credProxy.start();
+      } catch (err) {
+        await credProxy.close().catch(() => undefined);
+        return {
+          ok: false,
+          error: execError('start_failed', `failed to start credential proxy: ${err instanceof Error ? err.message : String(err)}`),
+        };
+      }
+    }
+
+    try {
+      const envVars: Record<string, string> = {
+        ...(hasReach ? { AIO_SOCKET: this.reachSocket!, AIO_SESSION_PASS: token! } : {}),
+        ...(credProxy ? credProxy.env() : {}),
+      };
+      const envKeys = new Set(Object.keys(envVars));
+      const filteredUnset = args.unsetEnv?.filter((k) => !envKeys.has(k));
+      const baseArgs: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> = {
+        ...args,
+        ...(args.unsetEnv !== undefined ? (filteredUnset?.length ? { unsetEnv: filteredUnset } : {}) : {}),
+      };
+      if (args.unsetEnv !== undefined && !filteredUnset?.length) delete baseArgs.unsetEnv;
+
+      if (pane || declares?.sessionEnv === undefined || declares.sessionEnv === 'open') {
+        return {
+          ok: true,
+          instance: inst,
+          args: { ...baseArgs, env: { ...(baseArgs.env ?? {}), ...envVars } },
+          ...(credProxy ? { credProxy } : {}),
+        };
+      }
+
+      if (declares.sessionEnv === 'own-process') {
+        const base = baseInst.adapter(this.log);
+        if (typeof base.ownProcess === 'function') {
+          if (inst !== baseInst) await this.dropModelInstance(inst.name);
+          const s = resolution?.settings;
+          const ownUnset = (s?.unset ?? []).filter((k) => !envKeys.has(k));
+          const env: Record<string, string> = { ...(s?.env ?? {}), ...envVars };
+          const launchArgs = s?.launchArgs ?? [];
+          const name = `${baseInst.name}#${bid}#${++this.ownSeq}`;
+          let adapter: ReturnType<Instance['adapter']> | undefined;
+          const own: Instance = {
+            ...baseInst,
+            name,
+            adapter: () =>
+              (adapter ??= base.ownProcess!({
+                env,
+                cwd: baseArgs.cwd,
+                ...(ownUnset.length ? { unsetEnv: ownUnset } : {}),
+                ...(launchArgs.length ? { launchArgs: [...launchArgs] } : {}),
+              })),
+          };
+          this.modelInstances.set(name, own);
+          this.ownServed.set(bid, name);
+          const { env: _dropEnv, unsetEnv: _dropUnset, ...restArgs } = baseArgs;
+          return { ok: true, instance: own, args: restArgs, ...(credProxy ? { credProxy } : {}) };
+        }
+        if (credProxy) {
+          await credProxy.close().catch(() => undefined);
+          return {
+            ok: false,
+            error: execError('start_failed', `cannot enable credential proxy on ${baseInst.name}: adapter declares sessionEnv: 'own-process' without ownProcess()`),
+          };
+        }
+      }
+
+      if (credProxy) {
+        await credProxy.close().catch(() => undefined);
+        return {
+          ok: false,
+          error: execError('start_failed', `cannot enable credential proxy on ${baseInst.name}: unsupported sessionEnv`),
+        };
+      }
+      return { ok: true, instance: inst, args: baseArgs };
+    } catch (err) {
+      await credProxy?.close().catch(() => undefined);
+      throw err;
+    }
   }
 
   // ---- launch material (docs/design/launch-material, PL-12) ----------------
@@ -855,8 +927,9 @@ export class HostRuntime {
       this.saveSessionToken(bid, o.reachToken);
     }
     const tok = this.loadSessionToken(bid);
-    const withReach = await this.withReachEnv(bid, inst, inst, args, true, resolution, tok);
-    const opened = await this.openSession(bid, gen, this.paneInstance(withReach.instance), { ...withReach.args, options: { ...withReach.args.options, [PANE_OPTION]: opt } });
+    const withEnv = await this.withSessionEnv(bid, inst, inst, args, true, resolution, tok, { skipCredProxy: how.follow !== undefined });
+    if (!withEnv.ok) return withEnv;
+    const opened = await this.openSession(bid, gen, this.paneInstance(withEnv.instance), { ...withEnv.args, options: { ...withEnv.args.options, [PANE_OPTION]: opt } }, undefined, withEnv.credProxy);
     if (!opened.ok) return opened;
     if (resolution) this.resolved.set(bid, resolution);
     // The closing notice says `exited` (it ran) when it ends; a start again says so once it is `exec`ed.
@@ -1427,8 +1500,10 @@ export class HostRuntime {
       // So is a pane binding followed again (step 1c), whose first message is such a delivery too.
       const pane = this.paneDeps !== undefined && b.open.pane !== undefined && this.journal.panes.get(b.bid)?.step === 'launch';
       const reopened = (this.isObserve(b.harness) || pane) && !b.ended && (b.nativeId !== undefined || pane) ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
-      if (!b.ended && !this.isObserve(b.harness) && !pane && b.open.pane === undefined) {
+      if (!b.ended) {
+        const driven = !this.isObserve(b.harness) && !pane && b.open.pane === undefined;
         for (const req of [...b.openRequests.values()]) {
+          if (!driven && req.proxy !== true) continue;
           this.emit(b, {
             ts: Date.now(),
             ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
@@ -1616,6 +1691,7 @@ export class HostRuntime {
     this.closeTimers.clear();
     this.unwatch?.();
     clearTimeout(this.observedTimer);
+    await Promise.all([...this.live.values()].map((l) => l.credProxy?.close().catch(() => undefined)));
     await Promise.all([...this.servers.values()].map((s) => s.server.stop().catch(() => undefined)));
     // What the sessions said as they closed is journaled; anything later is not.
     await new Promise((r) => setImmediate(r));
@@ -1638,6 +1714,13 @@ export class HostRuntime {
       this.replayTo.set(b.bid, b.lastX);
       const live = this.live.get(b.bid);
       const drivenLive = live !== undefined && !this.isObserve(b.harness) && !this.paneInstances.has(live.instance);
+      const openReqs = live
+        ? drivenLive
+          ? [...live.openRequests.keys()]
+          : [...live.openRequests.values()]
+              .filter((ev) => ev.body.t === 'request.opened' && ev.body.requireHuman === true)
+              .map((ev) => (ev.body as { requestId: string }).requestId)
+        : [];
       return {
         bid: b.bid,
         esid: b.esid,
@@ -1650,7 +1733,7 @@ export class HostRuntime {
         maxN: b.maxN,
         // Open turns, and those whose result the host has not recorded yet (`rack`): the rest it knows, so `hello` stays small.
         turns: [...b.turns.values()].filter((t) => t.n > b.floorN && (isOpen(t) || t.n > b.rackN)).map((t) => ({ turnId: t.turnId, n: t.n, state: Journal.helloState(t, this.instanceId) })),
-        ...(drivenLive ? { openRequests: [...live.openRequests.keys()] } : {}),
+        ...(drivenLive || openReqs.length > 0 ? { openRequests: openReqs } : {}),
       };
     });
     return {
@@ -1756,6 +1839,7 @@ export class HostRuntime {
         const pane = live !== undefined && (this.isObserve(b.harness) || this.paneInstances.has(live.instance));
         if (!live || (t ? !isOpen(t) : !pane)) return this.result(b, c, { ok: true, value: { state: 'not_running' } });
         live.interrupting.add(c.turnId);
+        live.credProxy?.cancelTurn(c.turnId);
         try {
           await bounded(this.dispatch(live.instance, { type: 'interrupt', sessionKey: b.bid, turnId: c.turnId }), this.deadlines.other);
         } catch (err) {
@@ -1798,8 +1882,54 @@ export class HostRuntime {
         : { t: 'res', cid: c.cid, ok: false, error: execError('stale_request', `no binding ${c.bid} on this machine; nothing was pressed`) };
     }
     const live = this.live.get(b.bid);
+    if (live?.credProxy?.ownsRequest(c.requestId)) {
+      if (c.esid !== undefined && c.esid !== b.esid) {
+        return this.result(b, c, { ok: false, error: execError('unknown_request', `binding ${b.bid} moved on from ${c.esid}; request ${c.requestId} is no longer held`) });
+      }
+      if (!live.credProxy.hasPending(c.requestId)) {
+        if (live.credProxy.wasAnswered(c.requestId) || live.answeredRequests.has(c.requestId)) {
+          return this.result(b, c, { ok: true, value: { state: 'already_resolved' } });
+        }
+        return this.result(b, c, { ok: false, error: execError('unknown_request', `request ${c.requestId} is no longer held by ${b.harness}; nothing was sent`) });
+      }
+      this.journal.append({ k: 'respond.intent', bid: b.bid, cid: c.cid, n: c.n, requestId: c.requestId, inst: this.instanceId }, true);
+      const turnId = live.credProxy.pendingTurnId(c.requestId) ?? live.openRequests.get(c.requestId)?.turnId;
+      const applied = live.credProxy.respond(c.requestId, c.decision);
+      if (!applied) {
+        if (live.credProxy.wasAnswered(c.requestId) || live.answeredRequests.has(c.requestId)) {
+          return this.result(b, c, { ok: true, value: { state: 'already_resolved' } });
+        }
+        return this.result(b, c, { ok: false, error: execError('unknown_request', `request ${c.requestId} is no longer held by ${b.harness}; nothing was sent`) });
+      }
+      this.onEvent(
+        live.instance,
+        b.bid,
+        {
+          ts: Date.now(),
+          ...(turnId !== undefined ? { turnId } : {}),
+          level: 'primary',
+          audience: 'approval',
+          durability: 'durable',
+          body: { t: 'request.resolved', requestId: c.requestId, decision: c.decision, by: { kind: 'host' } },
+        },
+        true,
+      );
+      return this.result(b, c, { ok: true, value: { state: 'applied' } });
+    }
     const isPaneOrObserve = this.isObserve(b.harness) || b.open.pane !== undefined || (live !== undefined && this.paneInstances.has(live.instance));
     if (isPaneOrObserve) {
+      if (c.esid !== undefined) {
+        if (c.esid !== b.esid) {
+          return this.result(b, c, { ok: false, error: execError('unknown_request', `binding ${b.bid} moved on from ${c.esid}; request ${c.requestId} is no longer held`) });
+        }
+        if (!live) {
+          return this.result(b, c, { ok: false, error: execError('unknown_request', `session ${b.bid} is not running on this machine; request ${c.requestId} is no longer held`) });
+        }
+        if (live.answeredRequests.has(c.requestId)) {
+          return this.result(b, c, { ok: true, value: { state: 'already_resolved' } });
+        }
+        return this.result(b, c, { ok: false, error: execError('unknown_request', `request ${c.requestId} is no longer held by ${b.harness}; nothing was sent`) });
+      }
       // The host does not wait for this answer: a refusal is also said in the session (a stale card's own notice comes with its fresh card).
       const refuse = (error: ExecError, say = error.code !== 'stale_request'): ExecRes => {
         if (say) this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `the answer was not pressed: ${error.message}` } });
@@ -1916,13 +2046,16 @@ export class HostRuntime {
             }
           : undefined;
       const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
-      // Feature `respond.driven` (host-executor §5.3, §7.2): on a driven headless rebind, re-emit every
-      // still-pending request before the `open` answer (the single re-offer path after a host restart).
+      // Feature `respond.driven` (host-executor §5.3, §7.2): on a driven headless rebind (and for
+      // proxy-owned requests on pane rebinds), re-emit every still-pending request before the `open` answer.
       const drivenRebind = !paneLive && !this.isObserve(b.harness);
-      if (drivenRebind) {
-        for (const reqEv of live.openRequests.values()) {
-          this.emit(b, reqEv);
-        }
+      const reofferReqs = drivenRebind
+        ? [...live.openRequests.values()]
+        : paneLive
+          ? [...live.openRequests.values()].filter((ev) => ev.body.t === 'request.opened' && ev.body.requireHuman === true)
+          : [];
+      for (const reqEv of reofferReqs) {
+        this.emit(b, reqEv);
       }
       return this.result(b, c, {
         ok: true,
@@ -1931,7 +2064,9 @@ export class HostRuntime {
           mode: 'rebound',
           ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
           ...pane,
-          ...(drivenRebind ? { openRequests: [...live.openRequests.keys()] } : {}),
+          ...(drivenRebind || paneLive
+            ? { openRequests: reofferReqs.map((ev) => (ev.body as { requestId: string }).requestId) }
+            : {}),
         },
       });
     }
@@ -1980,10 +2115,14 @@ export class HostRuntime {
           reachTok = this.loadSessionToken(c.bid);
         }
       }
-      const reached = await this.withReachEnv(c.bid, plan.value.instance, inst, args, false, resolution, reachTok);
-      inst = reached.instance;
-      args = reached.args;
-      const opened = await this.openSession(c.bid, c.gen, inst, args);
+      const envRes = await this.withSessionEnv(c.bid, plan.value.instance, inst, args, false, resolution, reachTok);
+      if (!envRes.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return fail(envRes.error);
+      }
+      inst = envRes.instance;
+      args = envRes.args;
+      const opened = await this.openSession(c.bid, c.gen, inst, args, undefined, envRes.credProxy);
       if (!opened.ok) {
         if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
         return fail(opened.error);
@@ -2071,6 +2210,7 @@ export class HostRuntime {
             : {}),
           cwd: shortenHome(args.cwd),
           paneStart: { state: r.how === 'again' ? 'pending' : 'started' },
+          ...(r.how === 'follow' ? { openRequests: [] } : {}),
         },
       });
     }
@@ -2097,9 +2237,10 @@ export class HostRuntime {
     };
     if (c.reachToken) this.saveSessionToken(c.bid, c.reachToken);
     const tok = c.reachToken ?? this.loadSessionToken(c.bid);
-    const withReach = await this.withReachEnv(c.bid, inst, inst, args, true, resolution, tok);
-    args = withReach.args;
-    const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs);
+    const withEnv = await this.withSessionEnv(c.bid, inst, inst, args, true, resolution, tok);
+    if (!withEnv.ok) return fail(withEnv.error);
+    args = withEnv.args;
+    const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs, withEnv.credProxy);
     if (!opened.ok) return fail(opened.error);
     // A resolved model's settings reach the terminal UI through the launcher only (its local socket, PL-2, PL-9).
     if (resolution) this.resolved.set(c.bid, resolution);
@@ -2149,17 +2290,23 @@ export class HostRuntime {
     instance: Instance,
     args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
     deadlineMs = this.deadlines.open,
+    credProxy?: CredentialProxy,
   ): Promise<{ ok: true; nativeId?: string; started?: Record<string, unknown> } | { ok: false; error: ExecError }> {
     const old = this.live.get(bid);
-    if (old && old.instance !== instance.name) await this.closeLive(bid, 'reopened on another harness');
+    if (old && old.instance !== instance.name) {
+      await this.closeLive(bid, 'reopened on another harness');
+    } else if (old?.credProxy) {
+      await old.credProxy.close().catch(() => undefined);
+    }
     this.live.delete(bid);
     const request = { type: 'open', sessionKey: bid, generation: gen, ...args } as HarnessServerRequest;
     this.opening.set(bid, []);
     try {
       const value = (await bounded(this.dispatch(instance.name, request, instance), deadlineMs)) as { nativeId?: string; started?: Record<string, unknown> };
-      this.live.set(bid, { instance: instance.name, interrupting: new Set(), openRequests: new Map(), answeredRequests: new Set() });
+      this.live.set(bid, { instance: instance.name, interrupting: new Set(), openRequests: new Map(), answeredRequests: new Set(), ...(credProxy ? { credProxy } : {}) });
       return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}), ...(value?.started ? { started: value.started } : {}) };
     } catch (err) {
+      await credProxy?.close().catch(() => undefined);
       this.opening.delete(bid);
       this.endedWhileOpening.delete(bid);
       if (err instanceof Timeout) {
@@ -2243,12 +2390,14 @@ export class HostRuntime {
 
     // (4) The intent is on disk before the harness hears of the turn: a crash after this point can never lead to a second run.
     this.journal.append({ k: 'intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
+    live.credProxy?.setTurn(c.turnId, run?.profile ?? b.open.run.profile);
     // (5) The harness call, bounded.
     // A pane binding's first turn launches its terminal UI (the launch line and the launcher's report): the open's deadline.
     const deadline = b.open.pane ? this.deadlines.open : this.deadlines.other;
     try {
       await bounded(this.dispatch(live.instance, { type: 'startTurn', sessionKey: b.bid, turnId: c.turnId, inputs: c.inputs, ...(run ? { run } : {}) }), deadline);
     } catch (err) {
+      live.credProxy?.cancelTurn(c.turnId);
       if (err instanceof Timeout) {
         // Past the deadline the outcome is unknown (§5.3): the session is closed and rebuilt on the next command.
         this.log('warn', `turn ${c.turnId}: the harness did not accept it within ${deadline} ms; outcome unknown`);
@@ -2321,10 +2470,14 @@ export class HostRuntime {
       }
       args = lm.args;
       const reachTok = !isObs ? this.loadSessionToken(b.bid) : undefined;
-      const reached = await this.withReachEnv(b.bid, plan.value.instance, inst, args, false, resolution, reachTok);
-      inst = reached.instance;
-      args = reached.args;
-      const opened = await this.openSession(b.bid, b.gen, inst, args);
+      const envRes = await this.withSessionEnv(b.bid, plan.value.instance, inst, args, false, resolution, reachTok);
+      if (!envRes.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return envRes;
+      }
+      inst = envRes.instance;
+      args = envRes.args;
+      const opened = await this.openSession(b.bid, b.gen, inst, args, undefined, envRes.credProxy);
       if (!opened.ok) {
         if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
         return opened;
@@ -2367,6 +2520,7 @@ export class HostRuntime {
     this.paneAgainOf.delete(bid);
     const live = this.live.get(bid);
     if (!live) return;
+    await live.credProxy?.close().catch(() => undefined);
     this.live.delete(bid);
     try {
       await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: bid, reason }), this.deadlines.other);
@@ -2429,7 +2583,7 @@ export class HostRuntime {
     return s.server.dispatch(req);
   }
 
-  private onEvent(instance: string, bid: string, ev: HarnessEvent): void {
+  private onEvent(instance: string, bid: string, ev: HarnessEvent, fromProxy = false): void {
     if (this.stopped) return;
     const held = this.opening.get(bid);
     if (held) return void held.push(ev);
@@ -2437,10 +2591,26 @@ export class HostRuntime {
     if (!b) return;
     const live = this.live.get(bid);
     if (live && live.instance !== instance) return;
+    // Drop harness-emitted request events whose ID collides with an active proxy-owned request.
+    if (
+      !fromProxy &&
+      live?.credProxy &&
+      (ev.body.t === 'request.opened' || ev.body.t === 'request.resolved') &&
+      live.credProxy.ownsRequest(ev.body.requestId)
+    ) {
+      return;
+    }
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
-    if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
-    if (live && !this.isObserve(instance) && !this.paneInstances.has(instance)) {
+    if (ev.body.t === 'turn.completed') {
+      live?.interrupting.delete(ev.body.turnId);
+      live?.credProxy?.cancelTurn(ev.body.turnId);
+    }
+    const isDriven = !this.isObserve(instance) && !this.paneInstances.has(instance);
+    const isProxyReq =
+      fromProxy ||
+      ((ev.body.t === 'request.opened' || ev.body.t === 'request.resolved') && (live?.credProxy?.ownsRequest(ev.body.requestId) ?? false));
+    if (live && (isDriven || isProxyReq)) {
       if (ev.body.t === 'request.opened') {
         const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => t.state === 'running' || t.state === 'accepted' || t.state === 'intent')?.turnId;
         live.openRequests.set(ev.body.requestId, activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev);
@@ -2485,7 +2655,11 @@ export class HostRuntime {
   private onClosed(instance: string, bid: string): void {
     if (this.opening.has(bid) && this.live.get(bid)?.instance !== instance) return void this.endedWhileOpening.set(bid, instance);
     const b = this.journal.bindings.get(bid);
-    if (!b || this.live.get(bid)?.instance !== instance) return;
+    const live = this.live.get(bid);
+    if (!b || live?.instance !== instance) return;
+    if (live.credProxy) {
+      void live.credProxy.close().catch(() => undefined);
+    }
     this.live.delete(bid);
     this.checkedModels.delete(bid);
     if (this.modelInstances.has(instance)) {
@@ -2506,17 +2680,16 @@ export class HostRuntime {
           : undefined;
     // It exited by itself after it was up (§5.7): its tab closes after the grace, when it ended cleanly.
     if (pane && !closed && ended === 'exited') this.exitClose(b);
-    if (!this.isObserve(instance) && !pane) {
-      for (const req of [...b.openRequests.values()]) {
-        this.emit(b, {
-          ts: Date.now(),
-          ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
-          level: 'detail',
-          audience: req.audience ?? 'approval',
-          durability: 'durable',
-          body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
-        });
-      }
+    for (const req of [...b.openRequests.values()]) {
+      if ((this.isObserve(instance) || pane) && req.proxy !== true) continue;
+      this.emit(b, {
+        ts: Date.now(),
+        ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+        level: 'detail',
+        audience: req.audience ?? 'approval',
+        durability: 'durable',
+        body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+      });
     }
     for (const t of [...b.turns.values()].filter(isOpen)) {
       this.emit(b, {

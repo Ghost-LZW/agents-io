@@ -357,7 +357,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly machine: MachineRow,
     readonly sessionKey: string,
     private readonly gen: number,
-    kernel: HarnessKernel,
+    private readonly kernel: HarnessKernel,
     private readonly log: HostLog,
     /** It adopts a terminal agent (observe-only §2.3). */
     private readonly observe = false,
@@ -405,14 +405,29 @@ export class RemoteSession implements HarnessSession, BindingSession {
 
   private readonly requestMeta = new Map<string, { esid: string; turnId?: string; evX: number }>();
   private readonly resolvedEsids = new Map<string, string>();
+  private readonly proxyRequests = new Set<string>();
+  private scannedLogProxyRequests = false;
 
-  private supportsRespond(): boolean {
-    const needed = this.observe || this.pane ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
+  private isProxyRequest(requestId: string): boolean {
+    if (this.proxyRequests.has(requestId)) return true;
+    if (!this.pane || this.observe || this.scannedLogProxyRequests) return false;
+    this.scannedLogProxyRequests = true;
+    for (const ev of this.kernel.events(this.sessionKey, 0)) {
+      if (ev.body.t === 'request.opened' && ev.body.requireHuman === true) {
+        this.proxyRequests.add(ev.body.requestId);
+      }
+    }
+    return this.proxyRequests.has(requestId);
+  }
+
+  private supportsRespond(isProxy = false): boolean {
+    const needed = !isProxy && (this.observe || this.pane) ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
     return (this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(needed);
   }
 
   private respondCid(requestId: string, turnId?: string, esid?: string): string {
-    if (this.observe || this.pane) return execCid.respond(requestId);
+    const isProxy = this.isProxyRequest(requestId);
+    if (!isProxy && (this.observe || this.pane)) return execCid.respond(requestId);
     const meta = this.requestMeta.get(requestId);
     const openReq = (refreshTurnView(this.turns).openRequests?.() ?? []).find((r) => r.requestId === requestId);
     const openTurnId = turnId ?? meta?.turnId ?? openReq?.turnId;
@@ -427,10 +442,11 @@ export class RemoteSession implements HarnessSession, BindingSession {
   }
 
   private respondBody(requestId: string, decision: Decision, esid?: string): Record<string, unknown> {
+    const isProxy = this.isProxyRequest(requestId);
     const targetEsid = esid ?? this.requestMeta.get(requestId)?.esid ?? this.route.esid;
     return {
       gen: this.gen,
-      ...(!this.observe && !this.pane && targetEsid ? { esid: targetEsid } : {}),
+      ...((isProxy || (!this.observe && !this.pane)) && targetEsid ? { esid: targetEsid } : {}),
       requestId,
       decision,
     };
@@ -441,7 +457,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
    * outbox row atomically with `request.resolved` so a host crash in between never loses the answer.
    */
   prepareRespond(requestId: string, decision: Decision): void {
-    if (this.ended || this.ending || !this.supportsRespond()) return;
+    const isProxy = this.isProxyRequest(requestId);
+    if (this.ended || this.ending || !this.supportsRespond(isProxy)) return;
     const cid = this.respondCid(requestId);
     this.host.enqueue(this.bid, 'respond', cid, this.respondBody(requestId, decision));
   }
@@ -454,7 +471,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
    */
   async respond(requestId: string, decision: Decision): Promise<void> {
     this.alive();
-    if (!this.supportsRespond())
+    const isProxy = this.isProxyRequest(requestId);
+    if (!this.supportsRespond(isProxy))
       throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet (its executor is too old: update it)`);
     const cid = this.respondCid(requestId);
     if (!this.host.hasCommand(this.bid, cid)) {
@@ -543,10 +561,19 @@ export class RemoteSession implements HarnessSession, BindingSession {
         ...(this.observe ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
+      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown };
+      const isRequireHumanOpen = rawBody.t === 'request.opened' && rawBody.requireHuman === true && typeof rawBody.requestId === 'string';
+      if (isRequireHumanOpen) {
+        this.proxyRequests.add(rawBody.requestId as string);
+        if (this.proxyRequests.size > 1024) {
+          const oldest = this.proxyRequests.values().next().value;
+          if (oldest !== undefined) this.proxyRequests.delete(oldest);
+        }
+      }
       const fx = out.effects;
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
-      if (!this.observe && !this.pane && out.event?.body.t === 'request.opened') {
+      if (((!this.observe && !this.pane) || isRequireHumanOpen) && out.event?.body.t === 'request.opened') {
         const reqTurnId = out.event.turnId ?? this.turns.activeTurn?.();
         this.requestMeta.set(out.event.body.requestId, { esid: ev.esid, ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}), evX: ev.x });
         this.resolvedEsids.set(turnReqKey(reqTurnId, out.event.body.requestId), ev.esid);
@@ -562,15 +589,19 @@ export class RemoteSession implements HarnessSession, BindingSession {
         this.requestMeta.delete(out.event.body.requestId);
       }
       const evTurnId = ev.e.turnId ?? this.turns.activeTurn?.();
-      if (fx.resendRespond !== undefined && !this.observe && !this.pane && this.supportsRespond()) {
-        const cid = this.respondCid(fx.resendRespond.requestId, evTurnId, ev.esid);
-        if (!this.host.hasCommand(this.bid, cid)) {
-          this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.resendRespond.requestId, fx.resendRespond.decision ?? { kind: 'deny', message: 'already resolved on host' }, ev.esid));
+      if (fx.resendRespond !== undefined) {
+        const isProxy = this.isProxyRequest(fx.resendRespond.requestId);
+        if (((!this.observe && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
+          const cid = this.respondCid(fx.resendRespond.requestId, evTurnId, ev.esid);
+          if (!this.host.hasCommand(this.bid, cid)) {
+            this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.resendRespond.requestId, fx.resendRespond.decision ?? { kind: 'deny', message: 'already resolved on host' }, ev.esid));
+          }
+          this.host.pump();
         }
-        this.host.pump();
       }
       if (fx.deny !== undefined) {
-        if (!this.observe && !this.pane && this.supportsRespond()) {
+        const isProxy = this.isProxyRequest(fx.deny);
+        if (((!this.observe && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
           const cid = this.respondCid(fx.deny, evTurnId, ev.esid);
           if (!this.host.hasCommand(this.bid, cid)) {
             this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.deny, { kind: 'deny', message: 'the turn is already settled on the host' }, ev.esid));

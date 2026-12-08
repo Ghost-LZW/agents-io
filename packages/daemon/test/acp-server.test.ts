@@ -469,4 +469,39 @@ describe('ACP server: requests, cancel and the loop guard', () => {
     await expect(e.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'y' }] })).rejects.toThrow(/is not connected/);
     expect(admitted(w, s.sessionId)).toHaveLength(0);
   });
+
+  it('approvals: true ACP client never receives requireHuman requests; they route to deployment owners instead #CP-1 #ID-10', async () => {
+    const script = async (t: { emit: (b: never, x?: never) => void; waitDecision: (id: string) => Promise<unknown> }) => {
+      t.emit({
+        t: 'request.opened',
+        requestId: 'cred_req_1',
+        kind: 'permissions',
+        title: 'Use secret "api_token"',
+        risk: { network: true, elevated: true },
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        requireHuman: true,
+      } as never);
+      const d = (await t.waitDecision('cred_req_1')) as { kind: string };
+      t.emit({ t: 'text.snapshot', text: `cred ${d.kind}`, final: true } as never, { audience: 'answer' } as never);
+    };
+    const { w } = await world({ script: script as never, raw: { policy: { owners: ['fake:alice'], answerOnBehalf: true } } });
+    const a = await editor(w, 'asker');
+    const s = await a.agent.request(methods.agent.session.new, { cwd: '/tmp', mcpServers: [] });
+    const prompt = a.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'go' }] });
+    await until(() => w.gw.hub.log.read(s.sessionId, 0).some((e) => e.body.t === 'request.opened'));
+    // Wait briefly to confirm ACP client `asker` was NOT asked for permission.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(a.asked).toHaveLength(0);
+    const opened = w.gw.hub.log.read(s.sessionId, 0).find((e) => e.body.t === 'request.opened')!.body as { resolver?: { kind: string; principals: string[]; routes: string[] } };
+    expect(opened.resolver?.kind).toBe('human');
+    expect(opened.resolver?.principals).toContain('fake:alice');
+    expect(opened.resolver?.principals).not.toContain('external:asker');
+    expect(opened.resolver?.routes).toEqual([]);
+    const host = await w.host({ name: 'xwo' });
+    await host.command({ type: 'resolve', sessionKey: s.sessionId, requestId: 'cred_req_1', decision: { kind: 'deny' }, onBehalfOf: 'fake:alice' });
+    expect(await prompt).toEqual({ stopReason: 'end_turn' });
+    expect(texts(a.updates, 'agent_message_chunk')).toBe('cred deny');
+  });
 });

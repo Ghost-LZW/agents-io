@@ -158,6 +158,23 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
     },
 
     async resolve(req: BodyOf<'request.opened'>, ctx: TurnContext): Promise<Resolver> {
+      // Explicit human-gated requests (e.g. credential proxy `approval: 'ask'`) must NEVER be
+      // auto-allowed on `bypass` and must NEVER route to a stranger/guest.
+      if (req.requireHuman === true) {
+        const ownerInputs = ctx.inputs.length > 0 && ctx.inputs.every(hasOwnerStanding);
+        const principals = new Set<string>(o.owners);
+        for (const i of ctx.inputs) {
+          if (isOwner(i.origin) && i.origin.principal?.id) {
+            principals.add(i.origin.principal.id);
+          }
+        }
+        const route = ownerInputs ? (ctx.live?.controlRoute ?? ctx.replyRoute) : null;
+        return {
+          kind: 'human',
+          principals: [...principals],
+          routes: route ? [routeKey(route)] : [],
+        };
+      }
       // A question needs an actual answer from the turn's person. Auto-approving it gives
       // neither Codex nor Claude Code an answer and leaves their native request unresolved.
       if (req.kind === 'question') {

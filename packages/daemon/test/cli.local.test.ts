@@ -89,6 +89,26 @@ describe('cli arguments', () => {
     expect(r.err).toContain('aio-e2e');
     expect(r.out).toBe('');
   });
+
+  it('`aio --config <path> secret ...` strips the first `secret` positional even after global flags and preserves a secret named `secret`', async () => {
+    const dir = tmp();
+    const cfgPath = join(dir, 'aio.config.json');
+    const secretsDir = join(dir, 'secrets');
+    writeFileSync(cfgPath, JSON.stringify({ dataDir: dir }));
+    const { runSecretCli } = await import('@agents-io/protocol');
+    const { SecretStore } = await import('@agents-io/protocol');
+    new SecretStore(secretsDir).set('secret', 's3cr3t');
+    // Leading `--config` before `secret` must work with both `cli` (`main`).
+    const listed = await cli(['--config', cfgPath, 'secret', 'list', '--json']);
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.out)).toEqual({ dir: secretsDir, secrets: ['secret'] });
+    const rmRes = await cli(['--config', cfgPath, 'secret', 'rm', 'secret']);
+    expect(rmRes.code).toBe(0);
+    const listedAfter = await cli(['--config', cfgPath, 'secret', 'list', '--json']);
+    expect(listedAfter.code).toBe(0);
+    expect(JSON.parse(listedAfter.out)).toEqual({ dir: secretsDir, secrets: [] });
+    expect(typeof runSecretCli).toBe('function');
+  });
 });
 
 describe('aio replay / aio fault (test hooks)', () => {

@@ -86,6 +86,7 @@ export interface HarnessRequestFingerprint {
   questionsJson?: string;
   allowedDecisionsJson: string;
   allowAlways: boolean;
+  requireHuman?: true;
   itemId?: string;
 }
 
@@ -104,7 +105,7 @@ export interface HarnessTurnView {
   /** The logged resolution of `(turnId, requestId)`, if `request.resolved` already exists for that turn. */
   resolvedRequest(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: HarnessRequestFingerprint } | undefined;
   /** Requests currently open in the log (not resolved and whose turn is not settled). */
-  openRequests(): Array<{ requestId: string; turnId?: string; audience?: SessionEvent['audience']; seq?: number }>;
+  openRequests(): Array<{ requestId: string; turnId?: string; audience?: SessionEvent['audience']; seq?: number; requireHuman?: true }>;
 }
 
 /**

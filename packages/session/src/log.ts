@@ -47,6 +47,7 @@ export interface RequestFingerprint {
   questionsJson?: string;
   allowedDecisionsJson: string;
   allowAlways: boolean;
+  requireHuman?: true;
   itemId?: string;
 }
 
@@ -58,6 +59,7 @@ export function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): Req
     ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
     allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
     allowAlways: b.allowAlways === true,
+    ...(b.requireHuman === true ? { requireHuman: true as const } : {}),
     ...(itemId !== undefined ? { itemId } : {}),
   };
 }
@@ -152,6 +154,7 @@ export interface OpenSessionRequest {
   turnId?: string;
   audience?: SessionEvent['audience'];
   seq: number;
+  requireHuman?: true;
 }
 
 /** Compact pending context pointer stored in `session_heads.lane_ctx_json`. */
