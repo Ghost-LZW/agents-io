@@ -3,11 +3,13 @@ import { dirname, join, resolve } from 'node:path';
 import {
   ConfigError,
   TokenError,
+  checkHarnessModule,
   loadOrCreateTokenFile,
   testHooksFromEnv,
   tokenPath,
   type GatewayStopOptions,
   type LoadOptions,
+  type ModuleLaunch,
 } from '@agents-io/kernel';
 import {
   KEEPER_PROTOCOL_VERSION,
@@ -19,7 +21,10 @@ import {
 } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
+import { readReleaseVersion, resolveReleaseRoot } from './release.js';
 import { Tenants } from './tenants.js';
+
+export { readReleaseVersion, resolveReleaseRoot };
 
 /*
  * Two-slot keeper-controlled `aio serve` lifecycle (docs/design/two-slot/README.md §2.2, §2.3;
@@ -79,19 +84,20 @@ function parsePositiveIntEnv(raw: string | undefined): number | undefined {
 
 /**
  * Resolve binary version & schema metadata.
- * Production always uses `package.json` version and `SCHEMA_VERSION` / `MIN_READER_VERSION`.
+ * Reads `<releaseRoot>/release.json` `"version"` when present, otherwise `package.json` version,
+ * alongside `SCHEMA_VERSION` / `MIN_READER_VERSION`.
  * Test overrides (`AIO_TEST_SLOT_VERSION`, `AIO_TEST_SCHEMA_VERSION`, `AIO_TEST_MIN_READER_VERSION`)
  * are honored ONLY when `AIO_TEST_HOOKS=1` (matching SE-6).
  */
 export function getDaemonBuildInfo(env: NodeJS.ProcessEnv = process.env): DaemonBuildInfo {
-  let version = readPackageVersion();
+  const testHooks = testHooksFromEnv(env);
+  const vOverride = testHooks ? env.AIO_TEST_SLOT_VERSION?.trim() : undefined;
+  let version = vOverride || readReleaseVersion(env) || readPackageVersion();
   let schemaVersion: number = SCHEMA_VERSION;
   let minReaderVersion: number = MIN_READER_VERSION;
   let schemaOverridden = false;
 
-  if (testHooksFromEnv(env)) {
-    const vOverride = env.AIO_TEST_SLOT_VERSION?.trim();
-    if (vOverride) version = vOverride;
+  if (testHooks) {
     const sOverride = parsePositiveIntEnv(env.AIO_TEST_SCHEMA_VERSION);
     const mOverride = parsePositiveIntEnv(env.AIO_TEST_MIN_READER_VERSION);
     if (sOverride !== undefined) {
@@ -463,6 +469,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     try {
       const registries = await loadConfigModules(opts.loadOpts);
       const prewarmConfig = applyServeOverrides(loadConfig({ ...opts.loadOpts, ...registries }), opts.overrides);
+      for (const [name, inst] of Object.entries(prewarmConfig.harnesses)) {
+        if (inst.kind === 'module' && !inst.unavailable) {
+          await checkHarnessModule({ name, module: inst.launch as ModuleLaunch });
+        }
+      }
       const prewarmTenants = new Tenants({
         configPath: prewarmConfig.source!.path,
         registries,
@@ -632,12 +643,22 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
   }
 }
 
-export function resolveDefaultSlotsDir(configPath?: string, dataDirOverride?: string, env: NodeJS.ProcessEnv = process.env): string {
+export function resolveDefaultSlotsDir(
+  configPath?: string,
+  dataDirOverride?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  envFile?: string,
+): string {
   const fromEnv = env.AIO_SLOTS_DIR?.trim();
   if (fromEnv) return resolve(fromEnv);
   if (dataDirOverride) return join(resolve(dataDirOverride), 'slots');
   try {
-    const c = loadConfig({ ...(configPath ? { path: configPath } : {}), channels: false, env });
+    const c = loadConfig({
+      ...(configPath ? { path: configPath } : {}),
+      ...(envFile ? { envFile } : {}),
+      channels: false,
+      env,
+    });
     return join(c.dataDir, 'slots');
   } catch {
     const fallbackBase = configPath ? dirname(resolve(configPath)) : process.cwd();

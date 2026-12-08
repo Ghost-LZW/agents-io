@@ -113,6 +113,14 @@ export class ChannelModuleFiles {
   }
 }
 
+/** Internal per-call slot directory attached to `ChannelResolveContext` by `resolveChannels`. */
+const channelResolveSlotDirs = new WeakMap<ChannelResolveContext, string>();
+
+/** Associate a slot/release directory with a `ChannelResolveContext` for bare-specifier resolution. */
+export function setChannelResolveSlotDir(ctx: ChannelResolveContext, slotDir: string | undefined): void {
+  if (slotDir) channelResolveSlotDirs.set(ctx, slotDir);
+}
+
 /** The `module` types this file made (the loader replaces only one of these in a registry), with the module files each reads. */
 const moduleTypes = new WeakMap<ChannelModule, ChannelModuleFiles | undefined>();
 
@@ -186,7 +194,8 @@ export function moduleChannelType(files?: ChannelModuleFiles): ChannelModule<Mod
 
     resolve(entry, ctx) {
       const spec = entry.module;
-      const r = resolveModuleFile(spec, isModulePath(spec) ? ctx.path(spec) : undefined, ctx.path('.'));
+      const slotDir = channelResolveSlotDirs.get(ctx) ?? (ctx.env.AIO_SLOT_DIR?.trim() || undefined);
+      const r = resolveModuleFile(spec, isModulePath(spec) ? ctx.path(spec) : undefined, ctx.path('.'), slotDir);
       if ('error' in r) return ctx.fail(`${ctx.where}.module: ${r.error}`);
       const d = files?.ofFile({ module: r.file, ...(entry.export !== undefined ? { export: entry.export } : {}) });
       if (!d) return { ...entry, module: r.file, ...(entry.config !== undefined ? { config: ctx.substitute(entry.config, `${ctx.where}.config`) } : {}) };

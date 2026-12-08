@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -674,6 +675,8 @@ export interface ReapOrphanOptions {
   inspectPid?: (pid: number) => PidIdentity | null;
   /** Injectable own PGID for tests. */
   ownPgid?: number | null;
+  /** Optional `/proc` root override (used on Linux / tests without `ps`). */
+  procRoot?: string;
 }
 
 export interface ReapResult {
@@ -685,9 +688,74 @@ function defaultSendSignal(pid: number, signal: NodeJS.Signals): void {
   process.kill(pid, signal);
 }
 
-/** Query POSIX PGID, command name, and args for `pid` via `ps`. Returns `null` if not found. */
-export function defaultInspectPid(pid: number): PidIdentity | null {
+/**
+ * Read PGID, command name, and command-line args for `pid` directly from Linux procfs
+ * (`<procRoot>/<pid>/stat` and `<procRoot>/<pid>/cmdline`), requiring no external `ps` binary.
+ * Returns `null` if the process is absent or unreadable.
+ */
+export function inspectPidFromProc(pid: number, procRoot = '/proc', allowPid1 = false): PidIdentity | null {
+  if (!Number.isInteger(pid) || (allowPid1 ? pid < 1 : pid <= 1)) return null;
+  let statRaw: string;
+  try {
+    statRaw = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+  } catch {
+    return null;
+  }
+  // Per proc(5), `<comm>` is enclosed in `(` and `)` and may itself contain spaces or parentheses.
+  const openParen = statRaw.indexOf('(');
+  const closeParen = statRaw.lastIndexOf(')');
+  if (openParen < 0 || closeParen <= openParen) return null;
+
+  const comm = statRaw.slice(openParen + 1, closeParen);
+  const after = statRaw.slice(closeParen + 1).trim();
+  if (!after) return null;
+  const fields = after.split(/\s+/);
+  // Fields after `(<comm>)`: [0]=state, [1]=ppid, [2]=pgrp
+  const state = fields[0];
+  // A zombie (`Z`) or dead (`X`/`x`) process has already exited and released all FDs/locks.
+  if (!allowPid1 && (state === 'Z' || state === 'X' || state === 'x')) return null;
+  const pgid = Number(fields[2]);
+  if (!Number.isInteger(pgid) || pgid <= 0) return null;
+
+  let args = '';
+  try {
+    const cmdRaw = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
+    const parts = cmdRaw.split('\0').filter((p) => p.length > 0);
+    args = parts.join(' ').trim();
+  } catch {
+    // Kernel threads or transient EACCES: fall back to comm.
+  }
+
+  return {
+    pgid,
+    comm,
+    args: args || comm,
+  };
+}
+
+/** Read own PGID from Linux procfs (`allowPid1 = true` for container PID 1 keepers). */
+export function readOwnPgidFromProc(procRoot = '/proc', pid = process.pid): number | null {
+  const identity = inspectPidFromProc(pid, procRoot, true);
+  return identity ? identity.pgid : null;
+}
+
+/**
+ * Query POSIX PGID, command name, and args for `pid`.
+ * Uses `/proc` directly on Linux (works in slim containers without `ps`), and `ps` elsewhere.
+ * Returns `null` if not found.
+ */
+export function defaultInspectPid(
+  pid: number,
+  opts?: { platform?: NodeJS.Platform; procRoot?: string },
+): PidIdentity | null {
   if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (opts?.procRoot !== undefined) {
+    return inspectPidFromProc(pid, opts.procRoot);
+  }
+  const platform = opts?.platform ?? process.platform;
+  if (platform === 'linux' && existsSync('/proc')) {
+    return inspectPidFromProc(pid, '/proc');
+  }
   try {
     const out = execFileSync('ps', ['-o', 'pgid=,comm=,args=', '-p', String(pid)], {
       encoding: 'utf8',
@@ -710,9 +778,17 @@ export function defaultInspectPid(pid: number): PidIdentity | null {
   }
 }
 
-function getOwnPgid(): number | null {
+export function getOwnPgid(opts?: { platform?: NodeJS.Platform; procRoot?: string; pid?: number }): number | null {
+  const pid = opts?.pid ?? process.pid;
+  if (opts?.procRoot !== undefined) {
+    return readOwnPgidFromProc(opts.procRoot, pid);
+  }
+  const platform = opts?.platform ?? process.platform;
+  if (platform === 'linux' && existsSync('/proc')) {
+    return readOwnPgidFromProc('/proc', pid);
+  }
   try {
-    const out = execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], {
+    const out = execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], {
       encoding: 'utf8',
       timeout: 2_000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -800,21 +876,41 @@ export async function reapOrphanPid(pid: number, opts: ReapOrphanOptions = {}): 
   const sigkillWaitMs = opts.sigkillWaitMs ?? DEFAULT_ORPHAN_SIGKILL_MS;
 
   // Treat EPERM as another UID's process (not our orphan).
+  // On Linux /proc, also treat zombie (`Z`) / dead (`X`/`x`) processes as exited, because
+  // `kill(pid, 0)` still succeeds on a zombie even though it has released all FDs and locks.
+  const effectiveProcRoot =
+    opts.procRoot ?? (process.platform === 'linux' && existsSync('/proc') ? '/proc' : undefined);
   const ownedAliveFn =
-    opts.isPidAlive ?? ((p: number) => probePidState(p) === 'alive');
+    opts.isPidAlive ??
+    ((p: number) => {
+      if (probePidState(p) !== 'alive') return false;
+      if (effectiveProcRoot !== undefined && inspectPidFromProc(p, effectiveProcRoot) === null) {
+        return false;
+      }
+      return true;
+    });
 
   if (!ownedAliveFn(pid)) {
     return { pid, outcome: 'already_gone' };
   }
 
   // Verify PGID and process identity before waiting or signaling.
-  const inspectFn = opts.inspectPid ?? defaultInspectPid;
+  const inspectFn =
+    opts.inspectPid ??
+    (opts.procRoot !== undefined
+      ? (p: number) => inspectPidFromProc(p, opts.procRoot)
+      : defaultInspectPid);
   const identity = inspectFn(pid);
   if (!identity) {
     return { pid, outcome: 'already_gone' };
   }
 
-  const ownPgid = opts.ownPgid !== undefined ? opts.ownPgid : getOwnPgid();
+  const ownPgid =
+    opts.ownPgid !== undefined
+      ? opts.ownPgid
+      : opts.procRoot !== undefined
+        ? readOwnPgidFromProc(opts.procRoot)
+        : getOwnPgid();
   if (ownPgid !== null && identity.pgid === ownPgid) {
     // Never signal our own process group or a process sharing the keeper's PGID.
     return { pid, outcome: 'already_gone' };

@@ -345,6 +345,7 @@ export class ConfigStore implements ConsoleConfigStore {
       env: this.env(),
       baseDir: dirname(this.o.path),
       ...(this.o.cwd ? { cwd: this.o.cwd } : tenant ? { cwd: dirname(this.o.path) } : {}),
+      ...(this.o.slotDir ? { slotDir: this.o.slotDir } : {}),
       harnessRegistry: regs.harnesses,
       channelRegistry: regs.channels,
       moduleRegistry: regs.modules,

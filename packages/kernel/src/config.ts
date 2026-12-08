@@ -41,6 +41,7 @@ import { BACKEND_ID } from './backends.js';
 import { ConfigError } from './config-error.js';
 import { loadEnvFile } from './env-file.js';
 import type { HarnessRegistry } from './harness-registry.js';
+import { setChannelResolveSlotDir } from './module-channel.js';
 import { resolveModuleFile } from './module-loader.js';
 import type { ModuleEntryRef, ModuleRegistry, RegisteredModule, ResolvedModule } from './modules.js';
 import { NamedRuns, type NamedRun, type RunDefaultsProvider } from './run-defaults.js';
@@ -1056,7 +1057,7 @@ export interface Config {
    */
   moduleEntries?: ModuleEntryRef[];
   /** Where this config came from (loadConfig): the file (it may not exist) and the env file found for it. */
-  source?: { path: string; envFile?: string };
+  source?: { path: string; envFile?: string; slotDir?: string };
   /** The tenant this config is the home of on a shared host (`ResolveContext.tenant`); absent for the host's own. */
   tenant?: TenantContext;
   /** `tenants` (the host's own config only): where tenant directories are and which are trusted like the operator. */
@@ -1322,6 +1323,8 @@ export interface LoadOptions {
   channelRegistry?: ChannelRegistry;
   /** The feature modules whose config sections the file may have (default none; `@agents-io/daemon`'s: the built-in ones); give `Gateway.start` the same. */
   moduleRegistry?: ModuleRegistry;
+  /** Optional slot/release root directory for bare-specifier plugin resolution (`<slotDir>/plugins`, `<slotDir>/node_modules`). Defaults to `$AIO_SLOT_DIR`. */
+  slotDir?: string;
   /**
    * The config is a tenant's home (docs/design/tenants §2.5): its env file is the `.env.live` next
    * to it or none (never found up from `cwd`); a tenant not in `tenants.local` reads that file only,
@@ -1366,6 +1369,7 @@ export function loadConfig(o: LoadOptions = {}): Config {
   const fileEnv = envPath ? loadEnvFile(envPath) : {};
   // TN-3: the process env holds the operator's secrets; a tenant not trusted like the operator never reads it.
   const env: Record<string, string | undefined> = o.tenant && !o.tenant.local ? { ...fileEnv } : { ...fileEnv, ...procEnv };
+  const slotDir = o.slotDir ?? (procEnv.AIO_SLOT_DIR?.trim() || undefined);
   const c = resolveConfig(raw, {
     env,
     fileEnv,
@@ -1373,6 +1377,7 @@ export function loadConfig(o: LoadOptions = {}): Config {
     harness: o.harness,
     cwd,
     channels: o.channels,
+    ...(slotDir ? { slotDir } : {}),
     ...(o.harnessRegistry ? { harnessRegistry: o.harnessRegistry } : {}),
     ...(o.channelRegistry ? { channelRegistry: o.channelRegistry } : {}),
     ...(o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {}),
@@ -1380,7 +1385,7 @@ export function loadConfig(o: LoadOptions = {}): Config {
   });
   // A tenant's env file is where it would be even before it exists: provisioning writes there, never elsewhere.
   const envFile = envPath ? resolve(cwd, envPath) : o.tenant ? join(dirname(path), '.env.live') : undefined;
-  return { ...c, source: { path, ...(envFile ? { envFile } : {}) } };
+  return { ...c, source: { path, ...(envFile ? { envFile } : {}), ...(slotDir ? { slotDir } : {}) } };
 }
 
 export interface ResolveContext {
@@ -1388,6 +1393,8 @@ export interface ResolveContext {
   /** Only these (filtered) reach the harness CLI. */
   fileEnv?: Record<string, string>;
   baseDir: string;
+  /** Optional slot/release root directory for bare-specifier plugin resolution (`<slotDir>/plugins`, `<slotDir>/node_modules`). */
+  slotDir?: string;
   harness?: string;
   cwd?: string;
   channels?: boolean;
@@ -1492,10 +1499,10 @@ export function configPath(baseDir: string): (p: string) => string {
  * A `modules` entry's file, resolved like a module channel's (`resolveModuleFile`): the entry's
  * module file (absolute) and export; a missing one fails the config (`modules[<i>].module: …`).
  */
-export function resolveModuleEntry(e: ModuleFileEntry, index: number, path: (p: string) => string): ModuleEntryRef {
+export function resolveModuleEntry(e: ModuleFileEntry, index: number, path: (p: string) => string, slotDir?: string): ModuleEntryRef {
   const spec = e.module;
   const rel = spec.startsWith('.') || spec.startsWith('~') || isAbsolute(spec);
-  const r = resolveModuleFile(spec, rel ? path(spec) : undefined, path('.'));
+  const r = resolveModuleFile(spec, rel ? path(spec) : undefined, path('.'), slotDir);
   if ('error' in r) fail(`modules[${index}].module: ${r.error}`);
   return { module: r.file, ...(e.export !== undefined ? { export: e.export } : {}) };
 }
@@ -1518,11 +1525,12 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const c = raw as ConfigFile;
   const env = ctx.env;
   const path = configPath(ctx.baseDir);
+  const slotDir = ctx.slotDir ?? (env.AIO_SLOT_DIR?.trim() || undefined);
 
   const warnings: string[] = [];
   // A tenant's data is in its own directory unless it says otherwise (a tenant in tenants.local may).
   const dataDir = path(c.dataDir ?? (tenant ? '.' : join(homedir(), '.agents-io', 'aio')));
-  const { harnesses, defaultHarness } = resolveHarnesses(c, ctx, tenantPath(tenant, 'harnesses', path), registry);
+  const { harnesses, defaultHarness } = resolveHarnesses(c, ctx, tenantPath(tenant, 'harnesses', path), registry, slotDir);
   if (untrusted) {
     // TN-3: also the instance a file without `harnesses` gets by default (the first kind's).
     for (const i of Object.values(harnesses))
@@ -1537,7 +1545,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   // Off unless asked for (principle 2, decision 13: the default was true before 2026-10-11).
   const outputTools = c.outputTools ?? false;
   // The modules of this config: the registry's own, then the ones its `modules` entries loaded, where the entries are.
-  const entries = (c.modules ?? []).map((e, i) => resolveModuleEntry(e, i, path));
+  const entries = (c.modules ?? []).map((e, i) => resolveModuleEntry(e, i, path, slotDir));
   const listed = listedModules(moduleRegistry, c.modules ?? [], entries);
   // Which modules are on now (the tool catalog needs it); their settings resolve last (below), but for
   // the one providing named run defaults (the presets): the agents name them, so its settings resolve
@@ -1596,7 +1604,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     defaultAgent,
     ...(table ? { table } : {}),
     identities,
-    channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry, tenant),
+    channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry, tenant, slotDir),
     outputTools,
     topics: { parkedIdleMs: c.topics?.parkedIdleMs ?? DEFAULT_PARKED_IDLE_MS },
     waits: {
@@ -2315,7 +2323,7 @@ type Section = { run?: { model?: string; effort?: string }; profiles?: Record<st
  */
 export const EMBEDDED_HARNESS = 'embedded';
 
-function resolveHarnesses(c: ConfigFile, ctx: ResolveContext, path: (p: string) => string, registry: HarnessRegistry): { harnesses: Record<string, HarnessInstance>; defaultHarness: string } {
+function resolveHarnesses(c: ConfigFile, ctx: ResolveContext, path: (p: string) => string, registry: HarnessRegistry, slotDir?: string): { harnesses: Record<string, HarnessInstance>; defaultHarness: string } {
   const env = ctx.env;
   if (c.harness && c.harnesses) fail('use either `harnesses` (named instances) or the older `harness` block, not both');
   const out: Record<string, HarnessInstance> = {};
@@ -2323,7 +2331,7 @@ function resolveHarnesses(c: ConfigFile, ctx: ResolveContext, path: (p: string) 
   if (c.harnesses) {
     const names = Object.keys(c.harnesses);
     if (!names.length) fail('`harnesses` is empty');
-    for (const name of names) out[name] = resolveInstance(name, c.harnesses[name], env, path, registry);
+    for (const name of names) out[name] = resolveInstance(name, c.harnesses[name], env, path, registry, slotDir);
     def = c.defaultHarness ?? names[0]!;
     if (!out[def]) fail(`defaultHarness ${JSON.stringify(def)} is not one of the harnesses (${names.join(', ')})`);
   } else {
@@ -2403,7 +2411,7 @@ function base(name: string, kind: HarnessModule | undefined, sec: Section) {
   };
 }
 
-function resolveInstance(name: string, raw: unknown, env: Record<string, string | undefined>, path: (p: string) => string, registry: HarnessRegistry): HarnessInstance {
+function resolveInstance(name: string, raw: unknown, env: Record<string, string | undefined>, path: (p: string) => string, registry: HarnessRegistry, slotDir?: string): HarnessInstance {
   const where = `harnesses.${name}`;
   if (!INSTANCE_NAME.test(name)) fail(`${where}: instance names are letters, digits, '.', '_' and '-' (at most 64)`);
   const use = (raw as { use: string }).use;
@@ -2451,7 +2459,7 @@ function resolveInstance(name: string, raw: unknown, env: Record<string, string 
     const x = raw as Static<typeof ModuleInstance>;
     const spec = x.module;
     const rel = spec.startsWith('.') || spec.startsWith('~') || isAbsolute(spec);
-    const r = resolveModuleFile(spec, rel ? path(spec) : undefined, path('.'));
+    const r = resolveModuleFile(spec, rel ? path(spec) : undefined, path('.'), slotDir);
     if ('error' in r) fail(`${where}.module: ${r.error}`);
     const module: ModuleLaunch = { file: r.file, ...(x.export ? { export: x.export } : {}), ...(x.config !== undefined ? { config: sub(x.config, 'config') } : {}) };
     return { ...common, kind: 'module', launch: module, ...(unavailable ? { unavailable } : {}) };
@@ -2469,7 +2477,7 @@ export const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * then each type's rules across its entries (`validateAll`, in registration order): e.g. the
  * lark-bot rules of decision 8, and one bridge program per channel id.
  */
-function resolveChannels(written: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry, tenant?: TenantContext): ResolvedChannel[] {
+function resolveChannels(written: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry, tenant?: TenantContext, slotDir?: string): ResolvedChannel[] {
   const substitute = (v: unknown, where: string) => substituteEnv(v, env, where);
   // CF-4: the composition root's implicit entries (`ChannelRegistryOptions.implicit`), after the written
   // ones, for each type no written entry names; never in a tenant not trusted like the operator unless
@@ -2484,6 +2492,7 @@ function resolveChannels(written: readonly ChannelEntry[], env: Record<string, s
     const m = registry.get(ch.type)!;
     const where = index < written.length ? `channels[${index}]` : `the implicit ${ch.type} channel`;
     const ctx: ChannelResolveContext = { index, where, env, substitute, path: tenantPath(tenant, where, path), fail, ...(tenant ? { tenant } : {}) };
+    setChannelResolveSlotDir(ctx, slotDir);
     // The host's keys stay as written (its `evidence` grant above all, ID-3 / ID-4): only the type's own keys come from its module.
     const own = Object.entries((m.resolve(ch, ctx) ?? {}) as Record<string, unknown>).filter(([k]) => !HOST_CHANNEL_KEYS.has(k));
     return { ...ch, ...Object.fromEntries(own), account: ch.account ?? 'default' } as ResolvedChannel;

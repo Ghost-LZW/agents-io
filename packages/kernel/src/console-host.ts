@@ -97,6 +97,8 @@ export interface ConfigStoreOptions {
   /** Process environment (default process.env); wins over the env file, as at startup. */
   env?: NodeJS.ProcessEnv;
   cwd?: string;
+  /** Optional slot/release root directory for bare-specifier plugin resolution (`<slotDir>/plugins`, `<slotDir>/node_modules`). */
+  slotDir?: string;
   /** The harness kinds the file may name (default none; `@agents-io/daemon`'s: the built-in ones): the daemon's (`Gateway.harnessRegistry`). */
   harnessRegistry?: HarnessRegistry;
   /** The channel types the file may name, and what they mark as credentials (default none; `@agents-io/daemon`'s: the built-in ones): the daemon's (`Gateway.channelRegistry`). */

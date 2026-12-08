@@ -4,12 +4,14 @@ import {
   ConfigError,
   TENANT_NAME,
   canonical,
+  checkHarnessModule,
   readConfigFile,
   tenantsSettings,
   type ChannelRegistry,
   type GatewayOptions,
   type GatewayStopOptions,
   type LogFn,
+  type ModuleLaunch,
   type Outcome,
   type Registries,
   type TenantContext,
@@ -477,6 +479,13 @@ export class Tenants implements TenantFrames {
     // TN-3: a tenant not trusted like the operator gets the built-in modules only; one in tenants.local imports its config's like the host does.
     const registries = tenant.local ? await loadConfigModules({ path, tenant }) : {};
     const config: Config = loadConfig({ path, tenant, ...registries });
+    if (tenant.local) {
+      for (const [hName, inst] of Object.entries(config.harnesses)) {
+        if (inst.kind === 'module' && !inst.unavailable) {
+          await checkHarnessModule({ name: hName, module: inst.launch as ModuleLaunch });
+        }
+      }
+    }
     // The supervisor sets a tenant's console: none of its own (the tenants' console is increment T3); channels apply live (`tenant.apply`).
     config.console = { ...config.console, enabled: false, liveChannels: true };
     return { config, registries, shape };

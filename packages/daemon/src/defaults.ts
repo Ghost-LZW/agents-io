@@ -37,6 +37,7 @@ import {
 import { builtinChannels, builtinHarnesses, builtinModules, type BuiltinChannelEntry, type BuiltinChannelSettings, type BuiltinModuleSections } from './bundle.js';
 import type { ExternalMcpConfig } from './external-mcp.js';
 import type { PresetConfig } from './presets.js';
+import { resolveReleaseRoot } from './release.js';
 
 /*
  * The kernel's API (`@agents-io/kernel`) and the console's (`@agents-io/console`) as
@@ -110,17 +111,19 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
 
 /** The kernel's `loadConfig`, the built-in registries where `o` gives none. */
 export function loadConfig(o: LoadOptions = {}): Config {
-  return kernelLoadConfig(builtin(o));
+  const slotDir = o.slotDir ?? resolveReleaseRoot(o.env);
+  return kernelLoadConfig(builtin({ ...o, ...(slotDir ? { slotDir } : {}) }));
 }
 
 /** The kernel's `importConfigModules`, over the built-in feature modules, channel types and harness kinds where `o` gives none. */
-export function importConfigModules(raw: unknown, o: { baseDir: string; moduleRegistry?: ModuleRegistry; channelRegistry?: ChannelRegistry; harnessRegistry?: HarnessRegistry }): Promise<ConfigModules> {
+export function importConfigModules(raw: unknown, o: { baseDir: string; slotDir?: string; moduleRegistry?: ModuleRegistry; channelRegistry?: ChannelRegistry; harnessRegistry?: HarnessRegistry }): Promise<ConfigModules> {
   return kernelImportConfigModules(raw, builtin(o));
 }
 
 /** The kernel's `loadConfigModules`, over the built-in feature modules, channel types and harness kinds where `o` gives none. */
 export function loadConfigModules(o: LoadOptions = {}): Promise<ConfigModules> {
-  return kernelLoadConfigModules(builtin(o));
+  const slotDir = o.slotDir ?? resolveReleaseRoot(o.env);
+  return kernelLoadConfigModules(builtin({ ...o, ...(slotDir ? { slotDir } : {}) }));
 }
 
 /** The console's `isCredential`, by the built-in channel types' marks unless `channels` says. */
@@ -188,7 +191,8 @@ export function buildHarness(i: HarnessInstance, blobs?: BlobAccess, o: NonNulla
 /** The console's `ConfigStore`: the built-in registries where `o` gives none. */
 export class ConfigStore extends ConfigStoreBase {
   constructor(o: ConfigStoreOptions) {
-    super(builtin(o));
+    const slotDir = o.slotDir ?? resolveReleaseRoot(o.env);
+    super(builtin({ ...o, ...(slotDir ? { slotDir } : {}) }));
   }
 
   static [Symbol.hasInstance](v: unknown): boolean {

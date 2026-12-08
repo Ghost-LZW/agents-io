@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, parse } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -54,8 +54,24 @@ function target(t: unknown): string | undefined {
   return undefined;
 }
 
-/** The file a package directory's `exports["."]` / `main` names (else `index.js`). */
-function packageEntry(dir: string): string | undefined {
+/** Resolve a direct file or directory subpath (without `exports`) to a file path. */
+function directSubpathFile(dir: string, subpath: string): string | undefined {
+  const direct = join(dir, subpath);
+  if (existsSync(direct)) {
+    const st = statSync(direct);
+    if (st.isFile()) return direct;
+    if (st.isDirectory()) {
+      const idx = join(direct, 'index.js');
+      return existsSync(idx) ? idx : undefined;
+    }
+  }
+  if (existsSync(`${direct}.js`)) return `${direct}.js`;
+  if (existsSync(`${direct}.mjs`)) return `${direct}.mjs`;
+  return undefined;
+}
+
+/** The file a package directory's `exports[subpath]` / `main` names (else `index.js`). */
+function packageEntry(dir: string, subpath?: string): string | undefined {
   const pj = join(dir, 'package.json');
   if (existsSync(pj)) {
     let j: { exports?: unknown; main?: unknown };
@@ -65,48 +81,109 @@ function packageEntry(dir: string): string | undefined {
       throw new Error(`cannot read ${pj}: ${(e as Error).message}`);
     }
     const ex = j.exports;
-    const dot = ex && typeof ex === 'object' && !Array.isArray(ex) && Object.keys(ex).some((k) => k.startsWith('.')) ? (ex as Record<string, unknown>)['.'] : ex;
+    const isSubpathMap = ex && typeof ex === 'object' && !Array.isArray(ex) && Object.keys(ex).some((k) => k.startsWith('.'));
+    if (subpath) {
+      // Respect `exports` encapsulation: if `exports` is defined without a matching subpath, do not bypass it.
+      if (ex !== undefined) {
+        if (!isSubpathMap) return undefined;
+        const t = target((ex as Record<string, unknown>)[subpath]);
+        return t ? join(dir, t) : undefined;
+      }
+      return directSubpathFile(dir, subpath);
+    }
+    const dot = isSubpathMap ? (ex as Record<string, unknown>)['.'] : ex;
     const t = target(dot) ?? (typeof j.main === 'string' ? j.main : undefined);
     if (t) return join(dir, t);
   }
+  if (subpath) return directSubpathFile(dir, subpath);
   return existsSync(join(dir, 'index.js')) ? join(dir, 'index.js') : undefined;
+}
+
+/** Parse a bare package specifier (`pkg`, `@scope/pkg`, `pkg/sub/path`) safely, rejecting `..` traversal. */
+function parseBareSpec(spec: string): { pkgName: string; subpath?: string } | null {
+  if (!spec || spec.includes('\0') || spec.includes('\\')) return null;
+  const parts = spec.split('/');
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return null;
+  if (spec.startsWith('@')) {
+    if (parts.length < 2) return null;
+    const pkgName = `${parts[0]}/${parts[1]}`;
+    const rest = parts.slice(2);
+    return rest.length > 0 ? { pkgName, subpath: `./${rest.join('/')}` } : { pkgName };
+  }
+  const pkgName = parts[0]!;
+  const rest = parts.slice(1);
+  return rest.length > 0 ? { pkgName, subpath: `./${rest.join('/')}` } : { pkgName };
 }
 
 /**
  * The file to import for a module specifier. `abs` is the specifier made absolute
- * when it is a path; a bare specifier is looked up from `baseDir`. Returns an error
- * message instead of a file when nothing is there.
+ * when it is a path; a bare specifier is resolved by:
+ * 1. `<slotDir>/plugins/<pkg>` when `slotDir` is set and the package exists there (so a release
+ *    carrying its plugins resolves strictly inside the starting slot, ahead of `baseDir` and `NODE_PATH`);
+ * 2. `baseDir` (Node `createRequire` resolution + `node_modules` walk for `import`-only packages);
+ * 3. `<slotDir>/node_modules/<pkg>` when `slotDir` is set and `baseDir` did not resolve it.
+ * Returns an error message instead of a file when nothing is there.
  */
-export function resolveModuleFile(spec: string, abs: string | undefined, baseDir: string): { file: string } | { error: string } {
-  const fromDir = (p: string): { file: string } | { error: string } => {
+export function resolveModuleFile(
+  spec: string,
+  abs: string | undefined,
+  baseDir: string,
+  slotDir?: string,
+): { file: string } | { error: string } {
+  const fromDir = (p: string, subpath?: string): { file: string } | { error: string } => {
     if (!existsSync(p)) return { error: `${p} does not exist` };
     let file: string | undefined = p;
     if (statSync(p).isDirectory()) {
       try {
-        file = packageEntry(p);
+        file = packageEntry(p, subpath);
       } catch (e) {
         return { error: (e as Error).message };
       }
-      if (!file) return { error: `${p} has no package.json exports["."] / main / index.js` };
+      if (!file) {
+        return { error: subpath ? `${p} does not export ${JSON.stringify(subpath)}` : `${p} has no package.json exports["."] / main / index.js` };
+      }
     }
     return existsSync(file) ? { file } : { error: `${file} does not exist` };
   };
   if (abs !== undefined) return fromDir(abs);
+
+  const parsed = parseBareSpec(spec);
+
+  // 1. Slot-bundled plugins (`<slotDir>/plugins/<pkg>`) win over `baseDir` and `NODE_PATH`
+  //    so a standby slot always loads its own release's copy of a plugin.
+  if (slotDir && parsed) {
+    const pluginsRoot = resolve(slotDir, 'plugins');
+    const candidate = resolve(pluginsRoot, parsed.pkgName);
+    const rel = relative(pluginsRoot, candidate);
+    if (!rel.startsWith('..') && !isAbsolute(rel) && existsSync(candidate)) {
+      return fromDir(candidate, parsed.subpath);
+    }
+  }
+
+  // 2. Existing config-relative resolution (`createRequire(baseDir)` + `import`-only walk).
   try {
     return { file: createRequire(join(baseDir, 'noop.js')).resolve(spec) };
   } catch {
-    // An `import`-only exports map is not resolvable by require: find the package directory ourselves.
-    const parts = spec.split('/');
-    const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!;
-    if (name === spec) {
+    if (parsed && parsed.subpath === undefined) {
       for (let d = baseDir; ; d = dirname(d)) {
-        const p = join(d, 'node_modules', name);
+        const p = join(d, 'node_modules', parsed.pkgName);
         if (existsSync(p)) return fromDir(p);
         if (parse(d).root === d) break;
       }
     }
-    return { error: `cannot resolve ${JSON.stringify(spec)} from ${baseDir}` };
   }
+
+  // 3. Slot-local `node_modules` fallback (`<slotDir>/node_modules/<pkg>`).
+  if (slotDir && parsed) {
+    const nmRoot = resolve(slotDir, 'node_modules');
+    const candidate = resolve(nmRoot, parsed.pkgName);
+    const rel = relative(nmRoot, candidate);
+    if (!rel.startsWith('..') && !isAbsolute(rel) && existsSync(candidate)) {
+      return fromDir(candidate, parsed.subpath);
+    }
+  }
+
+  return { error: `cannot resolve ${JSON.stringify(spec)} from ${baseDir}${slotDir ? ` (or slot ${slotDir})` : ''}` };
 }
 
 /**
@@ -161,6 +238,60 @@ export function badChannelAdapter(v: unknown): string | undefined {
 }
 
 /**
+ * Validate the imported export of a `use: "module"` harness without invoking its factory or `create`:
+ * checks that the expected export is a function or a `HarnessModule` descriptor, and for a descriptor
+ * checks its `declares`, `cli`, and `schema` against `config`.
+ */
+function validateHarnessExport(
+  where: string,
+  factory: unknown,
+  what: string,
+  config: unknown,
+): { descriptor?: HarnessDescriptor; declares?: HarnessDeclarations; cli?: Readonly<Record<string, HarnessCliCommand>>; launch: unknown } {
+  const descriptor = harnessDescriptor(factory);
+  if (typeof factory !== 'function' && !descriptor) throw new Error(`${where}: ${what} is not a function`);
+  if (!descriptor) return { launch: config };
+
+  let declares: HarnessDeclarations | undefined;
+  if (descriptor.declares !== undefined) {
+    const bad = badDeclarations(descriptor.declares);
+    if (bad) throw new Error(`${where}: bad declares.${bad}`);
+    declares = descriptor.declares as HarnessDeclarations;
+  }
+  const cli = descriptorCli(descriptor, where);
+  const launch = config ?? {};
+  const schema: unknown = descriptor.schema;
+  if (schema !== undefined) {
+    let errs: string[];
+    try {
+      const properties = (schema as { properties?: unknown } | null)?.properties;
+      if (typeof properties !== 'object' || properties === null) throw new Error('not a TypeBox object schema');
+      errs = errors(Type.Object(properties as Record<string, TSchema>, { additionalProperties: false }), launch);
+    } catch (e) {
+      throw new Error(`${where}: the descriptor's schema cannot be checked: ${(e as Error).message}`);
+    }
+    if (errs.length) throw new Error(`${where}: invalid config: ${errs.slice(0, 5).map((e) => `config${e}`).join('; ')}`);
+  }
+  return { descriptor, declares, cli, launch };
+}
+
+/**
+ * Read-only pre-flight check for a `use: "module"` harness instance: imports its module and validates
+ * its expected export (and descriptor `declares`/`cli`/`schema`) without instantiating or starting it.
+ */
+export async function checkHarnessModule(o: { name: string; module: ModuleLaunch }): Promise<void> {
+  const where = `harnesses.${o.name} (module ${o.module.file})`;
+  const { value: factory, what } = await loadExport({
+    file: o.module.file,
+    where,
+    export: o.module.export,
+    defaultName: 'createHarness',
+    namedFallsBack: false,
+  });
+  validateHarnessExport(where, factory, what, o.module.config);
+}
+
+/**
  * Import a harness module, run its factory (or its descriptor's `create`, `HarnessModule`), and check
  * the adapter's shape. A named export (`ModuleLaunch.export`) never falls back to `default`.
  */
@@ -179,34 +310,11 @@ export async function loadHarnessModule(o: {
 }): Promise<HarnessAdapter> {
   const where = `harnesses.${o.name} (module ${o.module.file})`;
   const { value: factory, what } = await loadExport({ file: o.module.file, where, export: o.module.export, defaultName: 'createHarness', namedFallsBack: false });
-  const descriptor = harnessDescriptor(factory);
-  if (typeof factory !== 'function' && !descriptor) throw new Error(`${where}: ${what} is not a function`);
+  const { descriptor, declares, cli, launch } = validateHarnessExport(where, factory, what, o.module.config);
   const init: HarnessFactoryInit = { name: o.name, config: o.module.config, log: o.log, harness: o.harness, blobs: o.blobs, ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) };
   let adapter: HarnessAdapter;
-  let declares: HarnessDeclarations | undefined;
   if (descriptor) {
-    // What it declares for its adapters, and the commands it adds to the CLI: checked before anything is built.
-    if (descriptor.declares !== undefined) {
-      const bad = badDeclarations(descriptor.declares);
-      if (bad) throw new Error(`${where}: bad declares.${bad}`);
-      declares = descriptor.declares as HarnessDeclarations;
-    }
-    const cli = descriptorCli(descriptor, where);
     if (cli && o.commands) o.commands(cli);
-    // A descriptor: its `schema` checks the entry's `config` (closed; an absent one is `{}`), which is its `launch`.
-    const launch = o.module.config ?? {};
-    const schema: unknown = descriptor.schema;
-    if (schema !== undefined) {
-      let errs: string[];
-      try {
-        const properties = (schema as { properties?: unknown } | null)?.properties;
-        if (typeof properties !== 'object' || properties === null) throw new Error('not a TypeBox object schema');
-        errs = errors(Type.Object(properties as Record<string, TSchema>, { additionalProperties: false }), launch);
-      } catch (e) {
-        throw new Error(`${where}: the descriptor's schema cannot be checked: ${(e as Error).message}`);
-      }
-      if (errs.length) throw new Error(`${where}: invalid config: ${errs.slice(0, 5).map((e) => `config${e}`).join('; ')}`);
-    }
     try {
       adapter = await descriptor.create({ ...init, launch, env: o.env, profiles: o.profiles });
     } catch (e) {
@@ -404,15 +512,15 @@ export async function loadFeatureModule(o: { file: string; export?: string; wher
   return value as ModuleManifest<unknown>;
 }
 
-/** What a `type: "module"` channel entry's file exports: a factory, a `ChannelModule` descriptor, or something else (the start says what). */
-export type ChannelFileExport = { factory: ChannelFactory } | { descriptor: ChannelModule } | { other: unknown };
+/** What a `type: "module"` channel entry's file exports: a factory, a `ChannelModule` descriptor, or something else (with the export description for errors). */
+export type ChannelFileExport = { factory: ChannelFactory } | { descriptor: ChannelModule } | { other: unknown; what: string };
 
 /** Import a `type: "module"` channel entry's file and take the export it names (as the channel rule does: `createChannel`, else `default`). */
 export async function loadChannelFile(o: { file: string; export?: string; where: string }): Promise<ChannelFileExport> {
-  const { value } = await loadExport({ file: o.file, where: o.where, export: o.export, defaultName: 'createChannel', namedFallsBack: true });
+  const { value, what } = await loadExport({ file: o.file, where: o.where, export: o.export, defaultName: 'createChannel', namedFallsBack: true });
   if (typeof value === 'function') return { factory: value as ChannelFactory };
   if (channelDescriptor(value)) return { descriptor: value as ChannelModule };
-  return { other: value };
+  return { other: value, what };
 }
 
 /** A module file's export as a channel type descriptor (`ChannelModule`: an object with a `create` function), if it is one. */
