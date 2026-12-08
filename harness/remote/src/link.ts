@@ -15,6 +15,7 @@ import {
   ExecQueryResult,
   ExecRes,
   ExecRpcCancel,
+  ExecStarting,
   ExecUpdateChunkGet,
   ExecUpdateStatus,
   parseExecRpc,
@@ -138,6 +139,11 @@ export class HostLink implements LinkHandle {
     }
     if (f === null || typeof f !== 'object') return this.close(EXEC_CLOSE.protocol, 'not an object');
     switch (f.t) {
+      case 'starting':
+        if (!this.live && check(ExecStarting, f)) {
+          this.host.reportStarting(this, f);
+        }
+        return;
       case 'hello': {
         if (this.jid !== undefined || !check(ExecHello, f)) return this.close(EXEC_CLOSE.protocol, 'bad hello');
         this.instanceId = f.instanceId;
@@ -250,9 +256,16 @@ export class HostLink implements LinkHandle {
   }
 
   private async waitBackpressure(): Promise<boolean> {
-    const deadline = Date.now() + 10_000;
+    const BACKPRESSURE_IDLE_MS = 10_000;
+    let lastBuffered = this.ws.bufferedAmount;
+    let deadline = Date.now() + BACKPRESSURE_IDLE_MS;
     while (!this.closed && this.ws.readyState === this.ws.OPEN) {
-      if (this.ws.bufferedAmount <= EXEC_UPDATE_LIMITS.wsBackpressureBytes) return true;
+      const cur = this.ws.bufferedAmount;
+      if (cur <= EXEC_UPDATE_LIMITS.wsBackpressureBytes) return true;
+      if (cur < lastBuffered) {
+        deadline = Date.now() + BACKPRESSURE_IDLE_MS;
+      }
+      lastBuffered = cur;
       if (Date.now() >= deadline) return false;
       await new Promise<void>((r) => setTimeout(r, 10));
     }
@@ -262,7 +275,16 @@ export class HostLink implements LinkHandle {
   private async dispatchUpdateChunk(req: ExecUpdateChunkGet): Promise<void> {
     try {
       const res = await this.host.serveUpdateChunk(req, () => this.waitBackpressure());
-      if (!res || this.closed || this.ws.readyState !== this.ws.OPEN) return;
+      if (this.closed || this.ws.readyState !== this.ws.OPEN) return;
+      if (!res) {
+        this.send({
+          t: 'update.chunk',
+          id: req.id,
+          ok: false,
+          error: { code: 'backpressure_timeout', message: 'host link backpressure stalled' },
+        });
+        return;
+      }
       this.send(res);
     } finally {
       this.chunkInFlight = false;

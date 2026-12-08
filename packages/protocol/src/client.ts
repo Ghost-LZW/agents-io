@@ -46,11 +46,13 @@ import { DeliveriesListQueryFields } from './deliveries.js';
 import { ItemsListQueryFields } from './items.js';
 import {
   ExecObservedChild,
+  ExecUpdateProgress,
   ExecutorUpdatePolicy,
   ExecutorUpdateState,
   ExecutorVersionRelation,
 } from './exec-wire.js';
 export { ExecutorUpdatePolicy, ExecutorUpdateState, ExecutorVersionRelation };
+import { StartupProgress } from './slots.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
@@ -1205,6 +1207,8 @@ export const PlacementMachineUpdate = Type.Object(
     activeSlot: Type.Optional(Type.Union([Type.Literal('a'), Type.Literal('b')])),
     keeperRestartNeeded: Type.Optional(Type.Boolean()),
     quarantinedVersion: Type.Optional(Type.String()),
+    progress: Type.Optional(ExecUpdateProgress),
+    errorCode: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     error: Type.Optional(Type.String()),
     updatedAt: Type.Optional(Type.Number()),
   },
@@ -1225,6 +1229,8 @@ export const PlacementMachine = Type.Object(
     self: Type.Boolean(),
     hostname: Type.Optional(Type.String()),
     state: Type.Union([Type.Literal('ready'), Type.Literal('away')]),
+    connectionState: Type.Optional(Type.Union([Type.Literal('connected'), Type.Literal('starting'), Type.Literal('away')])),
+    startup: Type.Optional(StartupProgress),
     lastSeen: Type.Optional(Type.Number()),
     kinds: Type.Array(Type.String()),
     defaultCwd: Type.Optional(Type.String()),

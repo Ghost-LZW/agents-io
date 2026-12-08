@@ -34,6 +34,7 @@ import {
   type SessionAdoptArgs,
   type RenderedMessage,
   type ReplyRoute,
+  type StartupProgress,
 } from '@agents-io/protocol';
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, type ObservedView } from './host.js';
@@ -238,6 +239,8 @@ export type ExecutorCommand =
 /** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where, and whether it opens herdr tabs. */
 export type MachineListEntry = MachineView & {
   live: boolean;
+  connectionState?: 'connected' | 'starting' | 'away';
+  startup?: StartupProgress;
   wsUrl?: string;
   kinds?: string[];
   defaultCwd?: string;
@@ -1038,10 +1041,15 @@ function listMachines(host: ExecutorHost): MachineListEntry[] {
     const versionRelation: ExecutorVersionRelation | undefined = isLocal
       ? (version ? 'current' : undefined)
       : (version || host.hostReleaseVersion() ? host.versionRelationOf(version) : undefined);
+    const live = host.isLive(m.machineId);
+    const startup = live ? undefined : host.startingOf(m.machineId);
+    const connectionState: 'connected' | 'starting' | 'away' = live ? 'connected' : startup ? 'starting' : 'away';
     const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
     return {
       ...m,
-      live: host.isLive(m.machineId),
+      live,
+      connectionState,
+      ...(startup ? { startup } : {}),
       ...(!isLocal && wsUrl ? { wsUrl } : {}),
       ...(kinds.length ? { kinds } : {}),
       ...(defaultCwd !== undefined ? { defaultCwd } : {}),
@@ -1070,6 +1078,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
       const driven = host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive');
       const info = host.execInfo(m.machineId);
       const live = host.isLive(m.machineId);
+      const startup = live ? undefined : host.startingOf(m.machineId);
+      const connectionState: 'connected' | 'starting' | 'away' = live ? 'connected' : startup ? 'starting' : 'away';
       const isLocal = m.name === LOCAL_MACHINE_NAME;
       const version = isLocal ? (host.hostReleaseVersion() ?? info?.version) : info?.version;
       const versionRelation: ExecutorVersionRelation | undefined = isLocal
@@ -1082,6 +1092,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         self: isLocal,
         ...(m.hostname ? { hostname: m.hostname } : {}),
         state: live ? 'ready' : 'away',
+        connectionState,
+        ...(startup ? { startup } : {}),
         ...(!live && m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}),
         kinds: [...new Set(driven.map((i) => i.kind))],
         ...(info?.defaultCwd !== undefined ? { defaultCwd: info.defaultCwd } : {}),
@@ -1240,17 +1252,45 @@ async function waitForMachineUpdate(
   timeoutMs: number,
 ): Promise<{ status: 'updated' | 'failed' | 'rolled_back' | 'unmanaged' | 'timeout'; report?: PlacementMachineUpdate; version?: string }> {
   const sameTargetVersion = Boolean(fromVersion && parseSemver(fromVersion) && compareSemver(fromVersion, targetVersion) === 0);
+  const initialMachine = host.enroll.machineById(machineId);
+  const initialReportUpdatedAt = initialMachine
+    ? (host.machineUpdateView(machineId, initialMachine.name).updatedAt ?? 0)
+    : 0;
   return new Promise((resolve) => {
     let settled = false;
     let sawFreshTransition = false;
+    let lastSeq = startSeq;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (out: { status: 'updated' | 'failed' | 'rolled_back' | 'unmanaged' | 'timeout'; report?: PlacementMachineUpdate; version?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      unsub();
+      resolve(out);
+    };
+
+    const resetTimer = () => {
+      if (settled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish({ status: 'timeout' });
+      }, timeoutMs);
+      timer.unref?.();
+    };
 
     const evaluate = () => {
       if (settled) return;
       const m = host.enroll.machineById(machineId);
       if (!m) return;
-      if (host.updateSeqOf(machineId) <= startSeq) return;
+      const seq = host.updateSeqOf(machineId);
+      if (seq <= lastSeq) return;
+      lastSeq = seq;
+      resetTimer();
       const info = host.execInfo(machineId);
       const view = host.machineUpdateView(machineId, m.name);
+      const reportUpdated = (view.updatedAt ?? 0) > initialReportUpdatedAt;
+      const isStarting = host.startingOf(machineId) !== undefined;
       if (view.state === 'staging' || view.state === 'switching' || view.state === 'probation') {
         sawFreshTransition = true;
       }
@@ -1259,10 +1299,12 @@ async function waitForMachineUpdate(
         return;
       }
       if (view.state === 'failed') {
+        if (!sawFreshTransition && isStarting && !reportUpdated) return;
         finish({ status: 'failed', report: view, ...(info?.version ? { version: info.version } : {}) });
         return;
       }
       if (view.state === 'rolled_back') {
+        if (!sawFreshTransition && isStarting && !reportUpdated) return;
         finish({ status: 'rolled_back', report: view, ...(info?.version ? { version: info.version } : {}) });
         return;
       }
@@ -1277,19 +1319,8 @@ async function waitForMachineUpdate(
       }
     };
 
-    const timer = setTimeout(() => {
-      finish({ status: 'timeout' });
-    }, timeoutMs);
-    timer.unref?.();
-
+    resetTimer();
     const unsub = host.onUpdateChange(evaluate);
-    const finish = (out: { status: 'updated' | 'failed' | 'rolled_back' | 'unmanaged' | 'timeout'; report?: PlacementMachineUpdate; version?: string }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      unsub();
-      resolve(out);
-    };
 
     evaluate();
   });
@@ -1651,6 +1682,22 @@ async function panesCli(a: ModuleCliArgs): Promise<number> {
   return lines.some((l) => l.action === 'failed') ? 1 : 0;
 }
 
+function formatStartingState(startup: StartupProgress): string {
+  const parts: string[] = [];
+  const fmt = (b: number) => (b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${(b / (1024 * 1024)).toFixed(1)} MiB`);
+  if (startup.bytesDone !== undefined && startup.bytesTotal !== undefined) {
+    parts.push(`${fmt(startup.bytesDone)} / ${fmt(startup.bytesTotal)}`);
+  } else if (startup.bytesDone !== undefined) {
+    parts.push(fmt(startup.bytesDone));
+  }
+  if (startup.records !== undefined) parts.push(`${startup.records} records`);
+  if (startup.segmentsDone !== undefined && startup.segmentsTotal !== undefined) {
+    parts.push(`${startup.segmentsDone}/${startup.segmentsTotal} segments`);
+  }
+  if (startup.message) parts.push(startup.message);
+  return parts.length > 0 ? `starting (${startup.stage}, ${parts.join(', ')})` : `starting (${startup.stage})`;
+}
+
 function render(cmd: ExecutorCommand, v: unknown): string {
   switch (cmd.op) {
     case 'invite': {
@@ -1675,7 +1722,14 @@ function render(cmd: ExecutorCommand, v: unknown): string {
       if (!rows.length) return 'no machines: aio executor invite <name>\n';
       return rows
         .map((m) => {
-          const state = m.state === 'approved' ? (m.live ? 'connected' : 'away') : m.state;
+          const state =
+            m.state === 'approved'
+              ? m.live
+                ? 'connected'
+                : m.startup
+                  ? formatStartingState(m.startup)
+                  : 'away'
+              : m.state;
           const where = [m.hostname, m.address].filter(Boolean).join(', ');
           // What it drives and where (its last hello): `claude-code,codex in ~`.
           const drives = m.kinds?.length ? `\t${m.kinds.join(',')}${m.defaultCwd !== undefined ? ` in ${m.defaultCwd}` : ''}` : '';

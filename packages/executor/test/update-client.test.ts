@@ -1,16 +1,125 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ExecReleaseOffer, ExecUpdateReport } from '@agents-io/protocol';
-import type { Dialer } from '../src/link.js';
-import { ExecutorUpdateClient } from '../src/update-client.js';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  EXEC_LIMITS,
+  EXEC_SUBPROTOCOL,
+  type ExecReleaseOffer,
+  type ExecUpdateChunkGet,
+  type ExecUpdateReport,
+} from '@agents-io/protocol';
+import type { HostRuntime } from '../src/bindings.js';
+import { Dialer } from '../src/link.js';
+import { ExecutorUpdateClient, UpdateTransferStalledError } from '../src/update-client.js';
+import { HOST_ID, TOKEN } from './helpers.js';
 
 const tmpDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
 
-afterEach(() => {
+afterEach(async () => {
+  for (const fn of cleanups.reverse()) await fn();
+  cleanups.length = 0;
   for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+async function startTcpByteProxy(
+  targetPort: number,
+  opts: { bytesPerTick?: number; tickMs?: number; blackholeServerData?: boolean },
+): Promise<{ port: number; close: () => Promise<void> }> {
+  const sockets = new Set<Socket>();
+  const server = createServer((clientSock) => {
+    sockets.add(clientSock);
+    const upstream = createConnection({ host: '127.0.0.1', port: targetPort });
+    sockets.add(upstream);
+
+    clientSock.on('data', (chunk) => {
+      if (!upstream.destroyed) upstream.write(chunk);
+    });
+
+    if (opts.blackholeServerData) {
+      // Allow the HTTP 101 upgrade handshake + initial welcome/hello/resume to pass, then drop chunk payloads!
+      let upgraded = false;
+      let passedFrames = false;
+      upstream.on('data', (chunk) => {
+        if (!upgraded) {
+          upgraded = true;
+          clientSock.write(chunk);
+          return;
+        }
+        if (!passedFrames) {
+          // Pass initial welcome / resume frames, drop subsequent update.chunk payloads.
+          const text = chunk.toString('utf8');
+          if (!text.includes('update.chunk')) {
+            clientSock.write(chunk);
+            return;
+          }
+          passedFrames = true;
+          return;
+        }
+        // Blackholed: discard chunk bytes (WS pings/pongs from Dialer/Server may still happen separately).
+      });
+    } else {
+      const bytesPerTick = opts.bytesPerTick ?? 512;
+      const tickMs = opts.tickMs ?? 25;
+      let queue: Buffer = Buffer.alloc(0);
+      let handshakeDone = false;
+      let draining = false;
+      const pump = () => {
+        if (draining) return;
+        draining = true;
+        const step = () => {
+          if (clientSock.destroyed || queue.length === 0) {
+            draining = false;
+            return;
+          }
+          const slice = queue.subarray(0, bytesPerTick);
+          queue = queue.subarray(bytesPerTick);
+          clientSock.write(slice);
+          if (queue.length > 0) {
+            const t = setTimeout(step, tickMs);
+            t.unref?.();
+          } else {
+            draining = false;
+          }
+        };
+        step();
+      };
+      upstream.on('data', (chunk) => {
+        if (!handshakeDone) {
+          handshakeDone = true;
+          clientSock.write(chunk);
+          return;
+        }
+        queue = Buffer.concat([queue, chunk]);
+        pump();
+      });
+    }
+
+    const closeBoth = () => {
+      clientSock.destroy();
+      upstream.destroy();
+    };
+    clientSock.once('error', closeBoth);
+    upstream.once('error', closeBoth);
+    clientSock.once('close', () => upstream.destroy());
+    upstream.once('close', () => clientSock.destroy());
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
 
 function makeClient() {
   const dir = mkdtempSync(join(tmpdir(), 'aio-upd-cli-'));
@@ -117,4 +226,428 @@ describe('ExecutorUpdateClient validation & offer state (#EU-1, #EU-3)', () => {
       state: 'idle',
     });
   });
+
+  it('completes slow 20 KB/s WS transfer across chunks exceeding chunkTimeoutMs with progress, and fails silent links with update_transfer_stalled #EU-1', async () => {
+    const bundleBytes = Buffer.alloc(150 * 1024, 0x41);
+    for (let i = 0; i < bundleBytes.length; i++) bundleBytes[i] = (i * 31) & 0xff;
+    const sha = createHash('sha256').update(bundleBytes).digest('hex');
+
+    let serverWs: WebSocket | undefined;
+    let pingInterval: NodeJS.Timeout | undefined;
+    const wss = new WebSocketServer({
+      host: '127.0.0.1',
+      port: 0,
+      path: '/executor',
+      handleProtocols: (p) => (p.has(EXEC_SUBPROTOCOL) ? EXEC_SUBPROTOCOL : false),
+    });
+    cleanups.push(async () => {
+      if (pingInterval) clearInterval(pingInterval);
+      await new Promise<void>((r) => wss.close(() => r()));
+    });
+    await new Promise<void>((r) => wss.once('listening', r));
+    const wssPort = (wss.address() as AddressInfo).port;
+
+    const receivedReports: ExecUpdateReport[] = [];
+    let resolveArchiveDone: (() => void) | undefined;
+
+    wss.on('connection', (ws) => {
+      serverWs = ws;
+      ws.send(
+        JSON.stringify({
+          t: 'welcome',
+          v: 1,
+          hostId: HOST_ID,
+          hostEpoch: 1,
+          linkEpoch: 1,
+          limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window },
+          features: ['update'],
+        }),
+      );
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { t: string; id?: string; offset?: number; length?: number; report?: ExecUpdateReport };
+        if (msg.t === 'hello') {
+          ws.send(JSON.stringify({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 }));
+        } else if (msg.t === 'update.status' && msg.report) {
+          receivedReports.push(msg.report);
+        } else if (msg.t === 'update.chunk.get' && msg.id && msg.offset !== undefined && msg.length !== undefined) {
+          const slice = bundleBytes.subarray(msg.offset, msg.offset + msg.length);
+          ws.send(
+            JSON.stringify({
+              t: 'update.chunk',
+              id: msg.id,
+              ok: true,
+              offset: msg.offset,
+              size: slice.byteLength,
+              base64: slice.toString('base64'),
+              eof: msg.offset + slice.byteLength >= bundleBytes.length,
+            }),
+          );
+        }
+      });
+    });
+
+    // 1. Real 20 KB/s throttled TCP proxy: 512 bytes every 25 ms (~20.4 KB/s).
+    // Each 64 KiB chunk (~88 KB base64 JSON) takes ~4.3s, which is >10x chunkTimeoutMs (350ms)!
+    const slowProxy = await startTcpByteProxy(wssPort, { bytesPerTick: 512, tickMs: 25 });
+    cleanups.push(() => slowProxy.close());
+
+    const dir1 = mkdtempSync(join(tmpdir(), 'aio-slow-upd-'));
+    tmpDirs.push(dir1);
+    const dialers1 = new Map<string, Dialer>();
+    let client1!: ExecutorUpdateClient;
+    const fakeRuntime = {
+      welcome: async (port: { send(f: unknown): void }) => {
+        port.send({
+          t: 'hello',
+          jid: `j_${'a'.repeat(26)}`,
+          instanceId: `i_${'a'.repeat(26)}`,
+          syncN: 0,
+          exec: { impl: 'aio-exec', version: '0.1.0', features: ['update'] },
+          inventory: [],
+          defaults: {},
+          buffer: { state: 'ok', unackedBytes: 0 },
+          bindings: [],
+        });
+        return true;
+      },
+      resume: async () => undefined,
+      detach: () => undefined,
+      command: () => undefined,
+      badCommand: () => undefined,
+      query: () => undefined,
+      ack: () => undefined,
+      rack: () => undefined,
+      revokeAllTokens: () => undefined,
+    } as unknown as HostRuntime;
+
+    const dialer1 = new Dialer({
+      url: `ws://127.0.0.1:${slowProxy.port}/executor`,
+      token: TOKEN,
+      runtime: fakeRuntime,
+      log: () => undefined,
+      timers: { backoffMinMs: 50, backoffMaxMs: 200, silenceMs: 10_000 },
+    });
+    dialers1.set(HOST_ID, dialer1);
+    cleanups.push(() => dialer1.stop());
+    const logs1: string[] = [];
+    client1 = new ExecutorUpdateClient({
+      stateDir: dir1,
+      log: (_lvl, msg) => logs1.push(msg),
+      activeVersion: '0.1.0',
+      keeper: {
+        slotsDir: join(dir1, 'slots'),
+        socketPath: join(dir1, 'missing.sock'),
+        status: () => ({
+          keeperVersion: '0.1.0',
+          keeperProtocol: 1,
+          keeperPid: process.pid,
+          keeperRestartNeeded: false,
+          state: 'steady',
+          activeSlot: 'a',
+          currentSymlink: 'a',
+          dbMinReaderVersion: 1,
+          slots: {},
+          failed: [],
+        }),
+      },
+      dialers: dialers1,
+      chunkTimeoutMs: 350,
+    });
+    dialer1.hostId = HOST_ID;
+    dialer1.start();
+
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('dialer1 never became live')), 5_000);
+      const t = setInterval(() => {
+        if (dialer1.status === 'live') {
+          clearInterval(t);
+          clearTimeout(deadline);
+          resolve();
+        }
+      }, 20);
+    });
+
+    const release: ExecReleaseOffer = {
+      version: '0.2.0',
+      format: 'portable-js',
+      sha256: sha,
+      size: bundleBytes.length,
+      policy: 'offered',
+    };
+    mkdirSync(client1.updatesDir, { recursive: true, mode: 0o700 });
+    const partPath1 = join(client1.updatesDir, `${sha}.part`);
+    // Run `pullOverWs` directly via executeUpdate (which verifies size+sha256, then tries keeper.sock which isn't needed for download check).
+    await (client1 as unknown as {
+      pullOverWs(
+        d: Dialer,
+        r: ExecReleaseOffer,
+        p: string,
+        cb: (done: number, total: number, rate: number) => void,
+      ): Promise<void>;
+    }).pullOverWs(dialer1, release, partPath1, (bytesDone, bytesTotal, bytesPerSec) => {
+      receivedReports.push({
+        managed: true,
+        state: 'staging',
+        targetVersion: release.version,
+        progress: { bytesDone, bytesTotal, bytesPerSec },
+      });
+    });
+
+    expect(existsSync(partPath1)).toBe(true);
+    expect(readFileSync(partPath1).equals(bundleBytes)).toBe(true);
+    const progReports = receivedReports.filter((r) => r.progress !== undefined);
+    expect(progReports.length).toBeGreaterThanOrEqual(2);
+    expect(progReports.at(-1)?.progress?.bytesDone).toBe(bundleBytes.length);
+    expect(progReports.at(-1)?.progress?.bytesTotal).toBe(bundleBytes.length);
+    expect(progReports.at(-1)?.progress?.bytesPerSec).toBeGreaterThan(5_000);
+    await dialer1.stop();
+
+    // 2. Silent/blackholed chunk transfer with WS pings/pongs running every 40ms -> MUST fail with update_transfer_stalled!
+    const blackholeProxy = await startTcpByteProxy(wssPort, { blackholeServerData: true });
+    cleanups.push(() => blackholeProxy.close());
+
+    const dir2 = mkdtempSync(join(tmpdir(), 'aio-stall-upd-'));
+    tmpDirs.push(dir2);
+    const dialers2 = new Map<string, Dialer>();
+    const stallReports: ExecUpdateReport[] = [];
+    const dialer2 = new Dialer({
+      url: `ws://127.0.0.1:${blackholeProxy.port}/executor`,
+      token: TOKEN,
+      runtime: fakeRuntime,
+      log: () => undefined,
+      timers: { backoffMinMs: 50, backoffMaxMs: 200, pingMs: 40, appPingMs: 40, silenceMs: 10_000 },
+    });
+    dialers2.set(HOST_ID, dialer2);
+    cleanups.push(() => dialer2.stop());
+    const client2 = new ExecutorUpdateClient({
+      stateDir: dir2,
+      log: () => undefined,
+      activeVersion: '0.1.0',
+      keeper: {
+        slotsDir: join(dir2, 'slots'),
+        socketPath: join(dir2, 'missing.sock'),
+        status: () => ({
+          keeperVersion: '0.1.0',
+          keeperProtocol: 1,
+          keeperPid: process.pid,
+          keeperRestartNeeded: false,
+          state: 'steady',
+          activeSlot: 'a',
+          currentSymlink: 'a',
+          dbMinReaderVersion: 1,
+          slots: {},
+          failed: [],
+        }),
+      },
+      dialers: dialers2,
+      chunkTimeoutMs: 300,
+    });
+    dialer2.hostId = HOST_ID;
+    dialer2.start();
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('dialer2 never became live')), 5_000);
+      const t = setInterval(() => {
+        if (dialer2.status === 'live') {
+          clearInterval(t);
+          clearTimeout(deadline);
+          resolve();
+        }
+      }, 20);
+    });
+    // Also send periodic server->client WS pings to prove pings do NOT keep stalled chunks alive!
+    pingInterval = setInterval(() => {
+      if (serverWs?.readyState === serverWs?.OPEN) serverWs.ping();
+    }, 40);
+
+    // Override sendUpdateStatus to capture `onApply` failure report cleanly.
+    const origSendStatus = dialer2.sendUpdateStatus.bind(dialer2);
+    dialer2.sendUpdateStatus = (r: ExecUpdateReport) => {
+      stallReports.push(r);
+      origSendStatus(r);
+    };
+    await client2.onApply(dialer2, { t: 'update.apply', id: 'u_stall', release });
+    clearInterval(pingInterval);
+    pingInterval = undefined;
+
+    const failedReport = stallReports.find((r) => r.state === 'failed');
+    expect(failedReport).toBeDefined();
+    expect(failedReport?.errorCode).toBe('update_transfer_stalled');
+    expect(failedReport?.error).toContain('update_transfer_stalled');
+    expect(new UpdateTransferStalledError('x').code).toBe('update_transfer_stalled');
+    void resolveArchiveDone;
+    void (null as unknown as ExecUpdateChunkGet);
+  }, 30_000);
+
+  it('does not let WS pings (empty or 64-byte payload) or >=128-byte non-chunk JSON frames reset update chunk inactivity timers #EU-1', async () => {
+    const bundleBytes = Buffer.alloc(32 * 1024, 0x42);
+    const sha = createHash('sha256').update(bundleBytes).digest('hex');
+    const release: ExecReleaseOffer = {
+      version: '0.2.0',
+      format: 'portable-js',
+      sha256: sha,
+      size: bundleBytes.length,
+      policy: 'offered',
+    };
+
+    const fakeRuntime = {
+      welcome: async (port: { send(f: unknown): void }) => {
+        port.send({
+          t: 'hello',
+          jid: `j_${'b'.repeat(26)}`,
+          instanceId: `i_${'b'.repeat(26)}`,
+          syncN: 0,
+          exec: { impl: 'aio-exec', version: '0.1.0', features: ['update'] },
+          inventory: [],
+          defaults: {},
+          buffer: { state: 'ok', unackedBytes: 0 },
+          bindings: [],
+        });
+        return true;
+      },
+      resume: async () => undefined,
+      detach: () => undefined,
+      command: () => undefined,
+      badCommand: () => undefined,
+      query: () => undefined,
+      ack: () => undefined,
+      rack: () => undefined,
+      revokeAllTokens: () => undefined,
+    } as unknown as HostRuntime;
+
+    const runStallScenario = async (
+      name: string,
+      onChunkRequested: (ws: WebSocket) => NodeJS.Timeout,
+    ): Promise<ExecUpdateReport[]> => {
+      let timer: NodeJS.Timeout | undefined;
+      const wss = new WebSocketServer({
+        host: '127.0.0.1',
+        port: 0,
+        path: '/executor',
+        handleProtocols: (p) => (p.has(EXEC_SUBPROTOCOL) ? EXEC_SUBPROTOCOL : false),
+      });
+      cleanups.push(async () => {
+        if (timer) clearInterval(timer);
+        await new Promise<void>((r) => wss.close(() => r()));
+      });
+      await new Promise<void>((r) => wss.once('listening', r));
+      const port = (wss.address() as AddressInfo).port;
+
+      wss.on('connection', (ws) => {
+        ws.send(
+          JSON.stringify({
+            t: 'welcome',
+            v: 1,
+            hostId: HOST_ID,
+            hostEpoch: 1,
+            linkEpoch: 1,
+            limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window },
+            features: ['update'],
+          }),
+        );
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString()) as { t: string };
+          if (msg.t === 'hello') {
+            ws.send(JSON.stringify({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 }));
+          } else if (msg.t === 'update.chunk.get') {
+            // Deliberately omit update.chunk response, while flooding non-chunk WS traffic over the real socket.
+            if (!timer) timer = onChunkRequested(ws);
+          }
+        });
+      });
+
+      const dir = mkdtempSync(join(tmpdir(), `aio-stall-${name}-`));
+      tmpDirs.push(dir);
+      const dialers = new Map<string, Dialer>();
+      const reports: ExecUpdateReport[] = [];
+      const dialer = new Dialer({
+        url: `ws://127.0.0.1:${port}/executor`,
+        token: TOKEN,
+        runtime: fakeRuntime,
+        log: () => undefined,
+        timers: { backoffMinMs: 50, backoffMaxMs: 200, pingMs: 10_000, appPingMs: 10_000, silenceMs: 10_000 },
+      });
+      dialers.set(HOST_ID, dialer);
+      cleanups.push(() => dialer.stop());
+      const client = new ExecutorUpdateClient({
+        stateDir: dir,
+        log: () => undefined,
+        activeVersion: '0.1.0',
+        keeper: {
+          slotsDir: join(dir, 'slots'),
+          socketPath: join(dir, 'missing.sock'),
+          status: () => ({
+            keeperVersion: '0.1.0',
+            keeperProtocol: 1,
+            keeperPid: process.pid,
+            keeperRestartNeeded: false,
+            state: 'steady',
+            activeSlot: 'a',
+            currentSymlink: 'a',
+            dbMinReaderVersion: 1,
+            slots: {},
+            failed: [],
+          }),
+        },
+        dialers,
+        chunkTimeoutMs: 280,
+      });
+      dialer.hostId = HOST_ID;
+      dialer.start();
+      await new Promise<void>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error(`${name}: dialer never became live`)), 5_000);
+        const t = setInterval(() => {
+          if (dialer.status === 'live') {
+            clearInterval(t);
+            clearTimeout(deadline);
+            resolve();
+          }
+        }, 20);
+      });
+
+      const origSendStatus = dialer.sendUpdateStatus.bind(dialer);
+      dialer.sendUpdateStatus = (r: ExecUpdateReport) => {
+        reports.push(r);
+        origSendStatus(r);
+      };
+      await client.onApply(dialer, { t: 'update.apply', id: `u_${name}`, release });
+      if (timer) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      return reports;
+    };
+
+    // (a) Empty pings (>= 35 frames * 2B = >= 70B > 64B threshold) + 64-byte payload pings must NOT extend chunk timeout.
+    const pingReports = await runStallScenario('pings', (ws) => {
+      let count = 0;
+      const fire = () => {
+        if (ws.readyState !== ws.OPEN) return;
+        // Send burst of empty pings + 64-byte ping every 40ms across >280ms timeout window.
+        for (let i = 0; i < 15; i++) ws.ping();
+        ws.ping(Buffer.alloc(64, 0xaa));
+        count += 15;
+      };
+      fire();
+      const iv = setInterval(fire, 40);
+      void count;
+      return iv;
+    });
+    const pingFail = pingReports.find((r) => r.state === 'failed');
+    expect(pingFail?.errorCode).toBe('update_transfer_stalled');
+
+    // (b) Non-update.chunk JSON frames (>= 128 bytes each) sent every 40ms must NOT extend chunk timeout.
+    const jsonReports = await runStallScenario('non-chunk-json', (ws) => {
+      const paddedAck = JSON.stringify({ t: 'ack', a: {}, pad: 'x'.repeat(160) });
+      const paddedPing = JSON.stringify({ t: 'ping', ts: Date.now(), pad: 'y'.repeat(160) });
+      const sendNoise = () => {
+        if (ws.readyState !== ws.OPEN) return;
+        ws.send(paddedAck);
+        ws.send(paddedPing);
+      };
+      sendNoise();
+      return setInterval(sendNoise, 40);
+    });
+    const jsonFail = jsonReports.find((r) => r.state === 'failed');
+    expect(jsonFail?.errorCode).toBe('update_transfer_stalled');
+  }, 20_000);
 });

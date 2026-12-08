@@ -27,6 +27,7 @@ import {
   type ExecRes,
   type ExecResume,
   type ExecRpc,
+  type ExecStarting,
   type ExecUpdateApply,
   type ExecUpdateChunk,
   type ExecUpdateChunkGet,
@@ -43,6 +44,7 @@ import {
   type PlacementMachineUpdate,
   type ReplayProgress,
   type SessionEvent,
+  type StartupProgress,
 } from '@agents-io/protocol';
 import { Enrollment, type WaitingJoin } from './enroll.js';
 import { LogTurns } from './filter.js';
@@ -282,6 +284,7 @@ export class ExecutorHost {
   private updatePolicy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> } = { default: 'offered', perMachine: {} };
   private updateBundleOpts: { version?: string; releaseRoot?: string; dataDir?: string; explicitBundle?: string; url?: string } = {};
   private readonly updateReports = new Map<string, { report: ExecUpdateReport; updatedAt: number }>();
+  private readonly startingByMachine = new Map<string, StartupProgress>();
   private updateSeq = 0;
   private readonly updateSeqs = new Map<string, number>();
   private readonly updateWaiters = new Set<() => void>();
@@ -1102,6 +1105,8 @@ export class ExecutorHost {
       ...(r.activeSlot !== undefined ? { activeSlot: r.activeSlot } : {}),
       ...(r.keeperRestartNeeded !== undefined ? { keeperRestartNeeded: r.keeperRestartNeeded } : {}),
       ...(r.quarantinedVersion !== undefined ? { quarantinedVersion: r.quarantinedVersion } : {}),
+      ...(r.progress !== undefined ? { progress: r.progress } : {}),
+      ...(r.errorCode !== undefined ? { errorCode: r.errorCode } : {}),
       ...(r.error !== undefined ? { error: r.error } : {}),
       updatedAt: stored.updatedAt,
     };
@@ -1158,6 +1163,33 @@ export class ExecutorHost {
     this.notifyUpdateWaiters();
   }
 
+  /** Record pre-sync `starting` / replay progress from a connected link before `hello`. */
+  reportStarting(link: LinkHandle, f: ExecStarting): void {
+    if (this.links.get(link.machineId) !== link) return;
+    const now = Date.now();
+    const existing = this.startingByMachine.get(link.machineId);
+    const progress: StartupProgress = {
+      stage: f.stage,
+      startedAt: f.startedAt ?? existing?.startedAt ?? now,
+      updatedAt: f.updatedAt ?? now,
+      ...(f.bytesDone !== undefined ? { bytesDone: f.bytesDone } : {}),
+      ...(f.bytesTotal !== undefined ? { bytesTotal: f.bytesTotal } : {}),
+      ...(f.records !== undefined ? { records: f.records } : {}),
+      ...(f.segmentsDone !== undefined ? { segmentsDone: f.segmentsDone } : {}),
+      ...(f.segmentsTotal !== undefined ? { segmentsTotal: f.segmentsTotal } : {}),
+      ...(f.message !== undefined ? { message: f.message } : {}),
+    };
+    this.startingByMachine.set(link.machineId, progress);
+    this.updateSeq += 1;
+    this.updateSeqs.set(link.machineId, this.updateSeq);
+    this.notifyUpdateWaiters();
+  }
+
+  /** Latest pre-sync startup progress for `machineId` while connected and not yet live. */
+  startingOf(machineId: string): StartupProgress | undefined {
+    return this.startingByMachine.get(machineId);
+  }
+
   /** Handle `update.status` frame from a live executor link. */
   updateStatus(link: LinkHandle, f: ExecUpdateStatus): void {
     this.recordUpdateReport(link.machineId, f.report);
@@ -1176,6 +1208,7 @@ export class ExecutorHost {
       old.close(EXEC_CLOSE.superseded, 'superseded');
     }
     this.links.set(link.machineId, link);
+    this.startingByMachine.delete(link.machineId);
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     this.enroll.invalidateList();
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
@@ -1208,6 +1241,7 @@ export class ExecutorHost {
   unregister(link: LinkHandle): void {
     if (this.links.get(link.machineId) !== link) return;
     this.links.delete(link.machineId);
+    this.startingByMachine.delete(link.machineId);
     this.machineUnackedBytes.delete(link.machineId);
     this.awayAt.set(link.machineId, Date.now());
     this.tell(link.machineId, 'away');
@@ -1269,6 +1303,7 @@ export class ExecutorHost {
       link.close(EXEC_CLOSE.revoked, 'unknown machine');
       return undefined;
     }
+    this.startingByMachine.delete(machineId);
     // (0) HX-auth: a binding of another machine closes the link before anything changes.
     const listed = new Map<string, ExecHello['bindings'][number]>();
     const verdicts: Record<string, 'keep' | 'close'> = {};

@@ -15,7 +15,7 @@ import {
 } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
 import { loadExecutorHarnessModules, readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
-import { runExecutor } from './executor.js';
+import { runExecutor, type RunningExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
 import { defaultConfigPath, defaultSlotsDir, defaultStateDir, tokenPath } from './paths.js';
@@ -525,21 +525,59 @@ async function serve(stateDir: string, configPath: string, log: ExecLog, env: No
   delete env[EXEC_PARENT_ENV];
   delete process.env[EXEC_PARENT_ENV];
   const hooks = observeTestHooks(env);
-  const exec = await runExecutor({ stateDir, configPath, log, ...(hooks ? { observe: hooks } : {}) });
+  const startupAbort = new AbortController();
+  let exec: RunningExecutor | undefined;
+  let stopping = false;
+  let resolveStop: (() => void) | undefined;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    if (!exec) {
+      startupAbort.abort();
+      return;
+    }
+    void exec.stop().then(() => resolveStop?.());
+  };
+  const onStdinEnd = () => {
+    log('info', 'the daemon that started this executor is gone: stopping');
+    stop();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  if (withParent) {
+    process.stdin.on('end', onStdinEnd);
+    process.stdin.on('error', stop);
+    process.stdin.resume();
+  }
+  try {
+    exec = await runExecutor({
+      stateDir,
+      configPath,
+      log,
+      signal: startupAbort.signal,
+      ...(hooks ? { observe: hooks } : {}),
+    });
+  } catch (err) {
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+    if (withParent) {
+      process.stdin.removeListener('end', onStdinEnd);
+      process.stdin.removeListener('error', stop);
+    }
+    if (startupAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return 0;
+    }
+    throw err;
+  }
+  if (stopping) {
+    await exec.stop();
+    return 0;
+  }
   log('info', `serving ${[...exec.runtimes.keys()].join(', ')}`);
   await new Promise<void>((done) => {
-    let stopping = false;
-    const stop = () => {
-      if (stopping) return;
-      stopping = true;
-      void exec.stop().then(done);
-    };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-    if (withParent) {
-      process.stdin.on('end', () => (log('info', 'the daemon that started this executor is gone: stopping'), stop()));
-      process.stdin.on('error', stop);
-      process.stdin.resume();
+    resolveStop = done;
+    if (stopping) {
+      void exec!.stop().then(done);
     }
   });
   return 0;
