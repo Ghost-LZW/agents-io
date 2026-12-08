@@ -1247,6 +1247,10 @@ export const PlacementMachine = Type.Object(
     update: Type.Optional(PlacementMachineUpdate),
     /** WebSocket endpoint executors dial for this host (`ws://...` or `wss://...`), derived from `publicUrl` or the listener's own setting. */
     wsUrl: Type.Optional(Type.String()),
+    /** Whether this machine's observed terminal list is trusted (`false` when behind without `observe.reliable`; omitted when trusted). */
+    observeTrusted: Type.Optional(Type.Boolean()),
+    /** Honest warning when `observeTrusted` is `false` (omitted when trusted). */
+    observeWarning: Type.Optional(Type.String()),
   },
   { additionalProperties: true },
 );

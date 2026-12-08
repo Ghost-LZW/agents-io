@@ -40,7 +40,7 @@ import {
   type StartupProgress,
 } from '@agents-io/protocol';
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, type ObservedView } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
@@ -724,6 +724,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         if (mode === 'ask' || kernel.stopping()) return;
         for (const e of list) {
           if (isObservedSubagent(e)) continue;
+          if (!h.isObserveTrusted(e.machineId)) continue;
           if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) continue;
           if (mode === 'mux' && e.where.mux === 'none') continue;
           if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
@@ -799,7 +800,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       };
       try {
         const op = (hello as { op?: unknown } | null)?.op;
-        if (op === 'observed' || op === 'adopt' || op === 'forget') return observeCommand(kernel, host, observeArgs(hello)).then((value): KernelOutcome => ({ ok: true, value }), refused);
+        if (op === 'observed' || op === 'observed_warnings' || op === 'adopt' || op === 'forget') return observeCommand(kernel, host, observeArgs(hello)).then((value): KernelOutcome => ({ ok: true, value }), refused);
         if (op === 'panes.clean') {
           const c = (hello ?? {}) as Record<string, unknown>;
           return panesClean(kernel, host, { ...(typeof c.machine === 'string' && c.machine ? { machine: c.machine } : {}), dryRun: c.dryRun === true, force: c.force === true, unknown: c.unknown === true }).then((value): KernelOutcome => ({ ok: true, value }));
@@ -1007,6 +1008,8 @@ function observeArgs(raw: unknown): ObserveCommand {
   switch (c.op) {
     case 'observed':
       return { op: 'observed', ...(machine ? { machine } : {}) };
+    case 'observed_warnings':
+      return { op: 'observed_warnings', ...(machine ? { machine } : {}) };
     case 'adopt': {
       const ref = s('ref');
       if (!ref) throw new EnrollError('invalid', 'adopt: which terminal agent (ref)');
@@ -1096,6 +1099,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ? (version ? 'current' : undefined)
         : (version || host.hostReleaseVersion() ? host.versionRelationOf(version) : undefined);
       const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
+      const observeTrusted = isLocal || host.isObserveTrusted(m.machineId);
       return {
         name: m.name,
         machineId: m.machineId,
@@ -1116,6 +1120,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(versionRelation !== undefined ? { versionRelation } : {}),
         ...(update ? { update } : {}),
         ...(!isLocal && wsUrl ? { wsUrl } : {}),
+        ...(!observeTrusted ? { observeTrusted: false, observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
       };
     });
 }

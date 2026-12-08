@@ -553,6 +553,12 @@
           },
           "wsUrl": {
             "type": "string"
+          },
+          "observeTrusted": {
+            "type": "boolean"
+          },
+          "observeWarning": {
+            "type": "string"
           }
         }
       }

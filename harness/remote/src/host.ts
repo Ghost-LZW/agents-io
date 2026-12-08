@@ -70,6 +70,12 @@ import { ExecutorBundleResolver, ExecutorChunkServer, type ResolvedExecutorBundl
  * adopted sessions (`module_executors_observe`); the `executors` feature adopts from them.
  */
 
+/** The machine name of the host's own machine (its local observe child, observe-only §8.4): never an executor's invite. */
+export const LOCAL_MACHINE_NAME = 'local';
+
+/** Honest warning shown when a live remote executor is behind the host and lacks `observe.reliable`. */
+export const UNTRUSTED_OBSERVE_WARNING = "this machine's sessions are not known exactly: update its executor";
+
 /** An observed terminal agent as the host lists it: the machine's entry, and the session that adopted it. */
 export interface ObservedView extends ExecObserved {
   machine: string;
@@ -83,6 +89,8 @@ export interface ObservedView extends ExecObserved {
   session?: string;
   /** Last automatic follow/adopt refusal for this terminal agent, cleared on adoption or exit. */
   adoptError?: { code: string; message: string };
+  /** Warning when this machine's executor is behind and lacks `observe.reliable` (omitted when trusted). */
+  observeWarning?: string;
 }
 
 /** The host session key of an observed terminal agent (waited-on §3.2's key). */
@@ -1079,6 +1087,21 @@ export class ExecutorHost {
     return cmp === 0 ? 'current' : cmp < 0 ? 'behind' : 'ahead';
   }
 
+  /**
+   * Whether `machineId`'s observed terminal list can be trusted as exact:
+   * `false` only when it is a live, non-local approved machine whose executor version is `'behind'`
+   * the host and that lacks `EXEC_FEATURES.observeReliable`.
+   */
+  isObserveTrusted(machineId: string): boolean {
+    const m = this.enroll.machineById(machineId);
+    if (!m || m.state !== 'approved') return true;
+    if (m.name === LOCAL_MACHINE_NAME) return true;
+    if (!this.isLive(machineId)) return true;
+    const info = this.execInfo(machineId);
+    if (this.versionRelationOf(info?.version) !== 'behind') return true;
+    return (info?.features ?? []).includes(EXEC_FEATURES.observeReliable);
+  }
+
   /** Last recorded update report and timestamp for `machineId`, if any. */
   updateReportOf(machineId: string): { report: ExecUpdateReport; updatedAt: number } | undefined {
     return this.updateReports.get(machineId);
@@ -1740,8 +1763,16 @@ export class ExecutorHost {
    *  flips without a cache invalidation (e.g. during SYNC, before `becameLive`) is still current. */
   observedLists(machineName?: string): ObservedView[] {
     const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
-    // Copy per read: callers may keep/mutate the view, and the live flag must not be cached.
-    const all = snapshot.map((e) => ({ ...e, machineLive: this.isLive(e.machineId) }));
+    // Copy per read: callers may keep/mutate the view, and live/trust state must not be cached.
+    const all = snapshot.map((e) => {
+      const machineLive = this.isLive(e.machineId);
+      const trusted = this.isObserveTrusted(e.machineId);
+      return {
+        ...e,
+        machineLive,
+        ...(!trusted ? { observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
+      };
+    });
     return machineName === undefined ? all : all.filter((e) => e.machine === machineName);
   }
 
@@ -1832,6 +1863,21 @@ export class ExecutorHost {
         .run(TENANT, o.sessionKey, o.machineId, o.harness, JSON.stringify([o.nativeId]), o.by, Date.now());
       this.invalidateObserved();
       return;
+    }
+    if (row.ended_at !== null || row.forgotten_at !== null) {
+      // Re-adopting an ended/forgotten session must start fresh from any stale compute binding or mismatched native id.
+      const binding = this.bindingOf(o.sessionKey, 'observe');
+      if (binding) {
+        const clearNative = binding.native_id !== o.nativeId;
+        this.db
+          .prepare(`UPDATE module_executors_sessions SET esid = NULL${clearNative ? ', native_id = NULL' : ''} WHERE bid = ?`)
+          .run(binding.bid);
+        const route = this.routes.get(binding.bid);
+        if (route) {
+          route.esid = undefined;
+          if (route.nativeId !== o.nativeId) route.nativeId = undefined;
+        }
+      }
     }
     this.db.prepare('UPDATE module_executors_observe SET ended_at = NULL, forgotten_at = NULL, adopted_by = ?, adopted_at = ? WHERE tenant = ? AND session_key = ?').run(o.by, Date.now(), TENANT, o.sessionKey);
     this.observedNative(o.sessionKey, o.nativeId);

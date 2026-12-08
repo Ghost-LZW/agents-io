@@ -13070,8 +13070,10 @@ ${a.summary}` }],
    */
   sessions(archived: ArchivedFilter = 'include', includeChildren = false): SessionInfo[] {
     const ctx = this.childrenContext();
-    // Prepared sessions (session.prepare) are listed before their first input.
-    const keys = new Set([...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()]);
+    // Prepared sessions (session.prepare) are listed before their first input; internal executor audit logs (`executors:*`) stay out of user listings.
+    const keys = new Set(
+      [...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()].filter((key) => !key.startsWith('executors:')),
+    );
     const all = [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey, ctx));
     const filtered = archived === 'include' ? all : all.filter((s) => (s.archivedAt !== undefined) === (archived === 'only'));
     if (!includeChildren) {
@@ -13180,6 +13182,7 @@ ${a.summary}` }],
 
   /** `sessions()` lists the session (the keys it reads). */
   private listedSession(key: string): boolean {
+    if (key.startsWith('executors:')) return false;
     return this.lanes.has(key) || this.hub.log.sessions().includes(key) || this.records.launchedSessions().includes(key);
   }
 

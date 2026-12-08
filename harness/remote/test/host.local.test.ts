@@ -1262,4 +1262,48 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(a.host.route(a.bid)?.nativeId).toBe('real-session-1');
     session.end();
   });
+
+  it('RemoteHarness.open marks paneStart.state === pending as processLive() === false until a live session.bound with pane arrives #PL-9', async () => {
+    const a = await machine();
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+    const kernel = { db: a.db, events: a.log.events } as never;
+    const harness = new RemoteHarness({
+      name: '@box-a/claude',
+      launch: { machine: 'box-a', target: 'claude-a' },
+      placed: { cwdOf: () => '/work/proj', paneOf: () => ({ label: 'proj' }) },
+      kernel,
+      log: () => {},
+    });
+    const openP = harness.open({
+      sessionKey: KEY,
+      generation: 1,
+      cwd: '/work/proj',
+      run: { harness: '@box-a/claude', model: 'sonnet', profile: 'default' },
+    });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.answer(a.link, {
+      t: 'res',
+      cid: openCmd.cid,
+      ok: true,
+      value: { hosting: 'pane', esid: `e_${'p'.repeat(26)}`, nativeId: 'nat-pending-1', paneStart: { state: 'pending' } },
+    });
+    const session = (await openP) as RemoteSession;
+    expect(session.processLive()).toBe(false);
+
+    const it = session.events[Symbol.asyncIterator]();
+    a.host.event(
+      a.link,
+      ev(openCmd.bid, 1, {
+        t: 'session.bound',
+        nativeId: 'nat-pending-1',
+        observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p5' } },
+      }),
+    );
+    const bound = await it.next();
+    expect(bound.value).toMatchObject({ body: { t: 'session.bound', nativeId: `${a.machineId}/nat-pending-1` } });
+    expect(session.processLive()).toBe(true);
+    session.end();
+    expect(session.processLive()).toBe(false);
+  });
 });

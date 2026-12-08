@@ -469,8 +469,8 @@ export class ExternalMcp implements ExternalBackend {
     if (this.k.stopping()) throw new ToolError('the daemon is stopping; try again later');
     const key = a.sessionKey;
     if (key.startsWith('run:')) throw new ToolError(`${key} is a task run session: it takes no inputs from outside its run`);
-    // Logs of deliveries (`host:<name>`, `external:<client>`) are not sessions; nor is a key nobody has used.
-    if (key.startsWith('host:') || key.startsWith('external:') || !this.k.sessions.known(key)) throw new ToolError(`no session ${key} (sessions_list shows the keys)`);
+    // Logs of deliveries (`host:<name>`, `external:<client>`) and executor audit logs (`executors:<machineId>`) are not sessions; nor is a key nobody has used.
+    if (key.startsWith('host:') || key.startsWith('external:') || key.startsWith('executors:') || !this.k.sessions.known(key)) throw new ToolError(`no session ${key} (sessions_list shows the keys)`);
     const name = caller.client.name;
     const inputId = `ext_${randomUUID()}`;
     const content: ContentBlock[] = [{ type: 'text', text: a.text }];

@@ -19,7 +19,7 @@ import {
   type Decision,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
 /*
@@ -45,8 +45,7 @@ import type { MachineRow } from './tables.js';
  * fenced by `esid`, re-sent on reconnect / host restart, HX-11); to an older executor it is refused.
  */
 
-/** The machine name of the host's own machine (its local observe child, observe-only §8.4): never an executor's invite. */
-export const LOCAL_MACHINE_NAME = 'local';
+export { LOCAL_MACHINE_NAME };
 
 /** How long an input waits in the host's queue for an away machine (§9.3, Q3: 7 days). */
 export const AWAY_EXPIRE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -366,9 +365,12 @@ export class RemoteHarness implements HarnessAdapter {
       const e = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
       throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable, e.detail);
     }
-    const openVal = res.value as { started?: HarnessSession['started']; tab?: NonNullable<HarnessSession['started']>['tab'] } | undefined;
+    const openVal = res.value as { started?: HarnessSession['started']; tab?: NonNullable<HarnessSession['started']>['tab']; paneStart?: { state?: string } } | undefined;
     if (openVal?.started || openVal?.tab) {
       session.started = { ...(openVal.started ?? {}), ...(openVal.tab ? { tab: openVal.tab } : {}) };
+    }
+    if (openVal?.paneStart?.state === 'pending') {
+      session.setPanePending(true);
     }
     return session;
   }
@@ -394,6 +396,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   onEnd: (() => void) | undefined;
   /** End the stream once what is queued was pulled (the executor's journal was reset). */
   private ending = false;
+  private panePending = false;
   private observeEndCause: ObserveCloseCause | undefined;
 
   constructor(
@@ -420,6 +423,16 @@ export class RemoteSession implements HarnessSession, BindingSession {
   /** `<machineId>/<native id>` (§9.2): a resume never reaches another machine's transcript. */
   nativeId(): string | undefined {
     return this.route.nativeId !== undefined ? `${this.machine.machine_id}/${this.route.nativeId}` : undefined;
+  }
+
+  /** Whether a live harness process currently backs this remote session (false while pane-pending). */
+  processLive(): boolean {
+    return !this.ended && !this.panePending;
+  }
+
+  /** Mark whether a pane-hosted session is waiting on a deferred tab launch (`paneStart.state === 'pending'`). */
+  setPanePending(pending: boolean): void {
+    this.panePending = pending;
   }
 
   /** Inside the session layer's log transaction (§6.2): the dispatch commits with `turn.started`. */
@@ -606,7 +619,16 @@ export class RemoteSession implements HarnessSession, BindingSession {
         ...(this.observe ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
-      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown };
+      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown } };
+      if (this.panePending) {
+        if (
+          (rawBody.t === 'session.bound' && rawBody.observe?.pane !== undefined) ||
+          rawBody.t === 'turn.started' ||
+          rawBody.t === 'session.ready'
+        ) {
+          this.panePending = false;
+        }
+      }
       const isRequireHumanOpen = rawBody.t === 'request.opened' && rawBody.requireHuman === true && typeof rawBody.requestId === 'string';
       if (isRequireHumanOpen) {
         this.proxyRequests.add(rawBody.requestId as string);

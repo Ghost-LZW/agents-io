@@ -2,11 +2,11 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXEC_VERSION, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
+import { EXEC_FEATURES, EXEC_VERSION, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
 import type { ExecPaneTab } from '@agents-io/protocol';
-import type { ExecutorHost, LinkHandle } from '../src/host.js';
+import { ExecutorHost, UNTRUSTED_OBSERVE_WARNING, type LinkHandle } from '../src/host.js';
 import { ask, executorsInstance, executorsModule, panesClean, placementMachines } from '../src/feature.js';
-import { FakeLog, enrolled, joinReq, newHost, tmp } from './helpers.js';
+import { enrolled, FakeLink, FakeLog, hello, joinReq, newHost, tmp } from './helpers.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §4.1): off unless configured; its
@@ -412,5 +412,60 @@ describe('feature module executors (host-executor §4.1)', () => {
       state: 'away',
       connectionState: 'away',
     });
+  });
+
+  it('autoAdopt skips untrusted behind executors and connect({ op: "observed_warnings" }) reports them #C9', async () => {
+    const { k } = kernel();
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: () => false,
+        open: async (sk: string) => {
+          opened.push(sk);
+        },
+      },
+      release: { version: '0.2.0' },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'all', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId: oldId } = await enrolled(host, 'box-old', 'o'.repeat(22));
+    const oldLink = new FakeLink(host, oldId);
+    const entry = {
+      ref: 'd_old1111111',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: 'nat-old-1',
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'none' as const, terminal: 'iTerm2' },
+      state: 'idle' as const,
+      input: 'none' as const,
+    };
+    oldLink.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [] }, observed: [entry], observedRev: 1 }));
+    host.observed(oldLink, { t: 'observed', rev: 2, list: [entry] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toEqual([]);
+    expect(ok(await inst.connect({ op: 'observed_warnings' }))).toEqual([
+      { machine: 'box-old', warning: UNTRUSTED_OBSERVE_WARNING },
+    ]);
+
+    const { machineId: relId } = await enrolled(host, 'box-rel', 'r'.repeat(22));
+    const relLink = new FakeLink(host, relId);
+    const relEntry = { ...entry, ref: 'd_rel1111111', nativeId: 'nat-rel-1' };
+    relLink.connect(
+      hello({
+        exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] },
+        observed: [relEntry],
+        observedRev: 1,
+      }),
+    );
+    host.observed(relLink, { t: 'observed', rev: 2, list: [relEntry] });
+    await vi.waitFor(() => expect(opened).toEqual([`observe:${relId}/nat-rel-1`]));
   });
 });

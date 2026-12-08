@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import type { ExecEv, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
+import { describe, expect, it, vi } from 'vitest';
+import { EXEC_FEATURES, type ExecEv, type ExecObserved, type HarnessEvent, type KernelContext, type ModuleCliArgs } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
-import { observeSessionKey } from '../src/host.js';
-import { adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
+import { observeSessionKey, UNTRUSTED_OBSERVE_WARNING } from '../src/host.js';
+import { adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
 import { executorsModule, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
@@ -555,5 +555,149 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(out[0]!.body).toMatchObject({ t: 'notice', code: 'session_ended' });
     expect(JSON.parse(h.host.observeRow(keyA)!.native_ids)).toEqual([N1]);
     expect(h.host.observeRow(keyA)!.ended_at).not.toBeNull();
+  });
+
+  it('re-adopting an ended observed session clears stale DB and in-memory binding esid/nativeId so RemoteSession stream does not falsely reject', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello());
+    const m = h.host.machine('box-a')!;
+    const N1 = 'native-old';
+    const N2 = 'native-new';
+    const sessionKey = observeSessionKey(machineId, N1);
+    h.host.adoptObserved({ sessionKey, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
+    const binding = h.host.pin(sessionKey, 'observe', m);
+    h.host.setBinding(binding.bid, { esid: `e_${'a'.repeat(26)}`, nativeId: N1 });
+    const routeBefore = h.host.route(binding.bid)!;
+    expect(routeBefore.esid).toBe(`e_${'a'.repeat(26)}`);
+    expect(routeBefore.nativeId).toBe(N1);
+
+    h.host.observeEnded(sessionKey, 'ended');
+    // Re-adopt under N2 (mismatched with binding.native_id = N1) with stale esid in DB + Route.
+    h.host.adoptObserved({ sessionKey, machineId, harness: 'observe-claude', nativeId: N2, by: 'test-readopt' });
+
+    const bindingAfter = h.host.bindingOf(sessionKey, 'observe')!;
+    expect(bindingAfter.esid).toBeNull();
+    expect(bindingAfter.native_id).toBeNull();
+    expect(routeBefore.esid).toBeUndefined();
+    expect(routeBefore.nativeId).toBeUndefined();
+    expect(JSON.parse(h.host.observeRow(sessionKey)!.native_ids)).toEqual([N1, N2]);
+
+    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const openP = harness.open({ sessionKey, generation: 2, resume: `${machineId}/${N2}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
+    expect((openCmd as { esid?: string }).esid).toBeUndefined();
+    const newEsid = `e_${'b'.repeat(26)}`;
+    h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', esid: newEsid, nativeId: N2 } });
+    const session = await openP;
+    const it = session.events[Symbol.asyncIterator]();
+    h.host.event(link, {
+      t: 'ev',
+      bid: binding.bid,
+      esid: newEsid,
+      gen: 2,
+      x: 1,
+      e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: N2, mode: 'observed' } } as HarnessEvent,
+    });
+    const ev1 = await it.next();
+    expect(ev1.value).toMatchObject({ body: { t: 'session.bound', nativeId: `${machineId}/${N2}` } });
+    expect(h.host.observeRow(sessionKey)!.ended_at).toBeNull();
+    session.end();
+  });
+
+  it('marks behind executors without observe.reliable as untrusted in PlacementMachine, ObservedView, renderObserved, and observed_warnings while keeping behind+observeReliable and unknown trusted #C9', async () => {
+    const h = newHost();
+    h.host.configureUpdate({ version: '0.2.0' });
+
+    const { machineId: oldId } = await enrolled(h.host, 'box-old', 'm_old0000000000000000');
+    const oldLink = new FakeLink(h.host, oldId);
+    oldLink.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [] }, observed: [{ ...entry(A), ref: 'd_old1111111' }], observedRev: 1 }));
+
+    const { machineId: emptyOldId } = await enrolled(h.host, 'box-empty-old', 'm_empty00000000000000');
+    const emptyOldLink = new FakeLink(h.host, emptyOldId);
+    emptyOldLink.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [] }, observed: [], observedRev: 1 }));
+
+    const { machineId: reliableId } = await enrolled(h.host, 'box-reliable', 'm_reliab0000000000000');
+    const reliableLink = new FakeLink(h.host, reliableId);
+    reliableLink.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [{ ...entry(B), ref: 'd_rel2222222' }], observedRev: 1 }));
+
+    const { machineId: unknownId } = await enrolled(h.host, 'box-unknown', 'm_unknwn0000000000000');
+    const unknownLink = new FakeLink(h.host, unknownId);
+    unknownLink.connect(hello({ exec: { impl: 'aio-exec', features: [] }, observed: [{ ...entry(A), ref: 'd_unk3333333' }], observedRev: 1 }));
+
+    expect(h.host.isObserveTrusted(oldId)).toBe(false);
+    expect(h.host.isObserveTrusted(emptyOldId)).toBe(false);
+    expect(h.host.isObserveTrusted(reliableId)).toBe(true);
+    expect(h.host.isObserveTrusted(unknownId)).toBe(true);
+
+    const machines = placementMachines(h.host);
+    const mOld = machines.find((m) => m.name === 'box-old')!;
+    const mReliable = machines.find((m) => m.name === 'box-reliable')!;
+    const mUnknown = machines.find((m) => m.name === 'box-unknown')!;
+    expect(mOld.observeTrusted).toBe(false);
+    expect(mOld.observeWarning).toBe(UNTRUSTED_OBSERVE_WARNING);
+    expect('observeTrusted' in mReliable).toBe(false);
+    expect('observeWarning' in mReliable).toBe(false);
+    expect('observeTrusted' in mUnknown).toBe(false);
+    expect('observeWarning' in mUnknown).toBe(false);
+
+    const observed = h.host.observedLists();
+    expect(observed.find((e) => e.machine === 'box-old')?.observeWarning).toBe(UNTRUSTED_OBSERVE_WARNING);
+    expect(observed.find((e) => e.machine === 'box-reliable')?.observeWarning).toBeUndefined();
+    expect(observed.find((e) => e.machine === 'box-unknown')?.observeWarning).toBeUndefined();
+
+    // renderObserved suppresses untrusted rows and shows trusted rows + honest warning.
+    const rendered = renderObserved(observed);
+    expect(rendered).toContain(`box-old: ${UNTRUSTED_OBSERVE_WARNING}`);
+    expect(rendered).not.toContain('d_old1111111');
+    expect(rendered).toContain('box-reliable');
+    expect(rendered).toContain('d_rel2222222');
+    expect(rendered).toContain('d_unk3333333');
+
+    // observeCommand({ op: 'observed_warnings' }) reports untrusted live machines even with 0 observed entries.
+    const kernel = { lanes: { has: () => false, open: async () => undefined } } as unknown as KernelContext;
+    const warnings = (await observeCommand(kernel, h.host, { op: 'observed_warnings' })) as Array<{ machine: string; warning: string }>;
+    expect(warnings).toEqual([
+      { machine: 'box-empty-old', warning: UNTRUSTED_OBSERVE_WARNING },
+      { machine: 'box-old', warning: UNTRUSTED_OBSERVE_WARNING },
+    ]);
+    expect(renderObserved([], warnings)).toBe(
+      `box-empty-old: ${UNTRUSTED_OBSERVE_WARNING}\nbox-old: ${UNTRUSTED_OBSERVE_WARNING}\n`,
+    );
+
+    // observeCli handles both observed_warnings and older daemons returning unsupported for observed_warnings.
+    let stdout = '';
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((stdout += String(s)), true));
+    try {
+      const cliArgs: ModuleCliArgs = { options: { machine: 'box-empty-old' }, positionals: [], env: {}, socket: () => '/tmp/fake.sock' };
+      const code = await observeCli(cliArgs, async (_sock, cmd) => {
+        if (cmd.op === 'observed') return { ok: true, value: [] };
+        if (cmd.op === 'observed_warnings') return { ok: true, value: [{ machine: 'box-empty-old', warning: UNTRUSTED_OBSERVE_WARNING }] };
+        return { ok: false, code: 'unsupported', message: 'unsupported' };
+      });
+      expect(code).toBe(0);
+      expect(stdout).toBe(`box-empty-old: ${UNTRUSTED_OBSERVE_WARNING}\n`);
+
+      stdout = '';
+      const fallbackCode = await observeCli(
+        { options: {}, positionals: [], env: {}, socket: () => '/tmp/fake.sock' },
+        async (_sock, cmd) => {
+          if (cmd.op === 'observed') return { ok: true, value: observed };
+          return { ok: false, code: 'unsupported', message: 'unknown op' };
+        },
+      );
+      expect(fallbackCode).toBe(0);
+      expect(stdout).toContain(`box-old: ${UNTRUSTED_OBSERVE_WARNING}`);
+      expect(stdout).not.toContain('d_old1111111');
+      expect(stdout).toContain('box-reliable');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Away untrusted machine becomes trusted (no longer live).
+    h.host.unregister(oldLink);
+    expect(h.host.isObserveTrusted(oldId)).toBe(true);
   });
 });

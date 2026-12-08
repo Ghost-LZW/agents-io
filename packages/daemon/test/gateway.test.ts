@@ -8,6 +8,7 @@ import { MemorySessionLog, SqliteSessionLog, isSnapshotEvent } from '@agents-io/
 import { FakeChannel, FakeHarness, assertConformingStream } from '@agents-io/testkit';
 import { CommandError, type HarnessInstance, LocalClient } from '@agents-io/kernel';
 import { buildHarness as buildRealHarness, Gateway, InstanceHarness, resolveConfig } from '../src/defaults.js';
+import { mayInput, mayRead, type PeerClient } from '../src/peers.js';
 import { cleanups, setup, until } from './gateway-helpers.js';
 import { daemon, until as untilD } from './helpers.js';
 
@@ -253,5 +254,33 @@ describe('persistence', () => {
     const gw = await Gateway.start({ config, harness: new FakeHarness(), log: new MemorySessionLog(), channels: [], logger: (level, msg) => void logs.push({ level, msg }) });
     cleanups.push(() => gw.stop());
     expect(logs).toContainEqual(expect.objectContaining({ level: 'warn', msg: expect.stringMatching(/not persistent|in memory/i) }));
+  });
+
+  it('excludes internal executors:* audit logs from user session listings and peer access while preserving raw log inspection #SI-1', async () => {
+    const w = await setup();
+    const auditKey = 'executors:m_aaaaaaaaaaaaaaaaaaaa';
+    w.gw.hub.append(auditKey, {
+      ts: Date.now(),
+      level: 'debug',
+      audience: 'internal',
+      visibility: 'operators',
+      durability: 'durable',
+      body: { t: 'native', name: 'executors.joined', native: { machine: 'box-a' } },
+    });
+    const c = await w.client();
+    expect((await c.sessions({ archived: 'include' })).some((s) => s.sessionKey === auditKey)).toBe(false);
+    expect(w.gw.sessions('include', true).some((s) => s.sessionKey === auditKey)).toBe(false);
+    expect(w.gw.adminSessions(true).sessions.some((s) => s.sessionKey === auditKey)).toBe(false);
+    // Gateway.isOurSession() and raw log reads (e.g. aio history) still work.
+    expect((w.gw as unknown as { isOurSession(k: string): boolean }).isOurSession(auditKey)).toBe(true);
+    expect(w.gw.hub.log.read(auditKey, 0)).toHaveLength(1);
+    const peer: PeerClient = {
+      name: 'peer-a',
+      token: 'tok-0123456789abcdef',
+      principal: { id: 'external:peer-a', labels: ['external'] },
+      scopes: { read: ['*'], input: ['*'] },
+    };
+    expect(mayRead(peer, 'acp', auditKey)).toBe(false);
+    expect(mayInput(peer, 'acp', auditKey)).toBe(false);
   });
 });

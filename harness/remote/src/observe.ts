@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import type { ChatAvailability, KernelContext, ModuleCliArgs, SessionAdoptAnswer, SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
-import { isObservedSubagent, observeSessionKey, type ExecutorHost, type ObservedView } from './host.js';
+import { isObservedSubagent, observeSessionKey, UNTRUSTED_OBSERVE_WARNING, type ExecutorHost, type ObservedView } from './host.js';
 import { RemoteHarness } from './session.js';
 
 /*
@@ -27,7 +27,11 @@ import { RemoteHarness } from './session.js';
 
 export const OBSERVE_AGENT = 'observe';
 
-export type ObserveCommand = { op: 'observed'; machine?: string } | { op: 'adopt'; ref: string; machine?: string } | { op: 'forget'; session: string };
+export type ObserveCommand =
+  | { op: 'observed'; machine?: string }
+  | { op: 'observed_warnings'; machine?: string }
+  | { op: 'adopt'; ref: string; machine?: string }
+  | { op: 'forget'; session: string };
 
 /** The `observe` agent's adapter: one for every machine; each session's machine and observe instance come from its adoption. */
 export function observeAdapter(kernel: KernelContext, host: () => ExecutorHost): RemoteHarness {
@@ -251,6 +255,12 @@ export async function observeCommand(kernel: KernelContext, host: ExecutorHost, 
   switch (c.op) {
     case 'observed':
       return host.observedLists(c.machine);
+    case 'observed_warnings':
+      return host.enroll
+        .list()
+        .filter((m) => m.state === 'approved' && (c.machine === undefined || m.name === c.machine) && !host.isObserveTrusted(m.machineId))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .map((m) => ({ machine: m.name, warning: UNTRUSTED_OBSERVE_WARNING }));
     case 'adopt': {
       const r = await adoptObservedSession(kernel, host, { ref: c.ref, ...(c.machine ? { machine: c.machine } : {}), by: 'owner (cli)', waitForBound: false });
       if (!r.ok) return fail(r.code === 'not_found' ? 'gone' : r.code, r.code === 'not_found' ? `no terminal agent ${c.ref} in the observed lists now (list changed? run aio observe again)` : r.message);
@@ -300,15 +310,35 @@ const time = (ms: number) => {
 
 const whereOf = (e: ObservedView) => [e.where.mux !== 'none' ? [e.where.mux, e.where.server, e.where.pane].filter(Boolean).join(' ') : '', e.where.terminal ?? ''].filter(Boolean).join(' · ') || '-';
 
-export function renderObserved(list: ObservedView[]): string {
-  if (!list.length) {
+export function renderObserved(
+  list: ObservedView[],
+  untrustedMachines?: ReadonlyArray<{ machine: string; warning?: string }> | ReadonlyMap<string, string>,
+): string {
+  const warnings = new Map<string, string>();
+  if (untrustedMachines instanceof Map) {
+    for (const [m, w] of untrustedMachines) warnings.set(m, w);
+  } else if (Array.isArray(untrustedMachines)) {
+    for (const entry of untrustedMachines) {
+      warnings.set(entry.machine, entry.warning ?? UNTRUSTED_OBSERVE_WARNING);
+    }
+  }
+  for (const e of list) {
+    if (e.observeWarning && !warnings.has(e.machine)) warnings.set(e.machine, e.observeWarning);
+  }
+  const trusted = list.filter((e) => !warnings.has(e.machine));
+  const warningBlock =
+    warnings.size > 0
+      ? [...warnings.entries()].map(([m, w]) => `${m}: ${w}`).join('\n') + '\n'
+      : '';
+  if (!trusted.length) {
+    if (warningBlock) return warningBlock;
     return (
       'no terminal agents seen: an executor lists the claude sessions started by hand on its machine.\n' +
       'On that machine (this one too): aio exec join <invite link>   (invite it here: aio executor invite <name>)\n'
     );
   }
   const head = ['#', 'machine', 'ref', 'harness', 'where', 'cwd', 'started', 'state', 'input', 'bound'];
-  const rows = list.map((e, i) => [
+  const rows = trusted.map((e, i) => [
     String(i + 1),
     e.machine + (e.machineLive ? '' : ` (away, last seen ${time(e.at)})`),
     e.ref,
@@ -322,7 +352,7 @@ export function renderObserved(list: ObservedView[]): string {
   ]);
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => (c === head.length - 1 ? 0 : r[c]!.length))));
   const fmt = (r: string[]) => '  ' + r.map((s, c) => (c === r.length - 1 ? s : s.padEnd(widths[c]!))).join('  ');
-  return [fmt(head), ...rows.map(fmt)].join('\n') + '\nfollow one: aio observe follow <#|ref>   (adopt without attaching: aio observe adopt <#|ref>)\n';
+  return [fmt(head), ...rows.map(fmt)].join('\n') + '\nfollow one: aio observe follow <#|ref>   (adopt without attaching: aio observe adopt <#|ref>)\n' + warningBlock;
 }
 
 type Ask = (socket: string, cmd: ObserveCommand) => Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }>;
@@ -348,8 +378,17 @@ export async function observeCli(a: ModuleCliArgs, ask: Ask): Promise<number> {
     const r = await ask(socket, { op: 'observed', ...(machine ? { machine } : {}) });
     if (!r.ok) return refused(r);
     const list = r.value as ObservedView[];
-    remember(list);
-    process.stdout.write(renderObserved(list));
+    let warnings: Array<{ machine: string; warning: string }> = [];
+    try {
+      const wr = await ask(socket, { op: 'observed_warnings', ...(machine ? { machine } : {}) });
+      if (wr.ok && Array.isArray(wr.value)) warnings = wr.value as Array<{ machine: string; warning: string }>;
+    } catch {
+      // Older daemon without observed_warnings: rely on entry-level observeWarning if any.
+    }
+    const untrusted = new Set(warnings.map((w) => w.machine));
+    for (const e of list) if (e.observeWarning) untrusted.add(e.machine);
+    remember(list.filter((e) => !untrusted.has(e.machine)));
+    process.stdout.write(renderObserved(list, warnings));
     return 0;
   }
   if ((op === 'follow' || op === 'adopt') && arg) {

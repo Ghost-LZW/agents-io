@@ -1,12 +1,12 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
+import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessEvent, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
 import { FakeChannel, FakeHarness } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { paneColumn } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
-import { daemon, until } from './helpers.js';
+import { daemon, tmp, until } from './helpers.js';
 
 /*
  * A session created in a new herdr tab on another machine (feature `session.pane`, step 1a;
@@ -1187,5 +1187,133 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       hosting: 'pane',
       paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: expect.stringContaining('no claude') } },
     });
+  });
+
+  it('pending pane-hosted session (processLive() === false) reports harnessOpen() === false, omits deleted pane, sets running: false and idle/no_active_turn, leaves session.config.set unfrozen, and recovers when live session.bound arrives #PL-9', async () => {
+    let live = true;
+    let pushEvent: ((ev: HarnessEvent) => void) | undefined;
+    let closeStream: (() => void) | undefined;
+    const pendingBox = (): ModuleManifest => ({
+      id: 'pending-box',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [
+            {
+              name: 'box-a',
+              self: false,
+              hostname: 'box-a.example',
+              state: 'ready',
+              kinds: ['claude-code'],
+              defaultCwd: '~',
+              features: ['query', 'pane'],
+              instances: [{ target: 'claude', kind: 'claude-code' }],
+              pane: { ...READY, default: 'pane' },
+              observed: [],
+            },
+          ],
+          adapterFor: (m: string, target: string): HarnessAdapter => ({
+            id: `@${m}/${target}`,
+            probe: async () => ({
+              version: '1.0',
+              caps: { steer: 'none', interrupt: true, approvals: true, questions: true, tokenDeltas: false, cancelQueued: false, injectWithoutTurn: false, resume: true, switchModelMidSession: true, switchProfileMidSession: true },
+            }),
+            open: async (args) => {
+              const queue: HarnessEvent[] = [];
+              let wake: (() => void) | undefined;
+              let done = false;
+              pushEvent = (ev) => {
+                queue.push(ev);
+                const w = wake;
+                wake = undefined;
+                w?.();
+              };
+              closeStream = () => {
+                done = true;
+                const w = wake;
+                wake = undefined;
+                w?.();
+              };
+              const session: HarnessSession = {
+                nativeId: () => 'm_a/nat-closed',
+                processLive: () => live,
+                startTurn: async (turnId, inputs) => {
+                  const text = inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+                  if (args.resume === undefined) {
+                    pushEvent!({ ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'm_a/nat-closed', observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p9', pane: PANE, origin: 'pane' } } });
+                  }
+                  pushEvent!({ ts: Date.now(), turnId, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId, inputIds: inputs.map((i) => i.inputId), replyRoute: null } });
+                  pushEvent!({ ts: Date.now(), turnId, level: 'primary', audience: 'answer', durability: 'durable', body: { t: 'text.snapshot', text: `echo: ${text}`, final: true } });
+                  pushEvent!({ ts: Date.now(), turnId, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId, status: 'completed' } });
+                },
+                steer: async () => 'not_steerable',
+                interrupt: async () => {},
+                respond: async () => {},
+                close: async () => closeStream?.(),
+                events: {
+                  [Symbol.asyncIterator]: async function* () {
+                    for (;;) {
+                      if (queue.length > 0) {
+                        yield queue.shift()!;
+                        continue;
+                      }
+                      if (done) return;
+                      await new Promise<void>((r) => (wake = r));
+                    }
+                  },
+                },
+              };
+              return session;
+            },
+            placeOf: (): HarnessPlace => ({ machine: 'box-a', machineId: 'm_a', hostname: 'box-a.example', target, kind: 'claude-code', cwd: '/work/proj' }),
+          }),
+          query: async () => ({ cwd: '/work/proj', target: 'claude', kind: 'claude-code', pane: { state: 'ready', server: 'default' } }),
+        },
+      }),
+    });
+
+    const dir = tmp();
+    const w1 = await daemon({
+      dir,
+      raw: raw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, pendingBox()]),
+    });
+    const c1 = await w1.client();
+    const created = await c1.createSession({ machine: 'box-a', pane: true, input: hi });
+    const key = created.sessionKey;
+    await until(() => w1.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    await w1.stop();
+
+    // Restart with the pane exited (`processLive() === false`, simulating `paneStart: { state: 'pending' }` on reopen).
+    live = false;
+    const w2 = await daemon({
+      dir,
+      raw: raw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, pendingBox()]),
+    });
+    const c2 = await w2.client();
+    await until(() => w2.gw.lanes.has(key));
+    expect(w2.gw.lanes.get(key)?.harnessOpen()).toBe(false);
+    const placedPending = w2.gw.placement(key);
+    expect(placedPending.pane).toBeUndefined();
+    expect(placedPending.running).toBe(false);
+    const listedPending = (await c2.sessions()).find((s) => s.sessionKey === key)!;
+    expect(listedPending.resolvedState).toMatchObject({ phase: 'idle', reason: 'no_active_turn' });
+    // Config changes remain allowed (not frozen) while pending without a live pane process.
+    const cfgRes = await frame(c2, { type: 'session.config.set', opId: 'cfg-pending-1', sessionKey: key, model: 'id:claude-opus-4' });
+    expect(cfgRes).toMatchObject({ ok: true, value: { modelId: 'claude-opus-4' } });
+
+    // Once the next turn launches a tab and emits a live session.bound with pane, processLive() & harnessOpen() recover.
+    live = true;
+    pushEvent!({
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: 'm_a/nat-closed', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE, origin: 'pane' } },
+    });
+    await until(() => w2.gw.lanes.get(key)?.harnessOpen() === true);
+    expect(w2.gw.placement(key)).toMatchObject({ hosting: 'pane', pane: PANE, running: true });
+    closeStream?.();
   });
 });

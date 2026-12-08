@@ -589,6 +589,12 @@ export interface HarnessSessionStarted {
 export interface HarnessSession {
   /** Native session/thread id once known; the host persists it for resume. */
   nativeId(): string | undefined;
+  /**
+   * Whether a live harness process currently backs this session. Returns `false` when the session
+   * is open only as a pending-start / deferred placeholder with no live harness process (for example,
+   * a closed or exited pane-hosted session reopened to wait for its next turn). Absent means `true`.
+   */
+  processLive?(): boolean;
   /** What this open learned about the harness start (feature `session.info`, SI-3). */
   readonly started?: HarnessSessionStarted;
   /** OS PID of the dedicated child process running this session, when applicable. */

@@ -227,8 +227,8 @@ export const peerVia = (client: string, endpoint: PeerEndpoint) => `${endpoint}:
 /** The prefix of the sessions a client opens itself (`<endpoint>:<client>:`). */
 export const ownPrefix = (client: string, endpoint: PeerEndpoint) => `${endpoint}:${client}:`;
 
-/** Not a session anyone outside may read or write: a task run, a log of deliveries. */
-const notASession = (key: string) => key.startsWith('run:') || key.startsWith('host:') || key.startsWith('external:');
+/** Not a session anyone outside may read or write: a task run, a log of deliveries, or an internal executor audit log. */
+const notASession = (key: string) => key.startsWith('run:') || key.startsWith('host:') || key.startsWith('external:') || key.startsWith('executors:');
 
 /** The client may read the session: one of its own, or one its `read` scopes name. */
 export function mayRead(c: PeerClient, endpoint: PeerEndpoint, key: string): boolean {
