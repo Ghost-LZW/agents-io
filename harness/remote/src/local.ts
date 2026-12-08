@@ -107,7 +107,7 @@ export class LocalChild {
    * Start it for `host` listening on `port` (loopback) or full `url` (e.g. `HttpMux` localUrl).
    * False when it is not started (no program, or the owner revoked `local`), with one line saying why.
    */
-  start(host: ExecutorHost, listen: { url: string } | { host: string; port: number }): boolean {
+  start(host: ExecutorHost, listen: { url: string } | { host: string; port: number; tls?: boolean }): boolean {
     const program = this.o.program();
     if (!program) {
       this.log('info', 'executors.local: aio-exec is not installed here, so this machine opens no herdr tabs (install @agents-io/executor next to the daemon)');
@@ -187,9 +187,9 @@ export class LocalChild {
   }
 }
 
-function listenBaseUrl(listen: { url: string } | { host: string; port: number }): string {
+function listenBaseUrl(listen: { url: string } | { host: string; port: number; tls?: boolean }): string {
   if ('url' in listen) return listen.url;
   const host = listen.host === '0.0.0.0' || listen.host === '::' ? '127.0.0.1' : listen.host;
   const formatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  return `http://${formatted}:${listen.port}`;
+  return `${listen.tls ? 'https' : 'http'}://${formatted}:${listen.port}`;
 }

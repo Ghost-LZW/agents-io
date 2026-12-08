@@ -674,8 +674,12 @@ host, turn the listener on and name the machine in a `remote` instance:
 "harnesses": { "claude-box": { "use": "remote", "machine": "box-a", "target": "claude", "remoteCwd": "~/work" } }
 ```
 
-`executors` listens on `0.0.0.0:7443` by default (`listen: { host, port }`); invite links point at
-`http://<hostname>:<port>` unless `publicUrl` names another address (a reverse proxy, TLS).
+`executors` listens on `0.0.0.0:7443` by default (`listen: { host, port }`); add `listen.tls: { cert, key }`
+(PEM leaf first then chain; TLS 1.2 minimum; hot-reloaded on renewal) to serve `https://` / `wss://`
+directly without a reverse proxy. Invite links point at `http://<hostname>:<port>` (or `https://` when
+`listen.tls` is configured) unless `publicUrl` names another address; `aio machines` and `aio executor list`
+show the same `ws://` or `wss://` endpoint. On executors trusting a private CA, set `NODE_EXTRA_CA_CERTS`
+(details and live migration runbook in `docs/DEPLOY.md` §5.6).
 A `remote` instance takes `machine` (the name it was invited as), `target` (a harness of that
 machine's executor config) and `remoteCwd`; `cwd`, `env`, `options` and `profiles` are refused:
 they belong in the executor config on that machine. Then:
@@ -697,7 +701,7 @@ While a machine is away, messages for its sessions wait in this daemon's queue (
 once, unless it is back within seconds, or within 90 s of a daemon restart; after 7 days they are
 rejected), also across a restart or upgrade of the daemon, and run when it is back. Without the
 `executors` section a `remote` instance refuses to open, and nothing waits. Not
-yet: TLS on the listener, the host dialing a machine that listens.
+yet: the host dialing a machine that listens.
 
 **Agents in a new herdr tab** (docs/HOSTS.md §4.21): `aio new --on box-a --pane "Fix the README"`
 (or the chat's `/new --on box-a --pane Fix the README`) runs Claude Code's own terminal UI in a new

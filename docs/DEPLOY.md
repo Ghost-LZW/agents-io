@@ -543,3 +543,71 @@ Configure per-machine policy and optional bundle/HTTPS mirror paths in `aio.conf
 | Codex driven headless (`transport.kind: "unix"`) | **Kept** (detached `app-server` reattached) | **Kept & answerable** | Opt-in in executor config |
 | Codex driven headless (`transport.kind: "stdio"`, default) | **Cut honestly** (`ambiguous: executor_restarted` + durable `notice` + host `turn_cut`) | Withdrawn (`runtime_cancelled`) | Preserves named-model `ownProcess` |
 | Pane-hosted (`herdr`) & observed terminals | **Kept** (`reopenPanes` / `reopenObserved`) | **Kept** (screen cards preserved) | Cursors resume from `ObsRecordCursor` |
+
+### 5.6 Native TLS (`wss://`) and Private Certificate Authorities
+
+A deployment without a TLS-terminating reverse proxy can serve TLS directly on the executor listener and trust a private CA on every executor.
+
+#### Host Listener (`executors.listen.tls`)
+
+Configure PEM file paths in `aio.config.json`:
+
+```json
+{
+  "executors": {
+    "listen": {
+      "host": "0.0.0.0",
+      "port": 7443,
+      "tls": {
+        "cert": "/etc/agents-io/tls/server.pem",
+        "key": "/etc/agents-io/tls/server.key"
+      }
+    },
+    "publicUrl": "https://host.example:7443"
+  }
+}
+```
+
+- **PEM layout and protocol floor**: `cert` must contain the leaf certificate first followed by any intermediate chain; `key` (`0600`) must match the leaf. Minimum TLS version is **TLS 1.2**.
+- **Live certificate renewal**: The host watches the certificate directory (handling atomic renames, symlink swaps, and in-place writes) and polls periodically, calling `setSecureContext` on validated changes without restarting or dropping live links. If a renewed file cannot be read or validated, the host keeps serving the certificate in use and logs one warning per failure state until a valid renewal succeeds.
+- **Single URL source**: When `listen.tls` is configured, `publicUrl` defaults to `https://<hostname>:<port>` (explicit `http://` is rejected). Invite links (`https://.../executor/join/...`), join grants, `aio machines`, and `aio executor list` all derive `wss://.../executor` from that single setting.
+- **Local executor (`executors.local: true`)**: If the host also runs its own local executor over loopback alongside `listen.tls`, include `127.0.0.1` (and `::1` when binding IPv6) in the server certificate SAN and set `NODE_EXTRA_CA_CERTS` on the host service when using a private CA.
+
+#### Executor Private CA Trust (`NODE_EXTRA_CA_CERTS`)
+
+Set Node's standard `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` environment variable on every executor machine:
+
+- **Why `NODE_EXTRA_CA_CERTS`**: Node.js appends the private CA PEM to its built-in/system trust store (never replacing public CAs), covering every outbound TLS dial the executor makes with one mechanism: `aio exec join` (before `config.json` exists), the `wss://` link (including queries, RPCs, and chunked updates), direct `https://` update bundle fetches, `aio exec update`, and child processes spawned by `aio exec keep` or `keeper-reload`.
+- **Service manager / container setup**:
+  - `systemd`: add `Environment=NODE_EXTRA_CA_CERTS=/etc/aio-exec/ca.pem` under `[Service]` in `aio-exec.service`.
+  - `launchd`: add `<key>NODE_EXTRA_CA_CERTS</key><string>/etc/aio-exec/ca.pem</string>` under `EnvironmentVariables`.
+  - Container: mount the CA PEM read-only and set `ENV NODE_EXTRA_CA_CERTS=/etc/aio-exec/ca.pem`.
+  - Interactive join: `NODE_EXTRA_CA_CERTS=/etc/aio-exec/ca.pem aio exec join 'https://...'`.
+- **Fail-closed verification**: If the host certificate cannot be verified (missing/wrong CA, SAN mismatch, or expired cert), `aio exec join` fails immediately with exit `1` and `aio exec run`/`keep` refuses to connect with an actionable message naming `NODE_EXTRA_CA_CERTS`. An executor never falls back to an unverified connection.
+
+#### Switching a Running Deployment (`ws://` to `wss://`)
+
+**Does stored enrolment survive?** **Yes.** Enrolment is keyed by `hostId` and `machineId`: host tables (`module_executors_machines`, `module_executors_tokens`) and executor state (`<stateDir>/hosts/<hostId>/token`, `journal/`) store no URL or scheme. Switching `ws://` to `wss://` on the same host and port keeps the existing enrolment, tokens, and sessions with **no** revoke, re-invite, or re-join.
+
+**Operator steps (in order):**
+
+1. **Stage CA and server certs (zero downtime)**:
+   - Install the server leaf+chain PEM (`cert`) and `0600` private key (`key`) on the host (ensure the SAN covers the hostname/IP in `publicUrl`).
+   - Copy the private CA PEM (`ca.pem`) to every executor machine and add `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` to each executor's service unit / plist / container env. Keep `ws://` in each executor's `config.json` for now (`NODE_EXTRA_CA_CERTS` does not affect plain `ws://`).
+2. **Switch the host**:
+   - Edit `aio.config.json`: add `executors.listen.tls: { cert, key }` and change `executors.publicUrl` from `http://...` to `https://...` (or omit `publicUrl`).
+   - Validate config with `aio host check --config /etc/agents-io/aio.config.json`, then restart the host service (`systemctl restart agents-io` / container restart).
+3. **Switch each executor**:
+   - Edit `config.json` on each executor: change `hosts.<hostId>.url` from `ws://<host>:<port>/executor` to `wss://<host>:<port>/executor` (leaving `hostId` and `<stateDir>/hosts/<hostId>/token` untouched).
+   - Reload the service manager if you edited the unit (`systemctl daemon-reload`) and restart the executor (`systemctl restart aio-exec` / `launchctl kickstart -k ...`).
+4. **Verify**:
+   - Run `aio executor list` and `aio machines` on the host; every executor should report `connected` / `ready` with `wss://<host>:<port>/executor`.
+
+**What is down and for how long:**
+- **Host**: brief restart (~2–5 s for a service manager restart; sub-second during a two-slot handover).
+- **Each executor link**: disconnected from the moment the host switches to `wss://` until that executor's `config.json` is changed to `wss://` and restarted (typically seconds per machine). New messages sent to that machine during the gap queue in the host's away-queue without loss; because a service stop sends `SIGTERM` (`drain { reason: 'shutdown' }`), switch each executor between active headless turns when possible (or let pane-hosted `herdr` tabs continue).
+
+**Step back (rollback to `ws://`):**
+1. On the host: remove `executors.listen.tls`, change `executors.publicUrl` back to `http://...` (if set), and restart the host.
+2. On each executor: change `hosts.<hostId>.url` back from `wss://...` to `ws://...` in `config.json` and restart the executor (`NODE_EXTRA_CA_CERTS` may be left in place harmlessly or removed).
+3. Existing tokens and enrolments reconnect immediately over `ws://`.

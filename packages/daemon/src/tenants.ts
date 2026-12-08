@@ -411,17 +411,19 @@ export class Tenants implements TenantFrames {
     try {
       const execMod = cfg.modules?.find((m) => m.id === 'executors' && m.enabled);
       if (execMod) {
-        const s = execMod.config as { listen?: { host?: string; port?: number }; publicUrl?: string } | undefined;
+        const s = execMod.config as { listen?: { host?: string; port?: number; tls?: { cert: string; key: string } }; publicUrl?: string } | undefined;
         this.executorsMux = new HttpMux({
           surface: 'executors',
           host: s?.listen?.host ?? '0.0.0.0',
           port: s?.listen?.port ?? 7443,
+          ...(s?.listen?.tls ? { tls: s.listen.tls } : {}),
           ...(s?.publicUrl ? { publicUrl: s.publicUrl } : {}),
+          log: (level, msg) => this.print(`[aio] ${level}: executors mux: ${msg}`),
           headersTimeout: EXEC_LIMITS.handshakeMs,
           isKnownTenant,
         });
         const addr = await this.executorsMux.start();
-        this.print(`[aio] shared executors mux listening on ${addr.address}:${addr.port}`);
+        this.print(`[aio] shared executors mux listening on ${addr.address}:${addr.port}${s?.listen?.tls ? ' (TLS)' : ''}`);
       }
       const mb = cfg.channels.find((ch) => ch.type === 'mailbox' && !isImplicitChannel(ch));
       if (mb && mb.enabled !== false && mb.listen !== false) {

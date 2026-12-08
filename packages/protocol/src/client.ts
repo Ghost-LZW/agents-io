@@ -1239,6 +1239,8 @@ export const PlacementMachine = Type.Object(
     versionRelation: Type.Optional(ExecutorVersionRelation),
     /** Executor update policy, live status, active slot, quarantine, and error summary. */
     update: Type.Optional(PlacementMachineUpdate),
+    /** WebSocket endpoint executors dial for this host (`ws://...` or `wss://...`), derived from `publicUrl` or the listener's own setting. */
+    wsUrl: Type.Optional(Type.String()),
   },
   { additionalProperties: true },
 );
