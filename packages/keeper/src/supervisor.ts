@@ -23,6 +23,7 @@ import {
   type DaemonReloadReadyMsg,
   type DaemonServingChannel,
   type DaemonServingMsg,
+  type DaemonStartupMsg,
   type DaemonToKeeperMsg,
   type HostHealthSnapshot,
   type HostSlotsStatus,
@@ -32,6 +33,8 @@ import {
   type SlotEntry,
   type SlotId,
   type SlotState,
+  type StartupProgress,
+  type StartupStage,
 } from '@agents-io/protocol';
 import {
   assertSocketPathFits,
@@ -218,6 +221,29 @@ function channelKey(ch: Pick<DaemonServingChannel, 'id' | 'account' | 'tenant'>)
 
 function isDaemonMsg(raw: unknown): raw is DaemonToKeeperMsg {
   return typeof raw === 'object' && raw !== null && typeof (raw as { t?: unknown }).t === 'string';
+}
+
+function formatStartupBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function formatStartupProgressMessage(p: StartupProgress): string {
+  const details: string[] = [];
+  if (p.bytesDone !== undefined && p.bytesTotal !== undefined) {
+    details.push(`${formatStartupBytes(p.bytesDone)} / ${formatStartupBytes(p.bytesTotal)}`);
+  } else if (p.bytesDone !== undefined) {
+    details.push(formatStartupBytes(p.bytesDone));
+  }
+  if (p.records !== undefined) {
+    details.push(`${p.records} records`);
+  }
+  if (p.segmentsDone !== undefined && p.segmentsTotal !== undefined) {
+    details.push(`${p.segmentsDone}/${p.segmentsTotal} segments`);
+  }
+  if (p.message) details.push(p.message);
+  return details.length > 0 ? `${p.stage} (${details.join(', ')})` : p.stage;
 }
 
 /** Force-kill a detached child's process group (`-pid`) even after the leader has exited. */
@@ -506,6 +532,19 @@ class ManagedChild {
     predicate: (msg: DaemonToKeeperMsg) => msg is T,
     timeoutMs: number,
   ): Promise<T> {
+    return this.waitForMessageWithProgress({
+      predicate,
+      inactivityMs: timeoutMs,
+      timeoutMessage: `timed out after ${timeoutMs}ms waiting for daemon response`,
+    });
+  }
+
+  waitForMessageWithProgress<T extends DaemonToKeeperMsg>(opts: {
+    predicate: (msg: DaemonToKeeperMsg) => msg is T;
+    inactivityMs: number;
+    timeoutMessage?: string;
+    onMessage?: (msg: DaemonToKeeperMsg, resetTimer: () => void) => void;
+  }): Promise<T> {
     if (this.exited) {
       const reason = this.fatal
         ? `${this.fatal.stage}: ${this.fatal.message}`
@@ -515,8 +554,12 @@ class ManagedChild {
 
     return new Promise<T>((resolveMsg, rejectMsg) => {
       let settled = false;
+      let timer: NodeJS.Timeout | undefined;
       const cleanup = () => {
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         this.waiters.delete(onMsg);
       };
       const finishOk = (msg: T) => {
@@ -531,21 +574,29 @@ class ManagedChild {
         cleanup();
         rejectMsg(err);
       };
+      const resetTimer = () => {
+        if (settled) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          finishErr(
+            new Error(opts.timeoutMessage ?? `timed out after ${opts.inactivityMs}ms waiting for daemon response`),
+          );
+        }, opts.inactivityMs);
+      };
 
       const onMsg = (msg: DaemonToKeeperMsg) => {
         if (msg.t === 'fatal') {
           finishErr(new Error(`daemon fatal (${msg.stage}): ${msg.message}`));
           return;
         }
-        if (predicate(msg)) {
+        if (opts.predicate(msg)) {
           finishOk(msg);
+          return;
         }
+        opts.onMessage?.(msg, resetTimer);
       };
 
-      const timer = setTimeout(() => {
-        finishErr(new Error(`timed out after ${timeoutMs}ms waiting for daemon response`));
-      }, timeoutMs);
-
+      resetTimer();
       this.waiters.add(onMsg);
       void this.exitPromise.then((info) => {
         const detail = this.fatal
@@ -599,11 +650,14 @@ export class KeeperSupervisor {
   private readonly slotFpCache = new Map<string, string | undefined>();
   private readonly server: KeeperControlServer;
 
-  private state: SlotState = 'degraded';
+  private state: SlotState = 'starting';
   private keeperState: KeeperState;
   private activeSlot: SlotId | null = null;
   private activeMeta: SlotMetadata | null = null;
   private activeChild: ManagedChild | null = null;
+  private bootingSlot: SlotId | null = null;
+  private bootingChild: ManagedChild | null = null;
+  private startup: StartupProgress | null = null;
   private prewarmChild: ManagedChild | null = null;
   private activeDataDir: string | undefined;
 
@@ -783,6 +837,13 @@ export class KeeperSupervisor {
       this.prewarmChild = null;
     }
 
+    if (this.bootingChild && !this.bootingChild.exited && this.bootingChild !== this.activeChild) {
+      this.expectedExitGens.add(this.bootingChild.gen);
+      this.bootingChild.killGroup('SIGKILL');
+      await this.bootingChild.exitPromise;
+      this.clearBootingState();
+    }
+
     if (this.activeChild && !this.activeChild.exited) {
       await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
       this.activeChild = null;
@@ -815,6 +876,13 @@ export class KeeperSupervisor {
       if (servedAt !== undefined) entry.lastServedAt = servedAt;
       if (this.activeSlot === slot && this.activeChild && !this.activeChild.exited && this.activeChild.pid > 0) {
         entry.pid = this.activeChild.pid;
+      } else if (
+        this.bootingSlot === slot &&
+        this.bootingChild &&
+        !this.bootingChild.exited &&
+        this.bootingChild.pid > 0
+      ) {
+        entry.pid = this.bootingChild.pid;
       }
       if (meta.source) entry.source = meta.source;
       if (meta.sha256) entry.sha256 = meta.sha256;
@@ -878,6 +946,7 @@ export class KeeperSupervisor {
 
     if (probationView) status.probation = probationView;
     if (healthView) status.health = healthView;
+    if (this.startup) status.startup = { ...this.startup };
     if (this.keeperState.lastHandover) status.lastHandover = this.keeperState.lastHandover;
     if (this.degradedReason) status.degradedReason = this.degradedReason;
     if (this.backupPath) status.backupPath = this.backupPath;
@@ -1011,8 +1080,110 @@ export class KeeperSupervisor {
     writeKeeperState(this.slotsDir, this.keeperState);
   }
 
+  private clearBootingState(): void {
+    this.bootingChild = null;
+    this.bootingSlot = null;
+    this.startup = null;
+  }
+
+  private makeStartingProgressEmitter(
+    ctx: KeeperCommandContext,
+    prefix: string,
+  ): (p: StartupProgress) => void {
+    let lastEmitAt = 0;
+    let lastStage: StartupStage | null = null;
+    return (p: StartupProgress) => {
+      const now = Date.now();
+      if (p.stage === lastStage && now - lastEmitAt < 500) return;
+      lastStage = p.stage;
+      lastEmitAt = now;
+      ctx.emit({
+        event: 'starting',
+        state: this.state,
+        message: `${prefix}: ${formatStartupProgressMessage(p)}`,
+      });
+    };
+  }
+
+  private async waitForServingWithProgress(
+    child: ManagedChild,
+    slot: SlotId,
+    opts?: { onProgress?: (p: StartupProgress) => void },
+  ): Promise<DaemonServingMsg> {
+    const startAt = Date.now();
+    this.bootingSlot = slot;
+    this.bootingChild = child;
+    this.startup = {
+      stage: 'starting',
+      startedAt: startAt,
+      updatedAt: startAt,
+    };
+    this.syncStatusToDaemon();
+
+    let sawStarting = false;
+    let prevStage: StartupStage | null = null;
+    let maxBytesDone = -1;
+    let maxRecords = -1;
+    let maxSegmentsDone = -1;
+    let lastStatusNotifyAt = 0;
+
+    try {
+      return await child.waitForMessageWithProgress({
+        predicate: (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === child.gen,
+        inactivityMs: this.config.readyTimeoutMs,
+        timeoutMessage: `timed out after ${this.config.readyTimeoutMs}ms waiting for daemon startup progress`,
+        onMessage: (msg, resetTimer) => {
+          if (msg.t !== 'starting' || msg.gen !== child.gen) return;
+          const m = msg as DaemonStartupMsg;
+          const bytesDone = m.bytesDone ?? -1;
+          const records = m.records ?? -1;
+          const segmentsDone = m.segmentsDone ?? -1;
+          const stageChanged = !sawStarting || m.stage !== prevStage;
+          if (stageChanged) {
+            maxBytesDone = -1;
+            maxRecords = -1;
+            maxSegmentsDone = -1;
+          }
+          const counterAdvanced =
+            bytesDone > maxBytesDone || records > maxRecords || segmentsDone > maxSegmentsDone;
+          if (!stageChanged && !counterAdvanced) return;
+
+          sawStarting = true;
+          prevStage = m.stage;
+          if (bytesDone > maxBytesDone) maxBytesDone = bytesDone;
+          if (records > maxRecords) maxRecords = records;
+          if (segmentsDone > maxSegmentsDone) maxSegmentsDone = segmentsDone;
+
+          resetTimer();
+          const nowMsg = Date.now();
+          this.startup = {
+            stage: m.stage,
+            startedAt: startAt,
+            updatedAt: nowMsg,
+            ...(m.bytesDone !== undefined ? { bytesDone: m.bytesDone } : {}),
+            ...(m.bytesTotal !== undefined ? { bytesTotal: m.bytesTotal } : {}),
+            ...(m.records !== undefined ? { records: m.records } : {}),
+            ...(m.segmentsDone !== undefined ? { segmentsDone: m.segmentsDone } : {}),
+            ...(m.segmentsTotal !== undefined ? { segmentsTotal: m.segmentsTotal } : {}),
+            ...(m.message !== undefined ? { message: m.message } : {}),
+          };
+          if (stageChanged || nowMsg - lastStatusNotifyAt >= 200) {
+            lastStatusNotifyAt = nowMsg;
+            this.syncStatusToDaemon();
+          }
+          opts?.onProgress?.({ ...this.startup });
+        },
+      });
+    } finally {
+      if (this.bootingChild === child) {
+        this.startup = null;
+      }
+    }
+  }
+
   private enterDegraded(reason: string, backupPath?: string): void {
     this.stopSteadyHealthLoop();
+    this.clearBootingState();
     this.steadyUnhealthySince = null;
     this.steadyUnresponsiveSince = null;
     this.lastHealth = null;
@@ -1242,6 +1413,7 @@ export class KeeperSupervisor {
   private async bootDirectSlot(
     slot: SlotId,
     meta: SlotMetadata,
+    onProgress?: (p: StartupProgress) => void,
   ): Promise<{ child: ManagedChild; serving: DaemonServingMsg; health: DaemonHealthyMsg }> {
     const child = this.spawnSlotChild(slot, meta, false);
     // Persist child PID immediately so a keeper SIGKILL during startup can reap this child.
@@ -1252,17 +1424,16 @@ export class KeeperSupervisor {
       }
       this.persistKeeperState();
     }
-    const startAt = Date.now();
     try {
-      const serving = await child.waitForMessage(
-        (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === child.gen,
-        this.config.readyTimeoutMs,
-      );
+      const serving = await this.waitForServingWithProgress(child, slot, onProgress ? { onProgress } : undefined);
       if (serving.channels.some((c) => c.state === 'failed')) {
         throw new Error('one or more channels entered failed state at startup');
       }
-      const remaining = Math.max(500, this.config.readyTimeoutMs - (Date.now() - startAt));
-      const health = await this.probeHealth(child, remaining);
+      const initialHealthTimeoutMs = Math.max(
+        this.config.healthTimeoutMs,
+        Math.min(this.config.readyTimeoutMs, 10_000),
+      );
+      const health = await this.probeHealth(child, initialHealthTimeoutMs);
       const check = this.isProbeHealthy(health);
       if (!check.ok) {
         throw new Error(`initial health probe failed: ${check.reason}`);
@@ -1278,6 +1449,10 @@ export class KeeperSupervisor {
         this.persistKeeperState();
       }
       throw err;
+    } finally {
+      if (this.bootingChild === child) {
+        this.clearBootingState();
+      }
     }
   }
 
@@ -1295,9 +1470,14 @@ export class KeeperSupervisor {
       }
       try {
         const { child, serving, health } = await this.bootDirectSlot(slot, meta);
+        if (this.stopping) {
+          await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+          return false;
+        }
         this.installSteadyChild(slot, meta, child, serving, health);
         return true;
       } catch (err) {
+        if (this.stopping) return false;
         lastError = (err as Error).message;
       }
     }
@@ -1312,6 +1492,11 @@ export class KeeperSupervisor {
   private async bootResumedProbation(slot: SlotId, meta: SlotMetadata, pending: KeeperPending): Promise<void> {
     try {
       const { child, serving, health } = await this.bootDirectSlot(slot, meta);
+      if (this.stopping) {
+        await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+        return;
+      }
+      this.clearBootingState();
       this.activeSlot = slot;
       this.activeMeta = meta;
       this.activeChild = child;
@@ -1346,6 +1531,7 @@ export class KeeperSupervisor {
         hadConnectedChannels: false,
       });
     } catch (err) {
+      if (this.stopping) return;
       recordFailedVersion(this.keeperState, {
         version: meta.version,
         at: Date.now(),
@@ -1366,6 +1552,7 @@ export class KeeperSupervisor {
     serving: DaemonServingMsg,
     health?: DaemonHealthyMsg,
   ): void {
+    this.clearBootingState();
     this.activeSlot = slot;
     this.activeMeta = meta;
     this.activeChild = child;
@@ -1479,6 +1666,7 @@ export class KeeperSupervisor {
     this.recordLastHealth(msg, res.ok, at);
     this.steadyUnresponsiveSince = null;
     if (res.ok) {
+      this.clearBootingState();
       this.steadyUnhealthySince = null;
       this.recordConnectedChannelsFromHealth(msg);
       if (Date.now() - child.startedAt >= this.config.rescueQuickCrashWindowMs) {
@@ -1541,6 +1729,7 @@ export class KeeperSupervisor {
       return;
     }
     this.stopSteadyHealthLoop();
+    this.clearBootingState();
 
     const candidate = this.findRescueCandidate();
     if (!candidate) {
@@ -1556,6 +1745,7 @@ export class KeeperSupervisor {
     const fromVersion = this.activeMeta.version;
     this.spentRescues.add(`${fromVersion}>${candidate.meta.version}`);
     this.consecutiveQuickCrashes = 0;
+    this.clearBootingState();
     this.steadyUnhealthySince = null;
     this.setState('rescuing');
 
@@ -1585,6 +1775,10 @@ export class KeeperSupervisor {
       }
       try {
         const { child, serving, health } = await this.bootDirectSlot(candidate.slot, candidate.meta);
+        if (this.stopping) {
+          await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+          return;
+        }
         this.activeSlot = candidate.slot;
         this.activeMeta = candidate.meta;
         this.activeChild = child;
@@ -1622,6 +1816,7 @@ export class KeeperSupervisor {
         });
         return;
       } catch (err) {
+        if (this.stopping) return;
         lastErr = (err as Error).message;
       }
     }
@@ -1707,6 +1902,7 @@ export class KeeperSupervisor {
       resolveDone,
     };
 
+    this.clearBootingState();
     this.steadyUnhealthySince = null;
     this.steadyUnresponsiveSince = null;
     this.probation = prob;
@@ -1924,6 +2120,7 @@ export class KeeperSupervisor {
     this.backupPath = undefined;
     this.degradedReason = undefined;
     this.consecutiveQuickCrashes = 0;
+    this.clearBootingState();
     this.steadyUnhealthySince = null;
     this.setState('steady');
     this.watchSteadyChildExit(child);
@@ -2001,6 +2198,8 @@ export class KeeperSupervisor {
     reason: string;
   }): Promise<'stepped_back' | 'degraded'> {
     this.stopSteadyHealthLoop();
+    this.clearBootingState();
+    this.clearBootingState();
     this.steadyUnhealthySince = null;
     this.steadyUnresponsiveSince = null;
     this.setState('stepping_back');
@@ -2070,6 +2269,10 @@ export class KeeperSupervisor {
       }
       try {
         const { child, serving, health } = await this.bootDirectSlot(params.targetSlot, targetMeta);
+        if (this.stopping) {
+          await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+          return 'degraded';
+        }
         this.keeperState.lastHandover = {
           at: Date.now(),
           from: params.failingVersion,
@@ -2081,6 +2284,7 @@ export class KeeperSupervisor {
         this.installSteadyChild(params.targetSlot, targetMeta, child, serving, health);
         return 'stepped_back';
       } catch (err) {
+        if (this.stopping) return 'degraded';
         lastErr = (err as Error).message;
       }
     }
@@ -2452,21 +2656,41 @@ export class KeeperSupervisor {
           if (!spareChild.send({ t: 'activate', gen: spareChild.gen })) {
             throw new Error('prewarmed daemon IPC disconnected before activate');
           }
-          const activateStart = Date.now();
-          serving = await spareChild.waitForMessage(
-            (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === spareChild.gen,
-            this.config.readyTimeoutMs,
-          );
+          serving = await this.waitForServingWithProgress(spareChild, targetSlot, {
+            onProgress: this.makeStartingProgressEmitter(ctx, `activating slot ${targetSlot}`),
+          });
           if (serving.channels.some((c) => c.state === 'failed')) {
             throw new Error('one or more channels entered failed state on activate');
           }
-          const remainingReady = Math.max(500, this.config.readyTimeoutMs - (Date.now() - activateStart));
-          initialHealth = await this.probeHealth(spareChild, remainingReady);
+          const initialHealthTimeoutMs = Math.max(
+            this.config.healthTimeoutMs,
+            Math.min(this.config.readyTimeoutMs, 10_000),
+          );
+          initialHealth = await this.probeHealth(spareChild, initialHealthTimeoutMs);
           const healthCheck = this.isProbeHealthy(initialHealth);
           if (!healthCheck.ok) {
             throw new Error(`initial health probe failed: ${healthCheck.reason}`);
           }
+          if (this.stopping) {
+            await this.drainAndAwaitExit(spareChild, 'shutdown', this.config.rollbackDrainTimeoutMs);
+            return {
+              ok: false,
+              code: 'stopping',
+              error: 'keeper stopping',
+              exitCode: 1,
+              status: this.getStatus(),
+            };
+          }
         } catch (err) {
+          if (this.stopping) {
+            return {
+              ok: false,
+              code: 'stopping',
+              error: 'keeper stopping',
+              exitCode: 1,
+              status: this.getStatus(),
+            };
+          }
           const reason = `activate failed: ${(err as Error).message}`;
           const outcome = await this.performStepBack({
             failingChild: spareChild,
@@ -2485,6 +2709,10 @@ export class KeeperSupervisor {
             exitCode: 1,
             status: this.getStatus(),
           };
+        } finally {
+          if (this.bootingChild === spareChild) {
+            this.clearBootingState();
+          }
         }
 
         // 8. Record handover telemetry and enter `probation`.
@@ -2676,7 +2904,21 @@ export class KeeperSupervisor {
       this.activeChild = null;
 
       try {
-        const { child, serving, health } = await this.bootDirectSlot(targetSlot, targetMeta);
+        const { child, serving, health } = await this.bootDirectSlot(
+          targetSlot,
+          targetMeta,
+          this.makeStartingProgressEmitter(ctx, `starting rollback slot ${targetSlot}`),
+        );
+        if (this.stopping) {
+          await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+          return {
+            ok: false,
+            code: 'stopping',
+            error: 'keeper stopping',
+            exitCode: 1,
+            status: this.getStatus(),
+          };
+        }
         const now = Date.now();
         const handoverMs = Math.max(0, now - handoverStartedAt);
         const consumerGapMs =
@@ -2727,6 +2969,15 @@ export class KeeperSupervisor {
         }
         return { ok: true, exitCode: 0, status: this.getStatus() };
       } catch (err) {
+        if (this.stopping) {
+          return {
+            ok: false,
+            code: 'stopping',
+            error: 'keeper stopping',
+            exitCode: 1,
+            status: this.getStatus(),
+          };
+        }
         const outcome = await this.performStepBack({
           failingChild: null,
           failingSlot: targetSlot,
@@ -3076,7 +3327,21 @@ export class KeeperSupervisor {
     // 4. Boot restored slot.
     ctx.emit({ event: 'starting', state: this.state, message: `starting restored slot ${req.toSlot} (${targetMeta.version})` });
     try {
-      const { child, serving, health } = await this.bootDirectSlot(req.toSlot, targetMeta);
+      const { child, serving, health } = await this.bootDirectSlot(
+        req.toSlot,
+        targetMeta,
+        this.makeStartingProgressEmitter(ctx, `starting restored slot ${req.toSlot}`),
+      );
+      if (this.stopping) {
+        await this.drainAndAwaitExit(child, 'shutdown', this.config.rollbackDrainTimeoutMs);
+        return {
+          ok: false,
+          code: 'stopping',
+          error: 'keeper stopping',
+          exitCode: 1,
+          status: this.getStatus(),
+        };
+      }
       this.backupPath = undefined;
       this.degradedReason = undefined;
       this.installSteadyChild(req.toSlot, targetMeta, child, serving, health);
@@ -3087,6 +3352,15 @@ export class KeeperSupervisor {
         data: { restoredFiles: restored },
       };
     } catch (err) {
+      if (this.stopping) {
+        return {
+          ok: false,
+          code: 'stopping',
+          error: 'keeper stopping',
+          exitCode: 1,
+          status: this.getStatus(),
+        };
+      }
       this.enterDegraded(
         `restored slot ${req.toSlot} (${targetMeta.version}) failed to start: ${(err as Error).message}`,
         backupDir,

@@ -18,6 +18,7 @@ import {
   ExecQuery,
   ExecRack,
   ExecResume,
+  ExecStarting,
   ExecUpdateApply,
   ExecUpdateChunk,
   ExecUpdateOffer,
@@ -33,6 +34,8 @@ import {
   type ExecSessionToken,
   type ExecUpdateChunkGet,
   type ExecUpdateReport,
+  type StartupProgress,
+  type StartupStage,
 } from '@agents-io/protocol';
 import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
 
@@ -57,8 +60,15 @@ import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
  * socket (docs/design/executor-packaging §3 #4): then nothing, the link's own pings still find a
  * dead connection.
  */
-export function keepAlive(res: { socket?: { setKeepAlive(enable: boolean, delayMs: number): unknown } | null }): void {
-  res.socket?.setKeepAlive(true, 15_000);
+type RawSocket = {
+  setKeepAlive?(enable: boolean, delayMs: number): unknown;
+  prependListener?(event: 'data', fn: (chunk: Buffer) => void): unknown;
+  on?(event: 'data', fn: (chunk: Buffer) => void): unknown;
+  removeListener?(event: 'data', fn: (chunk: Buffer) => void): unknown;
+};
+
+export function keepAlive(res: { socket?: RawSocket | null }): void {
+  res.socket?.setKeepAlive?.(true, 15_000);
 }
 
 /** 3-step fast reconnect schedule (ms, ±20% jitter) on WS `1012` / `host_handover` before standard backoff (TS-4). */
@@ -68,7 +78,10 @@ export interface DialerOptions {
   url: string;
   /** The machine token, or how to read it (at every dial). */
   token: string | (() => string);
-  runtime: HostRuntime;
+  /** Host runtime, attached immediately or later via `attachRuntime()` after replay. */
+  runtime?: HostRuntime;
+  /** Expected `hostId` verified on `welcome` when dialing before `runtime` is attached. */
+  expectedHostId?: string;
   log: ExecLog;
   /** Called when the host revokes this machine (HTTP 403 or close 4403). */
   onRevoked?: () => void;
@@ -90,13 +103,23 @@ interface PendingRpc {
   settle: (ans: ExecRpcAnswer) => void;
 }
 
-type State = 'offline' | 'auth' | 'sync' | 'live' | 'stopped';
+type State = 'offline' | 'auth' | 'starting' | 'sync' | 'live' | 'stopped';
 
 export type ExecRpcAuth = { token: ExecSessionToken } | { as: ExecRpcAs };
 
 export class Dialer {
   private state: State = 'offline';
   private ws: WebSocket | undefined;
+  private runtime: HostRuntime | undefined;
+  private pendingWelcome: {
+    ws: WebSocket;
+    port: LinkPort;
+    welcome: ExecWelcome;
+    enqueue: (fn: () => Promise<void>) => void;
+  } | undefined;
+  private latestStartup: StartupProgress | undefined;
+  private lastStartupSentAt = 0;
+  private lastStartupSentStage: StartupStage | undefined;
   private retry: NodeJS.Timeout | undefined;
   private failures = 0;
   private handoverRetryStep: number | undefined;
@@ -106,7 +129,7 @@ export class Dialer {
   /** What was last said about the connection: connected, or the last reason it failed. */
   private said: string | undefined;
   private readonly inFlight = new Map<string, PendingRpc>();
-  private readonly pendingChunks = new Map<string, { timer: NodeJS.Timeout; settle: (chunk: ExecUpdateChunk) => void }>();
+  private readonly pendingChunks = new Map<string, { resetTimer: () => void; settle: (chunk: ExecUpdateChunk) => void }>();
   private readonly pendingBlobChunks = new Map<string, { ref: string; timer: NodeJS.Timeout; settle: (chunk: ExecBlobChunk) => void }>();
   private welcomeRelease: ExecReleaseOffer | undefined;
   hostId: string | undefined;
@@ -114,6 +137,7 @@ export class Dialer {
   private readonly t: Required<Omit<NonNullable<DialerOptions['timers']>, 'handoverScheduleMs'>> & { handoverScheduleMs: readonly number[] };
 
   constructor(private readonly o: DialerOptions) {
+    this.runtime = o.runtime;
     this.t = {
       backoffMinMs: 500,
       backoffMaxMs: 60_000,
@@ -134,6 +158,55 @@ export class Dialer {
   start(): void {
     if (this.state === 'stopped') return;
     this.dial();
+  }
+
+  /** Report startup/replay progress over the pre-sync link while waiting for `attachRuntime()`. */
+  reportStartup(progress: StartupProgress): void {
+    if (this.runtime || this.state === 'stopped') return;
+    this.latestStartup = progress;
+    const ws = this.ws;
+    if (this.state !== 'starting' || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const isFinal =
+      progress.bytesTotal !== undefined &&
+      progress.bytesDone !== undefined &&
+      progress.bytesDone >= progress.bytesTotal;
+    if (!isFinal && this.lastStartupSentStage === progress.stage && now - this.lastStartupSentAt < 250) return;
+    this.sendStartupFrame(ws, progress);
+  }
+
+  /** Attach the `HostRuntime` once replay completes, transitioning any authenticated link to `sync`. */
+  attachRuntime(runtime: HostRuntime): void {
+    this.runtime = runtime;
+    this.latestStartup = undefined;
+    const pending = this.pendingWelcome;
+    this.pendingWelcome = undefined;
+    if (!pending || this.ws !== pending.ws || this.state !== 'starting') return;
+    pending.enqueue(async () => {
+      if (this.ws !== pending.ws || this.state !== 'starting') return;
+      if ((await runtime.welcome(pending.port, pending.welcome)) && this.ws === pending.ws && this.state === 'starting') {
+        this.state = 'sync';
+      }
+    });
+  }
+
+  private sendStartupFrame(ws: WebSocket, progress: StartupProgress): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    this.lastStartupSentAt = Date.now();
+    this.lastStartupSentStage = progress.stage;
+    const frame: ExecStarting = {
+      t: 'starting',
+      stage: progress.stage,
+      startedAt: progress.startedAt,
+      updatedAt: progress.updatedAt,
+      ...(progress.bytesDone !== undefined ? { bytesDone: progress.bytesDone } : {}),
+      ...(progress.bytesTotal !== undefined ? { bytesTotal: progress.bytesTotal } : {}),
+      ...(progress.records !== undefined ? { records: progress.records } : {}),
+      ...(progress.segmentsDone !== undefined ? { segmentsDone: progress.segmentsDone } : {}),
+      ...(progress.segmentsTotal !== undefined ? { segmentsTotal: progress.segmentsTotal } : {}),
+      ...(progress.message !== undefined ? { message: progress.message } : {}),
+    };
+    ws.send(JSON.stringify(frame));
   }
 
   /** Close the link (with `bye`) and stop dialing. */
@@ -158,7 +231,7 @@ export class Dialer {
   }
 
   /** Pull one bounded bundle chunk from the host (at most 1 chunk in flight per link). */
-  sendUpdateChunkGet(req: ExecUpdateChunkGet, timeoutMs = EXEC_UPDATE_LIMITS.chunkTimeoutMs): Promise<ExecUpdateChunk> {
+  sendUpdateChunkGet(req: ExecUpdateChunkGet, timeoutMs: number = EXEC_UPDATE_LIMITS.chunkTimeoutMs): Promise<ExecUpdateChunk> {
     const ws = this.ws;
     if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.resolve({
@@ -169,22 +242,38 @@ export class Dialer {
       });
     }
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        const pending = this.pendingChunks.get(req.id);
-        if (!pending) return;
-        this.pendingChunks.delete(req.id);
-        resolve({
-          t: 'update.chunk',
-          id: req.id,
-          ok: false,
-          error: { code: 'timeout', message: `chunk ${req.id} timed out after ${timeoutMs} ms` },
-        });
-      }, timeoutMs);
-      timer.unref?.();
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const resetTimer = () => {
+        if (settled) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          const pending = this.pendingChunks.get(req.id);
+          if (!pending || settled) return;
+          settled = true;
+          this.pendingChunks.delete(req.id);
+          resolve({
+            t: 'update.chunk',
+            id: req.id,
+            ok: false,
+            error: {
+              code: 'update_transfer_stalled',
+              message: `update_transfer_stalled: no bytes received for ${timeoutMs} ms`,
+            },
+          });
+          if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            ws.terminate();
+          }
+        }, timeoutMs);
+        timer.unref?.();
+      };
+      resetTimer();
       this.pendingChunks.set(req.id, {
-        timer,
+        resetTimer,
         settle: (chunk) => {
-          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
           this.pendingChunks.delete(req.id);
           resolve(chunk);
         },
@@ -408,17 +497,53 @@ export class Dialer {
     let netError: string | undefined;
     let tlsError: string | undefined;
     let wentLive = false;
-    // Frames are handled one after another (`welcome` waits for `hello`, `resume` before any command).
-    let inbox: Promise<void> = Promise.resolve();
+      // Frames are handled one after another (`welcome` waits for `hello`, `resume` before any command).
+      let inbox: Promise<void> = Promise.resolve();
+      const enqueueInbox = (fn: () => Promise<void>) => {
+        inbox = inbox
+          .then(() => (this.ws === ws ? fn() : undefined))
+          .catch((err: unknown) => {
+            this.o.log('error', `link: ${err instanceof Error ? err.message : String(err)}`);
+            ws.close(EXEC_CLOSE.protocol, 'executor error');
+          });
+      };
     let silence: NodeJS.Timeout | undefined;
     let ping: NodeJS.Timeout | undefined;
     let appPing: NodeJS.Timeout | undefined;
+    let attachedSocket: RawSocket | undefined;
+    let upgradeSocket: RawSocket | null | undefined;
+    let pendingChunkBytes = 0;
+    let tcpBytesThisChunk = 0;
     const heard = () => {
       clearTimeout(silence);
       silence = setTimeout(() => {
         this.o.log('warn', `no word from the host for ${this.t.silenceMs} ms; reconnecting`);
         ws.terminate();
       }, this.t.silenceMs);
+    };
+    const beforeWsData = (chunk: Buffer) => {
+      tcpBytesThisChunk = this.pendingChunks.size > 0 ? chunk.byteLength : 0;
+    };
+    const afterWsData = () => {
+      if (this.pendingChunks.size > 0 && tcpBytesThisChunk > 0) {
+        pendingChunkBytes += tcpBytesThisChunk;
+        if (pendingChunkBytes >= 64) {
+          pendingChunkBytes = 0;
+          heard();
+          for (const pending of this.pendingChunks.values()) {
+            pending.resetTimer();
+          }
+        }
+      } else if (this.pendingChunks.size === 0) {
+        pendingChunkBytes = 0;
+      }
+      tcpBytesThisChunk = 0;
+    };
+    const attachSocket = (sock: RawSocket | null | undefined) => {
+      if (!sock || attachedSocket === sock) return;
+      attachedSocket = sock;
+      sock.prependListener?.('data', beforeWsData);
+      sock.on?.('data', afterWsData);
     };
     const port: LinkPort = {
       send: (f: ExecExecutorFrame) => {
@@ -427,23 +552,44 @@ export class Dialer {
       close: (code, reason) => ws.close(code, reason),
     };
 
-    ws.on('upgrade', keepAlive);
+    ws.on('upgrade', (res) => {
+      keepAlive(res as { socket?: RawSocket | null });
+      upgradeSocket = (res as { socket?: RawSocket | null }).socket;
+    });
     ws.on('unexpected-response', (_req, res) => {
       refused = res.statusCode;
       res.resume();
       ws.terminate();
     });
     ws.on('open', () => {
+      attachSocket(upgradeSocket ?? (ws as unknown as { _socket?: RawSocket })._socket);
       this.connectedAt = Date.now();
       heard();
       ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), this.t.pingMs);
       appPing = setInterval(() => port.send({ t: 'ping', ts: Date.now() }), this.t.appPingMs);
     });
-    ws.on('ping', heard);
-    ws.on('pong', heard);
+    ws.on('ping', (data?: Buffer) => {
+      heard();
+      const len = data?.length ?? 0;
+      const wireBytes = 2 + (len >= 126 ? 2 : 0) + len;
+      tcpBytesThisChunk = Math.max(0, tcpBytesThisChunk - wireBytes);
+      pendingChunkBytes = Math.max(0, pendingChunkBytes - wireBytes);
+    });
+    ws.on('pong', (data?: Buffer) => {
+      heard();
+      const len = data?.length ?? 0;
+      const wireBytes = 2 + (len >= 126 ? 2 : 0) + len;
+      tcpBytesThisChunk = Math.max(0, tcpBytesThisChunk - wireBytes);
+      pendingChunkBytes = Math.max(0, pendingChunkBytes - wireBytes);
+    });
     ws.on('message', (data, isBinary) => {
       heard();
       if (isBinary) return;
+      const rawLen = Buffer.isBuffer(data)
+        ? data.byteLength
+        : Array.isArray(data)
+          ? data.reduce((sum, b) => sum + b.byteLength, 0)
+          : Buffer.byteLength(String(data));
       let f: unknown;
       try {
         f = JSON.parse(data.toString());
@@ -451,6 +597,11 @@ export class Dialer {
         return void ws.close(EXEC_CLOSE.protocol, 'not JSON');
       }
       const frameType = typeof f === 'object' && f !== null ? (f as { t?: unknown }).t : undefined;
+      if (frameType !== 'update.chunk') {
+        const wireBytes = rawLen + (rawLen < 126 ? 2 : rawLen < 65536 ? 4 : 10);
+        tcpBytesThisChunk = Math.max(0, tcpBytesThisChunk - wireBytes);
+        pendingChunkBytes = 0;
+      }
       if (frameType === 'blob.chunk') {
         this.onBlobChunkFrame(ws, f);
         return;
@@ -460,12 +611,7 @@ export class Dialer {
         this.onUpdateFrame(ws, f);
         return;
       }
-      inbox = inbox
-        .then(() => (this.ws === ws ? this.onFrame(ws, port, f) : undefined))
-        .catch((err: unknown) => {
-          this.o.log('error', `link: ${err instanceof Error ? err.message : String(err)}`);
-          ws.close(EXEC_CLOSE.protocol, 'executor error');
-        });
+      enqueueInbox(() => this.onFrame(ws, port, f, enqueueInbox));
     });
     ws.on('error', (err) => {
       const tlsErr = describeTlsError(err, this.o.url);
@@ -478,10 +624,16 @@ export class Dialer {
       clearTimeout(silence);
       clearInterval(ping);
       clearInterval(appPing);
+      attachedSocket?.removeListener?.('data', beforeWsData);
+      attachedSocket?.removeListener?.('data', afterWsData);
+      attachedSocket = undefined;
+      pendingChunkBytes = 0;
+      tcpBytesThisChunk = 0;
       this.failInFlight('link_dropped', 'host link closed mid-call', true);
       this.failPendingChunks('host link closed mid-transfer');
       this.failPendingBlobChunks('host link closed mid-transfer');
-      this.o.runtime.detach(port);
+      if (this.pendingWelcome?.ws === ws) this.pendingWelcome = undefined;
+      this.runtime?.detach(port);
       if (this.ws === ws) this.ws = undefined;
       wentLive = wentLive || this.state === 'live';
       if (this.state === 'stopped') return;
@@ -530,22 +682,59 @@ export class Dialer {
     this.retry = setTimeout(() => this.dial(), ms);
   }
 
-  private async onFrame(ws: WebSocket, port: LinkPort, f: unknown): Promise<void> {
+  private async onFrame(
+    ws: WebSocket,
+    port: LinkPort,
+    f: unknown,
+    enqueueInbox?: (fn: () => Promise<void>) => void,
+  ): Promise<void> {
     const t = typeof f === 'object' && f !== null ? (f as { t?: unknown }).t : undefined;
-    const rt = this.o.runtime;
     if (this.state === 'auth') {
       // Nothing is sent before `welcome`; anything else first is a protocol error.
       if (t !== 'welcome' || !check(ExecWelcome, f)) return void ws.close(EXEC_CLOSE.protocol, 'welcome expected');
+      if (this.o.expectedHostId && f.hostId !== this.o.expectedHostId) {
+        return void ws.close(EXEC_CLOSE.protocol, 'wrong host');
+      }
       this.hostId = f.hostId;
       this.welcomeRelease = f.release;
       this.latestRelease = f.release;
-      if (await rt.welcome(port, f)) this.state = 'sync';
+      const rt = this.runtime;
+      if (!rt) {
+        this.state = 'starting';
+        if (enqueueInbox) {
+          this.pendingWelcome = { ws, port, welcome: f, enqueue: enqueueInbox };
+        }
+        if (this.latestStartup) {
+          this.sendStartupFrame(ws, this.latestStartup);
+        }
+        return;
+      }
+      if ((await rt.welcome(port, f)) && this.ws === ws && this.state === 'auth') this.state = 'sync';
+      return;
+    }
+    const rt = this.runtime;
+    if (!rt) {
+      if (t === 'ping') {
+        if (check(ExecPing, f)) port.send({ t: 'pong', ts: f.ts });
+        return;
+      }
+      if (t === 'bye') {
+        if (check(ExecBye, f)) {
+          if (f.reason === 'host_handover') this.sawHandoverBye = true;
+          this.o.log('info', `the host ends the link: ${f.reason}`);
+        }
+        return;
+      }
+      if (t === 'resume' || t === 'cmd' || t === 'q') {
+        ws.close(EXEC_CLOSE.protocol, 'frame before hello');
+      }
       return;
     }
     switch (t) {
       case 'resume':
         if (this.state !== 'sync' || !check(ExecResume, f)) return void ws.close(EXEC_CLOSE.protocol, 'bad resume');
         await rt.resume(f);
+        if (this.ws !== ws || this.state !== 'sync') return;
         this.state = 'live';
         this.handoverRetryStep = undefined;
         this.say('info', `connected to ${this.o.url}`);

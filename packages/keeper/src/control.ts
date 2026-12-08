@@ -510,18 +510,24 @@ export class KeeperControlClient {
       let buf = '';
 
       const socket = createConnection({ path: this.socketPath });
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              finishErr(
-                new KeeperControlError(
-                  'timeout',
-                  `keeper command "${req.cmd}" timed out after ${timeoutMs}ms`,
-                  124,
-                ),
-              );
-            }, timeoutMs)
-          : null;
+      let timer: NodeJS.Timeout | null = null;
+      const resetTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (timeoutMs > 0 && !settled) {
+          timer = setTimeout(() => {
+            finishErr(
+              new KeeperControlError(
+                'timeout',
+                `keeper command "${req.cmd}" timed out after ${timeoutMs}ms`,
+                124,
+              ),
+            );
+          }, timeoutMs);
+        }
+      };
 
       const cleanup = () => {
         if (timer) clearTimeout(timer);
@@ -561,6 +567,7 @@ export class KeeperControlClient {
       socket.once('connect', () => {
         socket.write(JSON.stringify(req) + '\n', 'utf8');
       });
+      resetTimer();
 
       socket.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
@@ -577,6 +584,7 @@ export class KeeperControlClient {
             return;
           }
           if (frame.t === 'progress') {
+            resetTimer();
             opts.onProgress?.(frame);
           } else if (frame.t === 'response') {
             finishOk(frame);

@@ -18,6 +18,7 @@ export type SlotId = Static<typeof SlotId>;
 
 /** Lifecycle state of the two-slot keeper supervisor. */
 export const SlotState = Type.Union([
+  Type.Literal('starting'),
   Type.Literal('steady'),
   Type.Literal('prewarming'),
   Type.Literal('handing_over'),
@@ -31,6 +32,29 @@ export type SlotState = Static<typeof SlotState>;
 const PosInt = Type.Integer({ minimum: 1 });
 const NonNegInt = Type.Integer({ minimum: 0 });
 const NonNegNum = Type.Number({ minimum: 0 });
+
+/** Startup sub-stage reported while a daemon or executor is booting or replaying. */
+export const StartupStage = Type.Union([
+  Type.Literal('starting'),
+  Type.Literal('replaying'),
+  Type.Literal('compacting'),
+  Type.Literal('reopening'),
+]);
+export type StartupStage = Static<typeof StartupStage>;
+
+/** Bounded startup progress snapshot shared across keeper status and executor link status. */
+export const StartupProgress = Type.Object({
+  stage: StartupStage,
+  startedAt: Type.Number(),
+  updatedAt: Type.Number(),
+  bytesDone: Type.Optional(NonNegInt),
+  bytesTotal: Type.Optional(NonNegInt),
+  records: Type.Optional(NonNegInt),
+  segmentsDone: Type.Optional(NonNegInt),
+  segmentsTotal: Type.Optional(NonNegInt),
+  message: Type.Optional(Type.String()),
+});
+export type StartupProgress = Static<typeof StartupProgress>;
 
 /** Metadata for one staged installation slot (`slots/<a>/slot.json` and status view). */
 export const SlotEntry = Type.Object({
@@ -135,6 +159,7 @@ export const HostSlotsStatus = Type.Object({
   health: Type.Optional(HostHealthSnapshot),
   failed: Type.Array(FailedVersion),
   lastHandover: Type.Optional(HandoverMetrics),
+  startup: Type.Optional(StartupProgress),
   degradedReason: Type.Optional(Type.String()),
   backupPath: Type.Optional(Type.String()),
 });
@@ -219,6 +244,20 @@ export const KeeperToDaemonMsg = Type.Union([
   KeeperAdoptMsg,
 ]);
 export type KeeperToDaemonMsg = Static<typeof KeeperToDaemonMsg>;
+
+export const DaemonStartupMsg = Type.Object({
+  t: Type.Literal('starting'),
+  gen: PosInt,
+  pid: PosInt,
+  stage: StartupStage,
+  bytesDone: Type.Optional(NonNegInt),
+  bytesTotal: Type.Optional(NonNegInt),
+  records: Type.Optional(NonNegInt),
+  segmentsDone: Type.Optional(NonNegInt),
+  segmentsTotal: Type.Optional(NonNegInt),
+  message: Type.Optional(Type.String()),
+});
+export type DaemonStartupMsg = Static<typeof DaemonStartupMsg>;
 
 export const DaemonPrewarmedMsg = Type.Object({
   t: Type.Literal('prewarmed'),
@@ -316,6 +355,7 @@ export type DaemonReloadReadyMsg = Static<typeof DaemonReloadReadyMsg>;
 
 /** Messages sent from a daemon child to the keeper supervisor over Node IPC or adopt Unix socket. */
 export const DaemonToKeeperMsg = Type.Union([
+  DaemonStartupMsg,
   DaemonPrewarmedMsg,
   DaemonBackupDoneMsg,
   DaemonServingMsg,

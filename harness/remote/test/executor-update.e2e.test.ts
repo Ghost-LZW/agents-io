@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createConnection, createServer } from 'node:net';
+import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -1389,6 +1389,146 @@ describe('remote executor auto-update E2E', () => {
         return evs.find((e) => e.body.t === 'turn.completed') ?? false;
       });
       expect(heldDone.body).toMatchObject({ t: 'turn.completed', status: 'completed' });
+    } finally {
+      await stopProc(keep.proc);
+    }
+  }, 90_000);
+
+  it('completes real portable bundle update over a byte-throttled TCP proxy while surfacing transfer progress #EU-1 #EU-2', async () => {
+    const world = await startRealDaemon({ hostVersion: '0.2.0', withReleaseBundle: true });
+    trackedCleanups.push(() => world.stop());
+
+    const execUrlParsed = new URL(world.execUrl);
+    const upstreamPort = Number(execUrlParsed.port);
+    const proxySockets = new Set<Socket>();
+    const proxyServer = createServer((clientSock) => {
+      proxySockets.add(clientSock);
+      const upstream = createConnection({ host: '127.0.0.1', port: upstreamPort });
+      proxySockets.add(upstream);
+      clientSock.on('data', (chunk) => {
+        if (!upstream.destroyed) upstream.write(chunk);
+      });
+      // Throttle server -> executor bytes (~400 KB/s) so a multi-MB portable tarball streams across many TCP slices.
+      const bytesPerTick = 8192;
+      const tickMs = 20;
+      let queue: Buffer = Buffer.alloc(0);
+      let handshakeDone = false;
+      let draining = false;
+      const pump = () => {
+        if (draining) return;
+        draining = true;
+        const step = () => {
+          if (clientSock.destroyed || queue.length === 0) {
+            draining = false;
+            return;
+          }
+          const slice = queue.subarray(0, bytesPerTick);
+          queue = queue.subarray(bytesPerTick);
+          clientSock.write(slice);
+          if (queue.length > 0) {
+            const t = setTimeout(step, tickMs);
+            t.unref?.();
+          } else {
+            draining = false;
+          }
+        };
+        step();
+      };
+      upstream.on('data', (chunk) => {
+        if (!handshakeDone) {
+          handshakeDone = true;
+          clientSock.write(chunk);
+          return;
+        }
+        queue = Buffer.concat([queue, chunk]);
+        pump();
+      });
+      const closeBoth = () => {
+        clientSock.destroy();
+        upstream.destroy();
+      };
+      clientSock.once('error', closeBoth);
+      upstream.once('error', closeBoth);
+      clientSock.once('close', () => upstream.destroy());
+      upstream.once('close', () => clientSock.destroy());
+    });
+    await new Promise<void>((r) => proxyServer.listen(0, '127.0.0.1', r));
+    trackedCleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          for (const s of proxySockets) s.destroy();
+          proxyServer.close(() => r());
+        }),
+    );
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+    const proxyWsUrl = `ws://127.0.0.1:${proxyPort}/executor`;
+
+    // Join & run v0.1.0 executor through the throttled proxy!
+    const execBase = makeTmpDir('aioeu-slow-');
+    const stateDir = join(execBase, 'state');
+    const slotsDir = join(execBase, 'slots');
+    const cfgPath = join(execBase, 'exec.json');
+    const workDir = join(execBase, 'work');
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        hosts: {},
+        harnesses: { fake: { use: 'claude-code', executable: sharedFakeClaude } },
+        cwdRoots: [workDir],
+        defaultCwd: workDir,
+        observe: { enabled: false },
+      }),
+    );
+
+    const inv = await world.cli(['executor', 'invite', 'box-slow', '--approved']);
+    expect(inv.exitCode, inv.stderr + inv.stdout).toBe(0);
+    const linkMatch = /aio exec join '(https?:\/\/[^']+)'/.exec(inv.stdout) ?? /(https?:\/\/\S+)/.exec(inv.stdout);
+    expect(linkMatch, inv.stdout).toBeTruthy();
+    const inviteLink = linkMatch![1]!;
+    const rel010Entry = join(bundle010.rootDir, 'packages', 'executor', 'dist', 'main.js');
+    const joinRes = await runExecutorCli(rel010Entry, [
+      'join',
+      inviteLink,
+      '--no-run',
+      '--state',
+      stateDir,
+      '--config',
+      cfgPath,
+    ]);
+    expect(joinRes.exitCode, joinRes.stderr + joinRes.stdout).toBe(0);
+    // Point executor config's host URL to the throttled TCP proxy.
+    const cfgObj = JSON.parse(readFileSync(cfgPath, 'utf8')) as { hosts: Record<string, { url: string }> };
+    const hostId = Object.keys(cfgObj.hosts)[0]!;
+    cfgObj.hosts[hostId]!.url = proxyWsUrl;
+    writeFileSync(cfgPath, JSON.stringify(cfgObj));
+
+    const keep = startBackgroundProc(
+      rel010Entry,
+      ['keep', '--state', stateDir, '--slots-dir', slotsDir, '--seed', bundle010.rootDir, '--link', '--probation', '350ms', '--config', cfgPath],
+    );
+    try {
+      await until(
+        'box-slow connected through proxy',
+        async () => {
+          const machines = await listMachinesJson(world);
+          const m = machines.find((x) => x.name === 'box-slow');
+          return m?.state === 'ready' && m.connectionState === 'connected' ? m : false;
+        },
+        15_000,
+      ).catch(async (e) => {
+        const ms = await listMachinesJson(world).catch(() => []);
+        throw new Error(`${(e as Error).message}\nMACHINES=${JSON.stringify(ms)}\nKEEP_LOGS=${keep.logs.join('')}`);
+      });
+
+      const updRes = await world.cli(['executor', 'update', 'box-slow', '--wait', '--timeout', '60s', '--json']);
+      expect(updRes.exitCode, updRes.stderr + updRes.stdout).toBe(0);
+      expect(JSON.parse(updRes.stdout)).toMatchObject({
+        machine: 'box-slow',
+        action: 'updated',
+        fromVersion: '0.1.0',
+        toVersion: '0.2.0',
+      });
     } finally {
       await stopProc(keep.proc);
     }

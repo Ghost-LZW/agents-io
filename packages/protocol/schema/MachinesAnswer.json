@@ -42,6 +42,81 @@
               }
             ]
           },
+          "connectionState": {
+            "anyOf": [
+              {
+                "const": "connected",
+                "type": "string"
+              },
+              {
+                "const": "starting",
+                "type": "string"
+              },
+              {
+                "const": "away",
+                "type": "string"
+              }
+            ]
+          },
+          "startup": {
+            "type": "object",
+            "required": [
+              "stage",
+              "startedAt",
+              "updatedAt"
+            ],
+            "properties": {
+              "stage": {
+                "anyOf": [
+                  {
+                    "const": "starting",
+                    "type": "string"
+                  },
+                  {
+                    "const": "replaying",
+                    "type": "string"
+                  },
+                  {
+                    "const": "compacting",
+                    "type": "string"
+                  },
+                  {
+                    "const": "reopening",
+                    "type": "string"
+                  }
+                ]
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "updatedAt": {
+                "type": "number"
+              },
+              "bytesDone": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "bytesTotal": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "records": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "segmentsDone": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "segmentsTotal": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
           "lastSeen": {
             "type": "number"
           },
@@ -440,6 +515,32 @@
                 "type": "boolean"
               },
               "quarantinedVersion": {
+                "type": "string"
+              },
+              "progress": {
+                "type": "object",
+                "required": [
+                  "bytesDone",
+                  "bytesTotal"
+                ],
+                "properties": {
+                  "bytesDone": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "bytesTotal": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "bytesPerSec": {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                }
+              },
+              "errorCode": {
+                "minLength": 1,
+                "maxLength": 64,
                 "type": "string"
               },
               "error": {

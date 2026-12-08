@@ -3,6 +3,10 @@
   "$id": "agents-io/v1/SlotState",
   "anyOf": [
     {
+      "const": "starting",
+      "type": "string"
+    },
+    {
       "const": "steady",
       "type": "string"
     },

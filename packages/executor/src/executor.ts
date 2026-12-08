@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { ensurePrivateDir, EXEC_HOST_FEATURES, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
+import { ensurePrivateDir, EXEC_HOST_FEATURES, sessionFilesDir, type StartupProgress } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { ExecutorBlobClient } from './blobs.js';
 import { loadConfig } from './config.js';
@@ -60,6 +60,16 @@ export interface RunOptions {
   pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
   /** Keeper control context when running under `aio exec keep`. */
   keeper?: ExecutorKeeperContext;
+  /** Optional abort signal to cancel startup / journal replay cleanly. */
+  signal?: AbortSignal;
+  /** Progress updates emitted during startup (`starting` / `replaying` / `compacting`). */
+  onStartupProgress?: (p: StartupProgress) => void;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted', 'AbortError');
+  }
 }
 
 export { selfCommand };
@@ -74,21 +84,46 @@ export interface RunningExecutor {
 }
 
 export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
+  throwIfAborted(o.signal);
   ensurePrivateDir(o.stateDir, 'state directory');
   const release = acquireLock(o.stateDir);
-  // Session files (a resolved model's settings overlays, PL-2): ensure 0700 dir now, then defer cleanup
-  // until after `adoptHeldSessions()` and `reopenObserved()` so adopted held CLIs and live panes keep theirs.
+  // Session files (a resolved model's settings overlays, PL-2): ensure 0700 dir now, and snapshot
+  // pre-start entries BEFORE dialing/attaching runtimes so deferred cleanup only removes stale files
+  // from an earlier process, never touching files created by newly arrived commands.
   const sessionFiles = sessionFilesDir(o.stateDir);
+  const preStartSessionFiles = new Map<string, number>();
+  const preStartAttachEntries = new Map<string, number>();
+  const attachRoot = join(sessionFiles, 'attachments');
   try {
     mkdirSync(sessionFiles, { recursive: true, mode: 0o700 });
     if (!lstatSync(sessionFiles).isDirectory()) throw new Error(`${sessionFiles} is not a directory`);
     chmodSync(sessionFiles, 0o700);
+    for (const name of readdirSync(sessionFiles)) {
+      if (name === 'attachments') continue;
+      try {
+        preStartSessionFiles.set(name, lstatSync(join(sessionFiles, name)).mtimeMs);
+      } catch {
+        // Ignore transient entries that disappeared during snapshot.
+      }
+    }
+    if (existsSync(attachRoot)) {
+      for (const entry of readdirSync(attachRoot)) {
+        try {
+          preStartAttachEntries.set(entry, lstatSync(join(attachRoot, entry)).mtimeMs);
+        } catch {
+          // Ignore transient entries.
+        }
+      }
+    }
   } catch (e) {
     release();
     throw e;
   }
   const runtimes = new Map<string, HostRuntime>();
   const dialers = new Map<string, Dialer>();
+  const openedJournals: Journal[] = [];
+  let runtimeLiveAt = Date.now();
+  let config!: Awaited<ReturnType<typeof loadConfig>>;
   const updateClient = new ExecutorUpdateClient({
     stateDir: o.stateDir,
     log: o.log,
@@ -128,8 +163,20 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       return proveCallerProcess(pid, nonce, source, o.observe?.proofPs ? { ps: o.observe.proofPs } : {});
     },
   });
+  let resolveObserverReady!: () => void;
+  const initialObserverReady = new Promise<void>((r) => {
+    resolveObserverReady = r;
+  });
+  let observerReadySettled = false;
+  const markObserverReady = () => {
+    if (observerReadySettled) return;
+    observerReadySettled = true;
+    resolveObserverReady();
+  };
   try {
-    const config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
+    throwIfAborted(o.signal);
+    config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
+    throwIfAborted(o.signal);
     for (const w of config.warnings ?? []) o.log('warn', w);
     // The sessions agents-io drives here itself are never listed as terminal agents (§3.5).
     const driven = function* () {
@@ -248,32 +295,134 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       }
       return false;
     };
+    throwIfAborted(o.signal);
+    const activeHosts: Array<{
+      hostId: string;
+      url: string;
+      token: () => string;
+      jDir: string;
+      stat: { bytesTotal: number; segmentsTotal: number };
+    }> = [];
     for (const [hostId, { url }] of Object.entries(config.hosts)) {
       if (!existsSync(tokenPath(o.stateDir, hostId))) {
         o.log('error', `no token for host ${hostId}: join it with an invite link (\`aio exec join <link>\`)`);
         continue;
       }
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
-      const token = () => readToken(o.stateDir, hostId);
-      const journal = Journal.open(journalDir(o.stateDir, hostId));
+      const jDir = journalDir(o.stateDir, hostId);
+      activeHosts.push({
+        hostId,
+        url,
+        token: () => readToken(o.stateDir, hostId),
+        jDir,
+        stat: Journal.statSegments(jDir),
+      });
+    }
+    if (!activeHosts.length) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
+
+    const startedAt = Date.now();
+    const totalBytesAll = activeHosts.reduce((sum, h) => sum + h.stat.bytesTotal, 0);
+    const totalSegmentsAll = activeHosts.reduce((sum, h) => sum + h.stat.segmentsTotal, 0);
+    const emitStartup = (p: StartupProgress) => {
+      o.onStartupProgress?.(p);
+      for (const d of dialers.values()) d.reportStartup(p);
+    };
+
+    const runtimeRefs = new Map<string, HostRuntime>();
+    for (const h of activeHosts) {
+      const dialer = new Dialer({
+        url: h.url,
+        token: h.token,
+        expectedHostId: h.hostId,
+        log: o.log,
+        onRevoked: () => runtimeRefs.get(h.hostId)?.revokeAllTokens(),
+        onLive: (d, rel) => void updateClient.onLive(d, rel),
+        onUpdateOffer: (d, rel) => void updateClient.onOffer(d, rel),
+        onUpdateApply: (d, req) => void updateClient.onApply(d, req),
+        ...(o.timers ? { timers: o.timers } : {}),
+      });
+      dialers.set(h.hostId, dialer);
+    }
+
+    emitStartup({
+      stage: 'starting',
+      startedAt,
+      updatedAt: startedAt,
+      bytesDone: 0,
+      bytesTotal: totalBytesAll,
+      segmentsDone: 0,
+      segmentsTotal: totalSegmentsAll,
+    });
+    for (const d of dialers.values()) d.start();
+    throwIfAborted(o.signal);
+
+    let completedBytes = 0;
+    let completedRecords = 0;
+    let completedSegments = 0;
+    let prevReportedBytes = 0;
+    let prevReportedRecords = 0;
+    let prevReportedSegments = 0;
+
+    for (const h of activeHosts) {
+      throwIfAborted(o.signal);
+      let lastHostBytes = 0;
+      let lastHostRecords = 0;
+      let lastHostSegments = 0;
+      const journal = await Journal.openAsync(h.jDir, {
+        ...(o.signal ? { signal: o.signal } : {}),
+        onProgress: (jp) => {
+          if (jp.stage === 'replaying') {
+            lastHostBytes = jp.bytesDone;
+            lastHostRecords = jp.records;
+            lastHostSegments = jp.segmentsDone;
+            const bytesTotal = Math.max(totalBytesAll, completedBytes + jp.bytesTotal);
+            const segmentsTotal = Math.max(totalSegmentsAll, completedSegments + jp.segmentsTotal);
+            const bytesDone = Math.max(prevReportedBytes, completedBytes + jp.bytesDone);
+            const records = Math.max(prevReportedRecords, completedRecords + jp.records);
+            const segmentsDone = Math.max(prevReportedSegments, completedSegments + jp.segmentsDone);
+            prevReportedBytes = bytesDone;
+            prevReportedRecords = records;
+            prevReportedSegments = segmentsDone;
+            emitStartup({
+              stage: 'replaying',
+              startedAt,
+              updatedAt: Date.now(),
+              bytesDone,
+              bytesTotal,
+              records,
+              segmentsDone,
+              segmentsTotal,
+            });
+            return;
+          }
+          emitStartup({
+            stage: 'compacting',
+            startedAt,
+            updatedAt: Date.now(),
+            bytesDone: jp.bytesDone,
+            bytesTotal: jp.bytesTotal,
+            records: jp.records,
+            segmentsDone: jp.segmentsDone,
+            segmentsTotal: jp.segmentsTotal,
+          });
+        },
+      });
+      openedJournals.push(journal);
+      completedBytes += Math.max(h.stat.bytesTotal, lastHostBytes);
+      completedRecords += lastHostRecords;
+      completedSegments += Math.max(h.stat.segmentsTotal, lastHostSegments);
+      throwIfAborted(o.signal);
+
+      const dialerRef = dialers.get(h.hostId)!;
       let runtimeRef: HostRuntime | undefined;
-      let dialerRef: Dialer | undefined;
       const blobs = new ExecutorBlobClient({
         blobsDir: blobsDir(o.stateDir),
         hasBlobsFeature: () => runtimeRef?.hasHostFeature(EXEC_HOST_FEATURES.blobs) ?? false,
-        requestChunk: (req) =>
-          dialerRef
-            ? dialerRef.requestBlobChunk(req)
-            : Promise.resolve({
-                t: 'blob.chunk',
-                reqId: req.reqId,
-                ref: req.ref,
-                error: { code: 'link_dropped', message: 'host link is not started' },
-              }),
+        requestChunk: (req) => dialerRef.requestBlobChunk(req),
         log: o.log,
       });
       const runtime = new HostRuntime({
-        hostId,
+        hostId: h.hostId,
         journal,
         config,
         log: o.log,
@@ -283,42 +432,43 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         totalOpenTabs,
         evictOldestIdleTab,
         getUpdateReport: () => updateClient.buildReport(),
+        waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
         ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
         ...(observer ? { observer } : {}),
       });
       runtimeRef = runtime;
+      runtimeRefs.set(h.hostId, runtime);
+      runtimes.set(h.hostId, runtime);
       const adoptedBids = await runtime.adoptHeldSessions();
+      throwIfAborted(o.signal);
       runtime.settleOrphans(adoptedBids);
       // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
       runtime.resumeCloses();
-      const dialer = new Dialer({
-        url,
-        token,
-        runtime,
-        log: o.log,
-        onRevoked: () => runtime.revokeAllTokens(),
-        onLive: (d, rel) => void updateClient.onLive(d, rel),
-        onUpdateOffer: (d, rel) => void updateClient.onOffer(d, rel),
-        onUpdateApply: (d, req) => void updateClient.onApply(d, req),
-        ...(o.timers ? { timers: o.timers } : {}),
-      });
-      dialerRef = dialer;
-      runtimes.set(hostId, runtime);
-      dialers.set(hostId, dialer);
-      witnessHosts.set(hostId, {
+      throwIfAborted(o.signal);
+      witnessHosts.set(h.hostId, {
         supportsWitness: () => runtime.hasHostFeature(EXEC_HOST_FEATURES.agentRpcAs),
         flushObservedIfNeeded: (minRev) => {
           runtime.flushObservedIfNeeded(minRev);
         },
       });
     }
-    if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
+    await reachServer.start();
+    throwIfAborted(o.signal);
+    runtimeLiveAt = Date.now();
+    for (const [hostId, dialer] of dialers.entries()) {
+      dialer.attachRuntime(runtimes.get(hostId)!);
+    }
   } catch (e) {
+    markObserverReady();
     updateClient.close();
+    await Promise.all([...dialers.values()].map((d) => d.stop().catch(() => undefined)));
     for (const r of runtimes.values()) {
       await r.stop({ handover: true }).catch(() => undefined);
       r.journal.close();
+    }
+    for (const j of openedJournals) {
+      j.close();
     }
     await reachServer.stop();
     reach.cleanup();
@@ -327,53 +477,96 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     release();
     throw e;
   }
-  if (observer) {
-    await observer.scan();
-    observer.start();
-  }
-  // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor; and
-  // pane sessions whose terminal UI outlived the previous process are followed again (session-placement §5.6 step 1c).
-  for (const r of runtimes.values()) await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
-  // Deferred `session-files/` cleanup: preserve overlays of adopted held sessions, live panes, and active attachments.
-  const kept = new Set<string>(['attachments']);
-  const keptAttach = new Set<string>();
-  for (const r of runtimes.values()) {
-    for (const file of r.keptSessionFiles()) {
-      kept.add(file);
-      kept.add(basename(file));
-    }
-    for (const dir of r.keptAttachDirs()) {
-      keptAttach.add(dir);
-    }
-  }
-  try {
-    const n = resetSessionFiles(sessionFiles, kept);
-    const attachRoot = join(sessionFiles, 'attachments');
-    if (existsSync(attachRoot)) {
-      for (const entry of readdirSync(attachRoot)) {
-        const p = join(attachRoot, entry);
-        if (!keptAttach.has(p)) rmSync(p, { recursive: true, force: true });
+  const cleanupStaleSessionFiles = () => {
+    const kept = new Set<string>(['attachments']);
+    const keptAttach = new Set<string>();
+    for (const r of runtimes.values()) {
+      for (const file of r.keptSessionFiles()) {
+        kept.add(file);
+        kept.add(basename(file));
+      }
+      for (const dir of r.keptAttachDirs()) {
+        keptAttach.add(dir);
       }
     }
-    if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
-  } catch (e) {
-    o.log('warn', `cleaning session files: ${e instanceof Error ? e.message : String(e)}`);
-  }
-  try {
-    await reachServer.start();
-  } catch (e) {
-    for (const r of runtimes.values()) {
-      await r.stop({ handover: true }).catch(() => undefined);
-      r.journal.close();
+    try {
+      let n = 0;
+      for (const [name, preMtime] of preStartSessionFiles) {
+        const full = join(sessionFiles, name);
+        if (kept.has(full) || kept.has(name)) continue;
+        try {
+          const curMtime = lstatSync(full).mtimeMs;
+          if (curMtime > preMtime || (runtimeLiveAt > preMtime && curMtime >= runtimeLiveAt)) continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        }
+        rmSync(full, { recursive: true, force: true });
+        n += 1;
+      }
+      if (existsSync(attachRoot)) {
+        for (const [entry, preMtime] of preStartAttachEntries) {
+          const p = join(attachRoot, entry);
+          if (keptAttach.has(p)) continue;
+          try {
+            const curMtime = lstatSync(p).mtimeMs;
+            if (curMtime > preMtime || (runtimeLiveAt > preMtime && curMtime >= runtimeLiveAt)) continue;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          }
+          rmSync(p, { recursive: true, force: true });
+        }
+      }
+      if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
+    } catch (e) {
+      o.log('warn', `cleaning session files: ${e instanceof Error ? e.message : String(e)}`);
     }
-    await reachServer.stop();
-    reach.cleanup();
-    await launcher.stop();
-    sock.cleanup();
-    release();
-    throw e;
+  };
+  let needsAsyncReopen = Boolean(observer);
+  if (!needsAsyncReopen) {
+    for (const r of runtimes.values()) {
+      if (r.journal.panes.size > 0) {
+        needsAsyncReopen = true;
+        break;
+      }
+      for (const b of r.journal.bindings.values()) {
+        if (!b.ended && config.instances.get(b.harness)?.mode === 'observe') {
+          needsAsyncReopen = true;
+          break;
+        }
+      }
+      if (needsAsyncReopen) break;
+    }
   }
-  for (const d of dialers.values()) d.start();
+  if (!needsAsyncReopen) {
+    markObserverReady();
+    cleanupStaleSessionFiles();
+  }
+  const bgAbort = new AbortController();
+  const bgStartupPromise = needsAsyncReopen
+    ? (async () => {
+        try {
+          if (observer && !bgAbort.signal.aborted) {
+            try {
+              await observer.scan();
+            } catch (e) {
+              o.log('warn', `initial observer scan: ${e instanceof Error ? e.message : String(e)}`);
+            }
+            if (!bgAbort.signal.aborted) observer.start();
+          }
+        } finally {
+          markObserverReady();
+        }
+        if (bgAbort.signal.aborted) return;
+        // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor; and
+        // pane sessions whose terminal UI outlived the previous process are followed again (session-placement §5.6 step 1c).
+        for (const r of runtimes.values()) {
+          if (bgAbort.signal.aborted) return;
+          await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
+        }
+        if (bgAbort.signal.aborted) return;
+        cleanupStaleSessionFiles();
+      })()
+    : Promise.resolve();
   let stopping: Promise<void> | undefined;
   return {
     runtimes,
@@ -383,11 +576,15 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     ...(o.keeper ? { keeper: o.keeper } : {}),
     stop: (opts?: { handover?: boolean }) =>
       (stopping ??= (async () => {
+        bgAbort.abort();
         observer?.stop();
         if (opts?.handover) await updateClient.emitSwitching();
         updateClient.close();
         await Promise.all([...dialers.values()].map((d) => d.stop(opts)));
-        await Promise.all([...runtimes.values()].map((r) => r.stop(opts)));
+        const runtimeStops = Promise.all([...runtimes.values()].map((r) => r.stop(opts)));
+        markObserverReady();
+        await bgStartupPromise.catch(() => undefined);
+        await runtimeStops;
         await reachServer.stop();
         reach.cleanup();
         for (const r of runtimes.values()) r.journal.close();

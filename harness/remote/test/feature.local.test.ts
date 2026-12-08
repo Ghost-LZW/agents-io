@@ -2,11 +2,11 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { KernelContext, KernelOutcome, ModuleCliArgs } from '@agents-io/protocol';
+import { EXEC_VERSION, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
 import type { ExecPaneTab } from '@agents-io/protocol';
-import type { ExecutorHost } from '../src/host.js';
-import { ask, executorsInstance, executorsModule, panesClean } from '../src/feature.js';
-import { FakeLog, joinReq, tmp } from './helpers.js';
+import type { ExecutorHost, LinkHandle } from '../src/host.js';
+import { ask, executorsInstance, executorsModule, panesClean, placementMachines } from '../src/feature.js';
+import { FakeLog, enrolled, joinReq, newHost, tmp } from './helpers.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §4.1): off unless configured; its
@@ -299,5 +299,118 @@ describe('feature module executors (host-executor §4.1)', () => {
       ['p4', undefined],
       ['p6', undefined],
     ]);
+  });
+
+  it('exposes pre-sync starting state and replay progress in placementMachines and listMachines without breaking state=away', async () => {
+    const { host } = newHost();
+    const { machineId } = await enrolled(host, 'box-start', 's'.repeat(22));
+    const link: LinkHandle = {
+      machineId,
+      address: '127.0.0.1',
+      live: false,
+      send: () => undefined,
+      close: () => undefined,
+    };
+
+    const welcome = host.register(link);
+    expect(welcome.t).toBe('welcome');
+    expect(placementMachines(host).find((m) => m.name === 'box-start')).toMatchObject({
+      state: 'away',
+      connectionState: 'away',
+    });
+
+    // Report pre-sync `starting` -> `replaying` progress before `hello`.
+    host.reportStarting(link, {
+      t: 'starting',
+      stage: 'replaying',
+      bytesDone: 1024,
+      bytesTotal: 4096,
+      records: 42,
+      segmentsDone: 1,
+      segmentsTotal: 2,
+    });
+    const pmStarting = placementMachines(host).find((m) => m.name === 'box-start') as PlacementMachine;
+    expect(pmStarting.state).toBe('away');
+    expect(pmStarting.connectionState).toBe('starting');
+    expect(pmStarting.startup).toMatchObject({
+      stage: 'replaying',
+      bytesDone: 1024,
+      bytesTotal: 4096,
+      records: 42,
+    });
+
+    // `aio executor list` CLI formatting shows `starting (replaying ...)`.
+    const path = join(tmp(), 'aio.sock');
+    const server: Server = createServer((s) => {
+      s.on('data', () =>
+        void s.write(
+          `${JSON.stringify({
+            v: 1,
+            type: 'result',
+            id: 'executor',
+            ok: true,
+            value: [
+              {
+                name: 'box-start',
+                machineId,
+                state: 'approved',
+                live: false,
+                connectionState: 'starting',
+                startup: pmStarting.startup,
+                hostname: 'box-start.lan',
+              },
+            ],
+          })}\n`,
+        ),
+      );
+    });
+    await new Promise<void>((r) => server.listen(path, () => r()));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    let out = '';
+    const w = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    cleanup.push(() => w.mockRestore());
+    const a: ModuleCliArgs = { options: {}, positionals: ['list'], env: {}, socket: () => path };
+    expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
+    w.mockRestore();
+    expect(out).toContain('box-start\tstarting (replaying, 1.0 KiB / 4.0 KiB, 42 records, 1/2 segments)\tbox-start.lan');
+
+    // Verify `sync()` clears `starting` and `unregister()` clears `starting`.
+    const res = host.sync(link, {
+      t: 'hello',
+      jid: `j_${'a'.repeat(26)}`,
+      instanceId: `i_${'a'.repeat(26)}`,
+      syncN: 0,
+      exec: { impl: 'aio-exec', version: '0.1.0', features: [] },
+      inventory: [],
+      defaults: {},
+      buffer: { state: 'ok', unackedBytes: 0 },
+      bindings: [],
+    });
+    expect(res?.t).toBe('resume');
+    link.live = true;
+    const pmLive = placementMachines(host).find((m) => m.name === 'box-start')!;
+    expect(pmLive.state).toBe('ready');
+    expect(pmLive.connectionState).toBe('connected');
+    expect(pmLive.startup).toBeUndefined();
+
+    // Reconnect in starting mode, then unregister clears starting.
+    link.live = false;
+    host.unregister(link);
+    const link2: LinkHandle = {
+      machineId,
+      address: '127.0.0.1',
+      live: false,
+      send: () => undefined,
+      close: () => undefined,
+    };
+    expect(host.register(link2)).toMatchObject({ t: 'welcome', v: EXEC_VERSION });
+    host.reportStarting(link2, { t: 'starting', stage: 'compacting', records: 10 });
+    expect(host.startingOf(machineId)?.stage).toBe('compacting');
+    host.unregister(link2);
+    expect(host.startingOf(machineId)).toBeUndefined();
+    expect(placementMachines(host).find((m) => m.name === 'box-start')).toMatchObject({
+      state: 'away',
+      connectionState: 'away',
+    });
   });
 });

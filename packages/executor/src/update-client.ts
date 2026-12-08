@@ -23,6 +23,7 @@ import {
   EXEC_UPDATE_LIMITS,
   type ExecReleaseOffer,
   type ExecUpdateApply,
+  type ExecUpdateProgress,
   type ExecUpdateReport,
   type HostSlotsStatus,
 } from '@agents-io/protocol';
@@ -41,6 +42,14 @@ export interface ExecutorKeeperContext {
   readonly subscribeStatus?: (fn: (status: HostSlotsStatus) => void) => () => void;
 }
 
+export class UpdateTransferStalledError extends Error {
+  readonly code = 'update_transfer_stalled';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpdateTransferStalledError';
+  }
+}
+
 export interface ExecutorUpdateClientOptions {
   readonly stateDir: string;
   readonly log: ExecLog;
@@ -48,6 +57,8 @@ export interface ExecutorUpdateClientOptions {
   readonly keeper?: ExecutorKeeperContext;
   readonly dialers: Map<string, Dialer>;
   readonly fetchFn?: typeof fetch;
+  /** Override per-chunk inactivity timeout for tests (defaults to `EXEC_UPDATE_LIMITS.chunkTimeoutMs`). */
+  readonly chunkTimeoutMs?: number;
 }
 
 function isRegularFile(p: string): boolean {
@@ -61,8 +72,8 @@ function isRegularFile(p: string): boolean {
 export class ExecutorUpdateClient {
   readonly updatesDir: string;
   private readonly offers = new Map<string, { dialer: Dialer; release: ExecReleaseOffer }>();
-  private activeUpdate: { state: 'staging' | 'switching'; targetVersion: string } | undefined;
-  private lastError: { version: string; message: string } | undefined;
+  private activeUpdate: { state: 'staging' | 'switching'; targetVersion: string; progress?: ExecUpdateProgress } | undefined;
+  private lastError: { version: string; message: string; errorCode?: string } | undefined;
   private readonly autoFailedVersions = new Set<string>();
   private draining = false;
   private unsubSlots: (() => void) | undefined;
@@ -141,6 +152,7 @@ export class ExecutorUpdateClient {
         ...(activeSlot ? { activeSlot } : {}),
         ...(keeperRestartNeeded !== undefined ? { keeperRestartNeeded } : {}),
         ...(quarantinedVersion ? { quarantinedVersion } : {}),
+        ...(this.activeUpdate.progress ? { progress: this.activeUpdate.progress } : {}),
       };
     }
 
@@ -163,6 +175,7 @@ export class ExecutorUpdateClient {
         ...(activeSlot ? { activeSlot } : {}),
         ...(keeperRestartNeeded !== undefined ? { keeperRestartNeeded } : {}),
         ...(quarantinedVersion ? { quarantinedVersion } : {}),
+        ...(this.lastError.errorCode ? { errorCode: this.lastError.errorCode } : {}),
         error: this.lastError.message,
       };
     }
@@ -353,18 +366,45 @@ export class ExecutorUpdateClient {
 
     const partPath = join(this.updatesDir, `${release.sha256}.part`);
     const archivePath = join(this.updatesDir, `${release.sha256}.tar.gz`);
+    let lastProgressAt = 0;
+    const reportTransferProgress = (bytesDone: number, bytesTotal: number, bytesPerSec: number) => {
+      if (!this.activeUpdate || this.draining) return;
+      const now = Date.now();
+      const done = bytesDone >= bytesTotal;
+      if (!done && now - lastProgressAt < 500) return;
+      lastProgressAt = now;
+      const progress: ExecUpdateProgress = { bytesDone, bytesTotal, bytesPerSec };
+      this.activeUpdate.progress = progress;
+      const pct = bytesTotal > 0 ? Math.min(100, Math.round((bytesDone * 100) / bytesTotal)) : 0;
+      const rateKiB = (bytesPerSec / 1024).toFixed(1);
+      this.o.log('info', `update v${release.version}: ${bytesDone}/${bytesTotal} bytes (${pct}%, ${rateKiB} KiB/s)`);
+      const status = this.o.keeper?.status();
+      const activeSlot = status?.activeSlot ?? undefined;
+      this.broadcastStatus({
+        managed: true,
+        state: this.activeUpdate.state,
+        targetVersion: this.activeUpdate.targetVersion,
+        ...(activeSlot ? { activeSlot } : {}),
+        ...(status?.keeperRestartNeeded !== undefined ? { keeperRestartNeeded: status.keeperRestartNeeded } : {}),
+        progress,
+      });
+    };
 
     try {
       ensurePrivateDir(this.updatesDir, 'executor updates directory');
       this.pruneStale(partPath);
 
       let downloaded = false;
+      let httpsStalledDetail: string | undefined;
       if (release.url) {
         try {
           await downloadToFile(release.url, partPath, this.o.fetchFn ?? fetch, {
             allowInsecureHttp: false,
             maxBytes: release.size,
             idleTimeoutMs: EXEC_UPDATE_LIMITS.httpsIdleTimeoutMs,
+            onProgress: ({ bytesDone, bytesTotal, bytesPerSec }) => {
+              reportTransferProgress(bytesDone, bytesTotal ?? release.size, bytesPerSec);
+            },
           });
           if (statSync(partPath).size === release.size && sha256File(partPath) === release.sha256) {
             downloaded = true;
@@ -374,13 +414,27 @@ export class ExecutorUpdateClient {
         } catch (err) {
           const tlsErr = describeTlsError(err, release.url);
           const detail = tlsErr ? tlsErr.message : (err as Error).message;
+          if (/timed out/i.test(detail)) {
+            httpsStalledDetail = detail;
+          }
           this.o.log(tlsErr ? 'warn' : 'info', `update: direct HTTPS fetch failed (${detail}); falling back to WebSocket transfer`);
           rmSync(partPath, { force: true });
         }
       }
 
       if (!downloaded) {
-        await this.pullOverWs(dialer, release, partPath);
+        try {
+          await this.pullOverWs(dialer, release, partPath, reportTransferProgress);
+        } catch (wsErr) {
+          if (
+            httpsStalledDetail &&
+            !(wsErr instanceof UpdateTransferStalledError) &&
+            /disconnected|closed mid-transfer|link stopping/i.test((wsErr as Error).message)
+          ) {
+            throw new UpdateTransferStalledError(`update_transfer_stalled: ${httpsStalledDetail}`);
+          }
+          throw wsErr;
+        }
       }
 
       const finalSize = statSync(partPath).size;
@@ -435,15 +489,30 @@ export class ExecutorUpdateClient {
         return;
       }
       const msg = (err as Error).message;
+      const errorCode =
+        err instanceof UpdateTransferStalledError
+          ? err.code
+          : typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : undefined;
       this.o.log('warn', `update to v${release.version} failed: ${msg}`);
-      this.lastError = { version: release.version, message: msg };
+      this.lastError = {
+        version: release.version,
+        message: msg,
+        ...(errorCode ? { errorCode } : {}),
+      };
       if (release.policy === 'automatic') this.autoFailedVersions.add(release.version);
       this.activeUpdate = undefined;
       await this.emitCurrentStatus();
     }
   }
 
-  private async pullOverWs(dialer: Dialer, release: ExecReleaseOffer, partPath: string): Promise<void> {
+  private async pullOverWs(
+    dialer: Dialer,
+    release: ExecReleaseOffer,
+    partPath: string,
+    onProgress?: (bytesDone: number, bytesTotal: number, bytesPerSec: number) => void,
+  ): Promise<void> {
     let offset = 0;
     if (isRegularFile(partPath)) {
       const existingSize = statSync(partPath).size;
@@ -454,23 +523,37 @@ export class ExecutorUpdateClient {
       }
     }
 
+    const initialOffset = offset;
+    const transferStartedAt = Date.now();
+    const chunkTimeoutMs = this.o.chunkTimeoutMs ?? EXEC_UPDATE_LIMITS.chunkTimeoutMs;
+    let chunkLen = 65_536;
+
     const fh = await open(partPath, offset > 0 ? 'r+' : 'w', 0o600);
     try {
       while (offset < release.size) {
         if (this.draining) throw new Error('executor draining');
-        const reqLen = Math.min(EXEC_UPDATE_LIMITS.maxChunkBytes, release.size - offset);
-        const res = await dialer.sendUpdateChunkGet({
-          t: 'update.chunk.get',
-          id: randomUUID(),
-          sha256: release.sha256,
-          offset,
-          length: reqLen,
-        });
+        const reqLen = Math.min(chunkLen, EXEC_UPDATE_LIMITS.maxChunkBytes, release.size - offset);
+        const chunkStartedAt = Date.now();
+        const res = await dialer.sendUpdateChunkGet(
+          {
+            t: 'update.chunk.get',
+            id: randomUUID(),
+            sha256: release.sha256,
+            offset,
+            length: reqLen,
+          },
+          chunkTimeoutMs,
+        );
         if (!res.ok) {
           if (res.error.code === 'bundle_changed') {
             rmSync(partPath, { force: true });
           }
-          throw new Error(res.error.message);
+          if (res.error.code === 'update_transfer_stalled') {
+            throw new UpdateTransferStalledError(res.error.message);
+          }
+          const err = new Error(res.error.message) as Error & { code?: string };
+          err.code = res.error.code;
+          throw err;
         }
         const chunk = Buffer.from(res.base64, 'base64');
         if (res.offset !== offset || chunk.byteLength !== res.size || offset + chunk.byteLength > release.size) {
@@ -483,6 +566,16 @@ export class ExecutorUpdateClient {
         if (chunk.byteLength > 0) {
           await fh.write(chunk, 0, chunk.byteLength, offset);
           offset += chunk.byteLength;
+          const chunkElapsedSec = Math.max(0.001, (Date.now() - chunkStartedAt) / 1000);
+          const chunkBytesPerSec = chunk.byteLength / chunkElapsedSec;
+          if (chunkBytesPerSec >= 256 * 1024) {
+            chunkLen = Math.min(EXEC_UPDATE_LIMITS.maxChunkBytes, 262_144);
+          } else if (chunkBytesPerSec < 128 * 1024) {
+            chunkLen = 65_536;
+          }
+          const totalElapsedSec = Math.max(0.001, (Date.now() - transferStartedAt) / 1000);
+          const bytesPerSec = Math.round((offset - initialOffset) / totalElapsedSec);
+          onProgress?.(offset, release.size, bytesPerSec);
         }
         if (res.eof || offset >= release.size) break;
       }

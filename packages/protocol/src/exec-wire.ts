@@ -5,6 +5,7 @@ import { HarnessEvent, ObservePane } from './events.js';
 import { HarnessDeclares } from './wire.js';
 import { MODEL_NAME_PATTERN } from './model-source.js';
 import { Decision } from './requests.js';
+import { StartupStage } from './slots.js';
 import { check, errors } from './validate.js';
 
 /*
@@ -362,6 +363,14 @@ export const ExecReleaseOffer = Type.Object({
 });
 export type ExecReleaseOffer = Static<typeof ExecReleaseOffer>;
 
+/** Live transfer progress reported on `ExecUpdateReport` during bundle staging. */
+export const ExecUpdateProgress = Type.Object({
+  bytesDone: Count,
+  bytesTotal: Count,
+  bytesPerSec: Type.Optional(Type.Number({ minimum: 0 })),
+});
+export type ExecUpdateProgress = Static<typeof ExecUpdateProgress>;
+
 /** Executor update & keeper status reported in `hello.update` and `update.status` (feature `update`, EU-2/EU-5). */
 export const ExecUpdateReport = Type.Object({
   managed: Type.Boolean(),
@@ -370,6 +379,8 @@ export const ExecUpdateReport = Type.Object({
   activeSlot: Type.Optional(Type.Union([Type.Literal('a'), Type.Literal('b')])),
   keeperRestartNeeded: Type.Optional(Type.Boolean()),
   quarantinedVersion: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  progress: Type.Optional(ExecUpdateProgress),
+  errorCode: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   error: Type.Optional(Type.String()),
 });
 export type ExecUpdateReport = Static<typeof ExecUpdateReport>;
@@ -407,6 +418,21 @@ export const ExecBye = Type.Object({ t: Type.Literal('bye'), reason: Type.String
 export type ExecBye = Static<typeof ExecBye>;
 
 // ---- Sync (§5.2) ----------------------------------------------------------
+
+/** Executor → host while replaying/compacting before `hello` (pre-sync `starting` mode). */
+export const ExecStarting = Type.Object({
+  t: Type.Literal('starting'),
+  stage: StartupStage,
+  startedAt: Type.Optional(Type.Number()),
+  updatedAt: Type.Optional(Type.Number()),
+  bytesDone: Type.Optional(Count),
+  bytesTotal: Type.Optional(Count),
+  records: Type.Optional(Count),
+  segmentsDone: Type.Optional(Count),
+  segmentsTotal: Type.Optional(Count),
+  message: Type.Optional(Type.String()),
+});
+export type ExecStarting = Static<typeof ExecStarting>;
 
 /** One harness the executor's config offers (`hello.inventory`). The host caches it so it can answer while the machine is away. */
 export const ExecInventoryEntry = Type.Object({
@@ -1442,12 +1468,12 @@ export type ExecBlobChunk = Static<typeof ExecBlobChunk>;
 /** Every frame type the host sends; the executor ignores others. */
 export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
 export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

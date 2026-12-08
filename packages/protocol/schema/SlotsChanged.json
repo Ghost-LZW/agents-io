@@ -57,6 +57,10 @@
         "state": {
           "anyOf": [
             {
+              "const": "starting",
+              "type": "string"
+            },
+            {
               "const": "steady",
               "type": "string"
             },
@@ -406,6 +410,65 @@
               "type": "number"
             },
             "reason": {
+              "type": "string"
+            }
+          }
+        },
+        "startup": {
+          "type": "object",
+          "required": [
+            "stage",
+            "startedAt",
+            "updatedAt"
+          ],
+          "properties": {
+            "stage": {
+              "anyOf": [
+                {
+                  "const": "starting",
+                  "type": "string"
+                },
+                {
+                  "const": "replaying",
+                  "type": "string"
+                },
+                {
+                  "const": "compacting",
+                  "type": "string"
+                },
+                {
+                  "const": "reopening",
+                  "type": "string"
+                }
+              ]
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "updatedAt": {
+              "type": "number"
+            },
+            "bytesDone": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "bytesTotal": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "records": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "segmentsDone": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "segmentsTotal": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "message": {
               "type": "string"
             }
           }

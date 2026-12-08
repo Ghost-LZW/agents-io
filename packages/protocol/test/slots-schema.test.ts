@@ -130,6 +130,23 @@ const degradedStatus = {
 describe('two-slot protocol schemas', () => {
   it('validates HostSlotsStatus across steady, probation, and degraded states and rejects malformed payloads #TS-10 #PR-1', () => {
     expect(KEEPER_PROTOCOL_VERSION).toBe(1);
+    const startingStatus = {
+      ...steadyStatus,
+      state: 'starting' as const,
+      activeSlot: null,
+      startup: {
+        stage: 'replaying' as const,
+        startedAt: 1733600000000,
+        updatedAt: 1733600005000,
+        bytesDone: 1024,
+        bytesTotal: 4096,
+        records: 42,
+        segmentsDone: 1,
+        segmentsTotal: 2,
+        message: 'replaying journal',
+      },
+    };
+    expect(errors(HostSlotsStatus, startingStatus)).toEqual([]);
     expect(errors(HostSlotsStatus, steadyStatus)).toEqual([]);
     expect(errors(HostSlotsStatus, probationStatus)).toEqual([]);
     expect(errors(HostSlotsStatus, degradedStatus)).toEqual([]);
@@ -169,6 +186,17 @@ describe('two-slot protocol schemas', () => {
     expect(check(KeeperToDaemonMsg, { t: 'unknown' })).toBe(false);
 
     const d2k = [
+      {
+        t: 'starting',
+        gen: 2,
+        pid: 12400,
+        stage: 'replaying',
+        bytesDone: 1024,
+        bytesTotal: 4096,
+        records: 42,
+        segmentsDone: 1,
+        segmentsTotal: 2,
+      },
       {
         t: 'prewarmed',
         gen: 2,

@@ -970,6 +970,7 @@ export interface DownloadToFileOptions {
   allowInsecureHttp?: boolean;
   maxBytes?: number;
   idleTimeoutMs?: number;
+  onProgress?: (p: { bytesDone: number; bytesTotal?: number; bytesPerSec: number }) => void;
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
@@ -1161,6 +1162,7 @@ export async function downloadToFile(
   }
 
   const contentLengthHeader = resp.headers?.get('content-length');
+  let bytesTotal: number | undefined;
   if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
     const contentLength = Number(contentLengthHeader);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
@@ -1172,8 +1174,12 @@ export async function downloadToFile(
         2,
       );
     }
+    if (Number.isFinite(contentLength) && contentLength > 0) {
+      bytesTotal = contentLength;
+    }
   }
 
+  const startedAt = Date.now();
   try {
     if (resp.body) {
       const reader = resp.body.getReader();
@@ -1210,6 +1216,14 @@ export async function downloadToFile(
           if (streamErr) throw streamErr;
           if (!ws.write(chunk)) {
             await once(ws, 'drain');
+          }
+          if (opts.onProgress) {
+            const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+            opts.onProgress({
+              bytesDone: totalBytes,
+              ...(bytesTotal !== undefined ? { bytesTotal } : {}),
+              bytesPerSec: Math.round(totalBytes / elapsedSec),
+            });
           }
         }
         if (streamErr) throw streamErr;

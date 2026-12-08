@@ -80,6 +80,26 @@ interface FakeDaemonBehavior {
   adoptSupported?: boolean;
   /** Optional keeperFingerprint reported by host version --json. */
   keeperFingerprint?: string;
+  /** Emit progressive `starting` IPC frames before `serving` (or stay silent/frozen). */
+  startupSequence?: Array<{
+    delayMs: number;
+    stage: 'starting' | 'replaying' | 'compacting' | 'reopening';
+    bytesDone?: number;
+    bytesTotal?: number;
+    records?: number;
+    segmentsDone?: number;
+    segmentsTotal?: number;
+    message?: string;
+  }>;
+  /** Never emit `serving` after startupSequence (or emit nothing at all). */
+  startupSilent?: boolean;
+  /** After startupSequence, repeat frozen counters indefinitely without advancing. */
+  startupFrozen?: {
+    intervalMs: number;
+    stage: 'starting' | 'replaying' | 'compacting' | 'reopening';
+    bytesDone: number;
+    records: number;
+  };
 }
 
 const temps: string[] = [];
@@ -237,12 +257,63 @@ if (args[0] === 'host' && args[1] === 'check') {
     }
   }
 
+  function beginActivateOrBoot() {
+    const cur = loadBehavior();
+    if (cur.startupSilent && !cur.startupSequence?.length && !cur.startupFrozen) {
+      return;
+    }
+    const seq = cur.startupSequence ?? [];
+    let idx = 0;
+    const runNext = () => {
+      if (idx < seq.length) {
+        const step = seq[idx++];
+        setTimeout(() => {
+          sendFrame({
+            t: 'starting',
+            gen,
+            pid: process.pid,
+            stage: step.stage,
+            ...(step.bytesDone !== undefined ? { bytesDone: step.bytesDone } : {}),
+            ...(step.bytesTotal !== undefined ? { bytesTotal: step.bytesTotal } : {}),
+            ...(step.records !== undefined ? { records: step.records } : {}),
+            ...(step.segmentsDone !== undefined ? { segmentsDone: step.segmentsDone } : {}),
+            ...(step.segmentsTotal !== undefined ? { segmentsTotal: step.segmentsTotal } : {}),
+            ...(step.message !== undefined ? { message: step.message } : {}),
+          });
+          runNext();
+        }, step.delayMs);
+        return;
+      }
+      if (cur.startupFrozen) {
+        const f = cur.startupFrozen;
+        setInterval(() => {
+          sendFrame({
+            t: 'starting',
+            gen,
+            pid: process.pid,
+            stage: f.stage,
+            bytesDone: f.bytesDone,
+            records: f.records,
+          });
+        }, f.intervalMs);
+        return;
+      }
+      if (cur.startupSilent) return;
+      startServing();
+    };
+    if (seq.length > 0 || cur.startupFrozen || cur.startupSilent) {
+      runNext();
+    } else {
+      startServing();
+    }
+  }
+
   function handleMsg(msg) {
     const cur = loadBehavior();
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'activate') {
       log('activate_received');
-      startServing();
+      beginActivateOrBoot();
     } else if (msg.t === 'slots.sync') {
       log('slots_sync', { state: msg.status?.state });
     } else if (msg.t === 'backup') {
@@ -386,7 +457,7 @@ if (args[0] === 'host' && args[1] === 'check') {
       tenants: [],
     });
   } else {
-    startServing();
+    beginActivateOrBoot();
   }
 
   setInterval(() => {}, 10_000);
@@ -1377,5 +1448,175 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(keeper.getStatus().activeSlot).toBe('a');
     const lateFail = keeper.getStatus().failed.find((f) => f.version === '1.2.0');
     expect(lateFail?.reason).toContain('channelsFailed=1');
+  });
+
+  it('starts in state starting with booting PID, keeps progressing starts alive past readyTimeoutMs (boot + handover), and kills silent or frozen children #TS-6 #TS-10', async () => {
+    const root = makeShortTempDir();
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'sqlite-data');
+
+    // 1. Slow-but-progressing initial boot: 4 progress updates * 65ms = 260ms > readyTimeoutMs=140ms.
+    const slowBoot = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      startupSequence: [
+        { delayMs: 20, stage: 'starting', bytesDone: 0, bytesTotal: 4096, segmentsDone: 0, segmentsTotal: 2 },
+        { delayMs: 65, stage: 'replaying', bytesDone: 1024, bytesTotal: 4096, records: 100, segmentsDone: 0, segmentsTotal: 2 },
+        { delayMs: 65, stage: 'replaying', bytesDone: 2560, bytesTotal: 4096, records: 250, segmentsDone: 1, segmentsTotal: 2 },
+        { delayMs: 65, stage: 'replaying', bytesDone: 4096, bytesTotal: 4096, records: 400, segmentsDone: 2, segmentsTotal: 2 },
+        { delayMs: 65, stage: 'compacting', bytesDone: 512, bytesTotal: 1024, records: 20 },
+      ],
+    });
+
+    const statuses: HostSlotsStatus[] = [];
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: slowBoot,
+      keeperVersion: '1.0.0',
+      onStatusChange: (s) => statuses.push(s),
+      ...fastTimings({
+        readyTimeoutMs: 140,
+        healthTimeoutMs: 250,
+        probationMs: 120,
+        healthIntervalMs: 30,
+        stepBackBackoffMs: [20],
+      }),
+    });
+    activeKeepers.push(keeper);
+    expect(keeper.getStatus().state).toBe('starting');
+
+    await keeper.start();
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(keeper.getStatus().startup).toBeUndefined();
+    // Observed starting state, booting slot PID, and replaying/compacting progress snapshots.
+    const startingSnap = statuses.find((s) => s.state === 'starting' && s.startup?.stage === 'replaying');
+    expect(startingSnap).toBeDefined();
+    expect(startingSnap!.slots.a?.pid).toBeGreaterThan(0);
+    expect(statuses.some((s) => s.state === 'starting' && s.startup?.stage === 'compacting')).toBe(true);
+    expect(statuses[0]?.state).toBe('starting');
+    expect(statuses.some((s) => s.state === 'degraded')).toBe(false);
+
+    // 2. Slow-but-progressing handover during update (> readyTimeoutMs AND > client timeoutMs per total).
+    const slowHandover = makeFakeDaemonRelease(join(root, 'slot-b'), {
+      version: '1.1.0',
+      dataDir,
+      startupSequence: [
+        { delayMs: 30, stage: 'replaying', bytesDone: 500, bytesTotal: 2000, records: 50 },
+        { delayMs: 70, stage: 'replaying', bytesDone: 1000, bytesTotal: 2000, records: 100 },
+        { delayMs: 70, stage: 'replaying', bytesDone: 1500, bytesTotal: 2000, records: 150 },
+        { delayMs: 70, stage: 'replaying', bytesDone: 2000, bytesTotal: 2000, records: 200 },
+      ],
+    });
+    const client = new KeeperControlClient(keeper.socketPath);
+    const progressEvents: string[] = [];
+    const up = await client.update(
+      { source: slowHandover, wait: true, waitProbation: true },
+      {
+        timeoutMs: 2_000,
+        onProgress: (ev) => {
+          progressEvents.push(ev.event);
+        },
+      },
+    );
+    expect(up.ok).toBe(true);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    expect(progressEvents).toContain('starting');
+
+    // 3. Frozen-counter child during update activate MUST be killed at readyTimeoutMs and step back to slot b.
+    const frozenRelease = makeFakeDaemonRelease(join(root, 'slot-frozen'), {
+      version: '1.2.0',
+      dataDir,
+      startupFrozen: { intervalMs: 25, stage: 'replaying', bytesDone: 100, records: 5 },
+    });
+    const frozenRes = await client.update({ source: frozenRelease, wait: true, waitProbation: true });
+    expect(frozenRes.ok).toBe(false);
+    expect(frozenRes.code).toBe('activate_failed');
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    expect(keeper.getStatus().failed.some((f) => f.version === '1.2.0' && f.reason.includes('startup progress'))).toBe(true);
+
+    // 4. Silent child during initial boot enters `degraded` at readyTimeoutMs (and frozen child on initial boot too).
+    const silentDir = makeShortTempDir();
+    const silentSlots = join(silentDir, 'slots');
+    const silentData = join(silentDir, 'data');
+    mkdirSync(silentData, { recursive: true });
+    const silentRelease = makeFakeDaemonRelease(join(silentDir, 'slot-silent'), {
+      version: '1.0.0',
+      dataDir: silentData,
+      startupSilent: true,
+    });
+    const silentKeeper = new KeeperSupervisor({
+      slotsDir: silentSlots,
+      dataDir: silentData,
+      seedDir: silentRelease,
+      keeperVersion: '1.0.0',
+      ...fastTimings({
+        readyTimeoutMs: 120,
+        stepBackBackoffMs: [20],
+      }),
+    });
+    activeKeepers.push(silentKeeper);
+    await silentKeeper.start();
+    expect(silentKeeper.getStatus().state).toBe('degraded');
+    expect(silentKeeper.getStatus().startup).toBeUndefined();
+    expect(silentKeeper.getStatus().degradedReason).toContain('startup progress');
+  });
+
+  it('resets progress watermarks on stage change so smaller counters in compacting stay alive past readyTimeoutMs #TS-10', async () => {
+    const root = makeShortTempDir();
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'sqlite-data');
+
+    // Replaying has large counters (bytesDone=500_000, records=50_000, segmentsDone=5),
+    // then transitions into compacting with much smaller counters (100 -> 200 -> 300 -> 400)
+    // spanning well past readyTimeoutMs=250ms and crossing the 200ms status notification debounce.
+    const release = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      startupSequence: [
+        { delayMs: 20, stage: 'replaying', bytesDone: 300_000, bytesTotal: 500_000, records: 30_000, segmentsDone: 3, segmentsTotal: 5 },
+        { delayMs: 60, stage: 'replaying', bytesDone: 500_000, bytesTotal: 500_000, records: 50_000, segmentsDone: 5, segmentsTotal: 5 },
+        { delayMs: 60, stage: 'compacting', bytesDone: 100, bytesTotal: 400, records: 5, segmentsDone: 0, segmentsTotal: 2 },
+        { delayMs: 110, stage: 'compacting', bytesDone: 200, bytesTotal: 400, records: 10, segmentsDone: 1, segmentsTotal: 2 },
+        { delayMs: 110, stage: 'compacting', bytesDone: 300, bytesTotal: 400, records: 15, segmentsDone: 2, segmentsTotal: 2 },
+        { delayMs: 110, stage: 'compacting', bytesDone: 400, bytesTotal: 400, records: 20, segmentsDone: 2, segmentsTotal: 2 },
+      ],
+    });
+
+    const statuses: HostSlotsStatus[] = [];
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: release,
+      keeperVersion: '1.0.0',
+      onStatusChange: (s) => statuses.push(s),
+      ...fastTimings({
+        readyTimeoutMs: 250,
+        healthTimeoutMs: 400,
+        probationMs: 120,
+        healthIntervalMs: 30,
+        stepBackBackoffMs: [20],
+      }),
+    });
+    activeKeepers.push(keeper);
+
+    await keeper.start();
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(keeper.getStatus().startup).toBeUndefined();
+
+    const compactingUpdates = statuses
+      .filter((s) => s.state === 'starting' && s.startup?.stage === 'compacting')
+      .map((s) => s.startup?.bytesDone);
+    expect(compactingUpdates.length).toBeGreaterThanOrEqual(2);
+    expect(compactingUpdates[0]).toBe(100);
+    expect(compactingUpdates.at(-1)).toBeGreaterThan(100);
   });
 });

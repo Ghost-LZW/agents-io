@@ -7,6 +7,72 @@
       "required": [
         "t",
         "gen",
+        "pid",
+        "stage"
+      ],
+      "properties": {
+        "t": {
+          "const": "starting",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pid": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "const": "starting",
+              "type": "string"
+            },
+            {
+              "const": "replaying",
+              "type": "string"
+            },
+            {
+              "const": "compacting",
+              "type": "string"
+            },
+            {
+              "const": "reopening",
+              "type": "string"
+            }
+          ]
+        },
+        "bytesDone": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytesTotal": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "records": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "segmentsDone": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "segmentsTotal": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
         "version",
         "protocol",
         "schemaVersion",

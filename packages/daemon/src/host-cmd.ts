@@ -161,11 +161,31 @@ function formatDurationShort(ms: number): string {
   return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
+function formatStartupLine(startup: NonNullable<HostSlotsStatus['startup']>): string {
+  const parts: string[] = [];
+  const fmtBytes = (b: number) => (b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${(b / (1024 * 1024)).toFixed(1)} MiB`);
+  if (startup.bytesDone !== undefined && startup.bytesTotal !== undefined) {
+    parts.push(`${fmtBytes(startup.bytesDone)} / ${fmtBytes(startup.bytesTotal)}`);
+  } else if (startup.bytesDone !== undefined) {
+    parts.push(fmtBytes(startup.bytesDone));
+  }
+  if (startup.records !== undefined) parts.push(`${startup.records} records`);
+  if (startup.segmentsDone !== undefined && startup.segmentsTotal !== undefined) {
+    parts.push(`${startup.segmentsDone}/${startup.segmentsTotal} segments`);
+  }
+  const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+  const msg = startup.message ? ` — ${startup.message}` : '';
+  return `startup: ${startup.stage}${detail}${msg}`;
+}
+
 function formatHumanStatus(s: HostSlotsStatus): string {
   const lines: string[] = [];
   lines.push(
     `state: ${s.state}  active: ${s.activeSlot ?? 'none'}  current: ${s.currentSymlink ?? 'none'}  dbMinReader: ${s.dbMinReaderVersion}`,
   );
+  if (s.startup) {
+    lines.push(formatStartupLine(s.startup));
+  }
   const reloadHint = s.keeperRestartNeeded
     ? `, reload needed: aio host keeper-reload${s.keeperRestartReason ? ` (${s.keeperRestartReason})` : ''}`
     : s.keeperRestartReason

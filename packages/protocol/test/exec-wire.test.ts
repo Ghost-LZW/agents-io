@@ -105,7 +105,9 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
     expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
+    expect(errors(ExecExecutorFrame, { t: 'starting', stage: 'replaying', bytesDone: 1024, bytesTotal: 4096, records: 42, segmentsDone: 1, segmentsTotal: 2 })).toEqual([]);
+    expect(check(ExecExecutorFrame, { t: 'starting', stage: 'bogus' })).toBe(false);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
     expect(EXEC_CLOSE).toEqual({ handover: 1012, protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
@@ -254,7 +256,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   it('executor update wire frames, welcome.release, hello.update, and PlacementMachine update fields validate cleanly #PR-1 #EU-1 #EU-5', () => {
     const sha = 'a'.repeat(64);
     const release = { version: '0.2.0', format: 'portable-js' as const, sha256: sha, size: 1024, policy: 'offered' as const };
-    const report = { managed: true, state: 'offered' as const, targetVersion: '0.2.0', activeSlot: 'a' as const, keeperRestartNeeded: false };
+    const report = { managed: true, state: 'staging' as const, targetVersion: '0.2.0', activeSlot: 'a' as const, keeperRestartNeeded: false, progress: { bytesDone: 1024, bytesTotal: 2048, bytesPerSec: 20_480 }, errorCode: 'update_transfer_stalled' };
     expect(wire.EXEC_FEATURES.update).toBe('update');
     expect(wire.EXEC_HOST_FEATURES.update).toBe('update');
     expect(errors(ExecHostFrame, { t: 'welcome', v: 1, hostId: 'h_aaaaaaaaaaaaaaaa', hostEpoch: 1, linkEpoch: 1, limits: { maxFrame: 1024, window: { events: 1, bytes: 1024 } }, features: ['update'], release })).toEqual([]);

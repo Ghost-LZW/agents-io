@@ -233,6 +233,8 @@ export interface HostRuntimeOptions {
   totalOpenTabs?: () => number;
   /** Evict the oldest eligible idle tab across all host runtimes; returns whether one was closed. */
   evictOldestIdleTab?: () => Promise<boolean>;
+  /** Optional barrier awaited before `reopenObserved()` runs when initial observer scan runs off the blocking start path. */
+  waitObserverReady?: () => Promise<void>;
 }
 
 export class HostRuntime {
@@ -331,6 +333,9 @@ export class HostRuntime {
   private readonly sessionTokens = new Map<string, string>();
   private readonly reachRefusedWarned = new Set<string>();
   private readonly getUpdateReport: (() => Promise<ExecUpdateReport> | ExecUpdateReport) | undefined;
+  private readonly waitObserverReady: (() => Promise<void>) | undefined;
+  private reopenInFlight: Promise<void> | undefined;
+  private reopenAgain = false;
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -361,6 +366,7 @@ export class HostRuntime {
     this.stateDir = o.stateDir;
     this.reachSocket = o.reachSocket;
     this.getUpdateReport = o.getUpdateReport;
+    this.waitObserverReady = o.waitObserverReady;
   }
 
   // ---- remote agent reach tokens & env injection (P0-6, P0-7) -------------
@@ -1600,10 +1606,37 @@ export class HostRuntime {
    * cannot be reopened (its terminal agent exited and its transcript is gone) ends with `closed`.
    */
   async reopenObserved(): Promise<void> {
+    if (this.draining || this.stopped) return;
+    if (this.reopenInFlight) {
+      this.reopenAgain = true;
+      return this.reopenInFlight;
+    }
+    const run = (async () => {
+      try {
+        if (this.waitObserverReady) {
+          await this.waitObserverReady();
+        }
+        if (this.draining || this.stopped) return;
+        do {
+          if (this.draining || this.stopped) break;
+          this.reopenAgain = false;
+          await this.runReopenObservedOnce();
+        } while (this.reopenAgain);
+      } finally {
+        this.reopenInFlight = undefined;
+        this.reopenAgain = false;
+      }
+    })();
+    this.reopenInFlight = run;
+    return run;
+  }
+
+  private async runReopenObservedOnce(): Promise<void> {
     this.pruneEndedBindings(true);
     // Pane bindings (step 1c) first: their own reopen.
     await this.reopenPanes().catch((e: unknown) => this.log('error', `following pane sessions again: ${e instanceof Error ? e.message : String(e)}`));
     for (const b of [...this.journal.bindings.values()]) {
+      if (this.draining || this.stopped) break;
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
       if (b.nativeId === undefined) {
         this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
@@ -1861,24 +1894,53 @@ export class HostRuntime {
     return adoptedBids;
   }
 
-  /** Active `--settings` overlay paths held by adopted sessions and live panes (for deferred `session-files/` cleanup). */
+  /** Active `--settings` overlay paths held by adopted sessions, opening bindings, and live panes (for deferred `session-files/` cleanup). */
   keptSessionFiles(): Set<string> {
     const kept = new Set<string>();
+    const collectForBid = (bid: string) => {
+      for (const s of this.servers.values()) {
+        const sess = s.server.sessionOf(bid) as { settingsFile?: string } | undefined;
+        if (sess?.settingsFile) kept.add(sess.settingsFile);
+      }
+      for (const pa of this.paneAdapters.values()) {
+        const ps = pa.sessionFor(bid);
+        if (ps?.activeSettingsFile) kept.add(ps.activeSettingsFile);
+      }
+    };
     for (const [bid, live] of this.live) {
       const s = this.servers.get(live.instance)?.server.sessionOf(bid) as { settingsFile?: string } | undefined;
       if (s?.settingsFile) kept.add(s.settingsFile);
       const ps = this.paneAdapters.get(live.instance)?.sessionFor(bid);
       if (ps?.activeSettingsFile) kept.add(ps.activeSettingsFile);
     }
+    for (const bid of this.opening.keys()) collectForBid(bid);
+    for (const bid of this.journal.panes.keys()) {
+      for (const pa of this.paneAdapters.values()) {
+        const ps = pa.sessionFor(bid);
+        if (ps?.activeSettingsFile) kept.add(ps.activeSettingsFile);
+      }
+    }
     return kept;
   }
 
-  /** Active per-session attachment staging dirs held by live pane sessions (preserved across startup cleanup). */
+  /** Active per-session attachment staging dirs held by live, opening, and pane sessions (preserved across startup cleanup). */
   keptAttachDirs(): Set<string> {
     const kept = new Set<string>();
     for (const [bid, live] of this.live) {
       const ps = this.paneAdapters.get(live.instance)?.sessionFor(bid);
       if (ps?.activeAttachDir) kept.add(ps.activeAttachDir);
+    }
+    for (const bid of this.opening.keys()) {
+      for (const pa of this.paneAdapters.values()) {
+        const ps = pa.sessionFor(bid);
+        if (ps?.activeAttachDir) kept.add(ps.activeAttachDir);
+      }
+    }
+    for (const bid of this.journal.panes.keys()) {
+      for (const pa of this.paneAdapters.values()) {
+        const ps = pa.sessionFor(bid);
+        if (ps?.activeAttachDir) kept.add(ps.activeAttachDir);
+      }
     }
     return kept;
   }
@@ -2134,6 +2196,7 @@ export class HostRuntime {
     }
     await Promise.all([...this.live.values()].map((l) => l.credProxy?.close().catch(() => undefined)));
     const handover = opts?.handover === true;
+    await this.reopenInFlight?.catch(() => undefined);
     if (handover) {
       // Detach adopting adapters before flipping `stopped`, then flip `stopped` before tearing down
       // non-adopting servers so their shutdown cannot race `harness_exited` into the journal ahead

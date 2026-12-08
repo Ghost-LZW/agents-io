@@ -545,6 +545,7 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
         }
         if (!exec) {
           pendingDrain = { reason: msg.reason, outboxDrainMs: msg.outboxDrainMs, sendReleased: true };
+          startupAbort.abort();
           return;
         }
         await performDrain(msg.reason, msg.outboxDrainMs, true);
@@ -558,6 +559,8 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
     void handleMessage(raw);
   });
 
+  const startupAbort = new AbortController();
+
   const onKeeperDisconnect = () => {
     if (awaitingAdopt) return;
     ipcDisconnected = true;
@@ -568,7 +571,8 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
       process.exit(0);
     }
     if (!exec) {
-      pendingDrain = { reason: 'shutdown', outboxDrainMs: 2_000, sendReleased: false };
+      pendingDrain ??= { reason: 'shutdown', outboxDrainMs: 2_000, sendReleased: false };
+      startupAbort.abort();
       return;
     }
     void performDrain('shutdown', 2_000, false);
@@ -586,7 +590,8 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
       process.exit(0);
     }
     if (!exec) {
-      pendingDrain = { reason: 'shutdown', outboxDrainMs: 2_000, sendReleased: false };
+      pendingDrain ??= { reason: 'shutdown', outboxDrainMs: 2_000, sendReleased: false };
+      startupAbort.abort();
       return;
     }
     void performDrain('shutdown', 2_000, false);
@@ -640,11 +645,39 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
 
   // ---- Phase 2: Activate (or Direct Boot) ---------------------------------
   const activateStart = Date.now();
+  await sendIpc({
+    t: 'starting',
+    gen,
+    pid: process.pid,
+    stage: 'starting',
+  });
+  let lastStartupIpcAt = 0;
+  let lastStartupStage: string | null = null;
   try {
     exec = await runExecutor({
       stateDir: opts.stateDir,
       configPath: opts.configPath,
       log: opts.log,
+      signal: startupAbort.signal,
+      onStartupProgress: (p) => {
+        if (startupAbort.signal.aborted || draining) return;
+        const now = Date.now();
+        if (p.stage === lastStartupStage && now - lastStartupIpcAt < 200) return;
+        lastStartupStage = p.stage;
+        lastStartupIpcAt = now;
+        void sendIpc({
+          t: 'starting',
+          gen,
+          pid: process.pid,
+          stage: p.stage,
+          ...(p.bytesDone !== undefined ? { bytesDone: p.bytesDone } : {}),
+          ...(p.bytesTotal !== undefined ? { bytesTotal: p.bytesTotal } : {}),
+          ...(p.records !== undefined ? { records: p.records } : {}),
+          ...(p.segmentsDone !== undefined ? { segmentsDone: p.segmentsDone } : {}),
+          ...(p.segmentsTotal !== undefined ? { segmentsTotal: p.segmentsTotal } : {}),
+          ...(p.message !== undefined ? { message: p.message } : {}),
+        });
+      },
       ...(opts.observe ? { observe: opts.observe } : {}),
       keeper: {
         slotsDir,
@@ -672,6 +705,19 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
     });
     return 0;
   } catch (err) {
+    if (startupAbort.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      const drainNow = pendingDrain;
+      if (drainNow?.sendReleased) {
+        await sendIpc({
+          t: 'released',
+          gen,
+          clean: true,
+          drainedMs: 0,
+          channelsClosedAt: Date.now(),
+        });
+      }
+      return 0;
+    }
     opts.log('fatal', `activate failed: ${(err as Error).message}`);
     if (exec) await exec.stop().catch(() => undefined);
     await sendIpc({
