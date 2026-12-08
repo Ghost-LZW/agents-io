@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
 import { fileKeyOf } from '../../src/observe/discover.js';
 import { Observer } from '../../src/observe/observer.js';
-import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
+import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, ObserveHarness, type ObserveSession, type ObsCursor } from '../../src/observe/session.js';
 import { PaneHerdr } from '../../src/pane/herdr.js';
 import { claudeDir, fixture, psText, tmp } from './helpers.js';
 
@@ -1124,7 +1124,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     stops.push(() => h3.dispose());
     const sNoCur = await h3.open({ sessionKey: 'b-nocur', generation: 2, cwd: '/', run, resume: SESSION, options: { [OBSERVE_REOPEN_OPTION]: true } });
     const noCurEvs = await collect(sNoCur, () => false, 1500);
-    await sNoCur.ended;
+    await (sNoCur as ObserveSession).ended;
     expect(noCurEvs.some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed')).toBe(true);
 
     // 4. Bounded grace (3 consecutive scans) on transient multiplexer pane/session miss for agy:
@@ -1189,7 +1189,7 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     paneSession = undefined;
     rev += 1;
     const endedUnbind = await collect(sAg, () => false, 1000);
-    await sAg.ended;
+    await (sAg as ObserveSession).ended;
     expect(endedUnbind.some((e) => e.body.t === 'turn.completed' && e.body.error?.code === 'conversation_cleared')).toBe(true);
   });
 });

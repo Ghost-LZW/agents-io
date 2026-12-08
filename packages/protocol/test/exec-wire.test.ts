@@ -175,6 +175,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(wire.EXEC_HOST_FEATURES.observed512).toBe('observed.512');
     expect(wire.OBSERVED_STATES).toEqual(['running', 'idle', 'requires_action', 'unknown']);
     expect(wire.EXEC_ERRORS.observe_gone.retryable).toBe(false);
+    expect(wire.EXEC_ERRORS.observe_unavailable.retryable).toBe(true);
     expect(wire.EXEC_ERRORS.input_unavailable.retryable).toBe(false);
     expect(wire.EXEC_UNKNOWN_OUTCOME_CODES).toContain('process_exited');
     // Pane input (increment 4): a pane not ready is retried by the host; too long and an unconfirmed delivery are not.

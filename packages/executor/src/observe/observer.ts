@@ -68,12 +68,13 @@ export class Observer {
     return this.discovery.hasLiveOwner(owner);
   }
 
-  /** Scan now (one at a time: the discovery's); a changed list raises `rev` and tells the listeners. A failing scan keeps the last list. */
+  /** Scan now (one at a time: the discovery's); a changed list raises `rev` and tells listeners. Recovery from `failed` also tells listeners. */
   async scan(): Promise<ObservedLocal[]> {
     try {
       const list = await this.discovery.scan();
+      const recovered = this.failed;
       this.failed = false;
-      return this.adopt(list);
+      return this.adopt(list, recovered);
     } catch (e) {
       this.failed = true;
       this.o.log?.('warn', `observe: could not list terminal agents: ${(e as Error).message}`);
@@ -81,14 +82,17 @@ export class Observer {
     }
   }
 
-  private adopt(list: ObservedLocal[]): ObservedLocal[] {
+  private adopt(list: ObservedLocal[], recovered = false): ObservedLocal[] {
     this.list = list;
     this.at = Date.now();
     this.scanned = true;
     const wire = JSON.stringify(this.entries());
-    if (wire !== this.wire) {
+    const changed = wire !== this.wire;
+    if (changed) {
       this.wire = wire;
       this.rev += 1;
+    }
+    if (changed || recovered) {
       for (const fn of [...this.listeners]) {
         try {
           fn();

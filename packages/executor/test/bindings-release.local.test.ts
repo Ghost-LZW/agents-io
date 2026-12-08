@@ -202,7 +202,7 @@ afterEach(async () => {
   runtimes.length = 0;
 });
 
-function makeRuntime(opts: { journalDir?: string; maxBindings?: number; maxConcurrentHarnesses?: number } = {}) {
+function makeRuntime(opts: { journalDir?: string; maxBindings?: number; maxConcurrentHarnesses?: number; observer?: Observer } = {}) {
   const obsClaude = new ControllableAdapter('observe-claude');
   const obsCodex = new ControllableAdapter('observe-codex');
   const obsAgy = new ControllableAdapter('observe-agy');
@@ -220,7 +220,7 @@ function makeRuntime(opts: { journalDir?: string; maxBindings?: number; maxConcu
   const dir = opts.journalDir ?? tmp('aio-bind-journal-');
   const journal = Journal.open(dir);
   const logs: string[] = [];
-  const rt = new HostRuntime({ hostId: HOST_ID, journal, config: cfg, log: quietLog(logs) });
+  const rt = new HostRuntime({ hostId: HOST_ID, journal, config: cfg, log: quietLog(logs), ...(opts.observer ? { observer: opts.observer } : {}) });
   runtimes.push(rt);
   return { rt, journal, dir, cfg, obsClaude, obsCodex, obsAgy, drive, logs };
 }
@@ -542,9 +542,9 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     expect(closedEv.closed).toEqual({ reason: switchMsg });
   });
 
-  it('tracks hasLiveBinding, keeps observe bindings alive when reopenObserved hits observe_unavailable, and refreshes observer on resume', async () => {
+  it('tracks hasLiveBinding, keeps observe bindings alive when reopenObserved hits observe_unavailable, and recovers on unchanged scan + resume', async () => {
     const dir = tmp('aio-reopen-unavail-');
-    let psFails = true;
+    let psFails = false;
     const T = 1_796_000_000;
     const base = tmp('aio-reopen-claude-');
     const c = claudeDir(base);
@@ -571,6 +571,11 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     j0.append({ k: 'bind', bid: bObs, esid: 'e_aaaaaaaaaaaaaaaaaaaaaaaaaa', gen: 1, he: 1, harness: 'observe-claude', open: { harness: 'observe-claude', run, resume: nativeId }, nativeId }, true);
     j0.close();
 
+    // Prime initial scan so observer already holds the entry before failing.
+    await observer.scan();
+    const prevWire = JSON.stringify(observer.entries());
+    const prevRev = observer.rev;
+
     const { rt, obsClaude } = makeRuntime({ journalDir: dir, observer });
     expect(rt.hasLiveBinding(bObs)).toBe(false);
     obsClaude.open = async (args) => {
@@ -580,6 +585,7 @@ describe('exited bindings release and live-only maxBindings limit', () => {
       return s;
     };
 
+    psFails = true;
     await observer.scan();
     expect(observer.failed).toBe(true);
     await rt.reopenObserved();
@@ -587,13 +593,23 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     expect(rt.journal.bindings.get(bObs)?.ended).toBeFalsy();
     expect(rt.hasLiveBinding(bObs)).toBe(false);
 
-    // On resume() after ps recovers, snapshot(0) refreshes observer and reopenObserved() reopens the binding.
+    // Recovering with an unchanged entries() list (wire === prevWire, rev unchanged) still notifies HostRuntime and reopens bObs!
     psFails = false;
-    const link = new MockLink();
-    await rt.welcome(link, { t: 'welcome', v: 1, hostId: HOST_ID, hostEpoch: 1, linkEpoch: 1, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [] });
-    await rt.resume({ t: 'resume', acks: {}, racks: {}, bindings: { [bObs]: 'keep' }, jidKnown: true, syncN: 1 });
+    await observer.scan();
+    expect(observer.failed).toBe(false);
+    expect(observer.rev).toBe(prevRev);
+    expect(JSON.stringify(observer.entries())).toBe(prevWire);
     await waitFor(() => rt.hasLiveBinding(bObs));
     expect(rt.journal.bindings.get(bObs)?.ended).toBeFalsy();
+
+    // Also verify resume() runs snapshot(0) before reopenObserved() and opens unended bindings.
+    const bObs2 = bid('n');
+    rt.journal.append({ k: 'bind', bid: bObs2, esid: 'e_bbbbbbbbbbbbbbbbbbbbbbbbbb', gen: 1, he: 1, harness: 'observe-claude', open: { harness: 'observe-claude', run, resume: nativeId }, nativeId }, true);
+    const link = new MockLink();
+    await rt.welcome(link, { t: 'welcome', v: 1, hostId: HOST_ID, hostEpoch: 1, linkEpoch: 1, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [] });
+    await rt.resume({ t: 'resume', acks: {}, racks: {}, bindings: { [bObs]: 'keep', [bObs2]: 'keep' }, jidKnown: true, syncN: 1 });
+    await waitFor(() => rt.hasLiveBinding(bObs2));
+    expect(rt.journal.bindings.get(bObs2)?.ended).toBeFalsy();
   });
 
   it('driven() and launched() exclude only live bindings so interactive /resume of ended driven or closed pane sessions is observed', async () => {
@@ -615,29 +631,35 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     const liveDrivenId = '5b1e0c2a-1001-4c2d-9e3f-0a1b2c3d4e5f';
     const endedDrivenId = '5b1e0c2a-1002-4c2d-9e3f-0a1b2c3d4e5f';
     const closedPaneId = '5b1e0c2a-1003-4c2d-9e3f-0a1b2c3d4e5f';
-    for (const id of [liveDrivenId, endedDrivenId, closedPaneId]) {
+    const activePaneId = '5b1e0c2a-1004-4c2d-9e3f-0a1b2c3d4e5f';
+    for (const id of [liveDrivenId, endedDrivenId, closedPaneId, activePaneId]) {
       c.transcript(s.work, id, [{ type: 'user', message: { content: 'hi' } }]);
     }
 
-    // Seed journal with an ended driven binding and a closed pane binding before starting executor.
+    // Seed journal with an ended driven binding, a closed pane launch, and an active (unended) pane launch.
     const jDir = join(s.stateDir, 'hosts', HOST_ID, 'journal');
     const j0 = Journal.open(jDir);
     const bEnded = bid('d');
     const bPaneClosed = bid('p');
+    const bPaneActive = bid('a');
     j0.append({ k: 'bind', bid: bEnded, esid: 'e_dddddddddddddddddddddddddd', gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run }, nativeId: endedDrivenId }, true);
-    j0.append({ k: 'end', bid: bEnded, reason: 'closed' }, true);
+    j0.append({ k: 'end', bid: bEnded }, true);
     j0.append({ k: 'bind', bid: bPaneClosed, esid: 'e_pppppppppppppppppppppppppp', gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run, pane: { start: 'turn' } }, nativeId: closedPaneId }, true);
-    j0.append({ k: 'pane', bid: bPaneClosed, cid: 'o:1', step: 'launch', server: 'default', pane: 'w1:p2', pid: 9090, start: T - 500, uuid: closedPaneId, kind: 'claude-code' }, true);
-    j0.append({ k: 'end', bid: bPaneClosed, reason: 'closed' }, true);
+    j0.append({ k: 'launch', bid: bPaneClosed, cid: 'o:1', server: 'default', pane: 'w1:p2', pid: 9090, start: T - 500, uuid: closedPaneId, launchId: 'l_1', kind: 'claude-code' }, true);
+    j0.append({ k: 'end', bid: bPaneClosed }, true);
+    j0.append({ k: 'bind', bid: bPaneActive, esid: 'e_aaaaaaaaaaaaaaaaaaaaaaaaaa', gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run, pane: { start: 'turn' } }, nativeId: activePaneId }, true);
+    j0.append({ k: 'launch', bid: bPaneActive, cid: 'o:2', server: 'default', pane: 'w1:p3', pid: 9091, start: T - 400, uuid: activePaneId, launchId: 'l_2', kind: 'claude-code' }, true);
     j0.close();
 
-    // Three hand-opened `claude` processes (no `--resume` in argv):
+    // Hand-opened `claude` processes (no `--resume` in argv):
     // 9101 holds liveDrivenId (excluded only while bLive is live),
     // 9102 holds endedDrivenId (interactive /resume -> MUST be observed),
-    // 9103 holds closedPaneId (interactive /resume -> MUST be observed).
+    // 9103 holds closedPaneId (interactive /resume -> MUST be observed),
+    // 9104 holds activePaneId (excluded while active pane launch exists in journal).
     c.registry(9101, { sessionId: liveDrivenId, cwd: s.work, procStartSec: T, status: 'idle' });
     c.registry(9102, { sessionId: endedDrivenId, cwd: s.work, procStartSec: T + 1, status: 'idle' });
     c.registry(9103, { sessionId: closedPaneId, cwd: s.work, procStartSec: T + 2, status: 'idle' });
+    c.registry(9104, { sessionId: activePaneId, cwd: s.work, procStartSec: T + 3, status: 'idle' });
 
     const exec: RunningExecutor = await runExecutor({
       stateDir: s.stateDir,
@@ -653,6 +675,7 @@ describe('exited bindings release and live-only maxBindings limit', () => {
             { pid: 9101, ppid: 200, startSec: T, command: 'claude' },
             { pid: 9102, ppid: 200, startSec: T + 1, command: 'claude' },
             { pid: 9103, ppid: 200, startSec: T + 2, command: 'claude' },
+            { pid: 9104, ppid: 200, startSec: T + 3, command: 'claude' },
           ]),
         scanMs: 30,
       },
@@ -660,12 +683,16 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     try {
       await host.hello();
       host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+      const rt = exec.runtimes.get(HOST_ID)!;
+      expect(rt.journal.panes.has(bPaneClosed)).toBe(true);
+      expect(rt.journal.panes.has(bPaneActive)).toBe(true);
+
       const beforeIds = new Set((await exec.observer!.scan()).map((e) => e.entry.nativeId));
       expect(beforeIds.has(endedDrivenId)).toBe(true);
       expect(beforeIds.has(closedPaneId)).toBe(true);
+      expect(beforeIds.has(activePaneId)).toBe(false);
 
       // Open a live driven binding (`bLive`) on `claude` with `resume: liveDrivenId`: excluded while live, observed again once closed.
-      const rt = exec.runtimes.get(HOST_ID)!;
       const bLive = bid('l');
       const openRes = await host.cmd({ cid: execCid.open(bLive, 1, 1), n: 1, op: 'open', bid: bLive, gen: 1, he: 1, harness: 'claude', cwd: s.work, run, resume: liveDrivenId });
       expect(openRes.ok).toBe(true);
@@ -674,8 +701,9 @@ describe('exited bindings release and live-only maxBindings limit', () => {
       expect(whileLiveIds.has(liveDrivenId)).toBe(false);
       expect(whileLiveIds.has(endedDrivenId)).toBe(true);
       expect(whileLiveIds.has(closedPaneId)).toBe(true);
+      expect(whileLiveIds.has(activePaneId)).toBe(false);
 
-      const closeRes = await host.cmd({ cid: execCid.close(bLive, 2), n: 2, op: 'close', bid: bLive, gen: 1, he: 1, reason: 'test' });
+      const closeRes = await host.cmd({ cid: execCid.close(bLive, 1, 1), n: 2, op: 'close', bid: bLive, gen: 1, he: 1, reason: 'test' });
       expect(closeRes.ok).toBe(true);
       expect(rt.hasLiveBinding(bLive)).toBe(false);
       const afterCloseIds = new Set((await exec.observer!.scan()).map((e) => e.entry.nativeId));

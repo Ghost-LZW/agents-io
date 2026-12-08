@@ -188,7 +188,7 @@ const claudeDriver: PaneDriver = {
       } catch {
         continue;
       }
-      if (raw.procStart !== undefined && startSec !== undefined && !procStartMatches(raw.procStart, pid, startSec)) {
+      if (raw.procStart != null && startSec !== undefined && !procStartMatches(raw.procStart, pid, startSec)) {
         continue;
       }
       const sessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;

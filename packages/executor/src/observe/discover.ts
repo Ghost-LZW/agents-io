@@ -404,7 +404,7 @@ export function procStartMatches(
 ): boolean {
   if (typeof rawProcStart === 'string' && /^\d+$/.test(rawProcStart)) {
     const ticks = readTicks(pid);
-    if (ticks !== undefined && ticks.length > 0) return rawProcStart === ticks;
+    if (ticks !== undefined && ticks.length > 0 && rawProcStart === ticks) return true;
     const n = Number(rawProcStart);
     if (Number.isFinite(n) && n > 1e9) {
       const epochSec = n > 1e12 ? Math.floor(n / 1000) : n;
@@ -1048,7 +1048,6 @@ export class Discovery {
             if (resolvedHerdrId && held.has(resolvedHerdrId)) {
               const heldInfo = held.get(resolvedHerdrId)!;
               p.explicitId = resolvedHerdrId;
-              if (resolvedHerdrId === codexParentId && codexParentRes?.fromTranscript) branchBFallbacks.add(p);
               openPath = heldInfo.path;
               if (!p.cwd && heldInfo.cwd) {
                 p.cwd = heldInfo.cwd;
@@ -1061,12 +1060,14 @@ export class Discovery {
             }
           } else if (!codexPaneSub && herdrId && (!openClosedAll || herdrId !== prevBound?.nativeId)) {
             p.explicitId = herdrId;
-          } else if (codexParentId && !openClosedAll) {
+          } else if (codexParentId && !codexParentRes?.fromTranscript && !openClosedAll) {
             p.explicitId = codexParentId;
-            if (codexParentRes?.fromTranscript) branchBFallbacks.add(p);
           } else if (openSubagents.length > 0) {
             // Process holds only subagent rollout(s): it is a child harness process, never a standalone agent.
             p.notOurs = 'subagent';
+          } else if (codexParentId && !openClosedAll) {
+            p.explicitId = codexParentId;
+            branchBFallbacks.add(p);
           } else if (hint && !openClosedAll) {
             p.explicitId = hint;
           } else if (codexRawOpen?.unavailable || (anc.where.mux === 'herdr' && this.herdr !== undefined && (!herdr?.answered || herdr.incomplete) && !openClosedAll)) {
@@ -1091,12 +1092,42 @@ export class Discovery {
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
       meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
-    // If a stray child pane resolved its parent via transcript fallback while another process already
-    // holds that parent conversation, treat the stray pane as a subagent rather than a second parent.
+    // Collect direct (non-fallback) explicit holders across TTY and headless processes first so
+    // branch-(b) subagent-parent fallbacks resolve order-independently and never hijack a live
+    // parent or pick a random stray pane when multiple fallbacks target an exited parent.
+    const directHolders = new Set<string>();
+    for (const p of procs) {
+      if (!p.notOurs && !branchBFallbacks.has(p) && p.explicitId !== undefined) {
+        directHolders.add(`${p.kind}:${p.explicitId}`);
+      }
+    }
+    const headlessHolders: Array<{ key: string; held: HeldBy }> = [];
+    // Processes without a terminal (a headless `claude -p --resume X`: a script, the SDK, a driven binding) hold
+    // their ids too, by their argv or a live registry file (PL-7): never listed, but a start again counts them.
+    for (const row of rows) {
+      if (row.tty !== null || harnessOf(row.command) === undefined) continue;
+      const anc = ancestry(row, byPid);
+      if (anc.parentSame) continue;
+      const kind = harnessOf(row.command)!;
+      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
+      const ids = new Set([argvSessionId(row.command, kind), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
+      const held: HeldBy = { owner: `pid:${row.pid}:${row.startSec}`, pid: row.pid, startSec: row.startSec, agentsIo: anc.agentsIo, where: anc.where };
+      for (const id of ids) {
+        const k = `${kind}:${id}`;
+        directHolders.add(k);
+        headlessHolders.push({ key: k, held });
+      }
+    }
+    const fallbackCounts = new Map<string, number>();
     for (const p of branchBFallbacks) {
       if (p.explicitId === undefined) continue;
-      const claimedElsewhere = procs.some((other) => other !== p && other.kind === p.kind && other.explicitId === p.explicitId && !other.notOurs);
-      if (claimedElsewhere) {
+      const k = `${p.kind}:${p.explicitId}`;
+      fallbackCounts.set(k, (fallbackCounts.get(k) ?? 0) + 1);
+    }
+    for (const p of branchBFallbacks) {
+      if (p.explicitId === undefined) continue;
+      const k = `${p.kind}:${p.explicitId}`;
+      if (directHolders.has(k) || (fallbackCounts.get(k) ?? 0) > 1) {
         delete p.explicitId;
         delete p.cwd;
         delete p.cwdReal;
@@ -1117,17 +1148,8 @@ export class Discovery {
       const held: HeldBy = { owner: p.owner, pid: m.row.pid, startSec: p.startSec, agentsIo: p.agentsIo === true, where: m.where, ...(m.herdr ? { herdr: m.herdr } : {}) };
       for (const id of new Set([p.explicitId, p.argvId].filter((i): i is string => i !== undefined))) holders.set(`${p.kind}:${id}`, [...(holders.get(`${p.kind}:${id}`) ?? []), held]);
     }
-    // Processes without a terminal (a headless `claude -p --resume X`: a script, the SDK, a driven binding) hold
-    // their ids too, by their argv or a live registry file (PL-7): never listed, but a start again counts them.
-    for (const row of rows) {
-      if (row.tty !== null || harnessOf(row.command) === undefined) continue;
-      const anc = ancestry(row, byPid);
-      if (anc.parentSame) continue;
-      const kind = harnessOf(row.command)!;
-      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
-      const ids = new Set([argvSessionId(row.command, kind), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
-      const held: HeldBy = { owner: `pid:${row.pid}:${row.startSec}`, pid: row.pid, startSec: row.startSec, agentsIo: anc.agentsIo, where: anc.where };
-      for (const id of ids) holders.set(`${kind}:${id}`, [...(holders.get(`${kind}:${id}`) ?? []), held]);
+    for (const h of headlessHolders) {
+      holders.set(h.key, [...(holders.get(h.key) ?? []), h.held]);
     }
     this.holders = holders;
     const launchedList = [...(this.o.launched?.() ?? [])];

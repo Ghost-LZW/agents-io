@@ -750,6 +750,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
   it('validates Linux decimal procStart ticks via procStartMatches, falls back on non-Linux epoch strings, and populates pane.cwd for Claude herdrId', async () => {
     expect(procStartMatches('987654321', 501, T, () => '987654321')).toBe(true);
     expect(procStartMatches('987654321', 501, T, () => '111111')).toBe(false);
+    expect(procStartMatches(String(T), 501, T, () => '12345')).toBe(true);
     expect(procStartMatches(String(T), 501, T, () => undefined)).toBe(true);
     expect(procStartMatches(String(T * 1000 + 400), 501, T, () => undefined)).toBe(true);
     expect(procStartMatches('12345', 501, T, () => undefined)).toBe(false);
@@ -955,5 +956,127 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(byPid.has(704)).toBe(false);
     expect(byPid.get(705)).toMatchObject({ bound: true, nativeId: ccParent, cwd: '~/work/proj' });
     expect(byPid.get(706)).toMatchObject({ bound: true, nativeId: cxParent, cwd: '~/work/proj' });
+  });
+
+  it('prevents order-dependent branch-(b) hijack against headless/later TTY parents, blocks ambiguous dual stray panes, and keeps FD-only Codex subagents hidden', async () => {
+    const base = tmp();
+    const proj = join(base, 'work', 'proj');
+    mkdirSync(proj, { recursive: true });
+    const agyHome = join(base, 'agy');
+    const claude = claudeDir(base);
+    const codexHome = join(base, 'codex');
+    const codexDay = join(codexHome, 'sessions', '2026', '12', '08');
+    mkdirSync(codexDay, { recursive: true });
+
+    const writeAgy = (id: string, lines: unknown[]) => {
+      const logs = join(agyHome, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      const p = join(logs, 'transcript.jsonl');
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      return p;
+    };
+
+    const agHeadlessParent = '11111111-aaaa-4111-8111-111111111111';
+    const agSubOfHeadless = '22222222-aaaa-4222-8222-222222222222';
+    const agExitedParent = '33333333-aaaa-4333-8333-333333333333';
+    const agStrayA = '44444444-aaaa-4444-8444-444444444444';
+    const agStrayB = '55555555-aaaa-4555-8555-555555555555';
+    const ccLaterParent = '5b1e0c2a-aaaa-4c2d-9e3f-0a1b2c3d4e5f';
+    const ccStraySub = 'agent-stray-01';
+    const cxParent = '01000000-0000-7000-8000-000000000911';
+    const cxSub = '01000000-0000-7000-8000-000000000912';
+
+    writeAgy(agHeadlessParent, [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'headless parent' }]);
+    writeAgy(agSubOfHeadless, [{ step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: agHeadlessParent, content: 'sub' }]);
+    writeAgy(agExitedParent, [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'exited parent' }]);
+    writeAgy(agStrayA, [{ step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: agExitedParent, content: 'stray a' }]);
+    writeAgy(agStrayB, [{ step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: agExitedParent, content: 'stray b' }]);
+
+    const ccParentPath = claude.transcript(proj, ccLaterParent, [{ type: 'user', message: { content: 'cc parent' } }]);
+    const ccSubDir = join(claude.dir, 'projects', ccParentPath.split('/').slice(-2, -1)[0]!, ccLaterParent, 'subagents');
+    mkdirSync(ccSubDir, { recursive: true });
+    const ccSubPath = join(ccSubDir, `${ccStraySub}.jsonl`);
+    writeFileSync(ccSubPath, JSON.stringify({ type: 'user', isSidechain: true, sessionId: ccLaterParent, message: { content: 'sub' } }) + '\n');
+    // Real TTY parent appears AFTER the stray pane in `ps` order.
+    claude.registry(806, { sessionId: ccLaterParent, cwd: proj, procStartSec: T + 6, status: 'idle' });
+
+    writeFileSync(
+      join(codexDay, `rollout-2026-12-08T00-00-00-${cxParent}.jsonl`),
+      JSON.stringify({ timestamp: '2026-12-08T00:00:00.000Z', type: 'session_meta', payload: { id: cxParent, cwd: proj, originator: 'codex_cli_rs' } }) + '\n',
+    );
+    const cxSubRollout = join(codexDay, `rollout-2026-12-08T00-00-05-${cxSub}.jsonl`);
+    writeFileSync(
+      cxSubRollout,
+      JSON.stringify({
+        timestamp: '2026-12-08T00:00:05.000Z',
+        type: 'session_meta',
+        payload: { id: cxSub, cwd: proj, originator: 'codex_cli_rs', source: { subagent: { thread_spawn: { parent_thread_id: cxParent } } } },
+      }) + '\n',
+    );
+
+    const fakes: FakeProc[] = [
+      { pid: 10, ppid: 1, startSec: T - 100, command: 'herdr' },
+      { pid: 31, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 32, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 33, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 34, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 35, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 36, ppid: 10, startSec: T - 90, command: '-zsh' },
+      // Stray TTY pane pointing at agSubOfHeadless while real parent is headless (tty: null).
+      { pid: 801, ppid: 31, startSec: T, command: 'agy' },
+      { pid: 802, ppid: 1, tty: null, startSec: T - 10, command: `agy --conversation=${agHeadlessParent}` },
+      // Two stray panes both claiming exited parent agExitedParent -> BOTH must be treated as subagent!
+      { pid: 803, ppid: 32, startSec: T + 1, command: 'agy' },
+      { pid: 804, ppid: 33, startSec: T + 2, command: 'agy' },
+      // Stray Claude pane BEFORE real TTY parent in ps order -> stray is hidden, pid 806 keeps ccLaterParent!
+      { pid: 805, ppid: 34, startSec: T + 3, command: 'claude' },
+      { pid: 806, ppid: 35, startSec: T + 4, command: 'claude' },
+      // Codex process holding ONLY subagent rollout FD (openSubagents.length > 0, held.size === 0) -> hidden as subagent!
+      { pid: 807, ppid: 36, startSec: T + 5, command: 'codex' },
+    ];
+    const shellByPane: Record<string, number> = { 'w1:p1': 31, 'w1:p2': 32, 'w1:p3': 33, 'w1:p4': 34, 'w1:p5': 35, 'w1:p6': 36 };
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 't1', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agSubOfHeadless } },
+              { pane_id: 'w1:p2', terminal_id: 't2', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agStrayA } },
+              { pane_id: 'w1:p3', terminal_id: 't3', revision: 1, agent: 'agy', agent_status: 'working', cwd: proj, agent_session: { agent: 'agy', kind: 'id', value: agStrayB } },
+              { pane_id: 'w1:p4', terminal_id: 't4', revision: 1, agent: 'claude', agent_status: 'working', cwd: proj, agent_session: { agent: 'claude', kind: 'path', value: ccSubPath } },
+              { pane_id: 'w1:p5', terminal_id: 't5', revision: 1, agent: 'claude', agent_status: 'idle', cwd: proj, agent_session: { agent: 'claude', kind: 'id', value: ccLaterParent } },
+              { pane_id: 'w1:p6', terminal_id: 't6', revision: 1, agent: 'codex', agent_status: 'working', cwd: proj, agent_session: { agent: 'codex', kind: 'id', value: cxSub } },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const idx = args.indexOf('--pane');
+        const pid = idx >= 0 ? shellByPane[args[idx + 1]!] : undefined;
+        return pid ? JSON.stringify({ result: { process_info: { shell_pid: pid } } }) : undefined;
+      }
+      return undefined;
+    };
+
+    const d = new Discovery({
+      claudeConfigDirs: [claude.dir],
+      codexHomes: [codexHome],
+      agyHomes: [agyHome],
+      ps: () => psText(fakes),
+      openFiles: (pid) => (pid === 807 ? { cwd: proj, files: [cxSubRollout] } : { files: [] }),
+      home: base,
+      cwdRoots: [join(base, 'work')],
+      herdrExec,
+      now: () => (T + 10) * 1000,
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((e) => [e.pid, e.entry]));
+    expect(byPid.has(801)).toBe(false);
+    expect(byPid.has(803)).toBe(false);
+    expect(byPid.has(804)).toBe(false);
+    expect(byPid.has(805)).toBe(false);
+    expect(byPid.get(806)).toMatchObject({ bound: true, nativeId: ccLaterParent, cwd: '~/work/proj' });
+    expect(byPid.has(807)).toBe(false);
   });
 });
