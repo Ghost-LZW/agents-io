@@ -117,6 +117,7 @@ import {
   type HarnessEvent,
   type HarnessOpenArgs,
   type HarnessSession,
+  type KernelHttp,
   type KernelSubscription,
   type ModuleConnection,
   type HostRequestFrame,
@@ -539,6 +540,8 @@ export interface GatewayOptions {
   schemaVersion?: number;
   /** Override `MIN_READER_VERSION` for SQLite log metadata (testing only; defaults to `MIN_READER_VERSION`). */
   minReaderVersion?: number;
+  /** Shared host HTTP/WS mux seam (`KernelContext.http`, present on shared-host tenants; undefined standalone, TN-5). */
+  http?: KernelHttp;
 }
 
 /** Options for {@link Gateway.stop}. */
@@ -2104,7 +2107,7 @@ export class Gateway {
    * What each module's `KernelContext` reaches of the gateway (`kernelContext` namespaces it):
    * existing capabilities, late-bound through `ref` (set once the gateway is built, after setup).
    */
-  private static kernelBackend(ref: { gw?: Gateway }, log: LogFn): KernelBackend {
+  private static kernelBackend(ref: { gw?: Gateway }, log: LogFn, http?: KernelHttp): KernelBackend {
     const gw = (): Gateway => ref.gw!;
     return {
       ready: () => ref.gw !== undefined,
@@ -2452,6 +2455,7 @@ export class Gateway {
         gw().sessionTokens.revokeBinding(bid);
       },
       retryDeferredListen: () => gw().listen.manager.retryDeferred(),
+      ...(http ? { http } : {}),
     };
   }
 
@@ -2488,7 +2492,7 @@ export class Gateway {
       log: o.logger ?? defaultLog,
     });
     const ref: { gw?: Gateway } = {};
-    const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog);
+    const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog, o.http);
     // TS-1: acquire the kernel-reclaimed data-dir lock before modules.setup() and new Gateway()
     // open SQLite RW; release on any setup or construction failure.
     const hostLock = !o.log && o.config.logPath !== ':memory:' ? await HostLock.acquire(o.config.logPath) : undefined;

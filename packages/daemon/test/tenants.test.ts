@@ -55,6 +55,7 @@ describe('TN-3: what a tenant\'s config may say', () => {
     ['agUi', { agUi: {} }],
     ['executors.listen', { executors: { listen: { port: 7443 } } }],
     ['executors.publicUrl', { executors: { publicUrl: 'http://h:1' } }],
+    ['executors.local', { executors: { local: true } }],
   ];
 
   it.each(refused)('%s is refused, naming the key; a tenant in tenants.local may write it #TN-3', (key, raw) => {
@@ -80,9 +81,9 @@ describe('TN-3: what a tenant\'s config may say', () => {
     // A channel type without the mark.
     const notes: ChannelModule = { type: 'notes', entry: {}, resolve: (e) => e, create: () => ({ adapter: new FakeChannel('notes') }) };
     expect(errorOf(() => asTenant({ channels: [{ type: 'notes' }] }, { channelRegistry: new ChannelRegistry([notes]) }))).toContain('channels[0].type: channel type "notes" is not tenantSafe');
-    // The built-in tenant-safe ones resolve: lark-bot, mail, the remote kind.
+    // The built-in tenant-safe ones resolve: lark-bot, mail, mailbox, the remote kind.
     const ok = asTenant({ channels: [lark('cli_a', 'a'), { type: 'mail', account: 'm', config: { imap: { host: 'imap.example.com', port: 993, secure: true, auth: { user: 'me' } }, smtp: { host: 'smtp.example.com', port: 465, secure: true }, from: 'me@example.com' } }] }, { env: { LARK_SECRET: 's' } });
-    expect(ok.channels.map((c) => c.type)).toEqual(['lark-bot', 'mail']);
+    expect(ok.channels.map((c) => c.type)).toEqual(['lark-bot', 'mail', 'mailbox']);
     expect(ok.harnesses.main!.kind).toBe('remote');
     expect(ok.tenant).toEqual(carol);
     // Its data defaults to its own directory, never the operator's.
@@ -232,11 +233,11 @@ describe('TN-6: one platform account, one tenant', () => {
       },
     });
     const view = (name: string) => h.tenants.list().find((t) => t.name === name)!;
-    // The host's own config gets the implicit agent mailbox (CF-4); a tenant not in tenants.local none (TN-3).
+    // Both the host and tenant-safe tenants get the implicit agent mailbox (CF-4, TN-3).
     expect(view('').channels).toEqual(['lark-bot (default)', 'mailbox (me)']);
-    expect(view('alice')).toMatchObject({ state: 'running', channels: ['lark-bot (default)'] });
+    expect(view('alice')).toMatchObject({ state: 'running', channels: ['lark-bot (default)', 'mailbox (me)'] });
     // erin runs, without the two accounts others hold.
-    expect(view('erin')).toMatchObject({ state: 'running', channels: ['lark-bot (b)', `lark-bot (x): ${ACCOUNT_HELD}`, `lark-bot (h): ${ACCOUNT_HELD}`] });
+    expect(view('erin')).toMatchObject({ state: 'running', channels: ['lark-bot (b)', 'mailbox (me)', `lark-bot (x): ${ACCOUNT_HELD}`, `lark-bot (h): ${ACCOUNT_HELD}`] });
     expect(h.lines).toContain(`[aio erin] error: channel lark-bot (x) not started: ${ACCOUNT_HELD}`);
     const claims = () => JSON.parse(readFileSync(join(h.dir, 'tenants', ACCOUNTS_FILE), 'utf8')).accounts;
     expect(claims()).toEqual([
@@ -250,7 +251,7 @@ describe('TN-6: one platform account, one tenant', () => {
     write(join(h.dir, 'tenants', 'alice', 'aio.config.json'), { dataDir: '.', harnesses: REMOTE, channels: [lark('cli_erin')] });
     const r = await h.tenants.apply('alice');
     expect(r.action).toBe('channels');
-    expect(r.tenant.channels).toEqual([`lark-bot (default): ${ACCOUNT_HELD}`]);
+    expect(r.tenant.channels).toEqual(['mailbox (me)', `lark-bot (default): ${ACCOUNT_HELD}`]);
     expect(view('erin').channels).toContain('lark-bot (b)');
     expect(claims().map((c: { account: string; tenant: string }) => `${c.tenant}:${c.account}`)).toEqual(['erin:feishu:cli_erin', ':feishu:cli_host']);
 
@@ -259,7 +260,7 @@ describe('TN-6: one platform account, one tenant', () => {
     expect(existsSync(join(h.dir, 'tenants', 'alice'))).toBe(false);
     const b = await h.tenants.apply('erin');
     expect(b.action).toBe('channels');
-    expect(b.tenant.channels).toEqual(['lark-bot (b)', 'lark-bot (x)', `lark-bot (h): ${ACCOUNT_HELD}`]);
+    expect(b.tenant.channels).toEqual(['lark-bot (b)', 'mailbox (me)', 'lark-bot (x)', `lark-bot (h): ${ACCOUNT_HELD}`]);
     expect(claims().map((c: { account: string; tenant: string }) => `${c.tenant}:${c.account}`)).toEqual(['erin:feishu:cli_erin', ':feishu:cli_host', 'erin:feishu:cli_x']);
   });
 });
@@ -298,7 +299,7 @@ describe('TN-6: the registry and the platform account keys', () => {
     writeFileSync(file, '{"accounts": [');
     write(join(h.dir, 'tenants', 'alice', 'aio.config.json'), { dataDir: '.', harnesses: REMOTE, channels: [lark('cli_y')] });
     const r = await h.tenants.apply('alice');
-    expect(r.tenant.channels).toEqual([`lark-bot (default): ${ACCOUNT_UNKNOWN}`]);
+    expect(r.tenant.channels).toEqual(['mailbox (me)', `lark-bot (default): ${ACCOUNT_UNKNOWN}`]);
     expect(readFileSync(file, 'utf8')).toBe('{"accounts": [');
     await expect(h.tenants.remove('alice', false)).rejects.toThrow(/account registry .* unreadable/);
     expect(existsSync(join(h.dir, 'tenants', 'alice', 'aio.config.json'))).toBe(true);
@@ -436,7 +437,7 @@ describe('TN-1: a tenant\'s own socket and token', () => {
 
 describe('the registries a tenant is resolved with', () => {
   it('mark lark-bot, mail, the remote kind and kernel-logic feature modules tenantSafe, and nothing that spawns, binds or drives the host\'s sessions #TN-3', () => {
-    expect(builtinChannels.modules.filter((m) => m.tenantSafe).map((m) => m.type)).toEqual(['lark-bot', 'mail']);
+    expect(builtinChannels.modules.filter((m) => m.tenantSafe).map((m) => m.type)).toEqual(['lark-bot', 'mail', 'mailbox']);
     expect(builtinHarnesses.modules.filter((m) => m.tenantSafe).map((m) => m.kind)).toEqual(['remote']);
     expect(builtinModules.modules.filter((r) => !r.manifest.tenantSafe).map((r) => r.manifest.id)).toEqual(['acp-server', 'ag-ui', 'native-dispatch', 'persona-runtime', 'external-mcp']);
   });

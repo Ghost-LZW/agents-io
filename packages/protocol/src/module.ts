@@ -1,4 +1,6 @@
 import type { Static, TSchema } from '@sinclair/typebox';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { Attention } from './attention.js';
@@ -915,6 +917,53 @@ export interface KernelSlots {
   onChange(fn: (status: HostSlotsStatus) => void): () => void;
 }
 
+/** Shared-mux HTTP surface name (`KernelContext.http.mount`). */
+export type HttpSurface = 'executors' | 'console' | 'mailbox';
+
+/** Bounded per-address rate-limit context passed to mounted `HttpMux` handlers. */
+export interface MuxRateCtx {
+  limited(): boolean;
+  noteFailure(): void;
+  /** Release an in-flight WebSocket upgrade slot once the handshake finishes or is refused. */
+  releaseUpgrade?(): void;
+}
+
+/** Handler mounted onto a shared host `HttpMux` for one tenant and `subPath`. */
+export interface HttpMountHandler {
+  /**
+   * Handle an HTTP request. `subPath` is the sanitized pathname relative to the tenant prefix
+   * (without `/t/<name>` and without query string).
+   */
+  request(req: IncomingMessage, res: ServerResponse, subPath: string, rate: MuxRateCtx): void | Promise<void>;
+  /**
+   * Handle a WebSocket upgrade. `subPath` is the sanitized pathname relative to the tenant prefix
+   * (without `/t/<name>` and without query string).
+   */
+  upgrade?(req: IncomingMessage, socket: Duplex, head: Buffer, subPath: string, rate: MuxRateCtx): void;
+}
+
+/** Handle returned by `KernelHttp.mount` for computing URLs and detaching that tenant's mount. */
+export interface HttpMountHandle {
+  /** Bound loopback URL + `/t/<name>` (empty suffix for the default tenant). */
+  readonly localUrl: string;
+  /** Public URL + `/t/<name>` (empty suffix for the default tenant). */
+  readonly baseUrl: string;
+  /** Tenant URL prefix (`"/t/<name>"`, or `""` for the default tenant). */
+  readonly pathPrefix: string;
+  /** Detaches this mount only; never closes the shared `http.Server`. */
+  unmount(): Promise<void>;
+}
+
+/**
+ * Shared-host HTTP/WS mux seam (`KernelContext.http`, docs/design/tenants §15.2).
+ * Present on every shared-host tenant (even when a surface is off); undefined standalone (TN-5).
+ */
+export interface KernelHttp {
+  /** `false` for the default tenant and `tenants.local`; `true` for non-local tenants. */
+  readonly nonLocal: boolean;
+  mount(surface: HttpSurface, subPath: string, handler: HttpMountHandler): HttpMountHandle | undefined;
+}
+
 /**
  * Owner-managed IO rules (`KernelContext.rules`, feature `io.rules`).
  * Strictly owner-only (`ID-10`); agents, peers, and backend keys are refused.
@@ -1570,4 +1619,6 @@ export interface KernelContext {
   revokeBindingTokens?(bid: string): void;
   /** Retry deferred wake deliveries after a machine comes live. */
   retryDeferredListen?(): void;
+  /** Shared host HTTP/WS mux seam; present on shared-host tenants, undefined standalone (TN-5). */
+  readonly http?: KernelHttp;
 }

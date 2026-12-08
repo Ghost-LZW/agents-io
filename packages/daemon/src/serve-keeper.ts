@@ -386,6 +386,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
           ? gw.stop(stopOpts).catch((e: Error) => ({ clean: false, timedOut: [`gateway:${e.message}`], channelsClosedAt: Date.now() }))
           : Promise.resolve({ clean: true, timedOut: [] as string[], channelsClosedAt: Date.now() }),
       ]);
+      if (tenants) {
+        await tenants.closeListeners().catch((e: Error) => {
+          console.error(`[aio] warn: closeListeners failed during drain: ${e.message}`);
+        });
+      }
 
       const timedOut = [...tenantRes.timedOut, ...gwRes.timedOut];
       const clean = tenantRes.clean && gwRes.clean && timedOut.length === 0;
@@ -802,9 +807,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       ...(testHooks ? { testHooks: true } : {}),
     });
     tenants = tenantSup;
+    await tenantSup.startListeners(c);
 
     let startedGw: Gateway;
     try {
+      const http = tenantSup.httpFor('', true);
       startedGw = await Gateway.start({
         config: c,
         ...registries,
@@ -818,6 +825,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
         logger: (level, msg) => console.error(`[aio] ${level}: ${msg}`),
         claimAccounts: tenantSup.claimFor(''),
         tenantFrames: tenantSup,
+        ...(http ? { http } : {}),
       });
     } catch (e) {
       if (e instanceof TokenError) throw new ConfigError(e.message);
@@ -872,9 +880,12 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     return 0;
   } catch (err) {
     console.error(`[aio] fatal (activate): ${(err as Error).message}`);
-    // Clean up any partial gateway/tenants before exiting with fatal.
-    if (tenants) await tenants.stopAll({ handover: true, outboxDrainMs: 500 }).catch(() => undefined);
-    if (gw) await gw.stop({ handover: true, outboxDrainMs: 500 }).catch(() => undefined);
+    // Clean up any partial gateway/tenants before closing shared listeners and exiting with fatal.
+    await Promise.all([
+      tenants ? tenants.stopAll({ handover: true, outboxDrainMs: 500 }).catch(() => undefined) : Promise.resolve(),
+      gw ? gw.stop({ handover: true, outboxDrainMs: 500 }).catch(() => undefined) : Promise.resolve(),
+    ]);
+    if (tenants) await tenants.closeListeners().catch(() => undefined);
     await sendIpc({
       t: 'fatal',
       gen,

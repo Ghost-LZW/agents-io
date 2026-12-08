@@ -2,9 +2,11 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname, join } from 'node:path';
 import {
   ConfigError,
+  HttpMux,
   TENANT_NAME,
   canonical,
   checkHarnessModule,
+  isImplicitChannel,
   readConfigFile,
   tenantsSettings,
   type ChannelRegistry,
@@ -18,7 +20,7 @@ import {
   type TenantFrames,
   type TenantsSettings,
 } from '@agents-io/kernel';
-import type { HostRequestFrame, TenantApplyResult, TenantListResult, TenantRemoveResult, TenantView } from '@agents-io/protocol';
+import { EXEC_LIMITS, type HostRequestFrame, type KernelHttp, type TenantApplyResult, type TenantListResult, type TenantRemoveResult, type TenantView } from '@agents-io/protocol';
 import { DEFAULT_REMOTE_TARGET, builtinChannels } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 
@@ -309,6 +311,8 @@ export class Tenants implements TenantFrames {
   private registry: AccountRegistry | undefined;
   private readonly kernels = new Map<string, Kernel>();
   private host: Gateway | undefined;
+  private executorsMux: HttpMux | undefined;
+  private mailboxMux: HttpMux | undefined;
   /** `tenant.*` one at a time. */
   private queue: Promise<unknown> = Promise.resolve();
   private stopping = false;
@@ -347,6 +351,75 @@ export class Tenants implements TenantFrames {
   /** The host serves tenants (its config has a `tenants` section). */
   enabled(): boolean {
     return this.settings !== undefined;
+  }
+
+  /**
+   * Bind shared `HttpMux` listeners configured on the host (`executors` and explicit `mailbox`).
+   * No-op when `tenants` is absent (TN-5); binds zero ports in `new Tenants()` / `prepareAll()`.
+   */
+  async startListeners(hostConfig?: Config): Promise<void> {
+    this.refresh();
+    if (!this.settings || this.stopping || this.executorsMux || this.mailboxMux) return;
+    const cfg = hostConfig ?? loadConfig({ path: this.o.configPath, ...this.o.registries });
+    try {
+      const execMod = cfg.modules?.find((m) => m.id === 'executors' && m.enabled);
+      if (execMod) {
+        const s = execMod.config as { listen?: { host?: string; port?: number }; publicUrl?: string } | undefined;
+        this.executorsMux = new HttpMux({
+          surface: 'executors',
+          host: s?.listen?.host ?? '0.0.0.0',
+          port: s?.listen?.port ?? 7443,
+          ...(s?.publicUrl ? { publicUrl: s.publicUrl } : {}),
+          headersTimeout: EXEC_LIMITS.handshakeMs,
+        });
+        const addr = await this.executorsMux.start();
+        this.print(`[aio] shared executors mux listening on ${addr.address}:${addr.port}`);
+      }
+      const mb = cfg.channels.find((ch) => ch.type === 'mailbox' && !isImplicitChannel(ch));
+      if (mb && mb.enabled !== false && mb.listen !== false) {
+        const listen = mb.listen as { host?: string; port?: number } | undefined;
+        const publicUrl = typeof mb.publicUrl === 'string' ? mb.publicUrl : undefined;
+        this.mailboxMux = new HttpMux({
+          surface: 'mailbox',
+          host: listen?.host ?? '0.0.0.0',
+          port: listen?.port ?? 7445,
+          ...(publicUrl ? { publicUrl } : {}),
+        });
+        const addr = await this.mailboxMux.start();
+        this.print(`[aio] shared mailbox mux listening on ${addr.address}:${addr.port}`);
+      }
+      for (const name of tenantNames(this.settings)) this.syncMuxTenant(name, true);
+    } catch (e) {
+      await this.closeListeners().catch(() => undefined);
+      throw e;
+    }
+  }
+
+  /** Close all shared `HttpMux` listeners (call only after all gateways have stopped). */
+  async closeListeners(): Promise<void> {
+    const muxes = [this.executorsMux, this.mailboxMux].filter((m): m is HttpMux => m !== undefined);
+    this.executorsMux = undefined;
+    this.mailboxMux = undefined;
+    await Promise.all(muxes.map((m) => m.close().catch(() => undefined)));
+  }
+
+  /** Shared-host `KernelHttp` view for a tenant (`undefined` when `tenants` is off, TN-5). */
+  httpFor(tenantName: string, local?: boolean): KernelHttp | undefined {
+    if (!this.enabled()) return undefined;
+    const isLocal = tenantName === '' || local === true;
+    return {
+      nonLocal: !isLocal,
+      mount: (surface, subPath, handler) => {
+        const mux = surface === 'executors' ? this.executorsMux : surface === 'mailbox' ? this.mailboxMux : undefined;
+        if (!mux || !mux.isListening()) return undefined;
+        return mux.mount(tenantName, subPath, handler);
+      },
+    };
+  }
+
+  private syncMuxTenant(name: string, stopped: boolean): void {
+    this.executorsMux?.setTenantStopped(name, stopped);
+    this.mailboxMux?.setTenantStopped(name, stopped);
   }
 
   /** `GatewayOptions.claimAccounts` of one tenant's kernel (`""`: the default tenant's); claims nothing while the host has no tenants (TN-5). */
@@ -404,8 +477,13 @@ export class Tenants implements TenantFrames {
     const toStart: string[] = [];
     for (const name of names) {
       if (this.stopping) break;
-      if (readMeta(tenantDir(s, name)).stopped) this.kernels.set(name, { name, state: 'stopped' });
-      else toStart.push(name);
+      if (readMeta(tenantDir(s, name)).stopped) {
+        this.kernels.set(name, { name, state: 'stopped' });
+        this.syncMuxTenant(name, true);
+      } else {
+        this.syncMuxTenant(name, true);
+        toStart.push(name);
+      }
     }
 
     // Prepare configs with bounded parallelism, preserving deterministic name order for account claims.
@@ -447,6 +525,7 @@ export class Tenants implements TenantFrames {
         const k: Kernel = { name, state: 'failed', reason: err.message };
         log('error', `not started: ${k.reason}`);
         this.kernels.set(name, k);
+        this.syncMuxTenant(name, true);
         return;
       }
       const k = await this.startKernel(name, preparedMap.get(name));
@@ -493,23 +572,28 @@ export class Tenants implements TenantFrames {
 
   private async startKernel(name: string, prepared?: Prepared): Promise<Kernel> {
     const log: LogFn = (level, msg) => this.print(`[aio ${name}] ${level}: ${msg}`);
+    this.syncMuxTenant(name, true);
     let k: Kernel;
     try {
       const { config, registries, shape } = prepared ?? (await this.prepare(name));
       for (const w of config.warnings ?? []) log('warn', w);
       const start = this.o.start ?? ((o: GatewayOptions) => Gateway.start(o));
+      const http = this.httpFor(name, config.tenant?.local);
       const gw = await start({
         config,
         ...registries,
         console: false,
         logger: log,
         claimAccounts: this.claimFor(name),
+        ...(http ? { http } : {}),
         ...(this.o.testHooks ? { testHooks: true } : {}),
       });
       k = { name, state: 'running', gw, shape };
+      this.syncMuxTenant(name, false);
       log('info', `serving on ${config.socketPath}; channels: ${config.channels.map((c) => c.type).join(', ') || 'none'}; owners: ${config.policy.owners.length}`);
     } catch (e) {
       k = { name, state: 'failed', reason: (e as Error).message };
+      this.syncMuxTenant(name, true);
       log('error', `not started: ${k.reason}`);
     }
     this.kernels.set(name, k);
@@ -532,6 +616,7 @@ export class Tenants implements TenantFrames {
       }
     }
     this.kernels.set(name, { name, state: 'stopped' });
+    this.syncMuxTenant(name, true);
     return res;
   }
 
@@ -672,6 +757,7 @@ export class Tenants implements TenantFrames {
     await this.stopKernel(name);
     const r = removeTenantDir(s, name, purge);
     this.kernels.delete(name);
+    this.syncMuxTenant(name, false);
     this.registry?.release(name);
     return r;
   }

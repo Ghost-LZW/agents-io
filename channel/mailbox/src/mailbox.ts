@@ -103,6 +103,7 @@ export class Mailbox implements MailboxCore {
   private readonly backoff: { firstMs: number; maxMs: number };
   private readonly pollWaitS: number;
   private listener: MailboxListener | undefined;
+  private mountedUrl: string | undefined;
   private port: number | undefined;
   private listenError: string | undefined;
   private running = false;
@@ -153,6 +154,9 @@ export class Mailbox implements MailboxCore {
     this.waiters.clear();
     this.watchers.clear();
     await this.listener?.close();
+    this.listener = undefined;
+    this.mountedUrl = undefined;
+    this.port = undefined;
     this.running = false;
   }
 
@@ -177,19 +181,30 @@ export class Mailbox implements MailboxCore {
     this.running = true;
     const l = this.settings.listen;
     if (l !== false) {
-      this.listener = new MailboxListener({
+      const listener = new MailboxListener({
         pair: (b) => this.pairIn(b),
         events: (t, b) => this.eventsIn(t, b),
         poll: (t, a) => this.pollIn(t, a),
       });
-      try {
-        this.port = await this.listener.listen(l.host, l.port);
-        this.listenError = undefined;
-        this.kernel.log('info', `mailbox: listening on ${l.host}:${this.port}; links use ${this.publicUrl()}`);
-      } catch (e) {
-        this.listener = undefined;
-        this.listenError = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-        this.kernel.log('warn', `mailbox: cannot listen on ${l.host}:${l.port} (${this.listenError}); letters arrive by polling only`);
+      if (this.kernel.http) {
+        const handle = this.kernel.http.mount('mailbox', PREFIX, listener.mountHandler());
+        if (handle) {
+          listener.attachMount(handle);
+          this.listener = listener;
+          this.mountedUrl = handle.baseUrl;
+          this.listenError = undefined;
+          this.kernel.log('info', `mailbox: mounted on shared listener; links use ${this.publicUrl()}`);
+        } else if (this.kernel.http.nonLocal) {
+          // Non-local tenant with no shared mailbox mux on host: poll-only (zero bound ports, TN-3).
+          this.listener = undefined;
+          this.mountedUrl = undefined;
+          this.listenError = undefined;
+          this.kernel.log('info', 'mailbox: no shared mailbox listener on host; running poll-only');
+        } else {
+          await this.listenStandalone(listener, l);
+        }
+      } else {
+        await this.listenStandalone(listener, l);
       }
     }
     // A new port or publicUrl reaches every pal without re-pairing (§3.2): pushed, or taken by their next poll.
@@ -216,7 +231,21 @@ export class Mailbox implements MailboxCore {
     return { id: this.myId(), name: (this.settings.name ?? this.store.me('name') ?? hostname().split('.')[0] ?? 'me').slice(0, LIMITS.name), bio: this.settings.bio ?? this.store.me('bio') ?? '' };
   }
 
+  private async listenStandalone(listener: MailboxListener, l: { host: string; port: number }): Promise<void> {
+    this.listener = listener;
+    try {
+      this.port = await listener.listen(l.host, l.port);
+      this.listenError = undefined;
+      this.kernel.log('info', `mailbox: listening on ${l.host}:${this.port}; links use ${this.publicUrl()}`);
+    } catch (e) {
+      this.listener = undefined;
+      this.listenError = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+      this.kernel.log('warn', `mailbox: cannot listen on ${l.host}:${l.port} (${this.listenError}); letters arrive by polling only`);
+    }
+  }
+
   private publicUrl(): string | undefined {
+    if (this.mountedUrl) return this.mountedUrl;
     if (this.settings.publicUrl) return this.settings.publicUrl;
     const l = this.settings.listen;
     if (l === false || this.port === undefined) return undefined;

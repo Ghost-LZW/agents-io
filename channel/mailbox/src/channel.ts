@@ -192,9 +192,20 @@ export class MailboxAdapter implements ChannelAdapter {
 export const mailboxChannelModule: ChannelModule<MailboxChannelEntry, MailboxSettings> = {
   type: MAILBOX,
   ids: [MAILBOX],
-  // Not tenantSafe: its listener binds a port on the host (a tenant gets no implicit entry, TN-3).
+  // Mounted onto the host's shared mux when present; poll-only on non-local tenants without a mux (TN-3).
+  tenantSafe: true,
   entry: Keys,
-  resolve: (e) => resolveMailbox(e),
+  resolve: (e, ctx) => {
+    if (ctx.tenant && !ctx.tenant.local) {
+      if (e.listen !== undefined && e.listen !== false) {
+        ctx.fail(`${ctx.where}.listen: the host sets a tenant's mailbox listener (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
+      }
+      if (e.publicUrl !== undefined) {
+        ctx.fail(`${ctx.where}.publicUrl: the host sets a tenant's mailbox listener (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
+      }
+    }
+    return resolveMailbox(e);
+  },
   validateAll: (entries, ctx) => {
     if (entries.length > 1) ctx.fail(`channels[${entries[1]!.index}]: one mailbox entry per daemon (the first is channels[${entries[0]!.index}])`);
   },
