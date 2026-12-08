@@ -188,6 +188,24 @@
           },
           "legacyForceReminderStage": {
             "type": "boolean"
+          },
+          "burst": {
+            "type": "object",
+            "required": [
+              "maxPerWindow",
+              "windowMs"
+            ],
+            "properties": {
+              "maxPerWindow": {
+                "minimum": 1,
+                "maximum": 100,
+                "type": "integer"
+              },
+              "windowMs": {
+                "minimum": 1000,
+                "type": "integer"
+              }
+            }
           }
         }
       }
@@ -360,6 +378,24 @@
           },
           "legacyForceReminderStage": {
             "type": "boolean"
+          },
+          "burst": {
+            "type": "object",
+            "required": [
+              "maxPerWindow",
+              "windowMs"
+            ],
+            "properties": {
+              "maxPerWindow": {
+                "minimum": 1,
+                "maximum": 100,
+                "type": "integer"
+              },
+              "windowMs": {
+                "minimum": 1000,
+                "type": "integer"
+              }
+            }
           }
         }
       }
@@ -532,6 +568,24 @@
           },
           "legacyForceReminderStage": {
             "type": "boolean"
+          },
+          "burst": {
+            "type": "object",
+            "required": [
+              "maxPerWindow",
+              "windowMs"
+            ],
+            "properties": {
+              "maxPerWindow": {
+                "minimum": 1,
+                "maximum": 100,
+                "type": "integer"
+              },
+              "windowMs": {
+                "minimum": 1000,
+                "type": "integer"
+              }
+            }
           }
         }
       }
@@ -702,6 +756,24 @@
         },
         "legacyForceReminderStage": {
           "type": "boolean"
+        },
+        "burst": {
+          "type": "object",
+          "required": [
+            "maxPerWindow",
+            "windowMs"
+          ],
+          "properties": {
+            "maxPerWindow": {
+              "minimum": 1,
+              "maximum": 100,
+              "type": "integer"
+            },
+            "windowMs": {
+              "minimum": 1000,
+              "type": "integer"
+            }
+          }
         }
       }
     },
@@ -871,6 +943,24 @@
         },
         "legacyForceReminderStage": {
           "type": "boolean"
+        },
+        "burst": {
+          "type": "object",
+          "required": [
+            "maxPerWindow",
+            "windowMs"
+          ],
+          "properties": {
+            "maxPerWindow": {
+              "minimum": 1,
+              "maximum": 100,
+              "type": "integer"
+            },
+            "windowMs": {
+              "minimum": 1000,
+              "type": "integer"
+            }
+          }
         }
       }
     },
@@ -1042,6 +1132,24 @@
           },
           "legacyForceReminderStage": {
             "type": "boolean"
+          },
+          "burst": {
+            "type": "object",
+            "required": [
+              "maxPerWindow",
+              "windowMs"
+            ],
+            "properties": {
+              "maxPerWindow": {
+                "minimum": 1,
+                "maximum": 100,
+                "type": "integer"
+              },
+              "windowMs": {
+                "minimum": 1000,
+                "type": "integer"
+              }
+            }
           }
         }
       }

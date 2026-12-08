@@ -27,6 +27,7 @@ import {
   type IoRuleTarget,
   type IoRuleTestResult,
   type IoRuleTestSample,
+  type IoSessionOrigin,
   type Origin,
   type OverturnStatus,
   type RequestKind,
@@ -162,6 +163,8 @@ export interface IoRuleStoreDeps {
   bindingOfSession?: (sessionKey: string) => string | undefined;
   /** Optional read-only check of whether a session is an observed terminal session. */
   isObservedSession?: (sessionKey: string) => boolean;
+  /** Optional read-only check of whether a session currently has an active watcher. */
+  isSessionWatched?: (sessionKey: string) => boolean;
   /** Optional check of whether any principal in `principals` is a deployment owner. */
   isOwnerPrincipals?: (principals: readonly string[]) => boolean;
   /** Optional read-only owner-eligibility lookup for a live session (`undefined` if unknown). */
@@ -773,6 +776,18 @@ export class IoRuleStore {
           extraNotes.push(`resolved binding "${liveBinding}" from live session ${effectiveSample.sessionKey}`);
         }
       }
+      if (effectiveSample.origin === undefined) {
+        const observed =
+          effectiveSample.isObservedScreenCard === true ||
+          this.d.isObservedSession?.(effectiveSample.sessionKey) === true ||
+          effectiveSample.sessionKey.startsWith('observe:');
+        effectiveSample.origin = observed ? 'observed' : 'hosted';
+        extraNotes.push(`resolved origin "${effectiveSample.origin}" from session ${effectiveSample.sessionKey}`);
+      }
+      if (effectiveSample.watched === undefined && this.d.isSessionWatched) {
+        effectiveSample.watched = this.d.isSessionWatched(effectiveSample.sessionKey);
+        extraNotes.push(`resolved watched=${effectiveSample.watched} for session ${effectiveSample.sessionKey}`);
+      }
     }
 
     if (effectiveSample.isOwner === undefined) {
@@ -788,15 +803,19 @@ export class IoRuleStore {
     }
 
     const delegateCheck = this.d.checkDelegateSessionForPlan ?? this.d.validateDelegateSession;
+    const isAskingSessionObserved =
+      effectiveSample.origin !== undefined
+        ? effectiveSample.origin === 'observed'
+        : effectiveSample.sessionKey !== undefined && this.d.isObservedSession
+          ? this.d.isObservedSession(effectiveSample.sessionKey)
+          : undefined;
     const runtimeChecks: IoRuleRuntimeChecks = {
       now,
       maxDelegationDepth: this.d.maxDelegationDepth?.() ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ...(delegateCheck ? { checkDelegateSession: delegateCheck } : {}),
       ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
       ...(this.d.isChannelReachable ? { isChannelReachable: this.d.isChannelReachable } : {}),
-      ...(effectiveSample.sessionKey !== undefined && this.d.isObservedSession
-        ? { isAskingSessionObserved: this.d.isObservedSession(effectiveSample.sessionKey) }
-        : {}),
+      ...(isAskingSessionObserved !== undefined ? { isAskingSessionObserved } : {}),
       ...(this.d.hostBindings ? { hostBindings: this.d.hostBindings() } : {}),
     };
 
@@ -855,6 +874,7 @@ export interface IoRuleEngineDeps {
   hub?: Hub;
   dispatches?: DispatchStore;
   isObservedSession?: (sessionKey: string) => boolean;
+  isSessionWatched?: (sessionKey: string) => boolean;
   enqueueRuleItem?: (input: EnqueueRuleItemInput) => EnqueueItemResult;
   dropPendingListenItem?: (itemId: string) => boolean;
   withdrawQueuedInput?: (targetSessionKey: string, inputId: string) => Promise<void>;
@@ -1142,6 +1162,19 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return resolver.principals.length === 0 && this.d.isOwnerObservedSession(sessionKey);
   }
 
+  private sessionOriginOf(sessionKey: string | undefined, isScreenCard = false): IoSessionOrigin | undefined {
+    if (!sessionKey) return isScreenCard ? 'observed' : undefined;
+    if (isScreenCard || this.d.isObservedSession?.(sessionKey) === true || sessionKey.startsWith('observe:')) {
+      return 'observed';
+    }
+    return 'hosted';
+  }
+
+  private sessionWatchedOf(sessionKey: string | undefined): boolean | undefined {
+    if (!sessionKey || !this.d.isSessionWatched) return undefined;
+    return this.d.isSessionWatched(sessionKey);
+  }
+
   private buildRuleLookup(activeRules: readonly LegacyLoweredIoRule[], hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[]): Map<string, LegacyLoweredIoRule> {
     const map = new Map<string, LegacyLoweredIoRule>();
     for (const r of activeRules) map.set(r.id, r);
@@ -1161,11 +1194,16 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(query.sessionKey, query.ctx);
     const hasSecretQuestion = query.request.questions?.some((q) => q.secret === true) === true;
 
+    const origin = this.sessionOriginOf(query.sessionKey, query.screen === true);
+    const watched = this.sessionWatchedOf(query.sessionKey);
+
     const sample: IoRuleTestSample = {
       event: requestEventForKind(query.request.kind),
       sessionKey: query.sessionKey,
       ...(agent !== undefined ? { agent } : {}),
       ...(bindingId !== undefined ? { bindingId } : {}),
+      ...(origin !== undefined ? { origin } : {}),
+      ...(watched !== undefined ? { watched } : {}),
       requestKind: query.request.kind,
       riskLevel: query.riskLevel,
       hasSecretQuestion,
@@ -1653,6 +1691,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
     const declaredDefaults = validateDeclaredDefaults(req);
+    const origin = this.sessionOriginOf(ctx.sessionKey);
+    const watched = this.sessionWatchedOf(ctx.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -1661,6 +1701,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: ctx.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(watched !== undefined ? { watched } : {}),
         requestKind: req.kind,
         riskLevel: classifyRequestRisk(req),
         hasSecretQuestion,
@@ -1699,6 +1741,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const agent = this.d.agentOfSession(args.sessionKey);
     const bindingId = this.d.bindingOfSession(args.sessionKey, args.ctx);
     const turnNoticeAfterMs = this.d.turnNoticeAfterMs?.() ?? 0;
+    const origin = this.sessionOriginOf(args.sessionKey);
+    const watched = this.sessionWatchedOf(args.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -1707,6 +1751,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: args.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(watched !== undefined ? { watched } : {}),
         durationMs: args.durationMs,
         isOwner: true,
       },
@@ -1714,6 +1760,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         now,
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
+        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );
@@ -1749,6 +1796,11 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const ruleById = this.buildRuleLookup(activeRules, hostBindings);
     const agent = args.sessionKey ? this.d.agentOfSession(args.sessionKey) : undefined;
     const bindingId = args.sessionKey ? this.d.bindingOfSession(args.sessionKey) : undefined;
+    const origin = this.sessionOriginOf(args.sessionKey);
+    // Final notices from one-shot/completing waits (`--until turn`, `--for`, `--until end`) arrive
+    // after `WaitRegistry.deliver()` transitions the wait to `'done'`; treat `notice.wait !== null`
+    // as watched so `when: { watched: true }` matches them reliably.
+    const watched = args.notice.wait !== null ? true : this.sessionWatchedOf(args.sessionKey);
     const noticeCode = args.notice.block.event === 'notice' ? args.notice.block.code : undefined;
 
     // Request lifecycle recovery notices (`request.expired_parked`, `request.default_assumed`,
@@ -1772,6 +1824,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
           if (w.sessions !== undefined && !matchSessionPatternSimple(w.sessions, args.sessionKey || undefined)) continue;
           if (w.agents !== undefined && (!agent || !w.agents.includes(agent))) continue;
           if (w.bindings !== undefined && (!bindingId || !w.bindings.includes(bindingId))) continue;
+          if (w.origin !== undefined && (!origin || !w.origin.includes(origin))) continue;
+          if (w.watched !== undefined && Boolean(watched) !== w.watched) continue;
           if (w.kinds !== undefined && noticeReqKind !== undefined && !w.kinds.includes(noticeReqKind)) continue;
         }
         const targets: Array<Extract<IoRuleTarget, { kind: 'channel' }>> = [];
@@ -1806,13 +1860,17 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(args.sessionKey ? { sessionKey: args.sessionKey } : {}),
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(watched !== undefined ? { watched } : {}),
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
         isOwner: true,
       },
       {
         now,
         ...(noticeCode !== undefined ? { noticeCode } : {}),
+        isCriticalNotice: args.critical,
         isChannelReachable: this.d.isChannelReachable,
+        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );
@@ -1827,6 +1885,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ruleId: step.legacyRouteId ?? step.ruleId,
         target: step.target,
         ...(rule?.label !== undefined ? { label: rule.label } : {}),
+        ...(step.burst !== undefined ? { burst: step.burst } : {}),
       });
     }
     return out;
@@ -1870,6 +1929,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(ctx.sessionKey, ctx);
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
+    const watched = this.sessionWatchedOf(ctx.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -1878,6 +1938,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: ctx.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        origin: 'hosted',
+        ...(watched !== undefined ? { watched } : {}),
         requestKind: req.kind,
         riskLevel: risk,
         hasSecretQuestion: false,
@@ -2567,6 +2629,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(askingSessionKey);
     const hasSecret = req.questions?.some((q) => q.secret === true) === true;
     const risk = classifyRequestRisk(req);
+    const origin = this.sessionOriginOf(askingSessionKey);
+    const watched = this.sessionWatchedOf(askingSessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -2575,16 +2639,19 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: askingSessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(watched !== undefined ? { watched } : {}),
         requestKind: req.kind,
         riskLevel: risk,
         hasSecretQuestion: hasSecret,
-        isObservedScreenCard: this.d.isObservedSession?.(askingSessionKey) === true,
+        isObservedScreenCard: origin === 'observed',
         isOwner: true,
       },
       {
         now,
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
+        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );
@@ -2669,6 +2736,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     noticeCode?: string;
     text: string;
     durationMs?: number;
+    fromWait?: boolean;
   }): void {
     if (this.stopped || !this.d.enqueueRuleItem) return;
     if (args.category === 'approval' || args.category === 'question') return;
@@ -2677,6 +2745,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const hostBindings = this.d.hostBindings?.();
     const agent = args.sessionKey ? this.d.agentOfSession(args.sessionKey) : undefined;
     const bindingId = args.sessionKey ? this.d.bindingOfSession(args.sessionKey) : undefined;
+    const origin = this.sessionOriginOf(args.sessionKey);
+    const watched = args.fromWait === true ? true : this.sessionWatchedOf(args.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -2685,6 +2755,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(args.sessionKey ? { sessionKey: args.sessionKey } : {}),
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(watched !== undefined ? { watched } : {}),
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
         isOwner: true,
       },
@@ -2693,6 +2765,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(args.noticeCode !== undefined ? { noticeCode: args.noticeCode } : {}),
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
+        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );

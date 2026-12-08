@@ -20,6 +20,7 @@ import {
   type IoRuleTestMatch,
   type IoRuleTestResult,
   type IoRuleTestSample,
+  type IoSessionOrigin,
   type RequestKind,
   type RequestRiskLevel,
 } from '@agents-io/protocol';
@@ -44,6 +45,13 @@ export const MAX_CHANNEL_INBOX_AFTER_MS = MAX_EXPIRE_AFTER_MS - 1;
 export const MIN_RULE_PRIORITY = -1_000;
 export const MAX_RULE_PRIORITY = 1_000;
 export const MAX_RULE_STEPS = 16;
+export const DEFAULT_NOTICE_BURST_MAX = 3;
+export const DEFAULT_NOTICE_BURST_WINDOW_MS = 5 * 60_000;
+export const MIN_NOTICE_BURST_WINDOW_MS = 1_000;
+export const MAX_NOTICE_BURST_WINDOW_MS = 24 * 60 * 60_000;
+export const MAX_NOTICE_BURST_COUNT = 100;
+
+const VALID_SESSION_ORIGINS = new Set<string>(['hosted', 'observed']);
 
 const USER_RULE_ID_RE = new RegExp(USER_RULE_ID_PATTERN);
 const STORED_RULE_ID_RE = new RegExp(STORED_RULE_ID_PATTERN);
@@ -277,6 +285,27 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       return bad((err as Error).message);
     }
 
+    if (w.origin !== undefined) {
+      if (!Array.isArray(w.origin) || w.origin.length === 0) {
+        return bad('when.origin must be a non-empty array ("hosted" | "observed")');
+      }
+      const origins: IoSessionOrigin[] = [];
+      for (const orig of w.origin) {
+        if (typeof orig !== 'string' || !VALID_SESSION_ORIGINS.has(orig)) {
+          return bad(`invalid when.origin ${JSON.stringify(orig)} (must be "hosted" or "observed")`);
+        }
+        if (!origins.includes(orig as IoSessionOrigin)) origins.push(orig as IoSessionOrigin);
+      }
+      out.origin = origins;
+    }
+
+    if (w.watched !== undefined) {
+      if (typeof w.watched !== 'boolean') {
+        return bad('when.watched must be a boolean');
+      }
+      out.watched = w.watched;
+    }
+
     if (w.kinds !== undefined) {
       if (!Array.isArray(w.kinds) || w.kinds.length === 0) {
         return bad('when.kinds must be a non-empty array');
@@ -343,6 +372,9 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
     }
 
     const target = rawStep.target;
+    if (rawStep.burst !== undefined && target.kind !== 'channel') {
+      return bad(`${where}.burst is only allowed on channel steps`);
+    }
     if (target.kind === 'inbox') {
       if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
       if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
@@ -396,6 +428,22 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
         return bad((err as Error).message);
       }
 
+      let normalizedBurst: { maxPerWindow: number; window: number } | undefined;
+      if (rawStep.burst !== undefined) {
+        if (typeof rawStep.burst !== 'object' || rawStep.burst === null || Array.isArray(rawStep.burst)) {
+          return bad(`${where}.burst must be an object`);
+        }
+        const rawMax = rawStep.burst.maxPerWindow ?? DEFAULT_NOTICE_BURST_MAX;
+        if (typeof rawMax !== 'number' || !Number.isInteger(rawMax) || rawMax < 1 || rawMax > MAX_NOTICE_BURST_COUNT) {
+          return bad(`${where}.burst.maxPerWindow must be an integer in [1, ${MAX_NOTICE_BURST_COUNT}]`);
+        }
+        const rawWin = parseRuleDuration(rawStep.burst.window ?? DEFAULT_NOTICE_BURST_WINDOW_MS);
+        if (rawWin === undefined || rawWin < MIN_NOTICE_BURST_WINDOW_MS || rawWin > MAX_NOTICE_BURST_WINDOW_MS) {
+          return bad(`${where}.burst.window must be in [${MIN_NOTICE_BURST_WINDOW_MS}, ${MAX_NOTICE_BURST_WINDOW_MS}] ms`);
+        }
+        normalizedBurst = { maxPerWindow: rawMax, window: rawWin };
+      }
+
       if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
         return bad(`${where}.after must be strictly less than ${formatRuleDuration(MAX_EXPIRE_AFTER_MS)}`);
       }
@@ -418,6 +466,7 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
           ...(threadId !== undefined ? { threadId } : {}),
         },
         ...(standing !== undefined ? { standing } : {}),
+        ...(normalizedBurst !== undefined ? { burst: normalizedBurst } : {}),
       });
       continue;
     }
@@ -865,6 +914,8 @@ export interface IoRuleRuntimeChecks {
   isChannelReachable?: (target: Extract<IoRuleTarget, { kind: 'channel' }>) => boolean;
   /** Optional notice code (enables critical recovery notice `'notice'` matching per §1.3). */
   noticeCode?: string;
+  /** True when the notice is a critical recovery notice (e.g. `delivery_uncertain`, `turn_cut`). */
+  isCriticalNotice?: boolean;
   /** Optional relative expiry cap from harness `req.expiresAt` / host `HumanResolver.timeoutMs`. */
   effectiveExpireCapMs?: number;
   /** True when the asking session is an observed terminal session. */
@@ -927,6 +978,7 @@ function matchCondition(
   rule: LegacyLoweredIoRule,
   sample: IoRuleTestSample,
   effectiveRisk: RequestRiskLevel | undefined,
+  effectiveOrigin: IoSessionOrigin,
 ): { matched: true; specificity: number } | { matched: false } {
   const w = rule.when;
   if (!w) return { matched: true, specificity: 0 };
@@ -953,6 +1005,13 @@ function matchCondition(
       if (!sample.agent || !w.agents.includes(sample.agent)) return { matched: false };
       specificity = Math.max(specificity, 1_000);
     }
+  }
+
+  if (w.origin !== undefined && !w.origin.includes(effectiveOrigin)) {
+    return { matched: false };
+  }
+  if (w.watched !== undefined && Boolean(sample.watched) !== w.watched) {
+    return { matched: false };
   }
 
   const isRequest = REQUEST_EVENTS.has(sample.event);
@@ -1056,7 +1115,22 @@ export function planIoEvent(
   }
   const isHighRisk = effectiveRisk === 'high';
   const isObservedScreenCard = sample.isObservedScreenCard === true;
-  const isAskingObserved = runtimeChecks.isAskingSessionObserved === true || isObservedScreenCard;
+  const isAskingObserved =
+    sample.origin !== undefined
+      ? sample.origin === 'observed' || isObservedScreenCard
+      : runtimeChecks.isAskingSessionObserved === true || isObservedScreenCard;
+  const effectiveOrigin: IoSessionOrigin =
+    sample.origin ??
+    (isAskingObserved || sample.sessionKey?.startsWith('observe:') ? 'observed' : 'hosted');
+  // By default, turn failures from merely followed (`observed`) sessions stay in the owner's inbox
+  // rather than pushing to chat channels unless a rule explicitly opts into `when.origin: ['observed']`.
+  const suppressObservedFailedChannelPush =
+    sample.event === 'failed' &&
+    effectiveOrigin === 'observed' &&
+    runtimeChecks.isCriticalNotice !== true &&
+    runtimeChecks.noticeCode !== 'delivery_uncertain' &&
+    runtimeChecks.noticeCode !== 'turn_cut';
+  let notedObservedFailureDefault = false;
 
   // 4. Filter active rules and match conditions
   const matchedEntries: Array<{ rule: LegacyLoweredIoRule; specificity: number; index: number }> = [];
@@ -1066,7 +1140,7 @@ export function planIoEvent(
     if (rule.revokedAt !== undefined) continue;
     if (runtimeChecks.now !== undefined && rule.expiresAt !== undefined && rule.expiresAt <= runtimeChecks.now) continue;
     if (!eventMatchesRule(rule, sample, runtimeChecks.noticeCode)) continue;
-    const cond = matchCondition(rule, sample, effectiveRisk);
+    const cond = matchCondition(rule, sample, effectiveRisk, effectiveOrigin);
     if (!cond.matched) continue;
     matchedEntries.push({ rule, specificity: cond.specificity, index: i });
   }
@@ -1351,6 +1425,21 @@ export function planIoEvent(
       const push = rule.legacyFeedPush ?? 'immediate';
 
       if (!isRequest) {
+        if (suppressObservedFailedChannelPush && !rule.when?.origin?.includes('observed')) {
+          recordSkip(
+            rule.id,
+            0,
+            target,
+            'observe',
+            'observed_failure_inbox_only',
+            'failures of merely followed (observed) sessions default to inbox only; set when.origin: ["observed"] to push to a channel',
+          );
+          if (!notedObservedFailureDefault) {
+            notedObservedFailureDefault = true;
+            notes.push('observed session failure: channel pushes suppressed by default (routed to inbox; set when.origin: ["observed"] to opt in)');
+          }
+          continue;
+        }
         const dedupKey = `${channelDestinationKey(target)}\x000`;
         if (!channelByDestAndTime.has(dedupKey)) {
           channelByDestAndTime.set(dedupKey, {
@@ -1474,6 +1563,21 @@ export function planIoEvent(
           recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
           continue;
         }
+        if (!isRequest && suppressObservedFailedChannelPush && !rule.when?.origin?.includes('observed')) {
+          recordSkip(
+            rule.id,
+            idx,
+            step.target,
+            'observe',
+            'observed_failure_inbox_only',
+            'failures of merely followed (observed) sessions default to inbox only; set when.origin: ["observed"] to push to a channel',
+          );
+          if (!notedObservedFailureDefault) {
+            notedObservedFailureDefault = true;
+            notes.push('observed session failure: channel pushes suppressed by default (routed to inbox; set when.origin: ["observed"] to opt in)');
+          }
+          continue;
+        }
         if (isRequest && effectiveExpireMs !== undefined && afterMs >= effectiveExpireMs) {
           recordSkip(
             rule.id,
@@ -1485,6 +1589,12 @@ export function planIoEvent(
           );
           continue;
         }
+        const normalizedBurst = step.burst
+          ? {
+              maxPerWindow: step.burst.maxPerWindow ?? DEFAULT_NOTICE_BURST_MAX,
+              windowMs: parseRuleDuration(step.burst.window ?? DEFAULT_NOTICE_BURST_WINDOW_MS) ?? DEFAULT_NOTICE_BURST_WINDOW_MS,
+            }
+          : undefined;
         const dedupKey = `${channelDestinationKey(step.target)}\x00${afterMs}`;
         if (!channelByDestAndTime.has(dedupKey)) {
           channelByDestAndTime.set(dedupKey, {
@@ -1495,6 +1605,7 @@ export function planIoEvent(
             afterMs,
             target: step.target,
             standing,
+            ...(normalizedBurst !== undefined ? { burst: normalizedBurst } : {}),
           });
         } else {
           recordSkip(

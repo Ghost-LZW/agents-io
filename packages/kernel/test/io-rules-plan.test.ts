@@ -1049,4 +1049,225 @@ describe('io-rules-plan', () => {
     expect(planned.plan.channelSteps[0]!.ruleId).toBe('rule-omitted');
     expect(planned.plan.skipped.some((s) => s.ruleId === 'rule-default' && s.code === 'duplicate_channel_step')).toBe(true);
   });
+
+  it('validates and plans when.origin, when.watched, observed-failure inbox default, and channel step.burst #IR-1 #IR-2 #FD-1', () => {
+    // 1. Validation of when.origin, when.watched, and step.burst
+    const valid = validateRuleDraft({
+      id: 'hosted-failures',
+      on: ['failed'],
+      when: { origin: ['hosted'], watched: true },
+      steps: [
+        { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
+        {
+          after: '0s',
+          target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-fail' },
+          standing: 'observe',
+          burst: { maxPerWindow: 2, window: '10s' },
+        },
+      ],
+    });
+    expect(valid.ok).toBe(true);
+
+    expect(
+      validateRuleDraft({
+        id: 'bad-origin',
+        on: ['failed'],
+        when: { origin: ['invalid' as unknown as 'hosted'] },
+        steps: [{ target: { kind: 'inbox' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'empty-origin',
+        on: ['failed'],
+        when: { origin: [] },
+        steps: [{ target: { kind: 'inbox' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'bad-watched',
+        on: ['failed'],
+        when: { watched: 'yes' as unknown as boolean },
+        steps: [{ target: { kind: 'inbox' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'burst-on-inbox',
+        on: ['failed'],
+        steps: [{ target: { kind: 'inbox' }, burst: { maxPerWindow: 2, window: '10s' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'burst-max-oob',
+        on: ['failed'],
+        steps: [{ target: { kind: 'channel', channel: 'chat-channel' }, burst: { maxPerWindow: 0, window: '10s' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'burst-win-oob',
+        on: ['failed'],
+        steps: [{ target: { kind: 'channel', channel: 'chat-channel' }, burst: { maxPerWindow: 2, window: '500ms' } }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateRuleDraft({
+        id: 'burst-array',
+        on: ['failed'],
+        steps: [{ target: { kind: 'channel', channel: 'chat-channel' }, burst: [] as unknown as { maxPerWindow: number } }],
+      }).ok,
+    ).toBe(false);
+
+    // Explicit `sample.origin: 'observed'` blocks `agent` `answer` steps even without `isObservedScreenCard`
+    const agentAnswerRule: LegacyLoweredIoRule = {
+      id: 'agent-triage',
+      enabled: true,
+      priority: 10,
+      on: ['request'],
+      when: { agents: ['worker'], kinds: ['tool_approval'], maxRisk: 'low' },
+      steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 'helper:main' }, standing: 'answer', timeout: '2m' }],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const obsAgentPlan = planIoEvent([agentAnswerRule], {
+      event: 'approval',
+      agent: 'worker',
+      origin: 'observed',
+      requestKind: 'tool_approval',
+      riskLevel: 'low',
+      isOwner: true,
+    });
+    expect(obsAgentPlan.plan.agentAnswerSteps).toEqual([]);
+    expect(obsAgentPlan.plan.skipped.some((s) => s.code === 'observed_screen_card')).toBe(true);
+    // Explicit `sample.origin: 'hosted'` overrides stale `isAskingSessionObserved` in dry-run simulation
+    const hostedOverridePlan = planIoEvent(
+      [agentAnswerRule],
+      {
+        event: 'approval',
+        agent: 'worker',
+        origin: 'hosted',
+        requestKind: 'tool_approval',
+        riskLevel: 'low',
+        isOwner: true,
+      },
+      { isAskingSessionObserved: true },
+    );
+    expect(hostedOverridePlan.plan.agentAnswerSteps).toHaveLength(1);
+
+    // 2. Default inbox-only suppression for non-critical failures of observed sessions (native & legacy)
+    const wildcardFail: LegacyLoweredIoRule = {
+      id: 'all-failures',
+      enabled: true,
+      priority: 10,
+      on: ['failed'],
+      steps: [
+        { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
+        {
+          after: '0s',
+          target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-fail' },
+          standing: 'observe',
+          burst: { maxPerWindow: 2, window: '15s' },
+        },
+      ],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const legacyFeed = lowerLegacyRules({
+      feed: {
+        routes: [
+          {
+            id: 'legacy-fail',
+            when: ['failed'],
+            to: { channel: 'chat-channel', conversationId: 'c-legacy' },
+            push: 'immediate',
+            enabled: true,
+          },
+        ],
+      },
+    });
+    const rules = [wildcardFail, ...legacyFeed, ...buildDefaultRules()];
+
+    // Hosted session failure pushes to both channel destinations with normalized burst config
+    const hostedFail = planIoEvent(rules, {
+      event: 'failed',
+      sessionKey: 'worker:1',
+      origin: 'hosted',
+      isOwner: true,
+    });
+    expect(hostedFail.plan.inbox).toBe(true);
+    expect(hostedFail.plan.channelSteps).toHaveLength(2);
+    expect(hostedFail.plan.channelSteps[0]!.burst).toEqual({ maxPerWindow: 2, windowMs: 15_000 });
+
+    // Observed session failure (via `origin: 'observed'` OR `observe:*` key) suppresses channel pushes by default
+    const obsFail = planIoEvent(rules, {
+      event: 'failed',
+      sessionKey: 'observe:terminal-1',
+      isOwner: true,
+    });
+    expect(obsFail.plan.inbox).toBe(true);
+    expect(obsFail.plan.channelSteps).toEqual([]);
+    expect(obsFail.plan.skipped.filter((s) => s.code === 'observed_failure_inbox_only')).toHaveLength(2);
+    expect(obsFail.notes?.some((n) => n.includes('observed session failure'))).toBe(true);
+
+    // Critical recovery notice (`delivery_uncertain`) on observed session is NOT suppressed
+    const obsCritical = planIoEvent(
+      rules,
+      { event: 'failed', sessionKey: 'observe:terminal-1', origin: 'observed', isOwner: true },
+      { noticeCode: 'delivery_uncertain' },
+    );
+    expect(obsCritical.plan.channelSteps).toHaveLength(2);
+
+    // Explicit opt-in with `when.origin: ['observed']` pushes to channel
+    const optInObserved: LegacyLoweredIoRule = {
+      id: 'opt-in-obs-fail',
+      enabled: true,
+      priority: 20,
+      on: ['failed'],
+      when: { origin: ['observed'] },
+      steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-obs' }, standing: 'observe' }],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const obsOptInPlan = planIoEvent([optInObserved, ...rules], {
+      event: 'failed',
+      sessionKey: 'observe:terminal-1',
+      origin: 'observed',
+      isOwner: true,
+    });
+    expect(obsOptInPlan.plan.channelSteps.map((s) => s.ruleId)).toEqual(['opt-in-obs-fail']);
+
+    // 3. `when.origin` and `when.watched` filtering
+    const watchedOnly: LegacyLoweredIoRule = {
+      id: 'watched-hosted',
+      enabled: true,
+      priority: 15,
+      on: ['failed'],
+      when: { origin: ['hosted'], watched: true },
+      steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-watch' }, standing: 'observe' }],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    expect(
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', watched: true, isOwner: true }).plan
+        .channelSteps,
+    ).toHaveLength(1);
+    expect(
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', watched: false, isOwner: true }).plan
+        .channelSteps,
+    ).toHaveLength(0);
+    expect(
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', isOwner: true }).plan.channelSteps,
+    ).toHaveLength(0);
+    expect(
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'observe:1', origin: 'observed', watched: true, isOwner: true }).plan
+        .channelSteps,
+    ).toHaveLength(0);
+  });
 });
