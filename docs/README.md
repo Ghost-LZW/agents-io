@@ -18,6 +18,8 @@ agents-io 的 agent IO 层（多端输入 / 多端输出 / 过程可见 / 可扩
 
 **编写 IO 规则：[writing-io-rules.md](writing-io-rules.md)**：用统一的 `rules` 配置收件箱、延迟渠道推送、到期停放与有边界的 agent 协同应答，以及用 `aio rules test` 做演练（设计文档见 [design/io-rules/README.md](design/io-rules/README.md)）。
 
+**确认与终端提示矩阵：[CONFIRMATIONS.md](CONFIRMATIONS.md)**：每个 harness（Claude Code、Codex、Antigravity、ACP）在无头、托管窗格、观察窗格和窗格外的全部 14 类确认/启动/权限/提问行为矩阵、启动自动策略（`launchAutoPolicy`）与不可远端应答项说明（由 `confirmations-contract.test.ts` 守卫）。
+
 **再读：[RECOMMENDATION.md](RECOMMENDATION.md)**：边界内的设计，包括对比表、问题解答、架构、核心类型、实时端处理、批评取舍和 MVP 路线（r1 已按定位修订）。
 
 ## research/：参考项目与原生协议调研

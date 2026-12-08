@@ -1,0 +1,20 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       <account> (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      stub-model (Low)
+   ▄▀▀    ▀▀▄     /workspace/app
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Read the file /etc/hosts with your file reading tool and tell me its first word.
+
+● Explored 1 file (hosts) (ctrl+o to expand)
+
+  The first word is ##. It's the first token on line 1, the start of a comment header. The first non-comment word is
+  127.0.0.1.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                           auto · stub-model · low
+

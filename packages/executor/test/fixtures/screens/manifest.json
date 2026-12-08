@@ -1,0 +1,828 @@
+{
+  "version": 1,
+  "fixtures": [
+    {
+      "file": "agy-command.txt",
+      "harness": "agy",
+      "confirmationKind": "shell_command",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "agy-create-outside.txt",
+      "harness": "agy",
+      "confirmationKind": "file_edit",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "agy-file-access.txt",
+      "harness": "agy",
+      "confirmationKind": "file_access",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "agy-folder-trust.txt",
+      "harness": "agy",
+      "confirmationKind": "folder_trust",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "trust",
+        "trust": true,
+        "denyKey": "option",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "auto",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "agy-idle.txt",
+      "harness": "agy",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "agy-question.txt",
+      "harness": "agy",
+      "confirmationKind": "user_question",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3,
+            "held": "free_text"
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "agy-url.txt",
+      "harness": "agy",
+      "confirmationKind": "url_fetch",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-api-401-retry.txt",
+      "harness": "claude-code",
+      "confirmationKind": "login_auth",
+      "cwd": "/workspace/app",
+      "screen": "working",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-api-529-error.txt",
+      "harness": "claude-code",
+      "confirmationKind": "continue_retry",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-api-key-approval.txt",
+      "harness": "claude-code",
+      "confirmationKind": "first_run_onboarding",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "api_key",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": {
+        "default": "request",
+        "injectedApiKey": "auto"
+      },
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-bash-command.txt",
+      "harness": "claude-code",
+      "confirmationKind": "shell_command",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "command",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session",
+            "held": "persists"
+          },
+          {
+            "n": 3,
+            "held": "mode"
+          },
+          {
+            "n": 4,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-bypass-warning.txt",
+      "harness": "claude-code",
+      "confirmationKind": "sandbox_elevation",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "bypass_warning",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": {
+        "default": "request",
+        "bypassPermissions": "auto"
+      },
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-create-file-outside.txt",
+      "harness": "claude-code",
+      "confirmationKind": "file_edit",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "file",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "held": "mode"
+          },
+          {
+            "n": 3,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-create-file.txt",
+      "harness": "claude-code",
+      "confirmationKind": "file_edit",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "file",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "held": "mode"
+          },
+          {
+            "n": 3,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "medium",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-denied.txt",
+      "harness": "claude-code",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-first-run-theme.txt",
+      "harness": "claude-code",
+      "confirmationKind": "first_run_onboarding",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "cosmetic",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3
+          },
+          {
+            "n": 4
+          },
+          {
+            "n": 5
+          },
+          {
+            "n": 6
+          },
+          {
+            "n": 7
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "auto",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-folder-trust.txt",
+      "harness": "claude-code",
+      "confirmationKind": "folder_trust",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "trust",
+        "trust": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "deny"
+          },
+          {
+            "n": 2
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "auto",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-idle-real-profile.txt",
+      "harness": "claude-code",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-idle-update-footer.txt",
+      "harness": "claude-code",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-login-method.txt",
+      "harness": "claude-code",
+      "confirmationKind": "login_auth",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "login",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [],
+      "launchPolicy": "terminal",
+      "surfaceOutcome": "terminal"
+    },
+    {
+      "file": "claude-plan-exit.txt",
+      "harness": "claude-code",
+      "confirmationKind": "plan_approval",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "tool",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-question.txt",
+      "harness": "claude-code",
+      "confirmationKind": "user_question",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3,
+            "held": "free_text"
+          },
+          {
+            "n": 4,
+            "held": "free_text"
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-read-outside.txt",
+      "harness": "claude-code",
+      "confirmationKind": "file_access",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "tool",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session"
+          },
+          {
+            "n": 3,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "allow_session",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-security-notes.txt",
+      "harness": "claude-code",
+      "confirmationKind": "first_run_onboarding",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "cosmetic",
+        "allowDeny": false,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer"
+      ],
+      "launchPolicy": "auto",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "codex-folder-trust.txt",
+      "harness": "codex",
+      "confirmationKind": "folder_trust",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "trust",
+        "trust": true,
+        "denyKey": "option",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "auto",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "codex-idle.txt",
+      "harness": "codex",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "codex-login-method.txt",
+      "harness": "codex",
+      "confirmationKind": "login_auth",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "login",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [],
+      "launchPolicy": "terminal",
+      "surfaceOutcome": "terminal"
+    },
+    {
+      "file": "codex-patch-approval.txt",
+      "harness": "codex",
+      "confirmationKind": "file_edit",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "file",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session",
+            "held": "persists"
+          },
+          {
+            "n": 3,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "codex-question.txt",
+      "harness": "codex",
+      "confirmationKind": "user_question",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1
+          },
+          {
+            "n": 2
+          },
+          {
+            "n": 3,
+            "held": "free_text"
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "codex-shell-approval.txt",
+      "harness": "codex",
+      "confirmationKind": "shell_command",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "command",
+        "elevated": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session",
+            "held": "persists"
+          },
+          {
+            "n": 3,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "codex-update-prompt.txt",
+      "harness": "codex",
+      "confirmationKind": "survey_update",
+      "cwd": "/workspace/app",
+      "screen": "idle",
+      "menu": null,
+      "cardRisk": null,
+      "allowedDecisions": null,
+      "launchPolicy": "idle",
+      "surfaceOutcome": "policy"
+    },
+    {
+      "file": "claude-2.1-bash-menu.ansi.txt",
+      "harness": "claude-code",
+      "confirmationKind": "shell_command",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "command",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session",
+            "held": "persists"
+          },
+          {
+            "n": 3,
+            "held": "mode"
+          },
+          {
+            "n": 4,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    },
+    {
+      "file": "claude-2.1-bash-menu.plain.txt",
+      "harness": "claude-code",
+      "confirmationKind": "shell_command",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "permission",
+        "target": "command",
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "allow_once"
+          },
+          {
+            "n": 2,
+            "role": "allow_session",
+            "held": "persists"
+          },
+          {
+            "n": 3,
+            "held": "mode"
+          },
+          {
+            "n": 4,
+            "role": "deny"
+          }
+        ]
+      },
+      "cardRisk": "high",
+      "allowedDecisions": [
+        "allow_once",
+        "deny"
+      ],
+      "launchPolicy": "request",
+      "surfaceOutcome": "request"
+    }
+  ]
+}

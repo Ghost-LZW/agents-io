@@ -1,0 +1,40 @@
+⏺ ok
+
+✻ Cooked for 0s · done 1:45 PM
+
+❯ do bash
+
+  Listed 1 directory (ctrl+o to expand)
+  ⎿  Interrupted · What should Claude do instead?
+
+✻ Baked for 0s · done 1:46 PM
+
+❯ do write
+
+⏺ done
+
+✻ Worked for 0s · done 1:47 PM
+
+❯ do write
+
+⏺ Write(/workspace/app/new-file.txt)
+  ⎿  User rejected write to /workspace/app/new-file.txt
+      1 hello
+
+✻ Churned for 0s · done 1:48 PM
+
+❯ do write
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Create file
+ new-file.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 hello
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create new-file.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend
+

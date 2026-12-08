@@ -1,0 +1,16 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  stub-model · API Usage Billing
+ ▝▝   ▝▝   /workspace/app
+
+❯ do plan
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔ tmux detected · scroll with PgUp/PgDn · or add 'set -g mouse on' to ~/.tmux.conf for wheel scroll ▔
+
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Exit plan mode?
+
+    Claude wants to exit plan mode
+
+    ❯ 1. Yes, and switch to default (ask each time) for this session
+      2. No

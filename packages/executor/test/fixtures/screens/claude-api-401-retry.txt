@@ -1,0 +1,13 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  stub-model · API Usage Billing
+ ▝▝   ▝▝   /workspace/app
+
+❯ do 401
+
+✻ 401 invalid x-api-key · Retrying in 2s · attempt 4/10
+  tmux detected · scroll with PgUp/PgDn · or add 'set -g mou… · Update available! Run: brew upgrade claude-code@latest
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · esc to interrupt
