@@ -25,7 +25,7 @@
 // $XDG_CACHE_HOME/agents-io/bun-v<version> (§3 #9), and are passed as --compile-executable-path.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +41,15 @@ export const TARGETS = {
   'linux-arm64': { bun: 'bun-linux-arm64', zip: 'bun-linux-aarch64' },
 };
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+function realPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const root = resolve(dirname(realPath(fileURLToPath(import.meta.url))), '..');
 const ENTRY = join(root, 'packages', 'executor', 'dist', 'main.js');
 const INSTALLER = join(root, 'scripts', 'install-exec.sh');
 const RELEASE_URL_MARK = '@RELEASE_URL@';
@@ -143,6 +151,7 @@ async function main() {
     return;
   }
   const targets = (values.targets ?? Object.keys(TARGETS).join(',')).split(',').map((t) => t.trim()).filter(Boolean);
+  if (targets.length === 0) fail('no targets selected');
   for (const t of targets) if (!(t in TARGETS)) fail(`unknown target ${t} (known: ${Object.keys(TARGETS).join(', ')})`);
   const out = resolve(values.out ?? join(root, 'dist-exec'));
   const canSign = process.platform === 'darwin' && has('codesign', ['-h']);
@@ -209,6 +218,6 @@ async function main() {
   say(`wrote ${out}`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url))) {
   main().catch((e) => fail(e instanceof Error ? e.message : String(e)));
 }

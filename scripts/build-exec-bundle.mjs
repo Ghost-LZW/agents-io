@@ -30,7 +30,15 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+function realPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const DEFAULT_ROOT = resolve(dirname(realPath(fileURLToPath(import.meta.url))), '..');
 const RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 const WORKSPACE_PACKAGES = [
@@ -292,18 +300,31 @@ export async function buildExecBundle(opts = {}) {
     if (list.status !== 0) {
       throw new Error(`tar verify failed (${list.status}): ${(list.stderr || list.stdout).trim()}`);
     }
-    const nativeEntries = list.stdout
+    const entries = list.stdout
       .split('\n')
       .map((l) => l.trim())
-      .filter((l) => l.endsWith('.node'));
+      .filter(Boolean);
+    if (entries.length === 0) {
+      throw new Error(`portable tarball is empty: ${tmpTarball}`);
+    }
+    const nativeEntries = entries.filter((l) => l.endsWith('.node'));
     if (nativeEntries.length > 0) {
       throw new Error(`portable tarball contains native .node files: ${nativeEntries.join(', ')}`);
     }
 
     renameSync(tmpTarball, tarballPath);
+    if (!existsSync(tarballPath)) {
+      throw new Error(`portable tarball was not written: ${tarballPath}`);
+    }
+    const size = statSync(tarballPath).size;
+    if (size <= 0) {
+      throw new Error(`portable tarball is empty: ${tarballPath}`);
+    }
     const sha256 = sha256File(tarballPath);
     writeFileSync(sha256Path, `${sha256}  ${tarballName}\n`, { mode: 0o644 });
-    const size = statSync(tarballPath).size;
+    if (!existsSync(sha256Path) || statSync(sha256Path).size <= 0) {
+      throw new Error(`portable tarball sha256 was not written: ${sha256Path}`);
+    }
 
     return { tarballPath, sha256Path, sha256, version, size };
   } finally {
@@ -332,12 +353,15 @@ async function cli() {
     ...(values.version ? { version: values.version } : {}),
     ...(values.root ? { root: values.root } : {}),
   });
+  if (!res?.tarballPath || !existsSync(res.tarballPath) || res.size <= 0) {
+    throw new Error('no portable executor bundle was produced');
+  }
   process.stdout.write(
     `${res.sha256}  ${res.tarballPath} (${res.size} bytes, v${res.version})\n`,
   );
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url))) {
   cli().catch((err) => {
     process.stderr.write(`build-exec-bundle: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);

@@ -135,7 +135,7 @@ import type {
 } from '@agents-io/protocol';
 import { AdminStatus as AdminStatusSchema, IdentityEntry as IdentityEntrySchema, Resolver as ResolverSchema } from '@agents-io/protocol';
 import { Value } from '@sinclair/typebox/value';
-import { ExternalView, replay, type ExternalSource } from './external-view.js';
+import { EXTERNAL_HAS_CHECKED, ExternalView, replay, replayWithFold, type ExternalSource } from './external-view.js';
 import { KERNEL_TOOL_NAMES, moduleToolInput, type ModuleTools } from '@agents-io/host-mcp';
 import { FinalFiringError, OWNER_LABEL } from '@agents-io/session';
 import { CommandTable, KERNEL_COMMAND_NAMES, type ModuleCommand } from './commands.js';
@@ -1173,6 +1173,8 @@ export interface KernelBackend {
   log: Log;
   events(sessionKey: string, fromSeq: number): SessionEvent[];
   head(sessionKey: string): number;
+  /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). */
+  hasChecked?(sessionKey: string): boolean;
   /** The hub's subscription at tier `full` (`KernelContext.subscribe`). */
   subscribe(sessionKey: string, fromSeq: number | undefined): KernelSubscription;
   /** Backward durable event paging through the U20 external gate (`KernelContext.historyExternal`). */
@@ -1397,6 +1399,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     return v;
   };
   return {
+    ...(k.hasChecked ? { [EXTERNAL_HAS_CHECKED]: (sessionKey: string) => live().hasChecked!(sessionKey) } : {}),
     id,
     log: (level, msg, data) => k.log(level, `module ${id}: ${msg}`, data),
     events: (sessionKey, fromSeq) => live().events(sessionKey, fromSeq ?? 0),
@@ -1411,10 +1414,19 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       const fromSeq = o?.fromSeq ?? 0;
       if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw new Error(`module ${id}: subscribeExternal: fromSeq must be a seq (an integer, 0 or more)`);
       const k = live();
-      const source: ExternalSource = { events: (s, from) => k.events(s, from ?? 0), subscribe: (s, a) => k.subscribe(s, a?.fromSeq) };
+      const source: ExternalSource = {
+        events: (s, from) => k.events(s, from ?? 0),
+        head: (s) => k.head(s),
+        ...(k.hasChecked ? { hasChecked: (s) => k.hasChecked!(s) } : {}),
+        subscribe: (s, a) => k.subscribe(s, a?.fromSeq),
+      };
       // The log is read and the subscription opened with nothing in between: every event after `fromSeq`, once.
-      const r = replay(source, key, fromSeq);
-      const view = new ExternalView(source, key, { fromSeq: r.head, waiting: r.waiting });
+      const r = replayWithFold(source, key, fromSeq);
+      const view = new ExternalView(source, key, {
+        fromSeq: r.head,
+        waiting: r.waiting,
+        ...(r.preFold ? { preFold: r.preFold } : {}),
+      });
       return {
         head: r.head,
         replayed: r.shown,
