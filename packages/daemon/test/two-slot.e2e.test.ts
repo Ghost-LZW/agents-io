@@ -2534,4 +2534,75 @@ export function createChannel(init) {
 
     await keeper.stop();
   }, 60_000);
+
+  it('12. reports same-fatal diagnostic in aio host update error and aio host status when both slots die with the same daemon fatal #TS-6 #TS-8', async () => {
+    const root = makeTmpDir('aio2s-t12-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const chanLedger = join(root, 'chan-ledger.jsonl');
+    const harnessLedger = join(root, 'harness-ledger.jsonl');
+
+    const chanMod = writeFakeChannelModule(root);
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, {
+      dataDir,
+      channelMod: chanMod,
+      channelConfig: { ledgerPath: chanLedger },
+      harnessMod,
+      harnessConfig: { ledgerPath: harnessLedger },
+    });
+
+    const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
+    const slotBSrc = makeSlotDir(root, 'src-b', { version: '0.1.1' });
+
+    const keeper = startKeeper(
+      join(slotASrc, 'bin', 'aio'),
+      ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '400ms'],
+      slotsDir,
+      { AIO_KEEPER_STEPBACK_BACKOFF_MS: '50,50' },
+    );
+    await until(async () => {
+      const s = await queryHostStatus(slotsDir);
+      return s.state === 'steady' && s.activeSlot === 'a' ? s : false;
+    }, 15_000);
+
+    // Introduce a real fatal-on-purpose shared DB state condition (schema newer than code) while Slot A is steady.
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(join(dataDir, 'log.sqlite'));
+    try {
+      db.prepare('UPDATE aio_schema_meta SET schema_version = 99, min_reader_version = 99 WHERE id = 1').run();
+    } finally {
+      db.close();
+    }
+
+    // `aio host update` activates Slot B (fails with schema incompatible), steps back to Slot A (same fatal!), and enters degraded.
+    const upd = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotBSrc,
+      '--slots-dir',
+      slotsDir,
+      '--wait',
+      '--probation',
+      '400ms',
+    ]);
+    expect(upd.exitCode).toBe(1);
+    expect(upd.stderr).toContain('previous slot a (0.1.0) failed with the same fatal as slot b (0.1.1)');
+    expect(upd.stderr).toContain('state, data, or environment');
+    expect(upd.stderr).toContain('99');
+
+    // `aio host status` (both human text and JSON) surfaces the exact same-fatal diagnostic and daemon fatal line.
+    const stHuman = await runCli(DAEMON_CLI_DIST, ['host', 'status', '--slots-dir', slotsDir]);
+    expect(stHuman.exitCode).toBe(0);
+    expect(stHuman.stdout).toContain('degraded:');
+    expect(stHuman.stdout).toContain('previous slot a (0.1.0) failed with the same fatal as slot b (0.1.1)');
+    expect(stHuman.stdout).toContain('99');
+
+    const stJson = await queryHostStatus(slotsDir);
+    expect(stJson.state).toBe('degraded');
+    expect(stJson.degradedReason).toContain('previous slot a (0.1.0) failed with the same fatal as slot b (0.1.1)');
+    expect(stJson.degradedReason).toContain('99');
+
+    await keeper.stop();
+  }, 60_000);
 });

@@ -15,6 +15,8 @@ import { errors, HostSlotsStatus as HostSlotsStatusSchema } from '@agents-io/pro
 import {
   acquireSlotsLock,
   assertSocketPathFits,
+  extractDaemonFatalLine,
+  formatBothSlotsFailedReason,
   isPidAlive,
   KeeperControlClient,
   KeeperControlError,
@@ -100,6 +102,8 @@ interface FakeDaemonBehavior {
     bytesDone: number;
     records: number;
   };
+  /** If this file exists when `startServing()` runs, emit `{ t: 'fatal', stage: 'activate', message }` from its contents and exit 1. */
+  activateFatalFile?: string;
 }
 
 const temps: string[] = [];
@@ -118,7 +122,7 @@ function makeFakeDaemonRelease(dir: string, behavior: FakeDaemonBehavior): strin
   writeFileSync(join(dir, 'behavior.json'), JSON.stringify(behavior, null, 2));
 
   const cliCode = `#!/usr/bin/env node
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -231,6 +235,13 @@ if (args[0] === 'host' && args[1] === 'check') {
 
   function startServing() {
     const cur = loadBehavior();
+    if (cur.activateFatalFile && existsSync(cur.activateFatalFile)) {
+      const msg = readFileSync(cur.activateFatalFile, 'utf8').trim() || 'fatal activate error';
+      log('fatal', { message: msg });
+      sendFrame({ t: 'fatal', gen, stage: 'activate', message: msg }, () => process.exit(1));
+      setTimeout(() => process.exit(1), 50);
+      return;
+    }
     startedAt = Date.now();
     log('serving');
     const channels = cur.channels ?? [{ id: 'demo', account: 'default', state: 'running', connected: true }];
@@ -1618,5 +1629,134 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(compactingUpdates.length).toBeGreaterThanOrEqual(2);
     expect(compactingUpdates[0]).toBe(100);
     expect(compactingUpdates.at(-1)).toBeGreaterThan(100);
+  });
+
+  it('diagnoses same-fatal vs distinct-fatal when both new slot and previous slot fail on step-back #TS-6 #TS-8', async () => {
+    // 1. Unit assertions on pure extraction & formatting helpers.
+    expect(extractDaemonFatalLine('activate failed: daemon fatal (activate): schema version 99 is newer than code')).toBe(
+      'schema version 99 is newer than code',
+    );
+    expect(extractDaemonFatalLine('fatal (probation): line one\nline two')).toBe('line one');
+    expect(extractDaemonFatalLine('outer fatal (inner): keep full text', { rawFatal: true })).toBe(
+      'outer fatal (inner): keep full text',
+    );
+    expect(extractDaemonFatalLine('timed out after 5000ms waiting for daemon response')).toBeUndefined();
+    expect(extractDaemonFatalLine('daemon exited unexpectedly (code=1, signal=null)')).toBeUndefined();
+
+    const sameMsg = formatBothSlotsFailedReason({
+      verb: 'step-back',
+      failingSlot: 'b',
+      failingVersion: '2.0.0',
+      failingReason: 'activate failed: daemon fatal (activate): database disk image is malformed',
+      targetSlot: 'a',
+      targetVersion: '1.0.0',
+      targetError: 'daemon fatal (activate): database disk image is malformed',
+      attempts: 3,
+    });
+    expect(sameMsg).toContain('previous slot a (1.0.0) failed with the same fatal as slot b (2.0.0)');
+    expect(sameMsg).toContain('state, data, or environment');
+    expect(sameMsg).toContain('database disk image is malformed');
+
+    const diffMsg = formatBothSlotsFailedReason({
+      verb: 'step-back',
+      failingSlot: 'b',
+      failingVersion: '2.0.0',
+      failingReason: 'activate failed: daemon fatal (activate): new release bug',
+      targetSlot: 'a',
+      targetVersion: '1.0.0',
+      targetError: 'daemon fatal (activate): previous slot binary corrupt',
+      attempts: 3,
+    });
+    expect(diffMsg).not.toContain('same fatal');
+    expect(diffMsg).toContain('step-back to slot a (1.0.0) failed after 3 attempts');
+
+    // 2. End-to-end keeper supervisor: both slots fail activate with the SAME fatal (e.g. damaged host state).
+    const root = makeShortTempDir('ak-sf-');
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const sharedFatalTrigger = join(root, 'shared-fatal.txt');
+
+    const releaseA = makeFakeDaemonRelease(join(root, 'slot-a'), {
+      version: '1.0.0',
+      dataDir,
+      activateFatalFile: sharedFatalTrigger,
+    });
+    const releaseB = makeFakeDaemonRelease(join(root, 'slot-b'), {
+      version: '2.0.0',
+      dataDir,
+      activateFatalFile: sharedFatalTrigger,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: releaseA,
+      keeperVersion: '1.0.0',
+      ...fastTimings({ stepBackBackoffMs: [20, 20] }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+
+    // Introduce shared state/environment fatal after Slot A is running, then update to Slot B.
+    const fatalLine = 'schema version 99 is newer than this binary (max 4)';
+    writeFileSync(sharedFatalTrigger, `${fatalLine}\n`);
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const res = await client.update({ source: releaseB, wait: true, waitProbation: true });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('degraded');
+    expect(res.error).toContain('previous slot a (1.0.0) failed with the same fatal as slot b (2.0.0)');
+    expect(res.error).toContain('state, data, or environment');
+    expect(res.error).toContain(fatalLine);
+
+    const st = keeper.getStatus();
+    expect(st.state).toBe('degraded');
+    expect(st.degradedReason).toBe(res.error);
+    expect(st.lastHandover?.outcome).toBe('degraded');
+    expect(st.lastHandover?.reason).toBe(res.error);
+
+    // 3. Distinct fatals on Slot B vs Slot A: degraded without falsely claiming "same fatal".
+    const root2 = makeShortTempDir('ak-df-');
+    const slotsDir2 = join(root2, 'slots');
+    const dataDir2 = join(root2, 'data');
+    mkdirSync(dataDir2, { recursive: true });
+    const fatalA = join(root2, 'fatal-a.txt');
+    const fatalB = join(root2, 'fatal-b.txt');
+
+    const relA2 = makeFakeDaemonRelease(join(root2, 'slot-a'), {
+      version: '1.0.0',
+      dataDir: dataDir2,
+      activateFatalFile: fatalA,
+    });
+    const relB2 = makeFakeDaemonRelease(join(root2, 'slot-b'), {
+      version: '2.0.0',
+      dataDir: dataDir2,
+      activateFatalFile: fatalB,
+    });
+
+    const keeper2 = new KeeperSupervisor({
+      slotsDir: slotsDir2,
+      dataDir: dataDir2,
+      seedDir: relA2,
+      keeperVersion: '1.0.0',
+      ...fastTimings({ stepBackBackoffMs: [20, 20] }),
+    });
+    activeKeepers.push(keeper2);
+    await keeper2.start();
+    expect(keeper2.getStatus().state).toBe('steady');
+
+    writeFileSync(fatalA, 'slot-a specific failure\n');
+    writeFileSync(fatalB, 'slot-b specific failure\n');
+
+    const client2 = new KeeperControlClient(keeper2.socketPath);
+    const res2 = await client2.update({ source: relB2, wait: true, waitProbation: true });
+    expect(res2.ok).toBe(false);
+    expect(res2.code).toBe('degraded');
+    expect(res2.error).not.toContain('same fatal');
+    expect(res2.error).toContain('slot-a specific failure');
+    expect(keeper2.getStatus().degradedReason).toBe(res2.error);
   });
 });
