@@ -151,6 +151,8 @@ export interface BindingSession {
   lost(reason: string): void;
   /** A newer session took the binding (the lane opened it again): end the stream now, leaving the queue to the newer one. */
   end(): void;
+  /** Update pending-start state and compute binding esid when an async `open` result arrives. */
+  setPanePending?(pending: boolean, esid?: string): void;
 }
 
 /** One binding (session × instance on one machine) as this process tracks it. */
@@ -1661,6 +1663,11 @@ export class ExecutorHost {
         this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
         if (row.op === 'open' && value) {
           this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+          const isPaneOpen = value.hosting === 'pane' || (JSON.parse(row.body_json) as { pane?: unknown }).pane !== undefined;
+          if (isPaneOpen) {
+            const paneStart = value.paneStart as { state?: unknown } | undefined;
+            r.session?.setPanePending?.(paneStart?.state === 'pending', typeof value.esid === 'string' ? value.esid : undefined);
+          }
           const tokenHash = this.pendingOpenTokens.get(res.cid);
           if (tokenHash !== undefined) {
             this.pendingOpenTokens.delete(res.cid);
@@ -1863,6 +1870,14 @@ export class ExecutorHost {
         .run(TENANT, o.sessionKey, o.machineId, o.harness, JSON.stringify([o.nativeId]), o.by, Date.now());
       this.invalidateObserved();
       return;
+    }
+    const ids = JSON.parse(row.native_ids) as string[];
+    if (!ids.includes(o.nativeId)) {
+      const other = this.activeOwnerOfNative(row.machine_id, o.nativeId, o.sessionKey);
+      if (other) {
+        this.log('warn', `observe: not merging native id ${o.nativeId} into ${o.sessionKey}; already owned by ${other.session_key}`);
+        return;
+      }
     }
     if (row.ended_at !== null || row.forgotten_at !== null) {
       // Re-adopting an ended/forgotten session must start fresh from any stale compute binding or mismatched native id.

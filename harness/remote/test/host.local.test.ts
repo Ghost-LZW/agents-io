@@ -1282,28 +1282,166 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     });
     await Promise.resolve();
     const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    const pendingEsid = `e_${'p'.repeat(26)}`;
     a.host.answer(a.link, {
       t: 'res',
       cid: openCmd.cid,
       ok: true,
-      value: { hosting: 'pane', esid: `e_${'p'.repeat(26)}`, nativeId: 'nat-pending-1', paneStart: { state: 'pending' } },
+      value: { hosting: 'pane', esid: pendingEsid, nativeId: 'nat-pending-1', paneStart: { state: 'pending' } },
     });
     const session = (await openP) as RemoteSession;
     expect(session.processLive()).toBe(false);
 
     const it = session.events[Symbol.asyncIterator]();
-    a.host.event(
-      a.link,
-      ev(openCmd.bid, 1, {
+    a.host.event(a.link, {
+      ...ev(openCmd.bid, 1, {
         t: 'session.bound',
         nativeId: 'nat-pending-1',
         observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p5' } },
       }),
-    );
+      esid: pendingEsid,
+      gen: 1,
+    });
     const bound = await it.next();
     expect(bound.value).toMatchObject({ body: { t: 'session.bound', nativeId: `${a.machineId}/nat-pending-1` } });
     expect(session.processLive()).toBe(true);
     session.end();
     expect(session.processLive()).toBe(false);
+  });
+
+  it('offline/async pane open keeps processLive() === false until ExecutorHost.answer confirms started/rebound, and ignores stale/replayed/settled events #PL-9', async () => {
+    const a = await machine(newHost(), 'box-a', 'chat:async-1');
+    const priorEsid = `e_${'o'.repeat(26)}`;
+    const newEsid = `e_${'n'.repeat(26)}`;
+    // Seed a settled turn in the log so a replayed turn.started can be tested.
+    a.log.append('chat:async-1', { ts: 1, turnId: 'turn-old', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn-old', inputIds: [], replyRoute: null } });
+    a.log.append('chat:async-1', { ts: 2, turnId: 'turn-old', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn-old', status: 'completed' } });
+    a.log.append('chat:async-1', { ts: 3, turnId: 'turn-live', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn-live', inputIds: [], replyRoute: null } });
+
+    const kernel = { db: a.db, events: a.log.events } as never;
+    const harness = new RemoteHarness({
+      name: '@box-a/claude',
+      launch: { machine: 'box-a', target: 'claude-a' },
+      placed: { cwdOf: () => '/work/proj', paneOf: () => ({ label: 'proj' }) },
+      kernel,
+      log: () => {},
+    });
+    // Machine is currently away when open() runs (e.g. reopenPaneSessions at startup before SYNC).
+    const session = (await harness.open({
+      sessionKey: 'chat:async-1',
+      generation: 2,
+      cwd: '/work/proj',
+      run: { harness: '@box-a/claude', model: 'sonnet', profile: 'default' },
+    })) as RemoteSession;
+    expect(session.processLive()).toBe(false);
+
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+    a.host.pump();
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.answer(a.link, {
+      t: 'res',
+      cid: openCmd.cid,
+      ok: true,
+      value: { mode: 'rebuilt', hosting: 'pane', esid: newEsid, paneStart: { state: 'pending' } },
+    });
+    expect(session.processLive()).toBe(false);
+
+    const it = session.events[Symbol.asyncIterator]();
+    // 1. Stale esid session.bound does NOT clear panePending.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: priorEsid,
+      gen: 2,
+      x: 1,
+      e: { ts: 10, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', id: 'w1:p1' } } } },
+    });
+    await it.next();
+    expect(session.processLive()).toBe(false);
+
+    // 2. Lower generation session.bound does NOT clear panePending.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: newEsid,
+      gen: 1,
+      x: 2,
+      e: { ts: 11, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', id: 'w1:p1' } } } },
+    });
+    await it.next();
+    expect(session.processLive()).toBe(false);
+
+    // 3. Settled turn.started does NOT clear panePending (turn.started is dropped, turn.completed yields continuity).
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: newEsid,
+      gen: 2,
+      x: 3,
+      e: { ts: 12, turnId: 'turn-old', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn-old', inputIds: [], replyRoute: null } },
+    });
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: newEsid,
+      gen: 2,
+      x: 4,
+      e: { ts: 12, turnId: 'turn-old', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn-old', status: 'completed' } },
+    });
+    const contEv = await it.next();
+    expect(contEv.value).toMatchObject({ body: { t: 'notice', code: 'continuity' } });
+    expect(session.processLive()).toBe(false);
+
+    // 4. Live host-dispatched turn.started (settled === undefined, even though filter drops duplicate turn.started) DOES clear panePending!
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: newEsid,
+      gen: 2,
+      x: 5,
+      e: { ts: 13, turnId: 'turn-live', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn-live', inputIds: [], replyRoute: null } },
+    });
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: newEsid,
+      gen: 2,
+      x: 6,
+      e: { ts: 14, turnId: 'turn-live', level: 'primary', audience: 'answer', durability: 'durable', body: { t: 'text.snapshot', text: 'ok', final: true } },
+    });
+    const nextEv = await it.next();
+    expect(nextEv.value).toMatchObject({ body: { t: 'text.snapshot', text: 'ok' } });
+    expect(session.processLive()).toBe(true);
+    session.end();
+
+    // 5. Offline open followed by async rebound answer without pending state recovers processLive() immediately.
+    const a2 = await machine(newHost(), 'box-a', 'chat:async-2');
+    const h2 = new RemoteHarness({
+      name: '@box-a/claude',
+      launch: { machine: 'box-a', target: 'claude-a' },
+      placed: { cwdOf: () => '/work/proj', paneOf: () => ({ label: 'proj' }) },
+      kernel: { db: a2.db, events: a2.log.events } as never,
+      log: () => {},
+    });
+    const s2 = (await h2.open({
+      sessionKey: 'chat:async-2',
+      generation: 1,
+      cwd: '/work/proj',
+      run: { harness: '@box-a/claude', model: 'sonnet', profile: 'default' },
+    })) as RemoteSession;
+    expect(s2.processLive()).toBe(false);
+    a2.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+    a2.host.pump();
+    await Promise.resolve();
+    const openCmd2 = a2.link.frames('cmd').find((c) => c.op === 'open')!;
+    a2.host.answer(a2.link, {
+      t: 'res',
+      cid: openCmd2.cid,
+      ok: true,
+      value: { mode: 'rebound', hosting: 'pane', esid: newEsid },
+    });
+    expect(s2.processLive()).toBe(true);
+    s2.end();
   });
 });

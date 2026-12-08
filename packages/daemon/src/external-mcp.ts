@@ -316,6 +316,7 @@ export class ExternalMcp implements ExternalBackend {
   }
 
   events(sessionKey: string, a: { fromSeq?: number; tier: Tier; limit: number }): { head: number; events: unknown[]; nextFromSeq?: number } | undefined {
+    if (sessionKey.startsWith('executors:')) return undefined;
     const head = this.k.head(sessionKey);
     if (head === 0 && !this.k.sessions.known(sessionKey)) return undefined;
     const all = this.k.events(sessionKey, a.fromSeq ?? 0).filter((e) => passes(e, a.tier));

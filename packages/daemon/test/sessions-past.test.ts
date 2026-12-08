@@ -464,4 +464,65 @@ describe('sessions.past', () => {
     expect(pastQuery('--cwd ~/a --under --agent @coder --kind codex')).toEqual({ limit: 10, cwd: '~/a', under: true, agent: 'coder', kind: 'codex' });
     expect(pastQuery('--under')).toBe('--under goes with --cwd');
   });
+
+  it('omits placement.running and past running on untrusted behind executors (observeTrusted === false) instead of claiming running: false #SI-7 #PL-10', async () => {
+    const at = Date.now() - 600_000;
+    const remote: NativePast[] = [
+      { nativeId: 'r-unmatched', kind: 'claude-code', cwd: '~/a', title: 'Unmatched on untrusted', lastAt: at + 2_000 },
+    ];
+    const box: ModuleManifest<undefined> = {
+      id: 'box-untrusted',
+      kind: 'feature',
+      setup: (k) => ({
+        start: () => {
+          k.agents.provide?.('obs', {
+            id: 'obs',
+            probe: async () => ({ version: '1.0', caps: { steer: 'none', interrupt: true, approvals: true, questions: true, tokenDeltas: false, cancelQueued: false, injectWithoutTurn: false, resume: false, switchModelMidSession: false } }),
+            open: async () => { throw new Error('away'); },
+            placeOf: (sk) => ({ machine: 'box-old', machineId: 'm_old', target: 'observe', kind: 'claude-code', cwd: '~/a', ...(sk ? {} : {}) }),
+          });
+        },
+        placement: {
+          machines: () => [
+            {
+              name: 'box-old',
+              machineId: 'm_old',
+              self: false,
+              state: 'ready',
+              kinds: ['claude-code'],
+              features: ['query', 'past'],
+              instances: [],
+              observed: [],
+              version: '0.1.0',
+              versionRelation: 'behind',
+              observeTrusted: false,
+              observeWarning: "this machine's sessions are not known exactly: update its executor",
+            },
+          ],
+          query: async () => ({ sessions: remote }),
+        },
+      }),
+    };
+    const dir = mkdtempSync(join(tmpdir(), 'aio-past-untrusted-'));
+    const w = await daemon({ dir, raw: raw(), script, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box]) });
+    // Adopted observed session not present in m.observed on an untrusted executor omits running.
+    const obsKey = 'obs:m_old/nat-missing';
+    w.gw.hub.append(obsKey, {
+      ts: at,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: 'm_old/nat-missing', observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
+    });
+    const placement = w.gw.placement(obsKey);
+    expect(placement.observed).toBe(true);
+    expect('running' in placement).toBe(false);
+
+    // sessions.past omits running on unmatched native entries from an untrusted executor.
+    const c = await w.client();
+    const past = await c.sessionsPast({ machine: 'box-old' });
+    const entry = past.sessions.find((s) => s.nativeId === 'r-unmatched')!;
+    expect(entry).toBeDefined();
+    expect('running' in entry).toBe(false);
+  });
 });

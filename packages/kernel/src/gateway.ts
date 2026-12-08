@@ -13435,7 +13435,8 @@ ${a.summary}` }],
       // it was adopted under, else by the native id its binding carries.
       const m = (o.machines ?? this.machines()).find((x) => x.name === o.machine);
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
-      return m.observed.some((e) => e.sessionKey === sessionKey || (o.observeNative !== undefined && e.nativeId === o.observeNative));
+      if (m.observed.some((e) => e.sessionKey === sessionKey || (o.observeNative !== undefined && e.nativeId === o.observeNative))) return true;
+      return m.observeTrusted === false ? undefined : false;
     }
     // Headless, and a tab agents-io opened: the lane that drives it, here (a remote session's lane is
     // this host's too: its adapter holds the binding). A lane closed by its idle timeout is false.
@@ -15003,7 +15004,7 @@ ${a.summary}` }],
     const readable = new Set<string>();
     for (const m of machines) {
       if (m.state === 'away') continue;
-      if (m.observed !== undefined) readable.add(m.name);
+      if (m.observed !== undefined && m.observeTrusted !== false) readable.add(m.name);
       for (const o of m.observed ?? []) {
         if (o.nativeId !== undefined) {
           const rc = o.runningChildren ?? (o.children ? o.children.filter((c) => c.state === 'running').length : undefined);
@@ -15147,8 +15148,8 @@ ${a.summary}` }],
         for (const key of keys) {
           const row = this.index.get(key);
           if (row?.lastAt !== undefined) at = { lastAt: row.lastAt, sessionKey: key };
-          // A task run's, and a key with only topic bookkeeping (a topic whose session never opened), are not earlier sessions.
-          if (key.startsWith('run:') || !row || row.lastAt === undefined || !row.placed) continue;
+          // A task run's, an internal executor audit log, and a key with only topic bookkeeping (a topic whose session never opened), are not earlier sessions.
+          if (key.startsWith('run:') || key.startsWith('executors:') || !row || row.lastAt === undefined || !row.placed) continue;
           const e = this.pastHosted(key, row, q.declares?.includes('session.rename') === true, childCtx);
           if (!includeChildren && (e.sessionKind === 'subagent' || e.parent !== undefined)) continue;
           if (q.machine !== undefined && e.machine !== q.machine) continue;

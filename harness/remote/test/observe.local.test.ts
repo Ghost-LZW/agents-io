@@ -700,4 +700,29 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     h.host.unregister(oldLink);
     expect(h.host.isObserveTrusted(oldId)).toBe(true);
   });
+
+  it('adoptObserved checks nativeId ownership before wiping binding or clearing ended_at on conflict', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const m = h.host.machine('box-a')!;
+    const key1 = observeSessionKey(machineId, 'nat-1');
+    const key2 = observeSessionKey(machineId, 'nat-2');
+    h.host.adoptObserved({ sessionKey: key1, machineId, harness: 'observe-claude', nativeId: 'nat-1', by: 'test' });
+    const b1 = h.host.pin(key1, 'observe', m);
+    const staleEsid = `e_${'s'.repeat(26)}`;
+    h.host.setBinding(b1.bid, { esid: staleEsid, nativeId: 'nat-1' });
+    const route1 = h.host.route(b1.bid)!;
+    h.host.observeEnded(key1, 'ended');
+
+    // Another active row owns 'nat-2'.
+    h.host.adoptObserved({ sessionKey: key2, machineId, harness: 'observe-claude', nativeId: 'nat-2', by: 'test' });
+
+    // Attempting to re-adopt key1 onto 'nat-2' must abort before touching key1's ended_at or binding/route state.
+    h.host.adoptObserved({ sessionKey: key1, machineId, harness: 'observe-claude', nativeId: 'nat-2', by: 'test' });
+    expect(h.host.observeRow(key1)!.ended_at).not.toBeNull();
+    expect(h.host.bindingOf(key1, 'observe')!.esid).toBe(staleEsid);
+    expect(h.host.bindingOf(key1, 'observe')!.native_id).toBe('nat-1');
+    expect(route1.esid).toBe(staleEsid);
+    expect(route1.nativeId).toBe('nat-1');
+  });
 });

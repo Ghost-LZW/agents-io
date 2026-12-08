@@ -673,4 +673,28 @@ describe('external send_message into a thread', () => {
     const bad = await call(ops, 'send_message', { route: 'fake:default:a:b:c', text: 'x', operation_id: 'tt2' });
     expect(bad).toMatchObject({ isError: true, text: expect.stringMatching(/route must be a route key/) });
   });
+
+  it('hides internal executors:* audit logs from session_events and session_input even with wildcard scopes #EX-8', async () => {
+    const dir = tmp();
+    const f = tokenFiles(dir);
+    const { w, url } = await world({ clients: { ops: { tokenFile: f.ops, scopes: ['read:*', 'input:*'] } } });
+    const auditKey = 'executors:m_aaaaaaaaaaaaaaaaaaaa';
+    w.gw.hub.append(auditKey, {
+      ts: Date.now(),
+      level: 'debug',
+      audience: 'internal',
+      visibility: 'operators',
+      durability: 'durable',
+      body: { t: 'native', name: 'executors.joined', native: { machine: 'box-a' } },
+    });
+    const ops = await mcp(url, TOKENS.ops);
+    const list = await call(ops, 'sessions_list', {});
+    expect((list.value.sessions as Array<{ sessionKey: string }>).some((s) => s.sessionKey === auditKey)).toBe(false);
+    const evRes = await call(ops, 'session_events', { session: auditKey });
+    expect(evRes.isError).toBe(true);
+    expect(evRes.text).toMatch(/no session executors:/);
+    const inRes = await call(ops, 'session_input', { session: auditKey, text: 'hi' });
+    expect(inRes.isError).toBe(true);
+    expect(inRes.text).toMatch(/no session executors:/);
+  });
 });

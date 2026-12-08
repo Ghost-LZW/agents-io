@@ -350,6 +350,7 @@ export class RemoteHarness implements HarnessAdapter {
       ...(named !== undefined ? { namedModel: named } : {}),
     });
     if (!host.isLive(m.machine_id)) {
+      if (pane !== undefined) session.setPanePending(true);
       host.pump();
       return session;
     }
@@ -358,6 +359,7 @@ export class RemoteHarness implements HarnessAdapter {
     const res = await answer;
     if (!res) {
       // Stays sent: resent at the next SYNC, answered from the executor's journal.
+      if (pane !== undefined) session.setPanePending(true);
       return session;
     }
     if (!res.ok) {
@@ -365,13 +367,14 @@ export class RemoteHarness implements HarnessAdapter {
       const e = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
       throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable, e.detail);
     }
-    const openVal = res.value as { started?: HarnessSession['started']; tab?: NonNullable<HarnessSession['started']>['tab']; paneStart?: { state?: string } } | undefined;
+    const openVal = res.value as { mode?: string; esid?: string; started?: HarnessSession['started']; tab?: NonNullable<HarnessSession['started']>['tab']; paneStart?: { state?: string } } | undefined;
     if (openVal?.started || openVal?.tab) {
       session.started = { ...(openVal.started ?? {}), ...(openVal.tab ? { tab: openVal.tab } : {}) };
     }
-    if (openVal?.paneStart?.state === 'pending') {
-      session.setPanePending(true);
-    }
+    session.setPanePending(
+      openVal?.paneStart?.state === 'pending',
+      typeof openVal?.esid === 'string' ? openVal.esid : undefined,
+    );
     return session;
   }
 }
@@ -397,6 +400,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   /** End the stream once what is queued was pulled (the executor's journal was reset). */
   private ending = false;
   private panePending = false;
+  private pendingEsid: string | undefined;
   private observeEndCause: ObserveCloseCause | undefined;
 
   constructor(
@@ -431,8 +435,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
   }
 
   /** Mark whether a pane-hosted session is waiting on a deferred tab launch (`paneStart.state === 'pending'`). */
-  setPanePending(pending: boolean): void {
+  setPanePending(pending: boolean, esid?: string): void {
     this.panePending = pending;
+    if (esid !== undefined) this.pendingEsid = esid;
+    else if (!pending) this.pendingEsid = undefined;
   }
 
   /** Inside the session layer's log transaction (§6.2): the dispatch commits with `turn.started`. */
@@ -619,14 +625,21 @@ export class RemoteSession implements HarnessSession, BindingSession {
         ...(this.observe ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
-      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown } };
+      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
       if (this.panePending) {
-        if (
-          (rawBody.t === 'session.bound' && rawBody.observe?.pane !== undefined) ||
-          rawBody.t === 'turn.started' ||
-          rawBody.t === 'session.ready'
-        ) {
-          this.panePending = false;
+        const expectedEsid = this.pendingEsid ?? this.route.esid;
+        const freshFrame = ev.gen >= this.gen && (expectedEsid === undefined || ev.esid === expectedEsid);
+        if (freshFrame) {
+          const isLiveBound = rawBody.t === 'session.bound' && rawBody.observe?.pane !== undefined && out.event !== undefined;
+          const isLiveReady = rawBody.t === 'session.ready' && out.event !== undefined;
+          const isLiveTurn =
+            rawBody.t === 'turn.started' &&
+            typeof rawBody.turnId === 'string' &&
+            refreshTurnView(this.turns).settled(rawBody.turnId) === undefined;
+          if (isLiveBound || isLiveReady || isLiveTurn) {
+            this.panePending = false;
+            this.pendingEsid = undefined;
+          }
         }
       }
       const isRequireHumanOpen = rawBody.t === 'request.opened' && rawBody.requireHuman === true && typeof rawBody.requestId === 'string';
