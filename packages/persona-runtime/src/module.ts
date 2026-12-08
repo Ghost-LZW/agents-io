@@ -1072,6 +1072,12 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           loadPersistedSessions() {
             return Object.values(loadRecordsMap(kernel));
           },
+          log(level, msg) {
+            kernel.log(level, msg);
+          },
+          onRestoreFailure(failure) {
+            kernel.reportRestoreFailure?.(failure);
+          },
           savePersistedSession(meta) {
             const map = loadRecordsMap(kernel);
             map[meta.id] = meta;

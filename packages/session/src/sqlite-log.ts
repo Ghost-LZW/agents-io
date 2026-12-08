@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import type { BodyOf, Decision, InputRecord, SessionEvent } from '@agents-io/protocol';
+import { restoreEach, type BodyOf, type Decision, type InputRecord, type RestoreFailure, type SessionEvent } from '@agents-io/protocol';
 import { attentionFromSnapshot } from './attention.js';
 import {
   BaseSessionLog,
@@ -79,6 +79,8 @@ export interface SqliteLogOptions extends LogOptions {
   writtenBy?: string;
   /** Optional logger for one-time v4 index backfill notifications. */
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+  /** Optional callback notified when a single corrupt session/row is skipped during v4 startup catch-up/backfill. */
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   /** Outermost commits before scheduling a deferred `PASSIVE` WAL checkpoint (default `500`, `0` disables). */
   walCheckpointCommits?: number;
   /** WAL file size in bytes before scheduling a deferred `PASSIVE` checkpoint (default `4 MiB`, `0` disables). */
@@ -568,6 +570,7 @@ export class SqliteSessionLog extends BaseSessionLog {
   readonly schemaVersion: number;
   readonly minReaderVersion: number;
   private readonly logFn: SqliteLogOptions['log'];
+  private readonly onRestoreFailure: SqliteLogOptions['onRestoreFailure'];
   private q: {
     insert: StatementSync;
     range: StatementSync;
@@ -618,6 +621,7 @@ export class SqliteSessionLog extends BaseSessionLog {
   constructor(opts: SqliteLogOptions = {}) {
     super(opts);
     this.logFn = opts.log;
+    this.onRestoreFailure = opts.onRestoreFailure;
     const schemaVersion = opts.schemaVersion ?? SCHEMA_VERSION;
     const minReaderVersion = opts.minReaderVersion ?? MIN_READER_VERSION;
     const writtenBy = opts.writtenBy ?? 'aio-session';
@@ -1168,15 +1172,26 @@ export class SqliteSessionLog extends BaseSessionLog {
       this.db.exec('DELETE FROM session_heads; DELETE FROM session_inputs; DELETE FROM session_requests; DELETE FROM session_turns;');
 
       const snapshotsMap = new Map<string, SessionSnapshot>();
-      for (const row of this.db.prepare('SELECT session_key, seq, json FROM snapshots').all() as {
+      const snapRows = this.db.prepare('SELECT session_key, seq, json FROM snapshots').all() as {
         session_key: string;
         seq: number;
         json: string;
-      }[]) {
-        const snap = JSON.parse(row.json) as SessionSnapshot;
-        snap.attention ??= attentionFromSnapshot(snap);
-        snapshotsMap.set(row.session_key, snap);
-      }
+      }[];
+      restoreEach(
+        snapRows,
+        (row) => {
+          const snap = JSON.parse(row.json) as SessionSnapshot;
+          snap.attention ??= attentionFromSnapshot(snap);
+          snapshotsMap.set(row.session_key, snap);
+        },
+        {
+          kind: 'session_snapshot',
+          keyOf: (r) => r.session_key,
+          sessionKeyOf: (r) => r.session_key,
+          ...(this.logFn ? { log: this.logFn } : {}),
+          ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+        },
+      );
 
       const seenSessions = new Set<string>();
       let curKey: string | null = null;
@@ -1220,53 +1235,82 @@ export class SqliteSessionLog extends BaseSessionLog {
       };
 
       const streamStmt = this.db.prepare('SELECT session_key, seq, json FROM events ORDER BY session_key, seq');
-      for (const row of streamStmt.iterate() as IterableIterator<{ session_key: string; seq: number; json: string }>) {
-        if (row.session_key !== curKey) {
-          if (curKey !== null) flushSession();
-          startSession(row.session_key);
-        }
-        const e = JSON.parse(row.json) as SessionEvent;
-        if (e.seq <= curFold!.seq) continue;
-        eventCount++;
+      restoreEach(
+        streamStmt.iterate() as IterableIterator<{ session_key: string; seq: number; json: string }>,
+        (row) => {
+          if (row.session_key !== curKey) {
+            if (curKey !== null) flushSession();
+            startSession(row.session_key);
+          }
+          const e = JSON.parse(row.json) as SessionEvent;
+          if (e.seq <= curFold!.seq) return;
+          eventCount++;
 
-        const activeTurnBefore = curFold!.turn?.turnId;
-        const b = e.body;
-        if (b.t === 'input.admitted' && b.input !== undefined) {
-          const prev = curInputs.get(b.inputId);
-          curInputs.set(b.inputId, {
-            wasHanded: prev?.wasHanded === true,
-            isWatched: isWatchedInput(b.input),
-            isExternal: isExternalInput(b.input),
-            isGroup: isGroupInput(b.input),
-          });
-        }
+          const activeTurnBefore = curFold!.turn?.turnId;
+          const b = e.body;
+          if (b.t === 'input.admitted' && b.input !== undefined) {
+            const prev = curInputs.get(b.inputId);
+            curInputs.set(b.inputId, {
+              wasHanded: prev?.wasHanded === true,
+              isWatched: isWatchedInput(b.input),
+              isExternal: isExternalInput(b.input),
+              isGroup: isGroupInput(b.input),
+            });
+          }
 
-        foldSnapshot(curFold!, e);
-        if (isCheckedEvent(e)) curHasChecked = true;
-        const newlyHanded = applyLaneContextEvent(curCtx!, e, lookup);
-        for (const id of newlyHanded) {
-          const prev = curInputs.get(id);
-          if (prev) prev.wasHanded = true;
-          else curInputs.set(id, { wasHanded: true, isWatched: false, isExternal: false, isGroup: false });
-        }
+          foldSnapshot(curFold!, e);
+          if (isCheckedEvent(e)) curHasChecked = true;
+          const newlyHanded = applyLaneContextEvent(curCtx!, e, lookup);
+          for (const id of newlyHanded) {
+            const prev = curInputs.get(id);
+            if (prev) prev.wasHanded = true;
+            else curInputs.set(id, { wasHanded: true, isWatched: false, isExternal: false, isGroup: false });
+          }
 
-        this.applyV4TableWrites(
-          q4,
-          e,
-          activeTurnBefore,
-          newlyHanded,
-          (tk, rid) => curReqTitles.get(`${tk}\u0000${rid}`) ?? null,
-          (tk, rid, title) => curReqTitles.set(`${tk}\u0000${rid}`, title),
-        );
+          this.applyV4TableWrites(
+            q4,
+            e,
+            activeTurnBefore,
+            newlyHanded,
+            (tk, rid) => curReqTitles.get(`${tk}\u0000${rid}`) ?? null,
+            (tk, rid, title) => curReqTitles.set(`${tk}\u0000${rid}`, title),
+          );
+        },
+        {
+          kind: 'session_event',
+          keyOf: (r) => `${r.session_key}#${r.seq}`,
+          sessionKeyOf: (r) => r.session_key,
+          ...(this.logFn ? { log: this.logFn } : {}),
+          ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+        },
+      );
+      if (curKey !== null) {
+        const finalKey = curKey;
+        restoreEach([finalKey], () => flushSession(), {
+          kind: 'session',
+          keyOf: (k) => k,
+          sessionKeyOf: (k) => k,
+          ...(this.logFn ? { log: this.logFn } : {}),
+          ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+        });
       }
-      if (curKey !== null) flushSession();
 
       // Any completely compacted sessions present only in `snapshots`.
-      for (const key of snapshotsMap.keys()) {
-        if (seenSessions.has(key)) continue;
-        startSession(key);
-        flushSession();
-      }
+      restoreEach(
+        snapshotsMap.keys(),
+        (key) => {
+          if (seenSessions.has(key)) return;
+          startSession(key);
+          flushSession();
+        },
+        {
+          kind: 'session_snapshot',
+          keyOf: (k) => k,
+          sessionKeyOf: (k) => k,
+          ...(this.logFn ? { log: this.logFn } : {}),
+          ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+        },
+      );
 
       this.db.exec(V4_TRIGGERS_DDL);
       q4.metaSet.run(now);
@@ -1306,78 +1350,88 @@ export class SqliteSessionLog extends BaseSessionLog {
     if (stale.length === 0) return;
 
     const now = Date.now();
-    for (const row of stale) {
-      const key = row.session_key;
-      const nested = this.db.isTransaction;
-      this.db.exec(nested ? 'SAVEPOINT aio_v4_catchup' : 'BEGIN IMMEDIATE');
-      try {
-        const storedSnap = this.storedSnapshot(key);
-        const floor = storedSnap?.seq ?? 0;
-        const compacted = floor > 0 && (row.snapshot_seq === 0 || row.snapshot_json === null || floor > row.snapshot_seq);
-
-        let fold: SessionSnapshot;
-        let ctx: LaneContextSnapshot;
-        let hasChecked = row.has_checked === 1;
-        let checkedSeq = row.checked_seq;
-        let snapCursor: number;
-        let ctxCursor: number;
-
-        if (compacted) {
-          fold = storedSnap!;
-          ctx = row.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
-          this.reconcileSnapshotAtFloor(q4, key, fold, ctx);
-          checkedSeq = Math.max(checkedSeq, floor);
-          if (fold.turn?.checked === true) hasChecked = true;
-          snapCursor = floor;
-          ctxCursor = Math.max(row.lane_ctx_seq, floor);
-        } else {
-          fold = row.snapshot_json ? (JSON.parse(row.snapshot_json) as SessionSnapshot) : emptySnapshot(key);
-          fold.attention ??= attentionFromSnapshot(fold);
-          ctx = row.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
-          snapCursor = row.snapshot_seq;
-          ctxCursor = row.lane_ctx_seq;
-        }
-
-        const fromSeq = Math.min(snapCursor, ctxCursor);
-        const lookup: InputFlagsLookup = {
-          wasHanded: (id) => (q4.inputWasHanded.get(key, id) as { was_handed: number } | undefined)?.was_handed === 1,
-          flags: (id) => {
-            const r = q4.inputFlags.get(key, id) as { is_watched: number; is_external: number; is_group: number } | undefined;
-            return r ? { isWatched: r.is_watched === 1, isExternal: r.is_external === 1, isGroup: r.is_group === 1 } : undefined;
-          },
-        };
-
-        const tail = this.load(key, fromSeq, Number.MAX_SAFE_INTEGER);
-        for (const e of tail) {
-          const activeTurnBefore = fold.turn?.turnId;
-          const needFold = e.seq > snapCursor;
-          const needCtx = e.seq > ctxCursor;
-          if (needFold) {
-            foldSnapshot(fold, e);
-            snapCursor = e.seq;
-          }
-          if (isCheckedEvent(e)) hasChecked = true;
-          checkedSeq = Math.max(checkedSeq, e.seq);
-          if (needCtx) {
-            const newlyHanded = applyLaneContextEvent(ctx, e, lookup);
-            this.applyV4TableWrites(q4, e, activeTurnBefore, newlyHanded);
-            ctxCursor = e.seq;
-          }
-        }
-
-        const finalSeq = Math.max(row.head_seq, fold.seq, snapCursor, ctxCursor);
-        this.writeSessionHead(q4, key, finalSeq, fold, ctx, hasChecked, Math.max(checkedSeq, finalSeq), now);
-        this.db.exec(nested ? 'RELEASE aio_v4_catchup' : 'COMMIT');
-      } catch (err) {
+    restoreEach(
+      stale,
+      (row) => {
+        const key = row.session_key;
+        const nested = this.db.isTransaction;
+        this.db.exec(nested ? 'SAVEPOINT aio_v4_catchup' : 'BEGIN IMMEDIATE');
         try {
-          if (nested) this.db.exec('ROLLBACK TO aio_v4_catchup; RELEASE aio_v4_catchup');
-          else if (this.db.isTransaction) this.db.exec('ROLLBACK');
-        } catch {
-          // ignore
+          const storedSnap = this.storedSnapshot(key);
+          const floor = storedSnap?.seq ?? 0;
+          const compacted = floor > 0 && (row.snapshot_seq === 0 || row.snapshot_json === null || floor > row.snapshot_seq);
+
+          let fold: SessionSnapshot;
+          let ctx: LaneContextSnapshot;
+          let hasChecked = row.has_checked === 1;
+          let checkedSeq = row.checked_seq;
+          let snapCursor: number;
+          let ctxCursor: number;
+
+          if (compacted) {
+            fold = storedSnap!;
+            ctx = row.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
+            this.reconcileSnapshotAtFloor(q4, key, fold, ctx);
+            checkedSeq = Math.max(checkedSeq, floor);
+            if (fold.turn?.checked === true) hasChecked = true;
+            snapCursor = floor;
+            ctxCursor = Math.max(row.lane_ctx_seq, floor);
+          } else {
+            fold = row.snapshot_json ? (JSON.parse(row.snapshot_json) as SessionSnapshot) : emptySnapshot(key);
+            fold.attention ??= attentionFromSnapshot(fold);
+            ctx = row.lane_ctx_json ? (JSON.parse(row.lane_ctx_json) as LaneContextSnapshot) : emptyLaneContext();
+            snapCursor = row.snapshot_seq;
+            ctxCursor = row.lane_ctx_seq;
+          }
+
+          const fromSeq = Math.min(snapCursor, ctxCursor);
+          const lookup: InputFlagsLookup = {
+            wasHanded: (id) => (q4.inputWasHanded.get(key, id) as { was_handed: number } | undefined)?.was_handed === 1,
+            flags: (id) => {
+              const r = q4.inputFlags.get(key, id) as { is_watched: number; is_external: number; is_group: number } | undefined;
+              return r ? { isWatched: r.is_watched === 1, isExternal: r.is_external === 1, isGroup: r.is_group === 1 } : undefined;
+            },
+          };
+
+          const tail = this.load(key, fromSeq, Number.MAX_SAFE_INTEGER);
+          for (const e of tail) {
+            const activeTurnBefore = fold.turn?.turnId;
+            const needFold = e.seq > snapCursor;
+            const needCtx = e.seq > ctxCursor;
+            if (needFold) {
+              foldSnapshot(fold, e);
+              snapCursor = e.seq;
+            }
+            if (isCheckedEvent(e)) hasChecked = true;
+            checkedSeq = Math.max(checkedSeq, e.seq);
+            if (needCtx) {
+              const newlyHanded = applyLaneContextEvent(ctx, e, lookup);
+              this.applyV4TableWrites(q4, e, activeTurnBefore, newlyHanded);
+              ctxCursor = e.seq;
+            }
+          }
+
+          const finalSeq = Math.max(row.head_seq, fold.seq, snapCursor, ctxCursor);
+          this.writeSessionHead(q4, key, finalSeq, fold, ctx, hasChecked, Math.max(checkedSeq, finalSeq), now);
+          this.db.exec(nested ? 'RELEASE aio_v4_catchup' : 'COMMIT');
+        } catch (err) {
+          try {
+            if (nested) this.db.exec('ROLLBACK TO aio_v4_catchup; RELEASE aio_v4_catchup');
+            else if (this.db.isTransaction) this.db.exec('ROLLBACK');
+          } catch {
+            // ignore
+          }
+          throw err;
         }
-        throw err;
-      }
-    }
+      },
+      {
+        kind: 'session',
+        keyOf: (r) => r.session_key,
+        sessionKeyOf: (r) => r.session_key,
+        ...(this.logFn ? { log: this.logFn } : {}),
+        ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+      },
+    );
   }
 
   private loadDurableState(sessionKey: string): { fold: SessionSnapshot; ctx: LaneContextSnapshot } {
@@ -1790,12 +1844,22 @@ export class SqliteSessionLog extends BaseSessionLog {
     if (this.dirtyHeads.size > 0) this.flushDirtyHeads();
     const rows = this.q4!.headActive.all() as { session_key: string; snapshot_json: string | null }[];
     const out: ActiveSessionEntry[] = [];
-    for (const r of rows) {
-      if (prefix !== undefined && !r.session_key.startsWith(prefix)) continue;
-      const snap = r.snapshot_json ? (JSON.parse(r.snapshot_json) as SessionSnapshot) : this.snapshot(r.session_key);
-      snap.attention ??= attentionFromSnapshot(snap);
-      out.push({ sessionKey: r.session_key, snapshot: snap });
-    }
+    restoreEach(
+      rows,
+      (r) => {
+        if (prefix !== undefined && !r.session_key.startsWith(prefix)) return;
+        const snap = r.snapshot_json ? (JSON.parse(r.snapshot_json) as SessionSnapshot) : this.snapshot(r.session_key);
+        snap.attention ??= attentionFromSnapshot(snap);
+        out.push({ sessionKey: r.session_key, snapshot: snap });
+      },
+      {
+        kind: 'session',
+        keyOf: (r) => r.session_key,
+        sessionKeyOf: (r) => r.session_key,
+        ...(this.logFn ? { log: this.logFn } : {}),
+        ...(this.onRestoreFailure ? { onFailure: this.onRestoreFailure } : {}),
+      },
+    );
     return out;
   }
 

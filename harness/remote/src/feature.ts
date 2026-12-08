@@ -728,6 +728,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
           if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) continue;
           if (mode === 'mux' && e.where.mux === 'none') continue;
           if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
+          if (h.drivenSessionForNative(e.machineId, e.nativeId) !== undefined) continue;
           void adoptObservedSession(kernel, h, { ref: e.ref, machine: machineName, by: 'auto (config)', waitForBound: false }).then((r) => {
             if (r.ok) {
               h.clearAdoptError(e.machineId, e.nativeId!);

@@ -13,6 +13,7 @@ import type {
   OwnerGroupsNoticesReadResult,
   RequestChangeEvent,
   RequestsListAnswer,
+  RestoreFailure,
   SessionFilesAnswer,
   SessionFsFindAnswer,
   SessionFsFindQuery,
@@ -1173,6 +1174,7 @@ export class ModuleHost {
 export interface KernelBackend {
   ready(): boolean;
   log: Log;
+  reportRestoreFailure?(failure: RestoreFailure): void;
   events(sessionKey: string, fromSeq: number): SessionEvent[];
   head(sessionKey: string): number;
   /** Optional O(1) U20 exit-check hint (`SessionLog.hasChecked`). */
@@ -1413,6 +1415,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     ...(k.hasChecked ? { [EXTERNAL_HAS_CHECKED]: (sessionKey: string) => live().hasChecked!(sessionKey) } : {}),
     id,
     log: (level, msg, data) => k.log(level, `module ${id}: ${msg}`, data),
+    ...(k.reportRestoreFailure ? { reportRestoreFailure: (f: RestoreFailure) => live().reportRestoreFailure?.(f) } : {}),
     events: (sessionKey, fromSeq) => live().events(sessionKey, fromSeq ?? 0),
     head: (sessionKey) => live().head(sessionKey),
     subscribe: (sessionKey, o) => {

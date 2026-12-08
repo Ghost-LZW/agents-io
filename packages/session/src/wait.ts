@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { waitActionId, type FeedNoticeBlock, type ReplyRoute, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import { restoreEach, waitActionId, type FeedNoticeBlock, type ReplyRoute, type RestoreFailure, type RestoreLog, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { OwnerFeedGroup } from './identity.js';
 import type { SessionLog } from './log.js';
 
@@ -54,6 +54,8 @@ export interface WaitRegistryOptions {
   now?: () => number;
   /** Map any principal alias of a person to that person's single canonical feed principal. */
   canonicalPerson?: (person: string) => string;
+  log?: RestoreLog;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
 type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
@@ -134,7 +136,7 @@ export class WaitRegistry {
     this.q = {
       put: p('INSERT INTO waits (id, child, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
       del: p('DELETE FROM waits WHERE id = ?'),
-      all: p('SELECT json FROM waits'),
+      all: p('SELECT id, json FROM waits'),
       claim: p('INSERT OR IGNORE INTO wait_delivered (wait_id, event_id, at) VALUES (?, ?, ?)'),
       delClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       notice: p("INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, source, event_id, child, event, final, block) VALUES (?, ?, ?, 'wait', ?, ?, ?, ?, ?)"),
@@ -156,10 +158,20 @@ export class WaitRegistry {
       ratePut: p('INSERT INTO wait_rates (key, window_start, count, folded) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count, folded = excluded.folded'),
       pruneRates: p('DELETE FROM wait_rates WHERE window_start < ?'),
     };
-    for (const r of this.q.all.all() as { json: string }[]) {
-      const w = JSON.parse(r.json) as Wait;
-      this.waits.set(w.id, w);
-    }
+    restoreEach(
+      this.q.all.all() as { id?: string; json: string }[],
+      (r) => {
+        const w = JSON.parse(r.json) as Wait;
+        if (!w || typeof w.id !== 'string') throw new Error('malformed wait row');
+        this.waits.set(w.id, w);
+      },
+      {
+        kind: 'wait',
+        keyOf: (r) => r.id ?? '<wait>',
+        ...(o.log ? { log: o.log } : {}),
+        ...(o.onRestoreFailure ? { onFailure: o.onRestoreFailure } : {}),
+      },
+    );
   }
 
   /** Additive migration (WN-9): older DBs have `wait_id TEXT NOT NULL` and no `source` column. */

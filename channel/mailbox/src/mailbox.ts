@@ -1,5 +1,5 @@
 import { hostname } from 'node:os';
-import { routeKey, type BodyOf, type InboundEnvelope, type InboundItem, type InputRecord, type KernelContext, type KernelOutcome, type Origin, type RenderedMessage, type ReplyRoute, type Resolver, type SendOp, type SendResult, type SessionEvent, type TurnContext } from '@agents-io/protocol';
+import { restoreDetached, restoreEach, routeKey, type BodyOf, type InboundEnvelope, type InboundItem, type InputRecord, type KernelContext, type KernelOutcome, type Origin, type RenderedMessage, type ReplyRoute, type Resolver, type SendOp, type SendResult, type SessionEvent, type TurnContext } from '@agents-io/protocol';
 import { MAILBOX, MailboxSendRefused, type MailboxAdapter, type MailboxCore, type MailboxSettings } from './channel.js';
 import { httpClient, MailboxListener, PeerError } from './http.js';
 import { LETTER_ID, letterIdOf, mintChain, mintInviteCode, mintLetterId, mintMailboxId, mintRequestId, mintToken, palIdOf, THREAD, threadOf, tokenHash } from './ids.js';
@@ -139,7 +139,15 @@ export class Mailbox implements MailboxCore {
     this.adapter.bind(this);
     this.store.pruneLetters(this.now() - this.settings.keepDays * 86_400_000);
     if (this.isOn()) await this.on();
-    for (const l of this.store.lettersInPhase('received')) void this.place(l.pal, l.id);
+    restoreEach(
+      this.store.lettersInPhase('received'),
+      (l) => {
+        restoreDetached('mailbox_letter', l.id, () => this.place(l.pal, l.id), {
+          log: (lv, m) => this.kernel.log(lv, m),
+        });
+      },
+      { kind: 'mailbox_letter', keyOf: (l) => l.id, log: (lv, m) => this.kernel.log(lv, m) },
+    );
   }
 
   async stop(): Promise<void> {
@@ -214,10 +222,14 @@ export class Mailbox implements MailboxCore {
       this.store.setMe('addrs', addrs);
       if (announced) for (const p of this.store.pals()) if (p.state === 'approved') this.store.enqueue(p.id, { type: 'pal', state: 'updated', me: this.card(), addrs: this.addrs() }, this.now());
     }
-    for (const p of this.store.pals()) {
-      if (p.state === 'asked' || p.state === 'approved') this.startPoller(p.id);
-      this.kick(p.id);
-    }
+    restoreEach(
+      this.store.pals(),
+      (p) => {
+        if (p.state === 'asked' || p.state === 'approved') this.startPoller(p.id);
+        this.kick(p.id);
+      },
+      { kind: 'mailbox_pal', keyOf: (p) => p.id, log: (lv, m) => this.kernel.log(lv, m) },
+    );
     this.expireOutbox();
   }
 

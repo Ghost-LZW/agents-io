@@ -2,11 +2,13 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import {
   PROTOCOL_VERSION,
+  restoreEach,
   routeKey,
   type ContentBlock,
   type InputRecord,
   type Origin,
   type ReplyRoute,
+  type RestoreFailure,
   type RouteExplanation,
   type RunEnded,
   type RunSpec,
@@ -63,6 +65,7 @@ export const RUN_RULE = 'host:run';
 export interface RunDeps {
   readonly hub: Hub;
   agents(): Record<string, AgentConfig>;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   /** Default working directory of an agent's runs (the agent's own, also when a preset moves the run to another instance). */
   agentCwd(agent: AgentConfig): string;
   /** The run's RunSpec: the agent's defaults with `overrides` applied, or why one cannot apply. */
@@ -338,19 +341,33 @@ export class Runs {
    * before settling the turn `ambiguous`. Called at start, before anything opens them.
    */
   settleAllDangling(): void {
+    const opts = {
+      kind: 'run',
+      keyOf: (key: string) => key,
+      sessionKeyOf: (key: string) => key,
+      log: (l: 'warn' | 'error', m: string) => this.d.log(l, m),
+      ...(this.d.onRestoreFailure ? { onFailure: this.d.onRestoreFailure } : {}),
+    };
     if (this.d.hub.log.activeSessions) {
-      for (const { sessionKey: key, snapshot: snap } of this.d.hub.log.activeSessions('run:')) {
-        if (!snap.turn && snap.pendingRequests.length === 0) continue;
-        this.settleDangling(key, key.slice(4));
-      }
+      restoreEach(
+        this.d.hub.log.activeSessions('run:'),
+        ({ sessionKey: key, snapshot: snap }) => {
+          if (!snap.turn && snap.pendingRequests.length === 0) return;
+          this.settleDangling(key, key.slice(4));
+        },
+        { ...opts, keyOf: (a) => a.sessionKey, sessionKeyOf: (a) => a.sessionKey },
+      );
       return;
     }
-    for (const key of this.d.hub.log.sessions()) {
-      if (!key.startsWith('run:')) continue;
-      const snap = this.d.hub.snapshot(key);
-      if (!snap.turn && snap.pendingRequests.length === 0) continue;
-      this.settleDangling(key, key.slice(4));
-    }
+    restoreEach(
+      this.d.hub.log.sessions().filter((k) => k.startsWith('run:')),
+      (key) => {
+        const snap = this.d.hub.snapshot(key);
+        if (!snap.turn && snap.pendingRequests.length === 0) return;
+        this.settleDangling(key, key.slice(4));
+      },
+      opts,
+    );
   }
 
   private settleDangling(sessionKey: string, runId: string): RunEnded {

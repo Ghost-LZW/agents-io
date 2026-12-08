@@ -884,6 +884,19 @@ export class HostRuntime {
     if (proc.state === 'unknown' && !resumable) return { ok: false, error: unknown(`the agent in ${where} still runs`) };
     if (held.length === 1 && held[0]!.herdr && !held[0]!.agentsIo) {
       const h = held[0]!;
+      const liveObserve = [...this.journal.bindings.values()].find(
+        (ob) => ob.bid !== bid && !ob.ended && this.isObserve(ob.harness) && this.live.has(ob.bid) && ob.nativeId === native,
+      );
+      if (liveObserve) {
+        return {
+          ok: false,
+          error: execError(
+            'native_in_use',
+            `conversation ${native} is already followed by an observed terminal binding (${liveObserve.bid}); forget or close that observed session first`,
+            { nativeId: native, pid: h.pid, where: `herdr ${h.herdr!.pane}` },
+          ),
+        };
+      }
       return { ok: true, follow: { nativeId: native, pid: h.pid, startSec: h.startSec, server: h.herdr!.server, pane: h.herdr!.pane, ...(h.herdr!.terminal ? { terminal: h.herdr!.terminal } : {}), hand: true, ...cursor } };
     }
     if (held.length) {
@@ -1661,6 +1674,14 @@ export class HostRuntime {
         this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
         continue;
       }
+      const drivenOwner = this.liveNonObserveForNative(b.nativeId, b.bid);
+      if (drivenOwner !== undefined) {
+        this.log(
+          'warn',
+          `observed session ${b.bid} skipped on reopen: live host-driven binding ${drivenOwner.bid} already owns conversation ${b.nativeId}`,
+        );
+        continue;
+      }
       const inst = this.cfg.instances.get(b.harness)!;
       const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
       const pending = this.openInputs(b);
@@ -1688,6 +1709,16 @@ export class HostRuntime {
     this.observeReopenPending = pendingRetry;
     this.pruneEndedBindings();
     this.flushNow();
+  }
+
+  /** A live non-observe binding (pane or headless) already holding `nativeId` (single-writer guard). */
+  private liveNonObserveForNative(nativeId: string, excludeBid?: string) {
+    for (const x of this.journal.bindings.values()) {
+      if (x.bid === excludeBid || x.ended || this.isObserve(x.harness)) continue;
+      if (!this.live.has(x.bid)) continue;
+      if (x.nativeId === nativeId) return x;
+    }
+    return undefined;
   }
 
   /**
@@ -2660,6 +2691,16 @@ export class HostRuntime {
       }
       if (c.pane) return await this.openPane(c, b, inst, args, fail, resolution);
       if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
+        const drivenOwner = this.liveNonObserveForNative(args.resume, c.bid);
+        if (drivenOwner !== undefined) {
+          return fail(
+            execError(
+              'native_in_use',
+              `conversation ${args.resume} is already followed by host-driven binding ${drivenOwner.bid}; refusing a second observe writer`,
+              { nativeId: args.resume, binding: drivenOwner.bid },
+            ),
+          );
+        }
         // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
         const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
         // Typed input (§5.3) journals its steps on this binding.

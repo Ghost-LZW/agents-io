@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import type { BodyOf, ContentBlock, Decision, SessionEvent } from '@agents-io/protocol';
+import { restoreEach, type BodyOf, type ContentBlock, type Decision, type RestoreFailure, type SessionEvent } from '@agents-io/protocol';
 import {
   appToolName,
   interactionId,
@@ -113,6 +113,10 @@ export interface AgentsIoRuntimeBackend {
   closeSession?(sessionKey: string, sessionId?: string): Promise<void>;
   /** Load persisted session metadata across daemon restarts. */
   loadPersistedSessions?(): PersistedSessionMeta[];
+  /** Optional logger for startup restore warnings. */
+  log?(level: 'warn' | 'error', msg: string): void;
+  /** Optional structured startup restore failure callback. */
+  onRestoreFailure?(failure: RestoreFailure): void;
   /** Save or update persisted session metadata. */
   savePersistedSession?(meta: PersistedSessionMeta): void;
   /** Delete persisted session metadata. */
@@ -201,10 +205,20 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   /** Rehydrate all persisted sessions from the backend store and durable event logs (called on daemon startup). */
   rehydrateAll(): void {
     const persisted = this.backend.loadPersistedSessions?.() ?? [];
-    for (const meta of persisted) {
-      if (this.sessions.has(meta.id)) continue;
-      this.restoreFromMeta(meta);
-    }
+    restoreEach(
+      persisted,
+      (meta) => {
+        if (this.sessions.has(meta.id)) return;
+        this.restoreFromMeta(meta);
+      },
+      {
+        kind: 'persona_session',
+        keyOf: (m) => m.sessionKey || m.id,
+        sessionKeyOf: (m) => m.sessionKey || undefined,
+        ...(this.backend.log ? { log: (l, m) => this.backend.log!(l, m) } : {}),
+        ...(this.backend.onRestoreFailure ? { onFailure: (f) => this.backend.onRestoreFailure?.(f) } : {}),
+      },
+    );
   }
 
   isAssistantSession(sessionId: string): boolean {

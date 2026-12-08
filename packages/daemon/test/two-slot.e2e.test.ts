@@ -2418,4 +2418,120 @@ export function createChannel(init) {
     expect(execLog).toMatch(/1012|handover|resumed/i);
     await keeper.stop();
   }, 60_000);
+
+  it('11. two-slot handover confirms when log.sqlite holds a driven pane session with hand-resumed observe_json (no origin) and deleted pin #RS-10 #TS-3', async () => {
+    const root = makeTmpDir('aio2s-t11-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const chanLedger = join(root, 'chan-ledger.jsonl');
+    const harnessLedger = join(root, 'harness-ledger.jsonl');
+
+    const chanMod = writeFakeChannelModule(root);
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, {
+      dataDir,
+      channelMod: chanMod,
+      channelConfig: { ledgerPath: chanLedger },
+      harnessMod,
+      harnessConfig: { ledgerPath: harnessLedger },
+    });
+
+    const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
+    const slotBSrc = makeSlotDir(root, 'src-b', { version: '0.2.0' });
+    const keeper = startKeeper(
+      join(slotASrc, 'bin', 'aio'),
+      ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '400ms'],
+      slotsDir,
+      { AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS: '200' },
+    );
+
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    const sockPath = join(dataDir, 'run', 'aio.sock');
+
+    // Run one turn on a driven session first so `log.sqlite` and its tables are fully initialized.
+    const { client: c1 } = await connectHostClient(sockPath);
+    const sessionKey = 'mod:hub:hand-resumed-pane';
+    await c1.input(sessionKey, 'initial turn', 'queue', 'in_hr_1');
+    await until(async () => {
+      const h = await c1.sessionHistory(sessionKey);
+      return h.events.some((e) => e.body.t === 'turn.completed');
+    }, 10_000);
+    c1.close();
+
+    // Inject the exact damaged outage row shape into `log.sqlite` (place flag with pane + session.placed +
+    // observe_json lacking origin + deleted daemon_session_agents pin).
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dataDir, 'log.sqlite'));
+    try {
+      const handObserve = {
+        input: 'pane',
+        answers: 'screen',
+        interrupt: 'keys',
+        fidelity: 'transcript',
+        where: 'herdr w2:p9',
+        pane: { mux: 'herdr', server: 'default', id: 'w2:p9' },
+        note: "messages are typed into herdr w2:p9 (running without agents-io's settings: model, environment)",
+      };
+      db.prepare('INSERT OR REPLACE INTO daemon_flags (name, value) VALUES (?, ?)').run(
+        `place:${sessionKey}`,
+        JSON.stringify({ machine: 'box-a', instance: '@box-a/claude', kind: 'claude-code', pane: { label: 'Driven' } }),
+      );
+      db.prepare(
+        `UPDATE session_index
+         SET agent = COALESCE(agent, 'default'),
+             pane_json = ?,
+             observe_json = ?,
+             observe_native = 'nat-hand-1',
+             natives_json = '{"@box-a/claude":"nat-hand-1"}'
+         WHERE session_key = ?`,
+      ).run(JSON.stringify(handObserve.pane), JSON.stringify(handObserve), sessionKey);
+      db.prepare('DELETE FROM daemon_session_agents WHERE session_key = ?').run(sessionKey);
+    } finally {
+      db.close();
+    }
+
+    // Two-slot update MUST activate Slot B cleanly and confirm probation (never boot-fatal, never degraded!).
+    const upd = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotBSrc,
+      '--slots-dir',
+      slotsDir,
+      '--wait-probation',
+      '--probation',
+      '400ms',
+      '--json',
+    ]);
+    expect(upd.exitCode, upd.stderr + upd.stdout).toBe(0);
+
+    const status = await queryHostStatus(slotsDir);
+    expect(status.state).toBe('steady');
+    expect(status.activeSlot).toBe('b');
+
+    // Verify Slot B repaired the pin and classified the session as host-driven (`observed: false`).
+    const dbVerify = new DatabaseSync(join(dataDir, 'log.sqlite'), { readOnly: true });
+    try {
+      const pinRow = dbVerify
+        .prepare('SELECT agent FROM daemon_session_agents WHERE session_key = ?')
+        .get(sessionKey) as { agent: string } | undefined;
+      expect(pinRow?.agent).toBe('default');
+    } finally {
+      dbVerify.close();
+    }
+    const { client: c2 } = await connectHostClient(sockPath);
+    const sessions = await c2.sessions();
+    const info = sessions.find((s) => s.sessionKey === sessionKey);
+    expect(info).toBeDefined();
+    expect(info?.placement?.observed).toBe(false);
+
+    // A normal driven session turn runs cleanly on the new slot.
+    await c2.input('local:post-handover', 'hello slot b', 'queue', 'in_hr_2');
+    await until(async () => {
+      const h = await c2.sessionHistory('local:post-handover');
+      return h.events.some((e) => e.body.t === 'turn.completed');
+    }, 10_000);
+    c2.close();
+
+    await keeper.stop();
+  }, 60_000);
 });

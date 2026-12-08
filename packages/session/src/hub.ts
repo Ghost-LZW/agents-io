@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type Attention, type SessionEvent, type Tier } from '@agents-io/protocol';
+import { PROTOCOL_VERSION, restoreEach, type Attention, type RestoreFailure, type RestoreLog, type SessionEvent, type Tier } from '@agents-io/protocol';
 import { isEphemeral, type EventDraft, type SessionLog, type SessionSnapshot, type Visibility } from './log.js';
 import { passes, project, type TierFilter } from './tier.js';
 
@@ -320,26 +320,46 @@ export class Hub {
    * so channel card clicks (`req:` / `ask:`), stop buttons, and client/module lookups resolve
    * immediately after a daemon restart (RS-7).
    */
-  rebuildIndex(): void {
+  rebuildIndex(opts?: { log?: RestoreLog; onFailure?: (f: RestoreFailure) => void }): void {
     this.openReqSessions.clear();
     if (this.log.activeSessions) {
-      for (const { sessionKey, snapshot: snap } of this.log.activeSessions()) {
+      restoreEach(
+        this.log.activeSessions(),
+        ({ sessionKey, snapshot: snap }) => {
+          if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
+          for (const req of snap.pendingRequests) {
+            this.setWhere(`req:${req.requestId}`, sessionKey);
+            this.addOpenReq(req.requestId, sessionKey);
+          }
+        },
+        {
+          kind: 'session',
+          keyOf: (a) => a.sessionKey,
+          sessionKeyOf: (a) => a.sessionKey,
+          ...(opts?.log ? { log: opts.log } : {}),
+          ...(opts?.onFailure ? { onFailure: opts.onFailure } : {}),
+        },
+      );
+      return;
+    }
+    restoreEach(
+      this.log.sessions(),
+      (sessionKey) => {
+        const snap = this.log.snapshot(sessionKey);
         if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
         for (const req of snap.pendingRequests) {
           this.setWhere(`req:${req.requestId}`, sessionKey);
           this.addOpenReq(req.requestId, sessionKey);
         }
-      }
-      return;
-    }
-    for (const sessionKey of this.log.sessions()) {
-      const snap = this.log.snapshot(sessionKey);
-      if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
-      for (const req of snap.pendingRequests) {
-        this.setWhere(`req:${req.requestId}`, sessionKey);
-        this.addOpenReq(req.requestId, sessionKey);
-      }
-    }
+      },
+      {
+        kind: 'session',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        ...(opts?.log ? { log: opts.log } : {}),
+        ...(opts?.onFailure ? { onFailure: opts.onFailure } : {}),
+      },
+    );
   }
 
   /**

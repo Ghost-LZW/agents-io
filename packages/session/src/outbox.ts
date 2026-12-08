@@ -1,11 +1,13 @@
 import {
   redactLine,
+  restoreEachAsync,
   routeKey,
   type OutboundKind,
   type ChannelAdapter,
   type Policy,
   type RenderedMessage,
   type ReplyRoute,
+  type RestoreFailure,
   type SendOp,
   type SendResult,
   type TurnContext,
@@ -260,6 +262,10 @@ export interface OutboxRecoverOptions {
   now?: () => number;
   /** Per-replay timeout in ms (default `OutboxOptions.attemptTimeoutMs ?? 60_000`). */
   attemptTimeoutMs?: number;
+  /** Logger for per-row restore failures during startup recovery. */
+  log?: (level: 'info' | 'warn' | 'error', msg: string) => void;
+  /** Callback for per-row restore failures during startup recovery. */
+  onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
 /**
@@ -351,16 +357,23 @@ export class Outbox {
     if (this.closed) return [];
     const stale = this.store.allInFlight().filter((r) => !this.inflight.has(r.operationId));
     if (!stale.length) return [];
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const tasks: Promise<DeliveryRecord>[] = [];
-    for (const r of stale) {
-      const p = gate.then(() => this.recoverOne(r, opts)).finally(() => this.inflight.delete(r.operationId));
-      this.inflight.set(r.operationId, p);
-      tasks.push(p);
-    }
-    release();
-    return Promise.all(tasks);
+    const out: DeliveryRecord[] = [];
+    await restoreEachAsync(
+      stale,
+      async (r) => {
+        const p = this.recoverOne(r, opts).finally(() => this.inflight.delete(r.operationId));
+        this.inflight.set(r.operationId, p);
+        out.push(await p);
+      },
+      {
+        kind: 'outbox',
+        keyOf: (r) => r.operationId,
+        sessionKeyOf: (r) => r.sessionKey,
+        ...(opts.log ? { log: opts.log } : {}),
+        ...(opts.onRestoreFailure ? { onFailure: opts.onRestoreFailure } : {}),
+      },
+    );
+    return out;
   }
 
   /**

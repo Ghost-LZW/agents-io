@@ -55,6 +55,7 @@ export function placementColumn(p: Placement): string {
   else if (p.model) parts.push(`${p.model}${p.effort ? `/${p.effort}` : ''}`);
   else if (p.effort) parts.push(`effort ${p.effort}`);
   if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· pane (not running)');
+  else if (p.hosting === 'terminal' && !p.observed) parts.push(p.pane ? `· terminal ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· terminal');
   else if (p.running === false) parts.push('(not running)');
   return parts.join(' ');
 }
@@ -78,6 +79,7 @@ export function whereLine(p: Placement): string {
   if (p.observed) parts.push(p.pane ? `pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : 'observed');
   // Feature `session.pane`: its own terminal UI in a herdr tab agents-io opened.
   else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''} (started by agents-io)` : 'in a herdr tab (not running)');
+  else if (p.hosting === 'terminal') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''} (resumed in your terminal)` : 'in your terminal');
   if (p.state === 'away') parts.push('away');
   // Launch material (PL-12): its rev, or why the latest launch went without it.
   if (p.launchMaterial) parts.push(p.launchMaterial.state === 'applied' ? `launch ${p.launchMaterial.rev ?? '(no rev)'}` : `launch skipped (${p.launchMaterial.reason ?? 'unknown'})`);
@@ -195,12 +197,21 @@ export function resolveSessionState(input: {
   attention?: Attention;
   endedAt?: number;
   lastAt?: number;
+  restoreFailure?: { code: string; reason: string; at: number };
 }): SessionResolvedState {
   const attSince = input.attention && input.attention.since > 0 ? input.attention.since : undefined;
   const pickAt = (preferred?: number) => {
     const t = preferred ?? input.lastAt;
     return t !== undefined ? { confirmedAt: t } : {};
   };
+  if (input.restoreFailure) {
+    return {
+      phase: 'failed',
+      reason: input.restoreFailure.code,
+      detail: input.restoreFailure.reason,
+      ...pickAt(input.restoreFailure.at),
+    };
+  }
   if (input.placement?.state === 'away') return { phase: 'away', reason: 'machine_away', ...pickAt() };
   if (input.state === 'ended') return { phase: 'ended', reason: 'process_exited', ...pickAt(input.endedAt) };
   if (input.pendingRequests > 0 || input.state === 'requires_action') {

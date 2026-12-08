@@ -4,6 +4,7 @@ import {
   DELIVERIES_LIMIT_DEFAULT,
   DELIVERIES_LIMIT_MAX,
   redactLine,
+  restoreEach,
   routeKey,
   type BodyOf,
   type ChannelAdapter,
@@ -2280,25 +2281,34 @@ export class FeedDeliverer {
 
   private reconcileSending(): void {
     const rows = this.q.sendingReceipts.all() as unknown as StoredRow[];
-    for (const cur of rows) {
-      if (this.stopped) return;
-      const rec = this.d.outbox.get(`feed:${cur.id}`);
-      if (rec?.status === 'delivered') {
-        const canonical =
-          rec.providerConversationId ??
-          this.knownCanonical(cur.channel, cur.account, cur.conversation_id) ??
-          cur.canonical_conversation_id ??
-          null;
-        this.q.markSent.run(rec.providerMessageId ?? null, canonical, cur.id);
-        const updated = this.getById(cur.id);
-        if (updated) this.emitChange(updated);
-      } else {
-        const errText = rec?.error ?? (rec ? `outbox status: ${rec.status}` : 'in flight when the previous process stopped');
-        this.q.markFailed.run(errText, cur.id);
-        const updated = this.getById(cur.id);
-        if (updated) this.emitChange(updated);
-      }
-    }
+    restoreEach(
+      rows,
+      (cur) => {
+        if (this.stopped) return;
+        const rec = this.d.outbox.get(`feed:${cur.id}`);
+        if (rec?.status === 'delivered') {
+          const canonical =
+            rec.providerConversationId ??
+            this.knownCanonical(cur.channel, cur.account, cur.conversation_id) ??
+            cur.canonical_conversation_id ??
+            null;
+          this.q.markSent.run(rec.providerMessageId ?? null, canonical, cur.id);
+          const updated = this.getById(cur.id);
+          if (updated) this.emitChange(updated);
+        } else {
+          const errText = rec?.error ?? (rec ? `outbox status: ${rec.status}` : 'in flight when the previous process stopped');
+          this.q.markFailed.run(errText, cur.id);
+          const updated = this.getById(cur.id);
+          if (updated) this.emitChange(updated);
+        }
+      },
+      {
+        kind: 'feed_delivery',
+        keyOf: (cur) => cur.id,
+        sessionKeyOf: (cur) => cur.session_key ?? undefined,
+        log: (l, m) => this.d.log(l, m),
+      },
+    );
   }
 
   /**

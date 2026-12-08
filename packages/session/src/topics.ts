@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { InputRecord, Topic, TopicChangeReason, TopicSwitchResult } from '@agents-io/protocol';
+import { restoreEach, type InputRecord, type RestoreFailure, type RestoreLog, type Topic, type TopicChangeReason, type TopicSwitchResult } from '@agents-io/protocol';
 import type { Hub } from './hub.js';
 import { contentText } from './watch.js';
 
@@ -56,6 +56,8 @@ export interface TopicRegistryOptions {
   hub?: Pick<Hub, 'append' | 'log'> & Partial<Pick<Hub, 'onRollback'>>;
   now?: () => number;
   newId?: () => string;
+  log?: RestoreLog;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   /**
    * Effective title of a topic's session (`Gateway.titleOf`, SI-2): used for `topic.changed.title`
    * so an explicit session rename shows there without overwriting the topic table.
@@ -186,17 +188,27 @@ export class TopicRegistry {
       summary: p('UPDATE topics SET summary = ? WHERE id = ?'),
       all: p('SELECT * FROM topics'),
     };
-    for (const r of this.q.all.all() as unknown as Row[]) {
-      this.remember(fromRow(r));
-      let source = r.title_source;
-      if (source === 'legacy') {
-        const first = o.hub?.log.read(r.session_key, 0).find((e) => e.body.t === 'input.admitted' && e.body.input && e.body.input.origin.kind === 'human');
-        const inferred = first?.body.t === 'input.admitted' && first.body.input ? titleFrom(contentText(first.body.input.content, 400)) : undefined;
-        source = !r.title || (inferred !== undefined && r.title === inferred) ? 'auto' : 'explicit';
-        this.q.source.run(source, r.id);
-      }
-      this.sources.set(r.id, source === 'auto' ? 'auto' : 'explicit');
-    }
+    restoreEach(
+      this.q.all.all() as unknown as Row[],
+      (r) => {
+        this.remember(fromRow(r));
+        let source = r.title_source;
+        if (source === 'legacy') {
+          const first = o.hub?.log.read(r.session_key, 0).find((e) => e.body.t === 'input.admitted' && e.body.input && e.body.input.origin.kind === 'human');
+          const inferred = first?.body.t === 'input.admitted' && first.body.input ? titleFrom(contentText(first.body.input.content, 400)) : undefined;
+          source = !r.title || (inferred !== undefined && r.title === inferred) ? 'auto' : 'explicit';
+          this.q.source.run(source, r.id);
+        }
+        this.sources.set(r.id, source === 'auto' ? 'auto' : 'explicit');
+      },
+      {
+        kind: 'topic',
+        keyOf: (r) => r.session_key || r.id,
+        sessionKeyOf: (r) => r.session_key || undefined,
+        ...(o.log ? { log: o.log } : {}),
+        ...(o.onRestoreFailure ? { onFailure: o.onRestoreFailure } : {}),
+      },
+    );
   }
 
   private remember(t: TopicRecord): void {

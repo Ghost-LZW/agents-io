@@ -1775,7 +1775,7 @@ export function formatInfoLines(r: SessionInfoAnswer): string[] {
     if (diffs.length) lines.push(`now        ${diffs.join(' · ')}`);
   }
   if (r.resolvedState) {
-    lines.push(`state      ${r.resolvedState.phase} (${r.resolvedState.reason})`);
+    lines.push(`state      ${r.resolvedState.phase} (${r.resolvedState.reason}${r.resolvedState.detail ? `: ${r.resolvedState.detail}` : ''})`);
   }
   if (r.context) {
     lines.push(`context    ${formatContextUsage(r.context)}`);
@@ -4027,7 +4027,8 @@ export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): stri
  * attention (feature `attention`) and `archived` for one put away (feature `session.archive`).
  */
 export function sessionLine(s: SessionInfo): string {
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.sessionKind === 'subagent' ? `\tsubagent${s.parent ? ` of ${s.parent}` : ''}` : ''}${s.runningChildren !== undefined && s.runningChildren > 0 ? `\tchildren ${s.runningChildren}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
+  const notLive = !s.live && s.resolvedState?.phase === 'failed' ? `\tnot live (${s.resolvedState.reason}${s.resolvedState.detail ? `: ${s.resolvedState.detail}` : ''})` : '';
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.sessionKind === 'subagent' ? `\tsubagent${s.parent ? ` of ${s.parent}` : ''}` : ''}${s.runningChildren !== undefined && s.runningChildren > 0 ? `\tchildren ${s.runningChildren}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${notLive}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
 }
 
 /**

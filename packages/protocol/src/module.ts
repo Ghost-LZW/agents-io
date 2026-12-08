@@ -12,6 +12,7 @@ import type { PaneStartupPolicy } from './exec-wire.js';
 import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
 import type { IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
+import type { RestoreFailure } from './restore.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope, TimerChangeEvent } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
@@ -1031,6 +1032,8 @@ export interface KernelContext {
   readonly id: string;
   /** The host's log; messages get the prefix `module <id>: `. Messages never carry secrets. */
   log(level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown): void;
+  /** Report a per-session or per-binding startup restore failure so the session's state surfaces why it is not live. */
+  reportRestoreFailure?(failure: RestoreFailure): void;
   /** A session's log from `fromSeq` (default 0), in seq order (the hub). */
   events(sessionKey: string, fromSeq?: number): SessionEvent[];
   /** The seq of a session's last logged event (0: none yet). */

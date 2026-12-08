@@ -8,6 +8,7 @@ import {
   type Origin,
   type ReplyRoute,
   type Resolver,
+  type RestoreFailure,
   type TurnContext,
   type Wait,
   type WaitAddRequest,
@@ -82,6 +83,7 @@ export interface KernelWaitsDeps {
   onWaitDone?(wait: Wait, delivery: WaitDelivery): void;
   settings?: WaitsSettings;
   log: LogFn;
+  onRestoreFailure?: (failure: RestoreFailure) => void;
   now?: () => number;
 }
 
@@ -112,7 +114,13 @@ export class KernelWaits {
     this.sessionWaitHandler = d.onSessionWait;
     const send = d.send;
     this.dispatcher = new WaitDispatcher({
-      registry: new WaitRegistry({ ...(d.db ? { db: d.db } : {}), ...(d.now ? { now: d.now } : {}), canonicalPerson: (p) => this.canonicalPerson(p) }),
+      registry: new WaitRegistry({
+        ...(d.db ? { db: d.db } : {}),
+        ...(d.now ? { now: d.now } : {}),
+        canonicalPerson: (p) => this.canonicalPerson(p),
+        log: (l, m) => d.log(l, m),
+        ...(d.onRestoreFailure ? { onRestoreFailure: d.onRestoreFailure } : {}),
+      }),
       log: d.hub.log,
       onEvent: (fn) => d.hub.onEvent(fn),
       agentOf: (k) => d.agentOf(k) ?? (k.startsWith('run:') ? this.runAgent(k) : undefined),
