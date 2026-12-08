@@ -10,6 +10,7 @@
     "@agents-io/harness-claude-code": "workspace:*",
     "@agents-io/harness-codex": "workspace:*",
     "@agents-io/harness-jsonl-bridge": "workspace:*",
+    "@agents-io/keeper": "workspace:*",
     "@agents-io/protocol": "workspace:*",
     "@sinclair/typebox": "^0.34.0",
     "ws": "^8.22.0"

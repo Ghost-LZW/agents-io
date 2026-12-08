@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -10,13 +10,15 @@ import {
   openSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { FailedVersion, HandoverMetrics, SlotId } from '@agents-io/protocol';
 
 export const KEEPER_STATE_VERSION = 1;
@@ -123,9 +125,88 @@ export function keeperLockPath(slotsDir: string): string {
   return join(slotsDir, '.lock');
 }
 
-/** Unix domain socket bound temporarily by a serving daemon child during `keeper-reload` adoption. */
-export function keeperAdoptSocketPath(slotsDir: string): string {
-  return join(slotsDir, 'adopt.sock');
+/** OS `sun_path` limit (macOS: 103 bytes + NUL; Linux: 107 bytes + NUL). */
+export const MAX_UNIX_SOCKET_PATH_BYTES = process.platform === 'darwin' ? 103 : 107;
+
+function canonicalSlotsPath(slotsDir: string): string {
+  const abs = resolve(slotsDir);
+  const trailing: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return trailing.length > 0 ? join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      trailing.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Verify that `dir` is a real `0700` directory owned by the current UID (never a symlink)
+ * and create it if missing.
+ */
+export function ensurePrivateSocketDir(dir: string): void {
+  const check = (st: ReturnType<typeof lstatSync> | undefined) => {
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`socket directory ${dir} must be a real directory, not a symlink`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`socket directory ${dir} is owned by uid ${st.uid} (expected ${process.getuid()})`);
+    }
+  };
+  try {
+    check(lstatSync(dir));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  check(lstatSync(dir));
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Ignore on filesystems that do not support chmod.
+  }
+}
+
+export interface KeeperSocketPathOptions {
+  tmpDir?: string;
+  maxBytes?: number;
+}
+
+/**
+ * Deterministic short-path fallback for keeper AF_UNIX sockets (`keeper.sock` / `adopt.sock`):
+ * uses `<slotsDir>/<fileName>` if `<= maxBytes`, else `<tmpdir>/aio-k-<uid>-<hash12>/{k,a}.sock`,
+ * falling back to `/tmp/aio-k-<uid>-<hash12>/{k,a}.sock` if `tmpdir()` also exceeds `maxBytes`.
+ */
+export function resolveKeeperSocketPath(
+  slotsDir: string,
+  fileName: 'keeper.sock' | 'adopt.sock',
+  opts?: KeeperSocketPathOptions,
+): string {
+  const maxBytes = opts?.maxBytes ?? MAX_UNIX_SOCKET_PATH_BYTES;
+  const direct = join(resolve(slotsDir), fileName);
+  if (Buffer.byteLength(direct, 'utf8') <= maxBytes) {
+    return direct;
+  }
+  const hash12 = createHash('sha256').update(canonicalSlotsPath(slotsDir)).digest('hex').slice(0, 12);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const sub = `aio-k-${uid}-${hash12}`;
+  const shortName = fileName === 'adopt.sock' ? 'a.sock' : 'k.sock';
+  const tmpBase = opts?.tmpDir ? resolve(opts.tmpDir) : tmpdir();
+  const sysTmpCandidate = join(tmpBase, sub, shortName);
+  if (Buffer.byteLength(sysTmpCandidate, 'utf8') <= maxBytes) {
+    return sysTmpCandidate;
+  }
+  return join('/tmp', sub, shortName);
+}
+
+/** Unix domain socket bound temporarily by a serving child during `keeper-reload` adoption. */
+export function keeperAdoptSocketPath(slotsDir: string, opts?: KeeperSocketPathOptions): string {
+  return resolveKeeperSocketPath(slotsDir, 'adopt.sock', opts);
 }
 
 export function ensureSlotsDir(slotsDir: string): void {
@@ -738,6 +819,8 @@ export interface ReapOrphanOptions {
   ownPgid?: number | null;
   /** Optional `/proc` root override (used on Linux / tests without `ps`). */
   procRoot?: string;
+  /** Optional predicate to verify an orphan PID is an expected program process before signaling. */
+  isExpectedProcess?: (pid: number, cmdline: string, comm?: string) => boolean;
 }
 
 export interface ReapResult {
@@ -1014,7 +1097,11 @@ export async function reapOrphanPid(pid: number, opts: ReapOrphanOptions = {}): 
     // Never signal our own process group or a process sharing the keeper's PGID.
     return { pid, outcome: 'already_gone' };
   }
-  if (!isLikelyDaemonProcess(identity)) {
+  const isExpected =
+    opts.isExpectedProcess ??
+    ((p: number, cmdline: string, comm = '') => isLikelyDaemonProcess({ pgid: p, comm, args: cmdline }));
+
+  if (!isExpected(pid, identity.args, identity.comm)) {
     // PID was reused by an unrelated process; refuse to signal it.
     return { pid, outcome: 'already_gone' };
   }
@@ -1037,7 +1124,7 @@ export async function reapOrphanPid(pid: number, opts: ReapOrphanOptions = {}): 
   if (
     !identityBeforeKill ||
     (ownPgid !== null && identityBeforeKill.pgid === ownPgid) ||
-    !isLikelyDaemonProcess(identityBeforeKill)
+    !isExpected(pid, identityBeforeKill.args, identityBeforeKill.comm)
   ) {
     return { pid, outcome: 'already_gone' };
   }

@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs';
-import { ensurePrivateDir, resetSessionFiles, sessionFilesDir } from '@agents-io/protocol';
+import { ensurePrivateDir, resetSessionFiles, sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
@@ -53,6 +53,12 @@ export interface RunOptions {
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
   pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
+  /** Keeper control context when running under `aio exec keep`. */
+  keeper?: {
+    slotsDir: string;
+    socketPath: string;
+    status: () => HostSlotsStatus | undefined;
+  };
 }
 
 /** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
@@ -69,6 +75,11 @@ export interface RunningExecutor {
   dialers: Map<string, Dialer>;
   observer?: Observer;
   reachSocket: string;
+  keeper?: {
+    slotsDir: string;
+    socketPath: string;
+    status: () => HostSlotsStatus | undefined;
+  };
   stop(): Promise<void>;
 }
 
@@ -216,6 +227,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     dialers,
     ...(observer ? { observer } : {}),
     reachSocket: reach.path,
+    ...(o.keeper ? { keeper: o.keeper } : {}),
     stop: () =>
       (stopping ??= (async () => {
         observer?.stop();

@@ -1,11 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  RELEASE_VERSION_RE,
+  readReleaseVersionFromRoot,
+  resolveReleaseRoot as resolveKeeperReleaseRoot,
+} from '@agents-io/keeper';
 
-/** SemVer 2.0.0 pattern (major.minor.patch, optional prerelease and build metadata) used for release ordering. */
-export const RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+export { RELEASE_VERSION_RE };
 
-const DAEMON_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+export const DAEMON_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 /**
  * Resolve the active slot/release root directory:
@@ -17,11 +21,8 @@ const DAEMON_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 
 export function resolveReleaseRoot(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const fromEnv = env.AIO_SLOT_DIR?.trim();
   if (fromEnv) return resolve(fromEnv);
-  if (
-    existsSync(join(DAEMON_REPO_ROOT, 'packages', 'daemon', 'package.json')) &&
-    (existsSync(join(DAEMON_REPO_ROOT, 'release.json')) || existsSync(join(DAEMON_REPO_ROOT, 'plugins')))
-  ) {
-    return DAEMON_REPO_ROOT;
+  if (existsSync(join(DAEMON_REPO_ROOT, 'packages', 'daemon', 'package.json'))) {
+    return resolveKeeperReleaseRoot({ env, ownRoot: DAEMON_REPO_ROOT });
   }
   return undefined;
 }
@@ -34,23 +35,5 @@ export function resolveReleaseRoot(env: NodeJS.ProcessEnv = process.env): string
 export function readReleaseVersion(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const root = resolveReleaseRoot(env);
   if (!root) return undefined;
-  const manifestPath = join(root, 'release.json');
-  if (!existsSync(manifestPath)) return undefined;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  } catch (err) {
-    throw new Error(`invalid release.json at ${manifestPath}: ${(err as Error).message}`);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`invalid release.json at ${manifestPath}: expected a JSON object`);
-  }
-  const rawVersion = (parsed as Record<string, unknown>).version;
-  if (typeof rawVersion !== 'string' || !RELEASE_VERSION_RE.test(rawVersion.trim())) {
-    throw new Error(
-      `invalid release.json at ${manifestPath}: "version" must be a SemVer string (e.g. "0.1.20261208083001+abc123")`,
-    );
-  }
-  return rawVersion.trim();
+  return readReleaseVersionFromRoot(root);
 }

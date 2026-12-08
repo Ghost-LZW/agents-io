@@ -46,6 +46,7 @@ import {
   computeSlotKeeperFingerprint,
   evaluateKeeperRestart,
 } from './fingerprint.js';
+import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {
   checkStepBackCompatibility,
   clearFailedVersion,
@@ -54,6 +55,7 @@ import {
   DEFAULT_ORPHAN_SELF_DRAIN_MS,
   DEFAULT_ORPHAN_SIGKILL_MS,
   DEFAULT_ORPHAN_SIGTERM_MS,
+  ensurePrivateSocketDir,
   ensureSlotsDir,
   findFailedVersion,
   getOwnPgid,
@@ -79,6 +81,7 @@ import {
 } from './slots.js';
 import {
   buildEntryInvocation,
+  compareSemver,
   runPreflightCheck,
   seedSlot,
   StageError,
@@ -117,6 +120,7 @@ export interface KeeperTimingConfig {
 
 export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   slotsDir: string;
+  stateDir?: string;
   dataDir?: string;
   configPath?: string;
   envFile?: string;
@@ -128,6 +132,8 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   seedLink?: boolean;
   originalKeepArgs?: string[];
   installSignalHandlers?: boolean;
+  /** Program-specific behavior profile (defaults to `HOST_SLOT_PROFILE`). */
+  profile?: SlotProgramProfile;
   /** Override child stdio (defaults to `['ignore', 'inherit', 'inherit', 'ipc']`). */
   childStdio?: ['ignore', 'inherit' | 'pipe' | 'ignore', 'inherit' | 'pipe' | 'ignore', 'ipc'];
   /** Extra environment variables passed to spawned daemon children. */
@@ -269,7 +275,11 @@ function spawnedChildTransport(proc: ChildProcess): ChildTransport {
  * Reuses `isPidRunningNonZombie` (fast-pathing `ESRCH` with 0 subprocesses, zombie-aware on Linux
  * and macOS, conservative on `ps` failure) and re-verifies PGID/identity before `-pid` SIGKILL.
  */
-async function confirmAdoptedProcessStopped(pid: number, cleanRelease: boolean): Promise<void> {
+async function confirmAdoptedProcessStopped(
+  pid: number,
+  cleanRelease: boolean,
+  isExpectedProcess?: (pid: number, cmdline: string, comm?: string) => boolean,
+): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return;
   if (!isPidRunningNonZombie(pid)) return;
   const graceEnd = Date.now() + (cleanRelease ? 500 : 200);
@@ -279,11 +289,16 @@ async function confirmAdoptedProcessStopped(pid: number, cleanRelease: boolean):
   }
   const identity = defaultInspectPid(pid);
   const ownPgid = getOwnPgid();
+  const expected =
+    identity !== null &&
+    (isExpectedProcess
+      ? isExpectedProcess(pid, identity.args, identity.comm)
+      : isLikelyDaemonProcess(identity));
   if (
     identity &&
     identity.pgid === pid &&
     (ownPgid === null || identity.pgid !== ownPgid) &&
-    isLikelyDaemonProcess(identity)
+    expected
   ) {
     killProcessGroupForce(pid);
   }
@@ -298,6 +313,7 @@ function adoptedSocketTransport(
   pid: number,
   socket: Socket,
   wasCleanRelease: () => boolean,
+  isExpectedProcess?: (pid: number, cmdline: string, comm?: string) => boolean,
 ): ChildTransport {
   let msgHandler: ((raw: unknown) => void) | null = null;
   let buf = '';
@@ -327,7 +343,7 @@ function adoptedSocketTransport(
     const onClosed = () => {
       if (closed) return;
       closed = true;
-      void confirmAdoptedProcessStopped(pid, wasCleanRelease()).then(() => {
+      void confirmAdoptedProcessStopped(pid, wasCleanRelease(), isExpectedProcess).then(() => {
         resolveExit({ code: wasCleanRelease() ? 0 : null, signal: null, at: Date.now() });
       });
     };
@@ -447,9 +463,15 @@ class ManagedChild {
     pid: number,
     startedAt: number,
     socket: Socket,
+    isExpectedProcess?: (pid: number, cmdline: string, comm?: string) => boolean,
   ): ManagedChild {
     let childRef: ManagedChild | null = null;
-    const transport = adoptedSocketTransport(pid, socket, () => childRef?.released?.clean === true);
+    const transport = adoptedSocketTransport(
+      pid,
+      socket,
+      () => childRef?.released?.clean === true,
+      isExpectedProcess,
+    );
     const child = new ManagedChild(slot, version, gen, pid, startedAt, transport);
     childRef = child;
     return child;
@@ -564,6 +586,8 @@ export class KeeperSupervisor {
   readonly config: KeeperTimingConfig;
 
   private readonly opts: KeeperSupervisorOptions;
+  private readonly profile: SlotProgramProfile;
+  private readonly hintCmd: string;
   private readonly keeperVersion: string;
   private readonly keeperFingerprint: string | undefined;
   private readonly slotFpCache = new Map<string, string | undefined>();
@@ -583,10 +607,12 @@ export class KeeperSupervisor {
   private backupPath: string | undefined;
 
   private steadyHealthTimer: NodeJS.Timeout | null = null;
+  private autoReloadTimer: NodeJS.Timeout | null = null;
   private steadyUnhealthySince: number | null = null;
   private consecutiveQuickCrashes = 0;
   private lastKnownConnectedChannels = new Set<string>();
   private lastKnownHadConnectedChannels = false;
+  private lastKnownUsesChannelKeys = false;
   private readonly spentRescues = new Set<string>();
 
   private expectedExitGens = new Set<number>();
@@ -599,14 +625,22 @@ export class KeeperSupervisor {
 
   constructor(opts: KeeperSupervisorOptions) {
     this.opts = opts;
+    this.profile = opts.profile ?? HOST_SLOT_PROFILE;
+    this.hintCmd = this.profile.commandHintPrefix ?? 'aio host';
     this.slotsDir = resolve(opts.slotsDir);
     this.socketPath = keeperSocketPath(this.slotsDir);
     this.config = resolveKeeperTimingConfig(opts);
     this.keeperVersion = opts.keeperVersion ?? '0.1.0';
-    this.keeperFingerprint = opts.keeperFingerprint ?? computeOwnKeeperFingerprint();
+    this.keeperFingerprint =
+      opts.keeperFingerprint ??
+      computeOwnKeeperFingerprint({ companions: this.profile.fingerprintCompanions });
     this.activeDataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
     this.keeperState = readKeeperState(this.slotsDir);
-    this.server = new KeeperControlServer(this.socketPath, (req, ctx) => this.handleControl(req, ctx));
+    this.server = new KeeperControlServer(
+      this.socketPath,
+      (req, ctx) => this.handleControl(req, ctx),
+      { commandHintPrefix: this.hintCmd },
+    );
   }
 
   /** Start the keeper: bind `keeper.sock`, reap orphans, optional seed, `settle()`, boot target slot. */
@@ -652,6 +686,7 @@ export class KeeperSupervisor {
         selfDrainWaitMs: this.config.orphanSelfDrainWaitMs,
         sigtermWaitMs: this.config.orphanSigtermWaitMs,
         sigkillWaitMs: this.config.orphanSigkillWaitMs,
+        isExpectedProcess: this.profile.isExpectedProcess,
       };
       const preReap = await reapRecordedOrphans(this.slotsDir, reapOpts);
       this.keeperState = preReap.state;
@@ -672,6 +707,7 @@ export class KeeperSupervisor {
               link: this.opts.seedLink,
               runCommand: this.opts.runCommand,
               fetch: this.opts.fetch,
+              profile: this.profile,
             });
           },
           { staleAfterMs: this.config.lockStaleMs },
@@ -704,12 +740,20 @@ export class KeeperSupervisor {
     }
   }
 
+  private clearAutoReloadTimer(): void {
+    if (this.autoReloadTimer) {
+      clearTimeout(this.autoReloadTimer);
+      this.autoReloadTimer = null;
+    }
+  }
+
   /** Gracefully drain active daemon, close & unlink `keeper.sock`. */
   async stop(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
 
     this.stopSteadyHealthLoop();
+    this.clearAutoReloadTimer();
     if (this.probation) {
       this.probation.cancelled = true;
       this.probation.cancelReason = 'shutdown';
@@ -834,7 +878,7 @@ export class KeeperSupervisor {
     if (this.slotFpCache.has(cacheKey)) {
       return this.slotFpCache.get(cacheKey);
     }
-    const computed = computeSlotKeeperFingerprint(slotDir(this.slotsDir, slot));
+    const computed = computeSlotKeeperFingerprint(slotDir(this.slotsDir, slot), this.profile.fingerprintCompanions);
     this.slotFpCache.set(cacheKey, computed);
     return computed;
   }
@@ -884,7 +928,15 @@ export class KeeperSupervisor {
       socket = await connectUnixSocket(expectedAdoptSock, handshakeTimeoutMs);
 
       const gen = ++this.gen;
-      const child = ManagedChild.fromAdopted(adopt.slot, meta.version, gen, adopt.pid, adopt.at, socket);
+      const child = ManagedChild.fromAdopted(
+        adopt.slot,
+        meta.version,
+        gen,
+        adopt.pid,
+        adopt.at,
+        socket,
+        this.profile.isExpectedProcess,
+      );
       if (!child.send({ t: 'keeper.adopt', token: adopt.token, gen })) {
         throw new Error('failed to send keeper.adopt frame');
       }
@@ -957,19 +1009,21 @@ export class KeeperSupervisor {
     const { command, prefixArgs } = buildEntryInvocation(dir, meta.entry);
     const gen = ++this.gen;
 
-    const args: string[] = [...prefixArgs, 'serve'];
-    if (this.opts.configPath) args.push('--config', this.opts.configPath);
-    if (this.opts.envFile && !this.opts.daemonArgs?.includes('--env-file')) {
-      args.push('--env-file', this.opts.envFile);
-    }
-    if (this.opts.tokenFile) args.push('--token-file', this.opts.tokenFile);
-    if (this.opts.daemonArgs) args.push(...this.opts.daemonArgs);
+    const childArgs = this.profile.serveArgs({
+      configPath: this.opts.configPath,
+      envFile: this.opts.envFile,
+      tokenFile: this.opts.tokenFile,
+      stateDir: this.opts.stateDir,
+      daemonArgs: this.opts.daemonArgs,
+    });
+    const args: string[] = [...prefixArgs, ...childArgs];
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.opts.env,
       AIO_KEEPER_CONTROL: '1',
       AIO_SLOT: slot,
+      AIO_SLOTS_DIR: this.slotsDir,
       AIO_SLOT_DIR: dir,
       AIO_SLOT_VERSION: meta.version,
       AIO_KEEPER_GEN: String(gen),
@@ -1094,13 +1148,19 @@ export class KeeperSupervisor {
   }
 
   private recordConnectedChannelsFromHealth(msg: DaemonHealthyMsg): void {
+    if (msg.connectedChannelKeys !== undefined) {
+      this.lastKnownUsesChannelKeys = true;
+      this.lastKnownConnectedChannels = new Set(msg.connectedChannelKeys);
+      this.lastKnownHadConnectedChannels = msg.connectedChannelKeys.length > 0;
+      return;
+    }
     if (msg.channelsTotal > msg.channelsDisconnected) {
       this.lastKnownHadConnectedChannels = true;
     }
   }
 
   private async refreshPreCutoverChannelState(child: ManagedChild | null): Promise<void> {
-    if (this.lastKnownHadConnectedChannels || !child || child.exited) return;
+    if ((!this.lastKnownUsesChannelKeys && this.lastKnownHadConnectedChannels) || !child || child.exited) return;
     try {
       const quickTimeout = Math.min(1_000, this.config.healthTimeoutMs);
       const msg = await Promise.race([
@@ -1345,6 +1405,7 @@ export class KeeperSupervisor {
       clearInterval(this.steadyHealthTimer);
       this.steadyHealthTimer = null;
     }
+    this.clearAutoReloadTimer();
   }
 
   private async runSteadyHealthTick(child: ManagedChild): Promise<void> {
@@ -1510,6 +1571,7 @@ export class KeeperSupervisor {
     probationMs: number;
     prevConnectedChannels: Set<string>;
     hadConnectedChannels: boolean;
+    initialConnectedChannelKeys?: string[];
   }): ActiveProbation {
     const now = Date.now();
     let resolveDone!: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled') => void;
@@ -1517,16 +1579,26 @@ export class KeeperSupervisor {
       resolveDone = r;
     });
 
-    // Check if any previously connected channel is already disconnected at `serving`.
+    // Check if any previously connected channel is already disconnected at `serving` / initial `health`.
     let initialDisconnectSince: number | null = null;
-    const servingChannels = this.activeChild?.serving?.channels ?? [];
     if (params.prevConnectedChannels.size > 0) {
-      const currentMap = new Map(servingChannels.map((c) => [channelKey(c), c]));
-      for (const key of params.prevConnectedChannels) {
-        const ch = currentMap.get(key);
-        if (!ch || !ch.connected) {
-          initialDisconnectSince = now;
-          break;
+      if (params.initialConnectedChannelKeys !== undefined) {
+        const currentKeys = new Set(params.initialConnectedChannelKeys);
+        for (const key of params.prevConnectedChannels) {
+          if (!currentKeys.has(key)) {
+            initialDisconnectSince = now;
+            break;
+          }
+        }
+      } else {
+        const servingChannels = this.activeChild?.serving?.channels ?? [];
+        const currentMap = new Map(servingChannels.map((c) => [channelKey(c), c]));
+        for (const key of params.prevConnectedChannels) {
+          const ch = currentMap.get(key);
+          if (!ch || !ch.connected) {
+            initialDisconnectSince = now;
+            break;
+          }
         }
       }
     }
@@ -1632,15 +1704,32 @@ export class KeeperSupervisor {
         }
 
         // Check channel disconnect regression (`channelGraceMs`).
-        const hasDisconnectRegression =
-          msg.channelsDisconnected > 0 && (prob.hadConnectedChannels || prob.prevConnectedChannels.size > 0);
+        let hasDisconnectRegression = false;
+        let disconnectDetail = '';
+        if (msg.connectedChannelKeys !== undefined) {
+          if (prob.prevConnectedChannels.size > 0) {
+            const currentKeys = new Set(msg.connectedChannelKeys);
+            const missing = [...prob.prevConnectedChannels].filter((k) => !currentKeys.has(k));
+            if (missing.length > 0) {
+              hasDisconnectRegression = true;
+              disconnectDetail = `missing=${missing.join(',')}`;
+            }
+          }
+        } else {
+          hasDisconnectRegression =
+            msg.channelsDisconnected > 0 && (prob.hadConnectedChannels || prob.prevConnectedChannels.size > 0);
+          if (hasDisconnectRegression) {
+            disconnectDetail = `disconnected=${msg.channelsDisconnected}`;
+          }
+        }
+
         if (hasDisconnectRegression) {
           prob.disconnectSince ??= Date.now();
           if (Date.now() - prob.disconnectSince > this.config.channelGraceMs) {
             await this.failProbation(
               prob,
               child,
-              `channel disconnected > ${this.config.channelGraceMs}ms (disconnected=${msg.channelsDisconnected})`,
+              `channel disconnected > ${this.config.channelGraceMs}ms (${disconnectDetail})`,
             );
             return;
           }
@@ -1711,6 +1800,49 @@ export class KeeperSupervisor {
     this.watchSteadyChildExit(child);
     this.startSteadyHealthLoop();
     prob.resolveDone('confirmed');
+
+    if (this.profile.autoReloadKeeperAfterProbation && !this.stopping && !this.reloading) {
+      const execveFn = this.opts.execve ?? (process as unknown as { execve?: ExecveFn }).execve;
+      if (typeof execveFn === 'function' && this.getStatus().keeperRestartNeeded) {
+        this.clearAutoReloadTimer();
+        this.autoReloadTimer = setTimeout(() => {
+          this.autoReloadTimer = null;
+          void this.triggerAutoKeeperReload();
+        }, 50);
+        this.autoReloadTimer.unref?.();
+      }
+    }
+  }
+
+  private async triggerAutoKeeperReload(): Promise<void> {
+    if (this.stopping || this.reloading || this.state !== 'steady' || this.mutatingOp !== null) {
+      return;
+    }
+    this.mutatingOp = 'keeper-reload';
+    let reloadSocketClosed = false;
+    try {
+      await this.backgroundOp.catch(() => {});
+      if (this.stopping || this.reloading || this.state !== 'steady') return;
+      if (!this.getStatus().keeperRestartNeeded) return;
+      await this.handleKeeperReload({
+        emit: () => {},
+        flushAndCloseForReload: async () => {
+          reloadSocketClosed = true;
+          await this.server.close({ drainMs: 500 });
+        },
+      });
+    } catch (err) {
+      this.reloading = false;
+      if (reloadSocketClosed && !this.stopping) {
+        const reason = `automatic keeper-reload failed: ${err instanceof Error ? err.message : String(err)}`;
+        this.enterDegraded(reason);
+        await this.server.listen().catch(() => {});
+      }
+    } finally {
+      if (this.mutatingOp === 'keeper-reload') {
+        this.mutatingOp = null;
+      }
+    }
   }
 
   private async failProbation(prob: ActiveProbation, child: ManagedChild, reason: string): Promise<void> {
@@ -1771,8 +1903,8 @@ export class KeeperSupervisor {
 
     if (!gate.ok || !targetMeta) {
       const hint = params.backupPath
-        ? `run: aio host restore-backup ${params.backupPath} --to-slot ${params.targetSlot}`
-        : `push a fixed build via: aio host update <source>`;
+        ? `run: ${this.hintCmd} restore-backup ${params.backupPath} --to-slot ${params.targetSlot}`
+        : `push a fixed build via: ${this.hintCmd} update <source>`;
       const degradedMsg = `${params.reason}; step-back refused (${gate.ok ? 'missing metadata' : gate.reason}); ${hint}`;
       this.keeperState.lastHandover = {
         at: Date.now(),
@@ -1852,7 +1984,7 @@ export class KeeperSupervisor {
         code: req.cmd === 'update' ? 'handover_in_progress' : 'busy',
         error: `operation "${this.mutatingOp}" is already in progress`,
         exitCode: 75,
-        hint: `wait for it or inspect with: aio host status --json`,
+        hint: `wait for it or inspect with: ${this.hintCmd} status --json`,
         status: this.getStatus(),
       };
     }
@@ -1895,7 +2027,7 @@ export class KeeperSupervisor {
         code: 'handover_in_progress',
         error: `a handover is already in state ${this.state}`,
         exitCode: 75,
-        hint: `wait for it or inspect with: aio host status --json`,
+        hint: `wait for it or inspect with: ${this.hintCmd} status --json`,
         status: this.getStatus(),
       };
     }
@@ -1921,6 +2053,7 @@ export class KeeperSupervisor {
             link: req.link,
             runCommand: this.opts.runCommand,
             fetch: this.opts.fetch,
+            profile: this.profile,
           });
         } catch (err) {
           const stageErr = err instanceof StageError ? err : null;
@@ -1933,7 +2066,8 @@ export class KeeperSupervisor {
           };
         }
 
-        // 2. Check quarantine and same-version guards.
+        // 2. Check quarantine, same-version, and downgrade guards.
+        const hintCmd = this.hintCmd;
         if (!req.retry) {
           const quarantined = findFailedVersion(this.keeperState, targetMeta.version);
           if (quarantined) {
@@ -1942,23 +2076,43 @@ export class KeeperSupervisor {
               code: 'version_failed',
               error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()})`,
               exitCode: 65,
-              hint: `fix the issue or pass --retry: aio host update ${req.source} --retry`,
+              hint: `fix the issue or pass --retry: ${hintCmd} update ${req.source} --retry`,
               status: this.getStatus(),
             };
           }
+        }
+        if (!req.retry && !req.force) {
           if (previousState === 'steady' && prevMeta && targetMeta.version === prevMeta.version) {
             return {
               ok: false,
               code: 'same_version',
               error: `version ${targetMeta.version} is already active in slot ${prevSlot}`,
               exitCode: 65,
-              hint: `pass --retry to force re-deploying the same version`,
+              hint: `pass --retry or --force to re-deploy the same version`,
               status: this.getStatus(),
             };
           }
         }
+        if (
+          !req.force &&
+          this.profile.refuseDowngrade &&
+          previousState === 'steady' &&
+          prevMeta &&
+          compareSemver(targetMeta.version, prevMeta.version) < 0
+        ) {
+          return {
+            ok: false,
+            code: 'downgrade_refused',
+            error: `target ${targetMeta.version} is older than active slot ${prevSlot} (${prevMeta.version})`,
+            exitCode: 65,
+            hint: `pass --force to allow downgrading: ${hintCmd} update ${req.source} --force`,
+            status: this.getStatus(),
+          };
+        }
 
-        const againstSchema = prevMeta?.schemaVersion ?? this.keeperState.dbMinReaderVersion;
+        const againstSchema =
+          prevMeta?.schemaVersion ??
+          Math.max(this.keeperState.dbMinReaderVersion, this.profile.defaultSchemaVersion);
 
         // 3. Enter prewarming and run read-only pre-flight check (`TS-5`).
         this.setState('prewarming');
@@ -1967,9 +2121,11 @@ export class KeeperSupervisor {
         const checkRes = await runPreflightCheck(this.slotsDir, targetSlot, {
           configPath: this.opts.configPath,
           ...(this.opts.envFile ? { envFile: this.opts.envFile } : {}),
+          ...(this.opts.stateDir ? { stateDir: this.opts.stateDir } : {}),
           againstSchema,
           runCommand: this.opts.runCommand,
           env: this.opts.env,
+          profile: this.profile,
         });
 
         // Check non-schema check failures FIRST so `--allow-irreversible-migration` never
@@ -2246,6 +2402,7 @@ export class KeeperSupervisor {
           probationMs: req.probationMs ?? this.config.probationMs,
           prevConnectedChannels,
           hadConnectedChannels,
+          initialConnectedChannelKeys: initialHealth.connectedChannelKeys,
         });
 
         ctx.emit({
@@ -2266,7 +2423,7 @@ export class KeeperSupervisor {
           code: 'handover_in_progress',
           error: err.message,
           exitCode: 75,
-          hint: `wait for the active operation or inspect with: aio host status --json`,
+          hint: `wait for the active operation or inspect with: ${this.hintCmd} status --json`,
           status: this.getStatus(),
         };
       }
@@ -2317,7 +2474,7 @@ export class KeeperSupervisor {
           error: gate.reason,
           exitCode: 65,
           hint: prob.backupPath
-            ? `restore pre-migration backup: aio host restore-backup ${prob.backupPath} --to-slot ${targetSlot}`
+            ? `restore pre-migration backup: ${this.hintCmd} restore-backup ${prob.backupPath} --to-slot ${targetSlot}`
             : undefined,
           status: this.getStatus(),
         };
@@ -2429,6 +2586,7 @@ export class KeeperSupervisor {
           probationMs: this.config.probationMs,
           prevConnectedChannels,
           hadConnectedChannels,
+          initialConnectedChannelKeys: health.connectedChannelKeys,
         });
 
         releaseOp();
@@ -2529,6 +2687,7 @@ export class KeeperSupervisor {
       const adoptSock = keeperAdoptSocketPath(this.slotsDir);
       try {
         assertSocketPathFits(adoptSock);
+        ensurePrivateSocketDir(dirname(adoptSock));
         const token = randomBytes(32).toString('hex');
         const id = nextId('rl');
         const graceMs = Math.max(1_000, this.config.adoptGraceMs);
@@ -2582,6 +2741,7 @@ export class KeeperSupervisor {
 
     this.reloading = true;
     this.stopSteadyHealthLoop();
+    this.clearAutoReloadTimer();
     if (preparedAdopt) {
       if (this.activeChild) this.expectedExitGens.add(this.activeChild.gen);
       this.keeperState.active = currentSlot;
@@ -2655,7 +2815,7 @@ export class KeeperSupervisor {
     const keepArgs = this.opts.originalKeepArgs ?? ['--slots-dir', this.slotsDir];
     // POSIX `execve(file, argv, env)` maps `argv[0]` to the program name (`command`).
     try {
-      execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], {
+      execveFn(command, [command, ...prefixArgs, ...this.profile.keepArgs(keepArgs)], {
         ...process.env,
         AIO_SLOT_DIR: nextSlotDir,
       });

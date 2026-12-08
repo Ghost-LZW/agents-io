@@ -259,6 +259,7 @@ export const DaemonHealthyMsg = Type.Object({
   channelsDisconnected: NonNegInt,
   channelsTotal: NonNegInt,
   tenantsFailed: NonNegInt,
+  connectedChannelKeys: Type.Optional(Type.Array(Type.String())),
 });
 export type DaemonHealthyMsg = Static<typeof DaemonHealthyMsg>;
 

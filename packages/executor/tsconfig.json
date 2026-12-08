@@ -4,6 +4,7 @@
   "include": ["src"],
   "references": [
     { "path": "../protocol" },
+    { "path": "../keeper" },
     { "path": "../../harness/jsonl-bridge" },
     { "path": "../../harness/claude-code" },
     { "path": "../../harness/codex" }

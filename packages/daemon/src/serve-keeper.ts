@@ -24,7 +24,7 @@ import {
 } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
-import { readReleaseVersion, resolveReleaseRoot } from './release.js';
+import { DAEMON_REPO_ROOT, readReleaseVersion, resolveReleaseRoot } from './release.js';
 import { Tenants } from './tenants.js';
 
 export { readReleaseVersion, resolveReleaseRoot };
@@ -119,7 +119,7 @@ export function getDaemonBuildInfo(env: NodeJS.ProcessEnv = process.env): Daemon
   const keeperFingerprint =
     fpOverride ||
     (releaseRoot ? computeSlotKeeperFingerprint(releaseRoot) : undefined) ||
-    computeOwnKeeperFingerprint();
+    computeOwnKeeperFingerprint({ ownRoot: DAEMON_REPO_ROOT });
 
   return {
     version,

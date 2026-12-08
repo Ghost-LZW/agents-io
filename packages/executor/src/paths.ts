@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { lstatSync, rmdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import {
+  readPackageVersionFromRoot,
+  readReleaseVersion,
+  resolvePackageRoot,
+} from '@agents-io/keeper';
 import { ensurePrivateDir } from '@agents-io/protocol';
 
 /*
@@ -42,6 +47,27 @@ export const journalDir = (state: string, hostId: string): string => join(hostDi
 export const sessionTokensDir = (state: string, hostId: string): string => join(hostDir(state, hostId), 'session-tokens');
 export const sessionTokenPath = (state: string, hostId: string, bid: string): string => join(sessionTokensDir(state, hostId), assertPathSegment('bid', bid));
 export const joinsDir = (state: string): string => join(state, 'joins');
+export const defaultSlotsDir = (state: string): string => join(resolve(state), 'slots');
+
+/**
+ * Resolve the executor's release version:
+ * 1. `<releaseRoot>/release.json` `"version"` (via `AIO_SLOT_DIR` or `process.argv[1]` ancestor)
+ * 2. `packages/executor/package.json` `"version"`
+ */
+export function readExecutorVersion(env: NodeJS.ProcessEnv = process.env): string {
+  const fromRelease = readReleaseVersion({ env });
+  if (fromRelease) return fromRelease;
+
+  const pkgRoot = resolvePackageRoot('packages/executor', {
+    env,
+    packageName: '@agents-io/executor',
+  });
+  if (pkgRoot) {
+    const fromPkg = readPackageVersionFromRoot(pkgRoot);
+    if (fromPkg) return fromPkg;
+  }
+  return '0.1.0';
+}
 
 const SUN_PATH_SAFE_MAX = 99;
 

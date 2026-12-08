@@ -14,10 +14,9 @@ import {
   type ExecJoinRequest,
 } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
-import { EXEC_IMPL_VERSION } from './bindings.js';
 import { discoverHarnesses, readConfigFile, starterConfig, type ExecutorConfigFile } from './config.js';
 import { randomNonce, sha256hex } from './ids.js';
-import { dialHashPath, hostDir, joinsDir, tokenPath } from './paths.js';
+import { dialHashPath, hostDir, joinsDir, readExecutorVersion, tokenPath } from './paths.js';
 
 /*
  * `aio-exec join <link>` (docs/design/host-executor §4.1): post to the invite link and long-poll
@@ -93,7 +92,7 @@ export async function join(link: string, o: JoinOptions): Promise<Joined> {
     joinNonce,
     hostname: (o.hostname ?? osHostname()).slice(0, 255),
     os: platform(),
-    exec: { version: EXEC_IMPL_VERSION },
+    exec: { version: readExecutorVersion() },
     harnesses: Object.keys(harnesses),
   };
   let granted: ExecJoinGranted;
