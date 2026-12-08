@@ -26,7 +26,7 @@ import {
   type TenantFrames,
   type TenantsSettings,
 } from '@agents-io/kernel';
-import { EXEC_LIMITS, type DaemonServingChannel, type HostRequestFrame, type KernelHttp, type TenantApplyResult, type TenantListResult, type TenantRemoveResult, type TenantView } from '@agents-io/protocol';
+import { EXEC_LIMITS, type DaemonServingChannel, type HostRequestFrame, type KernelHttp, type ReplayProgress, type TenantApplyResult, type TenantListResult, type TenantRemoveResult, type TenantView } from '@agents-io/protocol';
 import { DEFAULT_REMOTE_TARGET, builtinChannels } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 
@@ -309,6 +309,8 @@ export interface TenantsHealthProbe {
   muxesOk: boolean;
   muxError?: string;
   warnings?: string[];
+  maxEventLoopDelayMs?: number;
+  replay?: ReplayProgress;
 }
 
 /**
@@ -794,41 +796,72 @@ export class Tenants implements TenantFrames {
   /** Health probe across all non-stopped tenants and started shared `HttpMux` listeners for two-slot probation / steady monitoring (TS-6, TN-8). */
   async healthProbe(): Promise<TenantsHealthProbe> {
     const names = [...this.kernels.keys()].sort();
-    const tenants: Array<{ name: string; state: string; ok: boolean; error?: string }> = [];
-    const channels: DaemonServingChannel[] = [];
-    let tenantsFailed = 0;
-    for (const name of names) {
-      const k = this.kernels.get(name)!;
-      if (k.state === 'stopped') {
-        tenants.push({ name, state: 'stopped', ok: true });
-        continue;
-      }
-      if (k.state === 'failed' || !k.gw) {
-        tenantsFailed++;
-        tenants.push({ name, state: 'failed', ok: false, ...(k.reason ? { error: k.reason } : {}) });
-        continue;
-      }
-      try {
-        const probe = await k.gw.healthProbe();
-        for (const ch of probe.channels) {
-          channels.push({
+    const perTenant = await Promise.all(
+      names.map(async (name) => {
+        const k = this.kernels.get(name)!;
+        if (k.state === 'stopped') {
+          return {
+            tenant: { name, state: 'stopped', ok: true },
+            channels: [] as DaemonServingChannel[],
+            failed: false,
+          };
+        }
+        if (k.state === 'failed' || !k.gw) {
+          return {
+            tenant: { name, state: 'failed', ok: false, ...(k.reason ? { error: k.reason } : {}) },
+            channels: [] as DaemonServingChannel[],
+            failed: true,
+          };
+        }
+        try {
+          const probe = await k.gw.healthProbe({ skipDelaySample: true });
+          const chs: DaemonServingChannel[] = probe.channels.map((ch) => ({
             id: ch.id,
             account: ch.account,
             tenant: k.name,
             state: ch.state,
             connected: ch.connected,
             ...(ch.error !== undefined ? { error: ch.error } : {}),
-          });
+          }));
+          return {
+            tenant: probe.ok
+              ? { name, state: 'running', ok: true }
+              : { name, state: 'running', ok: false, ...(probe.reason ? { error: probe.reason } : {}) },
+            channels: chs,
+            failed: !probe.ok,
+            maxEventLoopDelayMs: probe.maxEventLoopDelayMs,
+            replay: probe.replay,
+          };
+        } catch (e) {
+          return {
+            tenant: { name, state: 'running', ok: false, error: (e as Error).message },
+            channels: [] as DaemonServingChannel[],
+            failed: true,
+          };
         }
-        if (!probe.ok) {
-          tenantsFailed++;
-          tenants.push({ name, state: 'running', ok: false, ...(probe.reason ? { error: probe.reason } : {}) });
+      }),
+    );
+
+    const tenants: Array<{ name: string; state: string; ok: boolean; error?: string }> = [];
+    const channels: DaemonServingChannel[] = [];
+    let tenantsFailed = 0;
+    let maxEventLoopDelayMs: number | undefined;
+    let replay: ReplayProgress | undefined;
+    for (const r of perTenant) {
+      tenants.push(r.tenant);
+      if (r.failed) tenantsFailed++;
+      channels.push(...r.channels);
+      if (r.maxEventLoopDelayMs !== undefined) {
+        maxEventLoopDelayMs = Math.max(maxEventLoopDelayMs ?? 0, r.maxEventLoopDelayMs);
+      }
+      if (r.replay !== undefined) {
+        if (!replay) {
+          replay = { ...r.replay };
         } else {
-          tenants.push({ name, state: 'running', ok: true });
+          replay.eventsApplied += r.replay.eventsApplied;
+          replay.queuedEvents += r.replay.queuedEvents;
+          replay.unackedBytes += r.replay.unackedBytes;
         }
-      } catch (e) {
-        tenantsFailed++;
-        tenants.push({ name, state: 'running', ok: false, error: (e as Error).message });
       }
     }
     const deadMuxes: string[] = [];
@@ -851,6 +884,8 @@ export class Tenants implements TenantFrames {
       muxesOk,
       ...(muxError !== undefined ? { muxError } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
+      ...(maxEventLoopDelayMs !== undefined ? { maxEventLoopDelayMs } : {}),
+      ...(replay !== undefined ? { replay } : {}),
     };
   }
 

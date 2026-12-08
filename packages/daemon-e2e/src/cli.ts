@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { flushAndExit, installStdioEpipeGuard } from '@agents-io/protocol';
 import { CommandError, buildHarness, defaultInstance, loadConfig } from '@agents-io/daemon';
 import { exitCodeFor, parseCli } from '@agents-io/daemon/cli';
 import { runScenarios } from './scenarios.js';
@@ -57,12 +58,13 @@ export async function main(argv: string[]): Promise<number> {
 
 /** Run the scenarios and exit the process with the code (the `aio-e2e` bin). */
 export function run(argv: string[]): void {
+  installStdioEpipeGuard();
   main(argv).then(
-    (code) => process.exit(code),
+    (code) => flushAndExit(code),
     (e: Error) => {
       const code = exitCodeFor(e);
       console.error(code === 1 && !(e instanceof CommandError) ? (e.stack ?? e.message) : `aio-e2e: ${e.message}`);
-      process.exit(code);
+      flushAndExit(code);
     },
   );
 }

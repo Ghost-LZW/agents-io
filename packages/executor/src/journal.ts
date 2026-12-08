@@ -151,7 +151,7 @@ export type CloseRecord = Extract<JournalRecord, { k: 'close' }> & { sig?: 'SIGT
 
 export const tabKey = (bid: string, cid: string): string => `${bid} ${cid}`;
 
-export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
+export type EvRecord = Extract<JournalRecord, { k: 'ev' }> & { bytes?: number };
 
 /** An observe event's transcript cursor (`observe/session.ts` `ObsCursor`). */
 export interface ObsRecordCursor {
@@ -613,4 +613,4 @@ export class Journal {
 /** A turn the journal shows started and not ended. */
 export const isOpen = (t: TurnRecord): boolean => t.state === 'intent' || t.state === 'accepted' || t.state === 'running';
 
-export const eventBytes = (e: EvRecord): number => JSON.stringify(e.e).length;
+export const eventBytes = (e: EvRecord): number => (e.bytes ??= JSON.stringify(e.e).length);

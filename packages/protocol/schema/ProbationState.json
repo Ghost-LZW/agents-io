@@ -41,6 +41,9 @@
     "consecutiveMisses": {
       "minimum": 0,
       "type": "integer"
+    },
+    "unresponsiveSince": {
+      "type": "number"
     }
   }
 }

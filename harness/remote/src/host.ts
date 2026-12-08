@@ -35,6 +35,7 @@ import {
   type KernelAgentRpcResult,
   type KernelDatabase,
   type PlacementMachineUpdate,
+  type ReplayProgress,
   type SessionEvent,
 } from '@agents-io/protocol';
 import { Enrollment, type WaitingJoin } from './enroll.js';
@@ -157,6 +158,10 @@ export interface Route {
   logSeq: number;
   esid: string | undefined;
   nativeId: string | undefined;
+  /** Target `lastX` reported at the last `sync()` for replay progress tracking. */
+  replayTargetX?: number;
+  /** Byte lengths of received, not-yet-applied events keyed by `x`. */
+  readonly evBytes: Map<number, number>;
 }
 
 export interface ExecutorHostOptions {
@@ -281,6 +286,10 @@ export class ExecutorHost {
   }
   /** Token hashes minted in memory for pending `open` commands so `res` can bind their `esid`. */
   private readonly pendingOpenTokens = new Map<string, string>();
+  /** Cumulative count of executor events applied across routes in this host process. */
+  private replayAppliedEvents = 0;
+  /** Estimated unacked replay bytes remaining per connected machine. */
+  private readonly machineUnackedBytes = new Map<string, number>();
   private agentRpcHandler:
     | ((req: KernelAgentRpcRequest) => Promise<KernelAgentRpcResult>)
     | undefined;
@@ -667,6 +676,7 @@ export class ExecutorHost {
       logSeq: c?.log_seq ?? 0,
       esid: row.esid ?? undefined,
       nativeId: row.native_id ?? undefined,
+      evBytes: new Map(),
     };
     this.routes.set(bid, r);
     // Cursor recovery (§6.3): the log rows carry their `src`; the checkpoint may be behind them.
@@ -749,25 +759,76 @@ export class ExecutorHost {
     });
   }
 
+  private openCidEpoch(cid: string): number | undefined {
+    const m = /^o:[^:]+:(\d+):/.exec(cid);
+    return m ? Number(m[1]) : undefined;
+  }
+
+  private isNewestOpen(bid: string, n: number): boolean {
+    const row = this.db.prepare("SELECT MAX(n) AS n FROM module_executors_outbox WHERE bid = ? AND op = 'open'").get(bid) as { n: number | null };
+    return row.n === null || n >= row.n;
+  }
+
+  private isSupersededOpen(row: OutboxRow): boolean {
+    if (row.op !== 'open') return false;
+    if (!this.isNewestOpen(row.bid, row.n)) return true;
+    const ep = this.openCidEpoch(row.cid);
+    return ep !== undefined && ep < this.hostEpoch;
+  }
+
+  private abandonOpen(row: OutboxRow): void {
+    this.setState(row.bid, row.n, 'abandoned');
+    this.pendingOpenTokens.delete(row.cid);
+    this.reopening.delete(row.cid);
+  }
+
+  private reorderLateOpens(rows: OutboxRow[]): OutboxRow[] {
+    const firstStartTurnIdx = rows.findIndex((r) => r.op === 'startTurn');
+    if (firstStartTurnIdx < 0) return rows;
+    const firstStartTurnN = rows[firstStartTurnIdx]!.n;
+    const closeNs = rows.filter((r) => r.op === 'close').map((r) => r.n);
+    const lateOpens = rows.filter(
+      (r) =>
+        r.op === 'open' &&
+        !this.isSupersededOpen(r) &&
+        r.n > firstStartTurnN &&
+        !closeNs.some((cn) => cn > firstStartTurnN && cn < r.n),
+    );
+    if (lateOpens.length === 0) return rows;
+    const moved = new Set(lateOpens.map((r) => r.n));
+    const rest = rows.filter((r) => !moved.has(r.n));
+    const insertAt = rest.findIndex((r) => r.op === 'startTurn');
+    return insertAt >= 0 ? [...rest.slice(0, insertAt), ...lateOpens, ...rest.slice(insertAt)] : [...lateOpens, ...rest];
+  }
+
   private sendQueued(link: LinkHandle): void {
     const rows = this.db
       .prepare("SELECT o.* FROM module_executors_outbox o JOIN module_executors_sessions s ON s.bid = o.bid WHERE s.machine_id = ? AND o.state = 'queued' ORDER BY o.bid, o.n")
       .all(link.machineId) as unknown as OutboxRow[];
     const inFlight = new Map<string, number>();
+    const byBid = new Map<string, OutboxRow[]>();
     for (const row of rows) {
       if (this.abandon(row)) continue;
-      let k = inFlight.get(row.bid);
-      if (k === undefined) {
-        k = (this.db.prepare("SELECT COUNT(*) AS k FROM module_executors_outbox WHERE bid = ? AND state = 'sent'").get(row.bid) as { k: number }).k;
+      let kept = byBid.get(row.bid);
+      if (!kept) byBid.set(row.bid, (kept = []));
+      kept.push(row);
+    }
+    for (const [bid, kept] of byBid) {
+      const ordered = this.reorderLateOpens(kept);
+      for (const row of ordered) {
+        let k = inFlight.get(bid);
+        if (k === undefined) {
+          k = (this.db.prepare("SELECT COUNT(*) AS k FROM module_executors_outbox WHERE bid = ? AND state = 'sent'").get(bid) as { k: number }).k;
+        }
+        // Commands of one binding go in `n` order: a later one waits while the window is full.
+        if (k >= EXEC_LIMITS.maxUnansweredPerBinding) {
+          inFlight.set(bid, Number.POSITIVE_INFINITY);
+          break;
+        }
+        inFlight.set(bid, k + 1);
+        this.setState(row.bid, row.n, 'sent');
+        this.send(link, row);
       }
-      // Commands of one binding go in `n` order: a later one waits while the window is full.
-      if (k >= EXEC_LIMITS.maxUnansweredPerBinding) {
-        inFlight.set(row.bid, Number.POSITIVE_INFINITY);
-        continue;
-      }
-      inFlight.set(row.bid, k + 1);
-      this.setState(row.bid, row.n, 'sent');
-      this.send(link, row);
     }
   }
 
@@ -803,6 +864,10 @@ export class ExecutorHost {
    * executor provably never got (`queued`, or `sent` and not listed at SYNC).
    */
   private abandon(row: OutboxRow): boolean {
+    if (this.isSupersededOpen(row)) {
+      this.abandonOpen(row);
+      return true;
+    }
     if (row.op !== 'startTurn' || !row.turn_id || (!this.turnView && !this.events)) return false;
     const r = this.routes.get(row.bid) ?? this.route(row.bid);
     if (!r) return false;
@@ -1034,6 +1099,7 @@ export class ExecutorHost {
   unregister(link: LinkHandle): void {
     if (this.links.get(link.machineId) !== link) return;
     this.links.delete(link.machineId);
+    this.machineUnackedBytes.delete(link.machineId);
     this.awayAt.set(link.machineId, Date.now());
     this.tell(link.machineId, 'away');
     // Its open questions get no answer now: they are refused, never resent.
@@ -1042,6 +1108,7 @@ export class ExecutorHost {
     this.enroll.invalidateList();
     for (const r of this.routes.values()) {
       if (r.machineId !== link.machineId) continue;
+      r.evBytes.clear();
       // Not pulled yet: the next link's replay brings them again, from the acked cursor.
       for (let i = r.queue.length - 1; i >= 0; i--) if ('ev' in r.queue[i]!) r.queue.splice(i, 1);
     }
@@ -1182,7 +1249,13 @@ export class ExecutorHost {
         const b = listed.get(r.bid);
         for (const row of this.rows(r.bid, ['sent', 'accepted'])) {
           if (row.op !== 'startTurn') {
-            if (row.state === 'sent') resend.push(row);
+            if (row.state === 'sent') {
+              if (row.op === 'open' && this.isSupersededOpen(row)) {
+                this.abandonOpen(row);
+              } else {
+                resend.push(row);
+              }
+            }
             continue;
           }
           const t = b?.turns.find((x) => x.turnId === row.turn_id);
@@ -1198,7 +1271,35 @@ export class ExecutorHost {
           }
         }
       }
+      const promoteBids = new Set<string>();
+      for (const row of resend) {
+        if (row.op === 'startTurn') promoteBids.add(row.bid);
+      }
+      for (const bid of promoteBids) {
+        const firstStartTurn = resend
+          .filter((row) => row.bid === bid && row.op === 'startTurn')
+          .sort((a, b) => a.n - b.n)[0];
+        if (!firstStartTurn) continue;
+        const queuedRows = this.rows(bid, ['queued']);
+        const sentCloseNs = resend.filter((row) => row.bid === bid && row.op === 'close').map((row) => row.n);
+        const queuedCloseNs = queuedRows.filter((row) => row.op === 'close').map((row) => row.n);
+        for (const qo of queuedRows) {
+          if (qo.op !== 'open' || this.isSupersededOpen(qo)) continue;
+          if (qo.n <= firstStartTurn.n) continue;
+          // Never promote an `open` past an intervening `close` (queued or resent).
+          if (sentCloseNs.some((cn) => cn > firstStartTurn.n && cn < qo.n)) continue;
+          if (queuedCloseNs.some((cn) => cn < qo.n)) continue;
+          this.setState(qo.bid, qo.n, 'sent');
+          resend.push(qo);
+        }
+      }
     }
+    this.machineUnackedBytes.set(machineId, hello.buffer.unackedBytes);
+    for (const r of routes) {
+      r.replayTargetX = listed.get(r.bid)?.lastX ?? 0;
+      r.evBytes.clear();
+    }
+    this.reconcileMachineUnackedBytes(machineId);
     // (5) Store `syncN` + 1, then `resume`.
     const syncN = hello.syncN + 1;
     this.db.prepare('UPDATE module_executors_machines SET sync_n = ? WHERE tenant = ? AND machine_id = ?').run(syncN, TENANT, machineId);
@@ -1212,7 +1313,15 @@ export class ExecutorHost {
     const resume: ExecResume = { t: 'resume', acks, racks, bindings: verdicts, jidKnown: !reset, syncN };
     link.send(resume);
     resend.sort((a, b) => (a.bid === b.bid ? a.n - b.n : a.bid < b.bid ? -1 : 1));
-    for (const row of resend) this.send(link, row);
+    const orderedResend: OutboxRow[] = [];
+    for (let i = 0; i < resend.length; ) {
+      const bid = resend[i]!.bid;
+      let j = i;
+      while (j < resend.length && resend[j]!.bid === bid) j++;
+      orderedResend.push(...this.reorderLateOpens(resend.slice(i, j)));
+      i = j;
+    }
+    for (const row of orderedResend) this.send(link, row);
     return resume;
   }
 
@@ -1327,6 +1436,17 @@ export class ExecutorHost {
       return;
     }
     r.recvX = ev.x;
+    if (!r.session) {
+      const obs = this.observeRow(r.sessionKey);
+      if (obs && (obs.ended_at !== null || obs.forgotten_at !== null)) {
+        // Trailing events arriving after an observe session ended/was forgotten (e.g. while `close` is in flight)
+        // must be dropped and acked so the executor can prune the binding and replay telemetry settles cleanly.
+        if (ev.x <= (r.replayTargetX ?? 0)) r.evBytes.set(ev.x, JSON.stringify(ev.e).length);
+        this.droppedX(r.bid, ev.x);
+        return;
+      }
+    }
+    if (ev.x <= (r.replayTargetX ?? 0)) r.evBytes.set(ev.x, JSON.stringify(ev.e).length);
     r.queue.push({ ev, jid: link.jid! });
     r.session?.wake();
   }
@@ -1341,7 +1461,11 @@ export class ExecutorHost {
     const value = res.value as Record<string, unknown> | undefined;
     // A copy answered again (`replayed`) after the row moved on changes nothing.
     if (row.state === 'queued' || row.state === 'sent') {
-      if (!res.ok) {
+      if (row.op === 'open' && this.isSupersededOpen(row)) {
+        this.setState(row.bid, row.n, res.ok ? 'done' : 'failed', res.ok ? (res.value === undefined ? undefined : { value: res.value }) : { error: res.error });
+        this.pendingOpenTokens.delete(res.cid);
+        this.reopening.delete(row.cid);
+      } else if (!res.ok) {
         if (row.op === 'open') this.pendingOpenTokens.delete(res.cid);
         this.setState(row.bid, row.n, 'failed', { error: res.error });
         // An open sent while nobody waited (the machine was away then): the session has no harness there; it ends, and the next turn opens again.
@@ -1656,6 +1780,16 @@ export class ExecutorHost {
     return this.db.prepare('SELECT * FROM module_executors_sessions WHERE tenant = ? AND session_key = ? AND instance = ?').get(TENANT, sessionKey, instance) as SessionRow | undefined;
   }
 
+  /** Whether an adopted observe session currently has a live attached stream on this host. */
+  hasLiveObserveSession(sessionKey: string, harness = 'observe'): boolean {
+    const candidates = harness === 'observe' ? ['observe'] : [harness, 'observe'];
+    for (const inst of candidates) {
+      const row = this.bindingOf(sessionKey, inst);
+      if (row !== undefined && this.routes.get(row.bid)?.session !== undefined) return true;
+    }
+    return false;
+  }
+
   // ---- acks (§6.3) -------------------------------------------------------------------
 
   /** The lane pulled past an event of this binding: ack what the log now holds. */
@@ -1724,10 +1858,52 @@ export class ExecutorHost {
     while (r.dropped.has(applied + 1)) applied += 1;
     for (const x of r.dropped) if (x <= applied) r.dropped.delete(x);
     if (applied !== r.appliedX || seq !== r.logSeq) {
+      if (applied > r.appliedX) this.replayAppliedEvents += applied - r.appliedX;
       r.appliedX = applied;
       r.logSeq = seq;
       this.writeCursor(r);
     }
+    if (r.evBytes.size > 0) {
+      let cur = this.machineUnackedBytes.get(r.machineId) ?? 0;
+      for (const [x, bytes] of r.evBytes) {
+        if (x <= r.appliedX) {
+          cur = Math.max(0, cur - bytes);
+          r.evBytes.delete(x);
+        }
+      }
+      this.machineUnackedBytes.set(r.machineId, cur);
+    }
+    this.reconcileMachineUnackedBytes(r.machineId);
+  }
+
+  private reconcileMachineUnackedBytes(machineId: string): void {
+    if (!this.machineUnackedBytes.has(machineId)) return;
+    for (const mr of this.routes.values()) {
+      if (mr.machineId !== machineId) continue;
+      if (mr.appliedX < (mr.replayTargetX ?? 0) || mr.queue.some((item) => 'ev' in item)) return;
+    }
+    this.machineUnackedBytes.set(machineId, 0);
+  }
+
+  /** Replay progress across all connected machines and routes on this host. */
+  replayProgress(): ReplayProgress {
+    for (const bid of this.dirtyAcks) {
+      const r = this.routes.get(bid);
+      if (r) this.readApplied(r);
+    }
+    let queuedEvents = 0;
+    for (const r of this.routes.values()) {
+      for (const item of r.queue) {
+        if ('ev' in item) queuedEvents += 1;
+      }
+    }
+    let unackedBytes = 0;
+    for (const bytes of this.machineUnackedBytes.values()) unackedBytes += bytes;
+    return {
+      eventsApplied: this.replayAppliedEvents,
+      queuedEvents,
+      unackedBytes,
+    };
   }
 
   private setCursor(r: Route, jid: string, appliedX: number): void {

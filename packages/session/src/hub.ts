@@ -96,11 +96,53 @@ export class Hub {
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
   /** Per session, the `seq` of the last attention told to them. */
   private readonly toldAttention = new Map<string, number>();
+  /** Shared macrotask slice clock across all lanes on this hub. */
+  private sliceStartAt: number | undefined;
+  private sliceSentinel: ReturnType<typeof setTimeout> | undefined;
+  private yieldInFlight: Promise<void> | undefined;
 
   constructor(
     readonly log: SessionLog,
     private readonly opts: { bufferSize?: number } = {},
   ) {}
+
+  /**
+   * Mark the start of synchronous/microtask work on this hub. A single unref'd `setTimeout(0)`
+   * sentinel clears `sliceStartAt` ONLY once the event loop genuinely returns to the macrotask
+   * phase — so idle gaps start a fresh budget (zero spurious yields on single events), while
+   * continuous multi-lane microtask chains can never reset the clock without a real macrotask turn.
+   */
+  beginSlice(): void {
+    if (this.sliceStartAt !== undefined) return;
+    this.sliceStartAt = performance.now();
+    this.sliceSentinel = setTimeout(() => {
+      this.sliceSentinel = undefined;
+      this.sliceStartAt = undefined;
+    }, 0);
+    this.sliceSentinel.unref?.();
+  }
+
+  /**
+   * Yield once onto a single coalesced macrotask `setTimeout(0)` when at least `budgetMs`
+   * has elapsed in the current unyielded slice on this hub; returns `undefined` while within budget.
+   */
+  maybeYield(budgetMs: number): Promise<void> | undefined {
+    if (this.yieldInFlight) return this.yieldInFlight;
+    if (this.sliceStartAt === undefined) return undefined;
+    if (performance.now() - this.sliceStartAt < budgetMs) return undefined;
+    if (this.sliceSentinel !== undefined) {
+      clearTimeout(this.sliceSentinel);
+      this.sliceSentinel = undefined;
+    }
+    this.yieldInFlight = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        this.sliceStartAt = undefined;
+        this.yieldInFlight = undefined;
+        resolve();
+      }, 0);
+    });
+    return this.yieldInFlight;
+  }
 
   append(sessionKey: string, draft: EventDraft): SessionEvent {
     const e = this.log.append(sessionKey, draft);

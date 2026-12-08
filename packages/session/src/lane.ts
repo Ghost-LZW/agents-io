@@ -479,7 +479,15 @@ export interface LaneOptions {
    * of lazily spawning an unattested worker.
    */
   requireEagerOpen?: boolean;
+  /**
+   * Macrotask yield budget (ms) for `Lane.consume()` across the shared `Hub` slice clock
+   * (default `CONSUME_YIELD_BUDGET_MS` = `8`).
+   */
+  consumeYieldBudgetMs?: number;
 }
+
+/** Default macrotask slice budget (ms) for `Lane.consume()`. */
+export const CONSUME_YIELD_BUDGET_MS = 8;
 
 /** A live running on the session (decision 11): what delegated inputs are attributed to. */
 export interface LiveInfo {
@@ -3081,6 +3089,7 @@ export class Lane {
       drained = true;
       onDrained();
     };
+    const yieldBudgetMs = this.o.consumeYieldBudgetMs ?? CONSUME_YIELD_BUDGET_MS;
     try {
       const iter = s.events[Symbol.asyncIterator]();
       while (true) {
@@ -3116,7 +3125,13 @@ export class Lane {
           if (step.done) break;
         }
         const e = step.value;
-        if (gen !== this.generation || this.detached) continue; // late event from an older binding
+        this.o.hub.beginSlice();
+        if (gen !== this.generation || this.detached) {
+          if (this.detached) break;
+          const staleY = this.o.hub.maybeYield(yieldBudgetMs);
+          if (staleY) await staleY;
+          continue; // late event from an older binding
+        }
         try {
           this.o.onHarnessEvent?.(e);
           // Re-checked when it runs: a switch to another harness may have started a new generation meanwhile.
@@ -3126,6 +3141,10 @@ export class Lane {
           await this.serial(async () => {
             this.emit({ ...(e.turnId ? { turnId: e.turnId } : {}), level: 'detail', body: { t: 'notice', code: 'other', message: `handling harness event ${e.body.t} failed: ${errMsg(err)}` } });
           }).catch(() => undefined);
+        }
+        if (!this.closed && !this.detached) {
+          const y = this.o.hub.maybeYield(yieldBudgetMs);
+          if (y) await y;
         }
       }
     } catch (err) {
@@ -3140,7 +3159,12 @@ export class Lane {
       markDrained();
     }
     if (this.detached) return; // the turn keeps running natively; the next host adopts it
-    const closed = await this.serial(() => this.onHarnessClosed(s, gen));
+    const closed = await this.serial(() => this.onHarnessClosed(s, gen)).catch((err) => {
+      // If `lane.close()` already ran and the caller tore down the underlying log while a
+      // macrotask yield was in flight, do not surface a post-close unhandled rejection.
+      if (this.closed) return false;
+      throw err;
+    });
     if (closed) this.o.onHarnessClosed?.();
   }
 

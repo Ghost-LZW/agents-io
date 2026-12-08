@@ -21,6 +21,7 @@ import {
   type HostSlotsStatus,
   type KeeperDrainReason,
   type KeeperToDaemonMsg,
+  type ReplayProgress,
 } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
@@ -498,12 +499,26 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
                 ...tenantChannels.filter((c) => c.connected).map((c) => (c.tenant ? `${c.tenant}:${c.id}:${c.account}` : `${c.id}:${c.account}`)),
               ]
             : undefined;
+          const maxEventLoopDelayMs =
+            tenantProbe.maxEventLoopDelayMs !== undefined
+              ? Math.max(gwProbe.maxEventLoopDelayMs ?? 0, tenantProbe.maxEventLoopDelayMs)
+              : gwProbe.maxEventLoopDelayMs;
+          const replay: ReplayProgress | undefined =
+            gwProbe.replay && tenantProbe.replay
+              ? {
+                  eventsApplied: gwProbe.replay.eventsApplied + tenantProbe.replay.eventsApplied,
+                  queuedEvents: gwProbe.replay.queuedEvents + tenantProbe.replay.queuedEvents,
+                  unackedBytes: gwProbe.replay.unackedBytes + tenantProbe.replay.unackedBytes,
+                }
+              : (gwProbe.replay ?? tenantProbe.replay);
           await sendIpc({
             t: 'healthy',
             id: msg.id,
             ok,
             ...(reason !== undefined ? { reason } : {}),
             eventLoopLagMs: gwProbe.eventLoopLagMs,
+            ...(maxEventLoopDelayMs !== undefined ? { maxEventLoopDelayMs } : {}),
+            ...(replay !== undefined ? { replay } : {}),
             sqliteOk: gwProbe.sqliteOk,
             channelsFailed: gwProbe.channelsFailed + tenantFailed,
             channelsDisconnected: gwProbe.channelsDisconnected + tenantDisconnected,

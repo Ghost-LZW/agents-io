@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import { parseExecSrc, type SessionEvent } from '@agents-io/protocol';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { FaultProxy, freePort } from './fault-proxy.js';
 import { calls, fakeHarness, loader, root, tmp } from './helpers.js';
+import { claudeDir, fixture, psText } from './observe/helpers.js';
 
 /*
  * The host's queue and turns across a host restart (docs/design/host-executor §9.3, §9.4, §7.3):
@@ -181,7 +182,7 @@ async function queuedAcrossRestart(how: 'SIGTERM' | 'SIGKILL'): Promise<void> {
   await stopDaemon(how);
   expect(bodiesOf(key, 'input.rejected')).toEqual([]);
   await startDaemon();
-  await waitFor('the queue taken back', () => daemon.out().includes(`${key}: 1 input(s) a previous process left queued wait again`));
+  await waitFor('the queue taken back', () => daemon.out().includes(`${key}: 1 queued input(s) restored from log`));
   // Still waiting: nothing started, nothing rejected, and the sender is not told a second time.
   expect(bodiesOf(key, 'turn.started')).toEqual([]);
   expect(bodiesOf(key, 'input.rejected')).toEqual([]);
@@ -219,5 +220,263 @@ describe('the host queue across a host restart (host-executor §9.3, §9.4, §7.
     const xs = events(key).filter((e) => e.src).map((e) => parseExecSrc(e.src!)!.x);
     expect(xs).toEqual([...xs].sort((a, b) => a - b));
     checkLog(key);
+  }, 180_000);
+
+  it('survives two rapid host SIGKILL restarts while replaying observed backlog and keeps streaming post-replay events #HX-5 #HX-6 #HX-7', async () => {
+    const d2 = tmp('aio-hr2-');
+    mkdirSync(join(d2, 'work'));
+    const sock2 = join(d2, 'run', 'aio.sock');
+    const port2 = await freePort();
+    const cfg2 = join(d2, 'aio.config.json');
+    writeFileSync(
+      cfg2,
+      JSON.stringify({
+        dataDir: d2,
+        socketPath: sock2,
+        cwd: join(d2, 'work'),
+        console: { enabled: false },
+        policy: { owners: ['local:owner'] },
+        local: { principal: 'local:owner' },
+        harnesses: { box: { use: 'remote', machine: 'box-r', target: 'fake' } },
+        executors: { listen: { host: '127.0.0.1', port: port2 }, publicUrl: `http://127.0.0.1:${port2}` },
+      }),
+    );
+
+    const execBase2 = tmp('aio-hr2-exec-');
+    const state2 = join(execBase2, 'state');
+    const work2 = join(execBase2, 'src', 'app');
+    mkdirSync(work2, { recursive: true });
+    const rec2 = join(execBase2, 'record.jsonl');
+    const sessionUuid = '5b1e0c2a-1111-4c2d-9e3f-0a1b2c3d4e5f';
+    const tSec = Math.floor(Date.now() / 1000) - 60;
+    const cdir = claudeDir(execBase2);
+    const agent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const lines = readFileSync(fixture('typed-turn.jsonl'), 'utf8').split('\n').filter(Boolean);
+    const cut = lines.findIndex((l) => l.includes('toolu_todo1')) + 1;
+    cdir.registry(agent.pid!, { sessionId: sessionUuid, cwd: work2, procStartSec: tSec, status: 'busy' });
+    const transcript = cdir.transcript(work2, sessionUuid, []);
+    appendFileSync(transcript, lines.slice(0, cut).join('\n') + '\n');
+    const psFile = join(execBase2, 'ps.txt');
+    writeFileSync(
+      psFile,
+      psText([
+        { pid: 91001, ppid: 1, startSec: tSec - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+        { pid: 91002, ppid: 91001, startSec: tSec - 50, command: '-zsh' },
+        { pid: agent.pid!, ppid: 91002, startSec: tSec, command: 'claude' },
+      ]),
+    );
+    const execCfg2 = join(execBase2, 'config.json');
+    writeFileSync(
+      execCfg2,
+      JSON.stringify({
+        hosts: {},
+        harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: rec2 } } },
+        cwdRoots: [execBase2],
+        defaultCwd: work2,
+        observe: { claudeConfigDirs: [cdir.dir], harnesses: ['claude-code'], herdr: 'off' },
+      }),
+    );
+
+    const localProcs: Proc[] = [];
+    const spawnLocal = (args: string[], o: { cwd: string; env?: Record<string, string> }): Proc => {
+      let out = '';
+      const child = spawn(process.execPath, [...loader, ...args], {
+        cwd: o.cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
+      });
+      child.stdout!.on('data', (d) => (out += String(d)));
+      child.stderr!.on('data', (d) => (out += String(d)));
+      const exited = new Promise<void>((r) => child.once('exit', () => r()));
+      const p = { child, out: () => out, exited };
+      localProcs.push(p);
+      return p;
+    };
+
+    let dProc!: Proc;
+    let eProc!: Proc;
+    let db2: DatabaseSync | undefined;
+
+    const startD2 = async () => {
+      dProc = spawnLocal([CLI, 'serve', '--config', cfg2], { cwd: d2 });
+      await waitFor2('double-restart daemon to serve', () => dProc.out().includes('serving on') && dProc.out().includes('executors: listening'), 60_000);
+    };
+    const killD2 = async () => {
+      dProc.child.kill('SIGKILL');
+      await dProc.exited;
+    };
+    const logs2 = () => `--- daemon2 ---\n${dProc?.out().slice(-4000) ?? ''}\n--- aio-exec2 ---\n${eProc?.out().slice(-4000) ?? ''}`;
+    const waitFor2 = async <T>(what: string, pred: () => T | undefined | false | Promise<T | undefined | false>, ms = 30_000): Promise<T> => {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        const v = await pred();
+        if (v) return v;
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}\n${logs2()}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+    const machine2 = async () => {
+      const r = await ask(sock2, { op: 'list' });
+      return r.ok ? (r.value as { name: string; live: boolean; machineId: string }[]).find((m) => m.name === 'box-r') : undefined;
+    };
+    const events2 = (sk: string): SessionEvent[] =>
+      (db2!.prepare('SELECT json FROM events WHERE session_key = ? ORDER BY seq').all(sk) as { json: string }[]).map((r) => JSON.parse(r.json) as SessionEvent);
+    const bodies2 = (sk: string, t: string) => events2(sk).filter((e) => e.body.t === t).map((e) => e.body as any);
+
+    const turnLines = (idx: number, text: string) => {
+      const uId = `u-r-${idx}`;
+      const aId = `a-r-${idx}`;
+      const sId = `s-r-${idx}`;
+      const pId = `p-r-${idx}`;
+      const ts = new Date(Date.now() + idx * 10).toISOString();
+      return [
+        JSON.stringify({
+          parentUuid: null,
+          isSidechain: false,
+          promptId: pId,
+          promptSource: 'typed',
+          origin: { kind: 'human' },
+          turnPromptId: pId,
+          turnPosition: { promptIndex: idx, turnIndex: 0 },
+          type: 'user',
+          message: { role: 'user', content: `prompt-${idx}` },
+          uuid: uId,
+          timestamp: ts,
+          permissionMode: 'default',
+          userType: 'external',
+          entrypoint: 'cli',
+          cwd: work2,
+          sessionId: sessionUuid,
+          version: '2.1.322',
+        }),
+        JSON.stringify({
+          parentUuid: uId,
+          isSidechain: false,
+          message: { model: 'claude-test-1', id: `msg_r_${idx}`, type: 'message', role: 'assistant', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 5 } },
+          requestId: `req_r_${idx}`,
+          apiBlockIndex: 0,
+          type: 'assistant',
+          uuid: aId,
+          timestamp: ts,
+          userType: 'external',
+          entrypoint: 'cli',
+          cwd: work2,
+          sessionId: sessionUuid,
+          version: '2.1.322',
+        }),
+        JSON.stringify({
+          parentUuid: aId,
+          isSidechain: false,
+          type: 'system',
+          subtype: 'turn_duration',
+          durationMs: 100,
+          messageCount: 2,
+          isMeta: false,
+          uuid: sId,
+          timestamp: ts,
+          userType: 'external',
+          entrypoint: 'cli',
+          cwd: work2,
+          sessionId: sessionUuid,
+          version: '2.1.322',
+        }),
+      ].join('\n');
+    };
+
+    try {
+      await startD2();
+      db2 = new DatabaseSync(join(d2, 'log.sqlite'), { readOnly: true });
+
+      const inv = spawnLocal([CLI, 'executor', 'invite', 'box-r', '--approved', '--socket', sock2], { cwd: d2 });
+      await inv.exited;
+      const inviteLink = inv.out().split('\n')[0]!;
+      eProc = spawnLocal([EXEC, 'join', inviteLink, '--state', state2, '--config', execCfg2], {
+        cwd: execBase2,
+        env: { AIO_EXEC_OBSERVE_PS: psFile, AIO_EXEC_OBSERVE_SCAN_MS: '200' },
+      });
+      const m = await waitFor2('box-r connected', async () => {
+        const cur = await machine2();
+        return cur?.live ? cur : undefined;
+      }, 60_000);
+
+      // Wait for observed agent to appear, then adopt it.
+      await waitFor2('observed entry listed', async () => {
+        const listProc = spawnLocal([CLI, 'observe', '--socket', sock2], { cwd: d2 });
+        await listProc.exited;
+        return listProc.out().includes('claude') ? true : undefined;
+      }, 30_000);
+      const adoptProc = spawnLocal([CLI, 'observe', 'adopt', sessionUuid, '--socket', sock2], { cwd: d2 });
+      await adoptProc.exited;
+      expect(adoptProc.child.exitCode).toBe(0);
+
+      const obsKey = `observe:${m.machineId}/${sessionUuid}`;
+      await waitFor2('initial observed bound & tool item', () => bodies2(obsKey, 'session.bound').length >= 1 && bodies2(obsKey, 'item.completed').length >= 1, 30_000);
+
+      // Also start a concurrent driven turn so multiple bindings replay together.
+      const drvKey = 'drv-double';
+      const { LocalClient, readTokenFile, tokenPath } = await import('../../kernel/src/index.js');
+      const send2 = async (sk: string, text: string) => {
+        const c = await LocalClient.connect(sock2);
+        try {
+          await c.hello({ token: readTokenFile(tokenPath(sock2)), name: 'double-restart' });
+          await c.input(sk, text);
+        } finally {
+          await c.close();
+        }
+      };
+      await send2(drvKey, 'tick 10 300');
+      await waitFor2('driven turn running', () => bodies2(drvKey, 'item.completed').length >= 1, 30_000);
+
+      // Restart #1: SIGKILL daemon while finishing p-0001 and appending a 15-turn backlog to the observed transcript.
+      await killD2();
+      const backlog = lines.slice(cut).join('\n') + '\n' + Array.from({ length: 15 }, (_, i) => turnLines(i + 1, `backlog-msg-${i + 1}`)).join('\n') + '\n';
+      appendFileSync(transcript, backlog);
+      await new Promise((r) => setTimeout(r, 600));
+
+      // Bring daemon #2 up and immediately SIGKILL it within ~1s while executor reconnects/replays.
+      await startD2();
+      await new Promise((r) => setTimeout(r, 400));
+      await killD2();
+
+      // Bring daemon #3 up and let replay settle.
+      await startD2();
+      await waitFor2('box-r reconnected on daemon #3', async () => ((await machine2())?.live ? true : undefined), 60_000);
+      await waitFor2(
+        'replayed observed backlog applied',
+        () => bodies2(obsKey, 'text.snapshot').some((b) => b.text === 'backlog-msg-15'),
+        60_000,
+      );
+      await waitFor2('driven turn completed after double restart', () => bodies2(drvKey, 'turn.completed')[0], 60_000);
+
+      // Append a post-replay observed turn and verify the followed session still streams it without losing its stream.
+      appendFileSync(transcript, turnLines(99, 'post-replay-sentinel') + '\n');
+      await waitFor2(
+        'post-replay observed event streamed',
+        () => bodies2(obsKey, 'text.snapshot').some((b) => b.text === 'post-replay-sentinel'),
+        30_000,
+      );
+
+      expect(bodies2(obsKey, 'notice').filter((b) => b.code === 'session_ended')).toEqual([]);
+      const obsRow = db2.prepare('SELECT ended_at, forgotten_at FROM module_executors_observe WHERE session_key = ?').get(obsKey) as { ended_at: number | null; forgotten_at: number | null };
+      expect(obsRow).toEqual({ ended_at: null, forgotten_at: null });
+
+      const obsSrc = events2(obsKey).filter((e) => e.src).map((e) => e.src!);
+      expect(new Set(obsSrc).size).toBe(obsSrc.length);
+      const obsXs = obsSrc.map((s) => parseExecSrc(s)!.x);
+      expect(obsXs).toEqual([...obsXs].sort((a, b) => a - b));
+
+      // Driven session also passes IN-1 / HC-1 and can run a fresh turn post-replay.
+      await send2(drvKey, 'after double restart');
+      await waitFor2(
+        'post-replay driven turn completed',
+        () => bodies2(drvKey, 'text.snapshot').some((b) => b.text === 'echo: after double restart'),
+        30_000,
+      );
+    } finally {
+      for (const p of localProcs) if (p.child.exitCode === null && p.child.signalCode === null) p.child.kill('SIGKILL');
+      if (agent.exitCode === null) agent.kill('SIGKILL');
+      await Promise.all(localProcs.map((p) => p.exited));
+      db2?.close();
+    }
   }, 180_000);
 });

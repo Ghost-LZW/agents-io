@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ExecEv, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey } from '../src/host.js';
-import { adoptObservedSession, chatAvailabilityOf, observeCommand, renderObserved } from '../src/observe.js';
+import { adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
 import { executorsModule, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
@@ -349,5 +349,211 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
       detail: { reason: 'subagent', parent: parentId },
     });
     expect(opened).toBe(0);
+  });
+
+  it('reopenAdopted reopens lost-stream adopted sessions on becameLive and skips live, forgotten, ended, in-flight, and other-machine sessions; open rejects ended/forgotten while placeOf keeps historical placement', async () => {
+    const h = newHost();
+    const { machineId: mA } = await enrolled(h.host, 'box-a', 'a'.repeat(22));
+    const { machineId: mB } = await enrolled(h.host, 'box-b', 'b'.repeat(22));
+    const linkA = new FakeLink(h.host, mA);
+    const linkB = new FakeLink(h.host, mB);
+
+    const N_DROP = 'n-drop';
+    const N_LIVE = 'n-live';
+    const N_FORGOT = 'n-forgot';
+    const N_ENDED = 'n-ended';
+    const N_INFLIGHT = 'n-inflight';
+    const N_OTHER = 'n-other';
+
+    const obs = (ref: string, nativeId: string): ExecObserved => ({
+      ref,
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId,
+      bound: true,
+      live: true,
+      startedAt: 1,
+      where: { mux: 'none' },
+      state: 'idle',
+      input: 'none',
+    });
+
+    linkA.connect(hello({ observed: [obs('d_drop', N_DROP), obs('d_live', N_LIVE), obs('d_inflight', N_INFLIGHT)], observedRev: 1 }));
+    linkB.connect(hello({ observed: [obs('d_other', N_OTHER)], observedRev: 1 }));
+
+    const keyDrop = observeSessionKey(mA, N_DROP);
+    const keyLive = observeSessionKey(mA, N_LIVE);
+    const keyForgot = observeSessionKey(mA, N_FORGOT);
+    const keyEnded = observeSessionKey(mA, N_ENDED);
+    const keyInFlight = observeSessionKey(mA, N_INFLIGHT);
+    const keyOther = observeSessionKey(mB, N_OTHER);
+
+    h.host.adoptObserved({ sessionKey: keyDrop, machineId: mA, harness: 'observe-claude', nativeId: N_DROP, by: 'test' });
+    h.host.adoptObserved({ sessionKey: keyLive, machineId: mA, harness: 'observe-claude', nativeId: N_LIVE, by: 'test' });
+    h.host.adoptObserved({ sessionKey: keyForgot, machineId: mA, harness: 'observe-claude', nativeId: N_FORGOT, by: 'test' });
+    h.host.observeEnded(keyForgot, 'forgotten');
+    h.host.adoptObserved({ sessionKey: keyEnded, machineId: mA, harness: 'observe-claude', nativeId: N_ENDED, by: 'test' });
+    h.host.observeEnded(keyEnded, 'ended');
+    h.host.adoptObserved({ sessionKey: keyOther, machineId: mB, harness: 'observe-claude', nativeId: N_OTHER, by: 'test' });
+
+    // Simulate keyLive having an active stream attached on the host.
+    const livePin = h.host.pin(keyLive, 'observe', h.host.machine('box-a')!);
+    h.host.attach(livePin.bid, { wake: () => {}, end: () => {}, lost: () => {} });
+    expect(h.host.hasLiveObserveSession(keyLive, 'observe')).toBe(true);
+    expect(h.host.hasLiveObserveSession(keyDrop, 'observe')).toBe(false);
+
+    // Simulate keyInFlight currently inside adoptObservedSession's lanes.open.
+    let releaseInFlight!: () => void;
+    const inFlightGate = new Promise<void>((r) => {
+      releaseInFlight = r;
+    });
+    const reopenCalls: Array<{ key: string; agent: string; opts: unknown }> = [];
+    const kernel = {
+      db: h.db,
+      events: h.log.events,
+      head: () => 0,
+      log: () => {},
+      lanes: {
+        has: () => false,
+        open: async (key: string, agent: string, opts: unknown) => {
+          if (key === keyInFlight) {
+            await inFlightGate;
+            return;
+          }
+          reopenCalls.push({ key, agent, opts });
+        },
+      },
+    } as unknown as KernelContext;
+
+    const inFlightAdopt = adoptObservedSession(kernel, h.host, { machine: 'box-a', nativeId: N_INFLIGHT, waitForBound: false });
+    await Promise.resolve();
+
+    // Wire onBecameLive just like executorsInstance does, then fire becameLive for box-a.
+    h.host.setReachCallbacks({
+      onBecameLive: (machineId) => reopenAdopted(kernel, h.host, machineId),
+    });
+    h.host.becameLive(linkA);
+    await Promise.resolve();
+
+    expect(reopenCalls).toEqual([
+      { key: keyDrop, agent: 'observe', opts: { eager: true, resume: `${mA}/${N_DROP}` } },
+    ]);
+
+    // RemoteHarness.open rejects forgotten/ended sessions, while placeOf() preserves historical placement metadata.
+    const adapter = observeAdapter(kernel, () => h.host);
+    h.host.observeEnded(keyDrop, 'forgotten');
+    expect(adapter.placeOf(keyDrop)).toMatchObject({ machine: 'box-a', machineId: mA, target: 'observe-claude' });
+    expect(adapter.placeOf(keyEnded)).toMatchObject({ machine: 'box-a', machineId: mA, target: 'observe-claude' });
+    await expect(adapter.open({ sessionKey: keyDrop, generation: 1, run: { harness: 'observe', model: 'm', profile: 'default' } })).rejects.toThrow(/forgotten/);
+    await expect(adapter.open({ sessionKey: keyEnded, generation: 1, run: { harness: 'observe', model: 'm', profile: 'default' } })).rejects.toThrow(/conversation ended/);
+
+    releaseInFlight();
+    await inFlightAdopt;
+  });
+
+  it('ends old followed session without leaking foreign nativeId when session.bound targets another conversation (both known defined and undefined) and drops trailing events', async () => {
+    const runCollision = async (withKnownNative: boolean) => {
+      const h = newHost();
+      const { machineId } = await enrolled(h.host, 'box-a');
+      const link = new FakeLink(h.host, machineId);
+      link.connect(hello());
+
+      const N1 = 'native-1';
+      const N2 = 'native-2';
+      const keyA = observeSessionKey(machineId, N1);
+      const keyB = observeSessionKey(machineId, N2);
+      h.host.adoptObserved({ sessionKey: keyA, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
+      h.host.adoptObserved({ sessionKey: keyB, machineId, harness: 'observe-claude', nativeId: N2, by: 'test' });
+
+      const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+      const openP = harness.open({ sessionKey: keyA, generation: 1, resume: `${machineId}/${N1}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
+      await Promise.resolve();
+      const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
+      h.host.answer(link, {
+        t: 'res',
+        cid: openCmd.cid,
+        ok: true,
+        value: { mode: 'opened', esid: ESID, ...(withKnownNative ? { nativeId: N1 } : {}) },
+      });
+      const sessionA = await openP;
+      const routeA = h.host.route(h.host.bindingOf(keyA, 'observe')!.bid)!;
+      expect(routeA.nativeId).toBe(withKnownNative ? N1 : undefined);
+
+      // Deliver session.bound(N2) followed by two trailing queued items for N2.
+      const mkEv = (x: number, body: HarnessEvent['body']): ExecEv => ({
+        t: 'ev',
+        bid: routeA.bid,
+        esid: ESID,
+        gen: 1,
+        x,
+        e: { ts: x, level: 'primary', audience: 'status', durability: 'durable', body } as HarnessEvent,
+      });
+      h.host.event(link, mkEv(1, { t: 'session.bound', nativeId: N2, mode: 'observed' }));
+      h.host.event(link, mkEv(2, { t: 'notice', code: 'other', message: 'trailing-1' }));
+      h.host.event(link, mkEv(3, { t: 'notice', code: 'other', message: 'trailing-2' }));
+
+      const yielded: HarnessEvent[] = [];
+      for await (const item of sessionA.events) {
+        yielded.push(item);
+      }
+
+      // Session A did NOT record N2, did NOT yield session.bound(N2) or continuity.
+      expect(JSON.parse(h.host.observeRow(keyA)!.native_ids)).toEqual([N1]);
+      expect(routeA.nativeId).toBe(withKnownNative ? N1 : undefined);
+      expect(yielded.some((e) => e.body.t === 'session.bound')).toBe(false);
+      expect(yielded.some((e) => e.body.t === 'notice' && e.body.code === 'continuity')).toBe(false);
+
+      // Marked observeEnded, yielded session_ended, enqueued close, and advanced appliedX over all dropped items.
+      expect(h.host.observeRow(keyA)!.ended_at).not.toBeNull();
+      expect(yielded).toHaveLength(1);
+      expect(yielded[0]!.body).toMatchObject({ t: 'notice', code: 'session_ended' });
+      await Promise.resolve();
+      expect(link.frames('cmd').some((c) => c.bid === routeA.bid && c.op === 'close')).toBe(true);
+      h.host.flush();
+      expect(routeA.appliedX).toBe(3);
+      expect(routeA.queue).toEqual([]);
+      expect(routeA.session).toBeUndefined();
+
+      // Trailing events arriving after sessionA ended/detached (while close is in flight) must be dropped & acked immediately.
+      h.host.event(link, mkEv(4, { t: 'notice', code: 'other', message: 'trailing-after-close' }));
+      h.host.flush();
+      expect(routeA.queue).toEqual([]);
+      expect(routeA.appliedX).toBe(4);
+    };
+
+    await runCollision(true);
+    await runCollision(false);
+
+    // Case 3: Switching to a new conversation on a legacy executor also ends the old session cleanly (no native_ids merge).
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello());
+    const N1 = 'native-1';
+    const N2 = 'native-unclaimed';
+    const keyA = observeSessionKey(machineId, N1);
+    h.host.adoptObserved({ sessionKey: keyA, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
+    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const openP = harness.open({ sessionKey: keyA, generation: 1, resume: `${machineId}/${N1}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
+    h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', esid: ESID, nativeId: N1 } });
+    const sessionA = await openP;
+    const routeA = h.host.route(h.host.bindingOf(keyA, 'observe')!.bid)!;
+
+    h.host.event(link, {
+      t: 'ev',
+      bid: routeA.bid,
+      esid: ESID,
+      gen: 1,
+      x: 1,
+      e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: N2, mode: 'observed' } } as HarnessEvent,
+    });
+    const out: HarnessEvent[] = [];
+    for await (const item of sessionA.events) out.push(item);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.body).toMatchObject({ t: 'notice', code: 'session_ended' });
+    expect(JSON.parse(h.host.observeRow(keyA)!.native_ids)).toEqual([N1]);
+    expect(h.host.observeRow(keyA)!.ended_at).not.toBeNull();
   });
 });

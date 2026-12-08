@@ -38,7 +38,7 @@ import type {
 import type { ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
-import type { HostSlotsStatus } from './slots.js';
+import type { HostSlotsStatus, ReplayProgress } from './slots.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
 import type { NoticesReadResult, Wait, WaitAddRequest, WaitNotice } from './wait.js';
@@ -570,6 +570,8 @@ export interface ModuleInstance {
   features?(): readonly string[];
   /** What the host's status (`GET /api/status` `modules[]`) shows of it; plain JSON (undefined: nothing). */
   status?(): unknown;
+  /** Optional replay progress snapshot folded into the host's health probe. */
+  replayProgress?(): ReplayProgress;
   /**
    * The machines other than the host's own (feature `session.placement`; docs/HOSTS.md §4.19): at
    * most one running module provides them (the executors module). Asked at every `machines` frame

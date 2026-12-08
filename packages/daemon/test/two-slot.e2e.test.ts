@@ -18,8 +18,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
-import type { HostSlotsStatus, SlotsChanged } from '@agents-io/protocol';
+import type { HostSlotsStatus, SessionEvent, SlotsChanged } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION, readSchemaMeta } from '@agents-io/session';
+import { SOURCE_LOADER } from './helpers.js';
 
 /*
  * Multi-process E2E verification suite for two-slot host updates (docs/design/two-slot/README.md §6.4;
@@ -35,6 +36,7 @@ const REPO_ROOT = resolve(HERE, '..', '..', '..');
 const DAEMON_CLI_DIST = join(REPO_ROOT, 'packages', 'daemon', 'dist', 'cli.js');
 const DAEMON_CLI_URL = pathToFileURL(DAEMON_CLI_DIST).href;
 const EXECUTOR_CLI_DIST = join(REPO_ROOT, 'packages', 'executor', 'dist', 'main.js');
+const FAKE_BRIDGE_HARNESS = join(REPO_ROOT, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs');
 
 interface TrackedProcess {
   proc: ChildProcess;
@@ -747,6 +749,8 @@ function writeBaseConfig(
     channelConfig?: Record<string, unknown>;
     harnessMod: string;
     harnessConfig?: Record<string, unknown>;
+    extraHarnesses?: Record<string, unknown>;
+    defaultHarness?: string;
     consolePort?: number;
     executorsPort?: number;
     feed?: Record<string, unknown>;
@@ -767,8 +771,9 @@ function writeBaseConfig(
         module: opts.harnessMod,
         config: opts.harnessConfig ?? {},
       },
+      ...(opts.extraHarnesses ?? {}),
     },
-    defaultHarness: 'main',
+    defaultHarness: opts.defaultHarness ?? 'main',
     channels: opts.channelMod
       ? [
           {
@@ -1126,6 +1131,24 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       return machines.some((m) => m.name === 'box-e2e' && m.state === 'ready');
     }, 10_000);
     expect(execLog).toMatch(/1012|handover|resumed|connected to ws:/i);
+
+    // Verify `aio host status --json` and human output expose health telemetry (loop delay + replay).
+    const statusJsonRes = await runCli(DAEMON_CLI_DIST, ['host', 'status', '--slots-dir', slotsDir, '--json']);
+    expect(statusJsonRes.exitCode, statusJsonRes.stderr).toBe(0);
+    const statusJson = parseJsonStdout<HostSlotsStatus>(statusJsonRes);
+    expect(statusJson.health).toBeDefined();
+    expect(statusJson.health?.ok).toBe(true);
+    expect(statusJson.health?.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    expect(statusJson.health?.maxEventLoopDelayMs).toBeGreaterThanOrEqual(0);
+    expect(statusJson.health?.replay).toEqual({
+      eventsApplied: expect.any(Number),
+      queuedEvents: expect.any(Number),
+      unackedBytes: expect.any(Number),
+    });
+
+    const statusHumanRes = await runCli(DAEMON_CLI_DIST, ['host', 'status', '--slots-dir', slotsDir]);
+    expect(statusHumanRes.exitCode, statusHumanRes.stderr).toBe(0);
+    expect(statusHumanRes.stdout).toMatch(/health: ok \(lag=\d+ms, max=\d+ms, replay applied=\d+/);
 
     await keeper.stop();
   }, 50_000);
@@ -2212,6 +2235,187 @@ export function createChannel(init) {
       return;
     }
 
+    await keeper.stop();
+  }, 60_000);
+
+  it('10. double host handover within seconds while remote executor replays keeps active session streaming and reports health.replay #TS-6 #TS-10', async () => {
+    const root = makeTmpDir('aio2s-t10-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const chanLedger = join(root, 'chan-ledger.jsonl');
+    const harnessLedger = join(root, 'harness-ledger.jsonl');
+    const execPort = await freePort();
+
+    const chanMod = writeFakeChannelModule(root);
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, {
+      dataDir,
+      channelMod: chanMod,
+      channelConfig: { ledgerPath: chanLedger },
+      harnessMod,
+      harnessConfig: { ledgerPath: harnessLedger },
+      extraHarnesses: {
+        remoteBox: { use: 'remote', machine: 'box-r2', target: 'fake' },
+      },
+      defaultHarness: 'remoteBox',
+      executorsPort: execPort,
+    });
+
+    const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
+    const slotBSrc = makeSlotDir(root, 'src-b', { version: '0.2.0' });
+    const slotCSrc = makeSlotDir(root, 'src-c', { version: '0.3.0' });
+    const keeper = startKeeper(
+      join(slotASrc, 'bin', 'aio'),
+      ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '400ms'],
+      slotsDir,
+      { AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS: '200' },
+    );
+
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    const sockPath = join(dataDir, 'run', 'aio.sock');
+
+    const invRes = await runCli(DAEMON_CLI_DIST, [
+      'executor',
+      'invite',
+      'box-r2',
+      '--approved',
+      '--config',
+      cfgPath,
+      '--socket',
+      sockPath,
+    ]);
+    expect(invRes.exitCode, invRes.stderr).toBe(0);
+    const inviteLink = invRes.stdout.trim().split('\n')[0]!.trim();
+
+    const execStateDir = join(root, 'exec-state');
+    const execWorkDir = join(root, 'exec-work');
+    mkdirSync(execWorkDir, { recursive: true });
+    const execCfgFile = join(root, 'exec-config.json');
+    const execRecord = join(root, 'exec-record.jsonl');
+    writeFileSync(
+      execCfgFile,
+      JSON.stringify({
+        hosts: {},
+        harnesses: {
+          fake: {
+            use: 'bridge',
+            command: process.execPath,
+            args: [...SOURCE_LOADER, FAKE_BRIDGE_HARNESS],
+            env: { RECORD: execRecord },
+          },
+        },
+        cwdRoots: [execWorkDir],
+        defaultCwd: execWorkDir,
+        observe: { enabled: false },
+      }),
+      'utf8',
+    );
+
+    const joinRes = await runCli(EXECUTOR_CLI_DIST, [
+      'join',
+      inviteLink,
+      '--no-run',
+      '--state',
+      execStateDir,
+      '--config',
+      execCfgFile,
+    ]);
+    expect(joinRes.exitCode, joinRes.stderr).toBe(0);
+
+    const execProc = spawn(
+      process.execPath,
+      [EXECUTOR_CLI_DIST, 'run', '--state', execStateDir, '--config', execCfgFile, '--verbose'],
+      { cwd: REPO_ROOT, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let execLog = '';
+    execProc.stderr?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
+    execProc.stdout?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
+    trackedProcs.push({ proc: execProc });
+
+    const { client: c1 } = await connectHostClient(sockPath);
+    await until(async () => {
+      const machines = await c1.machines();
+      return machines.some((m) => m.name === 'box-r2' && m.state === 'ready');
+    }, 10_000);
+
+    // Start a streaming turn emitting 12 items over ~2.4s on the remote machine.
+    const sessionKey = 'local:remote-stream';
+    await c1.input(sessionKey, 'tick 12 200', 'queue', 'in_stream_1');
+    await until(async () => {
+      const h = await c1.sessionHistory(sessionKey);
+      return h.events.some((e) => e.body.t === 'item.completed');
+    }, 10_000);
+    c1.close();
+
+    // Perform two rapid handovers back-to-back while the remote executor streams & replays.
+    const upd1 = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotBSrc,
+      '--slots-dir',
+      slotsDir,
+      '--wait-probation',
+      '--probation',
+      '400ms',
+      '--json',
+    ]);
+    expect(upd1.exitCode, upd1.stderr).toBe(0);
+
+    const upd2 = await runCli(DAEMON_CLI_DIST, [
+      'host',
+      'update',
+      slotCSrc,
+      '--slots-dir',
+      slotsDir,
+      '--wait-probation',
+      '--probation',
+      '400ms',
+      '--json',
+    ]);
+    expect(upd2.exitCode, upd2.stderr).toBe(0);
+
+    const { client: c3 } = await connectHostClient(sockPath);
+    await until(async () => {
+      const machines = await c3.machines();
+      return machines.some((m) => m.name === 'box-r2' && m.state === 'ready');
+    }, 15_000);
+
+    await until(async () => {
+      const h = await c3.sessionHistory(sessionKey);
+      return h.events.some((e) => e.body.t === 'turn.completed');
+    }, 20_000);
+
+    const hist = await c3.sessionHistory(sessionKey, { limit: 100 });
+    const itemTitles = hist.events
+      .filter((e): e is SessionEvent & { body: { t: 'item.completed'; item: { title?: string } } } => e.body.t === 'item.completed')
+      .map((e) => e.body.item.title);
+    expect(itemTitles).toEqual(Array.from({ length: 12 }, (_, i) => `tick ${i + 1}`));
+    expect(
+      hist.events.some(
+        (e) => e.body.t === 'text.snapshot' && e.body.final && e.body.text === 'ticked 12',
+      ),
+    ).toBe(true);
+
+    // Send a post-handover turn to confirm the session continues streaming smoothly.
+    await c3.input(sessionKey, 'after double handover', 'queue', 'in_stream_2');
+    await until(async () => {
+      const h = await c3.sessionHistory(sessionKey, { limit: 100 });
+      return h.events.some((e) => e.body.t === 'text.snapshot' && e.body.text === 'echo: after double handover');
+    }, 15_000);
+    c3.close();
+
+    const status = await until(async () => {
+      const s = await queryHostStatus(slotsDir);
+      return (s.health?.replay?.eventsApplied ?? 0) >= 5 ? s : false;
+    }, 5_000);
+    expect(status.state).toBe('steady');
+    expect(status.activeSlot).toBe('a');
+    expect(status.health?.ok).toBe(true);
+    expect(status.health?.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    expect(status.health?.maxEventLoopDelayMs).toBeGreaterThanOrEqual(0);
+    expect(status.health?.replay?.eventsApplied).toBeGreaterThanOrEqual(5);
+
+    expect(execLog).toMatch(/1012|handover|resumed/i);
     await keeper.stop();
   }, 60_000);
 });

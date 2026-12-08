@@ -386,4 +386,131 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
       log.close();
     }
   });
+
+  it('sets wal_autocheckpoint = 0, coalesces session_heads per tx, handles savepoints & compact, and defers PASSIVE checkpoint #TS-7', async () => {
+    const dbPath = join(root, 'coalesce-wal.sqlite');
+    const log = new SqliteSessionLog({
+      path: dbPath,
+      writtenBy: 'test-v4',
+      walCheckpointCommits: 3,
+      walCheckpointBytes: 0,
+    });
+    try {
+      const autoCp = log.db.prepare('PRAGMA wal_autocheckpoint').get() as { wal_autocheckpoint?: number };
+      expect(autoCp.wal_autocheckpoint).toBe(0);
+
+      // Count full writeSessionHead upserts into session_heads across a multi-event transaction
+      // (ignore aio_events_after_insert trigger writes which keep updated_at = 0 and snapshot_json = NULL).
+      log.db.exec(`
+        CREATE TABLE _head_writes (n INTEGER NOT NULL);
+        INSERT INTO _head_writes VALUES (0);
+        CREATE TRIGGER _count_head_ins AFTER INSERT ON session_heads
+          WHEN NEW.updated_at != 0
+          BEGIN UPDATE _head_writes SET n = n + 1; END;
+        CREATE TRIGGER _count_head_upd AFTER UPDATE ON session_heads
+          WHEN NEW.updated_at != 0 AND (NEW.snapshot_json IS NOT OLD.snapshot_json OR NEW.updated_at != OLD.updated_at)
+          BEGIN UPDATE _head_writes SET n = n + 1; END;
+      `);
+      const headWrites = () => (log.db.prepare('SELECT n FROM _head_writes').get() as { n: number }).n;
+
+      log.transaction(() => {
+        log.append('s1', draft({ t: 'headline', text: 'e1' }));
+        log.append('s1', draft({ t: 'headline', text: 'e2' }));
+        log.append('s1', draft({ t: 'headline', text: 'e3' }));
+        // No SQL write to session_heads while inside the transaction before commit/read.
+        expect(headWrites()).toBe(0);
+
+        // Nested savepoint rollback must preserve outer dirty head.
+        expect(() =>
+          log.transaction(() => {
+            log.append('s1', draft({ t: 'headline', text: 'rolled-back' }));
+            throw new Error('inner rollback');
+          }),
+        ).toThrow(/inner rollback/);
+
+        log.append('s1', draft({ t: 'headline', text: 'e4' }));
+        expect(headWrites()).toBe(0);
+      });
+
+      // Exactly 1 SQL upsert into session_heads for all 4 committed events on s1!
+      expect(headWrites()).toBe(1);
+      expect(log.head('s1')).toBe(4);
+      expect(log.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['e1', 'e2', 'e3', 'e4']);
+
+      // Nested savepoint that forces flushDirtyHeads() via a SQL read (e.g. sessions()) and then rolls back
+      // MUST restore dirtyHeads so the outer commit still persists session_heads on disk!
+      log.transaction(() => {
+        log.append('s_sp_flush', draft({ t: 'turn.started', turnId: 't_sp', inputIds: ['i_sp'] }, { turnId: 't_sp' }));
+        expect(() =>
+          log.transaction(() => {
+            expect(log.sessions()).toContain('s_sp_flush');
+            throw new Error('rollback after inner flush');
+          }),
+        ).toThrow(/rollback after inner flush/);
+      });
+      const spActive = log.activeSessions!().find((a) => a.sessionKey === 's_sp_flush');
+      expect(spActive).toBeDefined();
+      expect(spActive!.snapshot.turn?.turnId).toBe('t_sp');
+
+      // compact() inside an outer transaction: outer commit must not clobber compacted lane_ctx_json.
+      const inputBody = (id: string) => ({
+        t: 'input.admitted' as const,
+        inputId: id,
+        disposition: 'observe_only' as const,
+        input: {
+          inputId: id,
+          origin: { kind: 'human' as const, principal: { id: 'p:1', labels: ['owner'] }, evidence: 'platform_signed' as const, via: 'c:1', adapter: 'c' },
+          content: [{ type: 'text' as const, text: `ctx-${id}` }],
+          replyRoute: null,
+          channelContext: { context: true },
+        },
+      });
+      log.append('s_compact', draft(inputBody('c1')));
+      log.append('s_compact', draft(inputBody('c2')));
+      log.append('s_compact', draft(inputBody('c3')));
+      log.transaction(() => {
+        log.append('s_compact', draft(inputBody('c4')));
+        log.compact('s_compact', 1); // cut = 3 -> filters c1,c2,c3 out of pendingCtx
+      });
+      const ctxAfter = log.laneContext!('s_compact');
+      expect(ctxAfter.pendingCtx.map((p) => p.inputId)).toEqual(['c4']);
+
+      // Reopen a fresh log on the same DB to verify persisted lane_ctx_json wasn't clobbered.
+      const reopen = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v4-reopen' });
+      try {
+        expect(reopen.laneContext!('s_compact').pendingCtx.map((p) => p.inputId)).toEqual(['c4']);
+      } finally {
+        reopen.close();
+      }
+
+      // Deferred PASSIVE checkpoint runs outside COMMIT after walCheckpointCommits (= 3).
+      const cpLogPath = join(root, 'deferred-cp.sqlite');
+      const cpLog = new SqliteSessionLog({
+        path: cpLogPath,
+        writtenBy: 'test-cp',
+        walCheckpointCommits: 3,
+        walCheckpointBytes: 0,
+      });
+      try {
+        // Spy on checkpoint() to prove it fires asynchronously after the 3rd commit, not inside COMMIT.
+        const cpModes: string[] = [];
+        const origCp = cpLog.checkpoint.bind(cpLog);
+        cpLog.checkpoint = (mode = 'PASSIVE') => {
+          cpModes.push(mode);
+          origCp(mode);
+        };
+        cpLog.append('s1', draft({ t: 'headline', text: 'a' }));
+        cpLog.append('s1', draft({ t: 'headline', text: 'b' }));
+        cpLog.append('s1', draft({ t: 'headline', text: 'c' }));
+        // Synchronously right after the 3rd commit, deferred checkpoint hasn't fired yet.
+        expect(cpModes).toEqual([]);
+        await new Promise((r) => setTimeout(r, 25));
+        expect(cpModes).toEqual(['PASSIVE']);
+      } finally {
+        cpLog.close();
+      }
+    } finally {
+      log.close();
+    }
+  });
 });

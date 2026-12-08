@@ -266,6 +266,58 @@
             "consecutiveMisses": {
               "minimum": 0,
               "type": "integer"
+            },
+            "unresponsiveSince": {
+              "type": "number"
+            }
+          }
+        },
+        "health": {
+          "type": "object",
+          "required": [
+            "at",
+            "ok",
+            "eventLoopLagMs"
+          ],
+          "properties": {
+            "at": {
+              "type": "number"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "eventLoopLagMs": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxEventLoopDelayMs": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "replay": {
+              "type": "object",
+              "required": [
+                "eventsApplied",
+                "queuedEvents",
+                "unackedBytes"
+              ],
+              "properties": {
+                "eventsApplied": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "queuedEvents": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "unackedBytes": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "unresponsiveSince": {
+              "type": "number"
             }
           }
         },

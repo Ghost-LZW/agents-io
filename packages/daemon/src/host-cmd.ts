@@ -189,8 +189,25 @@ function formatHumanStatus(s: HostSlotsStatus): string {
     );
   }
   if (s.probation) {
+    const unresp =
+      s.probation.unresponsiveSince !== undefined
+        ? `, unresponsive ${formatDurationShort(Math.max(0, Date.now() - s.probation.unresponsiveSince))}`
+        : '';
     lines.push(
-      `probation: v${s.probation.version} from v${s.probation.fromVersion} (${formatDurationShort(s.probation.remainingMs)} left, probes ok=${s.probation.healthyProbes} misses=${s.probation.consecutiveMisses}${s.probation.irreversible ? ', irreversible' : ''})`,
+      `probation: v${s.probation.version} from v${s.probation.fromVersion} (${formatDurationShort(s.probation.remainingMs)} left, probes ok=${s.probation.healthyProbes} misses=${s.probation.consecutiveMisses}${unresp}${s.probation.irreversible ? ', irreversible' : ''})`,
+    );
+  }
+  if (s.health) {
+    const maxPart = s.health.maxEventLoopDelayMs !== undefined ? `, max=${s.health.maxEventLoopDelayMs}ms` : '';
+    const replayPart = s.health.replay
+      ? `, replay applied=${s.health.replay.eventsApplied} queued=${s.health.replay.queuedEvents} unacked=${s.health.replay.unackedBytes}B`
+      : '';
+    const unrespPart =
+      s.health.unresponsiveSince !== undefined
+        ? `, unresponsive=${formatDurationShort(Math.max(0, Date.now() - s.health.unresponsiveSince))}`
+        : '';
+    lines.push(
+      `health: ${s.health.ok ? 'ok' : 'unhealthy'} (lag=${s.health.eventLoopLagMs}ms${maxPart}${replayPart}${unrespPart})`,
     );
   }
   if (s.lastHandover) {

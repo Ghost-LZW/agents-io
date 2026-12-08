@@ -5,7 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   collectSkillInputsFromModules,
+  flushAndExit,
   hasCurrentSkill,
+  installStdioEpipeGuard,
   runSecretCli,
   runSkillAction,
   type SkillCliAction,
@@ -727,15 +729,16 @@ const realOr = (p: string) => {
 };
 const invoked = process.argv[1] ? pathToFileURL(realOr(process.argv[1])).href : undefined;
 if ((import.meta as { main?: boolean }).main ?? invoked === import.meta.url) {
+  installStdioEpipeGuard();
   // Reached through `aio exec` of the daemon: only the usage lines use the name; harnesses never see it.
   const prog = process.env[EXEC_PROG_ENV] || 'aio-exec';
   delete process.env[EXEC_PROG_ENV];
   const asAio = invokedAsAio(process);
   (asAio ? aioLauncher(process.argv.slice(2)) : main(process.argv.slice(2), process.env, prog)).then(
-    (code) => process.exit(code),
+    (code) => flushAndExit(code),
     (err: unknown) => {
       process.stderr.write(`${asAio ? 'aio exec' : prog}: ${err instanceof Error ? err.message : String(err)}\n`);
-      process.exit(1);
+      flushAndExit(1);
     },
   );
 }

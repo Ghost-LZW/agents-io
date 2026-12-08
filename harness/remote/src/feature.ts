@@ -29,6 +29,7 @@ import {
   type PlacementMachine,
   type PlacementMachineUpdate,
   type PlacementObserved,
+  type ReplayProgress,
   type SessionAdoptArgs,
   type RenderedMessage,
   type ReplyRoute,
@@ -561,7 +562,10 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
               },
             }
           : {}),
-        ...(kernel.retryDeferredListen ? { onBecameLive: kernel.retryDeferredListen } : {}),
+        onBecameLive: (machineId) => {
+          kernel.retryDeferredListen?.();
+          if (!kernel.stopping()) reopenAdopted(kernel, host!, machineId);
+        },
       });
       host.stopping = false;
       host.configureUpdate({
@@ -668,6 +672,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       await listener?.close(o);
     },
     status: () => (host ? { url, ...host.status() } : undefined),
+    replayProgress: (): ReplayProgress => (host ? host.replayProgress() : { eventsApplied: 0, queuedEvents: 0, unackedBytes: 0 }),
     // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first);
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
