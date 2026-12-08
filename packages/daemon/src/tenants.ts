@@ -7,9 +7,11 @@ import {
   canonical,
   checkHarnessModule,
   isImplicitChannel,
+  isLoopbackHost,
   readConfigFile,
   tenantsSettings,
   type ChannelRegistry,
+  type ConsoleConfig,
   type GatewayOptions,
   type GatewayStopOptions,
   type LogFn,
@@ -313,6 +315,8 @@ export class Tenants implements TenantFrames {
   private host: Gateway | undefined;
   private executorsMux: HttpMux | undefined;
   private mailboxMux: HttpMux | undefined;
+  private consoleMux: HttpMux | undefined;
+  private consoleConfig: ConsoleConfig | undefined;
   /** `tenant.*` one at a time. */
   private queue: Promise<unknown> = Promise.resolve();
   private stopping = false;
@@ -354,13 +358,14 @@ export class Tenants implements TenantFrames {
   }
 
   /**
-   * Bind shared `HttpMux` listeners configured on the host (`executors` and explicit `mailbox`).
+   * Bind shared `HttpMux` listeners configured on the host (`executors`, explicit `mailbox`, and `tenants.console`).
    * No-op when `tenants` is absent (TN-5); binds zero ports in `new Tenants()` / `prepareAll()`.
    */
   async startListeners(hostConfig?: Config): Promise<void> {
     this.refresh();
-    if (!this.settings || this.stopping || this.executorsMux || this.mailboxMux) return;
+    if (!this.settings || this.stopping || this.executorsMux || this.mailboxMux || this.consoleMux) return;
     const cfg = hostConfig ?? loadConfig({ path: this.o.configPath, ...this.o.registries });
+    const isKnownTenant = (name: string) => this.isStoppedOrUnstarted(name);
     try {
       const execMod = cfg.modules?.find((m) => m.id === 'executors' && m.enabled);
       if (execMod) {
@@ -371,6 +376,7 @@ export class Tenants implements TenantFrames {
           port: s?.listen?.port ?? 7443,
           ...(s?.publicUrl ? { publicUrl: s.publicUrl } : {}),
           headersTimeout: EXEC_LIMITS.handshakeMs,
+          isKnownTenant,
         });
         const addr = await this.executorsMux.start();
         this.print(`[aio] shared executors mux listening on ${addr.address}:${addr.port}`);
@@ -384,9 +390,26 @@ export class Tenants implements TenantFrames {
           host: listen?.host ?? '0.0.0.0',
           port: listen?.port ?? 7445,
           ...(publicUrl ? { publicUrl } : {}),
+          isKnownTenant,
         });
         const addr = await this.mailboxMux.start();
         this.print(`[aio] shared mailbox mux listening on ${addr.address}:${addr.port}`);
+      }
+      const tc = cfg.tenants?.console;
+      if (tc && tc.enabled !== false) {
+        if (!isLoopbackHost(tc.host)) {
+          this.print(`[aio] warn: tenants.console listening on ${tc.host}, which is not loopback (tenants.console.allowRemote): anyone who can reach it and has a tenant token controls that tenant`);
+        }
+        this.consoleConfig = tc;
+        this.consoleMux = new HttpMux({
+          surface: 'console',
+          host: tc.host,
+          port: tc.port,
+          ...(tc.uiUrl ? { publicUrl: tc.uiUrl } : {}),
+          isKnownTenant,
+        });
+        const addr = await this.consoleMux.start();
+        this.print(`[aio] shared console mux listening on ${addr.address}:${addr.port}`);
       }
       for (const name of tenantNames(this.settings)) this.syncMuxTenant(name, true);
     } catch (e) {
@@ -397,9 +420,11 @@ export class Tenants implements TenantFrames {
 
   /** Close all shared `HttpMux` listeners (call only after all gateways have stopped). */
   async closeListeners(): Promise<void> {
-    const muxes = [this.executorsMux, this.mailboxMux].filter((m): m is HttpMux => m !== undefined);
+    const muxes = [this.executorsMux, this.mailboxMux, this.consoleMux].filter((m): m is HttpMux => m !== undefined);
     this.executorsMux = undefined;
     this.mailboxMux = undefined;
+    this.consoleMux = undefined;
+    this.consoleConfig = undefined;
     await Promise.all(muxes.map((m) => m.close().catch(() => undefined)));
   }
 
@@ -410,16 +435,30 @@ export class Tenants implements TenantFrames {
     return {
       nonLocal: !isLocal,
       mount: (surface, subPath, handler) => {
-        const mux = surface === 'executors' ? this.executorsMux : surface === 'mailbox' ? this.mailboxMux : undefined;
+        const mux =
+          surface === 'executors'
+            ? this.executorsMux
+            : surface === 'mailbox'
+              ? this.mailboxMux
+              : surface === 'console' && tenantName !== ''
+                ? this.consoleMux
+                : undefined;
         if (!mux || !mux.isListening()) return undefined;
         return mux.mount(tenantName, subPath, handler);
       },
     };
   }
 
+  private isStoppedOrUnstarted(name: string): boolean {
+    const k = this.kernels.get(name);
+    if (k) return k.state !== 'running';
+    return this.settings !== undefined && existsSync(tenantConfigPath(this.settings, name));
+  }
+
   private syncMuxTenant(name: string, stopped: boolean): void {
     this.executorsMux?.setTenantStopped(name, stopped);
     this.mailboxMux?.setTenantStopped(name, stopped);
+    this.consoleMux?.setTenantStopped(name, stopped);
   }
 
   /** `GatewayOptions.claimAccounts` of one tenant's kernel (`""`: the default tenant's); claims nothing while the host has no tenants (TN-5). */
@@ -565,7 +604,7 @@ export class Tenants implements TenantFrames {
         }
       }
     }
-    // The supervisor sets a tenant's console: none of its own (the tenants' console is increment T3); channels apply live (`tenant.apply`).
+    // The supervisor mounts tenant consoles onto the host's shared mux (`tenants.console`); channels apply live (`tenant.apply`).
     config.console = { ...config.console, enabled: false, liveChannels: true };
     return { config, registries, shape };
   }
@@ -579,10 +618,12 @@ export class Tenants implements TenantFrames {
       for (const w of config.warnings ?? []) log('warn', w);
       const start = this.o.start ?? ((o: GatewayOptions) => Gateway.start(o));
       const http = this.httpFor(name, config.tenant?.local);
+      const consoleEnabled = this.consoleMux !== undefined && this.consoleMux.isListening() && this.consoleConfig !== undefined;
       const gw = await start({
         config,
         ...registries,
-        console: false,
+        console: consoleEnabled,
+        ...(consoleEnabled ? { tenantConsole: this.consoleConfig } : {}),
         logger: log,
         claimAccounts: this.claimFor(name),
         ...(http ? { http } : {}),
@@ -602,6 +643,8 @@ export class Tenants implements TenantFrames {
 
   private async stopKernel(name: string, o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[] }> {
     const k = this.kernels.get(name);
+    // Mark stopped before gw.stop() unmounts so draining requests return 503 instead of 404 (TN-2).
+    this.syncMuxTenant(name, true);
     let res: { clean: boolean; timedOut: string[] } = { clean: true, timedOut: [] };
     if (k?.gw) {
       try {
@@ -616,7 +659,6 @@ export class Tenants implements TenantFrames {
       }
     }
     this.kernels.set(name, { name, state: 'stopped' });
-    this.syncMuxTenant(name, true);
     return res;
   }
 

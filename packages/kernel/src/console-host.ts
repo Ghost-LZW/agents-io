@@ -14,6 +14,7 @@ import type {
   AgentScopeChannel,
   BackendAccess,
   ConfigAccess,
+  KernelHttp,
   Origin,
 } from '@agents-io/protocol';
 import type { ChannelRegistry } from './channel-registry.js';
@@ -79,6 +80,8 @@ export interface ConsoleServerOptions {
   host: ConsoleHost;
   log: LogFn;
   now?: () => number;
+  /** Shared host HTTP/WS mux seam when mounted for a tenant (`surface: 'console'`). */
+  http?: KernelHttp;
 }
 
 /** A console API server as the gateway runs it (`@agents-io/console`'s `ConsoleServer`). */

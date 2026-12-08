@@ -23,6 +23,8 @@ import {
   type AdminWatchDeleteResult,
   type AdminWatches,
   type BackendAccess,
+  type HttpMountHandle,
+  type MuxRateCtx,
   type WatchSourceKind,
 } from '@agents-io/protocol';
 import {
@@ -84,7 +86,7 @@ const MAX_BODY = 4 * 1024 * 1024;
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 /** How long a closed /ws connection may take to answer the close frame before its socket is dropped. */
 const WS_CLOSE_GRACE_MS = 1000;
-const STATUS_TEXT: Record<number, string> = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found' };
+const STATUS_TEXT: Record<number, string> = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 429: 'Too Many Requests', 503: 'Service Unavailable' };
 
 /**
  * Every admin HTTP endpoint for clients and route tables of a console over `channels` and
@@ -202,10 +204,13 @@ export class ConsoleServer {
   /** The session cookie's name: random per daemon start. */
   readonly cookieName = CONSOLE_COOKIE_PREFIX + randomBytes(8).toString('hex');
   private server: Server | undefined;
+  private mountHandle: HttpMountHandle | undefined;
+  private cachedUrl: string | undefined;
   private readonly wss = new WebSocketServer({ noServer: true, handleProtocols: (protocols) => (protocols.has(ADMIN_WS_SUBPROTOCOL) ? ADMIN_WS_SUBPROTOCOL : false) });
   private readonly conns = new Set<FrameConn>();
   private address: AddressInfo | undefined;
   private readonly routes: CompiledRoute[];
+  private closing = false;
   private handoverClosing = false;
 
   constructor(private readonly o: ConsoleServerOptions) {
@@ -213,8 +218,14 @@ export class ConsoleServer {
     this.routes = (o.host.routes ?? []).map(compileRoute);
   }
 
-  /** `http://host:port` once listening. */
+  private get basePath(): string {
+    return this.mountHandle?.pathPrefix ?? '';
+  }
+
+  /** `http://host:port` once listening (or `localUrl` when mounted on `HttpMux`). */
   get url(): string {
+    if (this.mountHandle) return this.mountHandle.localUrl;
+    if (this.cachedUrl) return this.cachedUrl;
     const a = this.address;
     if (!a) throw new Error('console is not listening');
     // A wildcard bind is reached locally through loopback; remote users get `uiUrl` / allowedHosts names.
@@ -223,12 +234,27 @@ export class ConsoleServer {
     return `http://${host}:${a.port}`;
   }
 
-  /** Where login links point: the configured UI, else the console itself. */
+  /** Where login links point: the configured UI (with tenant prefix when mounted), else the console itself. */
   get uiUrl(): string {
+    if (this.mountHandle) {
+      return this.o.config.uiUrl ? `${this.o.config.uiUrl.replace(/\/$/, '')}${this.basePath}` : this.mountHandle.baseUrl;
+    }
     return this.o.config.uiUrl ?? this.url;
   }
 
   async listen(): Promise<void> {
+    if (this.o.http) {
+      const handle = this.o.http.mount('console', '/', {
+        request: (req, res, subPath, rate) => this.onRequest(req, res, subPath, rate),
+        upgrade: (req, socket, head, subPath, rate) => this.onUpgrade(req, socket, head, subPath, rate),
+      });
+      if (handle) {
+        this.mountHandle = handle;
+        this.cachedUrl = handle.localUrl;
+        return;
+      }
+      throw new Error('no shared console listener configured on host');
+    }
     const c = this.o.config;
     if (!isLoopbackHost(c.host)) this.o.log('warn', `console listening on ${c.host}, which is not loopback (console.allowRemote): anyone who can reach it and has a token controls this daemon`);
     const deadline = Date.now() + 2000;
@@ -269,7 +295,14 @@ export class ConsoleServer {
 
   async close(reason: string, o?: { handover?: boolean }): Promise<void> {
     const handover = o?.handover === true;
+    this.closing = true;
     this.handoverClosing = handover;
+    const mount = this.mountHandle;
+    if (mount) {
+      this.cachedUrl ??= mount.localUrl;
+      this.mountHandle = undefined;
+      await mount.unmount();
+    }
     const clients = [...this.wss.clients];
     let closedWait: Promise<void> | undefined;
     if (handover && clients.length > 0) {
@@ -337,7 +370,7 @@ export class ConsoleServer {
     if (this.o.config.origins.includes(origin)) return 'allowed';
     try {
       const u = new URL(origin);
-      if (u.protocol === 'http:' && u.host === req.headers.host) return 'self';
+      if (u.origin === origin && (u.protocol === 'http:' || u.protocol === 'https:') && u.host === req.headers.host?.toLowerCase()) return 'self';
     } catch {
       // not a URL
     }
@@ -354,7 +387,15 @@ export class ConsoleServer {
     return bearer ?? cookie(req, this.cookieName);
   }
 
-  private async onRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async onRequest(req: IncomingMessage, res: ServerResponse, subPath?: string, rate?: MuxRateCtx): Promise<void> {
+    if (this.closing) {
+      send(res, 503, { error: { code: 'unavailable', message: 'console closing' } } satisfies AdminError);
+      return;
+    }
+    if (rate?.limited()) {
+      send(res, 429, { error: { code: 'too_many', message: 'too many requests' } } satisfies AdminError);
+      return;
+    }
     const kind = this.originKind(req);
     try {
       if (!this.hostOk(req)) throw new HttpError(403, 'forbidden', 'unexpected Host header');
@@ -364,6 +405,7 @@ export class ConsoleServer {
         res.setHeader('Vary', 'Origin');
       }
       const url = new URL(req.url ?? '/', 'http://console');
+      const pathname = subPath !== undefined ? subPath : url.pathname;
       if (req.method === 'OPTIONS') {
         if (kind !== 'allowed') throw new HttpError(403, 'forbidden', 'CORS preflight from an origin that is not allowed');
         res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE');
@@ -372,12 +414,13 @@ export class ConsoleServer {
         res.writeHead(204).end();
         return;
       }
-      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) return page(res);
-      if (!url.pathname.startsWith('/api/')) throw new HttpError(404, 'not_found', `no ${url.pathname}`);
-      const out = await this.route(req, res, url);
+      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) return page(res);
+      if (!pathname.startsWith('/api/')) throw new HttpError(404, 'not_found', `no ${pathname}`);
+      const out = await this.route(req, res, pathname, url.searchParams);
       send(res, out.status, out.body);
     } catch (e) {
       const err = e instanceof HttpError ? e : new HttpError(500, 'internal', (e as Error).message);
+      if (err.status === 401 || err.status === 403) rate?.noteFailure();
       if (err.status === 500) this.o.log('error', `console ${req.method} ${req.url}: ${err.message}`);
       send(res, err.status, { error: { code: err.code, message: err.message } } satisfies AdminError);
     }
@@ -391,16 +434,17 @@ export class ConsoleServer {
     return r.role;
   }
 
-  private async route(req: IncomingMessage, res: ServerResponse, url: URL): Promise<{ status: number; body: unknown }> {
+  private async route(req: IncomingMessage, res: ServerResponse, pathname: string, searchParams: URLSearchParams): Promise<{ status: number; body: unknown }> {
     const h = this.o.host;
     const m = req.method;
-    const p = url.pathname;
+    const p = pathname;
     if (m === 'POST' && p === '/api/login') {
       const body = await readJson(req, AdminLoginRequest);
       const r = this.auth.login(body.loginToken, req.headers.host);
       if (!r) throw new HttpError(401, 'unauthorized', 'the login token is wrong, used or expired; open a new login link (aio console-link)');
       const maxAge = Math.max(1, Math.floor((r.expiresAt - Date.now()) / 1000));
-      res.setHeader('Set-Cookie', `${this.cookieName}=${r.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`);
+      const secure = this.mountHandle && (this.mountHandle.baseUrl.startsWith('https:') || Boolean(this.o.config.uiUrl?.startsWith('https:'))) ? '; Secure' : '';
+      res.setHeader('Set-Cookie', `${this.cookieName}=${r.token}; HttpOnly; SameSite=Strict; Path=${this.basePath}/; Max-Age=${maxAge}${secure}`);
       return { status: 200, body: r };
     }
     // Lets `aio console-link` check it talks to this daemon before it sends the host token.
@@ -418,12 +462,12 @@ export class ConsoleServer {
     if (m === 'GET' && p === '/api/queue') return { status: 200, body: h.queue() };
     if (m === 'GET' && p === '/api/sessions') return { status: 200, body: h.sessions() };
     if (m === 'GET' && p === '/api/watches') {
-      const sessionKey = url.searchParams.get('sessionKey') ?? undefined;
-      const rawKind = url.searchParams.get('sourceKind') ?? undefined;
+      const sessionKey = searchParams.get('sessionKey') ?? undefined;
+      const rawKind = searchParams.get('sourceKind') ?? undefined;
       if (rawKind !== undefined && !(WATCH_SOURCE_KINDS as readonly string[]).includes(rawKind)) {
         throw new HttpError(400, 'invalid_request', `sourceKind must be one of ${WATCH_SOURCE_KINDS.join(', ')}`);
       }
-      const includeExpired = url.searchParams.get('includeExpired') === 'true';
+      const includeExpired = searchParams.get('includeExpired') === 'true';
       const watches = h.local.listWatches({
         ...(sessionKey !== undefined ? { sessionKey } : {}),
         ...(rawKind !== undefined ? { sourceKind: rawKind as WatchSourceKind } : {}),
@@ -491,13 +535,21 @@ export class ConsoleServer {
     throw new HttpError(404, 'not_found', `no ${m} ${p}`);
   }
 
-  private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, subPath?: string, rate?: MuxRateCtx): void {
+    socket.on('error', () => undefined);
+    const release = () => rate?.releaseUpgrade?.();
     const refuse = (status: number, code: string, message: string) => {
+      release();
+      if (status === 401 || status === 403) rate?.noteFailure();
       const body = JSON.stringify({ error: { code, message } });
-      socket.end(`HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? 'Error'}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+      if (!socket.destroyed) {
+        socket.end(`HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? 'Error'}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+      }
     };
-    const url = new URL(req.url ?? '/', 'http://console');
-    if (url.pathname !== ADMIN_WS_PATH) return refuse(404, 'not_found', `no WebSocket at ${url.pathname}`);
+    if (this.closing) return refuse(503, 'unavailable', 'console closing');
+    if (rate?.limited()) return refuse(429, 'too_many', 'too many requests');
+    const pathname = subPath !== undefined ? subPath : new URL(req.url ?? '/', 'http://console').pathname;
+    if (pathname !== ADMIN_WS_PATH) return refuse(404, 'not_found', `no WebSocket at ${pathname}`);
     if (!this.hostOk(req)) return refuse(403, 'forbidden', 'unexpected Host header');
     if (this.originKind(req) === 'forbidden') return refuse(403, 'forbidden', `origin ${req.headers.origin} is not allowed (console.origins)`);
     const protocols = (req.headers['sec-websocket-protocol'] ?? '')
@@ -509,7 +561,14 @@ export class ConsoleServer {
     const r = this.auth.check(this.credentials(req, bearer), req.headers.host);
     if (!r.ok) return refuse(401, 'unauthorized', r.why);
     const backend = r.role === 'backend' ? { id: r.backend, access: r.access } : undefined;
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.onSocket(ws, backend));
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      release();
+      if (this.closing) {
+        ws.close(this.handoverClosing ? 1012 : 1001, this.handoverClosing ? 'host handover' : 'closing');
+        return;
+      }
+      this.onSocket(ws, backend);
+    });
   }
 
   /**
@@ -663,6 +722,7 @@ async function readJson<S extends TSchema>(req: IncomingMessage, schema: S): Pro
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   const text = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   res.end(text);
@@ -683,10 +743,10 @@ function page(res: ServerResponse): void {
   const t = new URLSearchParams(location.hash.slice(1)).get('login');
   if (t) {
     history.replaceState(null, '', location.pathname);
-    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ loginToken: t }) });
+    const r = await fetch('api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ loginToken: t }) });
     m.textContent = r.ok ? 'Logged in.' : 'Login failed: ' + (await r.json()).error.message;
   }
-  const r = await fetch('/api/status');
+  const r = await fetch('api/status');
   s.textContent = r.ok ? JSON.stringify(await r.json(), null, 2) : 'Not logged in: open a login link (aio console-link).';
 })();
 </script></body></html>`;

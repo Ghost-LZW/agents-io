@@ -318,7 +318,7 @@ import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, schedu
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
-import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
+import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type ConsoleConfig, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
@@ -542,6 +542,8 @@ export interface GatewayOptions {
   minReaderVersion?: number;
   /** Shared host HTTP/WS mux seam (`KernelContext.http`, present on shared-host tenants; undefined standalone, TN-5). */
   http?: KernelHttp;
+  /** Host-provided `tenants.console` config for mounted tenant consoles (TN-3). */
+  tenantConsole?: ConsoleConfig;
 }
 
 /** Options for {@link Gateway.stop}. */
@@ -2766,9 +2768,13 @@ export class Gateway {
    */
   private async startConsole(factory: ConsoleFactory): Promise<void> {
     const c = this.o.config;
+    const tc = this.o.tenantConsole;
+    // Non-local tenants on a shared host never bind a standalone console listener (TN-3).
+    if (this.o.http?.nonLocal && !tc) return;
+    const consoleConfig: ConsoleConfig = tc ? { ...tc, liveChannels: c.console.liveChannels } : c.console;
     const routes = this.mountAdmin();
     const server = factory.server({
-      config: c.console,
+      config: consoleConfig,
       host: {
         local: this,
         token: this.token,
@@ -2791,9 +2797,10 @@ export class Gateway {
         consoleOrigin: (key) => this.consoleOrigin(key),
         ...(this.configStore ? { configStore: this.configStore } : {}),
         routes,
-        ...(this.configStore && c.console.liveChannels ? { applyChannels: () => this.applyChannels() } : {}),
+        ...(this.configStore && consoleConfig.liveChannels ? { applyChannels: () => this.applyChannels() } : {}),
       },
       log: (level, msg) => this.log(level, msg),
+      ...(this.o.http && (tc || this.o.http.nonLocal) ? { http: this.o.http } : {}),
     });
     // A file left by a daemon that died must not point `aio console-link` at whoever holds that port now.
     const urlFile = consoleUrlPath(c.socketPath);
@@ -2801,7 +2808,7 @@ export class Gateway {
     try {
       await server.listen();
     } catch (e) {
-      this.log('error', `console API not started: cannot listen on ${c.console.host}:${c.console.port}: ${(e as Error).message}`);
+      this.log('error', `console API not started: cannot listen on ${consoleConfig.host}:${consoleConfig.port}: ${(e as Error).message}`);
       this.closeAdmin();
       return;
     }
@@ -2849,7 +2856,7 @@ export class Gateway {
       for (const c of contributions) claims.claim(c, c.admin);
       for (const f of features) {
         claims.claim({ owner: 'feature module', name: f.id }, f.admin);
-        const ctx: AdminContext = { console: {}, dir, log: (level, msg, data) => this.log(level, msg, data), env: this.o.consoleEnv ?? process.env, kernel: f.kernel };
+        const ctx: AdminContext = { console: {}, dir, log: (level, msg, data) => this.log(level, msg, data), env: this.adminEnv(), kernel: f.kernel };
         for (const route of f.admin.routes ?? []) routes.push({ route, ctx });
       }
     }
