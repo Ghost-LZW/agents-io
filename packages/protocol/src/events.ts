@@ -616,6 +616,8 @@ export const Body = Type.Union([
     expiresAt: Type.Optional(Type.Number()),
     /** Optional asker-requested delay (ms, >= 1000) before assuming declared defaults on eligible `question` requests (clamped by policy). */
     defaultAfterMs: Type.Optional(Type.Integer({ minimum: 1000 })),
+    /** When true, explicit human approval is required even under permissive profiles (`#CP-1`). */
+    requireHuman: Type.Optional(Type.Boolean()),
     /** Filled by the session layer from Policy.resolve; harness adapters leave it out. */
     resolver: Type.Optional(Resolver),
   }),

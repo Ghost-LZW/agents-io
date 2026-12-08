@@ -2973,6 +2973,9 @@
               "minimum": 1000,
               "type": "integer"
             },
+            "requireHuman": {
+              "type": "boolean"
+            },
             "resolver": {
               "anyOf": [
                 {
