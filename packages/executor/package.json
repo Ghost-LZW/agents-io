@@ -7,6 +7,7 @@
   "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }, "./package.json": "./package.json" },
   "files": ["dist"],
   "dependencies": {
+    "@agents-io/harness-acp": "workspace:*",
     "@agents-io/harness-claude-code": "workspace:*",
     "@agents-io/harness-codex": "workspace:*",
     "@agents-io/harness-jsonl-bridge": "workspace:*",

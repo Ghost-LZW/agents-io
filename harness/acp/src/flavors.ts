@@ -134,8 +134,20 @@ export const claudeFlavor: AcpFlavor = {
   compaction: (call) => (call.meta?.claudeCode as { toolName?: unknown } | undefined)?.toolName === 'compact',
 };
 
+/**
+ * Antigravity CLI through its ACP server (`agy acp`): Plan mode is `plan`, its asking mode is
+ * `default` (among `default`, `accept-edits`, `auto`, `plan`).
+ */
+export const agyFlavor: AcpFlavor = {
+  name: 'agy',
+  matches: (info) => /antigravity/i.test(info?.name ?? ''),
+  displayName: 'Antigravity (ACP)',
+  planMode: 'plan',
+  restrictedMode: (modes) => modes.find((m) => m.id === 'default')?.id,
+};
+
 /** The flavors this package knows, by name (an instance's `flavor`). */
-export const ACP_FLAVORS: Readonly<Record<string, AcpFlavor>> = { generic: genericFlavor, claude: claudeFlavor };
+export const ACP_FLAVORS: Readonly<Record<string, AcpFlavor>> = { generic: genericFlavor, claude: claudeFlavor, agy: agyFlavor };
 
 /** `f`'s hooks over `generic`'s. */
 export function withDefaults(f: AcpFlavor): Required<Omit<AcpFlavor, 'matches' | 'displayName'>> & Pick<AcpFlavor, 'matches' | 'displayName'> {

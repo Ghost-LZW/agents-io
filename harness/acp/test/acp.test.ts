@@ -1,10 +1,11 @@
-import { existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { HarnessEvent } from '@agents-io/protocol';
+import { classifyRequestRisk, type HarnessEvent } from '@agents-io/protocol';
 import { checkEventStream, runHarnessConformance } from '@agents-io/testkit';
-import { AcpHarness, MCP_STDIO_BRIDGE } from '../src/index.js';
+import { AcpHarness, AcpSession, agyFlavor, flavorFor, genericFlavor, MCP_STDIO_BRIDGE_SOURCE, withDefaults, type AcpLink } from '../src/index.js';
 import { completed, disposeAll, events, fake, input, loader, FAKE_AGENT, openArgs, run } from './acp-helpers.js';
 
 /*
@@ -33,7 +34,7 @@ describe('the ACP harness: contract', () => {
     expect(report.passed).toContain('interrupt.ends_turn');
   });
 
-  it('probes the agent with initialize: protocol 1, no fs or terminal client capabilities, form elicitation; caps from its answer #HC-1', async () => {
+  it('probes the agent with initialize: protocol 1, no fs or terminal client capabilities, form and URL elicitation; caps from its answer #HC-1', async () => {
     // What goes over the wire, as written (the fake's SDK fills in the defaults it parses).
     const sent: unknown[] = [];
     const { h } = fake({}, { record: (d, f) => d === 'outbound' && sent.push(f) });
@@ -44,7 +45,7 @@ describe('the ACP harness: contract', () => {
       jsonrpc: '2.0',
       id: 0,
       method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } }, clientInfo: { name: 'agents-io', title: 'agents-io', version: '0.1.0' } },
+      params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {}, url: {} } }, clientInfo: { name: 'agents-io', title: 'agents-io', version: '0.1.0' } },
     });
     // Without elicitation, no questions.
     const quietly: unknown[] = [];
@@ -707,8 +708,7 @@ describe('the ACP harness: the host MCP endpoint', () => {
         const servers = f.calls().find((c) => c.call === 'session/new')!.params.mcpServers;
         if (way === 'http') expect(servers).toEqual([{ type: 'http', name: 'agents-io', url: ep.url, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] }]);
         else {
-          expect(servers).toEqual([{ name: 'agents-io', command: process.execPath, args: [MCP_STDIO_BRIDGE], env: [{ name: 'AIO_MCP_URL', value: ep.url }, { name: 'AIO_MCP_TOKEN', value: token }] }]);
-          expect(existsSync(MCP_STDIO_BRIDGE)).toBe(true);
+          expect(servers).toEqual([{ name: 'agents-io', command: process.execPath, args: ['--input-type=module', '-e', MCP_STDIO_BRIDGE_SOURCE], env: [{ name: 'AIO_MCP_URL', value: ep.url }, { name: 'AIO_MCP_TOKEN', value: token }] }]);
         }
         // The token never reaches an event.
         await s.close('done');
@@ -721,12 +721,253 @@ describe('the ACP harness: the host MCP endpoint', () => {
     }
   });
 
-  it('without http MCP support the default is the stdio bridge; mcp: http then fails the open, saying why #FC-2', async () => {
+  it('without http MCP support the default is the stdio bridge; mcp: http then fails the open, saying why; compiled binary uses node #FC-2', async () => {
     const f = fake({ FAKE_ACP_CAPS: JSON.stringify({ mcpCapabilities: {} }) });
     const s = await f.h.open(openArgs({ mcp: { url: 'http://127.0.0.1:1/mcp', token: 't' } }));
-    expect(f.calls().find((c) => c.call === 'session/new')!.params.mcpServers[0]).toMatchObject({ command: process.execPath, args: [MCP_STDIO_BRIDGE] });
+    expect(f.calls().find((c) => c.call === 'session/new')!.params.mcpServers[0]).toMatchObject({ command: process.execPath, args: ['--input-type=module', '-e', MCP_STDIO_BRIDGE_SOURCE] });
     await s.close('done');
+
+    const prevArgv1 = process.argv[1];
+    process.argv[1] = '/$bunfs/root/aio-exec';
+    try {
+      const bin = fake({ FAKE_ACP_CAPS: JSON.stringify({ mcpCapabilities: {} }) });
+      const sb = await bin.h.open(openArgs({ mcp: { url: 'http://127.0.0.1:1/mcp', token: 't' } }));
+      expect(bin.calls().find((c) => c.call === 'session/new')!.params.mcpServers[0]).toMatchObject({ command: 'node', args: ['--input-type=module', '-e', MCP_STDIO_BRIDGE_SOURCE] });
+      await sb.close('done');
+    } finally {
+      process.argv[1] = prevArgv1;
+    }
+
     const g = fake({ FAKE_ACP_CAPS: JSON.stringify({ mcpCapabilities: {} }) }, { mcp: 'http' });
     await expect(g.h.open(openArgs({ mcp: { url: 'http://127.0.0.1:1/mcp', token: 't' } }))).rejects.toThrow(/does not take http MCP servers.*stdio-bridge/);
+  });
+});
+
+describe('the ACP harness: agy flavor and URL elicitation', () => {
+  const inlineAgyAgent = `
+import { createInterface } from 'node:readline';
+const modes = {
+  currentModeId: 'default',
+  availableModes: [
+    { id: 'default', name: 'Default' },
+    { id: 'accept-edits', name: 'Accept Edits' },
+    { id: 'auto', name: 'Auto' },
+    { id: 'plan', name: 'Plan' },
+  ],
+};
+const write = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+let pendingPrompt = null;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 99 && pendingPrompt) {
+    const p = pendingPrompt;
+    pendingPrompt = null;
+    write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'url:' + msg.result?.action } } } });
+    write({ jsonrpc: '2.0', id: p.id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    write({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+        authMethods: [],
+      },
+    });
+  } else if (msg.method === 'session/new') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-s1', modes } });
+  } else if (msg.method === 'session/load') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { modes } });
+  } else if (msg.method === 'session/prompt') {
+    const txt = (msg.params.prompt || []).map((b) => b.text || '').join(' ');
+    if (txt.includes('url-elicit')) {
+      pendingPrompt = { id: msg.id, sessionId: msg.params.sessionId };
+      write({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'elicitation/create',
+        params: {
+          sessionId: msg.params.sessionId,
+          mode: 'url',
+          elicitationId: 'el-1',
+          message: 'Authorize account access',
+          url: 'https://auth.example.test/oauth?step=1',
+        },
+      });
+    } else {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  }
+});
+`;
+
+  it('agyFlavor auto-matches Antigravity ACP Server and passes instructions via _meta.antigravity.systemPrompt.append on session/new and session/load #HC-1', async () => {
+    expect(flavorFor({ name: 'Antigravity ACP Server' })).toBe(agyFlavor);
+    expect(agyFlavor.name).toBe('agy');
+    expect(agyFlavor.displayName).toBe('Antigravity (ACP)');
+    expect(agyFlavor.planMode).toBe('plan');
+    expect(agyFlavor.restrictedMode?.([{ id: 'auto' }, { id: 'default' }, { id: 'plan' }])).toBe('default');
+
+    const sent: Record<string, unknown>[] = [];
+    const h = new AcpHarness({
+      command: process.execPath,
+      args: ['--input-type=module', '-e', inlineAgyAgent],
+      record: (d, f) => {
+        if (d === 'outbound') sent.push(f as Record<string, unknown>);
+      },
+    });
+    try {
+      const probed = await h.probe();
+      expect(probed.version).toBe('Antigravity ACP Server 1.5.26');
+      expect(h.displayName).toBe('Antigravity (ACP)');
+
+      const s1 = await h.open(openArgs({ instructions: 'Be concise.' }));
+      expect(h.modes).toEqual(['plan']);
+      const newReq = sent.find((f) => f.method === 'session/new') as { params: Record<string, unknown> };
+      expect(newReq.params).toEqual({
+        cwd: openArgs().cwd,
+        mcpServers: [],
+        _meta: { antigravity: { systemPrompt: { append: 'Be concise.' } } },
+      });
+      expect(newReq.params.systemPrompt).toBeUndefined();
+      await s1.close('done');
+
+      const s2 = await h.open(openArgs({ resume: 'agy-s1', instructions: 'Be concise.' }));
+      const loadReq = sent.find((f) => f.method === 'session/load') as { params: Record<string, unknown> };
+      expect(loadReq.params).toEqual({
+        sessionId: 'agy-s1',
+        cwd: openArgs().cwd,
+        mcpServers: [],
+        _meta: { antigravity: { systemPrompt: { append: 'Be concise.' } } },
+      });
+      await s2.close('done');
+    } finally {
+      await h.dispose();
+    }
+
+    // Fail-closed when neither sessionCapabilities.systemPrompt nor _meta.antigravity.systemPrompt.append is advertised.
+    const noPrompt = fake({ FAKE_ACP_CAPS: JSON.stringify({ sessionCapabilities: {} }) });
+    await expect(noPrompt.h.open(openArgs({ instructions: 'Be concise.' }))).rejects.toThrow(/does not take instructions/);
+  });
+
+  it('elicitation/create with mode: url opens a high-risk elicitation request; allow_once accepts and deny declines #RQ-6 #RQ-1', async () => {
+    const h = new AcpHarness({ command: process.execPath, args: ['--input-type=module', '-e', inlineAgyAgent] });
+    try {
+      const s = await h.open(openArgs());
+      const ev = events(s);
+
+      await s.startTurn('t1', [input('in-1', 'url-elicit')], run);
+      const opened = (await ev.until((e) => e.body.t === 'request.opened')).body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+      expect(opened).toMatchObject({
+        kind: 'elicitation',
+        risk: { network: true },
+        defaultDeny: true,
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+      });
+      expect(opened.title).toContain('Authorize account access');
+      expect(opened.title).toContain('auth.example.test');
+      expect(opened.inputPreview).toContain('Authorize account access');
+      expect(opened.inputPreview).toContain('https://auth.example.test/oauth?step=1');
+      expect(classifyRequestRisk(opened)).toBe('high');
+
+      await s.respond(opened.requestId, { kind: 'allow_once' });
+      await ev.until(completed('t1'));
+      expect(ev.of('request.resolved')).toEqual([
+        { t: 'request.resolved', requestId: opened.requestId, decision: { kind: 'allow_once' }, by: { kind: 'host' } },
+      ]);
+      expect(ev.of('text.snapshot').filter((x) => x.final).at(-1)?.text).toBe('url:accept');
+
+      await s.startTurn('t2', [input('in-2', 'url-elicit')], run);
+      const opened2 = (await ev.until((e) => e.body.t === 'request.opened' && e.turnId === 't2')).body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+      await s.respond(opened2.requestId, { kind: 'deny' });
+      await ev.until(completed('t2'));
+      expect(ev.of('text.snapshot').filter((x) => x.final).at(-1)?.text).toBe('url:decline');
+
+      await s.close('done');
+      await ev.done;
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('elicitation/create with mode: url rejects malformed, credential-bearing, control-char, oversized, or non-http(s) URLs, handles pre-aborted signals, preserves host/URL on long messages, and rejects invalid respond decisions #RQ-6', async () => {
+    let sessionRef!: AcpSession;
+    const longMsg = `${'Please confirm '.repeat(80)}authorize`;
+    const link: AcpLink = {
+      request: async () => ({}) as never,
+      prompt: async () => {
+        // Malformed / non-http(s) / credential-bearing / control-char / oversized URLs decline immediately without opening a request.
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: '' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'not a url' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'javascript:alert(1)' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'file:///etc/passwd' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'https://user:secret@auth.example.test/oauth' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'https://trusted.example.test@evil.example.test/phish' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: 'https://example.test/a\r\nb' }, new AbortController().signal)).toEqual({ action: 'decline' });
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'bad', url: `https://example.test/${'a'.repeat(4100)}` }, new AbortController().signal)).toEqual({ action: 'decline' });
+
+        // Pre-aborted signal returns cancel immediately without opening a request.
+        const aborted = new AbortController();
+        aborted.abort();
+        expect(await sessionRef.elicitation({ mode: 'url', message: 'aborted', url: 'https://example.test/aborted' }, aborted.signal)).toEqual({ action: 'cancel' });
+
+        // Long message preserves host suffix in title and full URL in inputPreview.
+        const longOutcome = await sessionRef.elicitation(
+          { mode: 'url', message: longMsg, url: 'https://auth.example.test/step?x=1' },
+          new AbortController().signal,
+        );
+        expect(longOutcome).toEqual({ action: 'accept' });
+
+        // Valid URL, answered with an invalid decision -> rejects and declines.
+        const outcome = await sessionRef.elicitation(
+          { mode: 'url', message: 'Open\nline2', url: 'https://example.test/login' },
+          new AbortController().signal,
+        );
+        return { stopReason: 'end_turn', usage: outcome } as never;
+      },
+      notify: async () => undefined,
+      gone: false,
+      flavor: withDefaults(genericFlavor),
+      support: {},
+      closes: false,
+      loads: false,
+      cancelTimeoutMs: 1_000,
+      profiles: {},
+      planMode: undefined,
+      learned: () => undefined,
+      forget: () => undefined,
+      log: () => undefined,
+    };
+    const s = new AcpSession(link, 'sess-url');
+    sessionRef = s;
+    const ev = events(s);
+    await s.startTurn('t1', [input('in-1', 'check')], run);
+    const first = (await ev.until((e) => e.body.t === 'request.opened')).body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(first.title.length).toBeLessThanOrEqual(200);
+    expect(first.title).toContain('(auth.example.test)');
+    expect(first.inputPreview).toContain('https://auth.example.test/step?x=1');
+    expect(first.inputPreview).not.toContain('secret@');
+    await s.respond(first.requestId, { kind: 'allow_once' });
+
+    const opened = (await ev.until((e) => e.body.t === 'request.opened' && e.body.requestId !== first.requestId)).body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(opened.title).toBe('Open line2 (example.test)');
+    await expect(s.respond(opened.requestId, { kind: 'allow_session' })).rejects.toThrow(/not valid for a URL elicitation/);
+    await ev.until(completed('t1'));
+    expect(ev.of('turn.completed')[0]?.usage).toEqual({ action: 'decline' });
+    await s.close('done');
+    await ev.done;
+  });
+
+  it('MCP_STDIO_BRIDGE_SOURCE stays in sync with bin/mcp-stdio-bridge.mjs #SE-1', () => {
+    const binPath = fileURLToPath(new URL('../bin/mcp-stdio-bridge.mjs', import.meta.url));
+    const disk = readFileSync(binPath, 'utf8').replace(/^#!.*\n/, '');
+    const normalize = (s: string) => s.replace(/^\s*\/\/.*$/gm, '').replace(/\s+/g, ' ').trim();
+    expect(normalize(MCP_STDIO_BRIDGE_SOURCE)).toBe(normalize(disk));
   });
 });

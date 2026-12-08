@@ -376,6 +376,9 @@ importers:
 
   packages/executor:
     dependencies:
+      '@agents-io/harness-acp':
+        specifier: workspace:*
+        version: link:../../harness/acp
       '@agents-io/harness-claude-code':
         specifier: workspace:*
         version: link:../../harness/claude-code

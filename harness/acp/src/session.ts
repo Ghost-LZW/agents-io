@@ -102,11 +102,15 @@ interface OpenRequest {
   requestId: string;
   turnId: string;
   kind: 'permission' | 'elicitation';
+  elicitationMode?: 'form' | 'url';
   options?: PermissionOption[];
   properties?: Record<string, Record<string, unknown>>;
   /** Answers the agent's JSON-RPC request. */
   answer(v: { outcome: RequestPermissionOutcome } | CreateElicitationResponse): void;
 }
+
+const clipText = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+const cleanText = (s: unknown) => (typeof s === 'string' ? s.replace(/[\x00-\x1f\x7f]+/g, ' ').trim() : '');
 
 interface ItemState {
   view: AcpToolCallView;
@@ -529,6 +533,18 @@ export class AcpSession implements HarnessSession {
       }
       r.answer({ outcome });
       resolved(decision);
+    } else if (r.elicitationMode === 'url') {
+      if (decision.kind === 'allow_once') {
+        r.answer({ action: 'accept' });
+        resolved(decision);
+      } else if (decision.kind === 'deny') {
+        r.answer({ action: 'decline' });
+        resolved(decision);
+      } else {
+        r.answer({ action: 'decline' });
+        resolved({ kind: 'deny', message: `a ${decision.kind} decision is not valid for a URL elicitation` });
+        throw new Error(`request ${requestId}: a ${decision.kind} decision is not valid for a URL elicitation; answered as a decline`);
+      }
     } else {
       let answer: CreateElicitationResponse;
       if (decision.kind === 'answer') answer = { action: 'accept', content: elicitationContent(r.properties ?? {}, decision.answers) };
@@ -788,7 +804,7 @@ export class AcpSession implements HarnessSession {
   /** `session/request_permission`: a request of the running turn; outside one it is answered cancelled. */
   permission(p: { toolCall: ToolUpdate; options: PermissionOption[] }, signal: AbortSignal): Promise<{ outcome: RequestPermissionOutcome }> {
     const t = this.turn;
-    if (!t || t.done || this.closed) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+    if (!t || t.done || this.closed || signal.aborted) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     this.consume(t);
     // The tool call it is about, if the agent did not announce it before asking.
     if (p.toolCall?.toolCallId && !t.items.has(p.toolCall.toolCallId)) this.toolCall(t, { ...p.toolCall, status: p.toolCall.status ?? 'pending' });
@@ -819,19 +835,81 @@ export class AcpSession implements HarnessSession {
     });
   }
 
-  /** `elicitation/create` in form mode: a question of the running turn; anything else is declined. */
-  elicitation(p: { mode?: string; message?: string; requestedSchema?: AcpElicitationForm['requestedSchema'] }, signal: AbortSignal): Promise<CreateElicitationResponse> {
+  /** `elicitation/create` in form or url mode: a question or URL confirmation of the running turn; anything else is declined. */
+  elicitation(
+    p: { mode?: string; message?: string; url?: string; elicitationId?: string; requestedSchema?: AcpElicitationForm['requestedSchema'] },
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse> {
     const t = this.turn;
-    if (!t || t.done || this.closed) return Promise.resolve({ action: 'cancel' });
+    if (!t || t.done || this.closed || signal.aborted) return Promise.resolve({ action: 'cancel' });
+    if (p.mode === 'url') {
+      if (typeof p.url !== 'string' || !p.url.trim()) {
+        this.notice('other', 'declined a URL elicitation with no URL');
+        return Promise.resolve({ action: 'decline' });
+      }
+      // eslint-disable-next-line no-control-regex
+      if (p.url.length > 4096 || /[\x00-\x1f\x7f]/.test(p.url)) {
+        this.notice('other', 'declined a URL elicitation with an invalid or oversized URL');
+        return Promise.resolve({ action: 'decline' });
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(p.url);
+      } catch {
+        this.notice('other', 'declined a URL elicitation with a malformed URL');
+        return Promise.resolve({ action: 'decline' });
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        this.notice('other', `declined a URL elicitation with unsupported scheme ${JSON.stringify(parsed.protocol)}`);
+        return Promise.resolve({ action: 'decline' });
+      }
+      if (parsed.username || parsed.password) {
+        this.notice('other', 'declined a URL elicitation containing credentials');
+        return Promise.resolve({ action: 'decline' });
+      }
+      this.consume(t);
+      const message = cleanText(p.message);
+      const host = parsed.host || parsed.hostname;
+      const suffix = host ? ` (${host})` : '';
+      const head = message ? clipText(message, Math.max(1, 200 - suffix.length)) : 'Open URL';
+      const title = `${head}${suffix}`;
+      const safeUrl = clipText(parsed.href, 700);
+      const inputPreview = message ? `${safeUrl}\n${clipText(message, 290)}` : safeUrl;
+      const requestId = `acp-elicitation-${++this.nextRequest}`;
+      return new Promise((resolve) => {
+        this.requests.set(requestId, {
+          requestId,
+          turnId: t.turnId,
+          kind: 'elicitation',
+          elicitationMode: 'url',
+          answer: (v) => resolve(v as CreateElicitationResponse),
+        });
+        this.emit(
+          {
+            t: 'request.opened',
+            requestId,
+            kind: 'elicitation',
+            title,
+            inputPreview,
+            risk: { network: true },
+            allowedDecisions: ['allow_once', 'deny'],
+            allowAlways: false,
+            defaultDeny: true,
+          },
+          { turnId: t.turnId },
+        );
+        signal.addEventListener('abort', () => this.dropRequest(requestId), { once: true });
+      });
+    }
     if (p.mode !== 'form' || !p.requestedSchema) {
-      this.notice('other', `declined an elicitation of mode ${JSON.stringify(p.mode)}: only forms are supported`);
+      this.notice('other', `declined an elicitation of mode ${JSON.stringify(p.mode)}: only form and url modes are supported`);
       return Promise.resolve({ action: 'decline' });
     }
     this.consume(t);
     const form: AcpElicitationForm = { message: p.message ?? '', requestedSchema: p.requestedSchema };
     const requestId = `acp-question-${++this.nextRequest}`;
     return new Promise((resolve) => {
-      this.requests.set(requestId, { requestId, turnId: t.turnId, kind: 'elicitation', properties: form.requestedSchema.properties ?? {}, answer: (v) => resolve(v as CreateElicitationResponse) });
+      this.requests.set(requestId, { requestId, turnId: t.turnId, kind: 'elicitation', elicitationMode: 'form', properties: form.requestedSchema.properties ?? {}, answer: (v) => resolve(v as CreateElicitationResponse) });
       // The agent asks its user: a `question` (as Codex's `requestUserInput`), which the host asks
       // the turn's person and never approves for them; `elicitation` is an MCP server's ask.
       const questions = this.link.flavor.elicitationQuestions(form).map((q) => {

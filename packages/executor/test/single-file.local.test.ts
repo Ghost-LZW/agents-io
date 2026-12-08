@@ -13,7 +13,7 @@ import { loader, root } from './helpers.js';
  */
 
 /** The sources bundled into the binary: the executor and every workspace package it reaches. */
-const GRAPH = ['packages/executor/src', 'packages/keeper/src', 'packages/protocol/src', 'harness/claude-code/src', 'harness/codex/src', 'harness/jsonl-bridge/src'];
+const GRAPH = ['packages/executor/src', 'packages/keeper/src', 'packages/protocol/src', 'harness/acp/src', 'harness/claude-code/src', 'harness/codex/src', 'harness/jsonl-bridge/src'];
 
 function* sources(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {

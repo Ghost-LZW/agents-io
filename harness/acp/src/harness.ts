@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessOpenArgs, HarnessSession, SessionEnvSupport } from '@agents-io/protocol';
 import {
   client,
@@ -24,7 +23,7 @@ import { AcpSession, type AcpLink, type AcpPrompt } from './session.js';
  * the instance over JSON-RPC on stdio (the official SDK, `@agentclientprotocol/sdk`, v1); a launched
  * session's env or a task run gets a process of its own (`ownProcess`). What it can do comes from
  * the agent's `initialize` answer and each session's `session/new` / `session/load` answer. The
- * client capabilities offered are form elicitation only: no `fs`, no `terminal`, so the agent reads,
+ * client capabilities offered are form and URL elicitation: no `fs`, no `terminal`, so the agent reads,
  * writes and runs things itself, under its own permissions, and asks for permission
  * (`session/request_permission`) as it decides. A process that exits ends its sessions; the next
  * `probe` or `open` starts another, and a session resumes there with `session/load`. A session
@@ -70,7 +69,7 @@ export interface AcpHarnessOptions {
   planMode?: string;
   /** The command that compacts a session's context (default: `/compact` once the agent advertises `compact`). */
   compact?: string;
-  /** Offer form elicitation, so the agent can ask questions (`caps.questions`). Default true. */
+  /** Offer form and URL elicitation, so the agent can ask questions or open URL confirmations (`caps.questions`). Default true. */
   elicitation?: boolean;
   /** Authenticate with this method (`authenticate`, one of the agent's `authMethods`) after `initialize`. */
   authMethod?: string;
@@ -93,8 +92,84 @@ export interface AcpHarnessOptions {
   record?: AcpTranscriptTap;
 }
 
-/** The stdio MCP server that forwards to the host's MCP endpoint (`mcp: "stdio-bridge"`): a plain script, run with node. */
-export const MCP_STDIO_BRIDGE = fileURLToPath(new URL('../bin/mcp-stdio-bridge.mjs', import.meta.url));
+/**
+ * Source of the stdio MCP server that forwards JSON-RPC messages to the host's HTTP MCP endpoint
+ * (`mcp: "stdio-bridge"`): embedded here so single-file binaries have no source-relative file dependency.
+ */
+export const MCP_STDIO_BRIDGE_SOURCE = `import { createInterface } from 'node:readline';
+
+const url = process.env.AIO_MCP_URL;
+const token = process.env.AIO_MCP_TOKEN;
+if (!url || !token) {
+  process.stderr.write('[agents-io mcp bridge] AIO_MCP_URL / AIO_MCP_TOKEN missing\\n');
+  process.exit(2);
+}
+
+let session;
+let pending = 0;
+let ended = false;
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+const done = () => {
+  if (ended && pending === 0) process.exit(0);
+};
+
+async function forward(line) {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const id = msg && typeof msg === 'object' && 'id' in msg && 'method' in msg ? msg.id : undefined;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: \`Bearer \${token}\`,
+        ...(session ? { 'mcp-session-id': session } : {}),
+      },
+      body: line,
+    });
+    session = res.headers.get('mcp-session-id') ?? session;
+    const type = res.headers.get('content-type') ?? '';
+    const body = await res.text();
+    if (!res.ok) {
+      if (id !== undefined) out({ jsonrpc: '2.0', id, error: { code: -32603, message: \`the host MCP endpoint answered \${res.status}\` } });
+      return;
+    }
+    if (type.includes('text/event-stream')) {
+      for (const event of body.split(/\\r?\\n\\r?\\n/)) {
+        const data = event
+          .split(/\\r?\\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trimStart())
+          .join('\\n');
+        if (data) out(JSON.parse(data));
+      }
+    } else if (body.trim()) {
+      const v = JSON.parse(body);
+      for (const m of Array.isArray(v) ? v : [v]) out(m);
+    }
+  } catch (e) {
+    if (id !== undefined) out({ jsonrpc: '2.0', id, error: { code: -32603, message: \`the host MCP endpoint is unreachable: \${e instanceof Error ? e.message : String(e)}\` } });
+  }
+}
+
+const lines = createInterface({ input: process.stdin });
+lines.on('line', (line) => {
+  if (!line.trim()) return;
+  pending++;
+  void forward(line).finally(() => {
+    pending--;
+    done();
+  });
+});
+lines.on('close', () => {
+  ended = true;
+  done();
+});`;
 
 const CLIENT_INFO = { name: 'agents-io', title: 'agents-io', version: '0.1.0' };
 
@@ -265,7 +340,7 @@ export class AcpHarness implements HarnessAdapter {
     try {
       const elicitation = this.o.elicitation !== false;
       const init = await within(
-        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: elicitation ? { elicitation: { form: {} } } : {}, clientInfo: CLIENT_INFO }),
+        conn.agent.request<InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: elicitation ? { elicitation: { form: {}, url: {} } } : {}, clientInfo: CLIENT_INFO }),
         this.requestTimeoutMs,
         'initialize',
       );
@@ -320,11 +395,24 @@ export class AcpHarness implements HarnessAdapter {
     const caps = p.init.agentCapabilities ?? {};
     const mcpServers = this.mcpServers(args, caps.mcpCapabilities ?? {});
     let systemPrompt: { mode: 'append'; content: { type: 'text'; text: string }[] } | undefined;
+    let systemPromptMeta: { antigravity: { systemPrompt: { append: string } } } | undefined;
     if (args.instructions) {
-      if (!caps.sessionCapabilities?.systemPrompt) throw new Error("the ACP agent does not take instructions (it advertises no sessionCapabilities.systemPrompt); remove the agent's instructions or use another harness");
-      systemPrompt = { mode: 'append', content: [{ type: 'text', text: args.instructions }] };
+      const agyAppend =
+        (caps as { _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } } })._meta?.antigravity?.systemPrompt?.append === true;
+      if (caps.sessionCapabilities?.systemPrompt) {
+        systemPrompt = { mode: 'append', content: [{ type: 'text', text: args.instructions }] };
+      } else if (agyAppend) {
+        systemPromptMeta = { antigravity: { systemPrompt: { append: args.instructions } } };
+      } else {
+        throw new Error("the ACP agent does not take instructions (it advertises no sessionCapabilities.systemPrompt); remove the agent's instructions or use another harness");
+      }
     }
-    const common = { cwd: args.cwd, mcpServers, ...(systemPrompt ? { systemPrompt } : {}) };
+    const common = {
+      cwd: args.cwd,
+      mcpServers,
+      ...(systemPrompt ? { systemPrompt } : {}),
+      ...(systemPromptMeta ? { _meta: systemPromptMeta } : {}),
+    };
     const link = this.link(p, common);
 
     if (args.resume) {
@@ -420,8 +508,16 @@ export class AcpHarness implements HarnessAdapter {
       if (!mcpCaps.http) throw new Error('the ACP agent does not take http MCP servers (no mcpCapabilities.http); set mcp: "stdio-bridge"');
       return [{ type: 'http', name, url: m.url, headers: [{ name: 'Authorization', value: `Bearer ${m.token}` }] }];
     }
+    const useNode = typeof (process.versions as Record<string, string | undefined>).bun === 'string' || process.argv[1]?.startsWith('/$bunfs/') === true;
     // The token goes in the bridge's environment, never on a command line.
-    return [{ name, command: process.execPath, args: [MCP_STDIO_BRIDGE], env: [{ name: 'AIO_MCP_URL', value: m.url }, { name: 'AIO_MCP_TOKEN', value: m.token }] }];
+    return [
+      {
+        name,
+        command: useNode ? 'node' : process.execPath,
+        args: ['--input-type=module', '-e', MCP_STDIO_BRIDGE_SOURCE],
+        env: [{ name: 'AIO_MCP_URL', value: m.url }, { name: 'AIO_MCP_TOKEN', value: m.token }],
+      },
+    ];
   }
 
   private link(p: Proc, common: Record<string, unknown>): AcpLink {
