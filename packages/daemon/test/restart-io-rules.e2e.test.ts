@@ -292,7 +292,7 @@ function clearFakePendingRequestsForTurn(fake: FakeAppServer, turnId: string): v
 }
 
 describe('IO Rules Part B: real SIGKILL crash recovery and two-slot handover continuity', () => {
-  it('Scenario B1: SIGKILL after Step 1 (0.3s) preserves executed_steps_json so Step 1 is NOT re-sent, Step 2 fires once, and Step 3 expires & parks cleanly #RQ-2 #RQ-7 #RS-7 #FD-5', async () => {
+  it('Scenario B1: SIGKILL after Step 1 (0.3s) preserves executed_steps_json so Step 1 is NOT re-sent, Step 2 fires once, and Step 3 expires & parks cleanly #IR-2 #RQ-2 #RQ-7 #RS-7 #FD-5', async () => {
     const dir = makeDir('aio-iorules-b1-');
     const sd = makeDir('aio-iorules-b1-sd-');
     const sock = join(sd, 's.sock');
@@ -414,7 +414,7 @@ describe('IO Rules Part B: real SIGKILL crash recovery and two-slot handover con
     await w2.exited;
   }, 45_000);
 
-  it('Scenario B2: answering after Step 1 before SIGKILL cancels pending Step 2 across restart #RQ-7 #RS-7 #FD-5', async () => {
+  it('Scenario B2: answering after Step 1 before SIGKILL cancels pending Step 2 across restart #IR-2 #RQ-7 #RS-7 #FD-5', async () => {
     const dir = makeDir('aio-iorules-b2-');
     const sd = makeDir('aio-iorules-b2-sd-');
     const sock = join(sd, 's.sock');
@@ -501,7 +501,7 @@ describe('IO Rules Part B: real SIGKILL crash recovery and two-slot handover con
     await w2.exited;
   }, 30_000);
 
-  it('Scenario B3: two-slot handover (Gateway.stop({ handover: true }) -> new Gateway.start()) preserves executed_steps_json so Step 1 is never re-sent and Step 2 fires once in the new slot #TS-2 #TS-7 #RQ-7 #FD-5', async () => {
+  it('Scenario B3: two-slot handover (Gateway.stop({ handover: true }) -> new Gateway.start()) preserves executed_steps_json so Step 1 is never re-sent and Step 2 fires once in the new slot #IR-2 #TS-2 #TS-7 #RQ-7 #FD-5', async () => {
     const dir = makeDir('aio-iorules-b3-');
     const sd = makeDir('aio-iorules-b3-sd-');
     const sock = join(sd, 's.sock');

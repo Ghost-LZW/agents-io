@@ -47,7 +47,7 @@ describe('io-rules-plan', () => {
     expect(normalizeBindingRuleId('host-binding', 'support-dm')).toBe('legacy:host-binding:support-dm:requests');
   });
 
-  it('validateRuleDraft enforces all §1.1 ID, channel, agent, condition, and time-bound rules #RQ-6 #RQ-7 #FD-1', () => {
+  it('validateRuleDraft enforces all §1.1 ID, channel, agent, condition, and time-bound rules #IR-1 #RQ-6 #RQ-7 #FD-1', () => {
     // Valid operator rule with duration strings
     const valid: IoRuleDraft = {
       id: 'owner-requests',
@@ -247,7 +247,7 @@ describe('io-rules-plan', () => {
     ).toBe(false);
   });
 
-  it('buildDefaultRules creates schema-valid default rules that never trigger headless upgrade #RQ-7', () => {
+  it('buildDefaultRules creates schema-valid default rules that never trigger headless upgrade #IR-1 #RQ-7', () => {
     const defaults0 = buildDefaultRules({ turnNoticeAfterMs: 0 });
     expect(defaults0.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:owner-inbox']);
     for (const r of defaults0) expect(errors(IoRule, r)).toEqual([]);
@@ -283,7 +283,7 @@ describe('io-rules-plan', () => {
     expect(longFinished.plan.inbox).toBe(true);
   });
 
-  it('lowerLegacyRules preserves exact policy -> agent -> binding -> host-binding inheritance, feed.routes, and appointments #RQ-7 #FD-1', () => {
+  it('lowerLegacyRules preserves exact policy -> agent -> binding -> host-binding inheritance, feed.routes, and appointments #IR-1 #IR-5 #RQ-7 #FD-1', () => {
     const legacy = lowerLegacyRules(
       {
         policy: {
@@ -405,7 +405,7 @@ describe('io-rules-plan', () => {
     });
   });
 
-  it('planIoEvent enforces §1.3 ordering, channel dedup, owner gate, agent skips, cycles, and escalation notices #RQ-6 #ID-10 #FD-1', () => {
+  it('planIoEvent enforces §1.3 ordering, channel dedup, owner gate, agent skips, cycles, and escalation notices #IR-1 #RQ-6 #ID-10 #FD-1', () => {
     const mkRule = (partial: Partial<LegacyLoweredIoRule> & Pick<LegacyLoweredIoRule, 'id' | 'on' | 'steps'>): LegacyLoweredIoRule => ({
       enabled: true,
       priority: 0,

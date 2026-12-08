@@ -88,6 +88,8 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'not_yet' ||
     code === 'wait_cycle' ||
     code === 'unknown_recipient' ||
+    code === 'grant_expired' ||
+    code === 'out_of_rule_scope' ||
     code === 'review_expired' ||
     code === 'out_of_appointment_scope' ||
     code === 'decision_not_allowed' ||
@@ -420,6 +422,32 @@ async function pollListenNext(
   }
 }
 
+function buildAgentAnswerDecision(a: {
+  allow: boolean;
+  deny: boolean;
+  choose: string | undefined;
+  text: string | undefined;
+  extra: readonly string[];
+}): Decision {
+  if (a.allow) return { kind: 'allow_once' };
+  if (a.deny) return { kind: 'deny', ...(a.extra.length > 0 ? { message: a.extra.join(' ') } : {}) };
+  if (a.choose !== undefined) return { kind: 'answer', answers: { '*choose': a.choose } };
+  const rawText = a.text!;
+  if (rawText.trim().startsWith('{')) {
+    try {
+      const parsedObj = JSON.parse(rawText) as unknown;
+      if (!parsedObj || typeof parsedObj !== 'object' || Array.isArray(parsedObj)) {
+        throw new ReachCliError('usage', '--text JSON must be an object keyed by question id', 2);
+      }
+      return { kind: 'answer', answers: parsedObj as Record<string, string | string[]> };
+    } catch (e) {
+      if (e instanceof ReachCliError) throw e;
+      throw new ReachCliError('usage', '--text must be plain text or a JSON object', 2);
+    }
+  }
+  return { kind: 'answer', answers: { '*': rawText } };
+}
+
 export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   let parsed;
   try {
@@ -463,6 +491,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         choose: { type: 'string' },
         token: { type: 'string' },
         'pass-up': { type: 'boolean' },
+        'pass-on': { type: 'boolean' },
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -476,7 +505,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   const [cmd, ...rest] = parsed.positionals;
   const jsonOut = values.json === true;
   if (!cmd || values.help) {
-    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule | request) [options]\n`);
+    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule | answer | request) [options]\n`);
     return cmd ? 0 : 2;
   }
 
@@ -948,6 +977,9 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (sub !== 'reply') throw new ReachCliError('usage', usage, 2);
         const reviewToken = values.token?.trim();
         if (!reviewToken) throw new ReachCliError('usage', `${usage}: --token is required`, 2);
+        if (values.always === true) {
+          throw new ReachCliError('decision_not_allowed', 'delegate agents cannot use --always (allow_session is forbidden)', 65, false);
+        }
         const allow = values.allow === true;
         const deny = values.deny === true;
         const choose = values.choose;
@@ -964,27 +996,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (passUp) {
           payload = { reviewToken, action: 'pass_up', ...(note !== undefined ? { note } : {}) };
         } else {
-          let decision: Decision;
-          if (allow) decision = { kind: 'allow_once' };
-          else if (deny) decision = { kind: 'deny', ...(extra.length > 0 ? { message: extra.join(' ') } : {}) };
-          else if (choose !== undefined) decision = { kind: 'answer', answers: { '*choose': choose } };
-          else {
-            const rawText = text!;
-            if (rawText.trim().startsWith('{')) {
-              try {
-                const parsedObj = JSON.parse(rawText) as unknown;
-                if (!parsedObj || typeof parsedObj !== 'object' || Array.isArray(parsedObj)) {
-                  throw new ReachCliError('usage', '--text JSON must be an object keyed by question id', 2);
-                }
-                decision = { kind: 'answer', answers: parsedObj as Record<string, string | string[]> };
-              } catch (e) {
-                if (e instanceof ReachCliError) throw e;
-                throw new ReachCliError('usage', '--text must be plain text or a JSON object', 2);
-              }
-            } else {
-              decision = { kind: 'answer', answers: { '*': rawText } };
-            }
-          }
+          const decision = buildAgentAnswerDecision({ allow, deny, choose, text, extra });
           payload = { reviewToken, action: 'answer', decision, ...(note !== undefined ? { note } : {}) };
         }
         const r = await client.call<AppointedReplyResult>('request.appointed.reply', payload as unknown as Record<string, unknown>);
@@ -994,7 +1006,53 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
       }
 
       case 'answer': {
-        await client.call('sessions', {});
+        const usage =
+          'usage: aio answer <sessionKey> <requestId> (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]';
+        if (values.always === true) {
+          throw new ReachCliError('decision_not_allowed', 'delegate agents cannot use --always (allow_session is forbidden)', 65, false);
+        }
+        const [sessionKey, requestId, ...extra] = rest;
+        if (!sessionKey || !requestId) throw new ReachCliError('usage', usage, 2);
+        const allow = values.allow === true;
+        const deny = values.deny === true;
+        const choose = values.choose;
+        const text = values.text;
+        const passOn = values['pass-on'] === true;
+        const note = values.note;
+        const modes = [allow, deny, choose !== undefined, text !== undefined, passOn].filter(Boolean).length;
+        if (modes !== 1) {
+          throw new ReachCliError('usage', `${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-on`, 2);
+        }
+        if (extra.length > 0 && !deny) throw new ReachCliError('usage', usage, 2);
+        if (note !== undefined && note.length > 1000) {
+          throw new ReachCliError('bad_request', '--note must be at most 1000 characters', 65, false);
+        }
+
+        const command: Record<string, unknown> = passOn
+          ? {
+              type: 'resolve',
+              sessionKey,
+              requestId,
+              passOn: true,
+              ...(note !== undefined ? { note } : {}),
+            }
+          : {
+              type: 'resolve',
+              sessionKey,
+              requestId,
+              decision: buildAgentAnswerDecision({ allow, deny, choose, text, extra }),
+              ...(note !== undefined ? { note } : {}),
+            };
+        const r = await client.call<{
+          ok?: boolean;
+          action?: string;
+          sessionKey?: string;
+          requestId?: string;
+          settled?: boolean;
+          escalated?: boolean;
+        }>('command', { command });
+        if (jsonOut) print(r);
+        else process.stdout.write(`${r.action ?? (passOn ? 'pass_on' : 'answer')}\t${r.sessionKey ?? sessionKey}\t${r.requestId ?? requestId}\n`);
         return 0;
       }
 

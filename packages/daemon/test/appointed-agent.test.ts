@@ -13,7 +13,7 @@ import {
   type RequestChangeEvent,
   type RequestOverturnResult,
 } from '@agents-io/protocol';
-import { LocalClient } from '@agents-io/kernel';
+import { LocalClient, requestAppointedReply, validateHostAgentResolver } from '@agents-io/kernel';
 import { FakeChannel, defaultChannelCaps, type FakeTurnApi, type FakeTurnScript } from '@agents-io/testkit';
 import { commandHelp } from '../src/cli.js';
 import { resolveConfig } from '../src/defaults.js';
@@ -80,7 +80,7 @@ async function cliAsSession(token: string, argv: string[]) {
 const ctx = (dir: string) => ({ env: {}, baseDir: dir, cwd: dir });
 
 describe('Part B: appointed agents — real second-session integration, CLI, overturn, and refusal matrix #RQ-6 #RQ-8 #RQ-1 #RS-7 #FD-5', () => {
-  it('B1: scoped answer via config + runtime appointment, CLI (appoint, request reply, requests --by-agent), real second session RPC, audit & feed notice, token hash hygiene #RQ-8 #RQ-1 #FD-5', async () => {
+  it('B1: scoped answer via config + runtime appointment, CLI (appoint, request reply, requests --by-agent), real second session RPC, audit & feed notice, token hash hygiene #IR-5 #RQ-8 #RQ-1 #FD-5', async () => {
     const workerDecisions: Array<{ id: string; decision: Decision }> = [];
     const delegateSeenInputs: InputRecord[] = [];
     const capturedTokens: string[] = [];
@@ -732,7 +732,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     const queuedToken = await until(() => {
       const ev = w.gw.hub.log
         .read('s:delegate-busy', 0)
-        .find((e) => e.body.t === 'input.admitted' && (e.body as BodyOf<'input.admitted'>).input?.inputId.startsWith('appoint:'));
+        .find((e) => {
+          if (e.body.t !== 'input.admitted') return false;
+          const iid = (e.body as BodyOf<'input.admitted'>).input?.inputId;
+          return typeof iid === 'string' && (iid.startsWith('rule:') || iid.startsWith('appoint:'));
+        });
       const inp = (ev?.body as BodyOf<'input.admitted'> | undefined)?.input;
       if (!inp) return false;
       const txt = inp.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
@@ -1373,7 +1377,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     });
     expect(expApt.expiresAt).toBeGreaterThan(Date.now());
     // Fast-expire it in SQLite to avoid sleeping 1s and verify it is no longer active.
-    w.gw.records.db.prepare('UPDATE request_appointments SET expires_at = ? WHERE id = ?').run(Date.now() - 10, 'apt-expiring');
+    w.gw.records.db.prepare('UPDATE io_rules SET expires_at = ? WHERE id = ?').run(Date.now() - 10, 'apt-expiring');
     expect((await owner.appointmentsList()).appointments.some((a) => a.id === 'apt-expiring')).toBe(false);
 
     // 8) Reply-time refusals: `allow_session`, `native`, wrong delegate session (`forbidden`), and revoked mid-review (`out_of_appointment_scope`).
@@ -1406,31 +1410,30 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }),
     ).rejects.toMatchObject({ code: 'decision_not_allowed' });
 
-    // Revoking the appointment mid-review causes answer to return `out_of_appointment_scope`, while pass_up still works!
+    // Revoking the appointment mid-review immediately revokes the active grant and escalates to human (`rule_revoked`),
+    // so subsequent delegate replies return `review_expired` instead of stranding until timeout.
     await owner.appointmentsRemove('apt-wide');
+    const escAfterRevoke = await untilAsync(async () => {
+      const list = await owner.requestsList({ sessionKey: 's:worker-reply-guards' });
+      return list.requests.find((r) => r.requestId === 'rg-fc-1' && r.waitState === 'open' && r.resolverKind === 'human') ?? false;
+    }, 3000);
+    expect(escAfterRevoke.passUp?.reason).toBe('rule_revoked');
     await expect(
       delegateClient.requestAppointedReply({
         reviewToken: activeReplyToken!,
         action: 'answer',
         decision: { kind: 'allow_once' },
       }),
-    ).rejects.toMatchObject({ code: 'out_of_appointment_scope' });
-
-    const passUpAfterRevoke = await delegateClient.requestAppointedReply({
-      reviewToken: activeReplyToken!,
-      action: 'pass_up',
-      note: 'Appointment revoked while reviewing',
-    });
-    expect(passUpAfterRevoke).toEqual({
-      ok: true,
-      action: 'pass_up',
-      sessionKey: 's:worker-reply-guards',
-      requestId: 'rg-fc-1',
-      escalated: true,
-    });
+    ).rejects.toMatchObject({ code: 'review_expired' });
 
     // 9) Host resolve callout returning `resolver.kind === 'agent'` for high-risk or self-session is refused server-side (`validateHostAgentResolver`).
-    const hostCheckHigh = w.gw.appointed.validateHostAgentResolver(
+    const hostCheckHigh = validateHostAgentResolver(
+      w.gw.ioRules,
+      {
+        isObservedSession: () => false,
+        agentOfSession: (sk) => w.gw.records.agentOf(sk),
+        hasPendingAgentPath: (d, a) => w.gw.requestWait.hasPendingAgentPath(d, a),
+      },
       {
         kind: 'agent',
         sessionKey: 's:delegate',
@@ -2064,7 +2067,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(delegateInvoked).toBe(false);
   });
 
-  it('Invalid host resolve agent resolver falls back to human without re-delegating, and valid host escalate principals are expanded #RQ-8', async () => {
+  it('Invalid host resolve agent resolver falls back to human without re-delegating, and valid host escalate principals are expanded #IR-5 #RQ-8', async () => {
     let delegateInvoked = false;
     let delegateClient!: LocalClient;
     let mode: 'invalid-host' | 'valid-host-expand' = 'invalid-host';
@@ -2184,7 +2187,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     }
   });
 
-  it('Lane.escalateFromAgent emits a single consistent RequestChangeEvent (no contradictory agent/open event) #RQ-8', async () => {
+  it('IO rule agent escalation emits a single consistent RequestChangeEvent (no contradictory agent/open event) #RQ-8', async () => {
     let delegateClient!: LocalClient;
     const changeEvents: RequestChangeEvent[] = [];
 
@@ -2365,7 +2368,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         },
       },
     });
-    const directReply = w.gw.appointed.handleReply('s:delegate-hard', {
+    const directReply = await requestAppointedReply(w.gw.ioRuleEngine, w.gw.requestWait, 's:delegate-hard', {
       reviewToken: activeReviewToken!,
       action: 'answer',
       decision: { kind: 'answer', answers: { q0: 'yes' } },
@@ -2384,7 +2387,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
 
     // 2) Overturn of an idle appointed decision (`turnId === undefined`) while an unrelated later turn is running
     //    must NOT interrupt the unrelated turn and must report `post_hoc_correction_only`!
-    w.gw.appointed.recordDecision({
+    w.gw.ioRuleEngine.recordAgentDecision({
       sessionKey: 's:worker-hard',
       requestId: 'idle-req-1',
       decision: { kind: 'allow_once' },
@@ -2408,12 +2411,12 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     // 3) Config appointment with an override row having `revoked_at = NULL` stays enabled (`override?.revoked_at == null`).
     w.gw.records.db
       .prepare(
-        `INSERT OR REPLACE INTO request_appointments
-         (id, source, appointed_by, delegate_session_key, scope_json, timeout_ms, created_at, expires_at, revoked_at, revoked_by)
-         VALUES (?, 'config', 'fake:alice', 's:delegate-hard', '{"sessions":["s:worker-hard"],"kinds":["question"],"maxRisk":"low"}', 30000, 0, NULL, NULL, NULL)`,
+        `INSERT OR REPLACE INTO io_rules
+         (id, source, label, enabled, priority, on_json, when_json, steps_json, created_by, created_at, expires_at, revoked_at, revoked_by, legacy_appointment_id)
+         VALUES (?, 'legacy', NULL, 1, 0, '["request"]', '{"sessions":["s:worker-hard"],"kinds":["question"],"maxRisk":"low"}', '[{"after":0,"target":{"kind":"agent","sessionKey":"s:delegate-hard"},"standing":"answer","timeout":30000}]', 'fake:alice', 0, NULL, NULL, NULL, ?)`,
       )
-      .run('apt-hard');
-    expect(w.gw.appointed.list({ includeAll: false }).some((a) => a.id === 'apt-hard' && a.enabled)).toBe(true);
+      .run('legacy:appoint:apt-hard', 'apt-hard');
+    expect((await owner.appointmentsList({ includeAll: false })).appointments.some((a) => a.id === 'apt-hard' && a.enabled)).toBe(true);
 
     // 4) CLI `commandHelp` documents `appoint`, `request`, and `requests` (`--by-agent` + `overturn`).
     const appointHelp = commandHelp('appoint');

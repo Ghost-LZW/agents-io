@@ -92,7 +92,7 @@ export interface LocalHost {
   /** Feature `requests.appointed` (RQ-8): add a runtime owner appointment (owner/host only). */
   appointmentsAdd?(origin: Origin, draft: AppointmentDraft): Outcome;
   /** Feature `requests.appointed` (RQ-8): revoke an appointment (owner/host only). */
-  appointmentsRemove?(origin: Origin, appointmentId: string): Outcome;
+  appointmentsRemove?(origin: Origin, appointmentId: string): Outcome | Promise<Outcome>;
   /** Feature `requests.appointed` (RQ-8): list requests answered by appointed agents (owner/host only). */
   requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Outcome;
   /** Feature `requests.appointed` (RQ-8): overturn an appointed-agent decision (owner/host only). */
@@ -102,7 +102,7 @@ export interface LocalHost {
   /** Feature `io.rules`: add a runtime IO rule (owner/host only). */
   rulesAdd?(origin: Origin, rule: IoRuleDraft): Outcome;
   /** Feature `io.rules`: remove/revoke an IO rule (owner/host only). */
-  rulesRemove?(origin: Origin, ruleId: string): Outcome;
+  rulesRemove?(origin: Origin, ruleId: string): Outcome | Promise<Outcome>;
   /** Feature `io.rules`: read-only dry-run simulation against active IO rules (owner/host only). */
   rulesTest?(origin: Origin, sample: IoRuleTestSample): Outcome;
   /** Feature `session.git` (SI-10): live working-tree git status. */
@@ -1039,7 +1039,7 @@ export class FrameConn implements Peer {
     if (f.type === 'appointments.remove') {
       if (!this.host.appointmentsRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.remove is not supported by this server' });
       try {
-        return this.result(f.id, this.host.appointmentsRemove(this.origin(''), f.appointmentId));
+        return this.result(f.id, await this.host.appointmentsRemove(this.origin(''), f.appointmentId));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
@@ -1070,6 +1070,7 @@ export class FrameConn implements Peer {
           ...(f.note !== undefined ? { note: f.note } : {}),
           ...(f.interrupt !== undefined ? { interrupt: f.interrupt } : {}),
           ...(f.revokeAppointment !== undefined ? { revokeAppointment: f.revokeAppointment } : {}),
+          ...(f.revokeRule !== undefined ? { revokeRule: f.revokeRule } : {}),
         };
         return this.result(f.id, await this.host.requestsOverturn(this.origin(f.sessionKey), args));
       } catch (e) {
@@ -1102,7 +1103,7 @@ export class FrameConn implements Peer {
     if (f.type === 'rules.remove') {
       if (!this.host.rulesRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.remove is not supported by this server' });
       try {
-        return this.result(f.id, this.host.rulesRemove(this.origin(''), f.ruleId));
+        return this.result(f.id, await this.host.rulesRemove(this.origin(''), f.ruleId));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

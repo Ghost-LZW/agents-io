@@ -219,9 +219,28 @@ export type ToolGroup = keyof typeof TOOL_GROUPS;
  * listed unless explicitly named in `agents.<name>.tools` and wired on the host.
  */
 export const OPT_IN_TOOL_DEFS = {
+  answer_request: {
+    description:
+      'Answer or pass on a request delivered to your session by an owner IO rule with answer standing. Give `session_key` and `request_id` from the request prompt, optional `action` ("answer" (default) or "pass_on"), a `decision` when answering (`allow_once`, `deny`, or `answer` — never `allow_session` or `native`), and an optional concise `note` (<=1000 chars) explaining your rationale or pass-on findings.',
+    input: {
+      session_key: z.string().min(1).describe('Asking session key from the request prompt'),
+      request_id: z.string().min(1).describe('Request id from the request prompt'),
+      action: z.enum(['answer', 'pass_on']).optional().describe('"answer" (default) to resolve within rule scope, or "pass_on" to hand back to the next step / owner'),
+      decision: z
+        .object({
+          kind: z.enum(['allow_once', 'deny', 'answer']),
+          message: z.string().optional().describe('Optional denial reason when kind is "deny"'),
+          interruptTurn: z.boolean().optional().describe('Optional flag to interrupt turn when kind is "deny"'),
+          answers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional().describe('Answers keyed by question id when kind is "answer"'),
+        })
+        .optional()
+        .describe('Required when action is "answer"; omitted when action is "pass_on"'),
+      note: z.string().max(1000).optional().describe('Concise rationale for your answer or findings when passing on'),
+    },
+  },
   reply_appointed_request: {
     description:
-      'Answer or pass up a request delegated to your session by an owner appointment. Provide the single-use `review_token` from the review prompt, `action` ("answer" or "pass_up"), a `decision` when answering (`allow_once`, `deny`, or `answer` — never `allow_session` or `native`), and an optional concise `note` (<=1000 chars) explaining your rationale or pass-up findings.',
+      'Deprecated alias for answer_request: answer or pass up a request delegated to your session by an owner appointment. Provide the single-use `review_token` from the review prompt, `action` ("answer" or "pass_up"), a `decision` when answering (`allow_once`, `deny`, or `answer` — never `allow_session` or `native`), and an optional concise `note` (<=1000 chars) explaining your rationale or pass-up findings.',
     input: {
       review_token: z.string().min(1).max(256).describe('Single-use review token from the delegated request prompt (rv_...)'),
       action: z.enum(['answer', 'pass_up']).describe('"answer" to resolve within scope, or "pass_up" to escalate to the owner with findings'),

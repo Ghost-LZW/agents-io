@@ -49,6 +49,7 @@ export type ListenLimits = {
   maxWaitMs: number;
   lineMaxChars: number;
   bodyMaxChars: number;
+  ruleBodyMaxChars: number;
   paneLineMaxChars: number;
   timerNoteMaxChars: number;
   maxTimerDelayMs: number;
@@ -103,6 +104,14 @@ export interface ListenTimerChange {
   ts: number;
 }
 
+export interface RuleListenItemMeta {
+  ruleId: string;
+  stepIndex: number;
+  inputId: string;
+  delegationChain?: string[];
+  standing: 'observe' | 'answer';
+}
+
 export interface ListenManagerOptions {
   /** SQLite file, or `:memory:` (default). Ignored when `db` is given. */
   path?: string;
@@ -117,6 +126,12 @@ export interface ListenManagerOptions {
    */
   isHostedTarget?: (target: string) => boolean;
   /**
+   * Whether `target` is a hand-opened observed terminal (`RF-17` / `OV-4`). When provided, non-observed
+   * targets (including configured hosted sessions whose lane has not yet opened) can lazily deliver
+   * `standing: 'observe'` rule items directly via `onDeliverRuleItem`.
+   */
+  isObservedTarget?: (target: string) => boolean;
+  /**
    * Push delivery hook for `input`, `line`, and `exit` channels (serialized per target).
    * `markDelivered` may be invoked inside a shared-DB SQLite transaction (e.g. `Hub.batch` via
    * `CommandHooks.decided`) so `listen_items.state` transitions to `'delivered'` atomically with
@@ -130,6 +145,16 @@ export interface ListenManagerOptions {
    * (throwing `SelfWakeLimitError` if the streak cap was reached so `Hub.batch` rolls back).
    */
   onDeliverTimer?: (item: ListenItem, timer: ListenTimer, markDelivered: () => number) => Promise<TimerDeliveryOutcome> | TimerDeliveryOutcome;
+  /**
+   * Dedicated non-listener direct delivery hook for IO rule `kind === 'request'` items on hosted
+   * targets (serialized per target via `inFlight`). `markDelivered` commits `listen_items.state = 'delivered'`
+   * atomically inside `Hub.batch` (`WN-3`).
+   */
+  onDeliverRuleItem?: (
+    item: ListenItem,
+    meta: RuleListenItemMeta,
+    markDelivered: () => void,
+  ) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
   /** Called right after Phase 1 fires a due timer into `listen_items` (e.g. to settle ended observed targets). */
   onTimerFired?: (item: ListenItem, timer: ListenTimer) => void;
   /** Called once when `maxConsecutiveSelfWakes` trips for `target` and remaining self-set timers are auto-paused. */
@@ -176,6 +201,18 @@ export interface EnqueueItemInput {
   hop?: number;
   /** Internal kernel/timer/wait producers skip sender/pair rate caps. */
   skipRateCheck?: boolean;
+}
+
+export interface EnqueueRuleItemInput {
+  target: string;
+  expect: ListenExpect;
+  from: string;
+  summary: string;
+  body?: string;
+  requestId?: string;
+  clientId: string;
+  hop?: number;
+  meta: RuleListenItemMeta;
 }
 
 export type EnqueueItemResult =
@@ -241,6 +278,7 @@ type RawItem = {
   created_at: number;
   delivered_at: number | null;
   state: 'pending' | 'delivered' | 'dropped';
+  meta_json?: string | null;
 };
 
 type RawConsent = {
@@ -283,7 +321,32 @@ type RawStreak = {
 
 type DeliveryWork =
   | { kind: 'timer'; item: ListenItem; timer: ListenTimer }
+  | { kind: 'rule'; item: ListenItem; meta: RuleListenItemMeta }
   | { kind: 'listener'; listener: Listener; batch: ListenItem[] };
+
+function parseRuleMeta(raw: string | null | undefined): RuleListenItemMeta | undefined {
+  if (!raw) return undefined;
+  try {
+    const v = JSON.parse(raw) as Partial<RuleListenItemMeta>;
+    if (!v || typeof v !== 'object') return undefined;
+    if (typeof v.ruleId !== 'string' || !v.ruleId) return undefined;
+    if (typeof v.stepIndex !== 'number' || !Number.isInteger(v.stepIndex) || v.stepIndex < 0) return undefined;
+    if (typeof v.inputId !== 'string' || !v.inputId) return undefined;
+    if (v.standing !== 'observe' && v.standing !== 'answer') return undefined;
+    const delegationChain = Array.isArray(v.delegationChain)
+      ? v.delegationChain.filter((s): s is string => typeof s === 'string' && s.length > 0)
+      : undefined;
+    return {
+      ruleId: v.ruleId,
+      stepIndex: v.stepIndex,
+      inputId: v.inputId,
+      ...(delegationChain && delegationChain.length > 0 ? { delegationChain } : {}),
+      standing: v.standing,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 function toListener(r: RawListener): Listener {
   return {
@@ -446,7 +509,8 @@ export class ListenManager {
         hop INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         delivered_at INTEGER,
-        state TEXT NOT NULL
+        state TEXT NOT NULL,
+        meta_json TEXT
       );
       CREATE INDEX IF NOT EXISTS listen_items_target_state ON listen_items (target, state, seq);
       CREATE UNIQUE INDEX IF NOT EXISTS listen_items_dedup ON listen_items (target, from_id, client_id) WHERE client_id IS NOT NULL;
@@ -498,6 +562,9 @@ export class ListenManager {
     `);
 
     // P0-8 + TS-7: purely additive idempotent SQLite migrations on pre-existing DBs.
+    const itemCols = (this.db.prepare('PRAGMA table_info(listen_items)').all() as { name: string }[]).map((c) => c.name);
+    if (!itemCols.includes('meta_json')) this.db.exec('ALTER TABLE listen_items ADD COLUMN meta_json TEXT');
+
     const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
     if (!listenerCols.includes('client_id')) this.db.exec('ALTER TABLE listeners ADD COLUMN client_id TEXT');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listeners_dedup ON listeners (target, made_by, client_id) WHERE client_id IS NOT NULL');
@@ -529,19 +596,21 @@ export class ListenManager {
       // Items
       iByDedup: p('SELECT * FROM listen_items WHERE target = ? AND from_id = ? AND client_id = ?'),
       iInsert: p(
-        'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)',
+        'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)',
       ),
       iById: p('SELECT * FROM listen_items WHERE id = ?'),
       iPendingCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending'"),
-      iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer'"),
+      iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request'"),
       iPendingCounts: p("SELECT target, COUNT(*) AS n FROM listen_items WHERE state = 'pending' GROUP BY target"),
-      iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' ORDER BY seq ASC LIMIT 1"),
+      iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request' ORDER BY seq ASC LIMIT 1"),
       iDrop: p("UPDATE listen_items SET state = 'dropped' WHERE id = ?"),
       iDropPending: p("UPDATE listen_items SET state = 'dropped' WHERE id = ? AND state = 'pending'"),
       iDropByTimer: p("UPDATE listen_items SET state = 'dropped', delivered_at = NULL WHERE timer_id = ?"),
       iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
       iPending: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq ASC LIMIT ?"),
       iPendingTimers: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
+      iPendingRuleItems: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request' AND meta_json IS NOT NULL ORDER BY seq ASC LIMIT ?"),
+      iPendingRuleItemsByTarget: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'request'"),
       iPendingTimersByTarget: p("SELECT id, timer_id FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' AND timer_id IS NOT NULL"),
       iPendingSelfTimers: p(
         "SELECT li.id AS item_id, li.timer_id AS timer_id FROM listen_items li JOIN listen_timers lt ON lt.id = li.timer_id WHERE li.target = ? AND li.state = 'pending' AND li.kind = 'timer' AND lt.made_by = ?",
@@ -605,9 +674,9 @@ export class ListenManager {
     this.retryDeferred();
   }
 
-  /** Retry push delivery (and direct hosted timer delivery) for any target with pending items. */
+  /** Retry push delivery (and direct hosted timer / rule delivery) for any target with pending items. */
   retryDeferred(): void {
-    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer)) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem)) return;
     const counts = this.pendingCounts();
     for (const target of Object.keys(counts)) {
       if (this.selectNextDelivery(target)) this.triggerDelivery(target);
@@ -802,6 +871,11 @@ export class ListenManager {
           expiredTimerIds.push(row.timer_id);
         }
       }
+      const pendingRules = this.q.iPendingRuleItemsByTarget!.all(target) as { id: string }[];
+      for (const row of pendingRules) {
+        if (this.inFlightItems.has(row.id)) continue;
+        this.q.iDropPending!.run(row.id);
+      }
     });
     for (const timerId of expiredTimerIds) {
       const timer = this.getTimer(timerId);
@@ -872,14 +946,41 @@ export class ListenManager {
     return undefined;
   }
 
+  private selectDirectRuleDelivery(target: string): { kind: 'rule'; item: ListenItem; meta: RuleListenItemMeta } | undefined {
+    if (!this.o.onDeliverRuleItem) return undefined;
+    const hosted = this.isHosted(target);
+    const observed = this.o.isObservedTarget ? this.o.isObservedTarget(target) : !hosted;
+    const pendingRules = (this.q.iPendingRuleItems!.all(target, 100) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
+    for (const raw of pendingRules) {
+      const meta = parseRuleMeta(raw.meta_json);
+      if (!meta) continue;
+      // Non-observed targets (including configured hosted sessions whose lane has not opened yet)
+      // receive both `answer` and `observe` rule items directly via `onDeliverRuleItem`.
+      // Observed hand-opened terminals NEVER take `answer` and leave `observe` items for pull / `RF-17` line consent.
+      if (meta.standing === 'answer' || hosted || !observed) {
+        return { kind: 'rule', item: toItem(raw), meta };
+      }
+    }
+    return undefined;
+  }
+
   private selectPushDelivery(target: string): { listener: Listener; batch: ListenItem[] } | undefined {
     if (!this.o.onDeliver) return undefined;
     const pushListeners = this.activeListeners(target).filter((l) => PUSH_CHANNELS.has(l.channel.via));
     if (!pushListeners.length) return undefined;
-    const hostedWithDirectTimers = this.isHosted(target) && this.o.onDeliverTimer !== undefined;
-    const pending = (this.q.iPending!.all(target, 1000) as RawItem[])
-      .map(toItem)
-      .filter((i) => !this.inFlightItems.has(i.id));
+    const hosted = this.isHosted(target);
+    const hostedWithDirectTimers = hosted && this.o.onDeliverTimer !== undefined;
+    const hostedWithDirectRules = hosted && this.o.onDeliverRuleItem !== undefined;
+    const rawPending = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
+    const pending: ListenItem[] = [];
+    for (const raw of rawPending) {
+      if (raw.kind === 'request') {
+        const meta = parseRuleMeta(raw.meta_json);
+        // Never leak `standing: 'answer'` items (or hosted direct rule items) to generic push listeners.
+        if (meta && (meta.standing === 'answer' || hostedWithDirectRules)) continue;
+      }
+      pending.push(toItem(raw));
+    }
     if (!pending.length) return undefined;
     for (const listener of pushListeners) {
       const matching = pending.filter((i) => listener.kinds.includes(i.kind) && !(hostedWithDirectTimers && i.kind === 'timer'));
@@ -896,8 +997,10 @@ export class ListenManager {
   }
 
   private selectNextDelivery(target: string): DeliveryWork | undefined {
-    const direct = this.selectDirectTimerDelivery(target);
-    if (direct) return direct;
+    const directTimer = this.selectDirectTimerDelivery(target);
+    if (directTimer) return directTimer;
+    const directRule = this.selectDirectRuleDelivery(target);
+    if (directRule) return directRule;
     const push = this.selectPushDelivery(target);
     return push ? { kind: 'listener', ...push } : undefined;
   }
@@ -1033,6 +1136,7 @@ export class ListenManager {
         hop,
         now,
         'pending',
+        null,
       );
     });
 
@@ -1055,6 +1159,97 @@ export class ListenManager {
     this.wakePullers(target);
 
     return { ok: true, item, duplicate: false, pendingCount };
+  }
+
+  /**
+   * Enqueue a bounded IO rule item (`kind: 'request'`, `skipRateCheck: true`, body up to
+   * `ruleBodyMaxChars = 16_384`, deterministic `clientId`, structured `meta_json`).
+   * Protected from `pendingCap` notice eviction and excluded from `claimBatch` pullers when
+   * `meta.standing === 'answer'`.
+   */
+  enqueueRuleItem(input: EnqueueRuleItemInput): EnqueueItemResult {
+    this.sweepExpired();
+    const target = input.target.trim();
+    const from = input.from.trim();
+    const clientId = input.clientId.trim();
+    if (!target || !from || !clientId) {
+      return { ok: false, code: 'bad_request', message: 'target, from, and clientId are required' };
+    }
+    const summary = cleanOneLine(input.summary, this.limits.lineMaxChars);
+    if (!summary) return { ok: false, code: 'bad_request', message: 'summary line must not be empty' };
+    const body = input.body !== undefined ? input.body.slice(0, this.limits.ruleBodyMaxChars) : undefined;
+    const hop = input.hop ?? 0;
+
+    const prior = this.q.iByDedup!.get(target, from, clientId) as RawItem | undefined;
+    if (prior) {
+      return { ok: true, item: toItem(prior), duplicate: true, pendingCount: this.pendingCount(target) };
+    }
+
+    const now = this.now();
+    const id = mintId('li');
+    const metaJson = JSON.stringify(input.meta);
+    let queueFull = false;
+
+    this.tx(() => {
+      const count = this.pendingCount(target);
+      const dropNeeded = Math.max(0, count - this.limits.pendingCap + 1);
+      if (dropNeeded > 0) {
+        const droppable = Number((this.q.iPendingNoticeCount!.get(target) as { n: number }).n);
+        if (droppable < dropNeeded) {
+          queueFull = true;
+          return;
+        }
+        for (let i = 0; i < dropNeeded; i++) {
+          const oldest = this.q.iOldestNotice!.get(target) as { id: string } | undefined;
+          if (!oldest) break;
+          this.q.iDrop!.run(oldest.id);
+        }
+      }
+      this.q.iInsert!.run(
+        id,
+        target,
+        'request',
+        input.expect,
+        from,
+        summary,
+        body ?? null,
+        null,
+        null,
+        input.requestId ?? null,
+        null,
+        clientId,
+        hop,
+        now,
+        'pending',
+        metaJson,
+      );
+    });
+
+    if (queueFull) {
+      return {
+        ok: false,
+        code: 'queue_full',
+        message: `${target} already has ${this.limits.pendingCap} pending requests (requests are never dropped automatically)`,
+      };
+    }
+
+    const item = toItem(this.q.iById!.get(id) as RawItem);
+    const pendingCount = this.pendingCount(target);
+
+    if (this.selectNextDelivery(target)) {
+      this.triggerDelivery(target);
+    }
+    if (input.meta.standing !== 'answer') {
+      this.wakePullers(target);
+    }
+
+    return { ok: true, item, duplicate: false, pendingCount };
+  }
+
+  /** Drop a pending listen item if it has not been delivered or claimed in-flight. */
+  dropPendingItem(itemId: string): boolean {
+    if (this.inFlightItems.has(itemId)) return false;
+    return Number(this.q.iDropPending!.run(itemId).changes ?? 0) > 0;
   }
 
   pendingCount(target: string): number {
@@ -1190,9 +1385,15 @@ export class ListenManager {
     const now = this.now();
     const claimed: ListenItem[] = [];
     this.tx(() => {
-      const candidates = (this.q.iPending!.all(target, 1000) as RawItem[])
+      const rawCandidates = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((raw) => {
+        if (this.inFlightItems.has(raw.id)) return false;
+        // Never allow `listen.next` pullers to steal hosted agent-answer rule items before `input.admitted` commits.
+        if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') return false;
+        return true;
+      });
+      const candidates = rawCandidates
         .map(toItem)
-        .filter((i) => !this.inFlightItems.has(i.id) && (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child))
+        .filter((i) => (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child))
         .slice(0, cap);
       for (const item of candidates) {
         const res = this.q.iMarkDelivered!.run(now, item.id);
@@ -1269,7 +1470,7 @@ export class ListenManager {
    * after the active one finishes.
    */
   triggerDelivery(target: string): void {
-    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer)) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer && !this.o.onDeliverRuleItem)) return;
     if (this.inFlight.has(target)) {
       this.pendingRedeliver.add(target);
       return;
@@ -1279,7 +1480,7 @@ export class ListenManager {
 
     this.inFlight.add(target);
     // Reserve the first batch's item IDs synchronously before returning so concurrent pullers cannot claim them.
-    if (first.kind === 'timer') {
+    if (first.kind === 'timer' || first.kind === 'rule') {
       this.inFlightItems.add(first.item.id);
     } else {
       for (const item of first.batch) this.inFlightItems.add(item.id);
@@ -1342,6 +1543,41 @@ export class ListenManager {
 
         if (outcome === 'deferred') {
           this.wakePullers(target);
+          return;
+        }
+
+        current = this.selectNextDelivery(target);
+        continue;
+      }
+
+      if (current.kind === 'rule') {
+        const { item, meta } = current;
+        if (!firstPass) this.inFlightItems.add(item.id);
+        firstPass = false;
+
+        let outcome: PushDeliveryOutcome = 'deferred';
+        try {
+          outcome = await this.o.onDeliverRuleItem!(item, meta, () => {
+            this.markDelivered([item.id], this.now(), false);
+          });
+        } catch (err) {
+          this.o.onError?.(err, `deliverRule:${target}:${meta.ruleId}`);
+          outcome = 'deferred';
+        }
+
+        try {
+          if (outcome === 'delivered') {
+            // Conditional no-op when `decided` already committed `listen_items.state = 'delivered'`.
+            this.markDelivered([item.id], this.now(), false);
+          } else if (outcome === 'dead') {
+            this.q.iDropPending!.run(item.id);
+          }
+        } finally {
+          this.inFlightItems.delete(item.id);
+        }
+
+        if (outcome === 'deferred') {
+          if (meta.standing !== 'answer') this.wakePullers(target);
           return;
         }
 
@@ -1771,6 +2007,7 @@ export class ListenManager {
           0,
           now,
           'pending',
+          null,
         );
         created = true;
       });

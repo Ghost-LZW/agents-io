@@ -5,6 +5,7 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
   AppointedReplyArgs,
+  ClientCommand as ClientCommandSchema,
   InboundEnvelope,
   DISPATCH_LIMIT_DEFAULT,
   DISPATCH_LIMIT_MAX,
@@ -67,6 +68,7 @@ import {
   type IoRuleStanding,
   type IoRuleTestSample,
   type RulesListArgs,
+  type RulesRemoveResult,
   type DispatchedQuery,
   type FeedDelivery,
   type ExecObservedChild,
@@ -252,6 +254,7 @@ import {
   type RequestMilestoneEvent,
   type RequestWaitPolicy,
   type RequestWaitStateUpdate,
+  type RuleListenItemMeta,
   Router,
   SqliteSessionLog,
   MIN_READER_VERSION,
@@ -318,7 +321,7 @@ import {
   type BriefTurn,
   type Reduced,
 } from '@agents-io/session';
-import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type TopicHandover } from '@agents-io/host-mcp';
+import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type AnswerRequestResult, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
@@ -342,9 +345,15 @@ import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
-import { RequestWaitStore } from './request-wait.js';
-import { AppointedAgentManager, type ExecutionInspection } from './appointed.js';
-import { IoRuleEngine, IoRuleStore } from './io-rules.js';
+import { RequestWaitStore, parseGrantScope } from './request-wait.js';
+import { IoRuleEngine, IoRuleStore, type ExecutionInspection, type SessionResolveCmd } from './io-rules.js';
+import {
+  appointmentsAdd as compatAppointmentsAdd,
+  appointmentsList as compatAppointmentsList,
+  appointmentsRemove as compatAppointmentsRemove,
+  requestAppointedReply as compatRequestAppointedReply,
+  validateHostAgentResolver as compatValidateHostAgentResolver,
+} from './io-rules-compat.js';
 import { lowerLegacyRules } from './io-rules-plan.js';
 import { DEFAULT_WAITS, KernelWaits, agentSessionOf } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
@@ -942,9 +951,7 @@ export class Gateway {
   readonly waits: KernelWaits;
   /** Durable request waiting lifecycle state (`RQ-7`, feature `requests.waiting`). */
   readonly requestWait: RequestWaitStore;
-  /** Appointed-agent delegation manager (`RQ-8`, feature `requests.appointed`). */
-  readonly appointed: AppointedAgentManager;
-  /** Unified IO rules store & dry-run simulator (feature `io.rules`). */
+  /** Unified IO rules store & runtime engine (feature `io.rules`). */
   readonly ioRules: IoRuleStore;
   readonly ioRuleEngine: IoRuleEngine;
   private readonly feedDeliverer: FeedDeliverer;
@@ -1254,7 +1261,20 @@ export class Gateway {
             if (r.kind === 'auto' && r.decision.kind === 'deny') hostDenied = true;
             if (r.kind === 'human') hostForcedHuman = true;
             if (r.kind === 'agent') {
-              const checked = this.appointed.validateHostAgentResolver(r, req, ctx);
+              const checked = compatValidateHostAgentResolver(
+                this.ioRules,
+                {
+                  isObservedSession: (key) => this.isObservedSession(key),
+                  agentOfSession: (key) => this.agentOfSession(key),
+                  bindingOfSession: (key, c) => this.bindingOfSessionForRules(key, c),
+                  hasPendingAgentPath: (delegateKey, askingKey) =>
+                    this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
+                  maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
+                },
+                r,
+                req,
+                ctx,
+              );
               if (checked.ok) {
                 if (checked.resolver.escalate) {
                   return this.feedDeliverer.expandOwnerResolver(checked.resolver);
@@ -1294,32 +1314,37 @@ export class Gateway {
             if ((origin.principal?.labels ?? []).includes(OWNER_LABEL)) return origin.kind === 'human';
             return origin.kind === 'human' && id !== undefined && ownersSet.has(id);
           };
-          const isAppointedReviewTurn =
+          const isRuleReviewTurn =
             ctx.inputs.length > 0 &&
             ctx.inputs.every(
               (i) =>
                 i.origin.kind === 'system' &&
-                i.origin.via === 'appointed' &&
-                i.origin.adapter === 'appointed' &&
-                i.origin.principal?.id === 'system:appointed',
+                ((i.origin.adapter === 'rule' && i.origin.principal?.id === 'system:rule') ||
+                  (i.origin.adapter === 'appointed' && i.origin.principal?.id === 'system:appointed')),
             );
           if (fed.kind === 'human') {
             const targetsOwner = fed.principals.some((p) => ownersSet.has(p));
-            const appointedTargetsOwner =
-              isAppointedReviewTurn &&
+            const ruleTargetsOwner =
+              isRuleReviewTurn &&
               fed.principals.length > 0 &&
-              fed.principals.every((p) => p === 'system:appointed' || ownersSet.has(p));
-            if (targetsOwner || appointedTargetsOwner) {
+              fed.principals.every((p) => p === 'system:rule' || p === 'system:appointed' || ownersSet.has(p));
+            if (targetsOwner || ruleTargetsOwner) {
               const fallback =
                 targetsOwner || owners.length === 0
                   ? fed
                   : this.feedDeliverer.expandOwnerResolver({ ...fed, principals: owners });
-              const matched = this.appointed.matchAppointment(
-                req,
-                ctx,
-                fallback.kind === 'human' ? fallback : fed,
-              );
+              const matched =
+                req.requireHuman === true
+                  ? undefined
+                  : this.ioRuleEngine.matchAgentAnswer(
+                      req,
+                      ctx,
+                      fallback.kind === 'human' ? fallback : fed,
+                    );
               if (matched) return matched;
+              if (ruleTargetsOwner && !targetsOwner && owners.length > 0) {
+                return fallback;
+              }
             }
           } else if (
             fed.kind === 'auto' &&
@@ -1327,9 +1352,10 @@ export class Gateway {
             !o.policy?.resolve
           ) {
             const ownerTurn =
-              ctx.inputs.length > 0
+              isRuleReviewTurn ||
+              (ctx.inputs.length > 0
                 ? ctx.inputs.every((i) => isOwnerInput(i.origin))
-                : ctx.owner !== undefined && ownersSet.has(ctx.owner);
+                : ctx.owner !== undefined && ownersSet.has(ctx.owner));
             if (ownerTurn) {
               const safeReplyRoute =
                 ctx.replyRoute && !this.isSharedListenSession(ctx.sessionKey) ? ctx.replyRoute : null;
@@ -1338,12 +1364,15 @@ export class Gateway {
                 principals: owners.length > 0 ? owners : ctx.owner ? [ctx.owner] : [],
                 routes: safeReplyRoute ? [routeKey(safeReplyRoute)] : [],
               });
-              const matched = this.appointed.matchAppointment(
+              const matched = this.ioRuleEngine.matchAgentAnswer(
                 req,
                 ctx,
                 fallbackHuman.kind === 'human' ? fallbackHuman : undefined,
               );
               if (matched) return matched;
+              if (isRuleReviewTurn && owners.length > 0) {
+                return fallbackHuman;
+              }
             }
           }
         }
@@ -1613,6 +1642,13 @@ export class Gateway {
         }
         return this.isHostedTarget(target);
       },
+      isObservedTarget: (target) => {
+        if (rl?.targetInfo) {
+          const info = rl.targetInfo(target);
+          if (info?.observed) return true;
+        }
+        return this.isObservedSession(target);
+      },
       canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
       resolveTimerStanding: (target, origin) => this.resolveTimerStanding(target, origin),
       checkTimerDeliveryProfile: (target, timer) => this.checkTimerDeliveryProfile(target, timer),
@@ -1620,6 +1656,8 @@ export class Gateway {
       deliverSystemInput: (target, text, items, markDelivered) => this.deliverListenSystemInput(target, text, items, markDelivered),
       deliverTimerInput: (target, text, item, timer, channelContext, markDelivered) =>
         this.deliverListenTimerInput(target, text, item, timer, channelContext, markDelivered),
+      deliverRuleItem: (target, item, meta, markDelivered) =>
+        this.deliverRuleSystemInput(target, item, meta, markDelivered),
       deliverPaneLine: (target, line, items, markDelivered) =>
         rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items, markDelivered) : this.deliverListenPaneLine(target, line, items, markDelivered),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
@@ -1701,55 +1739,6 @@ export class Gateway {
         }
       },
     });
-    this.appointed = new AppointedAgentManager({
-      db: this.records.db,
-      hub: this.hub,
-      requestWait: this.requestWait,
-      dispatches: this.dispatches,
-      configAppointments: () => this.o.config.policy.appointments ?? [],
-      maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
-      agentOfSession: (key) => this.agentOfSession(key),
-      isObservedSession: (key) => this.isObservedSession(key),
-      isSharedSession: (key) => this.isSharedListenSession(key),
-      isIsolatedSession: (key) => this.moduleSessionIsolated.get(key) === true,
-      submitReviewInput: (delegateKey, args) => this.submitAppointedReviewInput(delegateKey, args),
-      withdrawQueuedInput: (delegateKey, inputId) => this.withdrawAppointedQueuedInput(delegateKey, inputId),
-      addOwnerNotice: (eventId, body, sessionKey) => {
-        this.waits.addOwnerNotice(eventId, body, sessionKey);
-      },
-      appendNotice: (sessionKey, code, message, turnId) => {
-        this.hub.append(sessionKey, {
-          ts: Date.now(),
-          ...(turnId !== undefined ? { turnId } : {}),
-          level: 'detail',
-          audience: 'status',
-          durability: 'durable',
-          visibility: 'participants',
-          body: { t: 'notice', code, message },
-        });
-      },
-      inspectExecutionState: (sessionKey, turnId, decidedAt) =>
-        this.inspectExecutionStateForOverturn(sessionKey, turnId, decidedAt),
-      interruptSession: async (sessionKey, origin) => {
-        const res = await this.command({ type: 'interrupt', sessionKey }, origin);
-        return res.ok;
-      },
-      injectOwnerInput: async (sessionKey, text, origin) => {
-        const res = await this.command(
-          {
-            type: 'input',
-            sessionKey,
-            mode: 'queue',
-            input: { content: [{ type: 'text', text }] },
-          },
-          origin,
-        );
-        if (!res.ok) return { ok: false, code: res.code, message: res.message };
-        const val = res.value as { inputId?: string } | undefined;
-        return { ok: true, inputId: val?.inputId ?? '' };
-      },
-      log: (level, msg, data) => this.log(level, msg, data),
-    });
     this.ioRules = new IoRuleStore({
       db: this.records.db,
       configRules: () => this.o.config.rules ?? [],
@@ -1789,8 +1778,11 @@ export class Gateway {
       store: this.ioRules,
       requestWait: this.requestWait,
       feedDeliverer: this.feedDeliverer,
+      hub: this.hub,
+      dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
       isOwnerObservedSession: (key) => this.isObservedSession(key) && !this.isSharedListenSession(key),
+      isObservedSession: (key) => this.isObservedSession(key),
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
       isChannelReachable: (target) => {
@@ -1805,6 +1797,90 @@ export class Gateway {
       maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       checkDelegateSession: (key, standing) => this.validateRuleDelegateSession(key, standing, { checkEnded: true }),
       hasPendingAgentPath: (delegateKey, askingKey) => this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
+      enqueueRuleItem: (input) => this.listen.enqueueRuleItem(input),
+      dropPendingListenItem: (itemId) => this.listen.dropPendingItem(itemId),
+      withdrawQueuedInput: (targetSessionKey, inputId) => this.withdrawRuleQueuedInput(targetSessionKey, inputId),
+      reopenRequest: async (sessionKey, requestId, resolver, opts) => {
+        const lane = this.lanes.get(sessionKey);
+        if (!lane) return false;
+        return lane.reopenRequest(requestId, resolver, opts);
+      },
+      resolveRequestAsAgent: async (sessionKey, requestId, decision, by, origin, opts) => {
+        const lane = this.lanes.get(sessionKey);
+        if (!lane) return { ok: false, reason: 'unknown_request' };
+        return lane.resolveRequest(requestId, decision, origin, {
+          byOverride: by,
+          reason: 'appointed_agent',
+          ...(opts?.expectedTurnKey !== undefined ? { expectedTurnKey: opts.expectedTurnKey } : {}),
+        });
+      },
+      turnHopOfSession: (sessionKey) => this.turnHopOfSession(sessionKey),
+      getPendingRequest: (sessionKey, requestId) => this.lanes.get(sessionKey)?.pendingRequest(requestId),
+      listPendingAgentRequests: () => {
+        const out: Array<{ sessionKey: string; req: ReturnType<Lane['pendingRequests']>[number] }> = [];
+        for (const [sessionKey, lane] of this.lanes) {
+          for (const req of lane.pendingRequests()) {
+            if (req.resolver.kind === 'agent') out.push({ sessionKey, req });
+          }
+        }
+        return out;
+      },
+      canDeliverToAgent: (targetKey) => {
+        const check = this.canResumeForTimer(targetKey);
+        return check.resumable ? { ok: true } : { ok: false, reason: check.reason };
+      },
+      agentTools: (sessionKey) => {
+        const agent = this.agentOfSession(sessionKey);
+        return agent && this.o.config.agents[agent]?.tools ? this.agentTools(agent) : undefined;
+      },
+      sessionPlacement: (sessionKey) => {
+        const p = this.isOurSession(sessionKey) ? this.placement(sessionKey) : undefined;
+        return p ? { ...(p.machine !== undefined ? { machine: p.machine } : {}), ...(p.cwd !== undefined ? { cwd: p.cwd } : {}) } : undefined;
+      },
+      fallbackHumanResolver: async (_sessionKey, _req, _turnId) => {
+        const owners = this.ownerPrincipals();
+        const expanded = this.feedDeliverer.expandOwnerResolver({
+          kind: 'human',
+          principals: [...owners],
+          routes: [],
+        });
+        return expanded.kind === 'human' ? expanded : { kind: 'human', principals: [...owners], routes: [] };
+      },
+      addOwnerNotice: (eventId, body, sessionKey) => {
+        this.waits.addOwnerNotice(eventId, body, sessionKey);
+      },
+      appendNotice: (sessionKey, code, message, turnId) => {
+        this.hub.append(sessionKey, {
+          ts: Date.now(),
+          ...(turnId !== undefined ? { turnId } : {}),
+          level: 'detail',
+          audience: 'status',
+          durability: 'durable',
+          visibility: 'participants',
+          body: { t: 'notice', code, message },
+        });
+      },
+      inspectExecutionState: (sessionKey, turnId, decidedAt) =>
+        this.inspectExecutionStateForOverturn(sessionKey, turnId, decidedAt),
+      interruptSession: async (sessionKey, origin) => {
+        const res = await this.command({ type: 'interrupt', sessionKey }, origin);
+        return res.ok;
+      },
+      injectOwnerInput: async (sessionKey, text, origin) => {
+        const res = await this.command(
+          {
+            type: 'input',
+            sessionKey,
+            mode: 'queue',
+            input: { content: [{ type: 'text', text }] },
+          },
+          origin,
+        );
+        if (!res.ok) return { ok: false, code: res.code, message: res.message };
+        const val = res.value as { inputId?: string } | undefined;
+        return { ok: true, inputId: val?.inputId ?? '' };
+      },
+      log: (level, msg, data) => this.log(level, msg, data),
     });
     this.hub.onEvent((e) => {
       if (e.visibility === 'internal' || !this.isOurSession(e.sessionKey)) return;
@@ -1815,10 +1891,16 @@ export class Gateway {
         // `Lane.arm()` -> `IoRuleEngine.fireSteps()` -> `FeedDeliverer.deliverRuleRequestSteps()`;
         // do not call `feedDeliverer.onRequestOpened()` here to avoid double-delivery.
         this.feedDeliverer.clearResolvedOutcome(e.sessionKey, e.body.requestId, e.turnId);
+        const snapMeta = this.hub.snapshot(e.sessionKey).pendingMeta?.[e.body.requestId];
+        this.ioRuleEngine.onRequestOpened(e.sessionKey, e.body, {
+          openedAt: snapMeta?.openedAt ?? e.ts,
+          ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+        });
       } else if (e.body.t === 'request.resolved') {
         this.openRequestSeq.delete(`${e.sessionKey}\0${e.turnId ?? ''}\0${e.body.requestId}`);
+        this.ioRuleEngine.onRequestResolved(e.sessionKey, e.body, e.ts, e.turnId);
         if (typeof e.body.by === 'object' && e.body.by.kind === 'agent' && e.body.decision !== null) {
-          this.appointed.recordDecision({
+          this.ioRuleEngine.recordAgentDecision({
             sessionKey: e.sessionKey,
             ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
             requestId: e.body.requestId,
@@ -1827,7 +1909,7 @@ export class Gateway {
             decidedAt: e.ts,
           });
         } else {
-          this.appointed.clearReplyNote(e.sessionKey, e.body.requestId, e.turnId);
+          this.ioRuleEngine.clearReplyNote(e.sessionKey, e.body.requestId, e.turnId);
         }
         this.reconcileResolvedWaitState(e.sessionKey, e.body, e.ts, e.turnId);
         this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason, e.turnId);
@@ -1837,6 +1919,7 @@ export class Gateway {
       const durationMs = this.pendingTurnNoticeDuration.get(notice.eventId);
       if (durationMs !== undefined) this.pendingTurnNoticeDuration.delete(notice.eventId);
       this.feedDeliverer.onOwnerNotice(notice, durationMs !== undefined ? { durationMs } : undefined);
+      this.dispatchRuleNoticeAgentObserve(notice, durationMs);
     });
     // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
     this.hub.onEvent((e) => {
@@ -2028,8 +2111,29 @@ export class Gateway {
         // topic tools are the built-in modules' (`tool-modules.ts`), over the kernel's watches, schedules,
         // live and topic handover.
         ...(moduleTools.length ? { modules: moduleTools } : {}),
+        answerRequest: async (sessionKey, args) => {
+          const cmd: SessionResolveCmd =
+            args.action === 'pass_on'
+              ? {
+                  type: 'resolve',
+                  sessionKey: args.sessionKey,
+                  requestId: args.requestId,
+                  passOn: true,
+                  ...(args.note !== undefined ? { note: args.note } : {}),
+                }
+              : {
+                  type: 'resolve',
+                  sessionKey: args.sessionKey,
+                  requestId: args.requestId,
+                  decision: args.decision!,
+                  ...(args.note !== undefined ? { note: args.note } : {}),
+                };
+          const r = await this.ioRuleEngine.resolveFromSessionCaller(sessionKey, cmd);
+          if (!r.ok) throw new ToolError(r.message === r.code ? r.code : `${r.code}: ${r.message}`);
+          return r.value as AnswerRequestResult;
+        },
         replyAppointedRequest: async (sessionKey, args) => {
-          const r = this.appointed.handleReply(sessionKey, args);
+          const r = await compatRequestAppointedReply(this.ioRuleEngine, this.requestWait, sessionKey, args);
           if (!r.ok) throw new ToolError(r.message === r.code ? r.code : `${r.code}: ${r.message}`);
           return r.value as AppointedReplyResult;
         },
@@ -2195,13 +2299,13 @@ export class Gateway {
       appointmentsAdd: async (origin, draft) =>
         gw().appointmentsAdd(origin, draft) as Awaited<ReturnType<NonNullable<KernelBackend['appointmentsAdd']>>>,
       appointmentsRemove: async (origin, appointmentId) =>
-        gw().appointmentsRemove(origin, appointmentId) as Awaited<ReturnType<NonNullable<KernelBackend['appointmentsRemove']>>>,
+        (await gw().appointmentsRemove(origin, appointmentId)) as Awaited<ReturnType<NonNullable<KernelBackend['appointmentsRemove']>>>,
       rulesList: async (origin, opts) =>
         gw().rulesList(origin, opts) as Awaited<ReturnType<NonNullable<KernelBackend['rulesList']>>>,
       rulesAdd: async (origin, draft) =>
         gw().rulesAdd(origin, draft) as Awaited<ReturnType<NonNullable<KernelBackend['rulesAdd']>>>,
       rulesRemove: async (origin, ruleId) =>
-        gw().rulesRemove(origin, ruleId) as Awaited<ReturnType<NonNullable<KernelBackend['rulesRemove']>>>,
+        (await gw().rulesRemove(origin, ruleId)) as Awaited<ReturnType<NonNullable<KernelBackend['rulesRemove']>>>,
       rulesTest: async (origin, sample) =>
         gw().rulesTest(origin, sample) as Awaited<ReturnType<NonNullable<KernelBackend['rulesTest']>>>,
       onRequestChange: (origin, fn) => gw().onRequestChange(origin, fn),
@@ -2577,9 +2681,10 @@ export class Gateway {
       // Reconcile any prior in-flight `'sending'` feed receipts right after outbox recovery so
       // confirmed hydrated requests can commit overdue IO rule steps atomically during adoption.
       gw.feedDeliverer.markChannelsReady();
-      gw.appointed.cleanupAfterRestart();
+      gw.ioRuleEngine.cleanupAfterRestart();
       gw.hub.rebuildIndex();
       await gw.adoptRunningTurns();
+      await gw.ioRuleEngine.passOnAllPendingAgent('host_restarted');
       // Step 7: reconcile feed deliveries.
       gw.feedDeliverer.start();
       for (const dep of gw.o.config.legacyRuleDeprecations ?? []) {
@@ -8946,7 +9051,7 @@ ${a.summary}` }],
       // timer/schedule id and reason (never duplicated with a generic `turn.failed` notice).
       return;
     }
-    let finishedPlan: { writeInbox: boolean; hasChannelDelivery: boolean } | undefined;
+    let finishedPlan: { writeInbox: boolean; hasChannelDelivery: boolean; hasAgentObserve: boolean } | undefined;
     let finishedElapsed = 0;
     if (!failed) {
       const eventElapsed = Math.max(0, e.ts - live.startedAt);
@@ -8956,7 +9061,7 @@ ${a.summary}` }],
         sessionKey: e.sessionKey,
         durationMs: finishedElapsed,
       });
-      if (!finishedPlan.writeInbox && !finishedPlan.hasChannelDelivery) return;
+      if (!finishedPlan.writeInbox && !finishedPlan.hasChannelDelivery && !finishedPlan.hasAgentObserve) return;
     }
     if (!this.isOurSession(e.sessionKey) || this.isSubagentSession(e.sessionKey)) return;
     const owners = new Set(this.ownerPrincipals());
@@ -9013,6 +9118,7 @@ ${a.summary}` }],
         },
       };
       this.feedDeliverer.onOwnerNotice(synthetic, { durationMs: finishedElapsed, syntheticNoInbox: true });
+      this.dispatchRuleNoticeAgentObserve(synthetic, finishedElapsed);
       return;
     }
     if (!failed) {
@@ -9139,14 +9245,33 @@ ${a.summary}` }],
     const defaultAt = waitRec?.defaultAt;
     const declaredDefaults = defaultAt !== undefined ? validateDeclaredDefaults(req) : undefined;
     const appointedSessionKey = req.resolver?.kind === 'agent' ? req.resolver.sessionKey : waitRec?.agentSessionKey;
+    const grantScope = parseGrantScope(waitRec?.grantScopeJson);
+    const activeRuleId =
+      req.resolver?.kind === 'agent'
+        ? (req.resolver.ruleId ?? req.resolver.appointmentId)
+        : (grantScope?.ruleId ?? waitRec?.appointmentId);
+    const activeStepIndex =
+      req.resolver?.kind === 'agent'
+        ? (req.resolver.stepIndex ?? waitRec?.ruleStepIndex ?? 0)
+        : (grantScope?.stepIndex ?? waitRec?.ruleStepIndex ?? 0);
+    const isAgentPhase = waitState === 'pending_agent' || isAgentResolver;
     const appointed =
-      (waitState === 'pending_agent' || isAgentResolver) && appointedSessionKey
+      isAgentPhase && appointedSessionKey
         ? {
             sessionKey: appointedSessionKey,
             ...(this.agentOfSession(appointedSessionKey) !== undefined ? { agent: this.agentOfSession(appointedSessionKey) } : {}),
-            appointmentId: req.resolver?.kind === 'agent' ? req.resolver.appointmentId : (waitRec?.appointmentId ?? ''),
+            appointmentId: req.resolver?.kind === 'agent' ? req.resolver.appointmentId : (waitRec?.appointmentId ?? activeRuleId ?? ''),
             appointedBy: req.resolver?.kind === 'agent' ? req.resolver.appointedBy : (waitRec?.appointedBy ?? ''),
             deadlineAt: waitRec?.agentDeadlineAt ?? (req.resolver?.kind === 'agent' ? openedAt + req.resolver.timeoutMs : openedAt),
+          }
+        : undefined;
+    const activeRuleMeta = isAgentPhase && activeRuleId ? this.ioRules.findRule(activeRuleId, { includeAll: true }) : undefined;
+    const activeRule =
+      isAgentPhase && activeRuleId
+        ? {
+            ruleId: activeRuleId,
+            stepIndex: activeStepIndex,
+            ...(activeRuleMeta?.label !== undefined ? { label: activeRuleMeta.label } : {}),
           }
         : undefined;
     return {
@@ -9189,6 +9314,7 @@ ${a.summary}` }],
       ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
       ...(waitRec?.passUp !== undefined ? { passUp: waitRec.passUp } : {}),
       ...(appointed !== undefined ? { appointed } : {}),
+      ...(activeRule !== undefined ? { activeRule } : {}),
     };
   }
 
@@ -9208,41 +9334,41 @@ ${a.summary}` }],
     return undefined;
   }
 
-  /** Feature `requests.appointed` (RQ-8): list owner appointments (owner/host only). */
+  /** Feature `requests.appointed` (RQ-8, deprecated v1 alias over `io.rules`): list owner appointments (owner/host only). */
   appointmentsList(origin: Origin, opts?: { includeAll?: boolean }): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'appointments.list');
     if (denied) return denied;
-    return { ok: true, value: { appointments: this.appointed.list(opts) } };
+    return { ok: true, value: { appointments: compatAppointmentsList(this.ioRules, opts) } };
   }
 
-  /** Feature `requests.appointed` (RQ-8): add a runtime owner appointment (owner/host only). */
+  /** Feature `requests.appointed` (RQ-8, deprecated v1 alias over `io.rules`): add a runtime owner appointment (owner/host only). */
   appointmentsAdd(origin: Origin, draft: AppointmentDraft): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'appointments.add');
     if (denied) return denied;
     const appointedBy = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
-    return this.appointed.add(draft, appointedBy);
+    return compatAppointmentsAdd(this.ioRules, draft, appointedBy);
   }
 
-  /** Feature `requests.appointed` (RQ-8): revoke an appointment (owner/host only). */
-  appointmentsRemove(origin: Origin, appointmentId: string): Outcome {
+  /** Feature `requests.appointed` (RQ-8, deprecated v1 alias over `io.rules`): revoke an appointment (owner/host only). */
+  async appointmentsRemove(origin: Origin, appointmentId: string): Promise<Outcome> {
     const denied = this.requireOwnerOrHost(origin, 'appointments.remove');
     if (denied) return denied;
     const revokedBy = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
-    return { ok: true, value: this.appointed.remove(appointmentId, revokedBy) };
+    return { ok: true, value: await compatAppointmentsRemove(this.ioRules, this.ioRuleEngine, appointmentId, revokedBy) };
   }
 
-  /** Feature `requests.appointed` (RQ-8): list requests answered by appointed agents (owner/host only). */
+  /** Feature `requests.appointed` (RQ-8): list requests answered by delegate agents (owner/host only). */
   requestsAppointedList(origin: Origin, query?: AppointedDecisionsListQuery): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'requests.appointed.list');
     if (denied) return denied;
-    return { ok: true, value: this.appointed.listDecisions(query) };
+    return { ok: true, value: this.ioRuleEngine.listAgentAnswers(query) };
   }
 
-  /** Feature `requests.appointed` (RQ-8): honestly overturn or record a post-hoc correction for an appointed-agent decision (owner/host only). */
+  /** Feature `requests.appointed` (RQ-8): honestly overturn or record a post-hoc correction for a delegate-agent decision (owner/host only). */
   async requestsOverturn(origin: Origin, args: RequestOverturnArgs): Promise<Outcome> {
     const denied = this.requireOwnerOrHost(origin, 'requests.overturn');
     if (denied) return denied;
-    return this.appointed.overturn(args, origin);
+    return this.ioRuleEngine.overturn(args, origin);
   }
 
   private validateRuleDelegateSession(
@@ -9273,10 +9399,48 @@ ${a.summary}` }],
         return { code: 'delegate_ineligible', reason: `isolated module session ${key} cannot be targeted by agent observe rule (RF-16)` };
       }
     }
-    if (opts?.checkEnded && this.index.get(key)?.endedAt !== undefined) {
-      return { code: 'delegate_unavailable', reason: `delegate session ${key} has ended` };
+    if (opts?.checkEnded) {
+      if (this.index.get(key)?.endedAt !== undefined) {
+        return { code: 'delegate_unavailable', reason: `delegate session ${key} has ended` };
+      }
+      if (this.index.archivedAt(key) !== undefined) {
+        return { code: 'delegate_unavailable', reason: `delegate session ${key} is archived` };
+      }
+      if (standing === 'answer') {
+        const resume = this.canResumeForTimer(key);
+        if (!resume.resumable) {
+          return { code: 'delegate_unavailable', reason: `delegate session ${key} is unavailable (${resume.reason})` };
+        }
+      }
     }
     return undefined;
+  }
+
+  /** Maximum hop across the current turn's admitted inputs for `sessionKey` (0 if none). */
+  private turnHopOfSession(sessionKey: string): number {
+    const snap = this.hub.snapshot(sessionKey);
+    const turnId = snap.turn?.turnId;
+    if (!turnId) return 0;
+    const head = this.hub.log.head(sessionKey);
+    if (head <= 0) return 0;
+    const events = this.hub.log.read(sessionKey, Math.max(0, head - 50));
+    let turnInputIds: Set<string> | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]!;
+      if (ev.turnId === turnId && ev.body.t === 'turn.started') {
+        turnInputIds = new Set(ev.body.inputIds);
+        break;
+      }
+    }
+    if (!turnInputIds || turnInputIds.size === 0) return 0;
+    let maxHop = 0;
+    for (const ev of events) {
+      if (ev.body.t === 'input.admitted' && turnInputIds.has(ev.body.inputId)) {
+        const hop = ev.body.input?.source?.hop ?? 0;
+        if (hop > maxHop) maxHop = hop;
+      }
+    }
+    return maxHop;
   }
 
   private latestBindingOfSession(sessionKey: string): string | undefined {
@@ -9310,12 +9474,16 @@ ${a.summary}` }],
     return this.ioRules.add(draft, createdBy);
   }
 
-  /** Feature `io.rules`: revoke/remove an IO rule (owner/host only). */
-  rulesRemove(origin: Origin, ruleId: string): Outcome {
+  /** Feature `io.rules`: revoke/remove an IO rule (owner/host only) and immediately escalate any active grants. */
+  async rulesRemove(origin: Origin, ruleId: string): Promise<Outcome> {
     const denied = this.requireOwnerOrHost(origin, 'rules.remove');
     if (denied) return denied;
     const revokedBy = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
-    return this.ioRules.remove(ruleId, revokedBy);
+    const res = this.ioRules.remove(ruleId, revokedBy);
+    if (res.ok && (res.value as RulesRemoveResult).removed === true) {
+      await this.ioRuleEngine.onRuleRemoved(ruleId);
+    }
+    return res;
   }
 
   /** Feature `io.rules`: read-only dry-run simulation against active IO rules (owner/host only). */
@@ -9325,48 +9493,44 @@ ${a.summary}` }],
     return { ok: true, value: this.ioRules.test(sample) };
   }
 
-  private async submitAppointedReviewInput(
-    delegateSessionKey: string,
-    args: { inputId: string; text: string; delegationChain: string[] },
-  ): Promise<{ ok: true; inputId: string } | { ok: false; reason: string; message?: string }> {
-    if (this.stopped) return { ok: false, reason: 'stopped', message: 'daemon is stopping' };
-    if (this.index.get(delegateSessionKey)?.endedAt !== undefined) {
-      return { ok: false, reason: 'session_ended', message: `delegate session ${delegateSessionKey} has ended` };
-    }
-    let lane: Lane;
-    try {
-      lane = this.lanes.get(delegateSessionKey) ?? (await this.laneAfterClose(delegateSessionKey));
-    } catch (e) {
-      return {
-        ok: false,
-        reason: e instanceof LaneUnavailableError ? e.code : 'unavailable',
-        message: (e as Error).message,
-      };
-    }
-    const input: InputRecord = {
-      inputId: args.inputId,
-      origin: {
-        kind: 'system',
-        principal: { id: 'system:appointed', labels: ['system'] },
-        evidence: 'device_only',
-        via: 'appointed',
-        adapter: 'appointed',
-      },
-      content: [{ type: 'text', text: args.text }],
-      replyRoute: localRoute(delegateSessionKey),
-      source: { kind: 'inbox_wake' },
-      channelContext: { channel: 'local' },
-      delegationChain: [...args.delegationChain],
-    };
-    const r = await lane.command({ type: 'input', sessionKey: delegateSessionKey, input, mode: 'queue' });
-    if (r.ok) return { ok: true, inputId: args.inputId };
-    return { ok: false, reason: r.reason, ...(r.message !== undefined ? { message: r.message } : {}) };
-  }
-
-  private async withdrawAppointedQueuedInput(delegateSessionKey: string, inputId: string): Promise<void> {
-    const lane = this.lanes.get(delegateSessionKey);
+  private async withdrawRuleQueuedInput(targetSessionKey: string, inputId: string): Promise<void> {
+    const lane = this.lanes.get(targetSessionKey);
     if (!lane) return;
     await lane.take((i) => i.inputId === inputId, 'withdrawn');
+  }
+
+  private dispatchRuleNoticeAgentObserve(notice: WaitNotice, durationMs?: number): void {
+    const b = notice.block;
+    let category: 'failed' | 'finished' | 'letter' | 'stalled' | 'notice' | undefined;
+    let noticeCode: string | undefined;
+    let text = '';
+    let sessionKey = notice.child;
+    if (b.event === 'notice') {
+      noticeCode = b.code;
+      text = b.text;
+      if (!sessionKey && b.target) sessionKey = b.target;
+      if (b.code === 'tell' || b.code === 'mail') category = 'letter';
+      else if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') category = 'failed';
+      else if (b.code === 'turn.completed') category = 'finished';
+      else category = 'notice';
+    } else if (b.event === 'agent.needs_you') {
+      if (b.request !== null && b.request !== undefined) return;
+      category = 'stalled';
+      text = b.lastText ?? b.state ?? 'Agent needs attention.';
+    } else if (b.event === 'turn.completed') {
+      category = b.status === 'failed' ? 'failed' : 'finished';
+      text = b.lastText ?? b.error?.message ?? `Turn ${b.status ?? 'completed'}.`;
+    } else {
+      return;
+    }
+    this.ioRuleEngine.dispatchAgentObserveForNotice({
+      eventId: notice.eventId,
+      category,
+      sessionKey,
+      ...(noticeCode !== undefined ? { noticeCode } : {}),
+      text,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    });
   }
 
   private inspectExecutionStateForOverturn(
@@ -9462,7 +9626,7 @@ ${a.summary}` }],
     };
   }
 
-  /** Lane hooks for request waiting policy, IO rule scheduling, expiry/parking (`RQ-7`), and appointed agents (`RQ-8`). */
+  /** Lane hooks for request waiting policy, IO rule scheduling, and expiry/parking (`RQ-7`, `io.rules`). */
   private requestWaitHooks(sessionKey: string): Pick<
     LaneOptions,
     | 'requestWaitPolicy'
@@ -9471,7 +9635,6 @@ ${a.summary}` }],
     | 'onRequestMilestone'
     | 'requestScheduler'
     | 'lookupExpiredRequest'
-    | 'agentReviewer'
     | 'maxDelegationDepth'
     | 'ownerPrincipals'
   > {
@@ -9482,7 +9645,6 @@ ${a.summary}` }],
       onRequestMilestone: (event) => this.handleRequestMilestone(event),
       requestScheduler: this.ioRuleEngine,
       lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
-      agentReviewer: (args) => this.appointed.review(args),
       maxDelegationDepth: this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ownerPrincipals: () => this.ownerPrincipals(),
     };
@@ -10407,9 +10569,37 @@ ${a.summary}` }],
           ? { ok: true, value: { scheduleId: raw.scheduleId, removed: r.removed } }
           : { ok: false, code: r.code, message: r.message, retryable: false };
       }
+      case 'command': {
+        if (!isPlainObject(raw.command) || raw.command.type !== 'resolve') {
+          return {
+            ok: false,
+            code: 'forbidden',
+            message: 'session tokens may only send resolve commands',
+            retryable: false,
+          };
+        }
+        const cmd = raw.command;
+        if (cmd.onBehalfOf !== undefined) {
+          return {
+            ok: false,
+            code: 'forbidden',
+            message: 'onBehalfOf is forbidden for session callers',
+            retryable: false,
+          };
+        }
+        if (!check(ClientCommandSchema, cmd)) return badSchema(ClientCommandSchema, cmd);
+        if ('passOn' in cmd && cmd.passOn === true) {
+          if ('decision' in cmd && cmd.decision !== undefined) {
+            return { ok: false, code: 'bad_request', message: 'cannot combine passOn and decision', retryable: false };
+          }
+        } else if (!('decision' in cmd) || cmd.decision === undefined) {
+          return { ok: false, code: 'bad_request', message: 'resolve requires decision or passOn: true', retryable: false };
+        }
+        return nonRetryable(await this.ioRuleEngine.resolveFromSessionCaller(S, cmd as SessionResolveCmd));
+      }
       case 'request.appointed.reply': {
         if (!check(AppointedReplyArgs, raw)) return badSchema(AppointedReplyArgs, raw);
-        return nonRetryable(this.appointed.handleReply(S, raw));
+        return nonRetryable(await compatRequestAppointedReply(this.ioRuleEngine, this.requestWait, S, raw));
       }
       default:
         return { ok: false, code: 'forbidden', message: `operation ${op} is not allowed for session tokens`, retryable: false };
@@ -10657,6 +10847,89 @@ ${a.summary}` }],
     if (r.ok) return 'delivered';
     if (r.reason === 'not_found' || r.reason === 'session_ended' || r.reason === 'observe_gone') return 'dead';
     return 'deferred';
+  }
+
+  /**
+   * Deliver ONE IO rule `kind === 'request'` item directly as a queued hosted `system` input
+   * (`WN-3` atomic `Hub.batch` committing `input.admitted` + `listen_items.state = 'delivered'`,
+   * carrying causal `delegationChain`, deterministic `inputId`, and `origin.adapter = 'rule'`).
+   */
+  private async deliverRuleSystemInput(
+    target: string,
+    item: ListenItem,
+    meta: RuleListenItemMeta,
+    markDelivered: () => void,
+  ): Promise<'delivered' | 'deferred' | 'dead'> {
+    if (this.stopped) return 'deferred';
+    const failAnswer = (reason: string): 'dead' => {
+      if (meta.standing === 'answer') {
+        this.ioRuleEngine.onRuleItemDeliveryFailed(meta.inputId, reason);
+      }
+      return 'dead';
+    };
+    if (this.index.get(target)?.endedAt !== undefined) return failAnswer('session_ended');
+    if (target.startsWith('run:') && !this.lanes.has(target)) return failAnswer('session_ended');
+    if (this.index.archivedAt(target) !== undefined) return failAnswer('session_archived');
+    if (this.isSharedListenSession(target) || this.moduleSessionIsolated.get(target) === true) {
+      return failAnswer('delegate_ineligible');
+    }
+    if (this.isObservedSession(target)) {
+      // Observed hand-opened terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
+      // stays pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
+      return meta.standing === 'answer' ? failAnswer('delegate_ineligible') : 'deferred';
+    }
+    let lane: Lane;
+    try {
+      lane = this.lanes.get(target) ?? (await this.laneAfterClose(target));
+    } catch (e) {
+      const reason = e instanceof LaneUnavailableError ? e.code : 'unavailable';
+      if (
+        e instanceof LaneUnavailableError &&
+        (e.code === 'agent_unavailable' || e.code === 'launch_conflict' || e.code === 'not_found')
+      ) {
+        return failAnswer(reason);
+      }
+      return meta.standing === 'answer' ? failAnswer(reason) : 'deferred';
+    }
+    if (meta.standing === 'answer' && !this.ioRuleEngine.isGrantInputActive(meta.inputId)) {
+      return 'dead';
+    }
+    const input: InputRecord = {
+      inputId: meta.inputId,
+      origin: {
+        kind: 'system',
+        principal: { id: 'system:rule', labels: ['system'] },
+        evidence: 'device_only',
+        via: `rule:${meta.ruleId}`,
+        adapter: 'rule',
+      },
+      content: [{ type: 'text', text: item.body ?? item.summary }],
+      replyRoute: localRoute(target),
+      source: { kind: 'inbox_wake', hop: (item.hop ?? 0) + 1 },
+      channelContext: { channel: 'local' },
+      ...(meta.delegationChain && meta.delegationChain.length > 0
+        ? { delegationChain: [...meta.delegationChain] }
+        : {}),
+    };
+    const r = await lane.command(
+      { type: 'input', sessionKey: target, input, mode: 'queue' },
+      {
+        decided: (res) => {
+          if (res.ok) markDelivered();
+        },
+      },
+    );
+    if (r.ok) return 'delivered';
+    if (
+      r.reason === 'not_found' ||
+      r.reason === 'session_ended' ||
+      r.reason === 'observe_gone' ||
+      r.reason === 'read_only' ||
+      r.reason === 'terminal_owner_only'
+    ) {
+      return failAnswer(r.reason);
+    }
+    return meta.standing === 'answer' ? failAnswer(r.reason) : 'deferred';
   }
 
   /** Whether `origin` carries owner standing for timers/schedules (owner principal, host connection, or system config). */
@@ -13924,14 +14197,14 @@ ${a.summary}` }],
           this.modules.prepareHandover(),
         ]);
         for (const id of prep.timedOut) timedOut.push(`module.prepareHandover:${id}`);
-        // TS-7 / RQ-8: pass up open `pending_agent` requests to `human` before handover so a
-        // rolled-back binary never encounters an unrecognized `resolver.kind === 'agent'`.
+        // TS-7 / RQ-8: pass on open `pending_agent` requests to `human` before handover so the
+        // replacement slot adopts clean human-waiting requests with durable `executed_steps_json`.
         await track(
-          Promise.all([...this.lanes.values()].map((l) => l.passUpPendingAgentRequests('host_handover').catch(() => []))),
+          this.ioRuleEngine.passOnAllPendingAgent('host_handover').catch(() => []),
           3000,
-          'appointed.handover',
+          'ioRules.handover',
         );
-        runSafe('appointed.stop', () => this.appointed.stop());
+        runSafe('ioRules.stop', () => this.ioRuleEngine.stop());
         await this.drainLanesAndHarnesses(stopReason, track);
         await track(Promise.all(this.compositors.map((c) => c.stop())), 5000, 'compositors.stop');
         await track(this.feedDeliverer.stop(), 1500, 'feedDeliverer.stop');
@@ -13982,7 +14255,7 @@ ${a.summary}` }],
       runSafe('watches.stop', () => this.watches.stop());
       runSafe('waits.stop', () => this.waits.stop());
       runSafe('listen.stop', () => this.listen.stop());
-      runSafe('appointed.stop', () => this.appointed.stop());
+      runSafe('ioRules.stop', () => this.ioRuleEngine.stop());
       await track(this.applying, 5000, 'channels.applying');
       this.refusingInboundReason = GATEWAY_STOPPING;
       this.refusingInbound = true;
