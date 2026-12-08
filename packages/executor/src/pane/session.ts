@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
   execCid,
+  mergePaneStartupPolicy,
   removeSessionFile,
   type Decision,
   type ExecPaneOpen,
@@ -14,14 +15,17 @@ import {
   type InputRecord,
   type MediaBlock,
   type ObserveDeclaration,
+  type PaneStartupPolicy,
   type RunSpec,
   type SteerResult,
 } from '@agents-io/protocol';
 import type { ExecutorBlobClient } from '../blobs.js';
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
+import { expandHome } from '../paths.js';
+import { shortenHome } from '../query.js';
 import { fileKeyOf, procStat } from '../observe/discover.js';
-import { answerLaunchPrompt, harnessLabel, PaneCards, type CardsPace } from '../observe/cards.js';
+import { answerLaunchPrompt, harnessLabel, PaneCards, textNamesDir, type CardsPace } from '../observe/cards.js';
 import {
   checkPaneIdleEmpty,
   delayFor,
@@ -250,6 +254,13 @@ export class PaneHarness implements HarnessAdapter {
       const server: PaneServer = { name: want ?? 'default', isDefault: want === undefined || want === 'default' };
       return this.track(new PaneSession({ deps: d, pace, driver, args, opt, server, again: opt.again.nativeId }));
     }
+    const exeCheck = driver.checkExecutable(opt.instance, d.env, args.cwd, {
+      ...(args.env ? { env: args.env } : {}),
+      ...(args.unsetEnv ? { unsetEnv: args.unsetEnv } : {}),
+    });
+    if (!exeCheck.ok) {
+      throw coded('pane_start_failed', exeCheck.reason, { step: 'launch', reason: 'program_missing' });
+    }
     const { server, tab, shellPid } = await openTab(d, pace, args.cwd, opt);
     const where = paneWhere(server, tab.pane, tab);
     const s = this.track(new PaneSession({ deps: d, pace, driver, args, opt, server, tab, shellPid }));
@@ -329,20 +340,56 @@ export interface LaunchAutoContext {
   isolatedPosture?: boolean;
   permissionMode?: string;
   injectedApiKey?: boolean;
+  /** Working directory of the pane session (matched against `policy.trustRoots`). */
+  cwd?: string;
+  /** Composed machine + agent startup prompt policy (default: ask for folder trust). */
+  policy?: PaneStartupPolicy;
 }
 
 export type LaunchPolicyDecision = { action: 'terminal' } | { action: 'request' } | { action: 'auto'; targetOption: number };
 
 const TRUST_YES_LABEL = /^(?:yes,?\s*(?:i trust this folder|proceed|continue)|trust and continue)\b/i;
 
-/** Pure launch-time prompt policy (`origin: "pane"` only): decides whether a startup menu is auto-answered, surfaced as a card, or terminal-only. */
+function canonicalDir(p: string): string {
+  const abs = resolve(expandHome(p));
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** True iff `cwd` is equal to or strictly inside one of `roots` (after `~` expansion and realpath). */
+export function isTrustedDir(cwd: string | undefined, roots: readonly string[] | undefined): boolean {
+  if (!cwd || !roots?.length) return false;
+  const realCwd = canonicalDir(cwd);
+  for (const root of roots) {
+    if (!root) continue;
+    const realRoot = canonicalDir(root);
+    const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    if (realCwd === realRoot || realCwd.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure launch-time prompt policy (`origin: "pane"` only): decides whether a startup menu is
+ * auto-answered, surfaced as a request card, or terminal-only.
+ * Default for folder trust is to ask (`action: 'request'`); auto-answering requires deployment
+ * policy (`policy.trust === 'auto'` or `cwd` under `policy.trustRoots`).
+ */
 export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): LaunchPolicyDecision {
   if (menu.promptClass === 'login') return { action: 'terminal' };
+  const policy = ctx.policy;
   if (menu.promptClass === 'trust') {
+    if (policy?.trust === 'ask') return { action: 'request' };
+    const allowed = policy?.trust === 'auto' || isTrustedDir(ctx.cwd, policy?.trustRoots);
+    if (!allowed) return { action: 'request' };
     const yes = menu.options.find((o) => TRUST_YES_LABEL.test(o.label) && !o.held);
     return yes ? { action: 'auto', targetOption: yes.n } : { action: 'request' };
   }
   if (menu.promptClass === 'cosmetic') {
+    if (policy?.cosmetic === 'ask') return { action: 'request' };
     const pick =
       menu.options.find((o) => /^skip\b/i.test(o.label) && !o.held) ??
       menu.options.find((o) => o.n === menu.cursor && !o.held) ??
@@ -350,10 +397,12 @@ export function launchAutoPolicy(menu: PaneMenu, ctx: LaunchAutoContext): Launch
     return pick ? { action: 'auto', targetOption: pick.n } : { action: 'request' };
   }
   if (menu.promptClass === 'bypass_warning') {
+    if (policy?.bypassWarning === 'ask') return { action: 'request' };
     const accept = !ctx.isolatedPosture && ctx.permissionMode === 'bypassPermissions' ? menu.options.find((o) => /^yes,?\s*i accept\b/i.test(o.label) && !o.held) : undefined;
     return accept ? { action: 'auto', targetOption: accept.n } : { action: 'request' };
   }
   if (menu.promptClass === 'api_key') {
+    if (policy?.apiKey === 'ask') return { action: 'request' };
     const yes = ctx.injectedApiKey === true ? menu.options.find((o) => /^yes\b/i.test(o.label) && !o.held) : undefined;
     return yes ? { action: 'auto', targetOption: yes.n } : { action: 'request' };
   }
@@ -416,6 +465,7 @@ export class PaneSession implements HarnessSession {
   get hasOpenTurn(): boolean {
     return (
       this.phase === 'launching' ||
+      this.phase === 'starting' ||
       this.parser?.turnOpen === true ||
       this.input.busy ||
       this.cards.isAnswering ||
@@ -454,8 +504,9 @@ export class PaneSession implements HarnessSession {
   private readonly driver: PaneDriver;
   /** Which terminal UI screen grammar this session reads (`claude-code`, `agy`, or `codex`). */
   private readonly kind: ScreenKind;
-  /** Launch-prompt fingerprints already auto-answered (`origin: "pane"`), so stale reads never retry the same prompt. */
+  /** Launch-prompt fingerprints already auto-answered (or exhausted retries) (`origin: "pane"`), so stale reads never retry forever. */
   private readonly autoAnsweredFps = new Set<string>();
+  private readonly autoAnswerTries = new Map<string, number>();
   /** Typed input (step 2) and the receipts that make a native turn the host's (the first message's too). */
   private readonly input: PaneInput;
   /** Menus as cards and stop (step 3). */
@@ -559,8 +610,9 @@ export class PaneSession implements HarnessSession {
       key: port?.key ? (cid, key) => port.key!(cid, key) : undefined,
       emit: (events) => this.signal(events),
       base: () => `m:${this.uuid ?? this.launchId ?? 'pane'}`,
-      turn: () => (this.parser?.turnOpen ? this.parser.turnId : undefined),
+      turn: () => (this.parser?.turnOpen ? this.parser.turnId : this.phase === 'starting' && this.hostTurn && !this.hostTurn.done ? this.hostTurn.turnId : undefined),
       cwd: () => this.realCwd,
+      isStartup: () => this.phase === 'starting',
       mark: () => this.parser?.toolResults,
       ...(port?.keyed ? { keyed: (cid: string) => port.keyed!(cid) } : {}),
       beforeOpen: () => this.watch.beforeOpen(),
@@ -811,6 +863,13 @@ export class PaneSession implements HarnessSession {
         forLaunch: true,
       });
       if (!this.tab) {
+        const exeCheck = this.driver.checkExecutable(this.o.opt.instance, this.o.deps.env, this.o.args.cwd, {
+          ...(this.o.args.env ? { env: this.o.args.env } : {}),
+          ...(this.o.args.unsetEnv ? { unsetEnv: this.o.args.unsetEnv } : {}),
+        });
+        if (!exeCheck.ok) {
+          throw coded('pane_start_failed', exeCheck.reason, { step: 'launch', reason: 'program_missing' });
+        }
         // Step 1c: started again in one new tab, under this command's cid (a copy of it never asks for a second).
         const opened = await openTab(this.o.deps, this.o.pace, this.o.args.cwd, this.o.opt, execCid.startTurn(turnId));
         this.tab = opened.tab;
@@ -1350,8 +1409,11 @@ export class PaneSession implements HarnessSession {
     }
     // Step 6: ready once proved AND a fresh screen read shows no menu or dialog (or `start: "now"` idle prompt for `preassignsId: false`).
     const port = this.o.opt.input;
+    const startupPolicy = mergePaneStartupPolicy(deps.settings.startupPolicy, this.o.opt.pane.startupPolicy);
     const launchCtx: LaunchAutoContext = {
       isolatedPosture: this.o.args.isolatedPosture,
+      cwd: this.realCwd,
+      ...(startupPolicy ? { policy: startupPolicy } : {}),
       ...(this.command?.permissionMode !== undefined ? { permissionMode: this.command.permissionMode } : {}),
       ...(this.command?.injectedApiKey !== undefined ? { injectedApiKey: this.command.injectedApiKey } : {}),
     };
@@ -1362,9 +1424,14 @@ export class PaneSession implements HarnessSession {
       lost: () => void (this.recheck = true),
       place: () => ({ workspaceLabel: this.workspaceLabel, tabLabel: this.tabLabel }),
     });
+    const displayCwd = shortenHome(this.realCwd);
     const startupTitle = `${harnessLabel(this.kind)} is waiting at a startup screen in its terminal`;
-    const startupText = (lines?: string) => (lines ? `${lines}\n\nAnswer it in its terminal, ${this.where}.` : `Answer it in its terminal, ${this.where}.`);
+    const startupText = (lines?: string) => {
+      const dirLine = lines && textNamesDir(lines, this.realCwd, displayCwd) ? '' : `Directory: ${displayCwd}\n`;
+      return lines ? `${dirLine}${lines}\n\nAnswer it in its terminal, ${this.where}.` : `${dirLine}Answer it in its terminal, ${this.where}.`;
+    };
 
+    let lastProgressAt = startedAt;
     let lastScreen: string | undefined;
     let lastMenu: PaneMenu | undefined;
     let lastDialog = false;
@@ -1400,9 +1467,10 @@ export class PaneSession implements HarnessSession {
       if (!this.followed && lastMenu && port?.key && this.tab && !this.cards.isAnswering && this.cards.card?.fp !== lastMenu.fp) {
         const policy = launchAutoPolicy(lastMenu, launchCtx);
         if (policy.action === 'auto' && !this.autoAnsweredFps.has(lastMenu.fp)) {
-          this.autoAnsweredFps.add(lastMenu.fp);
           const cid = `l:${this.uuid ?? this.launchId ?? 'pane'}:${lastMenu.promptClass ?? 'launch'}:${lastMenu.fp}`;
-          if (!port.keyed?.(cid)) {
+          if (port.keyed?.(cid)) {
+            this.autoAnsweredFps.add(lastMenu.fp);
+          } else {
             const res = await answerLaunchPrompt({
               pane: startupPane,
               kind: this.kind,
@@ -1412,9 +1480,13 @@ export class PaneSession implements HarnessSession {
               targetOption: policy.targetOption,
               cwd: this.realCwd,
               closed: () => this.closing || this.done,
+              ...(deps.cardsPace?.keySettleMs !== undefined ? { keySettleMs: deps.cardsPace.keySettleMs } : {}),
+              ...(deps.cardsPace?.keyPollMs !== undefined ? { keyPollMs: deps.cardsPace.keyPollMs } : {}),
             });
             if (res === 'answered') {
+              this.autoAnsweredFps.add(lastMenu.fp);
               deps.log?.('info', `pane ${this.where}: auto-answered ${lastMenu.promptClass ?? 'launch'} prompt at launch`);
+              lastProgressAt = Date.now();
               lastScreen = undefined;
               lastMenu = undefined;
               lastDialog = false;
@@ -1422,17 +1494,23 @@ export class PaneSession implements HarnessSession {
               await this.pause(pace.pollMs);
               continue;
             }
+            const tries = (this.autoAnswerTries.get(lastMenu.fp) ?? 0) + 1;
+            this.autoAnswerTries.set(lastMenu.fp, tries);
+            if (tries >= 2) this.autoAnsweredFps.add(lastMenu.fp);
           }
         }
       }
-      const timedOut = Date.now() - startedAt >= deps.settings.startTimeoutMs;
       const isFeedback = lastScreen !== undefined && isFeedbackPrompt(this.kind, lastScreen);
-      if (!isFeedback && (lastMenu !== undefined || lastDialog || this.herdrBlocked || timedOut)) {
+      const activeStartupPrompt = !isFeedback && (lastMenu !== undefined || lastDialog || this.herdrBlocked);
+      if (this.cards.busy || activeStartupPrompt) lastProgressAt = Date.now();
+      const timedOut = Date.now() - lastProgressAt >= deps.settings.startTimeoutMs;
+      if (!isFeedback && (activeStartupPrompt || timedOut)) {
         if (!this.waiting) this.waiting = true;
       }
       if (this.waiting) {
         this.bound();
         await this.watch.poll(true, this.herdrBlocked, { sync: false });
+        if (this.cards.busy) lastProgressAt = Date.now();
         if ((!lastMenu || !this.takesCards()) && !this.cards.busy) {
           const lines = this.cards.unrecognizedText ?? (lastScreen !== undefined ? extractUnrecognizedPrompt(this.kind, lastScreen) : undefined);
           this.watch.sync(this.herdrBlocked || lastDialog || timedOut || (lastMenu !== undefined && !this.takesCards()), {

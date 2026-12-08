@@ -12,6 +12,7 @@ import {
   KeyfileError,
   SecretStore,
   applyScopeAndSecretsToPatches,
+  badPaneStartupPolicy,
   ensurePrivateDir,
   execError,
   filterLaunchFlags,
@@ -2287,7 +2288,7 @@ export class HostRuntime {
         version: readExecutorVersion(),
         features: [
           EXEC_FEATURES.query,
-          ...(this.paneDeps ? [EXEC_FEATURES.pane] : []),
+          ...(this.paneDeps ? [EXEC_FEATURES.pane, EXEC_FEATURES.paneStartupPolicy] : []),
           EXEC_FEATURES.models,
           EXEC_FEATURES.respond,
           EXEC_FEATURES.respondDriven,
@@ -2703,6 +2704,8 @@ export class HostRuntime {
     let args = planned;
     const d = this.paneDeps;
     if (!d) return fail(execError('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }));
+    const badStartup = c.pane?.startupPolicy ? badPaneStartupPolicy(c.pane.startupPolicy) : undefined;
+    if (badStartup) return fail(execError('bad_command', `open.pane.startupPolicy: ${badStartup}`));
     const driver = paneDriverFor(inst.kind);
     if (!driver || inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
     const sup = driver.supports(inst);
@@ -2756,7 +2759,6 @@ export class HostRuntime {
     }
     // A conversation to resume in a first tab (not this binding's own) is not taken yet.
     if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming another conversation in a new tab is not built; nothing was opened', { reason: 'resume' }));
-    await this.evictIdleTabsIfNeeded();
     // Its first launch (now, or at the first startTurn): with this machine's launch material.
     const lm = await this.withLaunchMaterial(inst, args, 'pane');
     if (!lm.ok) return fail(lm.error);
@@ -2781,6 +2783,15 @@ export class HostRuntime {
     const withEnv = await this.withSessionEnv(c.bid, inst, inst, args, true, resolution, tok);
     if (!withEnv.ok) return fail(withEnv.error);
     args = withEnv.args;
+    const exeCheck = driver.checkExecutable(inst, d.env, args.cwd, {
+      ...(args.env ? { env: args.env } : {}),
+      ...(args.unsetEnv ? { unsetEnv: args.unsetEnv } : {}),
+    });
+    if (!exeCheck.ok) {
+      await withEnv.credProxy?.close().catch(() => undefined);
+      return fail(execError('pane_start_failed', exeCheck.reason, { step: 'launch', reason: 'program_missing' }));
+    }
+    await this.evictIdleTabsIfNeeded();
     const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs, withEnv.credProxy);
     if (!opened.ok) return fail(opened.error);
     // A resolved model's settings reach the terminal UI through the launcher only (its local socket, PL-2, PL-9).

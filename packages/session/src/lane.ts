@@ -4065,9 +4065,18 @@ export class Lane {
       resolver = { kind: 'auto', decision: { kind: 'deny' } };
     }
     if (resolver.kind !== 'human' && resolver.kind !== 'host') {
-      const owner = ctx.owner ?? ctx.inputs.find((i) => i.origin.principal)?.origin.principal?.id;
+      const owners = this.o.ownerPrincipals?.() ?? [];
+      const turnOwner = ctx.owner ?? ctx.inputs.find((i) => i.origin.kind === 'human' && i.origin.principal)?.origin.principal?.id;
+      const principals =
+        turnOwner && (owners.length === 0 || owners.includes(turnOwner))
+          ? [...new Set([turnOwner, ...owners])]
+          : owners.length > 0
+            ? [...owners]
+            : turnOwner
+              ? [turnOwner]
+              : [];
       const route = ctx.replyRoute;
-      resolver = { kind: 'human', principals: owner ? [owner] : [], routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
+      resolver = { kind: 'human', principals, routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
     }
     const now = Date.now();
     const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;

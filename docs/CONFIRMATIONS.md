@@ -17,20 +17,20 @@ Each cell uses one canonical state (`policy`, `request`, `terminal`, `unsupporte
 
 | # | Confirmation Kind | Headless: Claude Code | Headless: Codex | Headless: Antigravity (`agy acp`) | Headless: ACP | Pane Launch (`origin: "pane"`): Claude Code | Pane Launch (`origin: "pane"`): Codex / `agy` | Observed `herdr`: Claude Code | Observed `herdr`: Codex | Observed `herdr`: Antigravity (`agy`) | Observed Outside `herdr` | Tested Fixtures & Stubs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `folder_trust` | `policy` | `policy` | `policy` | `policy` | `policy` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-folder-trust.txt`, `codex-folder-trust.txt`, `agy-folder-trust.txt` |
-| 2 | `first_run_onboarding` | `policy` | `policy` | `policy` | `policy` | `policy` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-first-run-theme.txt`, `claude-security-notes.txt`, `claude-api-key-approval.txt` |
-| 3 | `file_access` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-read-outside.txt`, `agy-file-access.txt` (idle), `screen.test.ts` (active `agy` file access) |
-| 4 | `shell_command` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-bash-command.txt`, `claude-2.1-bash-menu.ansi.txt`, `claude-2.1-bash-menu.plain.txt`, `codex-shell-approval.txt`, `agy-command.txt` (idle), `screen.test.ts` (active `agy` command) |
-| 5 | `file_edit` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-create-file.txt`, `claude-create-file-outside.txt`, `codex-patch-approval.txt`, `agy-create-outside.txt` (idle), `screen.test.ts` (active `agy` create/edit) |
-| 6 | `tool_call` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-read-outside.txt`, `harness/acp/test/acp.test.ts` |
-| 7 | `url_fetch` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `agy-url.txt` (idle), `screen.test.ts` (active `agy` URL), `harness/acp/test/acp.test.ts` (ACP URL elicitation) |
-| 8 | `sandbox_elevation` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-bypass-warning.txt`, `codex-shell-approval.txt` |
-| 9 | `login_auth` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `unsupported` | `terminal` | `terminal` | `terminal` | `terminal` | `claude-login-method.txt`, `codex-login-method.txt`, `claude-api-401-retry.txt` |
-| 10 | `survey_update` | `policy` | `policy` | `policy` | `policy` | `policy` | `unsupported` | `policy` | `policy` | `policy` | `terminal` | `claude-idle-update-footer.txt`, `claude-denied.txt`, `claude-idle-real-profile.txt`, `codex-idle.txt`, `codex-update-prompt.txt`, `agy-idle.txt`, `input.local.test.ts` & `confirmations-contract.test.ts` (`agy` feedback survey) |
-| 11 | `user_question` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-question.txt`, `codex-question.txt`, `agy-question.txt` |
-| 12 | `plan_approval` | `request` | `request` | `request` | `request` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-plan-exit.txt` |
-| 13 | `continue_retry` | `policy` | `policy` | `policy` | `policy` | `request` | `unsupported` | `request` | `request` | `request` | `terminal` | `claude-api-529-error.txt`, `claude-security-notes.txt`, `confirmations-contract.test.ts` (`novelContinue` across all 3 harnesses) |
-| 14 | `unrecognized_dialog` | `request` | `policy` | `request` | `request` | `terminal` | `unsupported` | `terminal` | `terminal` | `terminal` | `terminal` | `confirmations-contract.test.ts` (novel menu & dialog contracts) |
+| 1 | `folder_trust` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-folder-trust.txt`, `codex-folder-trust.txt`, `agy-folder-trust.txt` |
+| 2 | `first_run_onboarding` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `terminal` | `claude-first-run-theme.txt`, `claude-security-notes.txt`, `claude-api-key-approval.txt` |
+| 3 | `file_access` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-read-outside.txt`, `agy-file-access.txt` (idle), `screen.test.ts` (active `agy` file access) |
+| 4 | `shell_command` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-bash-command.txt`, `claude-2.1-bash-menu.ansi.txt`, `claude-2.1-bash-menu.plain.txt`, `codex-shell-approval.txt`, `agy-command.txt` (idle), `screen.test.ts` (active `agy` command) |
+| 5 | `file_edit` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-create-file.txt`, `claude-create-file-outside.txt`, `codex-patch-approval.txt`, `agy-create-outside.txt` (idle), `screen.test.ts` (active `agy` create/edit) |
+| 6 | `tool_call` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-read-outside.txt`, `harness/acp/test/acp.test.ts` |
+| 7 | `url_fetch` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `agy-url.txt` (idle), `screen.test.ts` (active `agy` URL), `harness/acp/test/acp.test.ts` (ACP URL elicitation) |
+| 8 | `sandbox_elevation` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-bypass-warning.txt`, `codex-shell-approval.txt` |
+| 9 | `login_auth` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `claude-login-method.txt`, `codex-login-method.txt`, `claude-api-401-retry.txt` |
+| 10 | `survey_update` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `policy` | `terminal` | `claude-idle-update-footer.txt`, `claude-denied.txt`, `claude-idle-real-profile.txt`, `codex-idle.txt`, `codex-update-prompt.txt`, `agy-idle.txt`, `input.local.test.ts` & `confirmations-contract.test.ts` (`agy` feedback survey) |
+| 11 | `user_question` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-question.txt`, `codex-question.txt`, `agy-question.txt` |
+| 12 | `plan_approval` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-plan-exit.txt` |
+| 13 | `continue_retry` | `policy` | `policy` | `policy` | `policy` | `request` | `request` | `request` | `request` | `request` | `terminal` | `claude-api-529-error.txt`, `claude-security-notes.txt`, `confirmations-contract.test.ts` (`novelContinue` across all 3 harnesses) |
+| 14 | `unrecognized_dialog` | `request` | `policy` | `request` | `request` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `terminal` | `confirmations-contract.test.ts` (novel menu & dialog contracts) |
 
 > Notes on matrix states:
 > - **Row 8 (`sandbox_elevation`)**: default and isolated Claude Code profiles route elevation / bypass prompts as `high`-risk `request`s; explicit non-isolated `bypassPermissions` profiles resolve them via `policy` (headless `allowDangerouslySkipPermissions: true`, pane `launchAutoPolicy`).
@@ -40,15 +40,15 @@ Each cell uses one canonical state (`policy`, `request`, `terminal`, `unsupporte
 
 ### Launch-time auto-policy (`origin: "pane"`)
 
-When agents-io launches a terminal session (`origin: "pane"`, never on hand-opened observed sessions), `launchAutoPolicy` resolves launch screens strictly from the owner's launch profile and environment (no separate config knobs):
+When agents-io launches a terminal session (`origin: "pane"`, never on hand-opened observed sessions), `launchAutoPolicy` composes the machine's `pane.startupPolicy` with any per-agent `agents.<name>.startupPolicy` (agent fields override machine fields; default is to ask):
 
-- **Folder trust** (`promptClass: "trust"`): auto-accepted (the owner explicitly chose `cwd`).
-- **Cosmetic / informational first-run** (`promptClass: "cosmetic"`): default Enter / Skip (theme picker, security notes).
-- **Bypass-permissions warning** (`promptClass: "bypass_warning"`): auto-accepted **only** when `!isolatedPosture && permissionMode === "bypassPermissions"`; otherwise opens as a `high`-risk `request`.
-- **Custom API key approval** (`promptClass: "api_key"`): auto-accepted **only** when agents-io explicitly injected a non-empty `ANTHROPIC_API_KEY` via instance or model env (and did not unset it); ambient inherited env vars open as a `high`-risk `request`.
+- **Folder trust** (`promptClass: "trust"`): **asked as a standard `request` by default** (with the directory and program named, answerable from the inbox, rules' channels, or CLI, with no deadline of its own). Auto-accepted only when `startupPolicy.trust === "auto"` or the session's canonical working directory is under `startupPolicy.trustRoots` (unless overridden by `startupPolicy.trust === "ask"`).
+- **Cosmetic / informational first-run** (`promptClass: "cosmetic"`): default Enter / Skip (theme picker, security notes), or asked as a `request` when `startupPolicy.cosmetic === "ask"`.
+- **Bypass-permissions warning** (`promptClass: "bypass_warning"`): auto-accepted **only** when `!isolatedPosture && permissionMode === "bypassPermissions"` and `startupPolicy.bypassWarning !== "ask"`; otherwise opens as a `high`-risk `request`.
+- **Custom API key approval** (`promptClass: "api_key"`): auto-accepted **only** when agents-io explicitly injected a non-empty `ANTHROPIC_API_KEY` via instance or model env (and did not unset it) and `startupPolicy.apiKey !== "ask"`; ambient inherited env vars open as a `high`-risk `request`.
 - **Login / sign-in** (`promptClass: "login"`): **never** auto-answered; always opens as a choiceless `terminal` request (`allowedDecisions: []`).
 
-A launched pane transitions to `ready` only after both process/session binding is live **and** a fresh `herdr` screen read confirms no menu or dialog remains on screen, so the first user message is never pasted into a startup prompt.
+A launched pane transitions to `ready` only after both process/session binding is live **and** a fresh `herdr` screen read confirms no menu or dialog remains on screen, so the first user message is never pasted into a startup prompt. While waiting at a startup screen, the tab stays open and is exempt from idle/LRU eviction.
 
 ### Terminal input notes
 

@@ -130,6 +130,7 @@ function makeMachineEnv(
   tag: string,
   opts: {
     paneConfig?: Record<string, unknown>;
+    trustWork?: boolean;
     claudeEnv?: Record<string, string>;
     codexEnv?: Record<string, string>;
     agyEnv?: Record<string, string>;
@@ -218,7 +219,13 @@ rl.on('close', () => process.exit(0));
       cwdRoots: [work],
       defaultCwd: work,
       observe: { enabled: false, herdrPath: herdrBin },
-      pane: { startTimeoutMs: 10_000, closeWaitMs: 5_000, closeExitedMs: 500, ...opts.paneConfig },
+      pane: {
+        startTimeoutMs: 10_000,
+        closeWaitMs: 5_000,
+        closeExitedMs: 500,
+        ...(opts.trustWork ? { startupPolicy: { trustRoots: [work] } } : {}),
+        ...opts.paneConfig,
+      },
     }),
   );
 
@@ -436,8 +443,9 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     expect(herdrOf(m).panes).toHaveLength(1);
   }, 120_000);
 
-  it('codex: -i image Turn 1, real codex-folder-trust auto-answered, post-launch nativeId proof, real codex-shell-approval -> respond, Turn 2 file, /compact, honest caps, resume', async () => {
+  it('codex: -i image Turn 1, real codex-folder-trust auto-answered via startupPolicy.trustRoots, post-launch nativeId proof, real codex-shell-approval -> respond, Turn 2 file, /compact, honest caps, resume', async () => {
     const m = makeMachineEnv('codex', {
+      trustWork: true,
       codexEnv: {
         STUB_TRUST_SCREEN: join(SCREENS, 'codex-folder-trust.txt'),
         STUB_APPROVAL_SCREEN: join(SCREENS, 'codex-shell-approval.txt'),
@@ -563,7 +571,7 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     const refImg1 = await putBlob(img1, 'image/png', 'agy1.png');
     const refFile2 = await putBlob(file2, 'text/markdown', 'readme.md');
 
-    // agy Turn 1 with image attachment (trust screen auto-answered)
+    // agy Turn 1 with image attachment (trust screen asks by default -> answered via resolve)
     const created = await owner.createSession({
       machine: 'box-agy',
       harness: 'agy',
@@ -577,8 +585,12 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
         ],
       },
     });
-    expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'started' } });
+    expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'waiting' } });
     const key = created.sessionKey;
+
+    const trustReq = await waitFor('agy trust card', () => events(key).find((e) => e.body.t === 'request.opened'), 30_000, () => diag(m));
+    const trustReqId = (trustReq.body as { requestId: string }).requestId;
+    await owner.command({ type: 'resolve', sessionKey: key, requestId: trustReqId, decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } } });
 
     await waitFor('agy turn 1 complete', () => events(key).find((e) => e.body.t === 'turn.completed'), 30_000, () => diag(m));
     const st1 = readJsonl<{ argv: string[]; id: string }>(m.agyRecord)[0]!;
@@ -589,7 +601,12 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
 
     // Real captured agy-question.txt -> card opened & answered via resolve (with in-place rewrite)
     await owner.input(key, 'trigger-question');
-    const reqOpened = await waitFor('agy question card', () => events(key).find((e) => e.body.t === 'request.opened'), 30_000, () => diag(m));
+    const reqOpened = await waitFor(
+      'agy question card',
+      () => events(key).find((e) => e.body.t === 'request.opened' && (e.body as { requestId: string }).requestId !== trustReqId),
+      30_000,
+      () => diag(m),
+    );
     await owner.command({ type: 'resolve', sessionKey: key, requestId: (reqOpened.body as { requestId: string }).requestId, decision: { kind: 'answer', answers: { menu: 'Red' } } });
     await waitFor('agy question complete', () => events(key).filter((e) => e.body.t === 'turn.completed').length >= 2, 30_000, () => diag(m));
     expect(events(key).some((e) => e.body.t === 'text.snapshot' && (e.body as { text?: string }).text === 'agy answered: Red')).toBe(true);

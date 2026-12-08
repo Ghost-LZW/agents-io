@@ -12,6 +12,7 @@ import {
   type HarnessPlace,
   type HarnessSession,
   type InputRecord,
+  type PaneStartupPolicy,
   type RunSpec,
   type SessionEnvSupport,
   type SteerResult,
@@ -102,7 +103,7 @@ export interface RemoteHarnessOptions {
    * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
    * absent: the instance's `remoteCwd`, else the machine's default).
    */
-  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined };
+  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string; startupPolicy?: PaneStartupPolicy } | undefined; namedOf?(sessionKey: string): string | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -336,7 +337,17 @@ export class RemoteHarness implements HarnessAdapter {
       ...(args.instructions !== undefined ? { instructions: args.instructions } : {}),
       ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),
       ...(args.isolatedPosture ? { isolatedPosture: true } : {}),
-      ...(pane ? { pane: { start: 'turn', ...(pane.label ? { label: pane.label.slice(0, 40) } : {}) } } : {}),
+      ...(pane
+        ? {
+            pane: {
+              start: 'turn',
+              ...(pane.label ? { label: pane.label.slice(0, 40) } : {}),
+              ...(pane.startupPolicy && (host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.paneStartupPolicy)
+                ? { startupPolicy: pane.startupPolicy }
+                : {}),
+            },
+          }
+        : {}),
       ...(named !== undefined ? { namedModel: named } : {}),
     });
     if (!host.isLive(m.machine_id)) {

@@ -40,7 +40,7 @@ interface ManifestFixture {
   menu: ManifestMenu | null;
   cardRisk: 'low' | 'medium' | 'high' | null;
   allowedDecisions: string[] | null;
-  launchPolicy: 'idle' | 'auto' | 'request' | 'terminal' | { default: 'request'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto' };
+  launchPolicy: 'idle' | 'auto' | 'request' | 'terminal' | { default: 'request'; injectedApiKey?: 'auto'; bypassPermissions?: 'auto'; trustedRoot?: 'auto' };
   surfaceOutcome: 'policy' | 'request' | 'terminal';
 }
 
@@ -147,6 +147,12 @@ describe('confirmations contract (docs/CONFIRMATIONS.md + fixtures/screens/manif
         if (entry.launchPolicy.bypassPermissions) {
           assertAutoTarget(entry.file, m, launchAutoPolicy(m, { permissionMode: 'bypassPermissions' }));
           expect(launchAutoPolicy(m, { permissionMode: 'bypassPermissions', isolatedPosture: true }).action, `${entry.file}: launchAutoPolicy isolatedPosture blocks bypass`).toBe('request');
+        }
+        if (entry.launchPolicy.trustedRoot) {
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'] } }));
+          expect(launchAutoPolicy(m, { cwd: '/untrusted/other', policy: { trustRoots: ['/workspace'] } }).action, `${entry.file}: outside trustRoots asks`).toBe('request');
+          expect(launchAutoPolicy(m, { cwd: entry.cwd, policy: { trustRoots: ['/workspace'], trust: 'ask' } }).action, `${entry.file}: explicit trust ask overrides trustRoots`).toBe('request');
+          assertAutoTarget(entry.file, m, launchAutoPolicy(m, { cwd: entry.cwd, policy: { trust: 'auto' } }));
         }
       }
     }

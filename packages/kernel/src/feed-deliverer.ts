@@ -200,6 +200,8 @@ export interface FeedDelivererDeps {
   hasPendingRequest: (sessionKey: string, requestId: string) => boolean;
   resolveRequest: (sessionKey: string, requestId: string, decision: Decision, origin: Origin) => Promise<CommandResult>;
   isOwnerObservedSession: (sessionKey: string) => boolean;
+  /** True for owner-eligible screen-card sessions (observed or non-isolated pane-hosted). */
+  isOwnerScreenSession?: (sessionKey: string) => boolean;
   agentOf: (sessionKey: string) => string | undefined;
   channelFor: (route: { channel: string; account: string }) => { adapter: ChannelAdapter; account: string } | undefined;
   configuredAccounts: (channel: string) => string[];
@@ -826,7 +828,7 @@ export class FeedDeliverer {
     const owners = this.ownersSet();
     if (owners.size === 0) return;
     const hasOwnerPrincipal = req.resolver.principals.some((p) => owners.has(p));
-    const observedOwner = req.resolver.principals.length === 0 && this.d.isOwnerObservedSession(sessionKey);
+    const observedOwner = req.resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey);
     if (!hasOwnerPrincipal && !observedOwner) return;
 
     const category = requestCategory(req);
@@ -984,7 +986,7 @@ export class FeedDeliverer {
       req.resolver?.kind === 'human' &&
       owners.size > 0 &&
       (req.resolver.principals.some((p) => owners.has(p)) ||
-        (req.resolver.principals.length === 0 && this.d.isOwnerObservedSession(sessionKey)));
+        (req.resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey)));
 
     const category = requestCategory(req);
     const itemKey = `req:${sessionKey}/${turnKey}/${req.requestId}:rem:${stage}`;

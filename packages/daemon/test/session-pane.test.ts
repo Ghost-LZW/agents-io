@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ClientResultFrame, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
-import { FakeHarness } from '@agents-io/testkit';
+import { ClientResultFrame, SessionCreateAnswer, errors, type Decision, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PaneStartupPolicy, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
+import { FakeChannel, FakeHarness } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { paneColumn } from '../src/cli.js';
@@ -927,5 +927,265 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       placement: { machine: 'local', hosting: 'headless' },
     });
     await until(() => wLocal.gw.hub.log.read(localCreate.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+  });
+
+  it('startup screen card on CLI-created and event-started pane sessions reaches inbox and io.rules channels (origin: hosted), waits with no deadline, completes turn when answered, propagates agent startupPolicy, and falls back to headless on missing program #PL-9 #OV-5', async () => {
+    const receivedDecisions: Array<{ sessionKey: string; requestId: string; decision: Decision }> = [];
+    const openedPanes: Array<{ sessionKey: string; pane: { label?: string; startupPolicy?: PaneStartupPolicy } | undefined }> = [];
+    const startupFake = new FakeHarness(async (t) => {
+      const entry = openedPanes.at(-1);
+      const pane = entry?.pane;
+      const sessionKey = entry?.sessionKey ?? '';
+      if (pane) {
+        t.emit({
+          t: 'session.bound',
+          nativeId: `uuid-startup-${openedPanes.length}`,
+          observe: {
+            input: 'none',
+            answers: 'screen',
+            interrupt: 'none',
+            fidelity: 'transcript',
+            where: 'herdr w1:p3',
+            pane: PANE,
+            origin: 'pane',
+            starting: true,
+            note: 'answer the screen in herdr w1:p3 first',
+          },
+        });
+        const reqId = `m:uuid-startup-${openedPanes.length}:abcdef01:${t.turnId.slice(-6)}`;
+        t.emit({
+          t: 'request.opened',
+          requestId: reqId,
+          kind: 'question',
+          title: 'Claude Code asks in herdr w1:p3: Quick safety check: Is this a project you created or one you trust?',
+          risk: {},
+          inputPreview: 'Accessing workspace:\n/workspace/app\nClaude Code will be able to read, edit, and execute files here.',
+          questions: [
+            {
+              id: 'menu',
+              text: 'Quick safety check: Is this a project you created or one you trust?',
+              header: 'Accessing workspace:',
+              options: [{ label: 'No, exit' }, { label: 'Yes, I trust this folder' }],
+            },
+          ],
+          allowedDecisions: ['answer', 'deny'],
+          allowAlways: false,
+          defaultDeny: false,
+        });
+        const d = await t.waitDecision(reqId);
+        receivedDecisions.push({ sessionKey, requestId: reqId, decision: d });
+        t.emit({
+          t: 'session.bound',
+          nativeId: `uuid-startup-${openedPanes.length}`,
+          observe: {
+            input: 'pane',
+            answers: 'screen',
+            interrupt: 'keys',
+            fidelity: 'transcript',
+            where: 'herdr w1:p3',
+            pane: PANE,
+            origin: 'pane',
+            note: 'messages are typed into herdr w1:p3',
+          },
+        });
+      }
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    });
+
+    const machine: PlacementMachine = {
+      name: 'box-a',
+      self: false,
+      hostname: 'box-a.example',
+      state: 'ready',
+      kinds: ['claude-code'],
+      defaultCwd: '/workspace/app',
+      features: ['query', 'pane', 'pane.startupPolicy', 'respond'],
+      instances: [{ target: 'claude', kind: 'claude-code' }],
+      pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'pane', kinds: ['claude-code'] },
+      observed: [],
+    };
+    const mod: ModuleManifest = {
+      id: 'box-startup',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [machine],
+          adapterFor: (m, target, x): HarnessAdapter => ({
+            id: `@${m}/${target}`,
+            probe: () => startupFake.probe(),
+            open: async (args) => {
+              openedPanes.push({ sessionKey: args.sessionKey, pane: x.paneOf?.(args.sessionKey) });
+              return startupFake.open(args);
+            },
+            placeOf: (key): HarnessPlace => ({
+              machine: m,
+              machineId: 'm_aaaaaaaaaaaaaaaaaaaa',
+              hostname: 'box-a.example',
+              target,
+              kind: 'claude-code',
+              cwd: x.cwdOf(key) ?? '/workspace/app',
+            }),
+          }),
+          query: async () => ({ cwd: '/workspace/app', target: 'claude', kind: 'claude-code', pane: { state: 'ready', server: 'default' } }),
+        },
+      }),
+    };
+
+    const notifyCh = new FakeChannel('notify-ch');
+    const w = await daemon({
+      raw: {
+        ...raw(),
+        harnesses: {
+          cc: { use: 'claude-code', run: { model: 'sonnet' } },
+          remoteBox: { use: 'remote', machine: 'box-a', target: 'claude' },
+        },
+        agents: {
+          coder: {
+            harness: 'remoteBox',
+            startupPolicy: { trustRoots: ['~/repos'], cosmetic: 'ask' },
+          },
+        },
+        policy: { owners: ['fake:alice'] },
+        rules: [
+          {
+            id: 'hosted-requests-to-channel',
+            on: ['request'],
+            when: { origin: ['hosted'] },
+            steps: [{ after: '0s', target: { kind: 'channel', channel: 'notify-ch', account: 'default', conversationId: 'owner-dm' }, standing: 'answer' }],
+          },
+        ],
+      },
+      moreChannels: [notifyCh],
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod]),
+    });
+    const c = await w.client();
+
+    // 1. CLI-created session meets startup screen -> waiting + inbox request + io.rules channel delivery + agent startupPolicy passed.
+    const created = await c.createSession({ machine: 'box-a', declares: ['session.pane'], input: hi });
+    expect(created).toMatchObject({ hosting: 'pane', paneStart: { state: 'waiting', pane: PANE } });
+    expect(openedPanes.find((x) => x.sessionKey === created.sessionKey)?.pane?.startupPolicy).toEqual({
+      trustRoots: ['~/repos'],
+      cosmetic: 'ask',
+    });
+
+    await until(() => w.gw.requestsList({ kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' }).ok &&
+      ((w.gw.requestsList({ kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' }) as { ok: true; value: { requests: Array<{ sessionKey: string }> } }).value.requests.some((r) => r.sessionKey === created.sessionKey)));
+    const cliInbox = (w.gw.requestsList({ kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' }) as { ok: true; value: { requests: Array<Record<string, unknown>> } }).value.requests.find((r) => r.sessionKey === created.sessionKey)!;
+    expect(cliInbox).toMatchObject({
+      sessionKey: created.sessionKey,
+      kind: 'question',
+      answerable: true,
+      allowedDecisions: ['answer', 'deny'],
+      title: expect.stringContaining('Claude Code'),
+      inputPreview: expect.stringContaining('/workspace/app'),
+    });
+    expect(cliInbox.expiresAt).toBeUndefined();
+    expect(cliInbox.defaultAt).toBeUndefined();
+    await until(() => notifyCh.sent.some((m) => m.msg.text.includes('Claude Code') || m.msg.text.includes('Quick safety check')));
+
+    const resolved1 = await w.gw.command(
+      { type: 'resolve', sessionKey: created.sessionKey, requestId: String(cliInbox.requestId), decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } } },
+      { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
+    );
+    expect(resolved1).toMatchObject({ ok: true });
+    await until(() => w.gw.hub.log.read(created.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+    expect(receivedDecisions.find((d) => d.sessionKey === created.sessionKey)?.decision).toEqual({
+      kind: 'answer',
+      answers: { menu: 'Yes, I trust this folder' },
+    });
+
+    // 2. Event-started session (no person at CLI: system event via Gateway.laneAfterClose -> ensureDefaultPanePlacement)
+    //    meets the exact same startup screen -> becomes the exact same answerable request in inbox AND rules' channel!
+    const sentBeforeEvent = notifyCh.sent.length;
+    const eventKey = 's:coder:event-wake-1';
+    const eventLane = await w.gw.laneAfterClose(eventKey, 'coder');
+    const eventInput = await eventLane.command({
+      type: 'input',
+      sessionKey: eventKey,
+      input: {
+        inputId: 'in_ev_1',
+        ts: Date.now(),
+        content: [{ type: 'text', text: 'Answer with the single word: ok' }],
+        origin: { kind: 'system', adapter: 'timer', via: 'timer', evidence: 'local_process' },
+        replyRoute: null,
+        channelContext: { kind: 'system' },
+      },
+      mode: 'queue',
+    });
+    expect(eventInput).toMatchObject({ ok: true });
+
+    const ownerOrigin: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' };
+    await until(() => {
+      const r = w.gw.requestsList(ownerOrigin);
+      return r.ok && (r.value as { requests: Array<{ sessionKey: string }> }).requests.some((x) => x.sessionKey === eventKey);
+    });
+    const evInbox = ((w.gw.requestsList(ownerOrigin) as { ok: true; value: { requests: Array<Record<string, unknown>> } }).value.requests).find((x) => x.sessionKey === eventKey)!;
+    expect(evInbox).toMatchObject({
+      sessionKey: eventKey,
+      kind: 'question',
+      answerable: true,
+      allowedDecisions: ['answer', 'deny'],
+      title: expect.stringContaining('Claude Code'),
+      inputPreview: expect.stringContaining('/workspace/app'),
+    });
+    expect(evInbox.expiresAt).toBeUndefined();
+    expect(evInbox.defaultAt).toBeUndefined();
+    await until(() => notifyCh.sent.length > sentBeforeEvent);
+
+    const resolved2 = await w.gw.command(
+      { type: 'resolve', sessionKey: eventKey, requestId: String(evInbox.requestId), decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } } },
+      ownerOrigin,
+    );
+    expect(resolved2).toMatchObject({ ok: true });
+    await until(() => w.gw.hub.log.read(eventKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+
+    // 3. True startup failure (missing program binary -> pane_start_failed with reason: program_missing):
+    //    default falls back to headless with paneSkipped; --pane-required fails with pane_start_failed!
+    const missingBinOpens: Array<{ sessionKey: string; pane: unknown }> = [];
+    const missingFake = new FakeHarness(async (t) => {
+      t.emit({ t: 'text.snapshot', text: 'headless ok', final: true }, { audience: 'answer' });
+    });
+    const missingMod: ModuleManifest = {
+      id: 'box-missing-bin',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [{ ...machine, name: 'box-missing' }],
+          adapterFor: (m, target, x): HarnessAdapter => ({
+            id: `@${m}/${target}`,
+            probe: () => missingFake.probe(),
+            open: async (args) => {
+              const pane = x.paneOf?.(args.sessionKey);
+              missingBinOpens.push({ sessionKey: args.sessionKey, pane });
+              if (pane) {
+                throw Object.assign(new Error('box-missing: no claude on this machine\'s PATH for claude'), {
+                  code: 'pane_start_failed',
+                  detail: { step: 'launch', reason: 'program_missing' },
+                });
+              }
+              return missingFake.open(args);
+            },
+            placeOf: (key): HarnessPlace => ({ machine: m, machineId: 'm_bbbbbbbbbbbbbbbbbbbb', hostname: 'box-missing.example', target, kind: 'claude-code', cwd: x.cwdOf(key) ?? '~' }),
+          }),
+          query: async () => ({ cwd: '~', target: 'claude', kind: 'claude-code', pane: { state: 'ready', server: 'default' } }),
+        },
+      }),
+    };
+    const wMiss = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, missingMod]) });
+    const cMiss = await wMiss.client();
+    const fallbackDef = await cMiss.createSession({ machine: 'box-missing', declares: ['session.pane'], input: hi });
+    expect(fallbackDef).toMatchObject({
+      created: true,
+      hosting: 'headless',
+      paneSkipped: { reason: 'program_missing', message: expect.stringContaining('no claude on this machine') },
+    });
+    await until(() => wMiss.gw.hub.log.read(fallbackDef.sessionKey, 0).some((e) => e.body.t === 'turn.completed' && e.body.status === 'completed'));
+
+    const requiredMiss = await cMiss.createSession({ machine: 'box-missing', pane: 'required', input: hi });
+    expect(requiredMiss).toMatchObject({
+      created: true,
+      hosting: 'pane',
+      paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: expect.stringContaining('no claude') } },
+    });
   });
 });

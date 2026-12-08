@@ -1778,6 +1778,7 @@ export class Gateway {
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
       isOwnerObservedSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) && !this.isSharedListenSession(sessionKey),
+      isOwnerScreenSession: (sessionKey) => (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:') || this.isPaneSession(sessionKey)) && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true,
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
       configuredAccounts: (channel) => this.configuredAccounts(channel),
@@ -1843,6 +1844,7 @@ export class Gateway {
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
       isOwnerObservedSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:')) && !this.isSharedListenSession(key),
+      isOwnerScreenSession: (key) => (this.isObservedSession(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
       isObservedSession: (key) => this.isObservedSession(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
@@ -3642,13 +3644,24 @@ export class Gateway {
     if (!p?.adapterFor) throw new Error(`harness ${name}: no module runs sessions on other machines here (an executors section in the config)`);
     const inner = p.adapterFor(machine, target, {
       cwdOf: (key) => this.placeRecord(key)?.cwd,
-      // Feature `session.pane`: its first open asks that machine's executor for a new herdr tab.
-      paneOf: (key) => this.placeRecord(key)?.pane,
+      // Feature `session.pane`: its first open asks that machine's executor for a new herdr tab, carrying any per-agent startup prompt policy.
+      paneOf: (key) => {
+        const pane = this.placeRecord(key)?.pane;
+        if (!pane) return undefined;
+        const agentName = this.agentOfSession(key);
+        const startupPolicy = agentName !== undefined ? this.o.config.agents[agentName]?.startupPolicy : undefined;
+        return startupPolicy ? { ...pane, startupPolicy } : pane;
+      },
       // Feature `models`: the catalog name the turn runs (its plan's, or persisted state before the first plan at restart), resolved there (`namedModel`: a name, never settings).
       namedOf: (key) => this.placedNamedOf(key, name),
     });
     const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
     return new InstanceHarness(inst, inner);
+  }
+
+  /** Whether this session is hosted in a herdr pane (`origin: "pane"` or `place:<key>.pane`). */
+  private isPaneSession(sessionKey: string): boolean {
+    return this.index.get(sessionKey)?.observe?.origin === 'pane' || this.placeRecord(sessionKey)?.pane !== undefined;
   }
 
   /** Where a created session was placed (`place:<key>`); undefined for one not made by `session.create`. */

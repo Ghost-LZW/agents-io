@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { HarnessEvent } from '@agents-io/protocol';
-import type { Instance, PaneSettings } from '../config.js';
+import { findOnPath, type Instance, type PaneSettings } from '../config.js';
 import {
   agySessionIdFromPath,
   codexRolloutMeta,
@@ -68,6 +68,13 @@ export interface PaneDriver {
   dataDirs(inst: Instance | undefined, env: Readonly<Record<string, string | undefined>>, settings: PaneSettings): string[];
   legacyStartSec?(pid: number, dirs: readonly string[]): number | undefined;
   executablePath(inst: Instance): string | undefined;
+  /** Verify the harness binary exists and is executable before opening a new tab. */
+  checkExecutable(
+    inst: Instance,
+    env: Readonly<Record<string, string | undefined>>,
+    cwd?: string,
+    overrides?: { env?: Readonly<Record<string, string | undefined>>; unsetEnv?: readonly string[] },
+  ): { ok: true; file: string } | { ok: false; reason: string };
   proveProcess(ctx: {
     pid: number;
     startSec?: number;
@@ -95,11 +102,44 @@ export interface PaneDriver {
   controlCommands?: PaneControlCommands;
 }
 
-function mergedInstEnv(inst: Instance, env: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
-  return {
-    ...env,
-    ...Object.fromEntries(Object.entries(inst.env).filter(([, v]) => v !== undefined)),
-  };
+function mergedInstEnv(
+  inst: Instance,
+  env: Readonly<Record<string, string | undefined>>,
+  overrides?: { env?: Readonly<Record<string, string | undefined>>; unsetEnv?: readonly string[] },
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env };
+  for (const [k, v] of Object.entries(inst.env)) {
+    if (v !== undefined) out[k] = v;
+    else delete out[k];
+  }
+  if (overrides?.env) {
+    for (const [k, v] of Object.entries(overrides.env)) {
+      if (v !== undefined) out[k] = v;
+      else delete out[k];
+    }
+  }
+  for (const k of overrides?.unsetEnv ?? []) delete out[k];
+  return out;
+}
+
+function checkConfiguredExecutable(
+  configured: string,
+  instName: string,
+  pathEnv: string | undefined,
+  cwd?: string,
+): { ok: true; file: string } | { ok: false; reason: string } {
+  if (configured.includes('/')) {
+    const target = resolve(cwd ?? process.cwd(), configured);
+    try {
+      if (statSync(target).isFile()) {
+        accessSync(target, constants.X_OK);
+        return { ok: true, file: target };
+      }
+    } catch {}
+    return { ok: false, reason: `no executable ${configured} on this machine for ${instName}` };
+  }
+  const found = findOnPath(configured, pathEnv);
+  return found ? { ok: true, file: found } : { ok: false, reason: `no ${configured} on this machine's PATH for ${instName}` };
 }
 
 function readClaudeRegistry(dirs: readonly string[], pid: number): Record<string, unknown> | undefined {
@@ -133,6 +173,11 @@ const claudeDriver: PaneDriver = {
   },
   executablePath(inst) {
     return (inst.launch as { claudePath?: string } | undefined)?.claudePath;
+  },
+  checkExecutable(inst, env, cwd, overrides) {
+    const merged = mergedInstEnv(inst, env, overrides);
+    const configured = (inst.launch as { claudePath?: string } | undefined)?.claudePath ?? 'claude';
+    return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
   async proveProcess({ pid, startSec, knownNativeId, dirs }) {
     for (const dir of dirs) {
@@ -205,6 +250,11 @@ const codexDriver: PaneDriver = {
   },
   executablePath(inst) {
     return (inst.launch as { bin?: string } | undefined)?.bin;
+  },
+  checkExecutable(inst, env, cwd, overrides) {
+    const merged = mergedInstEnv(inst, env, overrides);
+    const configured = (inst.launch as { bin?: string } | undefined)?.bin ?? 'codex';
+    return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
   async proveProcess({ pid, knownNativeId, dirs, herdr, server, paneId }) {
     const info = herdr && server && paneId ? await herdr.agentInfo(server, paneId) : undefined;
@@ -292,6 +342,11 @@ const acpDriver: PaneDriver = {
   },
   executablePath(inst) {
     return (inst.launch as { command?: string } | undefined)?.command;
+  },
+  checkExecutable(inst, env, cwd, overrides) {
+    const merged = mergedInstEnv(inst, env, overrides);
+    const configured = (inst.launch as { command?: string } | undefined)?.command ?? 'agy';
+    return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
   async proveProcess({ knownNativeId, dirs, herdr, server, paneId }) {
     const info = herdr && server && paneId ? await herdr.agentInfo(server, paneId) : undefined;

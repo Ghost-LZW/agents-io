@@ -280,7 +280,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc', 'update']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc', 'update']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -1367,7 +1367,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 
   it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
     const t = await up();
-    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc', 'update']);
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'pane.startupPolicy', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc', 'update']);
     const ask = async (qid: string) => {
       t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
       return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;
@@ -1449,7 +1449,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(sigs).toEqual(['SIGTERM', 'SIGTERM', 'SIGKILL']);
   }, 20_000);
 
-  it('at launch (origin: pane): folder-trust question is answered yes without asking again; other startup prompts are surfaced #OV-5 #PL-9', async () => {
+  it('at launch (origin: pane): folder-trust asks as a request by default and auto-answers only when startupPolicy trusts the directory; other startup prompts are surfaced #OV-5 #PL-9', async () => {
     const trustScreen = [
       'Accessing workspace:',
       '/work/project',
@@ -1464,6 +1464,37 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     let launchedUuid = '';
     let launchedCwd = '';
     let trusted = false;
+    // With default policy (no startupPolicy), folder-trust opens as an answerable request card.
+    const tAsk = await start({
+      stub: (st, h) => {
+        launchedUuid = flag(st.argv, '--session-id')!;
+        launchedCwd = st.cwd;
+        h.blocked.add('w1:p2');
+        h.screen = () => (trusted ? undefined : trustScreen);
+        h.onKey = (_pane, key) => {
+          if (key === 'enter' && !trusted) {
+            trusted = true;
+            h.blocked.delete('w1:p2');
+            writeRegistry(st.env.CLAUDE_CONFIG_DIR!, h.shellPid, launchedUuid, launchedCwd);
+          }
+        };
+      },
+    });
+    const rAsk = await tAsk.host.cmd({ ...paneOpen(1, 1), cwd: tAsk.app, pane: { start: 'now' } });
+    expect(rAsk).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
+    expect(trusted).toBe(false);
+    expect(tAsk.herdr.keys).toEqual([]);
+    const trustCard = bodies(tAsk.host).find((b) => b.t === 'request.opened') as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(trustCard).toBeDefined();
+    expect(trustCard.allowedDecisions).toEqual(['answer', 'deny']);
+    expect(trustCard.title).toContain('Claude Code');
+    expect(await tAsk.host.cmd({ cid: execCid.respond(trustCard.requestId), n: 2, op: 'respond', bid: B, gen: 1, he: 1, requestId: trustCard.requestId, decision: { kind: 'answer', answers: { menu: 'Yes, I trust this folder' } } })).toMatchObject({ ok: true });
+    await tAsk.host.waitFor(() => bodies(tAsk.host).some((b) => b.t === 'session.bound' && !(b as { observe?: { starting?: boolean } }).observe?.starting));
+    expect(trusted).toBe(true);
+    expect(tAsk.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+
+    // With startupPolicy.trustRoots covering cwd, folder-trust is answered automatically without surfacing a card.
+    trusted = false;
     const t = await start({
       stub: (st, h) => {
         launchedUuid = flag(st.argv, '--session-id')!;
@@ -1479,7 +1510,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
         };
       },
     });
-    const r = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app, pane: { start: 'now' } });
+    const r = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app, pane: { start: 'now', startupPolicy: { trustRoots: [t.work] } } });
     expect(r).toMatchObject({ ok: true, value: { paneStart: { state: 'started' } } });
     expect(trusted).toBe(true);
     expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
@@ -1516,7 +1547,9 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(launchAutoPolicy(readMenu('claude-code', loginScreen)!, { permissionMode: 'bypassPermissions', injectedApiKey: true })).toEqual({ action: 'terminal' });
     expect(launchAutoPolicy(readMenu('claude-code', themeScreen)!, {})).toEqual({ action: 'auto', targetOption: 2 });
     expect(launchAutoPolicy(readMenu('claude-code', secNotesScreen)!, {})).toEqual({ action: 'auto', targetOption: 1 });
-    expect(launchAutoPolicy(readMenu('claude-code', trustScreen)!, {})).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(readMenu('claude-code', trustScreen)!, {})).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(readMenu('claude-code', trustScreen)!, { cwd: '/workspace/app', policy: { trustRoots: ['/workspace'] } })).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(readMenu('claude-code', trustScreen)!, { cwd: '/workspace/app', policy: { trust: 'auto' } })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(readMenu('claude-code', apiKeyScreen(2))!, { injectedApiKey: true })).toEqual({ action: 'auto', targetOption: 1 });
     expect(launchAutoPolicy(readMenu('claude-code', apiKeyScreen(2))!, { injectedApiKey: false })).toEqual({ action: 'request' });
     expect(launchAutoPolicy(readMenu('claude-code', bypassScreen(1))!, { permissionMode: 'bypassPermissions' })).toEqual({ action: 'auto', targetOption: 2 });
@@ -1563,8 +1596,8 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
         };
       },
     });
-    // Use `bypass` profile -> all 5 prompts auto-advance without surfacing any card; readiness waits until `step === 'idle'`.
-    await t1.host.cmd({ ...paneOpen(1, 1, { run: { ...run, profile: 'bypass' } }), cwd: t1.app, pane: { start: 'now' } });
+    // Use `bypass` profile + trusted root policy -> all 5 prompts auto-advance without surfacing any card; readiness waits until `step === 'idle'`.
+    await t1.host.cmd({ ...paneOpen(1, 1, { run: { ...run, profile: 'bypass' } }), cwd: t1.app, pane: { start: 'now', startupPolicy: { trustRoots: [t1.work] } } });
     expect(step).toBe('idle');
     expect(bodies(t1.host).filter((b) => b.t === 'request.opened')).toEqual([]);
     expect(t1.herdr.keys.map((k) => k.keys[0])).toEqual(['enter', 'up', 'enter', 'enter', 'enter', 'down', 'enter']);
@@ -1604,7 +1637,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
         };
       },
     });
-    const opened2 = await t2.host.cmd({ ...paneOpen(1, 1), cwd: t2.app, pane: { start: 'now' } });
+    const opened2 = await t2.host.cmd({ ...paneOpen(1, 1), cwd: t2.app, pane: { start: 'now', startupPolicy: { trustRoots: [t2.work] } } });
     expect(opened2).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
     const evs2 = bodies(t2.host);
     const boundIdx2 = evs2.findIndex((b) => b.t === 'session.bound');

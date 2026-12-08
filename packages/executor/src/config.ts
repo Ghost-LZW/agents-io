@@ -6,11 +6,13 @@ import { Value } from '@sinclair/typebox/value';
 import {
   badLaunchMaterial,
   badModelSource,
+  badPaneStartupPolicy,
   ExecHostId,
   HarnessCredentialsSchema,
   LaunchMaterialSection,
   launchMaterialSection,
   ModelSourceSection,
+  PaneStartupPolicySchema,
   resolveSecretsDir,
   validateCredentialsConfig,
   type BlobAccess,
@@ -18,6 +20,7 @@ import {
   type HarnessCredentials,
   type HarnessModule,
   type HarnessResolveContext,
+  type PaneStartupPolicy,
 } from '@agents-io/protocol';
 import { defaultStateDir, expandHome, holdSocketPath, selfCommand } from './paths.js';
 
@@ -134,6 +137,8 @@ export const ExecutorConfigSchema = Type.Object(
           closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
           /** Soft LRU bound on open host-opened tabs across the executor (default 12; `false` to disable). */
           maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
+          /** Machine-level policy for startup prompts shown in pane-hosted sessions (default: ask for folder trust). */
+          startupPolicy: Type.Optional(PaneStartupPolicySchema),
         },
         { additionalProperties: false },
       ),
@@ -276,6 +281,8 @@ export interface PaneSettings {
   closeIdleMs: number | false;
   /** Soft LRU cap on host-opened tabs (`false` to disable). Default 12. */
   maxOpenTabs: number | false;
+  /** Machine-level policy for startup prompts shown in pane-hosted sessions. */
+  startupPolicy?: PaneStartupPolicy;
 }
 
 /** The `observe` section resolved (observe-only §2.2). */
@@ -313,6 +320,8 @@ export function readConfigFile(path: string): ExecutorConfigFile {
   if (badModels) throw new ConfigError(`${path}: models.${badModels}`);
   const badLaunch = raw.launchMaterial ? badLaunchMaterial(raw.launchMaterial) : undefined;
   if (badLaunch) throw new ConfigError(`${path}: launchMaterial ${badLaunch}`);
+  const badStartup = raw.pane?.startupPolicy ? badPaneStartupPolicy(raw.pane.startupPolicy) : undefined;
+  if (badStartup) throw new ConfigError(`${path}: pane.startupPolicy ${badStartup}`);
   return raw;
 }
 
@@ -469,6 +478,14 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
     closeWaitMs: p.closeWaitMs ?? 60_000,
     closeIdleMs: p.closeIdleMs ?? 900_000,
     maxOpenTabs: p.maxOpenTabs ?? 12,
+    ...(p.startupPolicy
+      ? {
+          startupPolicy: {
+            ...p.startupPolicy,
+            ...(p.startupPolicy.trustRoots ? { trustRoots: p.startupPolicy.trustRoots.map(path) } : {}),
+          },
+        }
+      : {}),
   };
 }
 
