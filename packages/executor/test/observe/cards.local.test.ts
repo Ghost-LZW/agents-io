@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { HarnessEvent } from '@agents-io/protocol';
-import { answerTrustPrompt, PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
+import { classifyRequestRisk, type HarnessEvent } from '@agents-io/protocol';
+import { answerLaunchPrompt, answerTrustPrompt, PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
 import type { InputPane, PaneKey } from '../../src/observe/pane.js';
+import { readMenu } from '../../src/observe/screen.js';
 import { MENU_OPTIONS, idleScreen, menuScreen, workingScreen, type MenuName } from './menus.js';
 
 /*
@@ -518,5 +519,157 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
       ['t:cx:fp', 'up'],
       ['t:cx:fp', 'enter'],
     ]);
+  });
+
+  it('PaneCards cwd check, choiceless login cards, allowDeny: false continue prompts, agy dismiss-only notice, and answerLaunchPrompt #OV-5 #RQ-6', async () => {
+    const rule = '─'.repeat(70);
+    const fence = '╌'.repeat(70);
+    const createOut = [
+      rule,
+      ' Create file',
+      ' ../../other/out.txt',
+      fence,
+      '  1 hi',
+      fence,
+      ' Do you want to create out.txt?',
+      ' ❯ 1. Yes',
+      '   2. No',
+      ' Esc to cancel',
+    ].join('\n');
+    const loginScreen = [
+      ' Claude Code can be used with your Claude subscription.',
+      ' Select login method:',
+      ' ❯ 1. Claude account with subscription',
+      '   2. Anthropic Console account',
+    ].join('\n');
+    const continueScreen = [
+      ' Security notes:',
+      ' 1. Review actions carefully.',
+      ' Press Enter to continue…',
+    ].join('\n');
+    const bypassScreen = (cur: 1 | 2) =>
+      [
+        rule,
+        '  WARNING: Claude Code running in Bypass Permissions mode',
+        '  Proceed with caution.',
+        `  ${cur === 1 ? '❯' : ' '} No, exit`,
+        `  ${cur === 2 ? '❯' : ' '} Yes, I accept`,
+        '  Enter to confirm · Esc to cancel',
+      ].join('\n');
+
+    let screen: 'createOut' | 'login' | 'continue' | 'bypass' | 'idle' = 'createOut';
+    let cur: 1 | 2 = 1;
+    const pressed: PaneKey[] = [];
+    const journaled: [string, PaneKey][] = [];
+    const events: HarnessEvent[] = [];
+    const pane: InputPane = {
+      where: () => 'herdr w1:p4',
+      read: async () =>
+        screen === 'createOut' ? createOut : screen === 'login' ? loginScreen : screen === 'continue' ? continueScreen : screen === 'bypass' ? bypassScreen(cur) : idleScreen(),
+      status: async () => (screen === 'idle' ? 'idle' : 'blocked'),
+      paste: async () => true,
+      enter: async () => true,
+      holds: async () => true,
+      key: async (k) => {
+        pressed.push(k);
+        if (k === 'down') cur = 2;
+        else if (k === 'up') cur = 1;
+        else if (k === 'enter' || k === 'escape') screen = 'idle';
+        return true;
+      },
+    };
+    const cards = new PaneCards({
+      kind: 'claude-code',
+      cwd: () => '/workspace/app',
+      pane: () => pane,
+      key: (cid, k) => journaled.push([cid, k]),
+      emit: (e) => events.push(...e),
+      base: () => 'm:p1',
+      turn: () => 'o:t1',
+      pace: { readEveryMs: 5, stableMs: 10, quietMs: 25 },
+    });
+    const waitOpened = async () => {
+      for (let i = 0; i < 40; i += 1) {
+        await cards.poll(true);
+        const found = events.filter((e) => e.body.t === 'request.opened');
+        if (found.length) return found.at(-1)!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+        await sleep(5);
+      }
+      throw new Error('card did not open');
+    };
+
+    // 1. Outside-workspace file_change via `cwd` -> elevated: true -> high risk.
+    const fileCard = await waitOpened();
+    expect(fileCard).toMatchObject({ kind: 'file_change', risk: { writes: true, elevated: true }, defaultDeny: true });
+    expect(classifyRequestRisk(fileCard)).toBe('high');
+    await cards.respond(fileCard.requestId, { kind: 'allow_once' });
+    expect(pressed).toEqual(['enter']);
+
+    // 2. Login menu -> choiceless card (`allowedDecisions: []`), respond rejects without pressing keys.
+    await sleep(30);
+    events.length = 0;
+    pressed.length = 0;
+    screen = 'login';
+    const loginCard = await waitOpened();
+    expect(loginCard).toMatchObject({ kind: 'question', allowedDecisions: [], allowAlways: false, defaultDeny: false });
+    expect(loginCard.title).toContain('needs you at the terminal in herdr w1:p4');
+    await expect(cards.respond(loginCard.requestId, { kind: 'deny' })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(pressed).toEqual([]);
+
+    // 3. Continue prompt (`allowDeny: false`) -> allowedDecisions: ['answer'] only, deny rejected, answer presses Enter.
+    await sleep(30);
+    events.length = 0;
+    pressed.length = 0;
+    screen = 'continue';
+    const contCard = await waitOpened();
+    expect(contCard).toMatchObject({ kind: 'question', allowedDecisions: ['answer'], defaultDeny: false });
+    await expect(cards.respond(contCard.requestId, { kind: 'deny' })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(pressed).toEqual([]);
+    events.length = 0;
+    const contCard2 = await waitOpened();
+    await cards.respond(contCard2.requestId, { kind: 'answer', answers: { menu: 'Continue' } });
+    expect(pressed).toEqual(['enter']);
+
+    // 4. General `answerLaunchPrompt` walks cursor over any launch menu matching `expectedFp` and `targetOption`.
+    pressed.length = 0;
+    journaled.length = 0;
+    screen = 'bypass';
+    cur = 1;
+    const bypassFp = readMenu('claude-code', bypassScreen(1))!.fp;
+    const launchRes = await answerLaunchPrompt({
+      pane,
+      kind: 'claude-code',
+      key: (cid, k) => journaled.push([cid, k]),
+      cid: 'l:b1:fp',
+      expectedFp: bypassFp,
+      targetOption: 2,
+    });
+    expect(launchRes).toBe('answered');
+    expect(pressed).toEqual(['down', 'enter']);
+    expect(journaled).toEqual([
+      ['l:b1:fp', 'down'],
+      ['l:b1:fp', 'enter'],
+    ]);
+
+    // 5. Defense-in-depth: answerLaunchPrompt never presses keys on a login screen, and interrupt never sends escape to login or allowDeny: false prompts.
+    pressed.length = 0;
+    screen = 'login';
+    const loginFp = readMenu('claude-code', loginScreen)!.fp;
+    expect(
+      await answerLaunchPrompt({
+        pane,
+        kind: 'claude-code',
+        key: (cid, k) => journaled.push([cid, k]),
+        cid: 'l:login:fp',
+        expectedFp: loginFp,
+        targetOption: 1,
+      }),
+    ).toBe('stale');
+    expect(pressed).toEqual([]);
+    await sleep(30);
+    events.length = 0;
+    await waitOpened();
+    expect(await cards.interrupt('i:login')).toBe(false);
+    expect(pressed).toEqual([]);
   });
 });

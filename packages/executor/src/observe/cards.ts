@@ -6,7 +6,6 @@ import {
   isFeedbackPrompt,
   readMenu,
   readScreen,
-  readTrustMenu,
   SCREEN_LINES,
   type MenuHeld,
   type MenuOption,
@@ -62,6 +61,8 @@ export interface PaneCardsOptions {
   base: () => string;
   /** The turn a new card belongs to (the host's id where the native turn is a host turn). */
   turn: () => string | undefined;
+  /** Current workspace directory for outside-workspace `file_change` detection. */
+  cwd?: () => string | undefined;
   /** How many tool results the transcript has shown (a card opened before one more is not the menu shown after it). */
   mark?: () => number | undefined;
   /** A command (`cid`) with a journaled key (a restart): its card is not kept. */
@@ -107,13 +108,43 @@ export function cardBody(requestId: string, menu: PaneMenu, where: string, kind:
     .filter((x): x is string => !!x)
     .join('\n')
     .slice(0, 4000);
+  if (menu.promptClass === 'login') {
+    return {
+      t: 'request.opened',
+      requestId,
+      kind: 'question',
+      title: `${name} needs you at the terminal in ${where}: ${menu.title}`.slice(0, 500),
+      risk: {},
+      ...(about ? { inputPreview: about } : {}),
+      questions: [
+        {
+          id: 'menu',
+          text: `${menu.title}\nSign in in its terminal, ${where}.`,
+          ...(menu.header ? { header: menu.header.slice(0, 200) } : {}),
+        },
+      ],
+      allowedDecisions: [],
+      allowAlways: false,
+      defaultDeny: false,
+    };
+  }
   const describe = (o: MenuOption): string | undefined =>
     o.role === 'allow_session'
       ? [o.description, menu.target === 'file' ? `for the rest of ${name}'s session: every edit, not only this one` : `for the rest of ${name}'s session`].filter(Boolean).join('; ')
       : o.description;
-  const risk: { writes?: boolean; elevated?: boolean } = {};
-  if (permission && menu.target === 'file') risk.writes = true;
+  const risk: { writes?: boolean; network?: boolean; elevated?: boolean } = {};
+  if (permission) {
+    if (menu.target === 'file') risk.writes = true;
+    else if (menu.target === 'command') {
+      risk.writes = true;
+      risk.elevated = true;
+    }
+    if (menu.target === 'url' || menu.network) risk.network = true;
+  } else if (menu.network) {
+    risk.network = true;
+  }
   if (menu.elevated) risk.elevated = true;
+  const allowedDecisions = permission ? roles : offered.length ? (menu.allowDeny === false ? ['answer'] : ['answer', 'deny']) : menu.allowDeny === false ? [] : ['deny'];
   return {
     t: 'request.opened',
     requestId,
@@ -133,9 +164,9 @@ export function cardBody(requestId: string, menu: PaneMenu, where: string, kind:
         }),
       },
     ],
-    allowedDecisions: permission ? roles : offered.length ? ['answer', 'deny'] : ['deny'],
+    allowedDecisions,
     allowAlways: roles.includes('allow_session'),
-    defaultDeny: false,
+    defaultDeny: permission,
   };
 }
 
@@ -143,8 +174,14 @@ const heldError = (o: MenuOption, kind: ScreenKind) => coded('decision_unavailab
 
 /** The option an answer names: its digit, else its label (case aside, unique). */
 export function optionOf(menu: PaneMenu, decision: Decision, kind: ScreenKind = 'claude-code'): number | 'escape' {
+  if (menu.promptClass === 'login') {
+    throw coded('decision_unavailable', 'login must be completed in its terminal; nothing was pressed');
+  }
   switch (decision.kind) {
     case 'deny': {
+      if (menu.allowDeny === false) {
+        throw coded('decision_unavailable', 'this prompt has no cancel/deny option; nothing was pressed');
+      }
       if (menu.denyKey === 'option') {
         const denyOpt = menu.options.find((x) => x.role === 'deny' && !x.held);
         if (denyOpt) return denyOpt.n;
@@ -181,8 +218,40 @@ export function optionOf(menu: PaneMenu, decision: Decision, kind: ScreenKind = 
 }
 
 /**
- * Answer a launch-time folder-trust prompt (`origin: "pane"` only), walking the cursor one key at
- * a time with a fresh screen + `holds()` check and journaled key before every press (OV-5).
+ * Answer a launch-time prompt (`origin: "pane"` only), walking the cursor one key at a time with
+ * a fresh screen + `holds()` check and journaled key before every press (OV-5).
+ */
+export async function answerLaunchPrompt(o: {
+  pane: InputPane;
+  kind: ScreenKind;
+  key: (cid: string, key: PaneKey) => void;
+  cid: string;
+  expectedFp: string;
+  targetOption: number;
+  cwd?: string;
+  closed?: () => boolean;
+}): Promise<'answered' | 'stale'> {
+  let expect: number | undefined;
+  for (let step = 0; step < 12; step += 1) {
+    if (o.closed?.()) return 'stale';
+    if (!(await o.pane.holds()) || o.closed?.()) return 'stale';
+    const raw = await o.pane.read(SCREEN_LINES);
+    if (raw === undefined || o.closed?.()) return 'stale';
+    const menu = readMenu(o.kind, raw, o.cwd ? { cwd: o.cwd } : undefined);
+    if (!menu || menu.fp !== o.expectedFp || menu.promptClass === 'login') return 'stale';
+    if (!menu.options.some((opt) => opt.n === o.targetOption && !opt.held)) return 'stale';
+    if (expect !== undefined && menu.cursor !== expect) return 'stale';
+    const k: PaneKey = menu.cursor === o.targetOption ? 'enter' : menu.cursor < o.targetOption ? 'down' : 'up';
+    o.key(o.cid, k);
+    if (!(await o.pane.key(k))) return 'stale';
+    if (k === 'enter') return 'answered';
+    expect = k === 'down' ? menu.cursor + 1 : menu.cursor - 1;
+  }
+  return 'stale';
+}
+
+/**
+ * Answer a launch-time folder-trust prompt (`origin: "pane"` only), delegating to `answerLaunchPrompt`.
  */
 export async function answerTrustPrompt(o: {
   pane: InputPane;
@@ -193,22 +262,15 @@ export async function answerTrustPrompt(o: {
   acceptOption: number;
   closed?: () => boolean;
 }): Promise<'answered' | 'stale'> {
-  let expect: number | undefined;
-  for (let step = 0; step < 12; step += 1) {
-    if (o.closed?.()) return 'stale';
-    if (!(await o.pane.holds()) || o.closed?.()) return 'stale';
-    const raw = await o.pane.read(SCREEN_LINES);
-    if (raw === undefined || o.closed?.()) return 'stale';
-    const trust = readTrustMenu(o.kind, raw);
-    if (!trust || trust.menu.fp !== o.expectedFp || trust.acceptOption !== o.acceptOption) return 'stale';
-    if (expect !== undefined && trust.menu.cursor !== expect) return 'stale';
-    const k: PaneKey = trust.menu.cursor === o.acceptOption ? 'enter' : trust.menu.cursor < o.acceptOption ? 'down' : 'up';
-    o.key(o.cid, k);
-    if (!(await o.pane.key(k))) return 'stale';
-    if (k === 'enter') return 'answered';
-    expect = k === 'down' ? trust.menu.cursor + 1 : trust.menu.cursor - 1;
-  }
-  return 'stale';
+  return answerLaunchPrompt({
+    pane: o.pane,
+    kind: o.kind,
+    key: o.key,
+    cid: o.cid,
+    expectedFp: o.expectedFp,
+    targetOption: o.acceptOption,
+    closed: o.closed,
+  });
 }
 
 export class PaneCards {
@@ -318,7 +380,7 @@ export class PaneCards {
           return;
         }
         this.feedback = false;
-        const menu = readMenu(this.kind, raw);
+        const menu = readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
         if (menu) {
           this.unrecognized = undefined;
           this.dialogUnrecognized = false;
@@ -424,7 +486,7 @@ export class PaneCards {
         if (!(await pane.holds())) throw this.stale(c, where, pressed, 'the pane no longer holds the agent this session follows');
         const raw = await pane.read(SCREEN_LINES);
         if (this.closed) throw this.stale(c, where, pressed, 'the session closed');
-        const menu = raw !== undefined ? readMenu(this.kind, raw) : undefined;
+        const menu = raw !== undefined ? readMenu(this.kind, raw, { cwd: this.o.cwd?.() }) : undefined;
         if (!menu || menu.fp !== c.fp) throw this.stale(c, where, pressed, raw === undefined ? 'herdr did not show its screen' : menu ? 'the menu changed' : 'the menu is no longer there');
         if (c.turnId !== this.o.turn()) throw this.stale(c, where, pressed, 'its turn ended');
         const now = this.o.mark?.();
@@ -479,9 +541,9 @@ export class PaneCards {
     if (!(await pane.holds()) || this.closed) return false;
     const raw = await pane.read(SCREEN_LINES);
     if (raw === undefined || this.closed || this.answering) return false;
-    const menu = readMenu(this.kind, raw);
+    const menu = readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
     const card = this.open ?? this.restored;
-    const onCard = menu !== undefined && card?.fp === menu.fp;
+    const onCard = menu !== undefined && card?.fp === menu.fp && menu.promptClass !== 'login' && menu.allowDeny !== false;
     if (!onCard && readScreen(this.kind, raw).kind !== 'working') return false;
     this.o.key(cid, 'escape');
     await pane.key('escape');
