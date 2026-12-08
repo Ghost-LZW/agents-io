@@ -385,13 +385,15 @@ aio host rollback --wait
 
 ### Reloading the Keeper Process (`keeper-reload`)
 
-After a promoted version confirms and flips `slots/current`, the running keeper stays up with zero extra downtime and reports `keeperRestartNeeded: true` if its binary version differs from `slots/current`. Upgrade the keeper process in place via `process.execve` (POSIX / Node 24+):
+After a promoted version confirms and flips `slots/current`, the running keeper stays up with zero extra downtime and compares the SHA-256 fingerprint of the keeper's own runtime files (`packages/keeper`, `packages/protocol/dist/slots.js`, `packages/daemon/dist/host-cmd.js`, `packages/daemon/dist/release.js`) against `slots/current`. Releases that only update the daemon, kernel, plugins, or version stamp report `keeperRestartNeeded: false` (with `keeperRestartReason` explaining why). Only when the keeper's own code changes does `aio host status` report `keeperRestartNeeded: true`.
+
+Upgrade the keeper process in place via `process.execve` (POSIX / Node 24+):
 
 ```bash
 aio host keeper-reload --slots-dir /var/lib/agents-io/slots --timeout 30s
 ```
 
-Or simply let your next planned service/container restart launch the keeper from `slots/current`.
+During `keeper-reload`, the active daemon keeps serving continuously across `execve` and is adopted by the replacement keeper over a short-lived `0600` token-authenticated Unix domain socket (`<slotsDir>/adopt.sock`), giving a `0 ms` consumer gap (channels, host connections, and executors do not disconnect). If the keeper dies mid-reload or adoption fails, the daemon self-drains after `AIO_KEEPER_ADOPT_GRACE_MS` (default `15s`) and any restarting keeper reaps `activePid` before starting a fresh child. Legacy daemons without adoption support fall back cleanly to draining before `execve`. Or simply let your next planned service/container restart launch the keeper from `slots/current`.
 
 ### Irreversible Schema Migrations & Backup Recovery
 

@@ -72,7 +72,9 @@ const steadyStatus = {
   keeperVersion: '0.2.0',
   keeperProtocol: KEEPER_PROTOCOL_VERSION,
   keeperPid: 12345,
+  keeperFingerprint: `sha256:${'1'.repeat(64)}`,
   keeperRestartNeeded: true,
+  keeperRestartReason: 'keeper code differs from slot a (running sha256:111111111111 != slot sha256:222222222222)',
   state: 'steady' as const,
   activeSlot: 'a' as const,
   currentSymlink: 'a' as const,
@@ -140,6 +142,8 @@ describe('two-slot protocol schemas', () => {
       { t: 'drain', reason: 'shutdown' },
       { t: 'drain', reason: 'rollback', outboxDrainMs: 0 },
       { t: 'slots.sync', status: probationStatus },
+      { t: 'keeper.reloading', id: 'rl_1', socketPath: '/tmp/adopt.sock', token: 'abc', graceMs: 15000 },
+      { t: 'keeper.adopt', token: 'abc', gen: 2 },
     ];
     for (const msg of k2d) expect(errors(KeeperToDaemonMsg, msg)).toEqual([]);
 
@@ -172,6 +176,7 @@ describe('two-slot protocol schemas', () => {
         channels: [{ id: 'lark-bot', account: 'default', state: 'running', connected: true }],
         listeners: ['local', 'console'],
         handoverReadyMs: 420,
+        adoptSupported: true,
       },
       {
         t: 'healthy',
@@ -193,6 +198,8 @@ describe('two-slot protocol schemas', () => {
         channelsClosedAt: 1733599999900,
       },
       { t: 'fatal', gen: 2, stage: 'prewarm', message: 'invalid config' },
+      { t: 'keeper.reload_ready', id: 'rl_1', ok: true },
+      { t: 'keeper.reload_ready', id: 'rl_2', ok: false, error: 'daemon draining' },
     ];
     for (const msg of d2k) expect(errors(DaemonToKeeperMsg, msg)).toEqual([]);
 

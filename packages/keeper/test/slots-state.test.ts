@@ -20,6 +20,7 @@ import {
   getOwnPgid,
   inspectPidFromProc,
   isPidAlive,
+  isPidRunningNonZombie,
   keeperLockPath,
   keeperStatePath,
   otherSlot,
@@ -82,7 +83,7 @@ describe('slots state, locking, and crash settlement', () => {
     expect(otherSlot('b')).toBe('a');
     expect(readCurrentSlot(slotsDir)).toBeNull();
 
-    writeSlotMeta(slotsDir, 'a', sampleMeta({ version: '0.1.0' }));
+    writeSlotMeta(slotsDir, 'a', sampleMeta({ version: '0.1.0', keeperFingerprint: `sha256:${'a'.repeat(64)}` }));
     writeSlotMeta(slotsDir, 'b', sampleMeta({ version: '0.2.0', schemaVersion: 2 }));
 
     setCurrentSlot(slotsDir, 'a');
@@ -92,7 +93,9 @@ describe('slots state, locking, and crash settlement', () => {
     expect(readCurrentSlot(slotsDir)).toBe('b');
 
     expect(readSlotMeta(slotsDir, 'a')?.version).toBe('0.1.0');
+    expect(readSlotMeta(slotsDir, 'a')?.keeperFingerprint).toBe(`sha256:${'a'.repeat(64)}`);
     expect(readSlotMeta(slotsDir, 'b')?.schemaVersion).toBe(2);
+    expect(readSlotMeta(slotsDir, 'b')?.keeperFingerprint).toBeUndefined();
   });
 
   it('writes keeper.json atomically with 0600 permissions while preserving unknown top-level keys #TS-8', () => {
@@ -329,7 +332,7 @@ describe('slots state, locking, and crash settlement', () => {
       pollMs: 15,
     });
     expect(r1.outcome).toBe('self_drained');
-    expect(isPidAlive(selfDraining.pid!)).toBe(false);
+    expect(isPidRunningNonZombie(selfDraining.pid!)).toBe(false);
 
     // 2. Orphan that waits until SIGTERM.
     const sigtermChild = spawn(
@@ -346,7 +349,7 @@ describe('slots state, locking, and crash settlement', () => {
       pollMs: 15,
     });
     expect(r2.outcome).toBe('sigterm');
-    expect(isPidAlive(sigtermChild.pid!)).toBe(false);
+    expect(isPidRunningNonZombie(sigtermChild.pid!)).toBe(false);
 
     // 3. Wedged orphan ignoring SIGTERM and holding a non-detached sub-child in its process group.
     const childPidFile = join(slotsDir, 'subchild.pid');
@@ -396,10 +399,10 @@ describe('slots state, locking, and crash settlement', () => {
     });
     expect(settled.action).toBe('start_steady');
     expect(settled.reaped[0]?.outcome).toBe('sigkill');
-    expect(isPidAlive(wedged.pid!)).toBe(false);
+    expect(isPidRunningNonZombie(wedged.pid!)).toBe(false);
     // Process-group -pid SIGKILL must also have reaped the non-detached sub-child!
     await new Promise((r) => setTimeout(r, 50));
-    expect(isPidAlive(subPid)).toBe(false);
+    expect(isPidRunningNonZombie(subPid)).toBe(false);
     expect(readKeeperState(slotsDir).activePid).toBeUndefined();
   });
 

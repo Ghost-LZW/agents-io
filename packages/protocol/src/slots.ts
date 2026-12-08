@@ -43,6 +43,7 @@ export const SlotEntry = Type.Object({
   source: Type.Optional(Type.String()),
   sha256: Type.Optional(Type.String()),
   entry: Type.Optional(Type.String()),
+  keeperFingerprint: Type.Optional(Type.String({ minLength: 1 })),
 });
 export type SlotEntry = Static<typeof SlotEntry>;
 
@@ -99,7 +100,9 @@ export const HostSlotsStatus = Type.Object({
   keeperVersion: Type.String({ minLength: 1 }),
   keeperProtocol: PosInt,
   keeperPid: PosInt,
+  keeperFingerprint: Type.Optional(Type.String({ minLength: 1 })),
   keeperRestartNeeded: Type.Boolean(),
+  keeperRestartReason: Type.Optional(Type.String({ minLength: 1 })),
   state: SlotState,
   activeSlot: Type.Union([SlotId, Type.Null()]),
   currentSymlink: Type.Union([SlotId, Type.Null()]),
@@ -168,13 +171,31 @@ export const KeeperSlotsSyncMsg = Type.Object({
 });
 export type KeeperSlotsSyncMsg = Static<typeof KeeperSlotsSyncMsg>;
 
-/** Messages sent from the keeper supervisor to a daemon child over Node IPC. */
+export const KeeperReloadingMsg = Type.Object({
+  t: Type.Literal('keeper.reloading'),
+  id: Type.String({ minLength: 1 }),
+  socketPath: Type.String({ minLength: 1 }),
+  token: Type.String({ minLength: 1 }),
+  graceMs: PosInt,
+});
+export type KeeperReloadingMsg = Static<typeof KeeperReloadingMsg>;
+
+export const KeeperAdoptMsg = Type.Object({
+  t: Type.Literal('keeper.adopt'),
+  token: Type.String({ minLength: 1 }),
+  gen: PosInt,
+});
+export type KeeperAdoptMsg = Static<typeof KeeperAdoptMsg>;
+
+/** Messages sent from the keeper supervisor to a daemon child over Node IPC or adopt Unix socket. */
 export const KeeperToDaemonMsg = Type.Union([
   KeeperActivateMsg,
   KeeperBackupMsg,
   KeeperHealthMsg,
   KeeperDrainMsg,
   KeeperSlotsSyncMsg,
+  KeeperReloadingMsg,
+  KeeperAdoptMsg,
 ]);
 export type KeeperToDaemonMsg = Static<typeof KeeperToDaemonMsg>;
 
@@ -223,6 +244,7 @@ export const DaemonServingMsg = Type.Object({
   channels: Type.Array(DaemonServingChannel),
   listeners: Type.Array(Type.String()),
   handoverReadyMs: NonNegNum,
+  adoptSupported: Type.Optional(Type.Boolean()),
 });
 export type DaemonServingMsg = Static<typeof DaemonServingMsg>;
 
@@ -258,7 +280,15 @@ export const DaemonFatalMsg = Type.Object({
 });
 export type DaemonFatalMsg = Static<typeof DaemonFatalMsg>;
 
-/** Messages sent from a daemon child to the keeper supervisor over Node IPC. */
+export const DaemonReloadReadyMsg = Type.Object({
+  t: Type.Literal('keeper.reload_ready'),
+  id: Type.String({ minLength: 1 }),
+  ok: Type.Boolean(),
+  error: Type.Optional(Type.String()),
+});
+export type DaemonReloadReadyMsg = Static<typeof DaemonReloadReadyMsg>;
+
+/** Messages sent from a daemon child to the keeper supervisor over Node IPC or adopt Unix socket. */
 export const DaemonToKeeperMsg = Type.Union([
   DaemonPrewarmedMsg,
   DaemonBackupDoneMsg,
@@ -266,5 +296,6 @@ export const DaemonToKeeperMsg = Type.Union([
   DaemonHealthyMsg,
   DaemonReleasedMsg,
   DaemonFatalMsg,
+  DaemonReloadReadyMsg,
 ]);
 export type DaemonToKeeperMsg = Static<typeof DaemonToKeeperMsg>;

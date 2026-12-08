@@ -175,6 +175,9 @@
         "handoverReadyMs": {
           "minimum": 0,
           "type": "number"
+        },
+        "adoptSupported": {
+          "type": "boolean"
         }
       }
     },
@@ -288,6 +291,30 @@
           "type": "string"
         },
         "message": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "t": {
+          "const": "keeper.reload_ready",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
           "type": "string"
         }
       }

@@ -1512,10 +1512,10 @@ When the daemon runs under `aio host keep`, a lightweight supervisor (`@agents-i
 
 - **Feature advertisement (`host.slots`)**: `host.hello` lists `"host.slots"` whenever the daemon runs under `aio host keep` (`AIO_KEEPER_CONTROL=1`). Daemons started directly via `aio serve` omit `"host.slots"`.
 - **Host request `host.slots.status`** (read-only, host-token & Console only; default-denied for backend keys): `{ v: 1, type: "host.slots.status", id }` → `HostSlotsStatus`:
-  - `keeperVersion`, `keeperProtocol` (`1`), `keeperPid`, `keeperRestartNeeded` (`true` when `slots/current` holds a different version than the running keeper process)
+  - `keeperVersion`, `keeperProtocol` (`1`), `keeperPid`, `keeperFingerprint?` (SHA-256 of the keeper's own runtime files), `keeperRestartNeeded` (`true` only when the keeper's own runtime files differ between the running keeper and `slots/current`, falling back to version comparison only when a slot lacks a fingerprint), `keeperRestartReason?` (explains why `keeperRestartNeeded` is `true` or `false`)
   - `state`: `"steady" | "prewarming" | "handing_over" | "probation" | "stepping_back" | "rescuing" | "degraded"`
   - `activeSlot` (`"a" | "b" | null`), `currentSymlink` (`"a" | "b" | null`), `dbMinReaderVersion` (authoritative `aio_schema_meta.min_reader_version`)
-  - `slots`: `{ a?: SlotEntry, b?: SlotEntry }` (`version`, `schemaVersion`, `minReaderVersion`, `stagedAt`, `lastServedAt?`, `pid?`, `source?`, `sha256?`, `entry?`)
+  - `slots`: `{ a?: SlotEntry, b?: SlotEntry }` (`version`, `schemaVersion`, `minReaderVersion`, `stagedAt`, `lastServedAt?`, `pid?`, `source?`, `sha256?`, `entry?`, `keeperFingerprint?`)
   - `probation?`: `{ version, fromVersion, irreversible, startedAt, endsAt, remainingMs, healthyProbes, consecutiveMisses }`
   - `failed`: `FailedVersion[]` (`{ version, at, stage, reason }`) — quarantined versions refused without `--retry`
   - `lastHandover?`: `{ at, from, to, outcome, handoverMs, consumerGapMs?, reason? }`
@@ -1655,8 +1655,8 @@ Under feature `requests.appointed` (advertised in `host.hello.features` and `cli
 | `aio host update <source> [--wait] [--wait-probation] [--timeout <dur>] [--retry] [--probation <dur>] [--allow-irreversible-migration] [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]` | Stage into spare slot, check, prewarm, hand over, and start probation (`--wait`: until `serving`; `--wait-probation`: until confirmed); exits `0`, `1`, `2`, `65`, `69`, `75`, `124` |
 | `aio host rollback [--wait] [--wait-probation] [--timeout <dur>] [--slots-dir <dir>] [--json]` | Abort probation or roll back from `steady` to the standby slot (schema-gated); exits `0`, `1`, `65`, `69`, `75`, `124` |
 | `aio host restore-backup <dir> --to-slot <a\|b> [--yes] [--slots-dir <dir>] [--json]` | Manual disaster recovery after a failed `--allow-irreversible-migration` (stops daemon, restores `VACUUM INTO` DBs, switches `slots/current` to `--to-slot`; requires `--yes`) |
-| `aio host keeper-reload [--timeout <dur>] [--slots-dir <dir>] [--json]` | Drain active daemon, close & unlink `keeper.sock`, `process.execve` keeper from `slots/current`, and poll until `steady` with `keeperRestartNeeded: false` |
-| `aio host version [--json]` / `aio --version` (`-V`) | Print binary `version`, `protocolVersion`, `schemaVersion`, `minReaderVersion`, and `keeperProtocol` (`-v` remains `--verbose`) |
+| `aio host keeper-reload [--timeout <dur>] [--slots-dir <dir>] [--json]` | Keep the active daemon serving via `0600` `adopt.sock` handoff (falling back to drain for legacy daemons), unlink `keeper.sock`, `process.execve` keeper from `slots/current`, adopt the running child with zero consumer gap, and poll until `steady` with `keeperRestartNeeded: false` |
+| `aio host version [--json]` / `aio --version` (`-V`) | Print binary `version`, `protocolVersion`, `schemaVersion`, `minReaderVersion`, `keeperProtocol`, and `keeperFingerprint` (`-v` remains `--verbose`) |
 | `aio acp --client <名> [--token-file <路径>] [--session <键>]` | 不是宿主命令：编辑器或 t3code 起它当 ACP agent（§4.11），以 `acpServer` 的一个客户端的身份经 `module.connect` 连 socket |
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。

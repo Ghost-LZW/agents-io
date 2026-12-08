@@ -27,8 +27,16 @@
       "minimum": 1,
       "type": "integer"
     },
+    "keeperFingerprint": {
+      "minLength": 1,
+      "type": "string"
+    },
     "keeperRestartNeeded": {
       "type": "boolean"
+    },
+    "keeperRestartReason": {
+      "minLength": 1,
+      "type": "string"
     },
     "state": {
       "anyOf": [
@@ -146,6 +154,10 @@
             },
             "entry": {
               "type": "string"
+            },
+            "keeperFingerprint": {
+              "minLength": 1,
+              "type": "string"
             }
           }
         },
@@ -187,6 +199,10 @@
               "type": "string"
             },
             "entry": {
+              "type": "string"
+            },
+            "keeperFingerprint": {
+              "minLength": 1,
               "type": "string"
             }
           }

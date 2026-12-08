@@ -97,6 +97,7 @@ export function printHostVersion(asJson: boolean, env: NodeJS.ProcessEnv = proce
           schemaVersion: info.schemaVersion,
           minReaderVersion: info.minReaderVersion,
           keeperProtocol: info.keeperProtocol,
+          ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
         },
         null,
         2,
@@ -165,8 +166,13 @@ function formatHumanStatus(s: HostSlotsStatus): string {
   lines.push(
     `state: ${s.state}  active: ${s.activeSlot ?? 'none'}  current: ${s.currentSymlink ?? 'none'}  dbMinReader: ${s.dbMinReaderVersion}`,
   );
+  const reloadHint = s.keeperRestartNeeded
+    ? `, reload needed: aio host keeper-reload${s.keeperRestartReason ? ` (${s.keeperRestartReason})` : ''}`
+    : s.keeperRestartReason
+      ? `, ${s.keeperRestartReason}`
+      : '';
   lines.push(
-    `keeper: v${s.keeperVersion} (pid ${s.keeperPid}, protocol ${s.keeperProtocol}${s.keeperRestartNeeded ? ', reload needed: aio host keeper-reload' : ''})`,
+    `keeper: v${s.keeperVersion} (pid ${s.keeperPid}, protocol ${s.keeperProtocol}${reloadHint})`,
   );
   for (const id of ['a', 'b'] as const) {
     const slot = s.slots[id];
@@ -312,6 +318,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
   if (strVal(values, 'harness')) originalKeepArgs.push('--harness', strVal(values, 'harness')!);
 
   const info = getDaemonBuildInfo(env);
+  let resolveRunExit: ((code: number) => void) | null = null;
   const supervisor = new KeeperSupervisor({
     slotsDir,
     ...(dataDir ? { dataDir } : {}),
@@ -324,7 +331,12 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
     ...(daemonArgs.length > 0 ? { daemonArgs } : {}),
     originalKeepArgs,
     keeperVersion: info.version,
+    ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
     installSignalHandlers: false,
+    onFatalReloadError: (err) => {
+      console.error(`[keeper] fatal keeper-reload execve error: ${err.message}`);
+      resolveRunExit?.(1);
+    },
   });
 
   try {
@@ -348,6 +360,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
   );
 
   return await new Promise<number>((resolveExit) => {
+    resolveRunExit = resolveExit;
     let stopping = false;
     const shutdown = (sig: 'SIGTERM' | 'SIGINT') => {
       if (stopping) {

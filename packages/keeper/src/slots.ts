@@ -35,6 +35,7 @@ export interface SlotMetadata {
   stagedAt: number;
   sha256?: string;
   entry: string;
+  keeperFingerprint?: string;
   [extra: string]: unknown;
 }
 
@@ -50,6 +51,22 @@ export interface KeeperPending {
 }
 
 /**
+ * Ephemeral handoff record persisted in `0600` `keeper.json` across `keeper-reload` (`execve`)
+ * so the replacement keeper can adopt the already-serving daemon child without draining it.
+ * Cleared immediately on successful adoption or fallback recovery; `activePid` stays set so
+ * `reapRecordedOrphans()` still terminates the child if adoption fails.
+ */
+export interface KeeperAdopt {
+  slot: SlotId;
+  version: string;
+  pid: number;
+  socketPath: string;
+  token: string;
+  at: number;
+  expiresAt: number;
+}
+
+/**
  * Persistent keeper state stored in `<slotsDir>/keeper.json` (0600, atomic rename).
  * Unknown top-level keys are preserved across upgrades and downgrades.
  */
@@ -59,6 +76,7 @@ export interface KeeperState {
   activePid?: number;
   dbMinReaderVersion: number;
   pending?: KeeperPending;
+  adopt?: KeeperAdopt;
   served: Record<string, number>;
   failed: FailedVersion[];
   lastHandover?: HandoverMetrics;
@@ -71,6 +89,7 @@ const KNOWN_KEEPER_KEYS = new Set<string>([
   'activePid',
   'dbMinReaderVersion',
   'pending',
+  'adopt',
   'served',
   'failed',
   'lastHandover',
@@ -102,6 +121,11 @@ export function keeperStatePath(slotsDir: string): string {
 
 export function keeperLockPath(slotsDir: string): string {
   return join(slotsDir, '.lock');
+}
+
+/** Unix domain socket bound temporarily by a serving daemon child during `keeper-reload` adoption. */
+export function keeperAdoptSocketPath(slotsDir: string): string {
+  return join(slotsDir, 'adopt.sock');
 }
 
 export function ensureSlotsDir(slotsDir: string): void {
@@ -198,6 +222,11 @@ export function readSlotMeta(slotsDir: string, slot: SlotId): SlotMetadata | nul
   } else {
     delete meta.sha256;
   }
+  if (typeof parsed.keeperFingerprint === 'string' && parsed.keeperFingerprint.length > 0) {
+    meta.keeperFingerprint = parsed.keeperFingerprint;
+  } else {
+    delete meta.keeperFingerprint;
+  }
   return meta;
 }
 
@@ -265,6 +294,35 @@ function parsePending(raw: unknown): KeeperPending | undefined {
   if (typeof raw.irreversible === 'boolean') out.irreversible = raw.irreversible;
   if (typeof raw.backupPath === 'string' && raw.backupPath.length > 0) out.backupPath = raw.backupPath;
   return out;
+}
+
+function parseAdopt(raw: unknown): KeeperAdopt | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (
+    !isSlotId(raw.slot) ||
+    typeof raw.version !== 'string' ||
+    raw.version.length === 0 ||
+    !isPositiveInt(raw.pid) ||
+    typeof raw.socketPath !== 'string' ||
+    raw.socketPath.length === 0 ||
+    typeof raw.token !== 'string' ||
+    raw.token.length === 0 ||
+    typeof raw.at !== 'number' ||
+    !Number.isFinite(raw.at) ||
+    typeof raw.expiresAt !== 'number' ||
+    !Number.isFinite(raw.expiresAt)
+  ) {
+    return undefined;
+  }
+  return {
+    slot: raw.slot,
+    version: raw.version,
+    pid: raw.pid,
+    socketPath: raw.socketPath,
+    token: raw.token,
+    at: raw.at,
+    expiresAt: raw.expiresAt,
+  };
 }
 
 function parseFailed(raw: unknown): FailedVersion[] {
@@ -357,6 +415,8 @@ export function readKeeperState(slotsDir: string): KeeperState {
   if (isPositiveInt(raw.activePid)) state.activePid = raw.activePid;
   const pending = parsePending(raw.pending);
   if (pending) state.pending = pending;
+  const adopt = parseAdopt(raw.adopt);
+  if (adopt) state.adopt = adopt;
   const lastHandover = parseLastHandover(raw.lastHandover);
   if (lastHandover) state.lastHandover = lastHandover;
 
@@ -389,6 +449,7 @@ export function writeKeeperState(slotsDir: string, state: KeeperState): void {
   if (isPositiveInt(state.activePid)) merged.activePid = state.activePid;
   merged.dbMinReaderVersion = isPositiveInt(state.dbMinReaderVersion) ? state.dbMinReaderVersion : 1;
   if (state.pending) merged.pending = state.pending;
+  if (state.adopt) merged.adopt = state.adopt;
   merged.served = state.served ?? {};
   merged.failed = state.failed ?? [];
   if (state.lastHandover) merged.lastHandover = state.lastHandover;
@@ -757,21 +818,23 @@ export function defaultInspectPid(
     return inspectPidFromProc(pid, '/proc');
   }
   try {
-    const out = execFileSync('ps', ['-o', 'pgid=,comm=,args=', '-p', String(pid)], {
+    const out = execFileSync('ps', ['-o', 'state=,pgid=,comm=,args=', '-p', String(pid)], {
       encoding: 'utf8',
       timeout: 2_000,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
     if (!out) return null;
     const line = out.split('\n')[0]?.trim() ?? '';
-    const match = /^(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+    const match = /^(\S+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
     if (!match) return null;
-    const pgid = Number(match[1]);
+    const state = match[1] ?? '';
+    if (state.startsWith('Z') || state.startsWith('X')) return null;
+    const pgid = Number(match[2]);
     if (!Number.isInteger(pgid) || pgid <= 0) return null;
     return {
       pgid,
-      comm: match[2] ?? '',
-      args: match[3] ?? match[2] ?? '',
+      comm: match[3] ?? '',
+      args: match[4] ?? match[3] ?? '',
     };
   } catch {
     return null;
@@ -800,10 +863,51 @@ export function getOwnPgid(opts?: { platform?: NodeJS.Platform; procRoot?: strin
   }
 }
 
-function isLikelyDaemonProcess(identity: PidIdentity): boolean {
+export function isLikelyDaemonProcess(identity: PidIdentity): boolean {
   const firstArg = identity.args.trim().split(/\s+/)[0] ?? '';
   const pattern = /(?:^|\/)(?:node|nodejs|aio)(?:\b|$)/i;
   return pattern.test(identity.comm) || pattern.test(firstArg);
+}
+
+/**
+ * Check whether an owned PID is actively running (not exited and not a `Z`/`X` zombie) on both
+ * Linux (`/proc`) and non-Linux (`ps`).
+ *
+ * Fast-paths `probePidState(pid) !== 'alive'` with zero subprocess spawns. When `ps` fails to
+ * spawn (`ENOENT`/`EPERM`/timeout) while `kill(pid, 0)` still succeeds, returns `true`
+ * conservatively so single-writer fencing (`TS-1`) is never bypassed.
+ */
+export function isPidRunningNonZombie(
+  pid: number,
+  opts?: { platform?: NodeJS.Platform; procRoot?: string },
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  if (probePidState(pid) !== 'alive') return false;
+
+  const effectiveProcRoot =
+    opts?.procRoot ??
+    ((opts?.platform ?? process.platform) === 'linux' && existsSync('/proc') ? '/proc' : undefined);
+  if (effectiveProcRoot !== undefined) {
+    return inspectPidFromProc(pid, effectiveProcRoot) !== null;
+  }
+
+  try {
+    const out = execFileSync('ps', ['-o', 'state=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!out) return false;
+    const state = out.split('\n')[0]?.trim() ?? '';
+    if (!state || state.startsWith('Z') || state.startsWith('X')) return false;
+    return true;
+  } catch (err) {
+    const execErr = err as { status?: number | null; code?: string };
+    // `ps -p <pid>` exits with status 1 when the process does not exist.
+    if (execErr.status === 1) return false;
+    // Failed to spawn `ps` (ENOENT/EPERM/timeout): stay conservative while kill(pid, 0) succeeded.
+    return true;
+  }
 }
 
 function sendSignalSafely(
@@ -875,20 +979,15 @@ export async function reapOrphanPid(pid: number, opts: ReapOrphanOptions = {}): 
   const sigtermWaitMs = opts.sigtermWaitMs ?? DEFAULT_ORPHAN_SIGTERM_MS;
   const sigkillWaitMs = opts.sigkillWaitMs ?? DEFAULT_ORPHAN_SIGKILL_MS;
 
-  // Treat EPERM as another UID's process (not our orphan).
-  // On Linux /proc, also treat zombie (`Z`) / dead (`X`/`x`) processes as exited, because
-  // `kill(pid, 0)` still succeeds on a zombie even though it has released all FDs and locks.
+  // Treat EPERM as another UID's process (not our orphan), and treat exited / zombie (`Z`/`X`)
+  // processes as gone on BOTH Linux (`/proc`) and non-Linux (`ps`), because `kill(pid, 0)` still
+  // succeeds on a zombie even though it has released all FDs and locks.
   const effectiveProcRoot =
     opts.procRoot ?? (process.platform === 'linux' && existsSync('/proc') ? '/proc' : undefined);
   const ownedAliveFn =
     opts.isPidAlive ??
-    ((p: number) => {
-      if (probePidState(p) !== 'alive') return false;
-      if (effectiveProcRoot !== undefined && inspectPidFromProc(p, effectiveProcRoot) === null) {
-        return false;
-      }
-      return true;
-    });
+    ((p: number) =>
+      isPidRunningNonZombie(p, effectiveProcRoot !== undefined ? { procRoot: effectiveProcRoot } : undefined));
 
   if (!ownedAliveFn(pid)) {
     return { pid, outcome: 'already_gone' };

@@ -25,6 +25,7 @@ import {
   resolveKeeperTimingConfig,
   seedSlot,
   slotDir,
+  writeKeeperState,
   type HostSlotsStatus,
 } from '../src/index.js';
 
@@ -71,6 +72,10 @@ interface FakeDaemonBehavior {
   checkReason?: string;
   /** Write backup file content when receiving backup IPC. */
   backupContent?: string;
+  /** Support zero-gap keeper-reload child adoption over adopt.sock. */
+  adoptSupported?: boolean;
+  /** Optional keeperFingerprint reported by host version --json. */
+  keeperFingerprint?: string;
 }
 
 const temps: string[] = [];
@@ -89,7 +94,8 @@ function makeFakeDaemonRelease(dir: string, behavior: FakeDaemonBehavior): strin
   writeFileSync(join(dir, 'behavior.json'), JSON.stringify(behavior, null, 2));
 
   const cliCode = `#!/usr/bin/env node
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -111,6 +117,7 @@ if (args[0] === 'host' && args[1] === 'version') {
     keeperProtocol: 1,
     schemaVersion,
     minReaderVersion,
+    ...(b0.keeperFingerprint ? { keeperFingerprint: b0.keeperFingerprint } : {}),
   }));
   process.exit(0);
 }
@@ -156,11 +163,33 @@ if (args[0] === 'host' && args[1] === 'check') {
     runCheck();
   }
 } else if (args[0] === 'serve') {
-  const gen = Number(process.env.AIO_KEEPER_GEN || '1');
+  let gen = Number(process.env.AIO_KEEPER_GEN || '1');
   const slot = process.env.AIO_SLOT || 'a';
   const prewarm = process.env.AIO_PREWARM === '1';
   let probeCount = 0;
   let helperChild = null;
+  let adoptSock = null;
+  let adoptServer = null;
+  let adoptPath = null;
+  let adoptTimer = null;
+  let awaitingAdopt = false;
+  let startedAt = Date.now();
+
+  function sendFrame(msg, cb) {
+    if (adoptSock && !adoptSock.destroyed && adoptSock.writable) {
+      adoptSock.write(JSON.stringify(msg) + '\\n', 'utf8', cb);
+      return;
+    }
+    if (cb) process.send?.(msg, undefined, undefined, cb);
+    else process.send?.(msg);
+  }
+
+  function cleanupAdopt() {
+    awaitingAdopt = false;
+    if (adoptTimer) { clearTimeout(adoptTimer); adoptTimer = null; }
+    if (adoptServer) { try { adoptServer.close(); } catch {} adoptServer = null; }
+    if (adoptPath) { try { unlinkSync(adoptPath); } catch {} adoptPath = null; }
+  }
 
   function log(event, extra = {}) {
     const cur = loadBehavior();
@@ -178,17 +207,19 @@ if (args[0] === 'host' && args[1] === 'check') {
 
   function startServing() {
     const cur = loadBehavior();
+    startedAt = Date.now();
     log('serving');
     const channels = cur.channels ?? [{ id: 'demo', account: 'default', state: 'running', connected: true }];
-    process.send?.({
+    sendFrame({
       t: 'serving',
       gen,
       pid: process.pid,
-      startedAt: Date.now(),
+      startedAt,
       dbMinReaderVersion: cur.dbMinReaderVersion ?? minReaderVersion,
       channels,
       listeners: ['local'],
       handoverReadyMs: 5,
+      ...(cur.adoptSupported ? { adoptSupported: true } : {}),
     });
     if (cur.hangDrain || cur.fastUncleanExitWithHelper) {
       helperChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
@@ -202,7 +233,7 @@ if (args[0] === 'host' && args[1] === 'check') {
     }
   }
 
-  process.on('message', (msg) => {
+  function handleMsg(msg) {
     const cur = loadBehavior();
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'activate') {
@@ -216,7 +247,66 @@ if (args[0] === 'host' && args[1] === 'check') {
       const file = join(msg.destDir, 'log.sqlite');
       writeFileSync(file, cur.backupContent ?? 'BACKUP_DATA', { mode: 0o600 });
       chmodSync(file, 0o600);
-      process.send?.({ t: 'backup.done', id: msg.id, ok: true, files: [file] });
+      sendFrame({ t: 'backup.done', id: msg.id, ok: true, files: [file] });
+    } else if (msg.t === 'keeper.reloading' && cur.adoptSupported) {
+      cleanupAdopt();
+      try { unlinkSync(msg.socketPath); } catch {}
+      const expected = msg.token;
+      const srv = createServer((s) => {
+        let buf = '';
+        let authed = false;
+        s.on('error', () => {});
+        s.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          let nl;
+          while ((nl = buf.indexOf('\\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            const parsed = JSON.parse(line);
+            if (!authed) {
+              if (parsed.t !== 'keeper.adopt' || parsed.token !== expected) {
+                s.destroy();
+                return;
+              }
+              authed = true;
+              cleanupAdopt();
+              gen = parsed.gen;
+              adoptSock = s;
+              log('adopted', { gen });
+              s.once('close', () => {
+                if (adoptSock === s && !awaitingAdopt) process.exit(0);
+              });
+              const chs = loadBehavior().channels ?? [{ id: 'demo', account: 'default', state: 'running', connected: true }];
+              sendFrame({
+                t: 'serving',
+                gen,
+                pid: process.pid,
+                startedAt,
+                dbMinReaderVersion: loadBehavior().dbMinReaderVersion ?? minReaderVersion,
+                channels: chs,
+                listeners: ['local'],
+                handoverReadyMs: 0,
+                adoptSupported: true,
+              });
+            } else {
+              handleMsg(parsed);
+            }
+          }
+        });
+      });
+      srv.listen(msg.socketPath, () => {
+        adoptServer = srv;
+        adoptPath = msg.socketPath;
+        awaitingAdopt = true;
+        adoptTimer = setTimeout(() => {
+          if (!awaitingAdopt) return;
+          cleanupAdopt();
+          log('adopt_timeout_exit');
+          process.exit(0);
+        }, msg.graceMs);
+        sendFrame({ t: 'keeper.reload_ready', id: msg.id, ok: true });
+      });
     } else if (msg.t === 'health') {
       probeCount++;
       if (cur.timeoutHealthFromProbe && probeCount >= cur.timeoutHealthFromProbe) {
@@ -228,7 +318,7 @@ if (args[0] === 'host' && args[1] === 'check') {
       const tenantsFailed = cur.tenantFailFromProbe && probeCount >= cur.tenantFailFromProbe ? 1 : (h.tenantsFailed ?? 0);
       const channelsDisconnected = cur.channelDisconnectFromProbe && probeCount >= cur.channelDisconnectFromProbe ? 1 : (h.channelsDisconnected ?? 0);
       const sendReply = () => {
-        process.send?.({
+        sendFrame({
           t: 'healthy',
           id: msg.id,
           ok,
@@ -244,28 +334,31 @@ if (args[0] === 'host' && args[1] === 'check') {
       if (h.delayMs && h.delayMs > 0) setTimeout(sendReply, h.delayMs);
       else sendReply();
     } else if (msg.t === 'drain') {
+      cleanupAdopt();
       log('drain_received', { reason: msg.reason });
       if (cur.hangDrain) {
         return; // Intentionally wedged until SIGKILL.
       }
       if (cur.fastUncleanExitWithHelper) {
-        process.send?.({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 }, undefined, undefined, () => {
+        sendFrame({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 }, () => {
           process.exit(0);
         });
         return;
       }
       if (cur.uncleanDrain) {
-        process.send?.({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 });
+        sendFrame({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 });
         return; // Intentionally stay alive so keeper escalates -pid SIGKILL.
       }
       const closedAt = Date.now();
       log('released');
-      process.send?.({ t: 'released', gen, clean: true, drainedMs: 5, channelsClosedAt: closedAt }, undefined, undefined, () => {
+      sendFrame({ t: 'released', gen, clean: true, drainedMs: 5, channelsClosedAt: closedAt }, () => {
         log('exiting');
         process.exit(0);
       });
     }
-  });
+  }
+
+  process.on('message', handleMsg);
 
   if (prewarm) {
     log('prewarmed');
@@ -959,5 +1052,155 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(keeper.getStatus().state).toBe('steady');
     expect(keeper.getStatus().activeSlot).toBe('a');
     expect(keeper.getStatus().failed.find((f) => f.version === '0.2.0')?.reason).toContain('channel disconnected');
+  });
+
+  it('adopts an already-serving child across keeper-reload without draining, rejects invalid adopt tokens by reaping first, and cleans up on adopt timeout #TS-8 #TS-10', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+    const fp1 = `sha256:${'1'.repeat(64)}`;
+    const fp2 = `sha256:${'2'.repeat(64)}`;
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.2.0',
+      dataDir,
+      eventLogFile,
+      adoptSupported: true,
+      keeperFingerprint: fp2,
+    });
+    await seedSlot(slotsDir, srcA);
+
+    // 1. keeper1 runs older keeperFingerprint fp1 -> keeperRestartNeeded === true.
+    const execveSpy = vi.fn();
+    const keeper1 = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.1.0',
+      keeperFingerprint: fp1,
+      originalKeepArgs: ['--slots-dir', slotsDir],
+      execve: execveSpy,
+      ...fastTimings({ adoptGraceMs: 4_000 }),
+    });
+    activeKeepers.push(keeper1);
+    await keeper1.start();
+
+    const st1 = keeper1.getStatus();
+    expect(st1.keeperRestartNeeded).toBe(true);
+    expect(st1.keeperRestartReason).toContain('keeper code differs from slot a');
+    const childPid = st1.slots.a?.pid!;
+    expect(childPid).toBeGreaterThan(0);
+
+    const client = new KeeperControlClient(keeper1.socketPath);
+    const reloadResp = await client.keeperReload();
+    expect(reloadResp.ok).toBe(true);
+    expect(reloadResp.reloading).toBe(true);
+    expect(execveSpy).toHaveBeenCalledTimes(1);
+
+    // Child was NOT drained and adopt record + activePid are persisted in keeper.json!
+    expect(readEventLog(eventLogFile).some((e) => e.event === 'drain_received')).toBe(false);
+    const savedState = readKeeperState(slotsDir);
+    expect(savedState.activePid).toBe(childPid);
+    expect(savedState.adopt?.pid).toBe(childPid);
+    expect(existsSync(savedState.adopt!.socketPath)).toBe(true);
+
+    // 2. keeper2 starts with matching keeperFingerprint fp2 and adopts childPid directly!
+    const keeper2 = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.2.0',
+      keeperFingerprint: fp2,
+      originalKeepArgs: ['--slots-dir', slotsDir],
+      ...fastTimings({ adoptGraceMs: 4_000 }),
+    });
+    activeKeepers.push(keeper2);
+    await keeper2.start();
+
+    const st2 = keeper2.getStatus();
+    expect(st2.state).toBe('steady');
+    expect(st2.activeSlot).toBe('a');
+    expect(st2.slots.a?.pid).toBe(childPid);
+    expect(st2.keeperRestartNeeded).toBe(false);
+    expect(st2.keeperRestartReason).toContain('matches current slot');
+    expect(readKeeperState(slotsDir).adopt).toBeUndefined();
+    expect(readEventLog(eventLogFile).some((e) => e.event === 'adopted')).toBe(true);
+    await keeper2.stop();
+    await waitFor(() => !isPidAlive(childPid), 2_000);
+    expect(isPidAlive(childPid)).toBe(false);
+
+    // 3. Corrupted adopt token -> keeper3 refuses adoption, reaps livePid2 first, and boots fresh child!
+    const keeper2b = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.2.0',
+      keeperFingerprint: fp2,
+      execve: vi.fn(),
+      ...fastTimings({ adoptGraceMs: 4_000 }),
+    });
+    activeKeepers.push(keeper2b);
+    await keeper2b.start();
+    const livePid2 = keeper2b.getStatus().slots.a?.pid!;
+    const client2b = new KeeperControlClient(keeper2b.socketPath);
+    const r2 = await client2b.keeperReload();
+    expect(r2.ok).toBe(true);
+    const badAdoptState = readKeeperState(slotsDir);
+    expect(badAdoptState.adopt?.pid).toBe(livePid2);
+    badAdoptState.adopt!.token = 'wrong-token';
+    writeKeeperState(slotsDir, badAdoptState);
+
+    const keeper3 = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.2.0',
+      keeperFingerprint: fp2,
+      ...fastTimings({ orphanSelfDrainWaitMs: 300, orphanSigtermWaitMs: 300, orphanSigkillWaitMs: 300 }),
+    });
+    activeKeepers.push(keeper3);
+    await keeper3.start();
+    expect(keeper3.getStatus().state).toBe('steady');
+    expect(keeper3.getStatus().slots.a?.pid).not.toBe(livePid2);
+    await waitFor(() => !isPidAlive(livePid2), 2_000);
+    expect(isPidAlive(livePid2)).toBe(false);
+    expect(readKeeperState(slotsDir).adopt).toBeUndefined();
+    await keeper3.stop();
+
+    // 4. Mid-reload keeper death (no new keeper starts): child self-drains once adoptGraceMs expires!
+    const keeper4 = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.2.0',
+      keeperFingerprint: fp2,
+      execve: vi.fn(),
+      ...fastTimings({ adoptGraceMs: 1_000 }),
+    });
+    activeKeepers.push(keeper4);
+    await keeper4.start();
+    const orphanCandidatePid = keeper4.getStatus().slots.a?.pid!;
+    const client4 = new KeeperControlClient(keeper4.socketPath);
+    const r4 = await client4.keeperReload();
+    expect(r4.ok).toBe(true);
+    await waitFor(() => !isPidAlive(orphanCandidatePid), 4_000);
+    expect(isPidAlive(orphanCandidatePid)).toBe(false);
+    expect(readEventLog(eventLogFile).some((e) => e.event === 'adopt_timeout_exit')).toBe(true);
+
+    // 5. Synchronous execve failure after preparing adoption clears adopt state and drains child cleanly!
+    const keeper5 = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.2.0',
+      keeperFingerprint: fp2,
+      execve: () => {
+        throw new Error('EACCES execve failed');
+      },
+      ...fastTimings({ adoptGraceMs: 4_000 }),
+    });
+    activeKeepers.push(keeper5);
+    await keeper5.start();
+    const failExecPid = keeper5.getStatus().slots.a?.pid!;
+    const client5 = new KeeperControlClient(keeper5.socketPath);
+    await client5.keeperReload();
+    await waitFor(() => !isPidAlive(failExecPid), 3_000);
+    expect(isPidAlive(failExecPid)).toBe(false);
+    expect(readKeeperState(slotsDir).adopt).toBeUndefined();
   });
 });

@@ -357,6 +357,12 @@ export class KeeperControlServer {
       },
       flushAndCloseForReload: async (response) => {
         reloadFlushed = true;
+        // Unlink `keeper.sock` BEFORE writing the response so a client polling `waitForReady()`
+        // immediately after receiving the ack can never connect back to the pre-execve keeper.
+        if (this.ino !== null) {
+          unlinkIfSameInode(this.socketPath, this.ino);
+          this.ino = null;
+        }
         const frame: KeeperControlResponse = {
           t: 'response',
           ...(reqId !== undefined ? { id: reqId } : {}),
