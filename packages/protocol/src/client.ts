@@ -1179,7 +1179,7 @@ export type SessionAdoptAnswer = Static<typeof SessionAdoptAnswer>;
 /**
  * Whether a machine can host an agent in a new herdr tab (feature `session.pane`, the `machines`
  * answer's `pane`; absent: its executor does not open panes). `state` as its executor last said it
- * (`ready`, `not_running`, `not_installed`, `off`; a create asks again), `servers` the herdr
+ * (`ready`, `no_workspace`, `not_running`, `not_installed`, `server_unknown`, `off`; a create asks again), `servers` the herdr
  * servers running then, `default` its `pane.default` (`pane` | `headless`: what a create that names
  * it and says no `pane` gets, for a client that declares `session.pane`), `kinds` the harness kinds
  * that may run in a pane there.

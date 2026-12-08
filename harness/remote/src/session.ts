@@ -353,7 +353,7 @@ export class RemoteHarness implements HarnessAdapter {
     if (!res.ok) {
       session.end();
       const e = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
-      throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable);
+      throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable, e.detail);
     }
     const openVal = res.value as { started?: HarnessSession['started']; tab?: NonNullable<HarnessSession['started']>['tab'] } | undefined;
     if (openVal?.started || openVal?.tab) {

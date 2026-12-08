@@ -561,10 +561,11 @@ export type ExecObservedFrame = Static<typeof ExecObservedFrame>;
 /**
  * Feature `pane` (docs/design/session-placement §5.3, step 1b): whether this machine can start an
  * agent in a new herdr tab, as the executor saw it when it said `hello`: `state` (`ready`,
- * `not_running`, `not_installed`, `off`), the herdr `servers` running then, its `pane.default`
- * (`pane` | `headless`: what a create that names this machine and says no `pane` gets, for a client
- * that declared `session.pane`; built-in `headless` until pane input lands) and the `kinds` that may
- * run in a pane. A create asks again (`place.check` with `pane`), so a stale `state` never decides one.
+ * `no_workspace`, `not_running`, `not_installed`, `server_unknown`, `off`), the herdr `servers`
+ * running then, its `pane.default` (`pane` | `headless`: what a create that names this machine and
+ * says no `pane` gets, for a client that declared `session.pane`; built-in `headless` until pane
+ * input lands) and the `kinds` that may run in a pane. A create asks again (`place.check` with
+ * `pane`), so a stale `state` never decides one.
  */
 export const ExecPaneInfo = Type.Object(
   {
@@ -706,7 +707,7 @@ export const EXEC_ERRORS = {
   agent_blocked: { retryable: true },
   /** Observe, pane input: the rendered input is over 16 KiB; nothing was typed. */
   input_too_long: { retryable: false },
-  /** Pane: herdr does not answer on this machine (`detail.reason`: `not_installed` | `not_running` | `off` | `server_unknown`). */
+  /** Pane: herdr does not answer or cannot open a tab on this machine (`detail.reason`: `not_installed` | `not_running` | `off` | `server_unknown` | `no_workspace`). */
   herdr_unavailable: { retryable: false },
   /** Pane: this instance's kind cannot run in a pane here (`detail.reason: "kind"`, `detail.kind`). */
   pane_unsupported: { retryable: false },

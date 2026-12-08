@@ -372,6 +372,19 @@ export interface LaneOptions {
   /** Feature `session.info` (SI-3): called once after `adapter.open(...)` resolves, so the host can record `session.started` when the start differs from the last. */
   onOpened?: (info: { session: HarnessSession; adapter: HarnessAdapter; run: RunSpec; by?: string }) => void;
   /**
+   * Optional recovery hook invoked when a harness `open()` fails before any session has opened on
+   * this lane (`!this.hasOpened`). When it returns a replacement `RunSpec` (e.g. falling back from
+   * an optional hosting mode to the default one), the lane re-resolves the adapter, re-probes caps,
+   * advances `generation`, and retries `open()` once with the replacement run.
+   */
+  onOpenFallback?: (
+    err: unknown,
+    run: RunSpec,
+  ) =>
+    | { run: RunSpec; onSucceeded?: () => void; onFailed?: (fallbackErr: unknown) => void }
+    | Promise<{ run: RunSpec; onSucceeded?: () => void; onFailed?: (fallbackErr: unknown) => void } | undefined>
+    | undefined;
+  /**
    * Host MCP endpoint mounted into the harness. A function is called on every open
    * (each harness binding), so the host can mint one token per run.
    */
@@ -756,6 +769,7 @@ export class Lane {
   private generation = 0;
   /** How many harness sessions this Lane instance has opened (`1` = the initial post-restart adoption open). */
   private sessionOpens = 0;
+  private hasOpened = false;
   private lastRun: RunSpec | undefined;
   /** Profile the currently open `this.session` was launched with (cleared whenever `this.session` is cleared). */
   private sessionOpenedProfile: string | undefined;
@@ -2575,21 +2589,61 @@ export class Lane {
     if (!this.caps || adapter !== this.adapter || this.capsAssumed) await this.probeCaps(adapter);
     this.adapter = adapter;
     const resume = this.o.resumeFor ? this.o.resumeFor(adapter.id) : this.o.resume;
-    const gen = ++this.generation;
+    let activeAdapter = adapter;
+    let activeRun = run;
+    let gen = ++this.generation;
     const openNum = ++this.sessionOpens;
-    if (adapter.adopts !== true || openNum > 1) this.replayableResolved.clear();
-    const mcp = typeof this.o.mcp === 'function' ? this.o.mcp({ sessionKey: this.sessionKey, generation: gen, harnessId: adapter.id }) : this.o.mcp;
-    const s = await adapter.open({
-      sessionKey: this.sessionKey,
-      generation: gen,
-      cwd: this.o.cwd ?? process.cwd(),
-      run,
-      ...(resume !== undefined ? { resume } : {}),
-      ...(mcp ? { mcp } : {}),
-      ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
-    });
+    if (activeAdapter.adopts !== true || openNum > 1) this.replayableResolved.clear();
+    const mcp = typeof this.o.mcp === 'function' ? this.o.mcp({ sessionKey: this.sessionKey, generation: gen, harnessId: activeAdapter.id }) : this.o.mcp;
+    let s: HarnessSession;
+    try {
+      s = await activeAdapter.open({
+        sessionKey: this.sessionKey,
+        generation: gen,
+        cwd: this.o.cwd ?? process.cwd(),
+        run: activeRun,
+        ...(resume !== undefined ? { resume } : {}),
+        ...(mcp ? { mcp } : {}),
+        ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
+      });
+    } catch (err) {
+      const fallback = !this.hasOpened && this.o.onOpenFallback ? await this.o.onOpenFallback(err, activeRun) : undefined;
+      if (!fallback) throw err;
+      const prevAdapter = this.adapter;
+      const prevCaps = this.caps;
+      const prevCapsAssumed = this.capsAssumed;
+      try {
+        const nextAdapter = this.o.harnessFor ? this.o.harnessFor(fallback.run.harness, fallback.run) : this.o.harness;
+        await this.probeCaps(nextAdapter);
+        this.adapter = nextAdapter;
+        const nextGen = ++this.generation;
+        const nextResume = this.o.resumeFor ? this.o.resumeFor(nextAdapter.id) : this.o.resume;
+        const nextMcp = typeof this.o.mcp === 'function' ? this.o.mcp({ sessionKey: this.sessionKey, generation: nextGen, harnessId: nextAdapter.id }) : this.o.mcp;
+        s = await nextAdapter.open({
+          sessionKey: this.sessionKey,
+          generation: nextGen,
+          cwd: this.o.cwd ?? process.cwd(),
+          run: fallback.run,
+          ...(nextResume !== undefined ? { resume: nextResume } : {}),
+          ...(nextMcp ? { mcp: nextMcp } : {}),
+          ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
+        });
+        gen = nextGen;
+        activeAdapter = nextAdapter;
+        activeRun = fallback.run;
+        this.lastRun = activeRun;
+      } catch (fallbackErr) {
+        this.adapter = prevAdapter;
+        this.caps = prevCaps;
+        this.capsAssumed = prevCapsAssumed;
+        fallback.onFailed?.(fallbackErr);
+        throw fallbackErr;
+      }
+      fallback.onSucceeded?.();
+    }
     this.session = s;
-    this.sessionOpenedProfile = run.profile;
+    this.hasOpened = true;
+    this.sessionOpenedProfile = activeRun.profile;
     this.unsubItemDiff?.();
     this.unsubItemDiff =
       this.o.onItemDiff && typeof s.onItemDiff === 'function'
@@ -2603,7 +2657,7 @@ export class Lane {
         : undefined;
     const by = this.queue[0]?.input?.origin?.principal?.id;
     try {
-      this.o.onOpened?.({ session: s, adapter, run, ...(by ? { by } : {}) });
+      this.o.onOpened?.({ session: s, adapter: activeAdapter, run: activeRun, ...(by ? { by } : {}) });
     } catch {
       // never fail a session open on an info hook
     }
@@ -2813,6 +2867,9 @@ export class Lane {
         t.harnessProfile = run.profile;
         this.lastRun = run;
         const s = await this.ensureSession(run);
+        const effectiveRun = this.lastRun ?? run;
+        t.run = effectiveRun;
+        t.harnessProfile = effectiveRun.profile;
         if (this.closed) {
           this.turn = undefined;
           if (!this.preserveQueue) {
@@ -2823,12 +2880,12 @@ export class Lane {
         }
         const handed = [...ctx.records, ...inputs];
         if (this.adapter.dispatch === 'durable' && s.prepareTurn) {
-          this.dispatchDurably(s, t, handed, run);
+          this.dispatchDurably(s, t, handed, effectiveRun);
         } else {
-          this.logTurnStarted(t, handed, run);
+          this.logTurnStarted(t, handed, effectiveRun);
         }
         this.commitContext(ctx, inputs);
-        await s.startTurn(t.turnId, handed, run);
+        await s.startTurn(t.turnId, handed, effectiveRun);
         if (this.detached) break;
         t.starting = false;
         if (t.interruptRequested) await s.interrupt(t.turnId);

@@ -46,7 +46,7 @@ export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
   });
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
+const VERBS = new Set(['session list', 'workspace list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
 /** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
 const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
 /**
@@ -115,7 +115,7 @@ export interface ListedPane {
   exited?: boolean;
 }
 
-export type HerdrUnavailable = { ok: false; reason: 'not_installed' | 'not_running' | 'server_unknown'; message: string };
+export type HerdrUnavailable = { ok: false; reason: 'not_installed' | 'not_running' | 'server_unknown' | 'no_workspace'; message: string };
 
 /** The new tab: its id, its root pane and that pane's terminal. */
 export interface NewTab {
@@ -203,15 +203,46 @@ export class PaneHerdr {
   }
 
   /**
-   * Whether herdr answers here and which servers run (the `hello`'s `pane`, step 1b): `ready` with
-   * their names, else why not (`not_installed`, `not_running`). Reads `session list` only.
+   * Whether `server` currently has at least one workspace (`workspace list`, strictly read-only):
+   * `true` when at least one workspace exists, `false` when `workspaces` is explicitly empty, or
+   * `undefined` when herdr did not answer / does not support `workspace list`.
    */
-  async servers(): Promise<{ state: 'ready'; servers: string[] } | { state: 'not_installed' | 'not_running' }> {
+  async hasWorkspace(server: PaneServer): Promise<boolean | undefined> {
+    const r = await this.run(server, ['workspace', 'list'], this.readMs);
+    if (!r.ok) return undefined;
+    const v = resultOf(r.stdout);
+    if (!v || !Array.isArray(v.workspaces)) return undefined;
+    return v.workspaces.length > 0;
+  }
+
+  /**
+   * Whether herdr answers here, which servers run, and whether the target server has a workspace
+   * (the `hello`'s `pane`, step 1b): `ready` with server names, `no_workspace` when the server is
+   * running with zero workspaces, `server_unknown` when `want` (or a default server) is absent,
+   * else `not_installed` / `not_running`. Strictly read-only (`session list` + `workspace list`).
+   */
+  async servers(
+    want?: string,
+  ): Promise<
+    | { state: 'ready'; servers: string[] }
+    | { state: 'no_workspace' | 'server_unknown'; servers: string[] }
+    | { state: 'not_installed' | 'not_running' }
+  > {
     const r = await this.run(undefined, ['session', 'list', '--json'], this.readMs);
     if (!r.ok) return { state: r.missing ? 'not_installed' : 'not_running' };
     const v = resultOf(r.stdout);
-    const running = Array.isArray(v?.sessions) ? (v!.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => str(s.name)!) : [];
-    return running.length ? { state: 'ready', servers: running } : { state: 'not_running' };
+    const running: PaneServer[] = Array.isArray(v?.sessions)
+      ? (v!.sessions as Json[])
+          .filter((s) => str(s?.name) && s.running !== false)
+          .map((s) => ({ name: str(s.name)!, isDefault: s.default === true, ...serverId(s) }))
+      : [];
+    if (!running.length) return { state: 'not_running' };
+    const names = running.map((s) => s.name);
+    const target = want !== undefined ? running.find((s) => s.name === want) : running.find((s) => s.isDefault);
+    if (!target) return { state: 'server_unknown', servers: names };
+    const hasWs = await this.hasWorkspace(target);
+    if (hasWs === false) return { state: 'no_workspace', servers: names };
+    return { state: 'ready', servers: names };
   }
 
   /**

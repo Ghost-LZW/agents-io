@@ -2284,7 +2284,9 @@ function moduleOriginRefusal(
     const p = origin.principal;
     if (!p || typeof p.id !== 'string' || !p.id) return 'an owner origin requires an owner principal';
     if (!Array.isArray(p.labels) || !p.labels.includes(OWNER_LABEL)) return `an owner origin must carry the ${OWNER_LABEL} label`;
-    if (owners.length > 0 && !owners.includes(p.id)) return `${p.id} is not one of policy.owners`;
+    if (owners.length > 0 && !owners.includes(p.id) && !(allOwners && allOwners.includes(p.id))) {
+      return `${p.id} is not one of policy.owners`;
+    }
     return undefined;
   }
   return peerRefusal(origin, allOwners && allOwners.length > 0 ? allOwners : owners);

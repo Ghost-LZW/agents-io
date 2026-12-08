@@ -204,20 +204,22 @@ export async function paneCheck(
   const want = typeof args.server === 'string' && args.server !== '' ? args.server : s.server;
   const c = await herdr.check(want);
   if (!c.ok) return { ok: false, error: no('herdr_unavailable', `${c.message} on this machine`, { reason: c.reason, ...(want !== undefined ? { server: want } : {}) }) };
+  const hasWs = await herdr.hasWorkspace(c.server);
+  if (hasWs === false) return { ok: false, error: no('herdr_unavailable', 'herdr has no workspace on this machine', { reason: 'no_workspace', server: c.server.name }) };
   return { ok: true, value: { state: 'ready', server: c.server.name } };
 }
 
 /**
  * What `hello` says of panes here (feature `pane`, `ExecHello.pane`, session-placement §5.3 step
- * 1b): herdr's state and servers now (`session list` only), the kinds that may run in a pane, and
- * `pane.default` as the config file says it now (`aio exec pane default` takes effect at the next
- * connection, without a restart).
+ * 1b): herdr's state and servers now (`session list` + read-only `workspace list`), the kinds that
+ * may run in a pane, and `pane.default` as the config file says it now (`aio exec pane default`
+ * takes effect at the next connection, without a restart).
  */
 export async function paneInfo(s: PaneSettings, herdr: PaneHerdr, configPath?: string): Promise<ExecPaneInfo> {
   const d = (configPath !== undefined ? readPaneDefault(configPath) : undefined) ?? s.default;
   if (s.herdr === 'off') return { state: 'off', default: d, kinds: [...s.kinds] };
-  const r = await herdr.servers();
-  return { state: r.state, ...(r.state === 'ready' ? { servers: r.servers } : {}), default: d, kinds: [...s.kinds] };
+  const r = await herdr.servers(s.server);
+  return { state: r.state, ...('servers' in r ? { servers: r.servers } : {}), default: d, kinds: [...s.kinds] };
 }
 
 /**

@@ -15,7 +15,7 @@ import {
   type WaitNotice,
   type Waiter,
 } from '@agents-io/protocol';
-import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type WaitDelivery, type WaitRate } from '@agents-io/session';
+import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type OwnerFeedGroup, type WaitDelivery, type WaitRate } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LogFn, Outcome } from './gateway.js';
 import { runWaitId } from './runs.js';
@@ -60,6 +60,8 @@ export interface KernelWaitsDeps {
   ownerRoute?(): ReplyRoute | null;
   /** The principal ids that are owners (the config's owners, the local person when labelled owner). */
   owners?(): string[];
+  /** Owner people grouped by canonical feed principal (multiple principals of one owner share a group; separate owners are separate groups). */
+  ownerGroups?(): OwnerFeedGroup[];
   /** The child's turn runs and does not reach `route` yet (so a mirror would show it there). */
   mirrorable?(child: string, turnId: string, route: ReplyRoute): boolean;
   /** Render the child's running turn on `route` too (`Lane.mirror`); false when it cannot. */
@@ -110,7 +112,7 @@ export class KernelWaits {
     this.sessionWaitHandler = d.onSessionWait;
     const send = d.send;
     this.dispatcher = new WaitDispatcher({
-      registry: new WaitRegistry({ ...(d.db ? { db: d.db } : {}), ...(d.now ? { now: d.now } : {}) }),
+      registry: new WaitRegistry({ ...(d.db ? { db: d.db } : {}), ...(d.now ? { now: d.now } : {}), canonicalPerson: (p) => this.canonicalPerson(p) }),
       log: d.hub.log,
       onEvent: (fn) => d.hub.onEvent(fn),
       agentOf: (k) => d.agentOf(k) ?? (k.startsWith('run:') ? this.runAgent(k) : undefined),
@@ -157,15 +159,55 @@ export class KernelWaits {
     return this.dispatcher.onNotice(fn);
   }
 
-  /** Write a wait-free feed row (WN-9) for `person` (e.g. pane typing consent granted) and wake readers. */
-  addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
-    return this.dispatcher.addNotice(person, eventId, block, child);
+  /** Fold existing duplicate `wait_notices` rows across each owner person's principals without re-notifying anyone. */
+  foldOwners(): { folded: number; rehomed: number } {
+    return this.dispatcher.registry.foldPrincipals(this.groups());
   }
 
-  /** Write a wait-free feed row (WN-9) to every owner principal (local owner included). */
+  /** Mark any unread `needs_you` feed notice for `(sessionKey, requestId, turnId)` read for `person` (across all their principals). */
+  ackRequestNotice(person: string, sessionKey: string, requestId: string, turnId?: string): number {
+    const eventIds =
+      turnId !== undefined
+        ? [`needs_you:${sessionKey}:${turnId}:${requestId}`, `needs_you:${sessionKey}:${requestId}`]
+        : [`needs_you:${sessionKey}:${requestId}`];
+    return this.dispatcher.registry.ackEventIds(person, eventIds);
+  }
+
+  /** Effective owner feed groups (one per distinct owner person). */
+  private groups(): OwnerFeedGroup[] {
+    if (this.d.ownerGroups) return this.d.ownerGroups();
+    return [...new Set(this.d.owners?.() ?? [])].map((p) => ({ canonical: p, principals: [p] }));
+  }
+
+  /** Canonical feed principal for `person` (unifies all principals of the same owner person while keeping separate owners distinct). */
+  canonicalPerson(person: string): string {
+    for (const g of this.groups()) {
+      if (g.principals.includes(person)) return g.canonical;
+    }
+    return person;
+  }
+
+  /** Canonical feed principal for `origin` (for `notices.read`, `notices.ack`, `/waits`). */
+  private feedPersonOf(origin: Origin): string | undefined {
+    const me = personOf(origin);
+    if (me === undefined) return undefined;
+    const gs = this.groups();
+    for (const g of gs) {
+      if (g.principals.includes(me)) return g.canonical;
+    }
+    if (isOwner(origin) && gs.length === 1) return gs[0]!.canonical;
+    return me;
+  }
+
+  /** Write a wait-free feed row (WN-9) for `person` (e.g. pane typing consent granted) and wake readers. */
+  addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
+    return this.dispatcher.addNotice(this.canonicalPerson(person), eventId, block, child);
+  }
+
+  /** Write a wait-free feed row (WN-9) once per distinct owner person (never duplicated across principals of the same person). */
   addOwnerNotice(eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number[] {
     const seqs: number[] = [];
-    for (const owner of new Set(this.d.owners?.() ?? [])) {
+    for (const owner of new Set(this.groups().map((g) => g.canonical))) {
       const seq = this.dispatcher.addNotice(owner, eventId, block, child);
       if (seq !== undefined) seqs.push(seq);
     }
@@ -255,11 +297,15 @@ export class KernelWaits {
     return (this.d.owners?.() ?? []).includes(person);
   }
 
-  /** Whose waits `origin` sees as "mine" in a chat: its own, and for an owner every owner's (the local person too). */
+  /** Whose waits `origin` sees as "mine" in a chat: all principals of this person (never another owner's when several owners exist). */
   private selves(origin: Origin): string[] {
     const me = personOf(origin);
     if (me === undefined) return [];
-    return isOwner(origin) ? [...new Set([me, ...(this.d.owners?.() ?? [])])] : [me];
+    const gs = this.groups();
+    const matched = gs.find((g) => g.principals.includes(me));
+    if (matched) return [...new Set([me, ...matched.principals])];
+    if (isOwner(origin) && gs.length === 1) return [...new Set([me, ...gs[0]!.principals])];
+    return [me];
   }
 
   /**
@@ -290,16 +336,18 @@ export class KernelWaits {
       if (actions.length < 10) actions.push(w.state === 'active' ? { id: waitActionId(w.id, 'stop'), label: `Stop ${w.child.sessionKey}` } : { id: waitActionId(w.id, 'resume'), label: `Resume ${w.child.sessionKey}` });
     }
     const reg = this.dispatcher.registry;
+    const feedPerson = this.feedPersonOf(origin);
     let unread = 0;
-    for (const p of selves) {
-      const rows = reg.notices(p, { limit: 10 });
-      const total = reg.unread(p);
-      unread += total;
-      if (!rows.length) continue;
-      lines.push(`Unread (${total}):`);
-      for (const n of rows) lines.push(waitNoticeLine(n, 160));
-      if (total > rows.length) lines.push(`… ${total - rows.length} more (/waits again)`);
-      reg.ack(p, { upTo: rows.at(-1)!.seq });
+    if (feedPerson !== undefined) {
+      const rows = reg.notices(feedPerson, { limit: 10 });
+      const total = reg.unread(feedPerson);
+      unread = total;
+      if (rows.length) {
+        lines.push(`Unread (${total}):`);
+        for (const n of rows) lines.push(waitNoticeLine(n, 160));
+        if (total > rows.length) lines.push(`… ${total - rows.length} more (/waits again)`);
+        reg.ack(feedPerson, { upTo: rows.at(-1)!.seq });
+      }
     }
     if (!unread) lines.push('No unread notices.');
     return { ok: true, text: lines.join('\n'), ...(actions.length ? { actions } : {}) };
@@ -352,7 +400,7 @@ export class KernelWaits {
       if (self !== undefined) {
         waiter = { session: self };
       } else {
-        const me = origin.kind === 'human' ? personOf(origin) : undefined;
+        const me = origin.kind === 'human' ? this.feedPersonOf(origin) : undefined;
         if (me === undefined) return fail('bad_request', 'name the waiter: this connection is not a person');
         // §4.2: the local `wait.add` default is the feed only (`aio input --notify`, watching from a
         // terminal, should not also ping the DM). A route is asked for by naming it (`aio run --detach`).
@@ -446,9 +494,9 @@ export class KernelWaits {
     return ok(isHost(origin) || isOwner(origin) ? all : all.filter((w) => this.mayManage(origin, w)));
   }
 
-  /** `notices.read`: the connection's person's feed (or all owner principals when `persons` is given). */
+  /** `notices.read`: the connection's person's unified feed (acts for the person across all their principals). */
   async read(origin: Origin, f: { after?: number; all?: boolean; wait?: string; limit?: number; waitMs?: number }, signal?: AbortSignal): Promise<Outcome> {
-    const person = personOf(origin);
+    const person = this.feedPersonOf(origin);
     if (person === undefined) return fail('bad_request', 'this connection is not a person: it has no feed');
     const notices = await this.dispatcher.notices(
       person,
@@ -459,25 +507,27 @@ export class KernelWaits {
     return ok({ person, notices, unread: this.dispatcher.registry.unread(person) });
   }
 
-  /** Read a specific person's feed synchronously (used by `KernelContext.notices.read` for verified owner origins). */
+  /** Read a specific person's unified feed synchronously (used by `KernelContext.notices.read` for verified owner origins). */
   readFor(person: string, f: { after?: number; all?: boolean; limit?: number } = {}): { person: string; notices: WaitNotice[]; unread: number } {
-    const notices = this.dispatcher.registry.notices(person, {
+    const canonical = this.canonicalPerson(person);
+    const notices = this.dispatcher.registry.notices(canonical, {
       ...(f.after !== undefined ? { after: f.after } : {}),
       ...(f.all ? { all: true } : {}),
-      ...(f.limit !== undefined ? { limit: f.limit } : {}),
+      limit: f.limit ?? Number.MAX_SAFE_INTEGER,
     });
-    return { person, notices, unread: this.dispatcher.registry.unread(person) };
+    return { person: canonical, notices, unread: this.dispatcher.registry.unread(canonical) };
   }
 
-  /** Ack a specific person's feed rows (used by `KernelContext.notices.ack` for verified owner origins). */
+  /** Ack a specific person's unified feed rows (used by `KernelContext.notices.ack` for verified owner origins). */
   ackFor(person: string, f: { upTo?: number; wait?: string } = {}): { acked: number; unread: number } {
-    const acked = this.dispatcher.registry.ack(person, f);
-    return { acked, unread: this.dispatcher.registry.unread(person) };
+    const canonical = this.canonicalPerson(person);
+    const acked = this.dispatcher.registry.ack(canonical, f);
+    return { acked, unread: this.dispatcher.registry.unread(canonical) };
   }
 
-  /** `notices.ack`. */
+  /** `notices.ack`: marks the connection's person's unified feed read across all their principals. */
   ack(origin: Origin, f: { upTo?: number; wait?: string }): Outcome {
-    const person = personOf(origin);
+    const person = this.feedPersonOf(origin);
     if (person === undefined) return fail('bad_request', 'this connection is not a person: it has no feed');
     return ok({ acked: this.dispatcher.registry.ack(person, f) });
   }

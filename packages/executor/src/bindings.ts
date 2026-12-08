@@ -1710,7 +1710,7 @@ export class HostRuntime {
     const adoptedBids = new Set<string>();
     for (const b of [...this.journal.bindings.values()]) {
       if (b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
-      if (this.isObserve(b.harness) || b.open.pane !== undefined || this.journal.panes.has(b.bid)) continue;
+      if (this.isObserve(b.harness) || b.open.pane !== undefined || this.journal.panes.get(b.bid)?.pane !== undefined) continue;
       if (b.nativeId === undefined) continue;
       const hasOpenTurn = [...b.turns.values()].some(isOpen);
       if (!hasOpenTurn && b.openRequests.size === 0) continue;
