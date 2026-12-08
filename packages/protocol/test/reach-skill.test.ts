@@ -44,13 +44,8 @@ describe('aio-reach skill specification #SK-1', () => {
 
     const expectedSha = createHash('sha256').update(REACH_SKILL_TEXT, 'utf8').digest('hex');
     expect(REACH_SKILL_SHA256).toBe(expectedSha);
-
-    // Budget check also holds with the Part 5 `aio agents` bullet added.
-    const withAgents = REACH_SKILL_TEXT.replace(
-      '- `aio whoami`:',
-      '- `aio agents`: the sessions you can reach, one line each; `you` marks yours.\n- `aio whoami`:',
-    );
-    expect(Buffer.byteLength(withAgents, 'utf8')).toBeLessThanOrEqual(REACH_SKILL_MAX_BYTES);
+    expect(REACH_SKILL_TEXT).toContain('- `aio agents`:');
+    expect(REACH_SKILL_TEXT).toContain('`you` marks yours');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {

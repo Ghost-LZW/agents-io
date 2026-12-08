@@ -14,6 +14,7 @@ import {
   type Appointment,
   type AppointmentDraft,
   type AppointmentsListAnswer,
+  type AgentsListAnswer,
   type AttentionChanged,
   type BackendAccess,
   type BackendsForgetResult,
@@ -580,6 +581,13 @@ export class LocalClient {
   /** Identify this connection (`caller.whoami`): session key, agent, machine, scope, and isolated flag. */
   async whoami(): Promise<CallerWhoamiAnswer> {
     return this.value({ type: 'caller.whoami' });
+  }
+
+  /** List reachable agent sessions (`agents.list`, feature `agents.list`). */
+  async agentsList(): Promise<AgentsListAnswer> {
+    const r = await this.request({ type: 'agents.list' });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as AgentsListAnswer;
   }
 
   /** Send a fire-and-forget notice (`expect: "none"`) to another session (`session.tell`, feature `reach.tell`). */

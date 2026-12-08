@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/AgentsListAnswer",
+  "type": "object",
+  "required": [
+    "agents"
+  ],
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "session",
+          "machine",
+          "state",
+          "listening",
+          "can"
+        ],
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "listening": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "const": "tell",
+                  "type": "string"
+                },
+                {
+                  "const": "session",
+                  "type": "string"
+                },
+                {
+                  "const": "timer",
+                  "type": "string"
+                },
+                {
+                  "const": "ask",
+                  "type": "string"
+                },
+                {
+                  "const": "answer",
+                  "type": "string"
+                },
+                {
+                  "const": "mail",
+                  "type": "string"
+                },
+                {
+                  "const": "ref.read",
+                  "type": "string"
+                },
+                {
+                  "const": "request",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "can": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "const": "tell",
+                  "type": "string"
+                },
+                {
+                  "const": "ask",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "you": {
+            "const": true,
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

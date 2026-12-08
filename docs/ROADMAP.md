@@ -63,7 +63,7 @@ agents-io 要在任何通道、任何模态上给出同样的可信度，健壮�
 
 - **瘦身**（决定 16，`docs/design/core-slimming/` §4）：P0 清理 → P1 接缝 G3 / G2 / G6 / G5 → P2 搬家（组合根 `bundle.ts`、host 级功能做成模块、core-only 构建）→ P3 删除。守卫 `pnpm boundaries:check` 基线只降。
 
-5. **agent 通信第二步**：`agents_list` / `agent_send` / `agent_status`（§2 第 2、3、5 项），aio-dev 里加两 agent 对话、一 agent 监督另一个的 e2e 场景；然后 `agent_run`（第 4 项）、代为审批。
+5. ~~**agent 通信第二步**：`agents_list` / `agent_send` / `agent_status`（§2 第 2、3、5 项），aio-dev 里加两 agent 对话、一 agent 监督另一个的 e2e 场景~~ → 已实现（见 `docs/design/agent-reach/stage0-reach-any.md` §7、`docs/HOSTS.md` §4.35、`RF-21`：`aio agents` / `agents.list`、`aio tell` / `aio ask`、`aio listen --for session --child`，以及两进程端到端测试 `packages/executor/test/agent-to-agent.e2e.test.ts`）；`agent_run`（第 4 项）按 owner 决定 O4 暂不建，代为审批已通过 `io.rules`（`#157`）落地。
 6. **Claude Code 跨重启接管**（`docs/design/claude-persistence.md`）：原则 5 的门槛，从"等需要时再做"提前。
 7. **视频**：实时侧已有 frames 传输（静态视频帧，决定 11 补记）、`MediaKind` 已含 `video`；内容侧 `ContentBlock` 目前有 text / image / file / audio / transcript / quote / event，缺 `video` 块。
 8. **live 录音挂点**：音频不经过 agents-io，日志只有转写；加可选挂点让通道或 harness 把音轨落成 blob 挂到 `live.*` 事件上，默认关闭。

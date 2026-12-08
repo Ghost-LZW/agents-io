@@ -1122,4 +1122,69 @@ describe('waiting requests risk classification and additive schemas', () => {
     expect(Buffer.byteLength(longPath, 'utf8')).toBeLessThanOrEqual(99);
     expect(longPath).toBe(reachSocketPathFor(`/tmp/${'segment/'.repeat(20)}state`));
   });
+
+  it('Part 5 agents.list frame, PlacementMachine.machineId, AgentReachEntry/AgentsListAnswer schemas, and formatAgentsListLines #RF-21', async () => {
+    const {
+      AGENTS_LIST_LIMIT,
+      AgentReachCapability,
+      AgentReachEntry,
+      AgentsListAnswer,
+      CLIENT_FRAME_TYPES,
+      ClientFrame,
+      HOST_REQUEST_FRAME_TYPES,
+      PlacementMachine,
+      PROTOCOL_VERSION,
+      formatAgentsListLines,
+    } = await import('../src/index.js');
+
+    expect(AGENTS_LIST_LIMIT).toBe(200);
+    expect(CLIENT_FRAME_TYPES).toContain('agents.list');
+    expect(HOST_REQUEST_FRAME_TYPES).not.toContain('agents.list');
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'agents.list', id: 'ag_1' })).toEqual([]);
+    expect(
+      errors(PlacementMachine, {
+        name: 'box-a',
+        machineId: 'm_aaaaaaaaaaaaaaaaaaaa',
+        self: false,
+        state: 'ready',
+        kinds: ['claude-code'],
+      }),
+    ).toEqual([]);
+
+    expect(errors(AgentReachCapability, 'tell')).toEqual([]);
+    expect(errors(AgentReachCapability, 'ask')).toEqual([]);
+    expect(check(AgentReachCapability, 'run')).toBe(false);
+
+    const selfEntry = {
+      session: 'observe:m_aaaaaaaaaaaaaaaaaaaa/nat1',
+      machine: 'box-a',
+      harness: 'claude-code',
+      cwd: '~/repo',
+      state: 'idle',
+      listening: ['tell', 'ask'],
+      can: [],
+      you: true as const,
+    };
+    const peerEntry = {
+      session: 's:coder:abc',
+      machine: 'local',
+      state: 'running',
+      listening: [],
+      can: ['tell', 'ask'],
+    };
+    expect(errors(AgentReachEntry, selfEntry)).toEqual([]);
+    expect(errors(AgentReachEntry, peerEntry)).toEqual([]);
+    expect(check(AgentReachEntry, { ...peerEntry, you: false })).toBe(false);
+    expect(errors(AgentsListAnswer, { agents: [selfEntry, peerEntry], truncated: true })).toEqual([]);
+
+    const lines = formatAgentsListLines({ agents: [selfEntry, peerEntry] });
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('observe:m_aaaaaaaaaaaaaaaaaaaa/nat1');
+    expect(lines[0]).toContain('listen=tell,ask');
+    expect(lines[0]).toContain('can=-');
+    expect(lines[0]).toMatch(/\tyou$/);
+    expect(lines[1]).toContain('s:coder:abc');
+    expect(lines[1]).toContain('can=tell,ask');
+    expect(lines[1]).not.toMatch(/\tyou$/);
+  });
 });

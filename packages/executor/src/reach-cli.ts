@@ -9,9 +9,11 @@ import {
   LISTEN_KINDS,
   PROTOCOL_VERSION,
   encodeFrame,
+  formatAgentsListLines,
   formatWhoamiLine,
   proveByChild,
   reachSocketPathFor,
+  type AgentsListAnswer,
   type AppointedReplyArgs,
   type AppointedReplyResult,
   type CallerWhoamiAnswer,
@@ -35,6 +37,7 @@ const WAIT_EVENT_SET = new Set<string>(['needs_you', 'turn', 'finished']);
 
 export const REACH_CLI_COMMANDS = new Set([
   'whoami',
+  'agents',
   'tell',
   'ask',
   'listen',
@@ -537,7 +540,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   const [cmd, ...rest] = parsed.positionals;
   const jsonOut = values.json === true;
   if (!cmd || values.help) {
-    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule | answer | request) [options]\n`);
+    process.stdout.write(`usage: aio (whoami | agents | tell | ask | listen | timer | wait | schedule | answer | request) [options]\n`);
     return cmd ? 0 : 2;
   }
 
@@ -651,6 +654,16 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         const w = await client.call<CallerWhoamiAnswer>('caller.whoami', {});
         if (jsonOut) print(w);
         else process.stdout.write(formatWhoamiLine(w) + '\n');
+        return 0;
+      }
+
+      case 'agents': {
+        if (rest.length) throw new ReachCliError('usage', 'usage: aio agents [--json]', 2);
+        const ans = await client.call<AgentsListAnswer>('agents.list', {});
+        if (jsonOut) print(ans);
+        else {
+          for (const line of formatAgentsListLines(ans)) process.stdout.write(`${line}\n`);
+        }
         return 0;
       }
 

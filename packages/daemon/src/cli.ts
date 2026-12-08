@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -137,6 +137,8 @@ local ends (as the local principal)
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
   aio whoami    [--json]                                              (who this connection is: owner scope, or session key and isolation
                                                                        when running under a session pass)
+  aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
+                                                                       --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
@@ -398,6 +400,7 @@ const EXAMPLES: Record<string, string[]> = {
   conversation: ['aio conversation create --operation-id op-7 --channel lark-bot --account me --title "incident 42" --member ou_1'],
   tenant: ['aio tenant list --json'],
   skill: ['aio skill install', 'aio skill status --json', 'aio skill remove'],
+  agents: ['aio agents', 'aio agents --json'],
 };
 
 /** Another name of a command (`aio help topics` is `aio topic`'s). */
@@ -827,7 +830,7 @@ export interface ConnectReachOptions {
 }
 
 /**
- * Connect for reach commands (`whoami`, `tell`, `ask`, `listen`, `timer`) only:
+ * Connect for reach commands (`whoami`, `agents`, `tell`, `ask`, `listen`, `timer`) only:
  * 1. Explicit `--socket` / `$AIO_SOCKET` -> direct connect (never redirected).
  * 2. Pass token in env (`AIO_SESSION_PASS` / `AIO_SESSION_TOKEN`) -> token path, no proof.
  * 3. Local daemon config with `executors.local` enabled -> probe `<dataDir>/local-exec/state` reach socket via process proof;
@@ -4614,6 +4617,31 @@ async function whoamiCmd(a: CliArgs): Promise<number> {
   }
 }
 
+/** `aio agents [--json]` */
+async function agentsCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio agents [--json]');
+  let client: LocalClient;
+  try {
+    client = await connectReach(a);
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
+  try {
+    const ans = await client.agentsList();
+    if (a.values.json) print(ans);
+    else {
+      for (const line of formatAgentsListLines(ans)) console.log(line);
+    }
+    return 0;
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
 /**
  * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`
  * `aio listen add|status|stop|next|wait|consent|timer …`
@@ -6684,7 +6712,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
   type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
@@ -65,6 +65,8 @@ export interface LocalHost {
   sessionPlacement?(sessionKey: string): Placement | undefined;
   /** Feature `session.placement`: the `machines` frame's answer; without it the frame is `unsupported`. */
   machines?(): PlacementMachine[];
+  /** Feature `agents.list`: reachable sessions for owner/host connections; without it the frame is `unsupported`. */
+  agentsList?(): AgentsListAnswer;
   /** Feature `session.create.place`: the `session.create` frame (once per principal and `opId`); without it the frame is `unsupported`. */
   createSession?(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
@@ -608,6 +610,14 @@ export class FrameConn implements Peer {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
       try {
         return this.result(f.id, { ok: true, value: { machines: this.host.machines() } });
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'agents.list') {
+      if (!this.host.agentsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'agents.list is not supported by this server' });
+      try {
+        return this.result(f.id, { ok: true, value: this.host.agentsList() });
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
