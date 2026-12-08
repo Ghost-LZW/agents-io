@@ -123,4 +123,32 @@ describe('pane: the Claude Code command line', () => {
     expect(at(claudePaneCommand(withFile, { uuid: 'u-2', run: run() }, {}).argv)).toBe(ownFile);
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it('computes injectedApiKey strictly from inst.env/modelEnv minus modelUnset (never ambient base) and populates permissionMode #PL-9 #OV-5', () => {
+    // 1. Ambient base ANTHROPIC_API_KEY -> injectedApiKey: false.
+    const ambient = claudePaneCommand(inst, { uuid: 'u-amb', run: run() }, { ANTHROPIC_API_KEY: 'sk-ambient' });
+    expect(ambient.injectedApiKey).toBe(false);
+    expect(ambient.permissionMode).toBe('default');
+
+    // 2. Non-empty inst.env.ANTHROPIC_API_KEY -> injectedApiKey: true.
+    const fromInst = { ...inst, env: { ANTHROPIC_API_KEY: 'sk-inst' } } as unknown as Instance;
+    expect(claudePaneCommand(fromInst, { uuid: 'u-inst', run: run() }, {}).injectedApiKey).toBe(true);
+
+    // 3. Non-empty modelEnv.ANTHROPIC_API_KEY (even if inst.env cleared it) -> injectedApiKey: true.
+    const clearedInst = { ...inst, env: { ANTHROPIC_API_KEY: undefined } } as unknown as Instance;
+    expect(claudePaneCommand(clearedInst, { uuid: 'u-mod', run: run(), modelEnv: { ANTHROPIC_API_KEY: 'sk-model' } }, { ANTHROPIC_API_KEY: 'sk-ambient' }).injectedApiKey).toBe(true);
+
+    // 4. Empty string in inst.env or modelEnv -> injectedApiKey: false.
+    const emptyInst = { ...inst, env: { ANTHROPIC_API_KEY: '' } } as unknown as Instance;
+    expect(claudePaneCommand(emptyInst, { uuid: 'u-empty-1', run: run() }, {}).injectedApiKey).toBe(false);
+    expect(claudePaneCommand(fromInst, { uuid: 'u-empty-2', run: run(), modelEnv: { ANTHROPIC_API_KEY: '' } }, {}).injectedApiKey).toBe(false);
+
+    // 5. Cleared by inst.env undefined (null in config) or modelUnset -> injectedApiKey: false.
+    expect(claudePaneCommand(clearedInst, { uuid: 'u-null', run: run() }, { ANTHROPIC_API_KEY: 'sk-ambient' }).injectedApiKey).toBe(false);
+    expect(claudePaneCommand(fromInst, { uuid: 'u-unset', run: run(), modelUnset: ['ANTHROPIC_API_KEY'] }, {}).injectedApiKey).toBe(false);
+
+    // 6. permissionMode reflects profile and isolatedPosture.
+    expect(claudePaneCommand(inst, { uuid: 'u-bp', run: run({ profile: 'bypass' }) }, {}).permissionMode).toBe('bypassPermissions');
+    expect(claudePaneCommand(inst, { uuid: 'u-iso', run: run({ profile: 'bypass' }), isolatedPosture: true }, {}).permissionMode).toBe('default');
+  });
 });

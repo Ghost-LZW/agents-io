@@ -45,6 +45,10 @@ export interface PaneCommand {
   argv: string[];
   env: Record<string, string>;
   unset: string[];
+  /** True iff `ANTHROPIC_API_KEY` was explicitly provided by `inst.env` or `modelEnv`, not cleared by `modelUnset`, and non-empty. */
+  injectedApiKey?: boolean;
+  /** Resolved Claude Code permission mode for launch policy decisions. */
+  permissionMode?: string;
   /** What the open asked for that the terminal UI does not take. */
   note?: string;
   /** The private settings overlay written for it (a resolved model's settings file, `settingsOverlay`): its session removes it when it ends. */
@@ -108,6 +112,14 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   for (const [k, v] of Object.entries(a.modelEnv ?? {})) env[k] = v;
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
   for (const k of a.modelUnset ?? []) delete env[k];
+  const explicitApiKey =
+    (Object.prototype.hasOwnProperty.call(inst.env, 'ANTHROPIC_API_KEY') && inst.env.ANTHROPIC_API_KEY !== undefined) ||
+    (a.modelEnv !== undefined && Object.prototype.hasOwnProperty.call(a.modelEnv, 'ANTHROPIC_API_KEY') && a.modelEnv.ANTHROPIC_API_KEY !== undefined);
+  const injectedApiKey =
+    explicitApiKey &&
+    !(a.modelUnset ?? []).includes('ANTHROPIC_API_KEY') &&
+    typeof env.ANTHROPIC_API_KEY === 'string' &&
+    env.ANTHROPIC_API_KEY.trim().length > 0;
   const isolated = a.isolatedPosture === true;
   if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
   const configured = launch.claudePath ?? 'claude';
@@ -144,7 +156,15 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     ...(a.prompt ? ['--', a.prompt] : []),
   ];
   const left = a.run.effort && !isEffort(a.run.effort) ? [`effort ${a.run.effort}`] : [];
-  return { argv, env, unset: [...new Set([...PARENT_SESSION_ENV, ...(a.modelUnset ?? [])])], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}), ...(settings.file ? { settingsFile: settings.file } : {}) };
+  return {
+    argv,
+    env,
+    unset: [...new Set([...PARENT_SESSION_ENV, ...(a.modelUnset ?? [])])],
+    injectedApiKey,
+    permissionMode: mode,
+    ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}),
+    ...(settings.file ? { settingsFile: settings.file } : {}),
+  };
 }
 
 /** The first message as the terminal UI's initial prompt: its text blocks, joined; undefined when it has none. */

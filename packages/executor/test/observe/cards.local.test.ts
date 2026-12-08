@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { classifyRequestRisk, type HarnessEvent } from '@agents-io/protocol';
-import { answerLaunchPrompt, answerTrustPrompt, PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
+import { answerLaunchPrompt, PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
 import type { InputPane, PaneKey } from '../../src/observe/pane.js';
 import { readMenu } from '../../src/observe/screen.js';
 import { MENU_OPTIONS, idleScreen, menuScreen, workingScreen, type MenuName } from './menus.js';
@@ -373,13 +373,13 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
     journaled.length = 0;
     mode = 'trust';
     cur = 2;
-    const trustRes = await answerTrustPrompt({
+    const trustRes = await answerLaunchPrompt({
       pane,
       kind: 'agy',
       key: (cid, k) => journaled.push([cid, k]),
       cid: 't:l1:fp',
       expectedFp: cards.card?.fp ?? (await import('../../src/observe/screen.js')).readTrustMenu('agy', agyTrust(2))!.menu.fp,
-      acceptOption: 1,
+      targetOption: 1,
     });
     expect(trustRes).toBe('answered');
     expect(pressed).toEqual(['up', 'enter']);
@@ -505,13 +505,13 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
     mode = 'trust';
     cur = 2;
     const trustFp = (await import('../../src/observe/screen.js')).readTrustMenu('codex', codexTrust(2))!.menu.fp;
-    const res = await answerTrustPrompt({
+    const res = await answerLaunchPrompt({
       pane,
       kind: 'codex',
       key: (cid, k) => journaled.push([cid, k]),
       cid: 't:cx:fp',
       expectedFp: trustFp,
-      acceptOption: 1,
+      targetOption: 1,
     });
     expect(res).toBe('answered');
     expect(pressed).toEqual(['up', 'enter']);

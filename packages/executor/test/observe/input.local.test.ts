@@ -200,8 +200,8 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     const unknown = fake({ status: 'unknown' });
     await unknown.input.start('turn_1', [msg('in_1', 'hi')], 0);
     expect(unknown.s.log[1]).toBe('paste hi');
-    const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, key: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined });
-    await expect(bare.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/does not show the input prompt/) });
+    const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, key: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined, pace: { ...pace, unknownRetries: 1, unknownRetryMs: 5 } });
+    await expect(bare.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/unrecognised screen; look at herdr w1:p2/) });
   });
 
   it('a refusal arms the readiness watch: once the box is empty again the session says session.state idle (again while it stays so), not before', async () => {
@@ -579,5 +579,224 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
       ['input.consumed', 't-cx-1'],
     ]);
     input.close();
+  });
+
+  it('agy feedback survey dismissal (escape then 0 via send-text, never widening PANE_KEYS), transient unknown recovery, actionable refusals, and bounded local screen logging #OV-4 #OV-10', async () => {
+    const rule = '─'.repeat(70);
+    const agyEmpty = [rule, '> ', rule, '? for shortcuts'].join('\n');
+    const agyFeedback = [" How's the CLI experience so far? Help us improve:", ' [1] Good  [2] Fine  [3] Bad  [0] Skip', '', '? for shortcuts'].join('\n');
+    const logs: string[] = [];
+    const actions: string[] = [];
+    let currentScreen = agyFeedback;
+    let clearOn: 'escape' | 'zero' | 'never' = 'escape';
+    const pane: InputPane = {
+      where: () => 'herdr w1:p9',
+      read: async () => currentScreen,
+      status: async () => 'idle',
+      holds: async () => true,
+      paste: async (t) => {
+        actions.push(`paste:${t}`);
+        currentScreen = [rule, `> ${t}`, rule, '? for shortcuts'].join('\n');
+        return true;
+      },
+      enter: async () => {
+        actions.push('enter');
+        return true;
+      },
+      key: async (k) => {
+        actions.push(`key:${k}`);
+        if (k === 'escape' && clearOn === 'escape') currentScreen = agyEmpty;
+        return true;
+      },
+      dismissFeedback: async () => {
+        actions.push('dismiss:0');
+        if (clearOn === 'zero') currentScreen = agyEmpty;
+        return true;
+      },
+    };
+    const input = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => pane,
+      step: () => undefined,
+      emit: () => undefined,
+      log: (level, m) => logs.push(`${level}:${m}`),
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, feedbackDismissMs: 5, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    const tMsg = (id: string, text: string) => msg(id, text);
+
+    // 1. Feedback survey dismissed via escape -> delivers cleanly.
+    await input.start('t-esc', [tMsg('i1', 'hello')], 0);
+    await until(() => actions.includes('enter'));
+    expect(actions).toEqual(['key:escape', 'paste:hello', 'enter']);
+    input.close();
+
+    // 2. Escape fails to dismiss, literal '0' via dismissFeedback succeeds -> delivers cleanly.
+    actions.length = 0;
+    currentScreen = agyFeedback;
+    clearOn = 'zero';
+    const inputZero = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => pane,
+      step: () => undefined,
+      emit: () => undefined,
+      log: (level, m) => logs.push(`${level}:${m}`),
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, feedbackDismissMs: 5, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    await inputZero.start('t-zero', [tMsg('i2', 'world')], 0);
+    await until(() => actions.includes('enter'));
+    expect(actions).toEqual(['key:escape', 'dismiss:0', 'paste:world', 'enter']);
+    inputZero.close();
+
+    // 3. Persistent feedback survey -> refuses with actionable wording & logs bounded screen locally.
+    actions.length = 0;
+    logs.length = 0;
+    currentScreen = agyFeedback;
+    clearOn = 'never';
+    const inputPersist = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => pane,
+      step: () => undefined,
+      emit: () => undefined,
+      log: (level, m) => logs.push(`${level}:${m}`),
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, feedbackDismissMs: 5, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    await expect(inputPersist.start('t-fb-persist', [tMsg('i3', 'blocked')], 0)).rejects.toMatchObject({
+      code: 'agent_blocked',
+      message: 'herdr w1:p9: a feedback survey is showing in its terminal',
+    });
+    expect(logs.some((l) => l.includes('refused feedback (herdr w1:p9)') && l.includes("How's the CLI experience so far?"))).toBe(true);
+    inputPersist.close();
+
+    // 4. Transient unknown screen (redraw at turn's end) recovers on retry 3 -> delivers cleanly.
+    actions.length = 0;
+    let reads = 0;
+    let redrawScreen = agyEmpty;
+    const redrawPane: InputPane = {
+      ...pane,
+      read: async () => {
+        reads += 1;
+        return reads <= 2 ? 'redrawing...' : redrawScreen;
+      },
+      paste: async (t) => {
+        actions.push(`paste:${t}`);
+        redrawScreen = [rule, `> ${t}`, rule, '? for shortcuts'].join('\n');
+        return true;
+      },
+    };
+    const retryInput = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => redrawPane,
+      step: () => undefined,
+      emit: () => undefined,
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    await retryInput.start('t-redraw', [tMsg('i4', 'after redraw')], 0);
+    await until(() => actions.includes('enter'));
+    expect(reads).toBe(4); // 3 reads during checkScreen recovery + 1 read in deliver() before Enter
+
+    // 5. Persistent unknown screen -> refuses naming `where` with zero raw screen text in error, logs bounded ANSI/control-stripped bottom <=20 lines & bottom <=2000 chars locally.
+    logs.length = 0;
+    const noisyLines = Array.from({ length: 30 }, (_, i) => `\x1b[31mLINE_${i + 1}_${'x'.repeat(140)}\x1b[0m\x07`);
+    noisyLines.push('BOTTOM_MARKER_VISIBLE');
+    const unknownPane: InputPane = { ...pane, read: async () => noisyLines.join('\n') };
+    const failInput = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => unknownPane,
+      step: () => undefined,
+      emit: () => undefined,
+      log: (level, m) => logs.push(`${level}:${m}`),
+      pace: { delayMs: [5, 5, 5], unknownRetries: 2, unknownRetryMs: 5 },
+    });
+    let errMsg = '';
+    try {
+      await failInput.start('t-unk', [tMsg('i5', 'fail')], 0);
+    } catch (e) {
+      errMsg = (e as Error).message;
+    }
+    expect(errMsg).toBe('its terminal shows an unrecognised screen; look at herdr w1:p9');
+    expect(errMsg).not.toContain('LINE_');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('BOTTOM_MARKER_VISIBLE');
+    expect(logs[0]).not.toContain('LINE_1_');
+    expect(logs[0]).not.toContain('\x1b');
+    expect(logs[0]).not.toContain('\x07');
+
+    // 5b. agy feedback survey dismissed even when herdr reports `status === 'blocked'` OR after transient `unknown` redraw settles into feedback survey.
+    actions.length = 0;
+    currentScreen = agyFeedback;
+    clearOn = 'zero';
+    const blockedFbPane: InputPane = { ...pane, status: async () => 'blocked' };
+    const blockedFbInput = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => blockedFbPane,
+      step: () => undefined,
+      emit: () => undefined,
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, feedbackDismissMs: 5, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    await blockedFbInput.start('t-fb-blk', [tMsg('i5b', 'after blocked survey')], 0);
+    await until(() => actions.includes('enter'));
+    expect(actions).toEqual(['key:escape', 'dismiss:0', 'paste:after blocked survey', 'enter']);
+    blockedFbInput.close();
+
+    actions.length = 0;
+    let r2 = 0;
+    let redrawFbScreen = agyFeedback;
+    const redrawToFbPane: InputPane = {
+      ...pane,
+      read: async () => {
+        r2 += 1;
+        return r2 === 1 ? 'redrawing...' : redrawFbScreen;
+      },
+      key: async (k) => {
+        actions.push(`key:${k}`);
+        if (k === 'escape') redrawFbScreen = agyEmpty;
+        return true;
+      },
+      paste: async (t) => {
+        actions.push(`paste:${t}`);
+        redrawFbScreen = [rule, `> ${t}`, rule, '? for shortcuts'].join('\n');
+        return true;
+      },
+    };
+    const redrawFbInput = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => redrawToFbPane,
+      step: () => undefined,
+      emit: () => undefined,
+      pace: { delayMs: [5, 5, 5], receiptMs: 100, secondMs: 50, feedbackDismissMs: 5, unknownRetries: 3, unknownRetryMs: 5 },
+    });
+    await redrawFbInput.start('t-redraw-fb', [tMsg('i5c', 'after redraw survey')], 0);
+    await until(() => actions.includes('enter'));
+    expect(actions).toEqual(['key:escape', 'paste:after redraw survey', 'enter']);
+    redrawFbInput.close();
+
+    // 6. Verify PANE_KEYS stays strictly enter | escape | up | down and herdrPane.dismissFeedback uses send-text '0'.
+    const calls: string[][] = [];
+    const hp = herdrPane(
+      new PaneHerdr({
+        exec: async (_p, argv) => {
+          calls.push([...argv]);
+          if (argv[0] === 'session') return { ok: true, stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) };
+          return { ok: true, stdout: '{}' };
+        },
+      }),
+      'default',
+      () => 'w1:p9',
+      { alive: () => true },
+    );
+    await hp.dismissFeedback!();
+    expect(calls.at(-1)).toEqual(['pane', 'send-text', 'w1:p9', '0']);
+    expect(() => allowed(['pane', 'send-keys', 'w1:p9', '0'])).toThrow(/never sent/);
+
+    input.close();
+    retryInput.close();
+    failInput.close();
   });
 });

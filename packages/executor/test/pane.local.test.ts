@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { execCid, type ExecEv } from '@agents-io/protocol';
+import { classifyRequestRisk, execCid, type ExecEv } from '@agents-io/protocol';
 import { runExecutor, type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
@@ -17,7 +17,8 @@ import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setu
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
-import type { PaneDeps } from '../src/pane/session.js';
+import { readMenu } from '../src/observe/screen.js';
+import { launchAutoPolicy, paneWhere, type PaneDeps } from '../src/pane/session.js';
 
 /*
  * Agents in herdr tabs, step 1a (docs/design/session-placement §5.2, §5.3, §5.5; PL-9): the
@@ -194,7 +195,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
@@ -223,7 +224,7 @@ async function start(o: StartOptions = {}) {
   writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   const s = setup(url, {
-    harnesses: { claude: { use: 'claude-code', ...(o.paneOnly ? { mode: 'pane' } : {}), executable: claude, configDir: claudeDir, env: { ANTHROPIC_API_KEY: SECRET } }, fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } },
+    harnesses: { claude: { use: 'claude-code', ...(o.paneOnly ? { mode: 'pane' } : {}), executable: claude, configDir: claudeDir, env: o.claudeEnv ?? { ANTHROPIC_API_KEY: SECRET } }, fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } },
     pane: { startTimeoutMs: o.startTimeoutMs ?? 1000, ...(o.paneDefault ? { default: o.paneDefault } : {}) },
     ...o.config,
   });
@@ -1486,6 +1487,173 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(req!.allowedDecisions).toEqual([]);
     expect(req!.questions![0]!.text).toContain('Visit https://example.test/auth to continue');
   }, 20_000);
+
+  it('launchAutoPolicy, scripted Claude startup chain (theme -> api_key -> security_notes -> trust -> bypass -> idle), ambient/unrequested high-risk cards after bound, login terminal card, fresh-read readiness gate, and runtime unrecognized dialog #OV-5 #OV-10 #PL-9 #RQ-6', async () => {
+    const rule = '─'.repeat(80);
+    const fence = '╌'.repeat(80);
+    const themeScreen = ['Welcome', " Let's get started.", ' Choose the text style that looks best with your terminal', '     Auto (match terminal)', ' ❯ ✔ Dark mode', '     Light mode', ` ${fence}`, '  1  function greet() {}', ` ${fence}`, '  Syntax theme: Monokai Extended (ctrl+t to disable)'].join('\n');
+    const apiKeyScreen = (cur: 1 | 2) => ['  Detected a custom API key in your environment', '  ANTHROPIC_API_KEY: sk-ant-...0000', '  Do you want to use this API key?', `${cur === 1 ? '  ❯ ' : '    '}Yes`, `${cur === 2 ? '  ❯ ' : '    '}No (recommended)`, '  Enter to confirm · Esc to cancel'].join('\n');
+    const secNotesScreen = [' Security notes:', ' 1. Claude can make mistakes.', ' Press Enter to continue…'].join('\n');
+    const trustScreen = [' Accessing workspace:', ' /workspace/app', ' Do you trust the files in this folder?', ' ❯ 1. Yes, I trust this folder', '   2. No, exit', ' Enter to confirm · Esc to cancel'].join('\n');
+    const bypassScreen = (cur: 1 | 2) => [rule, '  WARNING: Claude Code running in Bypass Permissions mode', '  Proceed with caution.', `${cur === 1 ? '  ❯ ' : '    '}No, exit`, `${cur === 2 ? '  ❯ ' : '    '}Yes, I accept`, '  Enter to confirm · Esc to cancel'].join('\n');
+    const loginScreen = [' Claude Code can be used with your Claude subscription.', ' Select login method:', ' ❯ 1. Claude account with subscription', '   2. Anthropic Console account'].join('\n');
+
+    // Pure launchAutoPolicy assertions.
+    expect(launchAutoPolicy(readMenu('claude-code', loginScreen)!, { permissionMode: 'bypassPermissions', injectedApiKey: true })).toEqual({ action: 'terminal' });
+    expect(launchAutoPolicy(readMenu('claude-code', themeScreen)!, {})).toEqual({ action: 'auto', targetOption: 2 });
+    expect(launchAutoPolicy(readMenu('claude-code', secNotesScreen)!, {})).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(readMenu('claude-code', trustScreen)!, {})).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(readMenu('claude-code', apiKeyScreen(2))!, { injectedApiKey: true })).toEqual({ action: 'auto', targetOption: 1 });
+    expect(launchAutoPolicy(readMenu('claude-code', apiKeyScreen(2))!, { injectedApiKey: false })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(readMenu('claude-code', bypassScreen(1))!, { permissionMode: 'bypassPermissions' })).toEqual({ action: 'auto', targetOption: 2 });
+    expect(launchAutoPolicy(readMenu('claude-code', bypassScreen(1))!, { permissionMode: 'default' })).toEqual({ action: 'request' });
+    expect(launchAutoPolicy(readMenu('claude-code', bypassScreen(1))!, { permissionMode: 'bypassPermissions', isolatedPosture: true })).toEqual({ action: 'request' });
+
+    // 1. Full policy-implied startup chain + fresh-read readiness gate (registry().ours true while dialog still showing!).
+    let step: 'theme' | 'api_key' | 'sec_notes' | 'trust' | 'bypass' | 'idle' = 'theme';
+    let akCur: 1 | 2 = 2;
+    let bpCur: 1 | 2 = 1;
+    let launchedUuid = '';
+    let launchedCwd = '';
+    let launchedDir = '';
+    const t1 = await start({
+      stub: (st, h) => {
+        launchedUuid = flag(st.argv, '--session-id')!;
+        launchedCwd = st.cwd;
+        launchedDir = st.env.CLAUDE_CONFIG_DIR!;
+        // Registry exists BEFORE dialogs finish (tests the fresh-read readiness gate!).
+        writeRegistry(launchedDir, h.shellPid, launchedUuid, launchedCwd);
+        h.screen = () =>
+          step === 'theme'
+            ? themeScreen
+            : step === 'api_key'
+              ? apiKeyScreen(akCur)
+              : step === 'sec_notes'
+                ? secNotesScreen
+                : step === 'trust'
+                  ? trustScreen
+                  : step === 'bypass'
+                    ? bypassScreen(bpCur)
+                    : undefined;
+        h.onKey = (_p, key) => {
+          if (step === 'theme' && key === 'enter') step = 'api_key';
+          else if (step === 'api_key') {
+            if (key === 'up') akCur = 1;
+            else if (key === 'enter' && akCur === 1) step = 'sec_notes';
+          } else if (step === 'sec_notes' && key === 'enter') step = 'trust';
+          else if (step === 'trust' && key === 'enter') step = 'bypass';
+          else if (step === 'bypass') {
+            if (key === 'down') bpCur = 2;
+            else if (key === 'enter' && bpCur === 2) step = 'idle';
+          }
+        };
+      },
+    });
+    // Use `bypass` profile -> all 5 prompts auto-advance without surfacing any card; readiness waits until `step === 'idle'`.
+    await t1.host.cmd({ ...paneOpen(1, 1, { run: { ...run, profile: 'bypass' } }), cwd: t1.app, pane: { start: 'now' } });
+    expect(step).toBe('idle');
+    expect(bodies(t1.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(t1.herdr.keys.map((k) => k.keys[0])).toEqual(['enter', 'up', 'enter', 'enter', 'enter', 'down', 'enter']);
+    const readyBound = bodies(t1.host).find((b) => b.t === 'session.bound') as { observe: Record<string, unknown> };
+    expect(readyBound.observe).toMatchObject({ input: 'pane', answers: 'screen' });
+    // Now first typed input lands cleanly on the empty idle box!
+    t1.herdr.onEnter = (_p, text) => writeTurn(launchedDir, launchedCwd, launchedUuid, text, `echo: ${text}`, { n: 1 });
+    expect(await t1.host.cmd(turn(2, 'turn_1', 'ready now'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t1.host.waitFor(() => bodies(t1.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_1'));
+
+    // Runtime unrecognized dialog (checkbox multi-select) WITHOUT herdrBlocked surfaces as choiceless request!
+    step = 'idle';
+    let runtimeDialog = true;
+    t1.herdr.screen = () => (runtimeDialog ? ['Question', rule, '', 'Question 1/1: Select modules', '', '❯ 1. [ ] Core', '  2. [ ] CLI', '', '  ↑/↓ Navigate · space Toggle'].join('\n') : undefined);
+    const rtBlocked = await t1.host.waitFor(() => bodies(t1.host).find((b) => b.t === 'request.opened'));
+    expect(rtBlocked).toMatchObject({ kind: 'question', allowedDecisions: [] });
+    expect((rtBlocked as { questions: { text: string }[] }).questions[0]!.text).toContain('Select modules');
+    runtimeDialog = false;
+    await t1.host.waitFor(() => bodies(t1.host).find((b) => b.t === 'request.resolved'));
+
+    // 2. Ambient API key (injectedApiKey: false) -> card -> followed by auto-answered trust prompt (proving launchAutoPolicy beats PaneCards even after waiting=true!) -> unrequested bypass_warning (permissionMode: 'default') opens as high-risk card AFTER session.bound (zero 30s wait!).
+    let step2: 'api_key' | 'trust' | 'bypass' | 'idle' = 'api_key';
+    const t2 = await start({
+      claudeEnv: {},
+      startTimeoutMs: 30_000,
+      stub: (st, h) => {
+        const id = flag(st.argv, '--session-id')!;
+        const cdir = st.env.CLAUDE_CONFIG_DIR!;
+        h.screen = () => (step2 === 'api_key' ? apiKeyScreen(2) : step2 === 'trust' ? trustScreen : step2 === 'bypass' ? bypassScreen(1) : undefined);
+        h.onKey = (_p, key) => {
+          if (step2 === 'api_key' && (key === 'enter' || key === 'escape')) step2 = 'trust';
+          else if (step2 === 'trust' && key === 'enter') step2 = 'bypass';
+          else if (step2 === 'bypass' && (key === 'enter' || key === 'escape')) {
+            step2 = 'idle';
+            writeRegistry(cdir, h.shellPid, id, st.cwd);
+          }
+        };
+      },
+    });
+    const opened2 = await t2.host.cmd({ ...paneOpen(1, 1), cwd: t2.app, pane: { start: 'now' } });
+    expect(opened2).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
+    const evs2 = bodies(t2.host);
+    const boundIdx2 = evs2.findIndex((b) => b.t === 'session.bound');
+    const akReqIdx = evs2.findIndex((b) => b.t === 'request.opened');
+    expect(boundIdx2).toBeGreaterThanOrEqual(0);
+    expect(akReqIdx).toBeGreaterThan(boundIdx2);
+    const akCard = evs2[akReqIdx] as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(akCard).toMatchObject({ kind: 'question', risk: { elevated: true } });
+    expect(classifyRequestRisk(akCard)).toBe('high');
+    // Answer ambient API key via card -> folder trust is auto-answered without surfacing a card -> unrequested bypass warning opens as high-risk card next!
+    expect(await t2.host.cmd({ cid: execCid.respond(akCard.requestId), n: 2, op: 'respond', bid: B, gen: 1, he: 1, requestId: akCard.requestId, decision: { kind: 'answer', answers: { menu: 'No (recommended)' } } })).toMatchObject({ ok: true });
+    const bpCard = (await t2.host.waitFor(() => bodies(t2.host).filter((b) => b.t === 'request.opened')[1])) as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(bpCard).toMatchObject({ kind: 'question', risk: { elevated: true } });
+    expect(classifyRequestRisk(bpCard)).toBe('high');
+    expect(bodies(t2.host).filter((b) => b.t === 'request.opened').every((b) => !(b as { title: string }).title.includes('trust this folder'))).toBe(true);
+
+    // 3. claude-login-method opens immediately as choiceless terminal card (`allowedDecisions: []`) AFTER session.bound!
+    const t3 = await start({
+      startTimeoutMs: 30_000,
+      stub: (_st, h) => {
+        h.screen = () => loginScreen;
+      },
+    });
+    const opened3 = await t3.host.cmd({ ...paneOpen(1, 1), cwd: t3.app, pane: { start: 'now' } });
+    expect(opened3).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
+    const evs3 = bodies(t3.host);
+    const boundIdx3 = evs3.findIndex((b) => b.t === 'session.bound');
+    const loginIdx3 = evs3.findIndex((b) => b.t === 'request.opened');
+    expect(boundIdx3).toBeGreaterThanOrEqual(0);
+    expect(loginIdx3).toBeGreaterThan(boundIdx3);
+    expect(evs3[loginIdx3]).toMatchObject({ kind: 'question', allowedDecisions: [], allowAlways: false, defaultDeny: false, title: expect.stringContaining('needs you at the terminal in herdr w1:p2') });
+    expect(t3.herdr.keys).toEqual([]);
+
+    // 3b. Host without `respond` feature (`!takesCards()`) surfaces startup menu as choiceless request immediately (no 30s wait, no per-tick open/close flapping!).
+    const t3b = await start({
+      startTimeoutMs: 30_000,
+      hostFeatures: [],
+      stub: (_st, h) => {
+        h.screen = () => loginScreen;
+      },
+    });
+    const opened3b = await t3b.host.cmd({ ...paneOpen(1, 1), cwd: t3b.app, pane: { start: 'now' } });
+    expect(opened3b).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
+    await new Promise((r) => setTimeout(r, 250));
+    const evs3b = bodies(t3b.host);
+    expect(evs3b.filter((b) => b.t === 'request.opened')).toHaveLength(1);
+    expect(evs3b.filter((b) => b.t === 'request.resolved')).toHaveLength(0);
+    expect(evs3b.find((b) => b.t === 'request.opened')).toMatchObject({ kind: 'question', allowedDecisions: [] });
+
+    // 4. PaneHerdr extracts workspaceLabel & tabLabel in tabCreate/panes (no new verbs) and paneWhere formats them cleanly.
+    const srv = { name: 'default', isDefault: true };
+    expect(paneWhere(srv, 'w1:p1')).toBe('herdr w1:p1');
+    expect(paneWhere(srv, 'w1:p1', { workspaceLabel: 'workspace', tabLabel: 'tab' })).toBe('herdr w1:p1 (workspace › tab)');
+    const labelHerdr = new PaneHerdr({
+      exec: async (_p, argv) => {
+        if (argv[0] === 'tab') return { ok: true, stdout: JSON.stringify({ result: { tab: { tab_id: 't1', label: 'API\x07', workspace_label: 'Backend' }, root_pane: { pane_id: 'w1:p8', terminal_id: 'tm-8' } } }) };
+        if (argv[0] === 'pane' && argv[1] === 'list') return { ok: true, stdout: JSON.stringify({ result: { panes: [{ pane_id: 'w1:p8', terminal_id: 'tm-8', workspace_label: 'Backend', tab_label: 'API' }] } }) };
+        return { ok: true, stdout: '{}' };
+      },
+    });
+    expect(await labelHerdr.tabCreate(srv, { cwd: '/w', label: 'API' })).toEqual({ ok: true, tab: { tab: 't1', pane: 'w1:p8', terminal: 'tm-8', workspaceLabel: 'Backend', tabLabel: 'API' } });
+    expect(await labelHerdr.panes(srv)).toEqual([{ pane: 'w1:p8', terminal: 'tm-8', workspaceLabel: 'Backend', tabLabel: 'API' }]);
+  }, 30_000);
 
   it('pane binding respond with esid never dispatches to terminal key-presser when proxy request is gone or evicted #CP-1 #HX-11', async () => {
     const t = await start();

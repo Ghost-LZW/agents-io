@@ -27,6 +27,8 @@ export interface InputPane {
   enter(): Promise<boolean>;
   /** One key (a card's arrow or Enter, a deny's or a stop's Escape). */
   key(k: PaneKey): Promise<boolean>;
+  /** Dismiss a CLI feedback survey by sending literal `'0'` (Skip) without widening `PANE_KEYS`. */
+  dismissFeedback?(): Promise<boolean>;
   /**
    * The pane still holds the agent the session bound (PL-9, OV-4: keys go only into the pane it
    * bound): asked right before the paste and before each Enter, since the pane id the session
@@ -50,6 +52,8 @@ export interface PaneHolder {
    */
   pid?: () => number | undefined;
   lost?: () => void;
+  /** Optional workspace and tab labels for human-readable `where()` formatting. */
+  place?: () => { workspaceLabel?: string; tabLabel?: string } | undefined;
 }
 
 /**
@@ -66,7 +70,11 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     return c.ok ? c.server : undefined;
   };
   return {
-    where: () => `herdr ${name === 'default' ? '' : `${name} `}${pane()}`,
+    where: () => {
+      const p = holder.place?.();
+      const labels = [p?.workspaceLabel, p?.tabLabel].filter(Boolean).join(' › ');
+      return `herdr ${name === 'default' ? '' : `${name} `}${pane()}${labels ? ` (${labels})` : ''}`;
+    },
     read: async (lines) => {
       const s = await srv();
       return s ? herdr.read(s, pane(), lines) : undefined;
@@ -86,6 +94,10 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     key: async (k) => {
       const s = await srv();
       return s ? herdr.sendKeys(s, pane(), [k]) : false;
+    },
+    dismissFeedback: async () => {
+      const s = await srv();
+      return s ? herdr.sendText(s, pane(), '0') : false;
     },
     holds: async () => {
       if (!holder.alive()) return false;
