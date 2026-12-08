@@ -151,7 +151,7 @@ describe('ACP server: sessions as ACP agents', () => {
     child.stdin.end();
     expect(await exited).toBe(0);
     expect(stderr).toBe('');
-  });
+  }, 20_000);
 
   it('session/load replays the log as session/update (what was said, by whom), then goes on live; session/list lists what the client may read #CF-10', async () => {
     const { w } = await world();

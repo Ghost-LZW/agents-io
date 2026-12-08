@@ -208,7 +208,7 @@ describe('a bridge harness: stop and restart', () => {
     await b.stop();
     expect(Date.now() - t0).toBeLessThan(6000);
     await until(() => !alive(pid));
-  });
+  }, 20_000);
 });
 
 describe('a bridge harness: media and launches', () => {

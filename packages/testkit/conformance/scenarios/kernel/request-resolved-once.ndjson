@@ -7,7 +7,7 @@
 {"expect":{"end":"client","match":{"type":"result","id":"c1","ok":true,"value":{"disposition":"new_turn"}}}}
 {"expect":{"end":"host","conn":"xwo","match":{"type":"policy","id":"<$ask>","hook":"resolve","args":{"request":{"requestId":"r1","kind":"tool_approval"}}}}}
 {"emit":{"end":"host","conn":"xwo","frame":{"type":"result","id":"<$ask>","ok":true,"value":{"kind":"human","principals":["me"],"routes":[]}}}}
-{"expect":{"end":"log","session":"s","match":{"body":{"t":"request.opened","requestId":"r1","resolver":{"kind":"human","principals":["me"]}}}}}
+{"expect":{"end":"log","session":"s","match":{"body":{"t":"request.opened","requestId":"r1","resolver":{"kind":"human","principals":["me","fake:alice"]}}}}}
 {"expect":{"end":"log","session":"s","none":{"body":{"t":"request.opened"}}}}
 {"note":"The person answers allow_once; a second answer (deny) is refused; the harness gets the first."}
 {"emit":{"end":"client","frame":{"type":"command","id":"c2","command":{"type":"resolve","sessionKey":"s","requestId":"r1","decision":{"kind":"allow_once"}}}}}

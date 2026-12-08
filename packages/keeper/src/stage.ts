@@ -598,7 +598,9 @@ function isZeroBlock(buf: Buffer, offset: number): boolean {
  *   through an earlier symlink directory in the archive.
  */
 export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> {
-  const fileStream = createReadStream(tarballPath, { highWaterMark: 16 * 1024 });
+  // Feed small compressed slices (1 KiB) one at a time into gunzip and consume each decompressed
+  // 64 KiB chunk before reading the next slice, so even 1000:1 all-zero gzip payloads keep peak
+  // ArrayBuffer usage to a few MiB instead of buffering tens of MiB inside pipe()/zlib queues.
   const gunzip = createGunzip({ chunkSize: TAR_INSPECT_STREAM_CHUNK_BYTES });
 
   const parser: { state: 'header' | 'skip' | 'meta' | 'done' } = { state: 'header' };
@@ -775,61 +777,124 @@ export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> 
     }
   };
 
-  fileStream.on('error', (err) => {
-    if (!gunzip.destroyed) gunzip.destroy(err);
-  });
-  fileStream.pipe(gunzip);
-  try {
-    for await (const rawChunk of gunzip) {
-      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
-      let pos = 0;
-      while (pos < chunk.length && parser.state !== 'done') {
-        if (parser.state === 'header') {
-          const need = 512 - headerFilled;
-          const take = Math.min(need, chunk.length - pos);
-          chunk.copy(headerBuf, headerFilled, pos, pos + take);
-          headerFilled += take;
-          pos += take;
-          if (headerFilled === 512) {
-            processHeader();
-          }
-        } else if (parser.state === 'skip') {
-          const take = Math.min(skipRemaining, chunk.length - pos);
-          skipRemaining -= take;
-          pos += take;
-          if (skipRemaining === 0) {
+  const consumeChunk = (rawChunk: Buffer | Uint8Array): void => {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    let pos = 0;
+    while (pos < chunk.length && parser.state !== 'done') {
+      if (parser.state === 'header') {
+        const need = 512 - headerFilled;
+        const take = Math.min(need, chunk.length - pos);
+        chunk.copy(headerBuf, headerFilled, pos, pos + take);
+        headerFilled += take;
+        pos += take;
+        if (headerFilled === 512) {
+          processHeader();
+        }
+      } else if (parser.state === 'skip') {
+        const take = Math.min(skipRemaining, chunk.length - pos);
+        skipRemaining -= take;
+        pos += take;
+        if (skipRemaining === 0) {
+          headerFilled = 0;
+          parser.state = 'header';
+        }
+      } else if (parser.state === 'meta') {
+        const need = metaBuf.length - metaFilled;
+        const take = Math.min(need, chunk.length - pos);
+        chunk.copy(metaBuf, metaFilled, pos, pos + take);
+        metaFilled += take;
+        pos += take;
+        if (metaFilled === metaBuf.length) {
+          applyMeta();
+          if (metaPadBytes > 0) {
+            skipRemaining = metaPadBytes;
+            parser.state = 'skip';
+          } else {
             headerFilled = 0;
             parser.state = 'header';
-          }
-        } else if (parser.state === 'meta') {
-          const need = metaBuf.length - metaFilled;
-          const take = Math.min(need, chunk.length - pos);
-          chunk.copy(metaBuf, metaFilled, pos, pos + take);
-          metaFilled += take;
-          pos += take;
-          if (metaFilled === metaBuf.length) {
-            applyMeta();
-            if (metaPadBytes > 0) {
-              skipRemaining = metaPadBytes;
-              parser.state = 'skip';
-            } else {
-              headerFilled = 0;
-              parser.state = 'header';
-            }
           }
         }
       }
     }
+  };
+
+  let fd: number | undefined;
+  let parseErr: unknown;
+  let gunzipErr: unknown;
+  gunzip.on('data', (rawChunk: Buffer | Uint8Array) => {
+    if (parseErr !== undefined) return;
+    try {
+      consumeChunk(rawChunk);
+    } catch (err) {
+      parseErr = err;
+      gunzip.destroy();
+    }
+  });
+  gunzip.on('error', (err) => {
+    if (gunzipErr === undefined) gunzipErr = err;
+  });
+
+  try {
+    fd = openSync(tarballPath, 'r');
+    const inBuf = Buffer.allocUnsafe(1024);
+    for (;;) {
+      if (parseErr !== undefined) throw parseErr;
+      if (gunzipErr !== undefined) throw gunzipErr;
+      const n = readSync(fd, inBuf, 0, inBuf.length, null);
+      if (n === 0) break;
+      const slice = Buffer.from(inBuf.subarray(0, n));
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        let settled = false;
+        const done = (err?: Error | null) => {
+          if (settled) return;
+          settled = true;
+          gunzip.off('close', onClose);
+          gunzip.off('error', onErr);
+          if (err) rejectWrite(err);
+          else resolveWrite();
+        };
+        const onClose = () => done();
+        const onErr = (err: Error) => done(err);
+        gunzip.once('close', onClose);
+        gunzip.once('error', onErr);
+        gunzip.write(slice, (err) => done(err));
+      });
+    }
+    if (parseErr !== undefined) throw parseErr;
+    if (gunzipErr !== undefined) throw gunzipErr;
+    if (!gunzip.destroyed) {
+      await new Promise<void>((resolveEnd, rejectEnd) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          gunzip.off('end', onEnd);
+          gunzip.off('close', onClose);
+          gunzip.off('error', onErr);
+          if (err) rejectEnd(err);
+          else resolveEnd();
+        };
+        const onEnd = () => done();
+        const onClose = () => done();
+        const onErr = (err: Error) => done(err);
+        gunzip.once('end', onEnd);
+        gunzip.once('close', onClose);
+        gunzip.once('error', onErr);
+        gunzip.end();
+      });
+    }
+    if (parseErr !== undefined) throw parseErr;
+    if (gunzipErr !== undefined) throw gunzipErr;
   } catch (err) {
-    if (err instanceof StageError) throw err;
+    const cause = parseErr ?? err;
+    if (cause instanceof StageError) throw cause;
     throw new StageError(
       'invalid_source',
-      `failed to decompress tarball ${tarballPath}: ${(err as Error).message}`,
+      `failed to decompress tarball ${tarballPath}: ${(cause as Error).message}`,
       2,
     );
   } finally {
-    fileStream.unpipe(gunzip);
-    if (!fileStream.destroyed) fileStream.destroy();
+    if (fd !== undefined) closeSync(fd);
     if (!gunzip.destroyed) gunzip.destroy();
   }
 

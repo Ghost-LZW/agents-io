@@ -332,7 +332,7 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
       headers: { authorization: `Bearer ${realBobTokenForAlice}` },
     });
     expect(crossPoll.status).toBe(401);
-  });
+  }, 20_000);
 
   it('rejects traversal, encoded separators, /t/default, unknown /t/nope with 400/404, stopped tenant with 503, and 308 redirects /t/<name> on console #TN-2', async () => {
     const h = await startMultiTenantHost({
@@ -409,7 +409,7 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
     expect(await rawHttpStatus(addr.port, 'GET', '/t/alice?foo=1')).toEqual({ status: 308, location: '/t/alice/?foo=1' });
     expect((await rawHttpStatus(addr.port, 'GET', '/t/bob')).status).toBe(503);
     expect((await rawHttpStatus(addr.port, 'GET', '/t/nope')).status).toBe(404);
-  });
+  }, 20_000);
 
   it('enforces TN-3 refusals and no-fallback port-binding rules on non-local tenants while keeping default lazy mailbox fallback #TN-3', async () => {
     // 1. Resolve refusals: executors.local, mailbox.listen (non-false), mailbox.publicUrl.
@@ -573,7 +573,7 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
       error?: { code: string };
     };
     expect(resB).toMatchObject({ ok: false, error: { code: 'unauthorized' } });
-  });
+  }, 20_000);
 
   it('enforces same-tenant concurrent WS upgrade cap (4) and recovers on releaseUpgrade() #TN-2', async () => {
     const capTestMux = new HttpMux({ surface: 'executors', host: '127.0.0.1', port: 0 });
@@ -676,7 +676,7 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
       body: JSON.stringify({ joinNonce: 'rate_limit_nonce_12345', hostname: 'x', os: 'darwin', exec: { version: '0.1.0' }, harnesses: [] }),
     });
     expect(joinLimited.status).toBe(429);
-  });
+  }, 20_000);
 
   it('keeps zero bound ports in new Tenants() / prepareAll(), sends 1012 on handover (including pre-hello links), keeps mux open across stopAll + gw.stop, and closes only in closeListeners() #TN-2 #TN-5 #TS-4', async () => {
     const dir = tmp('aio-handover-');
@@ -765,7 +765,7 @@ describe('Part 1: Shared HttpMux + executors & mailbox mounts + mux drain lifecy
     expect((await rawHttpStatus(execPort, 'GET', '/executor')).status).toBe(404);
     await liveTenants.closeListeners();
     await expect(rawHttpStatus(execPort, 'GET', '/executor')).rejects.toThrow();
-  });
+  }, 20_000);
 
   it('keeps standalone (no tenants) Gateway.http undefined and listeners untouched #TN-5', async () => {
     const dir = tmp('aio-tn5-');

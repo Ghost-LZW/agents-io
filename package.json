@@ -19,7 +19,9 @@
     "boundaries:check": "node scripts/boundaries.mjs check",
     "standalone:check": "node scripts/standalone-check.mjs",
     "e2e": "pnpm build && pnpm --filter @agents-io/daemon-e2e e2e",
-    "schema": "pnpm build && node scripts/emit-schema.mjs"
+    "schema": "pnpm build && node scripts/emit-schema.mjs",
+    "schema:check": "node scripts/emit-schema.mjs --check",
+    "gate": "node scripts/gate.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

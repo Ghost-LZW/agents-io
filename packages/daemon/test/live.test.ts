@@ -583,7 +583,7 @@ describe("delegated turns: the profile follows the speaker (decision 11 amendmen
     expect(d.run).toMatchObject({ profile: 'restricted' });
     w.ask(d.turnId, 'r1');
     const opened = await until(() => w.events.find((e) => e.body.t === 'request.opened' && e.body.requestId === 'r1'));
-    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['fake:alice'], routes: ['fake:default:c1'] } });
+    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['fake:alice', 'me'], routes: ['fake:default:c1'] } });
     const card = await until(() =>
       w.chat.sent.find((m) => m.op.operationId.includes(`:${d.turnId}:`) && m.route.conversationId === 'c1' && (m.edits.at(-1) ?? m.msg).actions?.some((a) => a.label === 'Allow')),
     );
@@ -605,7 +605,7 @@ describe("delegated turns: the profile follows the speaker (decision 11 amendmen
     expect(d.run).toMatchObject({ profile: 'restricted' });
     w.ask(d.turnId, 'r1');
     const opened = await until(() => w.events.find((e) => e.body.t === 'request.opened' && e.body.requestId === 'r1'));
-    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['fake:alice'] } });
+    expect(opened.body).toMatchObject({ resolver: { kind: 'human', principals: ['fake:alice', 'me'] } });
     expect(w.events.some((e) => e.body.t === 'request.resolved' && e.body.requestId === 'r1')).toBe(false);
   });
 });

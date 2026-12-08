@@ -512,6 +512,16 @@ function observeTestHooks(env: NodeJS.ProcessEnv) {
 }
 
 /**
+ * Test-only: `AIO_EXEC_BACKOFF_MAX_MS` caps the dialer's reconnect backoff (default 60 s) so
+ * multi-restart e2e tests don't accumulate exponential backoff across back-to-back host SIGKILLs.
+ */
+function dialerTestTimers(env: NodeJS.ProcessEnv) {
+  const max = Number(env.AIO_EXEC_BACKOFF_MAX_MS);
+  if (!Number.isFinite(max) || max <= 0) return undefined;
+  return { backoffMaxMs: max };
+}
+
+/**
  * Set by `aio serve` for the executor it starts on its own machine (`executors.local`): `stdin` (a
  * pipe from the daemon) — `run` stops when it closes, so a daemon that died (SIGKILL) leaves no
  * executor behind holding the state directory. Removed before anything is started, so no harness
@@ -525,6 +535,7 @@ async function serve(stateDir: string, configPath: string, log: ExecLog, env: No
   delete env[EXEC_PARENT_ENV];
   delete process.env[EXEC_PARENT_ENV];
   const hooks = observeTestHooks(env);
+  const timers = dialerTestTimers(env);
   const startupAbort = new AbortController();
   let exec: RunningExecutor | undefined;
   let stopping = false;
@@ -556,6 +567,7 @@ async function serve(stateDir: string, configPath: string, log: ExecLog, env: No
       log,
       signal: startupAbort.signal,
       ...(hooks ? { observe: hooks } : {}),
+      ...(timers ? { timers } : {}),
     });
   } catch (err) {
     process.removeListener('SIGINT', stop);

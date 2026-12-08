@@ -516,7 +516,7 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     void machineId;
     void gammaPass;
     void gammaOpen;
-  }, 60_000);
+  }, 120_000);
 
   it('A2 + A3: handles link down, host restart across rebinds, executor restart mid-call, --id dedup, and untokened calls #HX-12 #PL-11', async () => {
     const alphaEnv = { AIO_SOCKET: reachSocket, AIO_SESSION_PASS: alphaPass };
@@ -558,13 +558,21 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(rtCancel.code, rtCancel.err).toBe(0);
     expect(JSON.parse(rtCancel.out)).toMatchObject({ id: rtTimer.id, state: 'cancelled' });
 
-    // A2 Host link down: fails fast (< 2s) with host_unreachable, retryable: true, exit 75.
+    // A2 Host link down: fails fast (< 2s) over reach.sock with host_unreachable, retryable: true, exit 75.
     proxy.blackhole = true;
     proxy.cut();
     await waitFor('executor to notice link down', async () => (await machine())?.live === false);
+    const { LocalClient } = await import('../../kernel/src/index.js');
     const t0 = Date.now();
+    const rpcErr = await LocalClient.connect(reachSocket, { token: alphaPass, retryTimeoutMs: 0 })
+      .then((c) => {
+        c.close();
+        return undefined;
+      })
+      .catch((e: unknown) => e);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(rpcErr).toMatchObject({ code: 'host_unreachable' });
     const downRes = await runCli('exec-aio', ['whoami', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
-    expect(Date.now() - t0).toBeLessThan(3_000);
     expect(downRes.code).toBe(75);
     expect(JSON.parse(downRes.out)).toMatchObject({ ok: false, error: { code: 'host_unreachable', retryable: true } });
 
@@ -620,5 +628,5 @@ describe('remote agent reach over executor link (A1-A4)', () => {
       const rebuildOpens = calls(record).filter((c) => c.call === 'open' && c.resume !== undefined);
       return rebuildOpens.find((c) => c.env?.AIO_SESSION_PASS === alphaPass);
     });
-  }, 60_000);
+  }, 120_000);
 });

@@ -237,6 +237,7 @@ function emptyLaneContext(): LaneContextSnapshot {
 
 function noteParticipant(people: Participant[], input: InputRecord): void {
   const c = input.channelContext;
+  if (!c || typeof c !== 'object') return;
   const userId = c.senderId;
   if (typeof userId !== 'string' || !userId || input.origin.self) return;
   const channel = input.origin.adapter;
@@ -408,9 +409,10 @@ function applyLaneContextEvent(
     if (b.disposition !== 'observe_only') ctx.hasDispatched = true;
     if (b.input) {
       noteParticipant(ctx.people, b.input);
-      if (b.disposition === 'observe_only' && b.input.channelContext.watchMode !== 'digest') {
+      const chCtx = b.input.channelContext;
+      if (b.disposition === 'observe_only' && chCtx?.watchMode !== 'digest') {
         const id = b.input.inputId;
-        const sentAt = typeof b.input.channelContext.sentAt === 'number' ? b.input.channelContext.sentAt : undefined;
+        const sentAt = typeof chCtx?.sentAt === 'number' ? chCtx.sentAt : undefined;
         const isExt = isExternalInput(b.input);
         const isGrp = isGroupInput(b.input);
         const idx = ctx.pendingCtx.findIndex((p) => p.inputId === id);
@@ -437,7 +439,7 @@ function applyLaneContextEvent(
             ...(isGrp ? { isGroup: true } : {}),
           };
           let at = -1;
-          if (b.input.channelContext.history !== undefined && sentAt !== undefined) {
+          if (chCtx?.history !== undefined && sentAt !== undefined) {
             for (let i = 0; i < ctx.pendingCtx.length; i++) {
               const u = ctx.pendingCtx[i]!.sentAt;
               if (typeof u === 'number' && u > sentAt) {
@@ -1066,6 +1068,8 @@ export class SqliteSessionLog extends BaseSessionLog {
     const b = e.body;
     const key = e.sessionKey;
     if (b.t === 'input.admitted') {
+      const inputId = b.inputId ?? b.input?.inputId;
+      if (typeof inputId !== 'string') return;
       const isDispatched = b.disposition !== 'observe_only' ? 1 : 0;
       const isQueue = b.disposition === 'queued' || b.disposition === 'new_turn';
       const isObserve = b.disposition === 'observe_only';
@@ -1077,13 +1081,13 @@ export class SqliteSessionLog extends BaseSessionLog {
         const qRecordSeq = isQueue ? e.seq : null;
         const obsLastSeq = isObserve ? e.seq : null;
         const obsHash = isObserve ? observeContentHash(b.input) : null;
-        const obsIsHistory = isObserve && b.input.channelContext.history !== undefined ? 1 : 0;
+        const obsIsHistory = isObserve && b.input.channelContext?.history !== undefined ? 1 : 0;
         const watched = isWatchedInput(b.input) ? 1 : 0;
         const external = isExternalInput(b.input) ? 1 : 0;
         const group = isGroupInput(b.input) ? 1 : 0;
         q4.inputUpsertWithRec.run(
           key,
-          b.inputId,
+          inputId,
           isDispatched,
           qFirstSeq,
           qFirstTs,
@@ -1099,7 +1103,7 @@ export class SqliteSessionLog extends BaseSessionLog {
           group,
         );
       } else {
-        q4.inputUpsertNoRec.run(key, b.inputId, isDispatched, qFirstSeq, qFirstTs, qAdmissions, isObserve ? 1 : 0, obsFirstSeq);
+        q4.inputUpsertNoRec.run(key, inputId, isDispatched, qFirstSeq, qFirstTs, qAdmissions, isObserve ? 1 : 0, obsFirstSeq);
       }
     } else if (b.t === 'turn.started' || b.t === 'turn.adopted') {
       const nativeTurnId = b.nativeTurnId !== undefined && !b.turnId.startsWith('o:') ? b.nativeTurnId : null;

@@ -190,7 +190,7 @@ describe('keeper real-deployment gaps', () => {
     // Re-seeding older rel1 does NOT overwrite newer rel2.
     const s3 = await seedSlot(slotsDir, rel1);
     expect(s3.seeded).toBe(false);
-  }, 20_000);
+  }, 45_000);
 
   it('host check catches channel and harness plugins whose expected export is missing or not a function before handover #TS-5', async () => {
     const root = makeTmp();

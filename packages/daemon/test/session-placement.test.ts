@@ -155,7 +155,7 @@ describe('session placement', () => {
     const w = await daemon();
     const c = await w.client();
     const alone = await c.machines();
-    expect(alone).toEqual([{ name: 'local', self: true, hostname: hostname(), state: 'ready', kinds: ['claude-code'], defaultCwd: shortenHome(join(w.dir, 'work')), instances: [{ target: expect.any(String), kind: 'claude-code' }] }]);
+    expect(alone).toEqual([{ name: 'local', self: true, hostname: hostname(), state: 'ready', version: expect.stringMatching(/^\d+\.\d+\.\d+/), versionRelation: 'current', kinds: ['claude-code'], defaultCwd: shortenHome(join(w.dir, 'work')), instances: [{ target: expect.any(String), kind: 'claude-code' }] }]);
 
     const agent = { ref: 'd_aaaaaaaaaa', kind: 'claude-code', startedAt: 1, where: { mux: 'herdr', pane: 'w1:p1' }, pane: { mux: 'herdr', id: 'w1:p1' }, state: 'idle', bound: false };
     const others: PlacementMachine[] = [

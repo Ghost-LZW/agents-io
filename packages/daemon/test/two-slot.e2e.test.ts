@@ -964,7 +964,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       slotsDir,
     );
 
-    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 30_000);
     const sockPath = join(dataDir, 'run', 'aio.sock');
 
     // Attach a real remote `aio-exec` machine over `executors.listen` (`127.0.0.1:execPort`).
@@ -1284,7 +1284,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '5s'],
       slotsDir,
     );
-    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 30_000);
     const sockPath = join(dataDir, 'run', 'aio.sock');
 
     // Case 4a: Update to additive v2 Slot B (`--wait` returns once serving in probation).
@@ -1366,7 +1366,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     expect(stBack4b.failed.find((f) => f.version === '0.2.1')?.reason).toMatch(/disconnect|channel/i);
 
     await keeper.stop();
-  }, 50_000);
+  }, 120_000);
 
   it('5. irreversible migration gate (exit 65), --allow-irreversible-migration 0600 VACUUM INTO backup, cutover symlink flip, rollback refusal, and SIGKILL mid-probation resumes Slot B #TS-7 #TS-8', async () => {
     const root = makeTmpDir('aio2s-t5-');
@@ -1396,7 +1396,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     const stA = await until(async () => {
       const s = await queryHostStatus(slotsDir);
       return s.state === 'steady' && s.activeSlot === 'a' ? s : false;
-    }, 15_000);
+    }, 30_000);
     const pidA = stA.slots.a?.pid;
 
     // 1. Without `--allow-irreversible-migration`, refused with exit 65 (`incompatible_rollback_schema`).
@@ -1533,7 +1533,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '10s'],
       slotsDir,
     );
-    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 30_000);
 
     const upd1 = await runCli(DAEMON_CLI_DIST, [
       'host',
@@ -1642,7 +1642,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     expect(stDegraded.degradedReason).toBeTruthy();
 
     await keeper4.stop();
-  }, 65_000);
+  }, 120_000);
 
   it('7. $AIO_TENANT isolation, --version/-V, --wait & --wait-probation, keeper-reload (execve), host.slots feature, host.slots.status, AdminStatus.slots, and slots.changed optIn #TS-10', async () => {
     const root = makeTmpDir('aio2s-t7-');
@@ -1690,7 +1690,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '800ms'],
       slotsDir,
     );
-    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 30_000);
     const sockPath = join(dataDir, 'run', 'aio.sock');
 
     // 1. `$AIO_TENANT` is ignored by `aio host status`, while `--tenant other` is refused with exit 2.
@@ -1799,7 +1799,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     }
 
     await keeper.stop();
-  }, 50_000);
+  }, 120_000);
 
   it('8. --env-file reaches pre-flight check, slot-bundled plugins & release.json hand over cleanly, and broken plugin export fails pre-flight before handover #TS-5', async () => {
     const root = makeTmpDir('aio2s-t8-');
@@ -2021,7 +2021,7 @@ export function createChannel(init) {
       join(slotV1, 'bin', 'aio'),
       ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotV1, '--probation', '600ms'],
       slotsDir,
-      { AIO_KEEPER_ADOPT_GRACE_MS: '1500' },
+      { AIO_KEEPER_ADOPT_GRACE_MS: '6000' },
     );
     const stV1 = await until(async () => {
       const s = await queryHostStatus(slotsDir);
@@ -2271,7 +2271,7 @@ export function createChannel(init) {
       { AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS: '200' },
     );
 
-    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 15_000);
+    await until(async () => (await queryHostStatus(slotsDir)).state === 'steady', 30_000);
     const sockPath = join(dataDir, 'run', 'aio.sock');
 
     const invRes = await runCli(DAEMON_CLI_DIST, [

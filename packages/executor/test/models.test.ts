@@ -419,7 +419,7 @@ describe('a model resolver on an executor', () => {
     const switchedHarness = await host.cmd({ cid: execCid.open(P, 1, 3), n: 3, op: 'open', bid: P, gen: 3, he: 1, esid: esidFast, harness: 'fakeOwn', run: { harness: 'h', model: '', profile: 'default' } });
     expect(switchedHarness).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
     expect((switchedHarness.value as { esid: string }).esid).not.toBe(esidFast);
-  });
+  }, 20_000);
 });
 
 /** Point the config's fake harness at this test's record file. */

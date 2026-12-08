@@ -81,6 +81,7 @@ describe('session placement on the executors side', () => {
       self: false,
       hostname: 'box-a.lan',
       state: 'ready',
+      connectionState: 'connected',
       kinds: ['claude-code', 'codex'],
       defaultCwd: '~',
       features: ['observe'],
@@ -112,7 +113,7 @@ describe('session placement on the executors side', () => {
         },
       ],
     });
-    expect(list[1]).toMatchObject({ name: 'box-b', state: 'away', lastSeen: expect.any(Number), kinds: ['claude-code'], observed: [] });
+    expect(list[1]).toMatchObject({ name: 'box-b', state: 'away', connectionState: 'away', lastSeen: expect.any(Number), kinds: ['claude-code'], observed: [] });
     expect(JSON.stringify(list)).not.toContain('never listed');
   });
 

@@ -106,7 +106,7 @@ describe('aio tenant', () => {
     await tenants.attach(gw);
     // The daemon started without a tenants section: the first add turns them on, live.
     expect(await main(['--config', configPath, 'tenant', 'add', 'dave'], {})).toBe(0);
-    expect(out.join('\n')).toMatch(/^dave\s+running\s+owners 0\s+no channels/m);
+    expect(out.join('\n')).toMatch(/^dave\s+running\s+owners 0\s+mailbox \(me\)/m);
     expect(tenants.enabled()).toBe(true);
     expect(existsSync(join(dir, 'tenants', 'dave', 'run', 'aio.sock'))).toBe(true);
     out = [];

@@ -102,8 +102,9 @@ describe('run-config chat commands', () => {
       for (const c of ['/plan', '/plan on', '/plan maybe', '/plan', '/plan off', '/bypass', '/bypass on', '/bypass maybe', '/bypass', '/bypass default', '/bypass off', '/status', '/compact'])
         await w.say(c);
       for (const c of ['/preset claude', '/preset', '/status', '/plan on', '/bypass on']) await w.say(c);
-      await w.say('/compact', (t) => !t.startsWith('echo: '));
+      await w.say('/compact', (t) => !t.startsWith('echo: ') && t !== '…');
       await until(() => w.fakes.cc?.sessions.length === 1 && w.chat.sent.some((s) => s.finalized && (s.edits.at(-1)?.text ?? s.msg.text) === 'echo: /compact'));
+      await until(() => w.gw.sessions().every((s) => !w.gw.hub.snapshot(s.sessionKey).turn));
       for (const c of ['/preset default', '/model default', '/effort default', '/plan on', '/status', '/agent coder', '/status', '/agent', '/agent helper', '/status']) await w.say(c);
       out.configured = w.transcript;
     }
@@ -111,8 +112,9 @@ describe('run-config chat commands', () => {
       // The default deployment: only Claude Code, no presets.
       const w = await deployment({ agents: { helper: { harness: 'claude-code' }, coder: { harness: 'claude-code', model: 'sonnet' } }, defaultAgent: 'helper' });
       for (const c of ['/help', '/preset', '/preset fast', '/plan on', '/bypass off', '/model', '/effort', '/agent', '/status']) await w.say(c);
-      await w.say('/compact', (t) => !t.startsWith('echo: '));
+      await w.say('/compact', (t) => !t.startsWith('echo: ') && t !== '…');
       await until(() => w.chat.sent.some((s) => s.finalized && (s.edits.at(-1)?.text ?? s.msg.text) === 'echo: /compact'));
+      await until(() => w.gw.sessions().every((s) => !w.gw.hub.snapshot(s.sessionKey).turn));
       await w.say('/status');
       out.default = w.transcript;
     }

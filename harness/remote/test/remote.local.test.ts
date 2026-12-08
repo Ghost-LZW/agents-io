@@ -128,9 +128,11 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     ]);
     // Feature `respond.driven` (HX-11): a decision for a request the driven harness no longer holds is refused `unknown_request` (nothing sent to it).
     expect(h.host.execInfo(joined.machineId)?.features).toContain('respond.driven');
+    const esid = (h.db.prepare('SELECT esid FROM module_executors_sessions WHERE esid IS NOT NULL').get() as { esid: string } | undefined)?.esid;
+    expect(esid).toMatch(/^e_[a-z0-9]+$/);
     await session.respond('req_1', { kind: 'deny' });
     const answered = await waitFor(() => h.db.prepare("SELECT cid, state, body_json, result_json FROM module_executors_outbox WHERE op = 'respond' AND state IN ('done', 'failed')").get() as { cid: string; state: string; body_json: string; result_json: string } | undefined);
-    expect(answered).toMatchObject({ cid: 'r:req_1', state: 'failed' });
+    expect(answered).toMatchObject({ cid: `r:${esid}:req_1`, state: 'failed' });
     expect(JSON.parse(answered.result_json)).toMatchObject({ error: { code: 'unknown_request' } });
     expect(JSON.parse(answered.body_json)).toMatchObject({ requestId: 'req_1' });
     expect(JSON.parse(answered.body_json)).not.toHaveProperty('decision');

@@ -699,7 +699,10 @@ describe('backends', () => {
 
   it("a click on a card backend alpha delivered reaches alpha only, with the clicker's stamped identity: a rule to beta matching its action prefix, an untargeted host rule and a dispatch rule do not get it, and a kernel-format action id on it resolves nothing; a click on a card the host delivered reaches no backend #PB-1 #PB-2 #RQ-1", async () => {
     let decided: string | undefined;
+    let opened = false;
     const asks: FakeTurnScript = async (t) => {
+      if (opened) return;
+      opened = true;
       t.emit({ t: 'request.opened', requestId: 'r1', kind: 'tool_approval', title: 'a tool', risk: { writes: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true });
       decided = (await t.waitDecision('r1')).kind;
     };

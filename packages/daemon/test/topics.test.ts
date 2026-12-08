@@ -39,6 +39,7 @@ describe('topics in the daemon', () => {
     await until(() => turnsIn(w, b.sessionKey).length === 2);
     // The tool's reply can arrive after the handover has already run in B.
     await until(() => tools.length === 1);
+    await until(() => turnsIn(w, CONV).length === 2);
     expect(tools).toEqual([expect.objectContaining({ isError: false })]);
     // The follow-up left A's queue and is answered in B, after the handed message, with what B knows.
     const inB = of(read(w, b.sessionKey), 'turn.started').flatMap((x) => x.inputIds);

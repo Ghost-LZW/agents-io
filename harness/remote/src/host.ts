@@ -1149,10 +1149,15 @@ export class ExecutorHost {
 
   /** Push `update.offer` to live links advertising `'update'`. */
   private broadcastUpdateOffer(): void {
-    const bundle = this.resolveBundle();
-    if (!bundle) return;
+    const eligible: Array<{ machineId: string; link: LinkHandle }> = [];
     for (const [machineId, link] of this.links) {
       if (!link.live || !link.features?.includes(EXEC_FEATURES.update)) continue;
+      eligible.push({ machineId, link });
+    }
+    if (eligible.length === 0) return;
+    const bundle = this.resolveBundle();
+    if (!bundle) return;
+    for (const { machineId, link } of eligible) {
       const m = this.enroll.machineById(machineId);
       if (!m) continue;
       const release = this.releaseOfferFor(m.name);

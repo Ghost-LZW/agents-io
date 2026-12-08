@@ -367,6 +367,9 @@ function readBundleReleaseVersion(tarballPath: string): string | undefined {
   return undefined;
 }
 
+/** Process-wide cache of on-demand portable bundles so multi-tenant hosts sharing one releaseRoot build at most once. */
+const onDemandBundleCache = new Map<string, { path: string; size: number }>();
+
 /**
  * Resolves and caches the host's matching portable executor bundle in §2.2 order:
  * 1. Explicit `executors.update.bundle` (`.tar.gz` file or directory containing `aio-exec-portable.tar.gz`)
@@ -409,17 +412,41 @@ export class ExecutorBundleResolver {
         if (isRegularFile(execMain) && dataDir) {
           const outDir = join(dataDir, 'exec-bundles');
           const candidate = join(outDir, `aio-exec-portable-${versionHint}.tar.gz`);
+          const execStat = statSync(execMain);
           const needsBuild =
             !isRegularFile(candidate) ||
-            statSync(execMain).mtimeMs > statSync(candidate).mtimeMs;
+            execStat.mtimeMs > statSync(candidate).mtimeMs;
           if (needsBuild) {
-            try {
-              bundlePath = buildPortableBundle(releaseRoot, outDir, versionHint);
-            } catch (err) {
-              opts.log?.('warn', `executors: failed to build on-demand portable bundle: ${(err as Error).message}`);
-              this.cacheKey = undefined;
-              this.cached = undefined;
-              return undefined;
+            const buildKey = `${releaseRoot}\0${versionHint}\0${execStat.mtimeMs}\0${execStat.size}`;
+            const reusable = onDemandBundleCache.get(buildKey);
+            let copied = false;
+            if (reusable && reusable.path !== candidate && isRegularFile(reusable.path)) {
+              const tmpCopy = join(outDir, `.aio-exec-portable-${versionHint}.copy-${process.pid}-${Date.now()}`);
+              try {
+                if (statSync(reusable.path).size === reusable.size) {
+                  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+                  copyFileSync(reusable.path, tmpCopy);
+                  chmodSync(tmpCopy, 0o600);
+                  renameSync(tmpCopy, candidate);
+                  bundlePath = candidate;
+                  copied = true;
+                }
+              } catch {
+                rmSync(tmpCopy, { force: true });
+                // Fall back to building fresh below.
+              }
+            }
+            if (!copied) {
+              try {
+                bundlePath = buildPortableBundle(releaseRoot, outDir, versionHint);
+                if (onDemandBundleCache.size >= 16) onDemandBundleCache.clear();
+                onDemandBundleCache.set(buildKey, { path: bundlePath, size: statSync(bundlePath).size });
+              } catch (err) {
+                opts.log?.('warn', `executors: failed to build on-demand portable bundle: ${(err as Error).message}`);
+                this.cacheKey = undefined;
+                this.cached = undefined;
+                return undefined;
+              }
             }
           } else {
             bundlePath = candidate;

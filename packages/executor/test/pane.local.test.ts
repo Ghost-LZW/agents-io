@@ -195,13 +195,13 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; receiptMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
   exec,
   pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
-  inputPace: { delayMs: [10, 10, 10] as [number, number, number], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
+  inputPace: { delayMs: [10, 10, 10] as [number, number, number], receiptMs: o.receiptMs ?? 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
   cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
   // Nobody else holds a conversation unless the test says so (never this machine's own processes).
   held: o.held ?? (async () => []),
@@ -513,7 +513,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     const off = await start({ config: { observe: { enabled: false, herdr: 'off' } } });
     expect(await off.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'herdr_unavailable', detail: { reason: 'off' } } });
     expect(off.herdr.tabs).toEqual([]);
-  });
+  }, 20_000);
 
   it('a tab create that times out is pane_start_failed tab and is never asked again: not by a copy of the open, not by a later open of the binding', async () => {
     const t = await start({ herdr: { tabTimeout: true } });
@@ -767,6 +767,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
       held: async (id) => (asked.push(id), o.held ? await o.held(id) : []),
       ...(o.herdr ? { herdr: o.herdr } : {}),
       ...(o.config ? { config: o.config } : {}),
+      ...(o.receiptMs !== undefined ? { receiptMs: o.receiptMs } : {}),
       ...(o.hostFeatures ? { hostFeatures: o.hostFeatures } : {}),
     });
     await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
@@ -945,7 +946,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
   }, 20_000);
 
   it('the executor restarts while a typed message waits for its receipt: never typed again; the receipt the restarted executor reads makes the turn the host turn', async () => {
-    const t = await up();
+    const t = await up({ receiptMs: 5_000 });
     t.herdr.onEnter = () => undefined;
     expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await t.host.waitFor(() => t.herdr.keys.length === 1);

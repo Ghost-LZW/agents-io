@@ -613,11 +613,30 @@ export class Compositor {
     const missing = inputIds.filter((id) => !this.inputOrigins.has(id));
     if (missing.length > 0) {
       const want = new Set(missing);
-      const events = this.o.hub.log.read(this.o.sessionKey, 0);
-      for (const ev of events) {
-        if (ev.body.t === 'input.admitted' && want.has(ev.body.inputId)) {
-          this.cacheInputOrigin(ev.body);
-          want.delete(ev.body.inputId);
+      const log = this.o.hub.log;
+      if (log.inputMeta && log.readBySeqs) {
+        const meta = log.inputMeta(this.o.sessionKey, missing);
+        const seqs: number[] = [];
+        for (const id of missing) {
+          const m = meta.get(id);
+          const seq = m?.queueRecordSeq ?? m?.observeLastSeq ?? m?.queueFirstSeq;
+          if (seq !== null && seq !== undefined) seqs.push(seq);
+        }
+        if (seqs.length > 0) {
+          for (const ev of log.readBySeqs(this.o.sessionKey, seqs)) {
+            if (ev.body.t === 'input.admitted' && want.has(ev.body.inputId)) {
+              this.cacheInputOrigin(ev.body);
+              want.delete(ev.body.inputId);
+            }
+          }
+        }
+      } else {
+        const events = log.read(this.o.sessionKey, 0);
+        for (const ev of events) {
+          if (ev.body.t === 'input.admitted' && want.has(ev.body.inputId)) {
+            this.cacheInputOrigin(ev.body);
+            want.delete(ev.body.inputId);
+          }
         }
       }
     }
