@@ -8,7 +8,7 @@ import {
   readReleaseVersion,
   resolvePackageRoot,
 } from '@agents-io/keeper';
-import { ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol';
+import { defaultExecStateDir, ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol';
 
 /*
  * Where aio-exec keeps things (docs/design/host-executor §4.2, §4.7, §6.5):
@@ -27,8 +27,7 @@ import { ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol';
 type Env = Readonly<Record<string, string | undefined>>;
 
 export function defaultStateDir(env: Env = process.env): string {
-  if (env.AIO_EXEC_STATE) return resolve(env.AIO_EXEC_STATE);
-  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'aio-exec');
+  return defaultExecStateDir(env);
 }
 
 export function defaultConfigPath(env: Env = process.env): string {

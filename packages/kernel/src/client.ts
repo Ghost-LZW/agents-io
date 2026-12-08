@@ -6,6 +6,7 @@ import {
   FrameDecoder,
   PROTOCOL_VERSION,
   encodeFrame,
+  proveByChild,
   type AppointedDecisionsListAnswer,
   type AppointedDecisionsListQuery,
   type AppointedReplyArgs,
@@ -210,6 +211,7 @@ export class LocalClient {
   private constructor(
     private readonly socket: Socket,
     private readonly sessionToken?: string,
+    private readonly sessionScoped: boolean = sessionToken !== undefined,
   ) {
     const decoder = new FrameDecoder();
     socket.on('data', (chunk) => {
@@ -226,7 +228,7 @@ export class LocalClient {
           type: 'result',
           id,
           ok: false,
-          error: this.sessionToken !== undefined
+          error: this.sessionScoped
             ? ({ code: 'executor_disconnected', message: reason, retryable: true } as NonNullable<ResultFrame['error']>)
             : { code: 'disconnected', message: reason },
         });
@@ -239,37 +241,12 @@ export class LocalClient {
   }
 
   get isSessionTokenMode(): boolean {
-    return this.sessionToken !== undefined;
+    return this.sessionScoped;
   }
 
   static async connect(path: string, opts: LocalClientConnectOptions = {}): Promise<LocalClient> {
-    const token = opts.token !== undefined ? opts.token : sessionTokenFromEnv();
-    const connectTimeoutMs = opts.connectTimeoutMs ?? EXEC_RPC_LIMITS.clientConnectTimeoutMs;
-    const retryBudgetMs = Math.min(opts.retryTimeoutMs ?? 3500, connectTimeoutMs);
-    const retryDeadline = Date.now() + Math.max(0, retryBudgetMs);
-    const overallDeadline = Date.now() + Math.max(1, connectTimeoutMs);
-    let backoffMs = 50;
-    let socket: Socket;
-    for (;;) {
-      const attemptTimeoutMs = Math.max(1, overallDeadline - Date.now());
-      try {
-        socket = await connectSocketOnce(path, attemptTimeoutMs);
-        break;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        const transient = code === 'ENOENT' || code === 'ECONNREFUSED';
-        const remaining = retryDeadline - Date.now();
-        if (transient && remaining > 0) {
-          await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
-          backoffMs = Math.min(400, backoffMs * 2);
-          continue;
-        }
-        if (err instanceof DaemonUnavailable) throw err;
-        throw new DaemonUnavailable(
-          `cannot connect to ${path}: ${code ?? (err as Error).message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`,
-        );
-      }
-    }
+    const token = 'token' in opts ? opts.token : sessionTokenFromEnv();
+    const socket = await connectSocketWithRetry(path, opts);
     const client = new LocalClient(socket, token);
     if (token !== undefined) {
       try {
@@ -280,6 +257,56 @@ export class LocalClient {
       }
     }
     return client;
+  }
+
+  /**
+   * Connect to an executor reach socket and authenticate via process-ancestry challenge/proof
+   * (`session.challenge` + `session.prove`), putting the client into session-scoped mode.
+   * Retries transient handover RPC errors (`host_unreachable`, `executor_disconnected`, `link_dropped`)
+   * within `retryTimeoutMs`.
+   */
+  static async connectWithProof(
+    path: string,
+    opts: { connectTimeoutMs?: number; retryTimeoutMs?: number } = {},
+  ): Promise<{ client: LocalClient; whoami: CallerWhoamiAnswer }> {
+    const connectTimeoutMs = opts.connectTimeoutMs ?? EXEC_RPC_LIMITS.clientConnectTimeoutMs;
+    const retryBudgetMs = Math.min(opts.retryTimeoutMs ?? 3500, connectTimeoutMs);
+    const retryDeadline = Date.now() + Math.max(0, retryBudgetMs);
+    const overallDeadline = Date.now() + Math.max(1, connectTimeoutMs);
+    let backoffMs = 50;
+
+    for (;;) {
+      const remainingConnect = Math.max(1, overallDeadline - Date.now());
+      const remainingRetry = Math.max(0, retryDeadline - Date.now());
+      const socket = await connectSocketWithRetry(path, {
+        connectTimeoutMs: remainingConnect,
+        retryTimeoutMs: remainingRetry,
+      });
+      const client = new LocalClient(socket, undefined, true);
+      try {
+        const deadlineMs = EXEC_RPC_LIMITS.defaultDeadlineMs + EXEC_RPC_LIMITS.clientRpcMarginMs;
+        const whoami = await proveByChild<CallerWhoamiAnswer>(async (op, body) => {
+          const extra = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+          const r = await client.request({ type: op, ...extra }, deadlineMs);
+          if (!r.ok) throw LocalClient.failError(r);
+          return r.value;
+        });
+        return { client, whoami };
+      } catch (e) {
+        client.close();
+        if (e instanceof CommandError) {
+          const left = retryDeadline - Date.now();
+          if (TRANSIENT_PROOF_CODES.has(e.code) && left > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, left)));
+            backoffMs = Math.min(400, backoffMs * 2);
+            continue;
+          }
+          throw e;
+        }
+        if (e instanceof DaemonUnavailable) throw e;
+        throw new CommandError('unproven', e instanceof Error ? e.message : String(e), undefined, false);
+      }
+    }
   }
 
   private async sessionHello(token: string): Promise<CallerWhoamiAnswer> {
@@ -339,6 +366,7 @@ export class LocalClient {
   }
 
   private onFrame(raw: ServerFrame | { type: string; [k: string]: unknown }): void {
+    if (!raw || typeof raw !== 'object') return;
     if (raw.type === 'inbound' || raw.type === 'policy') {
       if (typeof raw.id === 'string') void this.answer(raw as Record<string, unknown>);
       return;
@@ -382,7 +410,7 @@ export class LocalClient {
   }
 
   private sessionDeadlineMs(frame: Record<string, unknown>): number | undefined {
-    if (this.sessionToken === undefined) return undefined;
+    if (!this.sessionScoped) return undefined;
     if (frame.type === 'listen.next' && frame.waitMs !== undefined) {
       const raw = frame.waitMs;
       const clamped =
@@ -398,10 +426,10 @@ export class LocalClient {
     if (this.closedReason !== undefined) {
       return Promise.reject(
         new CommandError(
-          this.sessionToken !== undefined ? 'executor_disconnected' : 'disconnected',
+          this.sessionScoped ? 'executor_disconnected' : 'disconnected',
           this.closedReason,
           undefined,
-          this.sessionToken !== undefined ? true : undefined,
+          this.sessionScoped ? true : undefined,
         ),
       );
     }
@@ -434,8 +462,16 @@ export class LocalClient {
   }
 
   private static failError(r: ResultFrame): CommandError {
-    const err = r.error as { code?: string; message?: string; detail?: Record<string, unknown>; retryable?: boolean } | undefined;
-    return new CommandError(err?.code ?? 'error', err?.message ?? 'error', err?.detail, err?.retryable);
+    const raw = r.error;
+    const err = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined;
+    const code = typeof err?.code === 'string' && err.code ? err.code : 'error';
+    const message = typeof err?.message === 'string' ? err.message : code;
+    const detail =
+      err?.detail && typeof err.detail === 'object' && !Array.isArray(err.detail)
+        ? (err.detail as Record<string, unknown>)
+        : undefined;
+    const retryable = typeof err?.retryable === 'boolean' ? err.retryable : undefined;
+    return new CommandError(code, message, detail, retryable);
   }
 
   /**
@@ -1208,6 +1244,38 @@ export class LocalClient {
   close(): void {
     this.socket.end();
     this.socket.destroy();
+  }
+}
+
+const TRANSIENT_PROOF_CODES = new Set(['host_unreachable', 'executor_disconnected', 'link_dropped']);
+
+async function connectSocketWithRetry(
+  path: string,
+  opts: { connectTimeoutMs?: number; retryTimeoutMs?: number } = {},
+): Promise<Socket> {
+  const connectTimeoutMs = opts.connectTimeoutMs ?? EXEC_RPC_LIMITS.clientConnectTimeoutMs;
+  const retryBudgetMs = Math.min(opts.retryTimeoutMs ?? 3500, connectTimeoutMs);
+  const retryDeadline = Date.now() + Math.max(0, retryBudgetMs);
+  const overallDeadline = Date.now() + Math.max(1, connectTimeoutMs);
+  let backoffMs = 50;
+  for (;;) {
+    const attemptTimeoutMs = Math.max(1, overallDeadline - Date.now());
+    try {
+      return await connectSocketOnce(path, attemptTimeoutMs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const transient = code === 'ENOENT' || code === 'ECONNREFUSED';
+      const remaining = retryDeadline - Date.now();
+      if (transient && remaining > 0) {
+        await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
+        backoffMs = Math.min(400, backoffMs * 2);
+        continue;
+      }
+      if (err instanceof DaemonUnavailable) throw err;
+      throw new DaemonUnavailable(
+        `cannot connect to ${path}: ${code ?? (err as Error).message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`,
+      );
+    }
   }
 }
 

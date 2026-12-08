@@ -521,10 +521,14 @@ describe('remote agent reach over executor link (A1-A4)', () => {
   it('A2 + A3: handles link down, host restart across rebinds, executor restart mid-call, --id dedup, and untokened calls #HX-12 #PL-11', async () => {
     const alphaEnv = { AIO_SOCKET: reachSocket, AIO_SESSION_PASS: alphaPass };
 
-    // A3: untokened call on reach.sock (simulating hand-opened session without AIO_SESSION_PASS) -> exit 77 unauthorized.
+    // A3: untokened call on reach.sock with observe disabled -> exit 69 unsupported;
+    // unauthenticated frame without session.hello or session.prove (explicit daemon socket override) -> exit 77 unauthorized.
     const untokened = await runCli('exec-aio', ['whoami', '--json'], { cwd: execBase, env: { AIO_SOCKET: reachSocket }, aioSymlink: aioLink });
-    expect(untokened.code).toBe(77);
-    expect(JSON.parse(untokened.out)).toMatchObject({ ok: false, error: { code: 'unauthorized', retryable: false } });
+    expect(untokened.code).toBe(69);
+    expect(JSON.parse(untokened.out)).toMatchObject({ ok: false, error: { code: 'unsupported', retryable: false } });
+    const unauthDirect = await runCli('daemon', ['whoami', '--json'], { cwd: execBase, env: { AIO_SOCKET: reachSocket } });
+    expect(unauthDirect.code).toBe(77);
+    expect(JSON.parse(unauthDirect.out)).toMatchObject({ ok: false, error: { code: 'unauthorized', retryable: false } });
 
     // A2 Idempotent retry (--id / clientId) on listen.add & listen.timer.add:
     const la1 = JSON.parse((await runCli('exec-aio', ['listen', 'add', '--id', 'idem-l', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out);
