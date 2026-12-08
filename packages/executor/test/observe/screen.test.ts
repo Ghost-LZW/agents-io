@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { classifyRequestRisk } from '@agents-io/protocol';
 import {
   boxHolds,
   extractUnrecognizedPrompt,
@@ -11,6 +12,7 @@ import {
   readClaudeScreen,
   readCodexMenu,
   readCodexScreen,
+  readMenu,
   readTrustMenu,
 } from '../../src/observe/screen.js';
 import { cardBody, optionOf } from '../../src/observe/cards.js';
@@ -25,7 +27,7 @@ import { idleScreen, menuScreen, workingScreen } from './menus.js';
 describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
   it('a Bash permission menu: header, what it runs, the question, three options with their decisions; the cursor is not in the fingerprint #OV-5', () => {
     const m = readClaudeMenu(menuScreen('bash'))!;
-    expect(m).toMatchObject({ kind: 'permission', target: 'tool', header: 'Bash command', preview: 'ls -la src\nList the source files', title: 'Do you want to proceed?', cursor: 1 });
+    expect(m).toMatchObject({ kind: 'permission', target: 'command', header: 'Bash command', preview: 'ls -la src\nList the source files', title: 'Do you want to proceed?', cursor: 1 });
     // Its "don't ask again" is a rule Claude Code keeps in its settings beyond the session: left to the terminal.
     expect(m.options.map((o) => [o.n, o.role, o.held])).toEqual([
       [1, 'allow_once', undefined],
@@ -81,9 +83,10 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       title: 'Claude Code asks in herdr w1:p1: Do you want to proceed?',
       inputPreview: 'Bash command\nls -la src\nList the source files',
       heldOptions: [{ label: "Yes, and don't ask again for ls commands in /work", why: 'kept_beyond_session' }],
+      risk: { writes: true, elevated: true },
       allowedDecisions: ['allow_once', 'deny'],
       allowAlways: false,
-      defaultDeny: false,
+      defaultDeny: true,
     });
     expect(card.questions![0]!.options!.map((o) => o.label)).toEqual(['Yes', 'No, and tell Claude what to do differently (esc)']);
     expect(JSON.stringify(card)).not.toContain('Welcome to Claude Code');
@@ -128,7 +131,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     for (const f of ['plain', 'ansi']) {
       expect(readClaudeScreen(at(f)).kind).toBe('dialog');
       const m = readClaudeMenu(at(f))!;
-      expect(m).toMatchObject({ kind: 'permission', target: 'tool', header: 'Bash command', title: 'Do you want to proceed?', cursor: 1 });
+      expect(m).toMatchObject({ kind: 'permission', target: 'command', header: 'Bash command', title: 'Do you want to proceed?', cursor: 1 });
       expect(m.options.map((o) => [o.n, o.role, o.held])).toEqual([
         [1, 'allow_once', undefined],
         [2, 'allow_session', 'persists'],
@@ -239,7 +242,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       'esc to cancel                                                      sample-model · high',
     ].join('\n');
     const rc = readAgyMenu(runCmd)!;
-    expect(rc).toMatchObject({ kind: 'permission', target: 'tool', title: 'Run this command?' });
+    expect(rc).toMatchObject({ kind: 'permission', target: 'command', title: 'Run this command?' });
     expect(rc.options.map((o) => [o.n, o.role, o.held])).toEqual([
       [1, 'allow_once', undefined],
       [2, 'allow_session', undefined],
@@ -334,7 +337,10 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       '? for shortcuts                                           auto · sample-model · high',
     ].join('\n');
     expect(readAgyScreen(agyStartNotice)).toEqual({ kind: 'dialog' });
-    expect(readAgyMenu(agyStartNotice)).toBeUndefined();
+    const noticeMenu = readAgyMenu(agyStartNotice)!;
+    expect(noticeMenu).toMatchObject({ kind: 'question', denyKey: 'escape', title: 'Auto is now the default agent mode', options: [], cursor: 0 });
+    expect(cardBody('m:ag-notice', noticeMenu, 'herdr w1:p2', 'agy')).toMatchObject({ kind: 'question', allowedDecisions: ['deny'], defaultDeny: false });
+    expect(optionOf(noticeMenu, { kind: 'deny' }, 'agy')).toBe('escape');
 
     // 8. Markdown blockquote `> 1. ...` above idle box is NEVER a menu; multi-select checkboxes fall back to unrecognised prompt text.
     const mdQuote = ['> 1. First item', '  2. Second item', '', rule, '> ', rule, '? for shortcuts'].join('\n');
@@ -485,7 +491,7 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       '  Press enter to confirm or esc to cancel',
     ].join('\n');
     const cmdMenu = readCodexMenu(cmdApproval)!;
-    expect(cmdMenu).toMatchObject({ kind: 'permission', target: 'tool', denyKey: 'escape', title: 'Would you like to run the following command?', cursor: 1 });
+    expect(cmdMenu).toMatchObject({ kind: 'permission', target: 'command', denyKey: 'escape', title: 'Would you like to run the following command?', cursor: 1 });
     expect(cmdMenu.preview).toContain('$ npm test');
     expect(cmdMenu.options.map((o) => [o.n, o.role, o.held])).toEqual([
       [1, 'allow_once', undefined],
@@ -540,8 +546,8 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       '  Press enter to confirm or esc to cancel',
     ].join('\n');
     const permMenu = readCodexMenu(permGrant)!;
-    expect(permMenu).toMatchObject({ kind: 'permission', target: 'tool', elevated: true, denyKey: 'escape' });
-    expect(cardBody('m:cx4', permMenu, 'herdr w1:p1', 'codex')).toMatchObject({ kind: 'tool_approval', risk: { elevated: true }, allowedDecisions: ['allow_once', 'deny'] });
+    expect(permMenu).toMatchObject({ kind: 'permission', target: 'tool', elevated: true, network: true, denyKey: 'escape' });
+    expect(cardBody('m:cx4', permMenu, 'herdr w1:p1', 'codex')).toMatchObject({ kind: 'tool_approval', risk: { network: true, elevated: true }, allowedDecisions: ['allow_once', 'deny'], defaultDeny: true });
 
     // 7. request_user_input (`Question N/M` + `None of the above` held as free_text).
     const rui = [
@@ -653,5 +659,265 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
       '  sample-model · ~/work/app',
     ].join('\n');
     expect(readCodexScreen(dimPopup).kind).not.toBe('idle');
+  });
+
+  it('Codex 0.174.0 fixes: rule-bordered idle & update box, request_user_input esc-to-interrupt footer, elevated shell, patch header/cwd, and CHECKBOX ordering #OV-4 #OV-5 #RQ-6', () => {
+    const rule = '─'.repeat(80);
+    // 1. Unshaded rule-bordered composer (plain + ANSI) and passive update banner above it -> idle, never unknown.
+    const codexRuleIdle = [
+      '╭───────────────────────────────────────────────╮',
+      '│ Update available! 0.174.0 -> 99.0.0           │',
+      '╰───────────────────────────────────────────────╯',
+      '  >_ Codex (v0.174.0)',
+      '     /workspace/app',
+      `\x1b[38;2;128;128;128m${rule}`,
+      '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m',
+      `\x1b[38;2;128;128;128m${rule}\x1b[39m`,
+      '  stub-model default · /workspace/app',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readCodexScreen(codexRuleIdle)).toEqual({ kind: 'idle', box: '', suggestion: 'Ask Codex to do anything' });
+    expect(readMenu('codex', codexRuleIdle)).toBeUndefined();
+    // Non-rule unindented overlay between closing rule and status line is still rejected.
+    const ruleOverlay = [rule, '› Ask Codex to do anything', rule, 'Popup overlay line', '  stub-model default · /workspace/app'].join('\n');
+    expect(readCodexScreen(ruleOverlay).kind).not.toBe('idle');
+
+    // 2. Codex question with `tab to add notes | enter to submit answer | esc to interrupt` footer -> dialog + question card.
+    const codexQ = [
+      '  Question 1/1 (1 unanswered)',
+      '  Which color?',
+      '  › 1. Red                warm',
+      '    2. Blue               calm',
+      '    3. None of the above  Optionally, add details in notes (tab)',
+      '  tab to add notes | enter to submit answer | esc to interrupt',
+    ].join('\n');
+    expect(readCodexScreen(codexQ)).toEqual({ kind: 'dialog' });
+    const qm = readMenu('codex', codexQ)!;
+    expect(qm).toMatchObject({ kind: 'question', header: 'Question 1/1 (1 unanswered)', title: 'Which color?', cursor: 1 });
+    expect(qm.options[2]).toMatchObject({ label: 'None of the above  Optionally, add details in notes (tab)', held: 'free_text' });
+
+    // 3. Codex shell approval with `outside the sandbox` -> elevated + writes -> high risk.
+    const codexShell = [
+      '    ▸ Running touch /workspace/other/out.txt',
+      '  Would you like to run the following command?',
+      '  Environment: local',
+      '  Reason: Do you want to run this command outside the sandbox?',
+      '  $ touch /workspace/other/out.txt',
+      '› 1. Yes, proceed (y)',
+      "  2. Yes, and don't ask again for commands that start with `touch /workspace/other/out.txt`",
+      '     (p)',
+      '  3. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const sm = readMenu('codex', codexShell, { cwd: '/workspace/app' })!;
+    expect(sm).toMatchObject({ kind: 'permission', target: 'command', elevated: true });
+    const sCard = cardBody('m:cs1', sm, 'herdr w1:p1', 'codex');
+    expect(sCard).toMatchObject({ kind: 'tool_approval', risk: { writes: true, elevated: true }, defaultDeny: true });
+    expect(classifyRequestRisk(sCard)).toBe('high');
+
+    // 4. Codex patch approval: skips `1 +hi` & `+ Show details` when selecting header, preserves them in preview, detects cwd boundary.
+    const codexPatch = [
+      '• Added /workspace/other/outside.txt (+1 -0)',
+      '    1 +hi',
+      '    + Show details',
+      '  Would you like to make the following edits?',
+      '  Description: Apply proposed file edits',
+      '  Destination: /workspace/other/outside.txt',
+      '› 1. Yes, proceed (y)',
+      "  2. Yes, and don't ask again for these files (a)",
+      '  3. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const pmOut = readMenu('codex', codexPatch, { cwd: '/workspace/app' })!;
+    expect(pmOut.header).toBeUndefined();
+    expect(pmOut.preview).toContain('1 +hi');
+    expect(pmOut.preview).toContain('+ Show details');
+    expect(pmOut.preview).toContain('Destination: /workspace/other/outside.txt');
+    expect(pmOut).toMatchObject({ kind: 'permission', target: 'file', elevated: true });
+    expect(classifyRequestRisk(cardBody('m:cp1', pmOut, 'w', 'codex'))).toBe('high');
+    const pmIn = readMenu('codex', codexPatch.replaceAll('/workspace/other/outside.txt', '/workspace/app/src/a.ts'), { cwd: '/workspace/app' })!;
+    expect(pmIn.elevated).toBeUndefined();
+    expect(classifyRequestRisk(cardBody('m:cp2', pmIn, 'w', 'codex'))).toBe('medium');
+
+    // 5. Markdown `☐` checklist in idle or working Codex output never triggers false `dialog`.
+    const codexChecklistIdle = ['• Todo list:', '☐ Write tests', '☐ Run build', rule, '› Ask Codex to do anything', rule, '  stub-model · /workspace/app', '  ← for agents · ? for shortcuts'].join('\n');
+    expect(readCodexScreen(codexChecklistIdle)).toEqual({ kind: 'idle', box: '', suggestion: 'Ask Codex to do anything' });
+    const codexChecklistWorking = ['• Todo list:', '☐ Write tests', '• Working (2s • esc to interrupt)', '› Ask Codex to do anything', '  stub-model · /workspace/app'].join('\n');
+    expect(readCodexScreen(codexChecklistWorking)).toEqual({ kind: 'working' });
+  });
+
+  it('Claude 2.1.322 & agy fixes: question RULE, bash/read/create outside cwd, plan exit, bypass warning, api key, login, theme, security notes, and AGY_PLACEHOLDER #OV-5 #OV-10 #RQ-6', () => {
+    const rule = '─'.repeat(80);
+    const fence = '╌'.repeat(80);
+
+    // 1. AGY Accept-edits mode placeholder.
+    const agyAcceptEdits = [rule, '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)', rule, '? for shortcuts'].join('\n');
+    expect(readAgyScreen(agyAcceptEdits)).toEqual({ kind: 'idle', box: '', suggestion: 'Accept-edits mode: file edits auto-approved (shift+tab to cycle)' });
+
+    // 2. Claude question with horizontal RULE before `4. Chat about this`.
+    const claudeQ = [rule, ' ☐ Color', '', 'Which color?', '', '❯ 1. Red', '     warm', '  2. Blue', '     calm', '  3. Type something.', rule, '  4. Chat about this', '', 'Enter to select · ↑/↓ to navigate · Esc to cancel'].join('\n');
+    const cq = readMenu('claude-code', claudeQ)!;
+    expect(cq).toMatchObject({ kind: 'question', header: '☐ Color', title: 'Which color?' });
+    expect(cq.options.map((o) => [o.n, o.label, o.held])).toEqual([
+      [1, 'Red', undefined],
+      [2, 'Blue', undefined],
+      [3, 'Type something.', 'free_text'],
+      [4, 'Chat about this', 'free_text'],
+    ]);
+
+    // 3. Claude bash command -> permission, command, high risk.
+    const claudeBash = [rule, ' Bash command', ' List a file outside the project', fence, ' ls -la /workspace/other', fence, ' Do you want to proceed?', ' ❯ 1. Yes', '   2. Yes, allow reading from /workspace/other from this project', '   3. Yes, and switch to auto mode · auto mode handles these prompts for you', '   4. No', ' Esc to cancel · Tab to amend'].join('\n');
+    const cb = readMenu('claude-code', claudeBash, { cwd: '/workspace/app' })!;
+    expect(cb).toMatchObject({ kind: 'permission', target: 'command', elevated: true });
+    expect(cb.options.map((o) => [o.role, o.held])).toEqual([
+      ['allow_once', undefined],
+      ['allow_session', 'persists'],
+      [undefined, 'mode'],
+      ['deny', undefined],
+    ]);
+    expect(classifyRequestRisk(cardBody('m:cb', cb, 'w'))).toBe('high');
+
+    // 4. Claude read outside -> permission, tool_approval, elevated, allow_session offered -> high risk.
+    const claudeRead = [rule, ' Read file', fence, ' Read(/workspace/other/secret.txt)', fence, ' Do you want to proceed?', ' ❯ 1. Yes', '   2. Yes, allow reading from /workspace/other during this session', '   3. No', ' Esc to cancel · Tab to amend'].join('\n');
+    const cr = readMenu('claude-code', claudeRead, { cwd: '/workspace/app' })!;
+    expect(cr).toMatchObject({ kind: 'permission', target: 'tool', elevated: true });
+    expect(cr.options.map((o) => [o.role, o.held])).toEqual([
+      ['allow_once', undefined],
+      ['allow_session', undefined],
+      ['deny', undefined],
+    ]);
+    const crCard = cardBody('m:cr', cr, 'w');
+    expect(crCard).toMatchObject({ kind: 'tool_approval', risk: { elevated: true }, allowedDecisions: ['allow_once', 'allow_session', 'deny'], defaultDeny: true });
+    expect(classifyRequestRisk(crCard)).toBe('high');
+
+    // 5. Claude create file inside vs outside cwd.
+    const claudeCreateIn = [rule, ' Create file', ' ../app/new.txt', fence, '  1 hello', fence, ' Do you want to create new.txt?', ' ❯ 1. Yes', '   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)', '   3. No', ' Esc to cancel · Tab to amend'].join('\n');
+    const cci = readMenu('claude-code', claudeCreateIn, { cwd: '/workspace/app' })!;
+    expect(cci).toMatchObject({ kind: 'permission', target: 'file' });
+    expect(cci.elevated).toBeUndefined();
+    expect(classifyRequestRisk(cardBody('m:cci', cci, 'w'))).toBe('medium');
+
+    const claudeCreateOut = claudeCreateIn.replace('../app/new.txt', '../other/outside.txt');
+    const cco = readMenu('claude-code', claudeCreateOut, { cwd: '/workspace/app' })!;
+    expect(cco).toMatchObject({ kind: 'permission', target: 'file', elevated: true });
+    expect(classifyRequestRisk(cardBody('m:cco', cco, 'w'))).toBe('high');
+
+    // 6. Claude plan exit: narrow OV-5 exception ONLY on `Exit plan mode?` + safe default/manual approve, defaultDeny: true -> high risk.
+    const claudePlanExit = [rule, ' Exit plan mode?', '', '  Claude wants to exit plan mode', '', '  ❯ 1. Yes, and switch to default (ask each time) for this session', '    2. Yes, and auto-accept edits', '    3. No'].join('\n');
+    const cp = readMenu('claude-code', claudePlanExit)!;
+    expect(cp).toMatchObject({ kind: 'permission', target: 'tool', title: 'Exit plan mode?' });
+    expect(cp.options.map((o) => [o.role, o.held])).toEqual([
+      ['allow_once', undefined],
+      [undefined, 'mode'],
+      ['deny', undefined],
+    ]);
+    const cpCard = cardBody('m:cp', cp, 'w');
+    expect(cpCard).toMatchObject({ kind: 'tool_approval', defaultDeny: true, allowedDecisions: ['allow_once', 'deny'] });
+    expect(classifyRequestRisk(cpCard)).toBe('high');
+
+    // 7. Bypass warning & custom API key approval -> elevated high-risk question with clean title.
+    const bypass = [rule, '  WARNING: Claude Code running in Bypass Permissions mode', '', '  In Bypass Permissions mode, Claude Code will not ask for approval.', '  https://code.claude.com/docs/en/security', '', '  ❯ No, exit', '    Yes, I accept', '', '  Enter to confirm · Esc to cancel'].join('\n');
+    const bm = readMenu('claude-code', bypass)!;
+    expect(bm).toMatchObject({ kind: 'question', promptClass: 'bypass_warning', elevated: true, title: 'WARNING: Claude Code running in Bypass Permissions mode' });
+    expect(classifyRequestRisk(cardBody('m:bm', bm, 'w'))).toBe('high');
+
+    const apiKey = ['Welcome', '..........................................................', '     █████▓▓░', '.......█ █   █ █..........................................', rule, '  Detected a custom API key in your environment', '  ANTHROPIC_API_KEY: sk-ant-...0000', '  Do you want to use this API key?', '    Yes', '  ❯ No (recommended)', '  Enter to confirm · Esc to cancel'].join('\n');
+    const ak = readMenu('claude-code', apiKey)!;
+    expect(ak).toMatchObject({ kind: 'question', promptClass: 'api_key', elevated: true, header: 'Detected a custom API key in your environment', title: 'Do you want to use this API key?', cursor: 2 });
+    expect(classifyRequestRisk(cardBody('m:ak', ak, 'w'))).toBe('high');
+
+    // 8. Login menus (Claude & Codex): promptClass: 'login', ASCII-art/dot-divider stripped, choiceless card, optionOf rejects.
+    const claudeLogin = ['Welcome', '..........................................................', '     █████▓▓░', '.......█ █   █ █..........................................', '', ' Claude Code can be used with your Claude subscription.', '', ' Select login method:', '', ' ❯ 1. Claude account with subscription · Individual, Team, or Enterprise', '   2. Anthropic Console account · API usage billing'].join('\n');
+    const clm = readMenu('claude-code', claudeLogin)!;
+    expect(clm).toMatchObject({ kind: 'question', promptClass: 'login', title: 'Select login method:' });
+    expect(clm.header).not.toContain('██');
+    expect(clm.header).not.toContain('....');
+    const clCard = cardBody('m:cl', clm, 'herdr w1:p1');
+    expect(clCard).toMatchObject({ kind: 'question', allowedDecisions: [], allowAlways: false, defaultDeny: false });
+    expect(clCard.title).toContain('needs you at the terminal in herdr w1:p1');
+    expect(() => optionOf(clm, { kind: 'deny' })).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));
+
+    const codexLogin = ['  Welcome to Codex', '  Choose how you want to use Codex.', '', '> 1. Sign in with ChatGPT', '  2. Sign in with Device Code', '  3. Sign in another way', '  Press enter to continue'].join('\n');
+    const cxl = readMenu('codex', codexLogin)!;
+    expect(cxl).toMatchObject({ kind: 'question', promptClass: 'login', title: 'Choose how you want to use Codex.' });
+    expect(cardBody('m:cxl', cxl, 'herdr w1:p2', 'codex').allowedDecisions).toEqual([]);
+
+    // 9. First-run theme picker: checkmark offset, fenced preview block, Syntax theme footer -> cosmetic.
+    const theme = ['Welcome', '..........................................................', '     █████▓▓░', " Let's get started.", ' Choose the text style that looks best with your terminal', ' To change this later, run /theme', '', '     Auto (match terminal)', ' ❯ ✔ Dark mode', '     Light mode', '', ` ${fence}`, '  1  function greet() {}', ` ${fence}`, '  Syntax theme: Monokai Extended (ctrl+t to disable)'].join('\n');
+    expect(readClaudeScreen(theme)).toEqual({ kind: 'dialog' });
+    const tm = readMenu('claude-code', theme)!;
+    expect(tm).toMatchObject({ kind: 'question', promptClass: 'cosmetic', title: 'Choose the text style that looks best with your terminal', cursor: 2 });
+    expect(tm.options.map((o) => o.label)).toEqual(['Auto (match terminal)', 'Dark mode', 'Light mode']);
+    expect(tm.preview).toContain('function greet()');
+
+    // 10. Security notes continue prompt -> allowDeny: false, cosmetic, allowedDecisions: ['answer'], rejects idle/login/cursor screens.
+    const secNotes = ['Welcome', '..........................................................', '     █████▓▓░', '', ' Security notes:', '', ' 1. Claude can make mistakes.', ' 2. Only use it with code you trust.', '', ' Press Enter to continue…'].join('\n');
+    expect(readClaudeScreen(secNotes)).toEqual({ kind: 'dialog' });
+    const sn = readMenu('claude-code', secNotes)!;
+    expect(sn).toMatchObject({ kind: 'question', promptClass: 'cosmetic', allowDeny: false, title: 'Press Enter to continue…' });
+    expect([sn.header, sn.preview].join('\n')).toContain('Security notes:');
+    expect(sn.header).not.toContain('██');
+    expect(cardBody('m:sn', sn, 'w').allowedDecisions).toEqual(['answer']);
+    expect(() => optionOf(sn, { kind: 'deny' })).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));
+    expect(readMenu('claude-code', `${secNotes}\n${rule}\n❯ \n${rule}\n  ? for shortcuts`)).toBeUndefined();
+    expect(readMenu('claude-code', '  Sign in with OAuth\n\n  Press Enter to continue…')).toBeUndefined();
+
+    // 11. extractUnrecognizedPrompt strips ASCII-art and dot-divider lines.
+    const artPrompt = ['..........................................................', '     █████▓▓░', '  Custom prompt dialog', '  [ ] Option A', '  space to toggle'].join('\n');
+    const extractedArt = extractUnrecognizedPrompt('claude-code', artPrompt)!;
+    expect(extractedArt).toContain('Custom prompt dialog');
+    expect(extractedArt).not.toContain('██');
+    expect(extractedArt).not.toContain('....');
+
+    // 12. URL / network permission -> risk: { network: true }, defaultDeny: true -> high risk.
+    const urlMenu = [rule, ' WebFetch', fence, ' WebFetch(https://example.com)', fence, ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel'].join('\n');
+    const um = readMenu('claude-code', urlMenu)!;
+    expect(um).toMatchObject({ kind: 'permission', target: 'url', network: true });
+    const uCard = cardBody('m:u', um, 'w');
+    expect(uCard).toMatchObject({ kind: 'tool_approval', risk: { network: true }, defaultDeny: true });
+    expect(classifyRequestRisk(uCard)).toBe('high');
+
+    // 13. Adversarial review regressions:
+    // (a) OV-4: user-typed prefix + dim ghost completion must NOT read as empty box, while 1-char reverse-video cursor over dim suggestion DOES.
+    const reverseSuggestion = [rule, '❯ \x1b[7mT\x1b[27m\x1b[2mry "refactor tests"\x1b[0m', rule, '  ? for shortcuts'].join('\n');
+    expect(readClaudeScreen(reverseSuggestion)).toEqual({ kind: 'idle', box: '', suggestion: 'Try "refactor tests"' });
+    const userTypedPrefix = [rule, '❯ Try "hello\x1b[2m world"\x1b[0m', rule, '  ? for shortcuts'].join('\n');
+    expect(readClaudeScreen(userTypedPrefix)).toEqual({ kind: 'idle', box: 'Try "hello world"' });
+
+    // (b) First-run theme cursor moved off the `✔` row preserves column alignment and identical fp.
+    const themeMoved = ['Welcome', " Let's get started.", ' Choose the text style that looks best with your terminal', ' To change this later, run /theme', '', ' ❯   Auto (match terminal)', '   ✔ Dark mode', '     Light mode', '', ` ${fence}`, '  1  function greet() {}', ` ${fence}`, '  Syntax theme: Monokai Extended (ctrl+t to disable)'].join('\n');
+    const tmMoved = readMenu('claude-code', themeMoved)!;
+    expect(tmMoved).toMatchObject({ kind: 'question', promptClass: 'cosmetic', cursor: 1 });
+    expect(tmMoved.options.map((o) => o.label)).toEqual(['Auto (match terminal)', 'Dark mode', 'Light mode']);
+    expect(tmMoved.fp).toBe(tm.fp);
+
+    // (c) Rejected Codex /model picker must NEVER fall through into readUnnumberedMenu.
+    const codexModelPicker = ['  Select Model', '', '› 1. model-alpha', '  2. model-beta', '  Press enter to select · esc to cancel'].join('\n');
+    expect(readMenu('codex', codexModelPicker)).toBeUndefined();
+
+    // (d) File diff preview mentioning login/bypass/API-key wording must NOT hijack permission promptClass.
+    const diffWithCues = [rule, ' Edit file', ' src/screen.ts', fence, '  1 + const s = "Select login method / Bypass Permissions mode / Detected a custom API key";', fence, ' Do you want to make this edit to screen.ts?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel'].join('\n');
+    const dcm = readMenu('claude-code', diffWithCues, { cwd: '/workspace/app' })!;
+    expect(dcm).toMatchObject({ kind: 'permission', target: 'file' });
+    expect(dcm.promptClass).toBeUndefined();
+    expect(dcm.elevated).toBeUndefined();
+
+    // (e) Mode-broadening option with "during this session" stays held: 'mode', never unheld allow_session.
+    const modeBroaden = [rule, ' Edit file', ' src/a.ts', ' Do you want to make this edit to a.ts?', ' ❯ 1. Yes', '   2. Yes, allow accept edits during this session', '   3. No', ' Esc to cancel'].join('\n');
+    const mbm = readMenu('claude-code', modeBroaden)!;
+    expect(mbm.options[1]?.held).toBe('mode');
+
+    // (f) readContinuePrompt end-anchor, novel non-cosmetic prompt, and agy working guard.
+    expect(readMenu('claude-code', '  Setup note\n\n  Press Enter to continue the setup in your browser.')).toBeUndefined();
+    const novelCont = readMenu('claude-code', '  Workspace notice:\n\n  Press Enter to continue…')!;
+    expect(novelCont).toMatchObject({ kind: 'question', allowDeny: false });
+    expect(novelCont.promptClass).toBeUndefined();
+    expect(readMenu('agy', '  Running task\n  Press Enter to continue\n  esc to cancel')).toBeUndefined();
+
+    // (g) Spaces in outside-workspace bare path & agy File access outside cwd both set elevated: true.
+    const spaceOutside = [rule, ' Create file', ' ../other/my file.txt +1 -0', fence, '  1 hi', fence, ' Do you want to create my file.txt?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel'].join('\n');
+    expect(readMenu('claude-code', spaceOutside, { cwd: '/workspace/app' })?.elevated).toBe(true);
+    const agyFileOut = [' File access', rule, ' Read: /other/notes.md', ' Allow access to this file?', ' > 1. Yes, allow access', '   2. No, deny access', ' ↑/↓ Navigate · enter Confirm'].join('\n');
+    expect(readMenu('agy', agyFileOut, { cwd: '/workspace/app' })?.elevated).toBe(true);
   });
 });
