@@ -211,6 +211,67 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Extract the single-line daemon fatal message from an IPC fatal error string
+ * (e.g. `activate failed: daemon fatal (activate): <msg>` -> `<msg>`), or from
+ * a raw `DaemonFatalMsg.message`. Returns `undefined` when the error is not a
+ * daemon fatal (such as a timeout or plain exit code).
+ */
+export function extractDaemonFatalLine(detail: string | undefined, opts?: { rawFatal?: boolean }): string | undefined {
+  if (!detail) return undefined;
+  let body: string | undefined;
+  if (opts?.rawFatal) {
+    body = detail;
+  } else {
+    const m = /(?:daemon )?fatal \([^)]+\):\s*([\s\S]+)/.exec(detail);
+    if (!m?.[1]) return undefined;
+    body = m[1];
+  }
+  const line = body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  return line || undefined;
+}
+
+function normalizeFatalLine(line: string): string {
+  return line.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Build the degraded reason when stepping back or rescuing to `targetSlot` fails.
+ * When both the failing slot and the previous/fallback slot died with the SAME
+ * daemon fatal line, say so explicitly (pointing to host state, data, or environment
+ * rather than the release) and include the daemon's fatal line.
+ */
+export function formatBothSlotsFailedReason(params: {
+  verb: 'step-back' | 'rescue';
+  failingSlot: SlotId;
+  failingVersion: string;
+  failingReason: string;
+  failingFatalMessage?: string;
+  targetSlot: SlotId;
+  targetVersion: string;
+  targetError: string;
+  targetFatalMessage?: string;
+  attempts?: number;
+}): string {
+  const newFatal =
+    extractDaemonFatalLine(params.failingFatalMessage, { rawFatal: true }) ??
+    extractDaemonFatalLine(params.failingReason);
+  const prevFatal =
+    extractDaemonFatalLine(params.targetFatalMessage, { rawFatal: true }) ??
+    extractDaemonFatalLine(params.targetError);
+  if (newFatal && prevFatal && normalizeFatalLine(newFatal) === normalizeFatalLine(prevFatal)) {
+    return `previous slot ${params.targetSlot} (${params.targetVersion}) failed with the same fatal as slot ${params.failingSlot} (${params.failingVersion}) — likely host state, data, or environment rather than the release: ${prevFatal}`;
+  }
+  if (params.verb === 'rescue') {
+    return `rescue to slot ${params.targetSlot} (${params.targetVersion}) failed: ${params.targetError}`;
+  }
+  const tries = params.attempts !== undefined ? ` after ${params.attempts} attempts` : '';
+  return `step-back to slot ${params.targetSlot} (${params.targetVersion}) failed${tries}: ${params.targetError}`;
+}
+
 function nextId(prefix: string): string {
   return `${prefix}_${randomBytes(6).toString('hex')}`;
 }
@@ -547,7 +608,7 @@ class ManagedChild {
   }): Promise<T> {
     if (this.exited) {
       const reason = this.fatal
-        ? `${this.fatal.stage}: ${this.fatal.message}`
+        ? `daemon fatal (${this.fatal.stage}): ${this.fatal.message}`
         : `child exited (code=${this.exitInfo?.code ?? 'null'}, signal=${this.exitInfo?.signal ?? 'null'})`;
       return Promise.reject(new Error(reason));
     }
@@ -1611,10 +1672,12 @@ export class KeeperSupervisor {
       this.consecutiveQuickCrashes = 0;
     }
 
+    let lastFatal: string | undefined = child.fatal?.message;
     while (!this.stopping && this.mutatingOp === null && this.state === 'steady' && this.activeSlot && this.activeMeta) {
       if (this.consecutiveQuickCrashes >= this.config.rescueQuickCrashCount) {
         await this.tryTriggerRescue(
           `active slot ${this.activeSlot} (${this.activeMeta.version}) crashed ${this.consecutiveQuickCrashes} times within ${this.config.rescueQuickCrashWindowMs}ms`,
+          lastFatal,
         );
         return;
       }
@@ -1636,8 +1699,10 @@ export class KeeperSupervisor {
         }
         this.installSteadyChild(targetSlot, targetMeta, nextChild, serving, health);
         return;
-      } catch {
-        // Failed restart itself counts as a quick crash.
+      } catch (err) {
+        // Failed restart itself counts as a quick crash; preserve daemon fatal line if present.
+        const fatalLine = extractDaemonFatalLine((err as Error).message);
+        if (fatalLine) lastFatal = fatalLine;
         this.consecutiveQuickCrashes++;
       }
     }
@@ -1724,7 +1789,7 @@ export class KeeperSupervisor {
     return { slot: targetSlot, meta: targetMeta };
   }
 
-  private async tryTriggerRescue(reason: string): Promise<void> {
+  private async tryTriggerRescue(reason: string, lastFatalMessage?: string): Promise<void> {
     if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
       return;
     }
@@ -1743,6 +1808,7 @@ export class KeeperSupervisor {
 
     const fromSlot = this.activeSlot;
     const fromVersion = this.activeMeta.version;
+    const failingFatalMessage = lastFatalMessage ?? this.activeChild?.fatal?.message;
     this.spentRescues.add(`${fromVersion}>${candidate.meta.version}`);
     this.consecutiveQuickCrashes = 0;
     this.clearBootingState();
@@ -1821,6 +1887,16 @@ export class KeeperSupervisor {
       }
     }
 
+    const degradedMsg = formatBothSlotsFailedReason({
+      verb: 'rescue',
+      failingSlot: fromSlot,
+      failingVersion: fromVersion,
+      failingReason: reason,
+      failingFatalMessage,
+      targetSlot: candidate.slot,
+      targetVersion: candidate.meta.version,
+      targetError: lastErr,
+    });
     delete this.keeperState.pending;
     this.keeperState.lastHandover = {
       at: Date.now(),
@@ -1828,9 +1904,9 @@ export class KeeperSupervisor {
       to: candidate.meta.version,
       outcome: 'degraded',
       handoverMs: Date.now() - startedAt,
-      reason: `rescue failed: ${lastErr}`,
+      reason: degradedMsg,
     };
-    this.enterDegraded(`rescue to slot ${candidate.slot} (${candidate.meta.version}) failed: ${lastErr}`);
+    this.enterDegraded(degradedMsg);
   }
 
   // ---- Probation loop & automatic step-back -------------------------------
@@ -2289,7 +2365,17 @@ export class KeeperSupervisor {
       }
     }
 
-    const degradedMsg = `step-back to slot ${params.targetSlot} (${targetMeta.version}) failed after ${maxAttempts} attempts: ${lastErr}`;
+    const degradedMsg = formatBothSlotsFailedReason({
+      verb: 'step-back',
+      failingSlot: params.failingSlot,
+      failingVersion: params.failingVersion,
+      failingReason: params.reason,
+      failingFatalMessage: params.failingChild?.fatal?.message,
+      targetSlot: params.targetSlot,
+      targetVersion: targetMeta.version,
+      targetError: lastErr,
+      attempts: maxAttempts,
+    });
     this.keeperState.lastHandover = {
       at: Date.now(),
       from: params.failingVersion,
@@ -2705,7 +2791,7 @@ export class KeeperSupervisor {
           return {
             ok: false,
             code: outcome === 'degraded' ? 'degraded' : 'activate_failed',
-            error: reason,
+            error: outcome === 'degraded' && this.degradedReason ? this.degradedReason : reason,
             exitCode: 1,
             status: this.getStatus(),
           };
@@ -2798,7 +2884,10 @@ export class KeeperSupervisor {
       return {
         ok: false,
         code: outcome,
-        error: `probation ended with outcome "${outcome}"`,
+        error:
+          outcome === 'degraded' && this.degradedReason
+            ? this.degradedReason
+            : `probation ended with outcome "${outcome}"`,
         exitCode: 1,
         status: this.getStatus(),
       };
@@ -2965,7 +3054,16 @@ export class KeeperSupervisor {
           const outcome = await prob.donePromise;
           return outcome === 'confirmed'
             ? { ok: true, exitCode: 0, status: this.getStatus() }
-            : { ok: false, code: outcome, error: `rollback probation ended with "${outcome}"`, exitCode: 1, status: this.getStatus() };
+            : {
+                ok: false,
+                code: outcome,
+                error:
+                  outcome === 'degraded' && this.degradedReason
+                    ? this.degradedReason
+                    : `rollback probation ended with "${outcome}"`,
+                exitCode: 1,
+                status: this.getStatus(),
+              };
         }
         return { ok: true, exitCode: 0, status: this.getStatus() };
       } catch (err) {
@@ -2990,7 +3088,7 @@ export class KeeperSupervisor {
         return {
           ok: false,
           code: outcome === 'degraded' ? 'degraded' : 'rollback_failed',
-          error: (err as Error).message,
+          error: outcome === 'degraded' && this.degradedReason ? this.degradedReason : (err as Error).message,
           exitCode: 1,
           status: this.getStatus(),
         };
