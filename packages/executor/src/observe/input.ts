@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import type { ContentBlock, HarnessEvent, InputRecord, MediaBlock } from '@agents-io/protocol';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
@@ -253,10 +254,29 @@ function renderNonMediaBlock(c: Exclude<ContentBlock, { type: 'image' | 'file' |
   }
 }
 
+const SAFE_ATTACHMENT_MIME_RE = /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/;
+
+function safeAttachmentMime(mime: string | undefined): string {
+  const base = (mime ?? '').split(';')[0]!.trim().toLowerCase();
+  return SAFE_ATTACHMENT_MIME_RE.test(base) ? base : 'application/octet-stream';
+}
+
+function safeAttachmentLabel(name: string | undefined, stagedPath: string): string {
+  const raw = name?.trim() || basename(stagedPath);
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^[._-]+/, '')
+    .replace(/_+$/, '')
+    .slice(0, 80);
+  return cleaned;
+}
+
 function formatAttachmentLine(type: MediaBlock['type'], staged: { path: string; mime: string; name?: string }): string {
-  if (type === 'image') return `[Attached image (${staged.mime}): ${staged.path}]`;
-  const label = staged.name ? ` ${staged.name}` : '';
-  return `[Attached ${type}${label} (${staged.mime}): ${staged.path}]`;
+  const mime = safeAttachmentMime(staged.mime);
+  if (type === 'image') return `[Attached image (${mime}): ${staged.path}]`;
+  const cleanLabel = safeAttachmentLabel(staged.name, staged.path);
+  const label = cleanLabel ? ` ${cleanLabel}` : '';
+  return `[Attached ${type}${label} (${mime}): ${staged.path}]`;
 }
 
 function finalizeRenderedText(

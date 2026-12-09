@@ -120,6 +120,13 @@ function assertSafeAttachmentName(name: string): void {
   }
 }
 
+const SAFE_MIME_RE = /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/;
+
+function sanitizeAttachmentMime(mime: string | undefined): string {
+  const base = (mime ?? '').split(';')[0]!.trim().toLowerCase();
+  return SAFE_MIME_RE.test(base) ? base : 'application/octet-stream';
+}
+
 function sanitizeAttachmentName(name: string | undefined, mime: string, fallbackStem: string): string {
   if (name !== undefined) assertSafeAttachmentName(name);
   const rawExt = name ? extname(name) : '';
@@ -241,7 +248,7 @@ export class ExecutorBlobClient implements BlobAccess {
     if (!cached) {
       throw Object.assign(new Error(`blob not found: ${block.ref}`), { code: 'not_found' });
     }
-    const effectiveMime = block.mime || cached.mime;
+    const effectiveMime = sanitizeAttachmentMime(block.mime || cached.mime);
     const effectiveName = block.name ?? cached.name;
     const safeName = sanitizeAttachmentName(effectiveName, effectiveMime, block.type);
     const seq = this.nextSeq(resolvedAttachDir);
@@ -255,7 +262,7 @@ export class ExecutorBlobClient implements BlobAccess {
     return {
       path: dest,
       mime: effectiveMime,
-      ...(effectiveName !== undefined ? { name: effectiveName } : {}),
+      ...(effectiveName !== undefined ? { name: safeName } : {}),
     };
   }
 
