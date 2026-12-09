@@ -233,7 +233,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);

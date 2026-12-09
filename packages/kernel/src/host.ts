@@ -1146,6 +1146,7 @@ export const FEATURES = [
   'reach.tell',
   'reach.listen',
   'reach.listen.line',
+  'reach.rules',
   'session.diff',
   'session.files',
   'dispatches',

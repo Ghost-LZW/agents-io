@@ -23,6 +23,10 @@ import {
   ListenTimerListRequest,
   ListenTimerPauseRequest,
   ListenTimerResumeRequest,
+  RulesAddArgs,
+  RulesListArgs as RulesListArgsSchema,
+  RulesRemoveArgs,
+  RulesTestArgs,
   ScheduleDraft,
   SessionAskRequest,
   SessionTellRequest,
@@ -1726,6 +1730,7 @@ export class Gateway {
         }
         return this.isObservedSession(target);
       },
+      canTellOwner: (sessionKey) => this.checkSessionCanTellOwner(sessionKey),
       canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
       resolveTimerStanding: (target, origin) => this.resolveTimerStanding(target, origin),
       checkTimerDeliveryProfile: (target, timer) => this.checkTimerDeliveryProfile(target, timer),
@@ -1882,6 +1887,7 @@ export class Gateway {
         return undefined;
       },
       resolveSessionUpstream: (key, opts) => this.resolveSessionUpstream(key, opts),
+      isSessionClosedOrArchived: (key) => this.isSessionEnded(key) || this.index.archivedAt(key) !== undefined,
     });
     this.ioRuleEngine = new IoRuleEngine({
       store: this.ioRules,
@@ -2110,6 +2116,7 @@ export class Gateway {
       }
       if (b.t === 'notice' && b.code === 'session_ended') {
         this.listen.markTargetDead(e.sessionKey);
+        this.revokeSessionRules(e.sessionKey, 'session:ended');
         this.liveTurns.delete(e.sessionKey);
         this.recentSessionTurnErrors.delete(e.sessionKey);
         // Resolve upstream BEFORE markSessionEnded settles orphaned dispatches to 'completed'.
@@ -8733,6 +8740,9 @@ ${a.summary}` }],
     this.unarchiveAfter.delete(key);
     return this.hub.batch(() => {
       const e = this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived, by: principal ?? 'local' } });
+      if (archived) {
+        this.revokeSessionRules(key, 'session:archived');
+      }
       const out = answer();
       opts.within?.(out, e.seq);
       return { ...out, seq: e.seq };
@@ -9408,7 +9418,10 @@ ${a.summary}` }],
     if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
     try {
       const v = await provider.paneClose(placed.machine, key, place.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
-      if (!o.skipTokenRevoke) this.sessionTokens.revokeSession(key);
+      if (!o.skipTokenRevoke) {
+        this.sessionTokens.revokeSession(key);
+        this.revokeSessionRules(key, 'session:closed');
+      }
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
@@ -9983,9 +9996,12 @@ ${a.summary}` }],
     };
     const isSessionEnded = (key: string) =>
       this.index.get(key)?.endedAt !== undefined || (key.startsWith('run:') && !this.lanes.has(key));
-    const dispatches = this.dispatches
-      .list({ of: sessionKey, limit: 20 }, isWaitAlive, isSessionEnded)
-      .filter((d) => d.kind !== 'request');
+    const dispatches = this.dispatches.list(
+      { of: sessionKey, limit: 20 },
+      isWaitAlive,
+      isSessionEnded,
+      (d) => d.kind !== 'request',
+    );
     const chosen = dispatches.find((d) => d.state === 'active' || d.state === 'orphaned') ?? dispatches[0];
     if (chosen) {
       if (chosen.orphaned || chosen.state === 'orphaned') {
@@ -10665,6 +10681,169 @@ ${a.summary}` }],
       }
     }
     return undefined;
+  }
+
+  /** Revoke all active session-authored IO rules owned by `sessionKey` (IR-6). */
+  private revokeSessionRules(sessionKey: string, revokedBy: string): void {
+    const revokedIds = this.ioRules.revokeSessionRulesForSession(sessionKey, revokedBy);
+    for (const ruleId of revokedIds) {
+      void this.ioRuleEngine.onRuleRemoved(ruleId);
+    }
+  }
+
+  /**
+   * Scan durable `hub.log` for any admitted untrusted input (non-owner human / guest / stranger,
+   * external `peer`, external `watch`, or carried external cause). Survives `closeLane`, restarts,
+   * `agent.profile` overrides, and subsequent owner turns (IR-6, IR-7).
+   */
+  private sessionUntrustedLogReason(sessionKey: string, owners: ReadonlySet<string>): string | undefined {
+    const log = this.hub.log;
+    const head = log.head(sessionKey);
+    const floor = log.floor(sessionKey);
+    for (let to = head; to > floor; to -= HOLDER_SCAN) {
+      const from = Math.max(floor, to - HOLDER_SCAN);
+      const events = log.read(sessionKey, from, to - from).filter((e) => e.seq <= to);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const b = events[i]!.body;
+        if (b.t !== 'input.admitted' || !b.input) continue;
+        const inp = b.input;
+        const origin = inp.origin;
+        if (origin.kind === 'peer') {
+          return `session ${sessionKey} admitted input from an external peer`;
+        }
+        if (origin.kind === 'human') {
+          const id = origin.principal?.id;
+          const isOwnerOrigin =
+            origin.principal?.labels.includes(OWNER_LABEL) === true || (id !== undefined && owners.has(id));
+          if (!isOwnerOrigin) {
+            return `session ${sessionKey} admitted input from a guest or stranger`;
+          }
+        }
+        if (origin.principal === null && (origin.kind !== 'system' || origin.adapter === 'watch')) {
+          return `session ${sessionKey} admitted external input`;
+        }
+        if (inp.cause?.carried?.external === true) {
+          return `session ${sessionKey} carries external/stranger input`;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Check whether agent session `sessionKey` currently holds owner standing (neither a `run:*` task
+   * run, isolated/shared, archived, non-owner-created/held, external/stranger, guest, peer-tainted,
+   * nor running/last-run as restricted). Shared gate for session-scoped rules (`IR-6`) and letters
+   * to the owner (`IR-7`).
+   */
+  private checkSessionOwnerStanding(sessionKey: string): { ok: true } | { ok: false; code: string; message: string } {
+    if (this.o.config.policy.agentOwner) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} is in an agent-owner tenant (TN-7); only the human owner holds rule standing` };
+    }
+    if (sessionKey.startsWith('run:')) {
+      return { ok: false, code: 'forbidden', message: `task run session ${sessionKey} cannot manage session rules or send owner letters` };
+    }
+    if (this.moduleSessionIsolated.get(sessionKey) === true || this.isSharedListenSession(sessionKey)) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} is isolated or shared` };
+    }
+    if (this.index.archivedAt(sessionKey) !== undefined) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} is archived` };
+    }
+    const owners = new Set(this.ownerPrincipals());
+    const observed = this.isObservedSession(sessionKey);
+
+    if (!observed) {
+      const creator = this.placeRecord(sessionKey)?.creator;
+      if (creator !== undefined && !owners.has(creator)) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} was not started by the owner` };
+      }
+      const holder = this.sessionHolder(sessionKey, [...owners]);
+      if (holder !== undefined && !owners.has(holder)) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} is held by a non-owner (${holder})` };
+      }
+    }
+
+    const lane = this.lanes.get(sessionKey);
+    const turn = lane?.currentTurn();
+    if (turn) {
+      if (turn.run.profile === 'restricted') {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} is running a restricted turn` };
+      }
+      if (turn.provenance?.external === true) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} is running a turn with external/stranger input` };
+      }
+      if (turn.owner !== undefined && !owners.has(turn.owner)) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn owner (${turn.owner}) is not the deployment owner` };
+      }
+      for (const inp of turn.inputs) {
+        if (inp.origin.kind === 'peer') {
+          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn was triggered by an external peer` };
+        }
+        if (inp.origin.kind === 'human' && !inp.origin.principal?.labels.includes(OWNER_LABEL)) {
+          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn was triggered by a guest or stranger` };
+        }
+        if (inp.origin.principal === null && (inp.origin.kind !== 'system' || inp.origin.adapter === 'watch')) {
+          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn carries external input` };
+        }
+        if (inp.cause?.carried?.external === true) {
+          return { ok: false, code: 'forbidden', message: `session ${sessionKey} turn carries external/stranger input` };
+        }
+      }
+    } else {
+      const lastProf = lane?.lastProfile() ?? this.sessionLastLoggedProfile(sessionKey);
+      if (lastProf === 'restricted') {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} last ran a restricted turn` };
+      }
+    }
+
+    const provs: TurnProvenance[] = [...(lane?.recentProvenance() ?? [])];
+    for (const p of this.closedProvenance.values()) {
+      if (p.sessionKey === sessionKey) provs.push(p);
+    }
+    for (const p of provs) {
+      if (p.external === true) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} carries external/stranger provenance` };
+      }
+      if (p.triggeredBy.some((id: string | null) => id !== null && !owners.has(id))) {
+        return { ok: false, code: 'forbidden', message: `session ${sessionKey} was triggered by a non-owner principal` };
+      }
+    }
+
+    const untrustedReason = this.sessionUntrustedLogReason(sessionKey, owners);
+    if (untrustedReason !== undefined) {
+      return { ok: false, code: 'forbidden', message: untrustedReason };
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Check whether agent session `sessionKey` may send a letter to the owner (`aio tell owner`, IR-7):
+   * requires owner standing AND that the session's upstream is the owner (or the owner's own
+   * hand-opened observed terminal). Refuses guests, strangers, restricted turns, subagents /
+   * agent-dispatched sessions, orphaned sessions, and `run:*` task runs.
+   */
+  private checkSessionCanTellOwner(sessionKey: string): { ok: true } | { ok: false; code: string; message: string } {
+    const standing = this.checkSessionOwnerStanding(sessionKey);
+    if (!standing.ok) return standing;
+
+    const upstream = this.resolveSessionUpstream(sessionKey, { ignoreCallerWaiting: true });
+    if (upstream.kind === 'owner') return { ok: true };
+    if (upstream.kind === 'agent') {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `session ${sessionKey} upstream is agent ${upstream.sessionKey}, not the owner; use aio tell ${upstream.sessionKey}`,
+      };
+    }
+    if (this.isObservedSession(sessionKey) && upstream.reason === 'no_upstream') {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      code: 'forbidden',
+      message: `session ${sessionKey} upstream is not the owner (${upstream.reason ?? 'no_upstream'})`,
+    };
   }
 
   /** Feature `io.rules`: list IO rules (owner/host only). */
@@ -11548,7 +11727,7 @@ ${a.summary}` }],
   private hasOwnerReach(): boolean {
     const active = this.ioRules.getPlanningRules({ includeAll: false });
     for (const rule of active) {
-      if (rule.source === 'default') continue;
+      if (rule.source === 'default' || rule.source === 'session') continue;
       if (!rule.on.some((ev) => ev === 'request' || ev === 'approval' || ev === 'question')) continue;
       for (const step of rule.steps) {
         if (step.target.kind === 'inbox' && (step.standing ?? 'answer') === 'answer') return true;
@@ -11627,6 +11806,10 @@ ${a.summary}` }],
     'agents.list',
     'session.read',
     'items.list',
+    'rules.list',
+    'rules.add',
+    'rules.remove',
+    'rules.test',
   ]);
 
   /**
@@ -11885,6 +12068,37 @@ ${a.summary}` }],
         const quota = this.listen.manager.takeReadQuota(S);
         if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
         return nonRetryable(this.ioItems.listOfSession(S, raw));
+      }
+      case 'rules.list': {
+        if (!check(RulesListArgsSchema, raw)) return badSchema(RulesListArgsSchema, raw);
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return {
+          ok: true,
+          value: { rules: this.ioRules.listForSession(S, raw.includeAll === true ? { includeAll: true } : undefined) },
+        };
+      }
+      case 'rules.add': {
+        if (!check(RulesAddArgs, raw)) return badSchema(RulesAddArgs, raw);
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return nonRetryable(this.ioRules.addForSession(S, raw.rule));
+      }
+      case 'rules.remove': {
+        if (!check(RulesRemoveArgs, raw)) return badSchema(RulesRemoveArgs, raw);
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        const res = this.ioRules.removeForSession(S, raw.ruleId);
+        if (res.ok && (res.value as RulesRemoveResult).removed === true) {
+          await this.ioRuleEngine.onRuleRemoved(raw.ruleId);
+        }
+        return nonRetryable(res);
+      }
+      case 'rules.test': {
+        if (!check(RulesTestArgs, raw)) return badSchema(RulesTestArgs, raw);
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return nonRetryable(this.ioRules.testForSession(S, raw.sample));
       }
       case 'wait.add': {
         const payload = { ...raw, waiter: raw.waiter ?? { session: S } };

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -13,8 +14,10 @@ import {
   encodeFrame,
   formatAgentsListLines,
   formatItemLines,
+  formatRuleDuration,
   formatWhoamiLine,
   itemsFrameLine,
+  parseRuleDuration,
   proveByChild,
   reachSocketPathFor,
   type AgentsListAnswer,
@@ -22,7 +25,15 @@ import {
   type AppointedReplyResult,
   type CallerWhoamiAnswer,
   type Decision,
+  type IoEventKind,
   type IoItemKind,
+  type IoRule,
+  type IoRuleCondition,
+  type IoRuleDraft,
+  type IoRuleStanding,
+  type IoRuleStep,
+  type IoRuleTarget,
+  type IoRuleTestSample,
   type ItemsListAnswer,
   type ListenConsent,
   type ListenKind,
@@ -30,6 +41,12 @@ import {
   type ListenNextResult,
   type ListenTimer,
   type Listener,
+  type RequestKind,
+  type RequestRiskLevel,
+  type RulesAddResult,
+  type RulesListResult,
+  type RulesRemoveResult,
+  type RulesTestResult,
   type ScheduleView,
   type SessionAskResult,
   type SessionReadAnswer,
@@ -41,6 +58,9 @@ import {
 import { defaultStateDir } from './paths.js';
 
 const WAIT_EVENT_SET = new Set<string>(['needs_you', 'turn', 'finished']);
+const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const VALID_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
+const VALID_RISK_LEVELS = new Set<RequestRiskLevel>(['low', 'medium', 'high']);
 
 export const REACH_CLI_COMMANDS = new Set([
   'whoami',
@@ -57,6 +77,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'answer',
   'session',
   'items',
+  'rules',
 ]);
 
 /** Exit codes every reach command shares (the daemon's `aio` uses the same). */
@@ -77,6 +98,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   request    reply to a delegated review with its single-use token
   session    session read: another session's brief, a page or one turn (only one aio agents lets you tell)
   items      your own session's item record (what it was sent, sent, and who read it)
+  rules      list, add, remove and test IO rules scoped to your own session
 common: --socket <path> (default $AIO_SOCKET), --json
 ${REACH_EXIT_CODES}`;
 
@@ -132,6 +154,11 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   answer a request a rule routed to you, within its grant; --pass-on hands it back; --note: at most 1000 characters`,
   request: `usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
   reply to a delegated review with its single-use token (the review's prompt gives the token and its deadline)`,
+  rules: `usage: aio rules list [--all] [--json]
+       aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--json]
+       aio rules remove <ruleId> [--json]
+       aio rules test [--event <kind>] [--req-kind <kind>] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
+  manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
@@ -638,9 +665,138 @@ export const REACH_CLI_OPTIONS = {
   addressee: { type: 'string' },
   nobody: { type: 'boolean' },
   cursor: { type: 'string' },
+  // `rules` options
+  file: { type: 'string' },
+  label: { type: 'string' },
+  priority: { type: 'string' },
+  disabled: { type: 'boolean' },
+  on: { type: 'string', multiple: true },
+  agent: { type: 'string', multiple: true },
+  binding: { type: 'string', multiple: true },
+  kinds: { type: 'string', multiple: true },
+  'min-risk': { type: 'string' },
+  'max-risk': { type: 'string' },
+  'min-duration-ms': { type: 'string' },
+  step: { type: 'string', multiple: true },
+  inbox: { type: 'boolean' },
+  channel: { type: 'string' },
+  account: { type: 'string' },
+  conversation: { type: 'string' },
+  thread: { type: 'string' },
+  delegate: { type: 'string' },
+  standing: { type: 'string' },
+  after: { type: 'string' },
+  'default-after': { type: 'string' },
+  'expire-after': { type: 'string' },
+  'expires-at': { type: 'string' },
+  event: { type: 'string' },
+  origin: { type: 'string', multiple: true },
+  watched: { type: 'boolean' },
+  unwatched: { type: 'boolean' },
+  'caller-waiting': { type: 'boolean' },
+  'no-caller-waiting': { type: 'boolean' },
+  'req-kind': { type: 'string' },
+  risk: { type: 'string' },
+  'duration-ms': { type: 'string' },
+  secret: { type: 'boolean' },
+  observed: { type: 'boolean' },
+  defaults: { type: 'boolean' },
+  'no-defaults': { type: 'boolean' },
+  'non-owner': { type: 'boolean' },
+  principal: { type: 'string', multiple: true },
+  chain: { type: 'string', multiple: true },
   json: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
+
+function formatRuleTargetBrief(target: IoRuleTarget): string {
+  switch (target.kind) {
+    case 'inbox':
+      return 'inbox';
+    case 'upstream':
+      return 'upstream';
+    case 'default_answer':
+      return 'default_answer';
+    case 'expire':
+      return 'expire';
+    case 'agent':
+      return `agent:${target.sessionKey}`;
+    case 'channel': {
+      const parts = [target.channel];
+      if (target.account) parts.push(target.account);
+      if (target.conversationId) parts.push(target.conversationId);
+      if (target.threadId) parts.push(`#${target.threadId}`);
+      return `channel:${parts.join(':')}`;
+    }
+  }
+}
+
+function formatRuleStepBrief(step: IoRuleStep): string {
+  const afterMs = parseRuleDuration(step.after ?? 0) ?? 0;
+  const when = formatRuleDuration(afterMs);
+  const tgt = formatRuleTargetBrief(step.target);
+  const st = step.standing ? `(${step.standing})` : '';
+  const to = step.timeout !== undefined ? `[to:${formatRuleDuration(parseRuleDuration(step.timeout) ?? 0)}]` : '';
+  return `${when}->${tgt}${st}${to}`;
+}
+
+function formatRuleLines(r: RulesListResult): string[] {
+  if (r.rules.length === 0) return ['(no rules)'];
+  return r.rules.map((rule: IoRule) => {
+    const state = rule.revokedAt !== undefined ? 'revoked' : rule.enabled ? 'active' : 'disabled';
+    const whenParts: string[] = [];
+    if (rule.when?.sessions?.length) whenParts.push(`sessions=${rule.when.sessions.join(',')}`);
+    if (rule.when?.agents?.length) whenParts.push(`agents=${rule.when.agents.join(',')}`);
+    if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
+    if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
+    if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
+    if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
+    if (rule.when?.minRisk) whenParts.push(`minRisk=${rule.when.minRisk}`);
+    if (rule.when?.maxRisk) whenParts.push(`maxRisk=${rule.when.maxRisk}`);
+    if (rule.when?.minDurationMs !== undefined) whenParts.push(`minDurationMs=${rule.when.minDurationMs}`);
+    const whenStr = whenParts.length > 0 ? whenParts.join(' ') : '*';
+    const stepsStr = rule.steps.map(formatRuleStepBrief).join(', ');
+    const originStr = rule.source === 'session' ? `\tby:${rule.createdBy}` : '';
+    const labelStr = rule.label ? `\t${JSON.stringify(rule.label)}` : '';
+    return `${rule.id}\t${rule.source}\t${state}\tp:${rule.priority}\ton:${rule.on.join(',')}\twhen:${whenStr}\tsteps:${stepsStr}${originStr}${labelStr}`;
+  });
+}
+
+function formatRulesTestLines(r: RulesTestResult): string[] {
+  const lines: string[] = [];
+  if (r.matched.length === 0) {
+    lines.push('matched: (none)');
+  } else {
+    lines.push(`matched (${r.matched.length}):`);
+    for (const m of r.matched) {
+      lines.push(`  - ${m.ruleId} (${m.source}, priority=${m.priority}, specificity=${m.specificity})`);
+    }
+  }
+  lines.push(
+    `plan: ownerEligible=${r.plan.ownerEligible} inbox=${r.plan.inbox} allowsHeadlessUpgrade=${r.plan.allowsHeadlessUpgrade}`,
+  );
+  if (r.plan.steps.length === 0) {
+    lines.push('steps: (none)');
+  } else {
+    lines.push(`steps (${r.plan.steps.length}):`);
+    for (const s of r.plan.steps) {
+      const when = formatRuleDuration(s.afterMs);
+      const tgt = formatRuleTargetBrief(s.target);
+      const st = s.standing ? ` (${s.standing})` : '';
+      lines.push(`  - ${when} ${tgt}${st} [${s.ruleId}#${s.stepIndex}]`);
+    }
+  }
+  if (r.plan.skipped.length > 0) {
+    lines.push(`skipped (${r.plan.skipped.length}):`);
+    for (const sk of r.plan.skipped) {
+      lines.push(`  - ${sk.ruleId}#${sk.stepIndex} ${formatRuleTargetBrief(sk.target)}: ${sk.code} (${sk.reason})`);
+    }
+  }
+  for (const note of r.notes ?? []) {
+    lines.push(`note: ${note}`);
+  }
+  return lines;
+}
 
 export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   let parsed;
@@ -1288,6 +1444,318 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (jsonOut) print(r);
         else process.stdout.write(`${r.action ?? (passOn ? 'pass_on' : 'answer')}\t${r.sessionKey ?? sessionKey}\t${r.requestId ?? requestId}\n`);
         return 0;
+      }
+
+      case 'rules': {
+        const [sub = 'list', ...rrest] = rest;
+        const usage =
+          'usage:\n' +
+          '  aio rules [list] [--all] [--json]\n' +
+          '  aio rules add (--file <json|-> | --on <events> (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>]) [--after <dur>] [--standing observe|answer] [--for <dur>]) [--json]\n' +
+          '  aio rules remove <id> [--json]\n' +
+          '  aio rules test --event <kind> [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--json]';
+        const requireNonEmpty = (raw: string, flag: string): string => {
+          const trimmed = raw.trim();
+          if (!trimmed) throw new ReachCliError('usage', `aio rules: ${flag} must be non-empty`, 2);
+          return trimmed;
+        };
+        const splitMulti = (raw: string[] | undefined, flag: string): string[] => {
+          if (!Array.isArray(raw) || raw.length === 0) return [];
+          const out: string[] = [];
+          for (const entry of raw) {
+            const parts = entry.split(',').map((s) => s.trim());
+            if (parts.some((p) => !p)) throw new ReachCliError('usage', `aio rules: ${flag} entries must be non-empty`, 2);
+            for (const p of parts) {
+              if (!out.includes(p)) out.push(p);
+            }
+          }
+          return out;
+        };
+        const parseStrictDuration = (raw: string, flag: string): number => {
+          const trimmed = raw.trim();
+          const asNum = /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+          const ms = trimmed ? parseRuleDuration(asNum) : undefined;
+          if (ms === undefined) {
+            throw new ReachCliError('usage', `aio rules: invalid duration for ${flag}: ${JSON.stringify(raw)}`, 2);
+          }
+          return ms;
+        };
+        const parseStrictInt = (raw: string, flag: string, min?: number): number => {
+          const trimmed = raw.trim();
+          if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+            throw new ReachCliError('usage', `aio rules: ${flag} must be an integer`, 2);
+          }
+          const n = Number(trimmed);
+          if (!Number.isSafeInteger(n) || (min !== undefined && n < min)) {
+            throw new ReachCliError('usage', `aio rules: ${flag} out of range`, 2);
+          }
+          return n;
+        };
+
+        switch (sub) {
+          case 'list':
+          case 'ls': {
+            if (rrest.length > 0) throw new ReachCliError('usage', 'usage: aio rules [list] [--all] [--json]', 2);
+            const r = await client.call<RulesListResult>('rules.list', values.all === true ? { includeAll: true } : {});
+            if (jsonOut) print(r);
+            else for (const line of formatRuleLines(r)) process.stdout.write(`${line}\n`);
+            return 0;
+          }
+          case 'add': {
+            if (rrest.length > 0) throw new ReachCliError('usage', usage, 2);
+            let draft: IoRuleDraft;
+            if (typeof values.file === 'string') {
+              const filePath = requireNonEmpty(values.file, '--file');
+              let rawText: string;
+              try {
+                rawText = filePath === '-' ? readFileSync(0, 'utf8') : readFileSync(filePath, 'utf8');
+              } catch (e) {
+                throw new ReachCliError('usage', `aio rules add --file: ${(e as Error).message}`, 2);
+              }
+              let parsedJson: unknown;
+              try {
+                parsedJson = JSON.parse(rawText);
+              } catch (e) {
+                throw new ReachCliError('usage', `aio rules add --file: invalid JSON: ${(e as Error).message}`, 2);
+              }
+              if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+                throw new ReachCliError('usage', 'aio rules add --file: JSON root must be a rule draft object', 2);
+              }
+              draft = parsedJson as IoRuleDraft;
+            } else {
+              const onRaw = splitMulti(values.on, '--on');
+              if (onRaw.length === 0) throw new ReachCliError('usage', 'aio rules add: specify --file <json> or --on <events>', 2);
+              const on: IoEventKind[] = [];
+              for (const ev of onRaw) {
+                if (!VALID_IO_EVENTS.has(ev as IoEventKind)) {
+                  throw new ReachCliError('usage', `aio rules add: invalid event ${JSON.stringify(ev)} in --on`, 2);
+                }
+                if (!on.includes(ev as IoEventKind)) on.push(ev as IoEventKind);
+              }
+              const when: IoRuleCondition = {};
+              if (typeof values.session === 'string') {
+                const sessions = splitMulti([values.session], '--session');
+                if (sessions.length > 0) when.sessions = sessions;
+              }
+              const agents = splitMulti(values.agent, '--agent');
+              if (agents.length > 0) when.agents = agents;
+              const bindings = (values.binding ?? []).map((b) => requireNonEmpty(b, '--binding'));
+              if (bindings.length > 0) when.bindings = bindings;
+              const originsRaw = splitMulti(values.origin, '--origin');
+              if (originsRaw.length > 0) {
+                const origins: Array<'hosted' | 'observed'> = [];
+                for (const o of originsRaw) {
+                  if (o !== 'hosted' && o !== 'observed') {
+                    throw new ReachCliError('usage', `aio rules add: invalid --origin ${JSON.stringify(o)}`, 2);
+                  }
+                  if (!origins.includes(o)) origins.push(o);
+                }
+                when.origin = origins;
+              }
+              if (values.watched === true && values.unwatched === true) {
+                throw new ReachCliError('usage', 'aio rules add: specify either --watched or --unwatched, not both', 2);
+              }
+              if (values.watched === true) when.watched = true;
+              else if (values.unwatched === true) when.watched = false;
+              const kindsRaw = splitMulti(values.kinds, '--kinds');
+              if (kindsRaw.length > 0) {
+                const kinds: RequestKind[] = [];
+                for (const k of kindsRaw) {
+                  if (!VALID_REQUEST_KINDS.has(k as RequestKind)) {
+                    throw new ReachCliError('usage', `aio rules add: invalid kind ${JSON.stringify(k)} in --kinds`, 2);
+                  }
+                  if (!kinds.includes(k as RequestKind)) kinds.push(k as RequestKind);
+                }
+                when.kinds = kinds;
+              }
+              if (typeof values['min-risk'] === 'string') {
+                const r = values['min-risk'].trim();
+                if (!VALID_RISK_LEVELS.has(r as RequestRiskLevel)) {
+                  throw new ReachCliError('usage', 'aio rules add: --min-risk must be low, medium, or high', 2);
+                }
+                when.minRisk = r as RequestRiskLevel;
+              }
+              if (typeof values['max-risk'] === 'string') {
+                const r = values['max-risk'].trim();
+                if (!VALID_RISK_LEVELS.has(r as RequestRiskLevel)) {
+                  throw new ReachCliError('usage', 'aio rules add: --max-risk must be low, medium, or high', 2);
+                }
+                when.maxRisk = r as RequestRiskLevel;
+              }
+              if (typeof values['min-duration-ms'] === 'string') {
+                when.minDurationMs = parseStrictInt(values['min-duration-ms'], '--min-duration-ms', 0);
+              }
+
+              const standingRaw = typeof values.standing === 'string' ? values.standing.trim() : undefined;
+              if (standingRaw !== undefined && standingRaw !== 'observe' && standingRaw !== 'answer') {
+                throw new ReachCliError('usage', 'aio rules add: --standing must be observe or answer', 2);
+              }
+              const standing = standingRaw as IoRuleStanding | undefined;
+              const afterMs = typeof values.after === 'string' ? parseStrictDuration(values.after, '--after') : undefined;
+
+              const steps: IoRuleStep[] = [];
+              for (const rawStep of values.step ?? []) {
+                let parsedStep: unknown;
+                try {
+                  parsedStep = JSON.parse(rawStep);
+                } catch (e) {
+                  throw new ReachCliError('usage', `aio rules add: invalid --step JSON: ${(e as Error).message}`, 2);
+                }
+                if (!parsedStep || typeof parsedStep !== 'object' || Array.isArray(parsedStep)) {
+                  throw new ReachCliError('usage', 'aio rules add: --step must be a JSON object', 2);
+                }
+                steps.push(parsedStep as IoRuleStep);
+              }
+              if (values.inbox === true) {
+                steps.push({
+                  ...(afterMs !== undefined ? { after: afterMs } : {}),
+                  target: { kind: 'inbox' },
+                  ...(standing !== undefined ? { standing } : {}),
+                });
+              }
+              if (typeof values.channel === 'string') {
+                const channel = requireNonEmpty(values.channel, '--channel');
+                const account = typeof values.account === 'string' ? requireNonEmpty(values.account, '--account') : undefined;
+                const conversationId =
+                  typeof values.conversation === 'string' ? requireNonEmpty(values.conversation, '--conversation') : undefined;
+                const threadId = typeof values.thread === 'string' ? requireNonEmpty(values.thread, '--thread') : undefined;
+                steps.push({
+                  ...(afterMs !== undefined ? { after: afterMs } : {}),
+                  target: {
+                    kind: 'channel',
+                    channel,
+                    ...(account !== undefined ? { account } : {}),
+                    ...(conversationId !== undefined ? { conversationId } : {}),
+                    ...(threadId !== undefined ? { threadId } : {}),
+                  },
+                  ...(standing !== undefined ? { standing } : {}),
+                });
+              }
+              if (typeof values.delegate === 'string') {
+                const delegate = requireNonEmpty(values.delegate, '--delegate');
+                const timeoutMs = typeof values.timeout === 'string' ? parseStrictDuration(values.timeout, '--timeout') : undefined;
+                steps.push({
+                  ...(afterMs !== undefined ? { after: afterMs } : {}),
+                  target: { kind: 'agent', sessionKey: delegate },
+                  standing: standing ?? 'answer',
+                  ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+                });
+              }
+              if (typeof values['default-after'] === 'string') {
+                steps.push({
+                  after: parseStrictDuration(values['default-after'], '--default-after'),
+                  target: { kind: 'default_answer' },
+                });
+              }
+              if (typeof values['expire-after'] === 'string') {
+                steps.push({
+                  after: parseStrictDuration(values['expire-after'], '--expire-after'),
+                  target: { kind: 'expire' },
+                });
+              }
+              if (steps.length === 0) {
+                throw new ReachCliError('usage', 'aio rules add: specify at least one step (--step, --inbox, or --channel)', 2);
+              }
+
+              const id = typeof values.id === 'string' ? requireNonEmpty(values.id, '--id') : undefined;
+              const label = typeof values.label === 'string' ? requireNonEmpty(values.label, '--label') : undefined;
+              const priority = typeof values.priority === 'string' ? parseStrictInt(values.priority, '--priority') : undefined;
+              const ttlMs = typeof values.for === 'string' ? parseStrictDuration(values.for, '--for') : undefined;
+              const expiresAt = typeof values['expires-at'] === 'string' ? Number(values['expires-at']) : undefined;
+              if (expiresAt !== undefined && !Number.isFinite(expiresAt)) {
+                throw new ReachCliError('usage', 'aio rules add: --expires-at must be an epoch ms number', 2);
+              }
+              draft = {
+                ...(id !== undefined ? { id } : {}),
+                ...(label !== undefined ? { label } : {}),
+                ...(values.disabled === true ? { enabled: false } : {}),
+                ...(priority !== undefined ? { priority } : {}),
+                on,
+                ...(Object.keys(when).length > 0 ? { when } : {}),
+                steps,
+                ...(ttlMs !== undefined ? { ttlMs } : {}),
+                ...(expiresAt !== undefined ? { expiresAt } : {}),
+              };
+            }
+            const res = await client.call<RulesAddResult>('rules.add', { rule: draft });
+            if (jsonOut) print(res);
+            else process.stdout.write(`${res.rule.id}\t${res.rule.source}\ton:${res.rule.on.join(',')}\tsteps:${res.rule.steps.map(formatRuleStepBrief).join(', ')}\n`);
+            return 0;
+          }
+          case 'remove':
+          case 'rm': {
+            if (rrest.length !== 1 || !rrest[0]?.trim()) throw new ReachCliError('usage', 'usage: aio rules remove <id> [--json]', 2);
+            const ruleId = rrest[0]!;
+            const r = await client.call<RulesRemoveResult>('rules.remove', { ruleId });
+            if (jsonOut) print(r);
+            else process.stdout.write(r.removed ? `removed ${ruleId}\n` : `no active rule ${ruleId}\n`);
+            return r.removed ? 0 : 1;
+          }
+          case 'test': {
+            if (rrest.length > 0) throw new ReachCliError('usage', usage, 2);
+            const evRaw = typeof values.event === 'string' ? values.event.trim() : '';
+            if (!evRaw || !VALID_IO_EVENTS.has(evRaw as IoEventKind)) {
+              throw new ReachCliError('usage', 'aio rules test: --event <kind> is required', 2);
+            }
+            let requestKind: RequestKind | undefined;
+            if (typeof values['req-kind'] === 'string') {
+              const rk = values['req-kind'].trim();
+              if (!VALID_REQUEST_KINDS.has(rk as RequestKind)) {
+                throw new ReachCliError('usage', `aio rules test: invalid --req-kind ${JSON.stringify(rk)}`, 2);
+              }
+              requestKind = rk as RequestKind;
+            }
+            let riskLevel: RequestRiskLevel | undefined;
+            if (typeof values.risk === 'string') {
+              const rl = values.risk.trim();
+              if (!VALID_RISK_LEVELS.has(rl as RequestRiskLevel)) {
+                throw new ReachCliError('usage', 'aio rules test: --risk must be low, medium, or high', 2);
+              }
+              riskLevel = rl as RequestRiskLevel;
+            }
+            const durationMs =
+              typeof values['duration-ms'] === 'string'
+                ? parseStrictInt(values['duration-ms'], '--duration-ms', 0)
+                : undefined;
+            const originRaw = values.origin?.[0]?.trim();
+            let origin: 'hosted' | 'observed' | undefined;
+            if (originRaw !== undefined) {
+              if (originRaw !== 'hosted' && originRaw !== 'observed') {
+                throw new ReachCliError('usage', 'aio rules test: --origin must be hosted or observed', 2);
+              }
+              origin = originRaw;
+            }
+            const principals = splitMulti(values.principal, '--principal');
+            const chain = splitMulti(values.chain, '--chain');
+            const sample: IoRuleTestSample = {
+              event: evRaw as IoEventKind,
+              ...(typeof values.session === 'string' && values.session.trim() ? { sessionKey: values.session.trim() } : {}),
+              ...(values.agent?.[0]?.trim() ? { agent: values.agent[0]!.trim() } : {}),
+              ...(values.binding?.[0]?.trim() ? { bindingId: values.binding[0]!.trim() } : {}),
+              ...(origin !== undefined ? { origin } : {}),
+              ...(values.watched === true ? { watched: true } : {}),
+              ...(values.unwatched === true ? { watched: false } : {}),
+              ...(values['caller-waiting'] === true ? { callerWaiting: true } : {}),
+              ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
+              ...(requestKind !== undefined ? { requestKind } : {}),
+              ...(riskLevel !== undefined ? { riskLevel } : {}),
+              ...(values.secret === true ? { hasSecretQuestion: true } : {}),
+              ...(values.observed === true ? { isObservedScreenCard: true } : {}),
+              ...(values.defaults === true ? { hasDeclaredDefaults: true } : {}),
+              ...(values['no-defaults'] === true ? { hasDeclaredDefaults: false } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(chain.length > 0 ? { delegationChain: chain } : {}),
+              ...(values['non-owner'] === true ? { isOwner: false } : {}),
+              ...(principals.length > 0 ? { principals } : {}),
+            };
+            const r = await client.call<RulesTestResult>('rules.test', { sample });
+            if (jsonOut) print(r);
+            else for (const line of formatRulesTestLines(r)) process.stdout.write(`${line}\n`);
+            return 0;
+          }
+          default:
+            throw new ReachCliError('usage', `unknown rules subcommand ${JSON.stringify(sub)} (list, add, remove, test)`, 2);
+        }
       }
 
       default:

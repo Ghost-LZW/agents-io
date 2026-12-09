@@ -1094,6 +1094,63 @@ export class ListenManager {
 
   // ---- Items, queueing, rate/loop guards ----------------------------------
 
+  /**
+   * Enforce the same hop, pair loop-guard, and per-sender rate limits used by `enqueue()`
+   * for an agent letter targeting `"owner"` (`aio tell owner`, IR-7).
+   */
+  consumeOwnerTellLimit(input: {
+    from: string;
+    hop?: number;
+  }): { ok: true } | { ok: false; code: 'bad_request' | 'loop_guard' | 'rate_limited'; message: string; retryAt?: number } {
+    this.sweepExpired();
+    const from = input.from.trim();
+    if (!from) return { ok: false, code: 'bad_request', message: 'from is required' };
+    const hop = input.hop ?? 0;
+    if (hop > this.limits.maxHops) {
+      return {
+        ok: false,
+        code: 'loop_guard',
+        message: `hop count ${hop} exceeds max ${this.limits.maxHops} (stopped to prevent an agent loop)`,
+      };
+    }
+
+    const pairKey = JSON.stringify(['pair', from, 'owner']);
+    const minKey = JSON.stringify(['min', from]);
+    const hrKey = JSON.stringify(['hr', from]);
+
+    const exhausted = (
+      [
+        {
+          code: 'loop_guard',
+          message: `pair ${from} -> owner reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
+          key: pairKey,
+          max: this.limits.pairCount,
+          windowMs: this.limits.pairWindowMs,
+        },
+        { code: 'rate_limited', message: `${from} exceeded ${this.limits.perMinute} messages per minute`, key: minKey, max: this.limits.perMinute, windowMs: 60_000 },
+        { code: 'rate_limited', message: `${from} exceeded ${this.limits.perHour} messages per hour`, key: hrKey, max: this.limits.perHour, windowMs: 3_600_000 },
+      ] as const
+    ).filter((cap) => !this.peekRate(cap.key, cap.max, cap.windowMs));
+    if (exhausted.length > 0) {
+      const ref = this.rateRefusal(exhausted);
+      if (!ref.ok) {
+        return {
+          ok: false,
+          code: ref.code as 'loop_guard' | 'rate_limited',
+          message: ref.message,
+          ...(ref.retryAt !== undefined ? { retryAt: ref.retryAt } : {}),
+        };
+      }
+    }
+
+    this.tx(() => {
+      this.bumpRate(pairKey, this.limits.pairWindowMs);
+      this.bumpRate(minKey, 60_000);
+      this.bumpRate(hrKey, 3_600_000);
+    });
+    return { ok: true };
+  }
+
   enqueue(input: EnqueueItemInput): EnqueueItemResult {
     this.sweepExpired();
     const target = input.target.trim();

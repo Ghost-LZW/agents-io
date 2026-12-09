@@ -51,6 +51,12 @@ export const DEFAULT_NOTICE_BURST_WINDOW_MS = 5 * 60_000;
 export const MIN_NOTICE_BURST_WINDOW_MS = 1_000;
 export const MAX_NOTICE_BURST_WINDOW_MS = 24 * 60 * 60_000;
 export const MAX_NOTICE_BURST_COUNT = 100;
+/** Maximum active session-authored IO rules per session (`IR-6`). */
+export const MAX_SESSION_RULES_PER_SESSION = 5;
+/** Maximum steps allowed in a single session-authored IO rule (`IR-6`). */
+export const MAX_SESSION_RULE_STEPS = 4;
+/** Minimum delay before a session-authored rule may push a request to a channel (`IR-6`). */
+export const MIN_SESSION_CHANNEL_AFTER_MS = 10_000;
 
 const VALID_SESSION_ORIGINS = new Set<string>(['hosted', 'observed']);
 
@@ -78,11 +84,52 @@ export const CRITICAL_RECOVERY_NOTICE_CODES: ReadonlySet<string> = new Set([
 ]);
 
 const SOURCE_TIER: Readonly<Record<IoRuleSource, number>> = {
-  runtime: 3,
-  config: 2,
-  legacy: 1,
+  runtime: 4,
+  config: 3,
+  legacy: 2,
+  session: 1,
   default: 0,
 };
+
+/**
+ * Deterministic namespace prefix for rules authored by `sessionKey` (`session:<8-hex-hash>:`).
+ * Isolates session rule IDs from owner/other-session IDs so an agent cannot collide with or
+ * probe foreign rule IDs (`IR-6`).
+ */
+export function sessionRuleIdPrefix(sessionKey: string): string {
+  const hash = createHash('sha256').update(sessionKey, 'utf8').digest('hex').slice(0, 8);
+  return `session:${hash}:`;
+}
+
+/**
+ * Collect the exact set of channel destination keys (`channelDestinationKey`) named by active
+ * owner-authored rules (`config`, `runtime`, and active lowered `legacy` `feed.routes`).
+ * Session-authored rules may only target channel destinations already in this set (`IR-6`).
+ */
+export function collectOwnerChannelDestinations(
+  rules: readonly LegacyLoweredIoRule[],
+  now?: number,
+): Set<string> {
+  const allowed = new Set<string>();
+  for (const rule of rules) {
+    if (!rule.enabled || rule.revokedAt !== undefined) continue;
+    if (now !== undefined && rule.expiresAt !== undefined && rule.expiresAt <= now) continue;
+    const isOwnerRule =
+      rule.source === 'config' ||
+      rule.source === 'runtime' ||
+      (rule.source === 'legacy' && rule.legacyRouteId !== undefined);
+    if (!isOwnerRule) continue;
+    if (rule.legacyFeedChannelTarget) {
+      allowed.add(channelDestinationKey(rule.legacyFeedChannelTarget));
+    }
+    for (const step of rule.steps) {
+      if (step.target.kind === 'channel') {
+        allowed.add(channelDestinationKey(step.target));
+      }
+    }
+  }
+  return allowed;
+}
 
 /** Optional internal metadata attached to legacy-lowered `IoRule` objects (`IoRule` allows additional properties). */
 export interface LegacyLoweredIoRule extends IoRule {
@@ -628,6 +675,201 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
   };
 }
 
+export interface ValidateSessionRuleDraftOptions {
+  /** Exact session key of the calling agent; `when.sessions` is forced to `[callerSession]`. */
+  callerSession: string;
+  /** Channel destinations (`channelDestinationKey`) named by active owner rules in this tenant. */
+  allowedChannelDestinations: ReadonlySet<string>;
+  /** Existing active stored rule IDs owned by `callerSession` (with `session:<hash>:` prefix). */
+  existingSessionRuleIds?: ReadonlySet<string>;
+  /** Fallback suffix (matching `USER_RULE_ID_PATTERN`) when `draft.id` is omitted. */
+  generatedSuffix: string;
+  /** Current epoch ms (for `ttlMs` / `expiresAt`). */
+  now?: number;
+  /** Core reserved channel IDs to reject. */
+  coreChannelIds?: readonly string[];
+}
+
+export type SessionRuleValidationResult =
+  | { ok: true; value: ValidatedRuleDraft }
+  | { ok: false; code: 'bad_request' | 'conflict' | 'forbidden'; message: string };
+
+/**
+ * Validate and normalize a session-authored IO rule (`IR-6`):
+ * - Scope forced strictly to `[callerSession]`; any other session, wildcard/prefix, `agents`, or
+ *   `bindings` is refused (`forbidden`).
+ * - Targets restricted to `inbox` and `channel` destinations already named by an active owner rule
+ *   (exact `(channel, account, conversationId, threadId)` match). Refuses `agent`, `upstream`,
+ *   `default_answer`, `expire`, and custom `burst` (`forbidden`).
+ * - Bounded steps (`<= MAX_SESSION_RULE_STEPS`) and minimum `10s` `after` on request channel steps.
+ * - Namespaces stored rule ID under `session:<sha256(callerSession).slice(0,8)>:<id>`.
+ */
+export function validateSessionRuleDraft(
+  draft: IoRuleDraft,
+  opts: ValidateSessionRuleDraftOptions,
+): SessionRuleValidationResult {
+  if (!draft || typeof draft !== 'object') {
+    return { ok: false, code: 'bad_request', message: 'rule draft must be an object' };
+  }
+  const caller = opts.callerSession.trim();
+  if (!caller) {
+    return { ok: false, code: 'forbidden', message: 'session rules require a mapped caller session' };
+  }
+
+  // 1. Scope guard: refuse any foreign session, wildcard/prefix, agent, or binding filter.
+  if (draft.when !== undefined) {
+    if (!draft.when || typeof draft.when !== 'object') {
+      return { ok: false, code: 'bad_request', message: 'rule.when must be an object' };
+    }
+    if (draft.when.agents !== undefined) {
+      return { ok: false, code: 'forbidden', message: 'session rules cannot scope by when.agents; scope is fixed to your own session' };
+    }
+    if (draft.when.bindings !== undefined) {
+      return { ok: false, code: 'forbidden', message: 'session rules cannot scope by when.bindings; scope is fixed to your own session' };
+    }
+    if (draft.when.sessions !== undefined) {
+      if (!Array.isArray(draft.when.sessions) || draft.when.sessions.length === 0) {
+        return { ok: false, code: 'bad_request', message: 'rule.when.sessions must be a non-empty array' };
+      }
+      if (draft.when.sessions.length !== 1) {
+        return { ok: false, code: 'forbidden', message: `session rules may only scope to your own session (${caller})` };
+      }
+      const rawSess = typeof draft.when.sessions[0] === 'string' ? draft.when.sessions[0].trim() : '';
+      if (rawSess.includes('*') || rawSess !== caller) {
+        return { ok: false, code: 'forbidden', message: `session rules may only scope to your own session (${caller}); prefixes and other sessions are forbidden` };
+      }
+    }
+  }
+
+  // 2. Step count, target, standing, burst, and minimum channel delay guards.
+  if (!Array.isArray(draft.steps) || draft.steps.length === 0) {
+    return { ok: false, code: 'bad_request', message: 'rule.steps must be a non-empty array' };
+  }
+  if (draft.steps.length > MAX_SESSION_RULE_STEPS) {
+    return { ok: false, code: 'bad_request', message: `session rules allow at most ${MAX_SESSION_RULE_STEPS} steps` };
+  }
+
+  const hasRequestEvent = Array.isArray(draft.on) && draft.on.some((e) => REQUEST_EVENTS.has(e));
+  const sanitizedSteps: IoRuleStep[] = [];
+
+  for (let i = 0; i < draft.steps.length; i++) {
+    const step = draft.steps[i];
+    if (!step || typeof step !== 'object' || !step.target || typeof step.target !== 'object') {
+      return { ok: false, code: 'bad_request', message: `steps[${i}].target must be an object` };
+    }
+    const kind = step.target.kind;
+    if (kind === 'agent') {
+      return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules cannot target another agent` };
+    }
+    if (kind === 'default_answer') {
+      return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules cannot use default_answer` };
+    }
+    if (kind === 'expire') {
+      return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules cannot use expire (would suppress owner rule steps)` };
+    }
+    if (kind === 'upstream') {
+      return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules may only target inbox or an owner-named channel destination` };
+    }
+    if (kind !== 'inbox' && kind !== 'channel') {
+      return { ok: false, code: 'bad_request', message: `steps[${i}].target.kind is invalid` };
+    }
+    if (step.burst !== undefined) {
+      return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules cannot customize burst folding; owner/host burst folding applies` };
+    }
+    if (kind === 'channel') {
+      const ch = typeof step.target.channel === 'string' ? step.target.channel.trim() : '';
+      const account = step.target.account !== undefined ? step.target.account.trim() : undefined;
+      const conversationId = step.target.conversationId !== undefined ? step.target.conversationId.trim() : undefined;
+      const threadId = step.target.threadId !== undefined ? step.target.threadId.trim() : undefined;
+      if (!ch) {
+        return { ok: false, code: 'bad_request', message: `steps[${i}].target.channel must be a non-empty string` };
+      }
+      if (
+        (step.target.account !== undefined && !account) ||
+        (step.target.conversationId !== undefined && !conversationId) ||
+        (step.target.threadId !== undefined && !threadId)
+      ) {
+        return { ok: false, code: 'bad_request', message: `steps[${i}].target optional channel fields must be non-empty` };
+      }
+      const normalizedTarget: Extract<IoRuleTarget, { kind: 'channel' }> = {
+        kind: 'channel',
+        channel: ch,
+        ...(account !== undefined ? { account } : {}),
+        ...(conversationId !== undefined ? { conversationId } : {}),
+        ...(threadId !== undefined ? { threadId } : {}),
+      };
+      const key = channelDestinationKey(normalizedTarget);
+      if (!opts.allowedChannelDestinations.has(key)) {
+        return {
+          ok: false,
+          code: 'forbidden',
+          message: `steps[${i}]: channel destination is not named by an active owner rule in this tenant`,
+        };
+      }
+      if (hasRequestEvent) {
+        const afterMs = parseRuleDuration(step.after ?? 0);
+        if (afterMs === undefined) {
+          return { ok: false, code: 'bad_request', message: `steps[${i}].after must be a valid non-negative duration` };
+        }
+        if (afterMs < MIN_SESSION_CHANNEL_AFTER_MS) {
+          return {
+            ok: false,
+            code: 'bad_request',
+            message: `steps[${i}].after for channel steps on request session rules must be at least ${formatRuleDuration(MIN_SESSION_CHANNEL_AFTER_MS)}`,
+          };
+        }
+      }
+      sanitizedSteps.push({ ...step, target: normalizedTarget });
+      continue;
+    }
+    sanitizedSteps.push(step);
+  }
+
+  // 3. Force exact caller session scope and normalized channel fields before standard rule validation.
+  const forcedDraft: IoRuleDraft = {
+    ...draft,
+    when: {
+      ...(draft.when ?? {}),
+      sessions: [caller],
+    },
+    steps: sanitizedSteps,
+  };
+
+  const base = validateRuleDraft(forcedDraft, {
+    requireId: false,
+    generatedId: opts.generatedSuffix,
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    ...(opts.coreChannelIds !== undefined ? { coreChannelIds: opts.coreChannelIds } : {}),
+  });
+  if (!base.ok) {
+    return {
+      ok: false,
+      code: base.code === 'high_risk_human_only' ? 'forbidden' : base.code,
+      message: base.message,
+    };
+  }
+
+  const namespacedId = `${sessionRuleIdPrefix(caller)}${base.value.id}`;
+  if (!STORED_RULE_ID_RE.test(namespacedId)) {
+    return { ok: false, code: 'bad_request', message: `invalid rule id ${JSON.stringify(base.value.id)}` };
+  }
+  if (opts.existingSessionRuleIds?.has(namespacedId)) {
+    return { ok: false, code: 'conflict', message: `rule ID ${JSON.stringify(namespacedId)} already exists` };
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...base.value,
+      id: namespacedId,
+      when: {
+        ...(base.value.when ?? {}),
+        sessions: [caller],
+      },
+    },
+  };
+}
+
 export interface BuildDefaultRulesOptions {
   /** `waits.turnNoticeAfterMs` (default `0`). When `> 0`, `default:notice-upstream` also matches `'finished'` with `minDurationMs`. */
   turnNoticeAfterMs?: number;
@@ -893,16 +1135,21 @@ export function ruleStaticSpecificity(rule: IoRule): number {
 }
 
 /**
- * Deterministically sort rules in precedence order (§1.3):
+ * Deterministically sort rules in precedence order (§1.3, IR-6):
+ * 0. Non-session rules (`runtime`/`config`/`legacy`/`default`) strictly before `session` rules
+ *    so session rules are strictly additive and can never shadow or weaken owner/default rules
  * 1. `priority` descending
  * 2. specificity descending
- * 3. source tier (`runtime: 3 > config: 2 > legacy: 1 > default: 0`)
+ * 3. source tier (`runtime: 4 > config: 3 > legacy: 2 > session: 1 > default: 0`)
  * 4. `createdAt` / declaration order ascending
  */
 export function sortRules<T extends IoRule>(rules: readonly T[], specificityFn: (rule: T) => number = ruleStaticSpecificity): T[] {
   return rules
     .map((rule, index) => ({ rule, index, specificity: specificityFn(rule) }))
     .sort((a, b) => {
+      const aSess = a.rule.source === 'session' ? 1 : 0;
+      const bSess = b.rule.source === 'session' ? 1 : 0;
+      if (aSess !== bSess) return aSess - bSess;
       if (a.rule.priority !== b.rule.priority) return b.rule.priority - a.rule.priority;
       if (a.specificity !== b.specificity) return b.specificity - a.specificity;
       const tierDiff = SOURCE_TIER[b.rule.source] - SOURCE_TIER[a.rule.source];
@@ -940,6 +1187,11 @@ export interface IoRuleRuntimeChecks {
   hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[];
   /** Explicit human-only confirmation guard (`CP-1`): excludes agent-answer steps when true. */
   requireHuman?: boolean;
+  /**
+   * Precomputed set of owner-allowed channel destinations (`channelDestinationKey`) for
+   * `source === 'session'` rules. When omitted, derived from active owner rules in `rules`.
+   */
+  allowedSessionChannelDestinations?: ReadonlySet<string>;
 }
 
 function matchSessionPatterns(patterns: readonly string[], sessionKey: string | undefined): number {
@@ -1193,8 +1445,12 @@ export function planIoEvent(
     matchedEntries.push({ rule, specificity: cond.specificity, index: i });
   }
 
-  // 5. Sort matched rules in §1.3 deterministic precedence order
+  // 5. Sort matched rules in §1.3 deterministic precedence order (with non-session rules strictly
+  //    before `source === 'session'` rules so session rules are strictly additive, IR-6).
   matchedEntries.sort((a, b) => {
+    const aSess = a.rule.source === 'session' ? 1 : 0;
+    const bSess = b.rule.source === 'session' ? 1 : 0;
+    if (aSess !== bSess) return aSess - bSess;
     if (a.rule.priority !== b.rule.priority) return b.rule.priority - a.rule.priority;
     if (a.specificity !== b.specificity) return b.specificity - a.specificity;
     const tierDiff = SOURCE_TIER[b.rule.source] - SOURCE_TIER[a.rule.source];
@@ -1202,6 +1458,11 @@ export function planIoEvent(
     if (a.rule.createdAt !== b.rule.createdAt) return a.rule.createdAt - b.rule.createdAt;
     return a.index - b.index;
   });
+
+  // Owner-allowed channel destinations for `source === 'session'` rules (re-verified dynamically
+  // at plan time so removing an owner rule immediately disables dependent session channel steps).
+  const allowedSessionChannels =
+    runtimeChecks.allowedSessionChannelDestinations ?? collectOwnerChannelDestinations(candidateRules, runtimeChecks.now);
 
   const skipped: IoRuleSkippedStep[] = [];
   const skippedByRule = new Map<string, NonNullable<IoRuleTestMatch['skippedSteps']>>();
@@ -1296,6 +1557,8 @@ export function planIoEvent(
 
   if (isRequest) {
     for (const { rule } of matchedEntries) {
+      // Session-authored rules are strictly additive and never declare `expire` or `default_answer` (IR-6).
+      if (rule.source === 'session') continue;
       if (effectiveLegacyRemindAfterMs === undefined && rule.legacyRemindAfterMs !== undefined) {
         effectiveLegacyRemindAfterMs = rule.legacyRemindAfterMs;
       }
@@ -1410,6 +1673,8 @@ export function planIoEvent(
 
   if (isRequest) {
     for (const { rule } of matchedEntries) {
+      // Session-authored rules can never grant agent `standing: 'answer'` (IR-6).
+      if (rule.source === 'session') continue;
       const allowedKinds = effectiveAgentKindsForRule(rule);
       const effectiveRuleMaxRisk: 'low' | 'medium' = rule.when?.maxRisk === 'medium' ? 'medium' : 'low';
 
@@ -1681,6 +1946,10 @@ export function planIoEvent(
       }
 
       if (step.target.kind === 'upstream') {
+        if (rule.source === 'session') {
+          recordSkip(rule.id, idx, step.target, 'observe', 'forbidden_session_target', 'session rules cannot use upstream target');
+          continue;
+        }
         if (isRequest) {
           recordSkip(rule.id, idx, step.target, 'observe', 'notice_only_target', 'upstream target applies only to notice events');
           continue;
@@ -1745,6 +2014,30 @@ export function planIoEvent(
 
       if (step.target.kind === 'channel') {
         const standing: IoRuleStanding = isRequest ? (step.standing ?? 'answer') : 'observe';
+        if (rule.source === 'session') {
+          if (!allowedSessionChannels.has(channelDestinationKey(step.target))) {
+            recordSkip(
+              rule.id,
+              idx,
+              step.target,
+              standing,
+              'channel_not_owner_allowed',
+              'session rule channel destination is no longer named by an active owner rule',
+            );
+            continue;
+          }
+          if (isRequest && afterMs < MIN_SESSION_CHANNEL_AFTER_MS) {
+            recordSkip(
+              rule.id,
+              idx,
+              step.target,
+              standing,
+              'below_min_session_after',
+              `session rule channel step (${afterMs}ms) is below minimum delay (${MIN_SESSION_CHANNEL_AFTER_MS}ms)`,
+            );
+            continue;
+          }
+        }
         if (!isRequest && afterMs > 0) {
           recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
           continue;
@@ -1775,12 +2068,14 @@ export function planIoEvent(
           );
           continue;
         }
-        const normalizedBurst = step.burst
-          ? {
-              maxPerWindow: step.burst.maxPerWindow ?? DEFAULT_NOTICE_BURST_MAX,
-              windowMs: parseRuleDuration(step.burst.window ?? DEFAULT_NOTICE_BURST_WINDOW_MS) ?? DEFAULT_NOTICE_BURST_WINDOW_MS,
-            }
-          : undefined;
+        // Session rules cannot customize burst folding; always inherit host/default burst folding (IR-6).
+        const normalizedBurst =
+          rule.source !== 'session' && step.burst
+            ? {
+                maxPerWindow: step.burst.maxPerWindow ?? DEFAULT_NOTICE_BURST_MAX,
+                windowMs: parseRuleDuration(step.burst.window ?? DEFAULT_NOTICE_BURST_WINDOW_MS) ?? DEFAULT_NOTICE_BURST_WINDOW_MS,
+              }
+            : undefined;
         const dedupKey = `${channelDestinationKey(step.target)}\x00${afterMs}`;
         if (!channelByDestAndTime.has(dedupKey)) {
           channelByDestAndTime.set(dedupKey, {
@@ -1807,6 +2102,10 @@ export function planIoEvent(
       }
 
       if (step.target.kind === 'agent' && step.standing === 'observe') {
+        if (rule.source === 'session') {
+          recordSkip(rule.id, idx, step.target, 'observe', 'forbidden_session_target', 'session rules cannot target another agent');
+          continue;
+        }
         if (!isRequest && afterMs > 0) {
           recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
           continue;
@@ -1859,17 +2158,18 @@ export function planIoEvent(
   const channelSteps = [...channelByDestAndTime.values()].sort((a, b) => a.afterMs - b.afterMs);
   const agentObserveSteps = [...agentObserveBySession.values()].sort((a, b) => a.afterMs - b.afterMs);
 
-  // 9. Headless black-hole guard (§1.3: built-in `default` rules NEVER trigger headless upgrades)
+  // 9. Headless black-hole guard (§1.3, IR-6: built-in `default` and `session` rules NEVER trigger headless upgrades)
   let allowsHeadlessUpgrade = false;
   if (isRequest && ownerEligible) {
     const hasReachableChannelAnswer = channelSteps.some(
       (s) =>
         s.ruleSource !== 'default' &&
+        s.ruleSource !== 'session' &&
         s.standing === 'answer' &&
         s.target.kind === 'channel' &&
         (runtimeChecks.isChannelReachable ? runtimeChecks.isChannelReachable(s.target) : true),
     );
-    const hasEligibleAgentAnswer = agentAnswerSteps.some((s) => s.ruleSource !== 'default');
+    const hasEligibleAgentAnswer = agentAnswerSteps.some((s) => s.ruleSource !== 'default' && s.ruleSource !== 'session');
     allowsHeadlessUpgrade = hasReachableChannelAnswer || hasEligibleAgentAnswer || hasExplicitOperatorInboxAnswer;
   }
 

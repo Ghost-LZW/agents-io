@@ -72,15 +72,19 @@ import type { LogFn, Outcome } from './gateway.js';
 import {
   DEFAULT_AGENT_TIMEOUT_MS,
   MAX_AGENT_TIMEOUT_MS,
+  MAX_SESSION_RULES_PER_SESSION,
   MIN_AGENT_TIMEOUT_MS,
   buildDefaultRules,
   channelDestinationKey,
+  collectOwnerChannelDestinations,
   effectiveAgentKindsForRule,
   lowerLegacyRules,
   normalizeLegacySegment,
   planIoEvent,
+  sessionRuleIdPrefix,
   sortRules,
   validateRuleDraft,
+  validateSessionRuleDraft,
   type IoRuleRuntimeChecks,
   type LegacyLoweredIoRule,
 } from './io-rules-plan.js';
@@ -102,7 +106,7 @@ const ALLOWED_LEGACY_APPOINT_KINDS = new Set<string>(['tool_approval', 'file_cha
 
 interface StoredIoRuleRow {
   id: string;
-  source: 'runtime' | 'config' | 'legacy';
+  source: 'runtime' | 'config' | 'legacy' | 'session';
   label: string | null;
   enabled: number;
   priority: number;
@@ -179,6 +183,8 @@ export interface IoRuleStoreDeps {
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   /** Optional read-only direct-upstream resolver for a live session. */
   resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }) => IoNoticeUpstream;
+  /** Optional read-only check of whether a session is ended or archived (deactivates its `session` rules, IR-6). */
+  isSessionClosedOrArchived?: (sessionKey: string) => boolean;
   now?: () => number;
 }
 
@@ -236,7 +242,10 @@ function isRuleActive(rule: IoRule, now: number): boolean {
 
 export class IoRuleStore {
   private readonly now: () => number;
-  private readonly q: Record<'listRows' | 'getRow' | 'upsertRow' | 'insertIgnoreRow' | 'revokeRuntimeRow', StatementSync>;
+  private readonly q: Record<
+    'listRows' | 'getRow' | 'upsertRow' | 'insertIgnoreRow' | 'revokeRuntimeRow' | 'listAllSessionRows' | 'listActiveSessionRows' | 'revokeSessionRowsByCreator',
+    StatementSync
+  >;
 
   constructor(private readonly d: IoRuleStoreDeps) {
     this.now = d.now ?? Date.now;
@@ -300,7 +309,22 @@ export class IoRuleStore {
       revokeRuntimeRow: d.db.prepare(`
         UPDATE io_rules
         SET enabled = 0, revoked_at = ?, revoked_by = ?
-        WHERE id = ? AND source = 'runtime' AND revoked_at IS NULL
+        WHERE id = ? AND source IN ('runtime', 'session') AND revoked_at IS NULL
+      `),
+      listAllSessionRows: d.db.prepare(`
+        SELECT * FROM io_rules
+        WHERE source = 'session' AND created_by = ?
+        ORDER BY created_at ASC, id ASC
+      `),
+      listActiveSessionRows: d.db.prepare(`
+        SELECT * FROM io_rules
+        WHERE source = 'session' AND created_by = ? AND revoked_at IS NULL
+        ORDER BY created_at ASC, id ASC
+      `),
+      revokeSessionRowsByCreator: d.db.prepare(`
+        UPDATE io_rules
+        SET enabled = 0, revoked_at = ?, revoked_by = ?
+        WHERE source = 'session' AND created_by = ? AND revoked_at IS NULL
       `),
     };
 
@@ -443,6 +467,14 @@ export class IoRuleStore {
       }
       const rule = rowToIoRule(row);
       if (!rule) continue;
+      if (
+        !includeAll &&
+        rule.source === 'session' &&
+        rule.createdBy.startsWith('session:') &&
+        this.d.isSessionClosedOrArchived?.(rule.createdBy.slice('session:'.length)) === true
+      ) {
+        continue;
+      }
       if (!includeAll && !isRuleActive(rule, now)) continue;
       merged.push(rule);
     }
@@ -661,7 +693,7 @@ export class IoRuleStore {
 
     const now = this.now();
     const row = this.q.getRow.get(ruleId) as StoredIoRuleRow | undefined;
-    if (row && row.source === 'runtime') {
+    if (row && (row.source === 'runtime' || row.source === 'session')) {
       if (row.revoked_at !== null) {
         const existing = rowToIoRule(row);
         const res: RulesRemoveResult = { removed: false, ...(existing ? { rule: stripInternalRuleFields(existing) } : {}) };
@@ -864,6 +896,234 @@ export class IoRuleStore {
       };
     }
     return result;
+  }
+
+  /** List only rules authored by `sessionKey` (`IR-6`). */
+  listForSession(sessionKey: string, opts?: { includeAll?: boolean }): IoRule[] {
+    const creator = `session:${sessionKey}`;
+    return this.getPlanningRules(opts)
+      .filter((r) => r.source === 'session' && r.createdBy === creator)
+      .map(stripInternalRuleFields);
+  }
+
+  /**
+   * Validate and persist a session-authored IO rule (`IR-6`).
+   * Enforces per-session rule cap, forced `[sessionKey]` scope, owner-named channel destinations
+   * only, and forbidden targets/standing/burst.
+   */
+  addForSession(sessionKey: string, draft: IoRuleDraft): Outcome {
+    const now = this.now();
+    const creator = `session:${sessionKey}`;
+    const allSessionRows = this.q.listAllSessionRows.all(creator) as unknown as StoredIoRuleRow[];
+    const activeIds = new Set<string>();
+    const existingIds = new Set<string>();
+    for (const row of allSessionRows) {
+      existingIds.add(row.id);
+      if (row.revoked_at === null && (row.expires_at === null || row.expires_at > now)) {
+        activeIds.add(row.id);
+      }
+    }
+    if (activeIds.size >= MAX_SESSION_RULES_PER_SESSION) {
+      return {
+        ok: false,
+        code: 'limit',
+        message: `session ${sessionKey} already has ${activeIds.size}/${MAX_SESSION_RULES_PER_SESSION} active rules; remove one before adding another`,
+      };
+    }
+
+    const allowedChannelDestinations = collectOwnerChannelDestinations(
+      this.getPlanningRules({ includeAll: false, now }),
+      now,
+    );
+    const generatedSuffix = `r_${randomBytes(6).toString('hex')}`;
+    const validated = validateSessionRuleDraft(draft, {
+      callerSession: sessionKey,
+      allowedChannelDestinations,
+      existingSessionRuleIds: existingIds,
+      generatedSuffix,
+      now,
+    });
+    if (!validated.ok) {
+      return { ok: false, code: validated.code, message: validated.message };
+    }
+
+    const v = validated.value;
+    this.q.upsertRow.run(
+      v.id,
+      'session',
+      v.label ?? null,
+      v.enabled ? 1 : 0,
+      v.priority,
+      JSON.stringify(v.on),
+      v.when !== undefined ? JSON.stringify(v.when) : null,
+      JSON.stringify(v.steps),
+      creator,
+      now,
+      v.expiresAt ?? null,
+      null,
+      null,
+      null,
+    );
+
+    const rule: IoRule = {
+      id: v.id,
+      ...(v.label !== undefined ? { label: v.label } : {}),
+      enabled: v.enabled,
+      priority: v.priority,
+      on: v.on,
+      ...(v.when !== undefined ? { when: v.when } : {}),
+      steps: v.steps,
+      source: 'session',
+      createdBy: creator,
+      createdAt: now,
+      ...(v.expiresAt !== undefined ? { expiresAt: v.expiresAt } : {}),
+    };
+    const result: RulesAddResult = { rule };
+    return { ok: true, value: result };
+  }
+
+  /**
+   * Remove a rule authored by `sessionKey` (`IR-6`).
+   * Refuses any rule ID outside `sessionKey`'s namespace with `forbidden` before querying SQLite
+   * so an agent cannot modify or probe owner or other-session rules.
+   */
+  removeForSession(sessionKey: string, ruleId: string): Outcome {
+    if (typeof ruleId !== 'string' || !ruleId) {
+      return { ok: false, code: 'bad_request', message: 'ruleId must be a non-empty string' };
+    }
+    const prefix = sessionRuleIdPrefix(sessionKey);
+    if (!ruleId.startsWith(prefix)) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `session ${sessionKey} may only remove its own rules`,
+      };
+    }
+    if (!STORED_RULE_ID_RE.test(ruleId)) {
+      return { ok: false, code: 'bad_request', message: `invalid ruleId ${JSON.stringify(ruleId)}` };
+    }
+
+    const creator = `session:${sessionKey}`;
+    const row = this.q.getRow.get(ruleId) as StoredIoRuleRow | undefined;
+    if (!row || row.source !== 'session' || row.created_by !== creator) {
+      const res: RulesRemoveResult = { removed: false };
+      return { ok: true, value: res };
+    }
+    if (row.revoked_at !== null) {
+      const existing = rowToIoRule(row);
+      const res: RulesRemoveResult = {
+        removed: false,
+        ...(existing ? { rule: stripInternalRuleFields(existing) } : {}),
+      };
+      return { ok: true, value: res };
+    }
+    const now = this.now();
+    this.q.revokeRuntimeRow.run(now, creator, ruleId);
+    const updated = this.q.getRow.get(ruleId) as StoredIoRuleRow | undefined;
+    const rule = updated ? rowToIoRule(updated) : undefined;
+    const res: RulesRemoveResult = {
+      removed: true,
+      ...(rule ? { rule: stripInternalRuleFields(rule) } : {}),
+    };
+    return { ok: true, value: res };
+  }
+
+  /** Revoke all active session-authored rules owned by `sessionKey` when the session ends/archives/closes (`IR-6`). */
+  revokeSessionRulesForSession(sessionKey: string, revokedBy: string): string[] {
+    const creator = `session:${sessionKey}`;
+    const rows = this.q.listActiveSessionRows.all(creator) as unknown as StoredIoRuleRow[];
+    if (rows.length === 0) return [];
+    const now = this.now();
+    this.q.revokeSessionRowsByCreator.run(now, revokedBy, creator);
+    return rows.map((r) => r.id);
+  }
+
+  /**
+   * Dry-run simulation scoped strictly to `sessionKey` and its own session rules (`IR-6`).
+   * Never reveals owner rules or other sessions' rules, while validating channel destinations
+   * against active owner rules in this tenant.
+   */
+  testForSession(sessionKey: string, sample: IoRuleTestSample): Outcome {
+    if (sample.sessionKey !== undefined && sample.sessionKey !== sessionKey) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} may only test rules for its own session` };
+    }
+    if (sample.agent !== undefined || sample.bindingId !== undefined || sample.principals !== undefined || sample.delegationChain !== undefined || sample.isOwner !== undefined) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} cannot override agent, binding, principal, delegationChain, or owner fields in rules.test` };
+    }
+
+    const now = this.now();
+    const effectiveSample: IoRuleTestSample = {
+      ...sample,
+      sessionKey,
+    };
+    const extraNotes: string[] = [];
+
+    const liveAgent = this.d.agentOfSession?.(sessionKey);
+    if (liveAgent !== undefined) effectiveSample.agent = liveAgent;
+    const liveBinding = this.d.bindingOfSession?.(sessionKey);
+    if (liveBinding !== undefined) effectiveSample.bindingId = liveBinding;
+    if (effectiveSample.origin === undefined) {
+      const observed =
+        effectiveSample.isObservedScreenCard === true ||
+        this.d.isObservedSession?.(sessionKey) === true ||
+        sessionKey.startsWith('observe:');
+      effectiveSample.origin = observed ? 'observed' : 'hosted';
+    }
+    if (effectiveSample.watched === undefined && this.d.isSessionWatched) {
+      effectiveSample.watched = this.d.isSessionWatched(sessionKey);
+    }
+    if (effectiveSample.callerWaiting === undefined && this.d.isCallerWaiting) {
+      if (this.d.isCallerWaiting(sessionKey)) effectiveSample.callerWaiting = true;
+    }
+    if (
+      effectiveSample.upstream === undefined &&
+      effectiveSample.event !== 'request' &&
+      effectiveSample.event !== 'approval' &&
+      effectiveSample.event !== 'question'
+    ) {
+      if (effectiveSample.event === 'letter') {
+        effectiveSample.upstream = { kind: 'owner', basis: 'letter' };
+      } else if (effectiveSample.callerWaiting === true) {
+        effectiveSample.upstream = { kind: 'none', reason: 'caller_waiting' };
+      } else if (this.d.resolveSessionUpstream) {
+        effectiveSample.upstream = this.d.resolveSessionUpstream(
+          sessionKey,
+          effectiveSample.callerWaiting === false ? { ignoreCallerWaiting: true } : undefined,
+        );
+      }
+    }
+    if (this.d.isSessionOwnerEligible) {
+      const liveOwner = this.d.isSessionOwnerEligible(sessionKey);
+      if (liveOwner !== undefined) effectiveSample.isOwner = liveOwner;
+    }
+
+    const allActive = this.getPlanningRules({ includeAll: false, now });
+    const allowedSessionChannelDestinations = collectOwnerChannelDestinations(allActive, now);
+    const creator = `session:${sessionKey}`;
+    const ownRules = allActive.filter((r) => r.source === 'session' && r.createdBy === creator);
+
+    const isAskingSessionObserved =
+      effectiveSample.origin !== undefined
+        ? effectiveSample.origin === 'observed'
+        : this.d.isObservedSession
+          ? this.d.isObservedSession(sessionKey)
+          : undefined;
+    const runtimeChecks: IoRuleRuntimeChecks = {
+      now,
+      allowedSessionChannelDestinations,
+      ...(this.d.isChannelReachable ? { isChannelReachable: this.d.isChannelReachable } : {}),
+      ...(isAskingSessionObserved !== undefined ? { isAskingSessionObserved } : {}),
+    };
+
+    extraNotes.push(`session-scoped test for ${sessionKey} (evaluates only your own session rules)`);
+    const result = planIoEvent(ownRules, effectiveSample, runtimeChecks);
+    return {
+      ok: true,
+      value: {
+        ...result,
+        notes: [...extraNotes, ...(result.notes ?? [])],
+      },
+    };
   }
 }
 
@@ -1355,7 +1615,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     // Legacy `policy.requests` / `agents.*.requests` / `bindings[].requests` (and built-in default
     // waiting policy when no native config/runtime rule matches) advance durable reminder stages for
     // `requests.list` / subscribers even when no timed channel steps are configured.
-    if (!callerWaiting && !steps.some((s) => s.afterMs > 0)) {
+    // Ignore `source: 'session'` steps here so a session rule never suppresses owner/legacy state reminders (IR-6).
+    if (!callerWaiting && !steps.some((s) => s.afterMs > 0 && s.planned?.ruleSource !== 'session')) {
       let legacyRemind: readonly number[] | undefined;
       let hasNativeMatchingRule = false;
       for (const m of planned.matched) {
@@ -1615,7 +1876,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const channelStepsToDeliver: RuleChannelRequestStep[] = [];
     const agentObserveStepsToDeliver: IoRulePlannedStep[] = [];
     for (const group of byDest.values()) {
-      group.sort((a, b) => (a.afterMs !== b.afterMs ? a.afterMs - b.afterMs : a.stepIndex - b.stepIndex));
+      // Never let a `session` rule step displace a non-session (owner/config/legacy) step during overdue catch-up (IR-6).
+      group.sort((a, b) => {
+        const aSess = a.planned?.ruleSource === 'session' ? 1 : 0;
+        const bSess = b.planned?.ruleSource === 'session' ? 1 : 0;
+        if (aSess !== bSess) return bSess - aSess;
+        return a.afterMs !== b.afterMs ? a.afterMs - b.afterMs : a.stepIndex - b.stepIndex;
+      });
       for (const item of group) executedStepKeys.push(item.execKey);
       const latest = group[group.length - 1]!;
       const p = latest.kind === 'channel' ? latest.planned : undefined;
@@ -1628,6 +1895,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
           stepKey: p.stepKey,
           afterMs: p.afterMs,
           target,
+          ...(p.standing !== undefined ? { standing: p.standing } : {}),
           ...(latest.label !== undefined ? { label: latest.label } : {}),
           isLegacy: p.ruleSource === 'legacy',
           ...(p.legacyReminderIndex !== undefined ? { legacyReminderIndex: p.legacyReminderIndex } : {}),
@@ -1957,11 +2225,14 @@ export class IoRuleEngine implements RequestScheduleDriver {
       if (args.notice.wait === null && this.sessionCallerWaitingOf(args.sessionKey)) {
         return [];
       }
+      const ownerEligible = args.sessionKey ? this.d.isSessionOwnerEligible?.(args.sessionKey) !== false : true;
+      const allowedSessionChannels = collectOwnerChannelDestinations(activeRules, now);
       const seenDest = new Set<string>();
       const out: RuleChannelNoticeStep[] = [];
       for (const rule of activeRules) {
         if (!rule.enabled || rule.revokedAt !== undefined) continue;
         if (rule.expiresAt !== undefined && rule.expiresAt <= now) continue;
+        if (!ownerEligible && rule.source !== 'default') continue;
         const matchesEvent =
           rule.on.includes('request') ||
           rule.on.includes(args.category) ||
@@ -1987,6 +2258,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         }
         for (const t of targets) {
           const dk = channelDestinationKey(t);
+          if (rule.source === 'session' && !allowedSessionChannels.has(dk)) continue;
           if (seenDest.has(dk)) continue;
           seenDest.add(dk);
           out.push({

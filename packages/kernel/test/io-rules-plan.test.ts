@@ -6,12 +6,18 @@ import {
   type IoRuleDraft,
 } from '@agents-io/protocol';
 import {
+  MAX_SESSION_RULE_STEPS,
+  MIN_SESSION_CHANNEL_AFTER_MS,
   buildDefaultRules,
+  channelDestinationKey,
+  collectOwnerChannelDestinations,
   lowerLegacyRules,
   normalizeBindingRuleId,
   planIoEvent,
+  sessionRuleIdPrefix,
   sortRules,
   validateRuleDraft,
+  validateSessionRuleDraft,
   type LegacyLoweredIoRule,
 } from '../src/io-rules-plan.js';
 
@@ -1523,5 +1529,283 @@ describe('io-rules-plan', () => {
     });
     expect(letterWaiting.plan.inbox).toBe(true);
     expect(letterWaiting.plan.skipped.some((s) => s.code === 'caller_waiting')).toBe(false);
+  });
+
+  it('validateSessionRuleDraft enforces forced self-scope, owner-named channel destinations, forbidden targets/burst, and step/delay bounds #IR-6', () => {
+    const ownerRules: LegacyLoweredIoRule[] = [
+      {
+        id: 'owner-chat',
+        enabled: true,
+        priority: 0,
+        on: ['request'],
+        steps: [
+          { after: 0, target: { kind: 'inbox' }, standing: 'answer' },
+          {
+            after: 30_000,
+            target: {
+              kind: 'channel',
+              channel: 'chat-a',
+              account: 'acct1',
+              conversationId: 'conv1',
+              threadId: 'thr1',
+            },
+            standing: 'answer',
+            burst: { maxPerWindow: 3, window: '5m' },
+          },
+        ],
+        source: 'config',
+        createdBy: 'config',
+        createdAt: 1,
+      },
+      {
+        id: 'owner-revoked',
+        enabled: false,
+        revokedAt: 100,
+        priority: 0,
+        on: ['request'],
+        steps: [{ after: 0, target: { kind: 'channel', channel: 'chat-revoked' }, standing: 'answer' }],
+        source: 'runtime',
+        createdBy: 'owner:alice',
+        createdAt: 2,
+      },
+    ];
+    const allowed = collectOwnerChannelDestinations(ownerRules);
+    expect(
+      allowed.has(
+        channelDestinationKey({
+          kind: 'channel',
+          channel: 'chat-a',
+          account: 'acct1',
+          conversationId: 'conv1',
+          threadId: 'thr1',
+        }),
+      ),
+    ).toBe(true);
+    // Revoked owner rule does NOT authorize its channel destination
+    expect(allowed.has(channelDestinationKey({ kind: 'channel', channel: 'chat-revoked' }))).toBe(false);
+
+    // Valid session rule: scope omitted -> forced to callerSession; exact owner channel + 10s after
+    const okRule = validateSessionRuleDraft(
+      {
+        id: 'q-fast',
+        on: ['question'],
+        steps: [
+          {
+            after: '10s',
+            target: {
+              kind: 'channel',
+              channel: 'chat-a',
+              account: 'acct1',
+              conversationId: 'conv1',
+              threadId: 'thr1',
+            },
+          },
+        ],
+      },
+      {
+        callerSession: 'worker:1',
+        allowedChannelDestinations: allowed,
+        generatedSuffix: 'r_gen1',
+      },
+    );
+    expect(okRule.ok).toBe(true);
+    if (okRule.ok) {
+      expect(okRule.value.id).toBe(`${sessionRuleIdPrefix('worker:1')}q-fast`);
+      expect(STORED_RE.test(okRule.value.id)).toBe(true);
+      expect(okRule.value.when?.sessions).toEqual(['worker:1']);
+      expect(okRule.value.steps[0]!.after).toBe(MIN_SESSION_CHANNEL_AFTER_MS);
+    }
+
+    // Scope refusals: other session, wildcard/prefix, agents, bindings
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], when: { sessions: ['worker:2'] }, steps: [{ target: { kind: 'inbox' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_a' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], when: { sessions: ['worker:*'] }, steps: [{ target: { kind: 'inbox' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_b' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], when: { agents: ['worker'] }, steps: [{ target: { kind: 'inbox' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_c' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], when: { bindings: ['b1'] }, steps: [{ target: { kind: 'inbox' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_d' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+
+    // Target refusals: agent, upstream, default_answer, expire, custom burst, mismatched channel fields
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], steps: [{ target: { kind: 'agent', sessionKey: 'helper:1' }, standing: 'answer' }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_e' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], steps: [{ target: { kind: 'agent', sessionKey: 'helper:1' }, standing: 'observe' }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_f' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], steps: [{ after: '10s', target: { kind: 'default_answer' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_g' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['question'], steps: [{ after: '10s', target: { kind: 'expire' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_h' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        { on: ['failed'], steps: [{ target: { kind: 'upstream' } }] },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_i' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(
+      validateSessionRuleDraft(
+        {
+          on: ['failed'],
+          steps: [
+            {
+              target: { kind: 'channel', channel: 'chat-a', account: 'acct1', conversationId: 'conv1', threadId: 'thr1' },
+              burst: { maxPerWindow: 99, window: '1s' },
+            },
+          ],
+        },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_j' },
+      ),
+    ).toMatchObject({ ok: false, code: 'forbidden' });
+    // Mismatched threadId / conversationId / account / unknown channel all refused
+    for (const badTarget of [
+      { kind: 'channel' as const, channel: 'chat-a', account: 'acct1', conversationId: 'conv1' },
+      { kind: 'channel' as const, channel: 'chat-a', account: 'acct1', conversationId: 'conv2', threadId: 'thr1' },
+      { kind: 'channel' as const, channel: 'chat-a', account: 'acct2', conversationId: 'conv1', threadId: 'thr1' },
+      { kind: 'channel' as const, channel: 'chat-other' },
+    ]) {
+      expect(
+        validateSessionRuleDraft(
+          { on: ['question'], steps: [{ after: '10s', target: badTarget }] },
+          { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_k' },
+        ),
+      ).toMatchObject({ ok: false, code: 'forbidden' });
+    }
+
+    // Min channel delay on request rules (< 10s refused); max steps (> MAX_SESSION_RULE_STEPS refused)
+    expect(
+      validateSessionRuleDraft(
+        {
+          on: ['question'],
+          steps: [
+            {
+              after: '9s',
+              target: { kind: 'channel', channel: 'chat-a', account: 'acct1', conversationId: 'conv1', threadId: 'thr1' },
+            },
+          ],
+        },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_l' },
+      ),
+    ).toMatchObject({ ok: false, code: 'bad_request' });
+
+    expect(
+      validateSessionRuleDraft(
+        {
+          on: ['question'],
+          steps: Array.from({ length: MAX_SESSION_RULE_STEPS + 1 }, () => ({ target: { kind: 'inbox' as const } })),
+        },
+        { callerSession: 'worker:1', allowedChannelDestinations: allowed, generatedSuffix: 'r_m' },
+      ),
+    ).toMatchObject({ ok: false, code: 'bad_request' });
+  });
+
+  it('planIoEvent keeps session rules strictly additive after owner rules, preserves owner standing/burst/expire, never flips allowsHeadlessUpgrade, and dynamically re-checks owner channels #IR-6', () => {
+    const ownerRule: LegacyLoweredIoRule = {
+      id: 'owner-global',
+      enabled: true,
+      priority: 0, // intentionally lower numeric priority than sessionRule (1000) and wildcard specificity (0)
+      on: ['request', 'failed'],
+      steps: [
+        { after: 0, target: { kind: 'inbox' }, standing: 'answer' },
+        {
+          after: 30_000,
+          target: { kind: 'channel', channel: 'chat-a' },
+          standing: 'answer',
+          burst: { maxPerWindow: 2, window: '10m' },
+        },
+        { after: 7_200_000, target: { kind: 'channel', channel: 'chat-a' }, standing: 'answer' },
+      ],
+      source: 'config',
+      createdBy: 'config',
+      createdAt: 10,
+    };
+    const sessionRule: LegacyLoweredIoRule = {
+      id: `${sessionRuleIdPrefix('worker:1')}fast-q`,
+      enabled: true,
+      priority: 1000, // intentionally max numeric priority + exact session specificity (10000)
+      on: ['question'],
+      when: { sessions: ['worker:1'] },
+      steps: [
+        { after: 0, target: { kind: 'inbox' }, standing: 'observe' },
+        { after: 10_000, target: { kind: 'channel', channel: 'chat-a' }, standing: 'answer' },
+        { after: 30_000, target: { kind: 'channel', channel: 'chat-a' }, standing: 'observe' },
+      ],
+      source: 'session',
+      createdBy: 'session:worker:1',
+      createdAt: 20,
+    };
+
+    // Non-session rules sort strictly ahead of session rules regardless of priority/specificity
+    const sorted = sortRules([sessionRule, ownerRule, ...buildDefaultRules()]);
+    expect(sorted[sorted.length - 1]!.source).toBe('session');
+
+    // Question event: owner's 0s inbox(answer), 30s chat-a(answer, burst 2/10m), and 2h chat-a all stay intact;
+    // session rule adds 10s chat-a without overriding 0s inbox standing or 30s channel standing/burst!
+    const res = planIoEvent([sessionRule, ownerRule, ...buildDefaultRules()], {
+      event: 'question',
+      sessionKey: 'worker:1',
+      requestKind: 'question',
+      riskLevel: 'low',
+      isOwner: true,
+    });
+    expect(res.plan.steps.find((s) => s.target.kind === 'inbox' && s.afterMs === 0)).toMatchObject({
+      ruleId: 'owner-global',
+      standing: 'answer',
+    });
+    const chAt10 = res.plan.channelSteps.find((s) => s.afterMs === 10_000);
+    const chAt30 = res.plan.channelSteps.find((s) => s.afterMs === 30_000);
+    const chAt2h = res.plan.channelSteps.find((s) => s.afterMs === 7_200_000);
+    expect(chAt10).toMatchObject({ ruleId: sessionRule.id, ruleSource: 'session', afterMs: 10_000 });
+    expect(chAt30).toMatchObject({
+      ruleId: 'owner-global',
+      ruleSource: 'config',
+      standing: 'answer',
+      burst: { maxPerWindow: 2, windowMs: 600_000 },
+    });
+    expect(chAt2h).toMatchObject({ ruleId: 'owner-global', ruleSource: 'config', afterMs: 7_200_000 });
+    expect(res.plan.skipped.some((sk) => sk.ruleId === sessionRule.id && sk.code === 'duplicate_channel_step')).toBe(true);
+
+    // If the backing owner rule is removed, the session rule's channel step is dynamically skipped
+    // and the session rule alone NEVER flips allowsHeadlessUpgrade to true on an empty-config host!
+    const noOwnerRes = planIoEvent([sessionRule, ...buildDefaultRules()], {
+      event: 'question',
+      sessionKey: 'worker:1',
+      requestKind: 'question',
+      riskLevel: 'low',
+      isOwner: true,
+    });
+    expect(noOwnerRes.plan.channelSteps).toEqual([]);
+    expect(noOwnerRes.plan.skipped.some((sk) => sk.ruleId === sessionRule.id && sk.code === 'channel_not_owner_allowed')).toBe(true);
+    expect(noOwnerRes.plan.allowsHeadlessUpgrade).toBe(false);
   });
 });

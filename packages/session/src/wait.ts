@@ -58,7 +58,7 @@ export interface WaitRegistryOptions {
   onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'hasFreeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
 
 interface RawNoticeRow {
   seq: number;
@@ -141,6 +141,7 @@ export class WaitRegistry {
       delClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       notice: p("INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, source, event_id, child, event, final, block) VALUES (?, ?, ?, 'wait', ?, ?, ?, ?, ?)"),
       freeNotice: p("INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, source, event_id, child, event, final, block) VALUES (?, ?, NULL, 'notice', ?, ?, 'notice', 0, ?)"),
+      hasFreeNotice: p('SELECT 1 FROM wait_notices WHERE principal = ? AND wait_id IS NULL AND event_id = ? LIMIT 1'),
       read: p(`SELECT ${cols} FROM wait_notices WHERE principal = ? AND seq > ? AND (? = 1 OR read_at IS NULL) ORDER BY seq LIMIT ?`),
       readWait: p(`SELECT ${cols} FROM wait_notices WHERE principal = ? AND seq > ? AND (? = 1 OR read_at IS NULL) AND wait_id = ? ORDER BY seq LIMIT ?`),
       unread: p('SELECT COUNT(*) AS n FROM wait_notices WHERE principal = ? AND read_at IS NULL'),
@@ -371,6 +372,11 @@ export class WaitRegistry {
     const full: FeedNoticeBlock = { event: 'notice', ...block };
     const r = this.q.freeNotice.run(this.canon(principal), now, eventId, child, JSON.stringify(full));
     return Number(r.changes) > 0 ? Number(r.lastInsertRowid) : undefined;
+  }
+
+  /** Whether a wait-free feed notice with `eventId` already exists for `principal`. */
+  hasNoticeEventId(principal: string, eventId: string): boolean {
+    return this.q.hasFreeNotice.get(this.canon(principal), eventId) !== undefined;
   }
 
   /** Claim `eventId` for a wait outside a feed row (`mirror:<turnId>`): true the first time only. */

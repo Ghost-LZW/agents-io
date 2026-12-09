@@ -81,6 +81,8 @@ export const LISTEN_LIMITS = {
   maxWaitMs: 600_000,
   /** Maximum length of a tell/ask summary line. */
   lineMaxChars: 240,
+  /** Maximum length of an agent letter line to the owner (`aio tell owner`, §14.4). */
+  letterLineMaxChars: 200,
   /** Maximum length of an optional body. */
   bodyMaxChars: 4096,
   /** Maximum length of a bounded system IO rule prompt body in `listen_items`. */

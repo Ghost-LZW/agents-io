@@ -1300,6 +1300,7 @@ export class ExecutorHost {
         EXEC_HOST_FEATURES.compacted,
         EXEC_HOST_FEATURES.agentRpc,
         EXEC_HOST_FEATURES.agentRpcAs,
+        EXEC_HOST_FEATURES.agentRpcRules,
         EXEC_HOST_FEATURES.update,
         ...(this.internalBlobs ? [EXEC_HOST_FEATURES.blobs] : []),
         EXEC_HOST_FEATURES.closingIdle,
