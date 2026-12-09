@@ -1129,21 +1129,22 @@ export class ListenManager {
 
     if (!input.skipRateCheck) {
       // Check all rate limits before mutating counters so a refused send doesn't burn unrelated buckets.
-      // Each refusal says when its window ends, so the sender knows when to try again.
-      if (!this.peekRate(pairKey, this.limits.pairCount, this.limits.pairWindowMs)) {
-        return this.rateRefusal(
-          'loop_guard',
-          `pair ${from} -> ${target} reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
-          pairKey,
-          this.limits.pairWindowMs,
-        );
-      }
-      if (!this.peekRate(minKey, this.limits.perMinute, 60_000)) {
-        return this.rateRefusal('rate_limited', `${from} exceeded ${this.limits.perMinute} messages per minute`, minKey, 60_000);
-      }
-      if (!this.peekRate(hrKey, this.limits.perHour, 3_600_000)) {
-        return this.rateRefusal('rate_limited', `${from} exceeded ${this.limits.perHour} messages per hour`, hrKey, 3_600_000);
-      }
+      // A refusal names every exhausted cap (the first one sets the code) and says when the last of
+      // their windows ends: a retry at that time is not refused by any of them again.
+      const exhausted = (
+        [
+          {
+            code: 'loop_guard',
+            message: `pair ${from} -> ${target} reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
+            key: pairKey,
+            max: this.limits.pairCount,
+            windowMs: this.limits.pairWindowMs,
+          },
+          { code: 'rate_limited', message: `${from} exceeded ${this.limits.perMinute} messages per minute`, key: minKey, max: this.limits.perMinute, windowMs: 60_000 },
+          { code: 'rate_limited', message: `${from} exceeded ${this.limits.perHour} messages per hour`, key: hrKey, max: this.limits.perHour, windowMs: 3_600_000 },
+        ] as const
+      ).filter((cap) => !this.peekRate(cap.key, cap.max, cap.windowMs));
+      if (exhausted.length > 0) return this.rateRefusal(exhausted);
     }
 
     const now = this.now();
@@ -2275,13 +2276,22 @@ export class ListenManager {
     return { max, windowMs, used: Number(r.count), resetsAt: Number(r.window_start) + windowMs };
   }
 
-  /** A refusal about a rate: its message ends with when to try again; `retryAt` carries the time. */
-  private rateRefusal(code: 'loop_guard' | 'rate_limited', message: string, key: string, windowMs: number): EnqueueItemResult {
+  /**
+   * A refusal about a rate: the first exhausted cap sets the code, the message names each of them and
+   * ends with when to try again, the end of the latest of their windows; `retryAt` carries the time.
+   */
+  private rateRefusal(
+    exhausted: readonly { code: 'loop_guard' | 'rate_limited'; message: string; key: string; windowMs: number }[],
+  ): EnqueueItemResult {
     const now = this.now();
-    const r = this.q.rGet!.get(key) as { window_start: number } | undefined;
-    const retryAt = r ? Math.max(now, Number(r.window_start) + windowMs) : now;
+    let retryAt = now;
+    for (const cap of exhausted) {
+      const r = this.q.rGet!.get(cap.key) as { window_start: number } | undefined;
+      if (r) retryAt = Math.max(retryAt, Number(r.window_start) + cap.windowMs);
+    }
     const seconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
-    return { ok: false, code, message: `${message}; retry in ${seconds} s (${new Date(retryAt).toISOString()})`, retryAt };
+    const message = exhausted.map((cap) => cap.message).join('; ');
+    return { ok: false, code: exhausted[0]!.code, message: `${message}; retry in ${seconds} s (${new Date(retryAt).toISOString()})`, retryAt };
   }
 
   private peekRate(key: string, max: number, windowMs: number): boolean {

@@ -309,6 +309,21 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     mgr.close();
   });
 
+  it('a refusal by several exhausted rates names each and gives the time the last of them ends; a retry then is taken #RF-16', () => {
+    let t = 1_000_000;
+    const mgr = new ListenManager({ now: () => t, limits: { perMinute: 3, perHour: 3 } });
+    for (const s of ['b', 'c', 'd']) {
+      expect(mgr.enqueue({ target: `s:${s}`, kind: 'tell', expect: 'none', from: 's:a', summary: s }).ok).toBe(true);
+    }
+    const refused = mgr.enqueue({ target: 's:e', kind: 'tell', expect: 'none', from: 's:a', summary: 'e1' });
+    const hourEnd = 1_000_000 + 3_600_000;
+    expect(refused).toMatchObject({ ok: false, code: 'rate_limited', retryAt: hourEnd });
+    expect(!refused.ok && refused.message).toMatch(/per minute; .* per hour; retry in 3600 s \(/);
+    t = hourEnd;
+    expect(mgr.enqueue({ target: 's:e', kind: 'tell', expect: 'none', from: 's:a', summary: 'e2' }).ok).toBe(true);
+    mgr.close();
+  });
+
   it('persists durable timers in SQLite and recovers missed firings on restart without double-firing #RF-16', () => {
     const file = tempDb();
     let now = 100_000;
