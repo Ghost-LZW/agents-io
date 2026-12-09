@@ -136,6 +136,9 @@ interface ActiveTurn {
   ended?: TurnEnd;
   /** This turn's own cost so far (the CLI's running total's growth over its results); null once a result's could not be told. */
   cost?: number | null;
+  /** This turn's output tokens and duration so far, added up over every CLI run it took (a retried attempt, a follow-up run). */
+  outputTokens?: number;
+  durationMs?: number;
   finalText?: string;
   /**
    * Claude Code's running thinking-token estimate (`system/thinking_tokens`, one per streamed chunk):
@@ -1559,6 +1562,18 @@ export class ClaudeCodeSession implements HarnessSession {
     const spent = total === undefined || base === undefined || zeroed ? undefined : total >= base ? total - base : total;
     if (!zeroed) this.costTotal = total;
     if (t && t.cost !== null) t.cost = spent === undefined ? null : (t.cost ?? 0) + spent;
+    const out = (m.usage as { output_tokens?: unknown } | undefined)?.output_tokens;
+    if (t && typeof out === 'number' && Number.isFinite(out) && out >= 0) t.outputTokens = (t.outputTokens ?? 0) + out;
+    if (t && typeof m.duration_ms === 'number' && Number.isFinite(m.duration_ms) && m.duration_ms >= 0) t.durationMs = (t.durationMs ?? 0) + m.duration_ms;
+    // This turn's own figures over all its CLI runs so far (the rest is this run's report, passed through); cost
+    // absent when it cannot be told (`totalCostUsd` is the CLI's running total).
+    const own = t
+      ? {
+          ...(typeof t.cost === 'number' ? { costUsd: Math.round(t.cost * 1e6) / 1e6 } : {}),
+          ...(t.outputTokens !== undefined ? { outputTokens: t.outputTokens } : {}),
+          ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+        }
+      : undefined;
     const usage = {
       usage: m.usage,
       modelUsage: m.modelUsage,
@@ -1567,8 +1582,7 @@ export class ClaudeCodeSession implements HarnessSession {
       numTurns: m.num_turns,
       // Claude Code's live estimate, not billed tokens (some gateways bill none: `thinking_tokens` 0).
       ...(t?.thinkingTokens ? { thinkingTokensEstimate: t.thinkingTokens } : {}),
-      // This turn's own estimated cost (`totalCostUsd` is the CLI's running total); absent when it cannot be told.
-      ...(typeof t?.cost === 'number' ? { costUsd: Math.round(t.cost * 1e6) / 1e6 } : {}),
+      ...(own && Object.keys(own).length ? { turn: own } : {}),
     };
     if (t) t.thinkingTokens = undefined; // this CLI run's: the next result reports its own
     if (t?.retry && !t.retry.swallowed && !t.interrupting) {
