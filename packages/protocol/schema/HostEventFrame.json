@@ -3679,6 +3679,22 @@
                 "requireHuman": {
                   "type": "boolean"
                 },
+                "riskLevel": {
+                  "anyOf": [
+                    {
+                      "const": "low",
+                      "type": "string"
+                    },
+                    {
+                      "const": "medium",
+                      "type": "string"
+                    },
+                    {
+                      "const": "high",
+                      "type": "string"
+                    }
+                  ]
+                },
                 "resolver": {
                   "anyOf": [
                     {
@@ -5198,6 +5214,22 @@
                 },
                 "requireHuman": {
                   "type": "boolean"
+                },
+                "riskLevel": {
+                  "anyOf": [
+                    {
+                      "const": "low",
+                      "type": "string"
+                    },
+                    {
+                      "const": "medium",
+                      "type": "string"
+                    },
+                    {
+                      "const": "high",
+                      "type": "string"
+                    }
+                  ]
                 },
                 "resolver": {
                   "anyOf": [

@@ -1,7 +1,7 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { ReplyRoute, V } from './common.js';
 import { RunSpec } from './run.js';
-import { Decision, RequestQuestion, ResolvedBy, Resolver } from './requests.js';
+import { Decision, RequestQuestion, RequestRiskLevel, ResolvedBy, Resolver } from './requests.js';
 import { InputRecord } from './inbound.js';
 import { TopicChangeReason } from './topic.js';
 
@@ -635,6 +635,8 @@ export const Body = Type.Union([
     defaultAfterMs: Type.Optional(Type.Integer({ minimum: 1000 })),
     /** When true, explicit human approval is required even under permissive profiles (`#CP-1`). */
     requireHuman: Type.Optional(Type.Boolean()),
+    /** Authoritative fail-closed risk classification (`RQ-6`, `classifyRequestRisk`); filled by the session layer. */
+    riskLevel: Type.Optional(RequestRiskLevel),
     /** Filled by the session layer from Policy.resolve; harness adapters leave it out. */
     resolver: Type.Optional(Resolver),
   }),

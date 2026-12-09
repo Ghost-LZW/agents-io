@@ -3866,7 +3866,7 @@ export class Lane {
                 ...(existing.itemId !== undefined ? { itemId: existing.itemId } : {}),
                 generation: gen,
                 audience: existing.audience,
-                body: { ...existing.body, resolver: next },
+                body: { ...existing.body, riskLevel: existing.riskLevel, resolver: next },
               });
               if (next.kind === 'auto') {
                 await this.settle(b.requestId, next.decision, { kind: 'auto' });
@@ -3936,7 +3936,7 @@ export class Lane {
         this.o.requestScheduler !== undefined &&
         this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now)) !== undefined;
       const preNotified = trackObs ? this.prepareInitialWaitState(p) : false;
-      this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+      this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
       if (trackObs) {
         await this.arm(b.requestId, p, { initial: true, preNotified });
       }
@@ -4053,7 +4053,7 @@ export class Lane {
     } else if (resolver.kind === 'human' || resolver.kind === 'host') {
       preNotified = this.prepareInitialWaitState(p);
     }
-    this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+    this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
 
     switch (resolver.kind) {
       case 'auto':
@@ -4133,7 +4133,7 @@ export class Lane {
           (this.o.requestScheduler !== undefined &&
             this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now)) !== undefined)));
     const preNotified = trackWait ? this.prepareInitialWaitState(p) : false;
-    this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+    this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
     if (trackWait) {
       await this.arm(b.requestId, p, { initial: true, preNotified });
     }
@@ -4206,7 +4206,7 @@ export class Lane {
               ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
               generation: gen,
               audience: q.audience,
-              body: { ...p.body, resolver: next },
+              body: { ...p.body, riskLevel: q.riskLevel, resolver: next },
             });
             if (next.kind === 'auto') await this.settle(id, next.decision, { kind: 'auto' });
             else {
@@ -4351,7 +4351,7 @@ export class Lane {
       ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
       generation: gen,
       audience: q.audience,
-      body: { ...p.body, resolver: next },
+      body: { ...p.body, riskLevel: q.riskLevel, resolver: next },
     });
 
     if (next.kind === 'auto') {
