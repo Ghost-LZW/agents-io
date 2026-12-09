@@ -75,6 +75,8 @@ export type CodexTransportOption =
       reconnectWindowMs?: number;
       /** Skip the owner/0600/0700 check on the socket. Any client on the socket can answer approvals. */
       allowInsecureSocket?: boolean;
+      /** How to start the guard beside a spawn 'own' server (`ensureOwnServer`); set by the executor. */
+      guardCommand?: { command: string; args: string[] };
     };
 
 export interface CodexHarnessOptions {
@@ -277,7 +279,7 @@ function makeConnector(opts: CodexHarnessOptions): Connector {
   const launch = createHash('sha256').update(JSON.stringify([bin, env.CODEX_HOME ?? '', flags])).digest('hex').slice(0, 16);
   const open = async (): Promise<Transport> => {
     let path: string;
-    if (t.spawn === 'own') path = (await ensureOwnServer({ stateDir, socket: t.path, bin, env, args: flags, launch })).socket;
+    if (t.spawn === 'own') path = (await ensureOwnServer({ stateDir, socket: t.path, bin, env, args: flags, launch, ...(t.guardCommand ? { guardCommand: t.guardCommand } : {}) })).socket;
     else if (t.spawn === 'daemon') path = t.path ?? (await startDaemon(bin, env)).socket;
     else path = t.path ?? defaultCodexSocket(env);
     if (!t.allowInsecureSocket) assertPrivateSocket(path);

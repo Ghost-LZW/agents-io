@@ -19,6 +19,7 @@ export * from './model-source.js';
 export * from './model-runner.js';
 export * from './keyfile.js';
 export * from './session-files.js';
+export * from './ownership.js';
 export * from './workspace-files.js';
 export * from './workspace-fs.js';
 export * from './refs.js';

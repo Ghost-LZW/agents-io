@@ -12,6 +12,12 @@ export const DEFAULT_HOLD_RING_MAX_LINES = 4096;
 /** Default TTL to keep an exited worker's stdout ring + exit status (5 min). */
 export const DEFAULT_HOLD_EXIT_GRACE_MS = 5 * 60_000;
 
+/**
+ * Default time `aio-hold` stays up with no workers and no clients before it exits (5 min).
+ * `spawn: 'own'` starts it again on demand, so an idle exit costs one start.
+ */
+export const DEFAULT_HOLD_IDLE_EXIT_MS = 5 * 60_000;
+
 /** Maximum number of seen message/tool IDs retained in a `HoldTurnSnapshot`. */
 export const HOLD_SEEN_IDS_LIMIT = 512;
 
@@ -39,6 +45,8 @@ export interface HoldOptions {
   ringMaxLines?: number;
   /** How long exited workers stay reattachable so buffered results can drain (default 5 min). */
   exitGraceMs?: number;
+  /** How long `aio-hold` stays up with no workers and no clients before it exits (default 5 min; 0 never). */
+  idleExitMs?: number;
   /**
    * Explicit command + prefix args to spawn `aio-hold` (e.g. `{ command: process.execPath, args: ['aio-exec', 'hold-daemon'] }`).
    * Injected by the runtime so single-file builds never resolve scripts relative to module URLs.

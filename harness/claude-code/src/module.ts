@@ -26,6 +26,8 @@ const HoldSchema = Type.Object({
   ringMaxLines: Type.Optional(Type.Integer({ minimum: 1 })),
   /** Grace TTL to keep exited workers' buffered output for reattach drain (ms; default 5 min). */
   exitGraceMs: Type.Optional(Type.Integer({ minimum: 100 })),
+  /** How long an own `aio-hold` stays up with no workers and no clients before it exits (ms; default 5 min; 0 never). */
+  idleExitMs: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 
 /** A `use: "claude-code"` instance's own keys (beside `use`, `env`, `cwd`, `run`, `profiles`, `options`). */
@@ -142,6 +144,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
               ...(x.hold.ringMaxBytes !== undefined ? { ringMaxBytes: x.hold.ringMaxBytes } : {}),
               ...(x.hold.ringMaxLines !== undefined ? { ringMaxLines: x.hold.ringMaxLines } : {}),
               ...(x.hold.exitGraceMs !== undefined ? { exitGraceMs: x.hold.exitGraceMs } : {}),
+              ...(x.hold.idleExitMs !== undefined ? { idleExitMs: x.hold.idleExitMs } : {}),
             },
           }
         : {}),

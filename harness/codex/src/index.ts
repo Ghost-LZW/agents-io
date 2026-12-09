@@ -2,6 +2,7 @@ export { CodexHarness, CODEX_CAPS, CODEX_DECLARATIONS, DEFAULT_OPT_OUT, codexEnv
 export { CODEX_PAST_HEAD_BYTES, CODEX_PAST_PROBE_BYTES, CODEX_PAST_SCAN_MAX, codexFileIo, codexHomeOf, codexPastInfo, codexPastSessions, codexThreadNames, type CodexPastIo } from './past.js';
 export { readCodexItemDiff, readCodexItemDiffFile } from './item-diff.js';
 export { CODEX_LAUNCH_MATERIAL, codexHarnessModule, codexStateDir, type CodexLaunch } from './module.js';
+export { guardOwnServer, ownGuardCommand, runOwnGuardCli, type OwnGuardOptions } from './own-guard.js';
 export { connectUnix, defaultCodexSocket, defaultStateDir, ensureOwnServer, startDaemon, stopOwnServer, assertPrivateSocket } from './unix.js';
 export { CodexSession, classifySteerError, type CodexOpenOptions, type TurnSnapshot } from './session.js';
 export {

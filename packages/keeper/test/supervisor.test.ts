@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -2105,5 +2106,66 @@ describe('KeeperSupervisor state machine and control socket', () => {
     const forceOk = await client.update({ source: relB, force: true, waitProbation: true });
     expect(forceOk.ok).toBe(true);
     expect(keeper.getStatus().state).toBe('steady');
+  });
+});
+
+describe('KeeperSupervisor stops once what owns it is gone (AIO-3)', () => {
+  it('stops its serve child and reports why once the slots dir is removed #RS-11', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir, eventLogFile });
+
+    let gone: string | undefined;
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ownershipWatchMs: 50,
+      onOwnerGone: (why) => (gone = why),
+      ...fastTimings(),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    expect(keeper.getStatus().state).toBe('steady');
+    const servePid = readKeeperState(slotsDir).activePid!;
+    expect(isPidAlive(servePid)).toBe(true);
+
+    rmSync(slotsDir, { recursive: true, force: true });
+    await waitFor(() => gone !== undefined, 10_000);
+    expect(gone).toMatch(/removed/);
+    await waitFor(() => !isPidAlive(servePid), 5_000);
+    // Stopping wrote nothing back: the abandoned slots dir stays gone.
+    expect(existsSync(slotsDir)).toBe(false);
+  });
+
+  it('stops once keeper.sock is replaced, leaving the new socket in place #RS-11', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir, eventLogFile });
+
+    let gone: string | undefined;
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ownershipWatchMs: 50,
+      onOwnerGone: (why) => (gone = why),
+      ...fastTimings(),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const servePid = readKeeperState(slotsDir).activePid!;
+
+    const next = `${keeper.socketPath}.next`;
+    writeFileSync(next, '');
+    renameSync(next, keeper.socketPath);
+    await waitFor(() => gone !== undefined, 10_000);
+    expect(gone).toMatch(/replaced/);
+    await waitFor(() => !isPidAlive(servePid), 5_000);
+    expect(existsSync(keeper.socketPath)).toBe(true);
   });
 });

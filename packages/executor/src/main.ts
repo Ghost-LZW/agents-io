@@ -87,6 +87,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     const { runHoldDaemonCli } = await import('@agents-io/harness-claude-code');
     return runHoldDaemonCli(argv.slice(1));
   }
+  if (argv[0] === 'codex-own-guard') {
+    const { runOwnGuardCli } = await import('@agents-io/harness-codex');
+    return runOwnGuardCli(argv.slice(1));
+  }
   const USAGE = usage(prog);
   let parsed;
   try {
@@ -990,7 +994,7 @@ async function runExecutorSkillCommand(
 export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
   if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
   if (argv[0] === 'secret') return main(argv, env, 'aio');
-  if (argv[0] === 'hold-daemon') return main(argv, env, 'aio');
+  if (argv[0] === 'hold-daemon' || argv[0] === 'codex-own-guard') return main(argv, env, 'aio');
   if (argv[0] === 'skill') return runExecutorSkillCommand(argv.slice(1), env, o);
   if (argv[0] && REACH_CLI_COMMANDS.has(argv[0])) return runReachCli(argv, env);
   const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);

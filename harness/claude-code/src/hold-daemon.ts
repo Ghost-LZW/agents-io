@@ -2,8 +2,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs';
 import net, { type Server, type Socket } from 'node:net';
 import { basename, dirname } from 'node:path';
+import { pathIdentity, watchOwnership, type OwnershipWatch } from '@agents-io/protocol';
 import {
   DEFAULT_HOLD_EXIT_GRACE_MS,
+  DEFAULT_HOLD_IDLE_EXIT_MS,
   DEFAULT_HOLD_RING_MAX_BYTES,
   DEFAULT_HOLD_RING_MAX_LINES,
   HOLD_PROTOCOL_VERSION,
@@ -55,7 +57,19 @@ export interface HoldDaemonOptions {
   ringMaxBytes?: number;
   ringMaxLines?: number;
   exitGraceMs?: number;
+  /**
+   * The state directory that owns this daemon (`HoldOptions.stateDir`): once it is gone, the daemon
+   * stops. The socket path is always watched: once it is unlinked or replaced, the daemon stops.
+   */
+  stateDir?: string;
+  /** Stop after this long with no workers and no clients (default 5 min; 0 never). */
+  idleExitMs?: number;
+  /** How often the socket and state directory are checked (`watchOwnership`; default 3 s). */
+  watchEveryMs?: number;
 }
+
+/** Why a {@link HoldDaemon} stopped. */
+export type HoldDaemonStopReason = 'requested' | 'idle' | 'ownership';
 
 /**
  * Detached Unix-socket supervisor (`aio-hold`) that holds Claude Code CLI child processes across
@@ -66,12 +80,28 @@ export interface HoldDaemonOptions {
  * - Child `env` is received only over the `0600` Unix socket, never logged or passed in argv.
  * - `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` is always scrubbed from child `env`.
  * - Stdout payloads are kept strictly in a bounded in-memory ring buffer, never written to disk.
+ *
+ * Lifetime: it outlives the host that started it by design, but not what owns it. It stops (killing
+ * its workers) once its socket path is unlinked or replaced or its state directory is removed, since
+ * nothing could reach it again, and after `idleExitMs` with no workers and no clients
+ * (`ensureOwnHoldDaemon` starts it again on demand). A daemon serving workers on an intact socket
+ * never stops by itself.
  */
 export class HoldDaemon {
   private readonly socketPath: string;
   private readonly ringMaxBytes: number;
   private readonly ringMaxLines: number;
   private readonly exitGraceMs: number;
+  private readonly stateDir: string | undefined;
+  private readonly idleExitMs: number;
+  private readonly watchEveryMs: number | undefined;
+  private ownership: OwnershipWatch | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Device and inode of the socket this daemon bound: it unlinks only that one, never a successor's. */
+  private socketId: string | undefined;
+  private resolveDone!: (reason: HoldDaemonStopReason) => void;
+  /** Settles once the daemon has stopped, with why. */
+  readonly done: Promise<HoldDaemonStopReason> = new Promise((resolve) => (this.resolveDone = resolve));
   private readonly workers = new Map<string, HeldWorker>();
   private readonly clients = new Set<ClientConn>();
   private server: Server | undefined;
@@ -82,6 +112,9 @@ export class HoldDaemon {
     this.ringMaxBytes = Math.max(1024, opts.ringMaxBytes ?? DEFAULT_HOLD_RING_MAX_BYTES);
     this.ringMaxLines = Math.max(1, opts.ringMaxLines ?? DEFAULT_HOLD_RING_MAX_LINES);
     this.exitGraceMs = Math.max(100, opts.exitGraceMs ?? DEFAULT_HOLD_EXIT_GRACE_MS);
+    this.stateDir = opts.stateDir;
+    this.idleExitMs = Math.max(0, opts.idleExitMs ?? DEFAULT_HOLD_IDLE_EXIT_MS);
+    this.watchEveryMs = opts.watchEveryMs;
   }
 
   async start(): Promise<void> {
@@ -127,13 +160,49 @@ export class HoldDaemon {
       server.once('listening', onListening);
       server.listen(this.socketPath);
     });
+    this.socketId = pathIdentity(this.socketPath);
+    this.ownership = watchOwnership({
+      socketPath: this.socketPath,
+      ...(this.stateDir !== undefined ? { stateDir: this.stateDir } : {}),
+      ...(this.watchEveryMs !== undefined ? { everyMs: this.watchEveryMs } : {}),
+      onGone: (why) => {
+        process.stderr.write(`aio-hold: ${why}; stopping\n`);
+        void this.stop({ killWorkers: true, reason: 'ownership' });
+      },
+    });
+    this.armIdle();
   }
 
-  /** Stop accepting connections, kill all live workers (by default), and remove the socket. */
-  async stop(opts: { killWorkers?: boolean } = {}): Promise<void> {
+  /** Start (or restart) the idle countdown when nothing uses the daemon; clear it otherwise. */
+  private armIdle(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    if (this.closed || !this.server || this.idleExitMs <= 0) return;
+    if (this.workers.size > 0 || this.clients.size > 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.closed || this.workers.size > 0 || this.clients.size > 0) return;
+      void this.stop({ killWorkers: true, reason: 'idle' });
+    }, this.idleExitMs);
+    this.idleTimer.unref?.();
+  }
+
+  /**
+   * Stop accepting connections, kill all live workers (by default), and remove the socket if it is
+   * still the one this daemon bound.
+   */
+  async stop(opts: { killWorkers?: boolean; reason?: HoldDaemonStopReason } = {}): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     const killWorkers = opts.killWorkers !== false;
+    this.ownership?.stop();
+    this.ownership = undefined;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
 
     for (const c of [...this.clients]) {
       try {
@@ -185,13 +254,21 @@ export class HoldDaemon {
 
     const server = this.server;
     this.server = undefined;
-    if (server) {
+    const now = pathIdentity(this.socketPath);
+    const replaced = this.socketId !== undefined && now !== undefined && now !== this.socketId;
+    if (server && replaced) {
+      // Closing a listening Unix socket unlinks its path by name (libuv), which is now a successor's
+      // socket: leave the handle to the process exit instead. Nothing can reach it any more.
+      server.unref();
+    } else if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    try {
-      unlinkSync(this.socketPath);
-    } catch {
-      // already gone
+    if (!replaced) {
+      try {
+        unlinkSync(this.socketPath);
+      } catch {
+        // already gone (closing the server unlinks it)
+      }
     }
     const sockDir = dirname(this.socketPath);
     if (/^aio-h-\d+-[0-9a-f]{12}$/.test(basename(sockDir))) {
@@ -201,6 +278,7 @@ export class HoldDaemon {
         // Leave dir if non-empty or already gone.
       }
     }
+    this.resolveDone(opts.reason ?? 'requested');
   }
 
   /** Snapshot of tracked workers (primarily for diagnostics and tests). */
@@ -220,6 +298,7 @@ export class HoldDaemon {
   private onConnection(socket: Socket): void {
     const conn: ClientConn = { socket, greeted: false, buffer: '' };
     this.clients.add(conn);
+    this.armIdle();
     socket.setEncoding('utf8');
 
     socket.on('data', (chunk: string) => {
@@ -241,6 +320,7 @@ export class HoldDaemon {
           w.attached = undefined;
         }
       }
+      this.armIdle();
     };
     socket.on('close', cleanup);
     socket.on('error', cleanup);
@@ -410,6 +490,7 @@ export class HoldDaemon {
         worker.graceTimer = setTimeout(() => {
           worker.graceTimer = undefined;
           if (!worker.alive) this.workers.delete(worker.holdId);
+          this.armIdle();
         }, this.exitGraceMs);
         worker.graceTimer.unref?.();
       }
@@ -630,6 +711,8 @@ function parseCliArgs(argv: readonly string[]): HoldDaemonOptions {
   let ringMaxBytes: number | undefined;
   let ringMaxLines: number | undefined;
   let exitGraceMs: number | undefined;
+  let stateDir: string | undefined;
+  let idleExitMs: number | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -649,6 +732,13 @@ function parseCliArgs(argv: readonly string[]): HoldDaemonOptions {
       const n = Number(next);
       if (Number.isFinite(n) && n > 0) exitGraceMs = n;
       i++;
+    } else if (a === '--state-dir' && next) {
+      stateDir = next;
+      i++;
+    } else if (a === '--idle-exit-ms' && next) {
+      const n = Number(next);
+      if (Number.isFinite(n) && n >= 0) idleExitMs = n;
+      i++;
     }
   }
   if (!socketPath) throw new Error('aio-hold: missing required --socket <path>');
@@ -657,10 +747,15 @@ function parseCliArgs(argv: readonly string[]): HoldDaemonOptions {
     ...(ringMaxBytes !== undefined ? { ringMaxBytes } : {}),
     ...(ringMaxLines !== undefined ? { ringMaxLines } : {}),
     ...(exitGraceMs !== undefined ? { exitGraceMs } : {}),
+    ...(stateDir !== undefined ? { stateDir } : {}),
+    ...(idleExitMs !== undefined ? { idleExitMs } : {}),
   };
 }
 
-/** Run the `aio-hold` Unix-socket daemon CLI until `SIGTERM`/`SIGINT` stops it. */
+/**
+ * Run the `aio-hold` Unix-socket daemon CLI until `SIGTERM`/`SIGINT` stops it, or it stops by
+ * itself (its socket or `--state-dir` is gone, or it was idle for `--idle-exit-ms`).
+ */
 export async function runHoldDaemonCli(argv: readonly string[]): Promise<number> {
   let opts: HoldDaemonOptions;
   try {
@@ -685,6 +780,7 @@ export async function runHoldDaemonCli(argv: readonly string[]): Promise<number>
     };
     process.once('SIGTERM', shutdown);
     process.once('SIGINT', shutdown);
+    void daemon.done.then(() => resolve());
   });
   return 0;
 }
