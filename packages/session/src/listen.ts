@@ -2224,6 +2224,29 @@ export class ListenManager {
     return this.getConsent(target);
   }
 
+  /**
+   * One read by a session's agent (`session.read`, and `items.list` in session scope; RF-22): the
+   * same per-sender caps as a tell or ask (`perMinute`, `perHour`), counted in buckets of their own
+   * so reading never spends what telling has, nor the other way round. A slot is taken only when
+   * both windows allow it; a refusal says when to try again (`retryAt`).
+   */
+  takeReadQuota(reader: string): { ok: true } | { ok: false; message: string; retryAt: number } {
+    const windows = [
+      { key: JSON.stringify(['read-min', reader]), max: this.limits.perMinute, ms: 60_000, what: 'reads per minute' },
+      { key: JSON.stringify(['read-hr', reader]), max: this.limits.perHour, ms: 3_600_000, what: 'reads per hour' },
+    ];
+    for (const w of windows) {
+      if (this.peekRate(w.key, w.max, w.ms)) continue;
+      const now = this.now();
+      const r = this.q.rGet!.get(w.key) as { window_start: number } | undefined;
+      const retryAt = r ? Math.max(now, Number(r.window_start) + w.ms) : now;
+      const seconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
+      return { ok: false, message: `${reader} reached ${w.max} ${w.what}; retry in ${seconds} s (${new Date(retryAt).toISOString()})`, retryAt };
+    }
+    for (const w of windows) this.bumpRate(w.key, w.ms);
+    return { ok: true };
+  }
+
   /** Check whether the hourly pane line quota (`linePerHour`, default 4 / hour) allows a send without consuming it. */
   hasLineQuota(target: string, pane?: ObservePane): boolean {
     return this.peekRate(paneQuotaKey(target, pane), this.limits.linePerHour, 3_600_000);

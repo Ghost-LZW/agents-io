@@ -85,7 +85,7 @@ import {
   type IoRuleDraft,
   type IoRuleStanding,
   type IoRuleTestSample,
-  type ItemsListQuery,
+  ItemsListQuery,
   type RulesListArgs,
   type RulesRemoveResult,
   type DispatchedQuery,
@@ -194,7 +194,7 @@ import {
   type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
-  type SessionReadQuery,
+  SessionReadQuery,
   type SessionReadAnswer,
   type RefTarget,
   READ_PAGE_LIMIT_DEFAULT,
@@ -344,6 +344,8 @@ import {
   type BriefHeader,
   type BriefTurn,
   type Reduced,
+  isExternalInput,
+  isGroupInput,
 } from '@agents-io/session';
 import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type AnswerRequestResult, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
@@ -11528,6 +11530,8 @@ ${a.summary}` }],
     'session.tell',
     'session.ask',
     'agents.list',
+    'session.read',
+    'items.list',
   ]);
 
   /**
@@ -11773,6 +11777,19 @@ ${a.summary}` }],
       }
       case 'agents.list': {
         return { ok: true, value: this.agentsList(caller) };
+      }
+      case 'session.read': {
+        if (!check(SessionReadQuery, raw)) return badSchema(SessionReadQuery, raw);
+        return nonRetryable(await this.sessionReadAsAgent(caller, raw));
+      }
+      case 'items.list': {
+        if (!check(ItemsListQuery, raw)) return badSchema(ItemsListQuery, raw);
+        if (raw.sessionKey !== undefined && raw.sessionKey !== S) {
+          return { ok: false, code: 'forbidden', message: `session ${S} may only list its own items (RF-23)`, retryable: false };
+        }
+        const quota = this.listen.manager.takeReadQuota(S);
+        if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
+        return nonRetryable(this.ioItems.listOfSession(S, raw));
       }
       case 'wait.add': {
         const payload = { ...raw, waiter: raw.waiter ?? { session: S } };
@@ -14126,7 +14143,12 @@ ${a.summary}` }],
    * Never includes titles or conversation content (OV-8), never writes to `hub.log`, and caps at
    * `AGENTS_LIST_LIMIT` rows while preserving the caller's `you: true` row.
    */
-  agentsList(caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean }): AgentsListAnswer {
+  agentsList(
+    caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean },
+    opts: { only?: string } = {},
+  ): AgentsListAnswer {
+    // `only`: the one row this listing would give that session (`readableBy`, RF-22), nothing else computed.
+    const only = opts.only;
     const activeListeningByTarget = new Map<string, Set<ListenKind>>();
     for (const l of this.listen.manager.listListeners({}).listeners) {
       if (l.state !== 'active') continue;
@@ -14177,6 +14199,7 @@ ${a.summary}` }],
 
     for (const s of sessions) {
       const key = s.sessionKey;
+      if (only !== undefined && key !== only) continue;
       const isRun = key.startsWith('run:');
       if (isInternalStreamKey(key) && !isRun) continue;
       const isSelf = caller !== undefined && key === caller.session;
@@ -14240,6 +14263,7 @@ ${a.summary}` }],
     }
 
     for (const target of extraObservedTargets) {
+      if (only !== undefined && target !== only) continue;
       const isSelf = caller !== undefined && target === caller.session;
       const row = this.index.get(target);
       if (!isSelf) {
@@ -15456,9 +15480,9 @@ ${a.summary}` }],
    */
   async sessionRead(q: SessionReadQuery, origin: Origin): Promise<Outcome> {
     const owners = this.ownerPrincipals();
-    if (!this.ownerOrHost(origin, owners)) return refusal('not_allowed', 'reading another session is for an owner or a host connection', { reason: 'not_allowed' });
-    if ((q.ref === undefined) === (q.target === undefined)) return refusal('bad_request', 'give a handle (ref) or a target, one of them');
-    if (q.turn !== undefined && (q.before !== undefined || q.limit !== undefined)) return refusal('bad_request', 'turn goes alone: before and limit are for a page');
+    if (!this.ownerOrHost(origin, owners)) return refusal('not_allowed', 'reading another session is for an owner or a host connection, or a session\'s agent over its own pass (RF-22)', { reason: 'not_allowed' });
+    const shape = readShapeRefusal(q);
+    if (shape) return shape;
     let target: RefTarget;
     if (q.ref !== undefined) {
       const row = REF_HANDLE.test(q.ref) ? this.refs.get(q.ref) : undefined;
@@ -15466,6 +15490,106 @@ ${a.summary}` }],
       if (!row) return refusal('not_allowed', `no handle ${q.ref} here: read its session again for a new one`, { reason: 'not_allowed' });
       target = row.target;
     } else target = q.target!;
+    return this.readTarget(q, target, `person:${origin.principal?.id ?? 'host'}`, owners);
+  }
+
+  /**
+   * `session.read` from a session's agent (RF-22; docs/design/agent-reach/session-read.md): the same
+   * brief, page or turn the owner reads, of a session the reader could tell, held under the
+   * reader's own handle (`session:<key>`). Refused, before anything is read or minted: a reader that
+   * does not work for the owner alone (`worksForOwnerOnly`); a target that is not a row `aio agents`
+   * lists this reader with `can: tell` (itself included, and a session that does not exist: the two
+   * are not told apart); a target named other than by its session key; a handle another reader holds.
+   * Rate limited per reader like a tell (`takeReadQuota`). Each read is kept in the item record as
+   * kind `read` (who read which session, which part, never what), for the owner's `aio items`.
+   */
+  private async sessionReadAsAgent(
+    caller: { session: string; agent: string | undefined; machineId: string | null; observed: boolean; harness?: string },
+    q: SessionReadQuery,
+  ): Promise<Outcome> {
+    const S = caller.session;
+    const shape = readShapeRefusal(q);
+    if (shape) return shape;
+    if (q.target !== undefined && !('session' in q.target)) {
+      return refusal('unsupported', 'name the session by its key (a row of aio agents)', { reason: 'unsupported' });
+    }
+    // Every read past its shape counts, refused or not: probing costs what reading does.
+    const quota = this.listen.manager.takeReadQuota(S);
+    if (!quota.ok) return { ok: false, code: 'rate_limited', message: quota.message, retryable: true, detail: { reason: 'rate_limited', retryAt: quota.retryAt } };
+    if (!this.worksForOwnerOnly(S)) {
+      return refusal('not_allowed', `session ${S} has taken input from someone other than its owner (a guest, a stranger, a group, an outside agent, or an agent relaying one): it may not read other sessions`, { reason: 'not_allowed', reader: 'not_for_owner' });
+    }
+    let key: string;
+    if (q.ref !== undefined) {
+      const row = REF_HANDLE.test(q.ref) ? this.refs.get(q.ref) : undefined;
+      // Never given, dropped, malformed, or another reader's: not told apart.
+      if (!row || row.holder !== `session:${S}` || !('session' in row.target)) {
+        return refusal('not_allowed', `no handle ${q.ref} here for ${S}: read its session again for a new one`, { reason: 'not_allowed' });
+      }
+      key = row.target.session;
+    } else {
+      key = (q.target as { session: string }).session;
+    }
+    if (!this.readableBy(caller, key)) {
+      return refusal('not_allowed', `${key} is not a session ${S} may read: only a row aio agents lists with can=tell`, { reason: 'not_allowed' });
+    }
+    const r = await this.readTarget(q, { session: key }, `session:${S}`, this.ownerPrincipals());
+    if (r.ok) {
+      const a = r.value as SessionReadAnswer;
+      const part = a.mode === 'turn' ? `turn ${a.turns.first ?? '?'}` : a.turns.first !== undefined ? `turns ${a.turns.first}-${a.turns.last}` : 'no turns';
+      this.ioItems.recordOutcome({
+        id: `read:${randomUUID()}`,
+        kind: 'read',
+        at: Date.now(),
+        code: a.mode,
+        sessionKey: key,
+        summary: `${S} read ${key}: ${a.mode}, ${part} of ${a.turns.total} (${a.ref})`,
+        from: { sessionKey: S, sourceKind: caller.observed ? 'terminal' : 'session' },
+        rules: [],
+        destinations: [{ kind: 'agent', sessionKey: S, ...(caller.agent !== undefined ? { agent: caller.agent } : {}), outcome: 'delivered' }],
+      });
+    }
+    return r;
+  }
+
+  /**
+   * Whether a session's agent may read `target` (RF-22): exactly when `aio agents` lists it to this
+   * caller with `can` holding `tell` (never itself, nor a shared, isolated, ended, archived or `run:`
+   * session, nor an observed one without a listener). One rule with the listing, computed by it.
+   */
+  private readableBy(caller: { session: string; machineId: string | null; harness?: string; observed?: boolean }, target: string): boolean {
+    if (target === caller.session) return false;
+    return this.agentsList(caller, { only: target }).agents.some((a) => a.session === target && a.can.includes('tell'));
+  }
+
+  /**
+   * Whether session `S` works for its owner alone (RF-22), so it may read other sessions: it is not
+   * isolated or shared (RF-16: no non-owner person, not a group), and nothing it was handed came from
+   * outside the owner: no input from an outside agent (`peer`), without a principal, from a group or
+   * watched group, or relaying a turn that had any of these (`cause.carried`, never laundered). A
+   * hand-opened terminal session has no inputs on the host: what is typed there is the person's.
+   */
+  private worksForOwnerOnly(S: string): boolean {
+    if (this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S)) return false;
+    if (this.lanes.get(S)?.recentProvenance().some((p) => p.external || p.group)) return false;
+    const log = this.hub.log;
+    const head = log.head(S);
+    let cursor = log.floor(S);
+    while (cursor < head) {
+      const batch = log.read(S, cursor, 500);
+      if (!batch.length) break;
+      for (const e of batch) {
+        if (e.body.t !== 'input.admitted' || !e.body.input) continue;
+        const i = e.body.input;
+        if (i.origin.kind === 'peer' || isExternalInput(i) || isGroupInput(i)) return false;
+      }
+      cursor = batch[batch.length - 1]!.seq;
+    }
+    return true;
+  }
+
+  /** The read itself, once the reader may: the target's turns, reduced, and the holder's handle minted only when something was read. */
+  private async readTarget(q: SessionReadQuery, target: RefTarget, holder: string, owners: string[]): Promise<Outcome> {
     const got = await this.readTurnsOf(target, owners);
     if (!got.ok) return got;
     const home = homedir();
@@ -15477,7 +15601,7 @@ ${a.summary}` }],
       red = reducePage(got.turns, { home, limit: q.limit ?? READ_PAGE_LIMIT_DEFAULT, ...(q.before !== undefined ? { before: q.before } : {}) });
     }
     // Read: the reader's handle of the target now exists (one per reader and target, RF-9).
-    const ref = q.ref ?? this.refs.mint(`person:${origin.principal?.id ?? 'host'}`, got.target);
+    const ref = q.ref ?? this.refs.mint(holder, got.target);
     if (q.ref !== undefined) this.refs.touch(q.ref);
     red ??= reduceBrief(got.turns, { home, ref });
     const mode = q.turn !== undefined ? ('turn' as const) : q.before !== undefined || q.limit !== undefined ? ('page' as const) : ('brief' as const);
@@ -17415,4 +17539,11 @@ function toScheduleView(s: Schedule): ScheduleView {
     ...(s.pauseReason !== undefined ? { pauseReason: s.pauseReason } : {}),
     ...(s.wakeStanding !== undefined ? { wakeStanding: s.wakeStanding } : {}),
   });
+}
+
+/** What every `session.read` is refused for its shape alone, whoever reads: a handle and a target, or neither; a turn with a page. */
+function readShapeRefusal(q: SessionReadQuery): Outcome | undefined {
+  if ((q.ref === undefined) === (q.target === undefined)) return refusal('bad_request', 'give a handle (ref) or a target, one of them');
+  if (q.turn !== undefined && (q.before !== undefined || q.limit !== undefined)) return refusal('bad_request', 'turn goes alone: before and limit are for a page');
+  return undefined;
 }

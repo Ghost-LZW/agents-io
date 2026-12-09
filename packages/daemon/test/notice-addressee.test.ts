@@ -390,7 +390,7 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     expect(deliveredToParent.items.every((it) => it.target === parentKey)).toBe(true);
   });
 
-  it('Items 3 & 4: unified io.items records every kind, isolates unmatched channel/webhook messages from owner inbox, enforces strict ACLs, works via KernelContext.items & aio items CLI, and persists across restart #ID-10 #PB-1 #PB-7', async () => {
+  it('Items 3 & 4: unified io.items records every kind, isolates unmatched channel/webhook messages from owner inbox, enforces strict ACLs, works via KernelContext.items & aio items CLI, and persists across restart #ID-10 #PB-1 #PB-7 #RF-23', async () => {
     const dir = tmp('aio-items-e2e-');
     let modCtx: KernelContext | undefined;
     const liveItems: IoItemRecord[] = [];
@@ -639,9 +639,17 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
       ok: false,
       error: { code: 'forbidden' },
     });
-    // - Session token caller -> forbidden
+    // - Session token caller -> its own session's items only; another session's -> forbidden (RF-23)
     const sessClient = await connectSessionClient(w1, 'chat:s2', 'chat');
-    expect(await sessClient.exchange({ type: 'items.list' })).toMatchObject({
+    const own = (await sessClient.exchange({ type: 'items.list', limit: 100 })) as { ok: boolean; value?: { items: IoItemRecord[] } };
+    expect(own.ok).toBe(true);
+    expect(own.value!.items.length).toBeGreaterThan(0);
+    expect(
+      own.value!.items.every(
+        (i) => i.sessionKey === 'chat:s2' || i.from.sessionKey === 'chat:s2' || i.destinations.some((d) => d.kind === 'agent' && d.sessionKey === 'chat:s2'),
+      ),
+    ).toBe(true);
+    expect(await sessClient.exchange({ type: 'items.list', sessionKey: 'observe:term-audit' })).toMatchObject({
       ok: false,
       error: { code: 'forbidden' },
     });

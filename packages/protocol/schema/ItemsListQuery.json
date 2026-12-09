@@ -45,6 +45,10 @@
         {
           "const": "reminder",
           "type": "string"
+        },
+        {
+          "const": "read",
+          "type": "string"
         }
       ]
     },
@@ -84,6 +88,10 @@
           },
           {
             "const": "reminder",
+            "type": "string"
+          },
+          {
+            "const": "read",
             "type": "string"
           }
         ]

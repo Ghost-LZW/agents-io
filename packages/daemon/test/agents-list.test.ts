@@ -151,7 +151,7 @@ async function seedHostedSession(gw: Gateway, sessionKey: string, title?: string
 }
 
 describe('agents.list / aio agents (#RF-21)', () => {
-  it('enforces session-scope vs owner visibility, unadopted machineId join, OV-8 no-titles, zero hub.log writes, and isolated/shared refusal #RF-21', async () => {
+  it('enforces session-scope vs owner visibility, unadopted machineId join, OV-8 no-titles, zero hub.log writes, and isolated/shared refusal; a hand-opened caller reads only what it can tell #RF-21 #RF-22 #RF-23', async () => {
     const dir = tmpDir();
     const socketPath = join(dir, 'aio.sock');
     const homeObsCwd = join(homedir(), 'work', 'unadopted-proj');
@@ -461,6 +461,20 @@ describe('agents.list / aio agents (#RF-21)', () => {
     });
     expect(witnessedAns.agents.some((a) => a.session === 's:peer' && a.can.includes('ask'))).toBe(true);
     expect(witnessedAns.agents.some((a) => a.session === unadoptedSilent)).toBe(false);
+
+    // RF-22, RF-23: the same hand-opened caller reads what its listing lets it tell, nothing else,
+    // and lists its own items; reading writes nothing to hub.log (checked below).
+    const asWitness = { as: { session: unadoptedSelf, harness: 'claude-code' } };
+    const witnessedRead = await gw.handleSessionRpc(asWitness, 'session.read', { target: { session: 's:peer' } }, { machineId: MACHINE_ID });
+    expect(witnessedRead).toMatchObject({ ok: true, value: { mode: 'brief', target: { session: 's:peer' } } });
+    expect((witnessedRead as { ok: true; value: { text: string } }).value.text).not.toContain('Peer Secret Title');
+    for (const key of [unadoptedSilent, adoptedSilent, 's:isolated', 's:group:shared']) {
+      const r = await gw.handleSessionRpc(asWitness, 'session.read', { target: { session: key } }, { machineId: MACHINE_ID });
+      expect(r, key).toMatchObject({ ok: false, code: 'not_allowed' });
+    }
+    const witnessedItems = await gw.handleSessionRpc(asWitness, 'items.list', {}, { machineId: MACHINE_ID });
+    expect(witnessedItems).toMatchObject({ ok: true });
+    expect(await gw.handleSessionRpc(asWitness, 'items.list', { sessionKey: 's:peer' }, { machineId: MACHINE_ID })).toMatchObject({ ok: false, code: 'forbidden' });
 
     // 3. Isolated and shared callers are refused `forbidden`
     const { token: isoTok } = gw.sessionTokens.mint({ hostId: HOST_ID, sessionKey: 's:isolated', agent: 'main', machineId: null, bid: 'b2' });
