@@ -12,7 +12,7 @@ export const FAKE_BOT = fileURLToPath(new URL('./fixtures/fake-create-lark-bot.m
 
 export type Api = (path: string, init?: { method?: string; json?: unknown }) => Promise<{ status: number; body: any }>;
 
-export async function live(o: { liveChannels?: boolean; raw?: Record<string, unknown>; consoleEnv?: NodeJS.ProcessEnv; channelAdapter?: (ch: ResolvedChannel) => FakeChannel | undefined; channelStartGraceMs?: number; script?: FakeTurnScript } = {}) {
+export async function live(o: { liveChannels?: boolean; raw?: Record<string, unknown>; consoleEnv?: NodeJS.ProcessEnv; channelAdapter?: (ch: ResolvedChannel) => FakeChannel | undefined; channelStartGraceMs?: number; configWatchDebounceMs?: number; script?: FakeTurnScript } = {}) {
   const raw = o.raw ?? {};
   const w = await daemon({
     ...(o.script ? { script: o.script } : {}),
@@ -21,6 +21,7 @@ export async function live(o: { liveChannels?: boolean; raw?: Record<string, unk
     ...(o.consoleEnv ? { consoleEnv: o.consoleEnv } : {}),
     ...(o.channelAdapter ? { channelAdapter: o.channelAdapter } : {}),
     channelStartGraceMs: o.channelStartGraceMs ?? 100,
+    ...(o.configWatchDebounceMs !== undefined ? { gateway: { configWatchDebounceMs: o.configWatchDebounceMs } } : {}),
   });
   const api: Api = async (path, init = {}) => {
     const r = await fetch(w.gw.console!.url + path, {

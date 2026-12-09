@@ -72,7 +72,7 @@ export interface ConsoleHost {
   /** What modules add (`AdminContribution.routes`), served after the core routes; a path both serve is the core's. */
   readonly routes?: readonly ContributedRoute[];
   /** `console.liveChannels`: apply the file's `channels` to the running daemon after a `PUT`. */
-  applyChannels?(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied } | undefined>;
+  applyChannels?(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied; restartSections?: string[] } | undefined>;
 }
 
 export interface ConsoleServerOptions {
@@ -158,6 +158,8 @@ export interface ConsoleConfigStore extends ConfigAccess {
   channelsApplied(doc: unknown): void;
   /** `live` when the running daemon matches `doc`, else `restart`. */
   appliedOf(doc: unknown): 'live' | 'restart';
+  /** Top-level config sections outside `channels` that differ from the running daemon (take effect at the next start). */
+  pendingRestartSections?(doc: unknown): string[];
 }
 
 /** What serves the console API for a gateway (`GatewayOptions.consoleFactory`): `@agents-io/console`'s `consoleFactory`. */

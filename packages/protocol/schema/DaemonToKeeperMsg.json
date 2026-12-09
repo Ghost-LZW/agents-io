@@ -247,6 +247,124 @@
         },
         "adoptSupported": {
           "type": "boolean"
+        },
+        "configFollow": {
+          "type": "object",
+          "required": [
+            "state",
+            "at"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "ok",
+                  "type": "string"
+                },
+                {
+                  "const": "invalid",
+                  "type": "string"
+                }
+              ]
+            },
+            "at": {
+              "type": "number"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "applied": {
+              "anyOf": [
+                {
+                  "const": "live",
+                  "type": "string"
+                },
+                {
+                  "const": "restart",
+                  "type": "string"
+                }
+              ]
+            },
+            "restartSections": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "message": {
+              "type": "string"
+            },
+            "channels": {
+              "type": "object",
+              "required": [
+                "started",
+                "stopped"
+              ],
+              "properties": {
+                "started": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "stopped": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "failed": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account",
+                      "error"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      },
+                      "error": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -331,6 +449,260 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "configFollow": {
+          "type": "object",
+          "required": [
+            "state",
+            "at"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "ok",
+                  "type": "string"
+                },
+                {
+                  "const": "invalid",
+                  "type": "string"
+                }
+              ]
+            },
+            "at": {
+              "type": "number"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "applied": {
+              "anyOf": [
+                {
+                  "const": "live",
+                  "type": "string"
+                },
+                {
+                  "const": "restart",
+                  "type": "string"
+                }
+              ]
+            },
+            "restartSections": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "message": {
+              "type": "string"
+            },
+            "channels": {
+              "type": "object",
+              "required": [
+                "started",
+                "stopped"
+              ],
+              "properties": {
+                "started": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "stopped": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "failed": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account",
+                      "error"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      },
+                      "error": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
+        "configFollow"
+      ],
+      "properties": {
+        "t": {
+          "const": "config.status",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "configFollow": {
+          "type": "object",
+          "required": [
+            "state",
+            "at"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "ok",
+                  "type": "string"
+                },
+                {
+                  "const": "invalid",
+                  "type": "string"
+                }
+              ]
+            },
+            "at": {
+              "type": "number"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "applied": {
+              "anyOf": [
+                {
+                  "const": "live",
+                  "type": "string"
+                },
+                {
+                  "const": "restart",
+                  "type": "string"
+                }
+              ]
+            },
+            "restartSections": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "message": {
+              "type": "string"
+            },
+            "channels": {
+              "type": "object",
+              "required": [
+                "started",
+                "stopped"
+              ],
+              "properties": {
+                "started": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "stopped": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "failed": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "account",
+                      "error"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "account": {
+                        "type": "string"
+                      },
+                      "error": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

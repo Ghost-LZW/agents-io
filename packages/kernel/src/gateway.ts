@@ -71,6 +71,7 @@ import {
   type SessionGitStatusQuery,
   type SessionItemDiffQuery,
   type Attention,
+  type ConfigFollowStatus,
   type ReplayProgress,
   type BackendAccess,
   type DispatchRecord,
@@ -354,6 +355,7 @@ import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-lo
 import { descriptorAdmin } from './module-channel.js';
 import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type ConsoleConfig, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
+import { ConfigFileWatcher } from './config-watcher.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
 import { tenantChannelModuleMeta, type ChannelRegistry, type DefaultEvidence } from './channel-registry.js';
@@ -552,6 +554,11 @@ export interface GatewayOptions {
    */
   channelStartGraceMs?: number;
   /**
+   * `console.liveChannels`: debounce window in ms for following on-disk config/env file changes
+   * (default 200; tests).
+   */
+  configWatchDebounceMs?: number;
+  /**
    * Test hooks (`test.replay`, `test.fault`; HOSTS §4.3, SE-6): `aio serve` turns them on only
    * with AIO_TEST_HOOKS=1 in its environment. Default off: the frames answer `test_hooks_off`.
    */
@@ -641,6 +648,7 @@ export interface GatewayHealthProbe {
   channelsDisconnected: number;
   channelsTotal: number;
   channels: GatewayChannelHealth[];
+  configFollow?: ConfigFollowStatus;
 }
 
 /** Outcome of a local command, mapped 1:1 onto a `result` frame. */
@@ -1103,8 +1111,11 @@ export class Gateway {
   private storesClosed = false;
   private hostLock: HostLock | undefined;
   private latestSlotsStatus: HostSlotsStatus | undefined;
+  private configFollow: ConfigFollowStatus | undefined;
+  private configWatcher: ConfigFileWatcher | undefined;
   private readonly timerChangeSubs = new Set<(ev: TimerChangeEvent) => void>();
   private readonly slotChangeSubs = new Set<(status: HostSlotsStatus) => void>();
+  private readonly configFollowSubs = new Set<(status: ConfigFollowStatus) => void>();
   /** Feature `feed.turns`: start timestamp (ms) of live turns seen since daemon startup (`sessionKey\0turnId -> ts`). */
   /** Live active turns observed in this daemon process (`sessionKey` -> turn tracking for feature `feed.turns`). */
   private readonly liveTurns = new Map<
@@ -3020,6 +3031,21 @@ export class Gateway {
       // Schedules fire once what they send through runs: the channels, and the modules that send a
       // client's schedule as that client (SC-1: a firing that found none would be over, failed).
       gw.schedules.start();
+      // Follow on-disk config & env file changes when `console.liveChannels` is on (CF-2).
+      // Tenants are excluded because `Tenants` forces `liveChannels: true` internally for `tenant.apply`.
+      if (gw.configStore && gw.o.config.console.liveChannels && !gw.o.config.tenant) {
+        gw.configWatcher = new ConfigFileWatcher({
+          configPath: gw.configStore.path,
+          ...(gw.o.config.source?.envFile ? { envFile: gw.o.config.source.envFile } : {}),
+          ...(gw.o.config.tenant ? { pinnedEnv: true } : {}),
+          ...(o.configWatchDebounceMs !== undefined ? { debounceMs: o.configWatchDebounceMs } : {}),
+          onChange: () => {
+            if (!gw.stopped) void gw.applyChannels();
+          },
+          log: (level, msg) => gw.log(level, msg),
+        });
+        gw.configWatcher.start();
+      }
     } catch (e) {
       await gw.stop().catch(() => undefined);
       throw e;
@@ -3100,6 +3126,32 @@ export class Gateway {
     return () => {
       this.slotChangeSubs.delete(fn);
     };
+  }
+
+  /** Latest config-file follow / live-apply status (when `console.liveChannels` is on). */
+  get configFollowStatus(): ConfigFollowStatus | undefined {
+    return this.configFollow ? structuredClone(this.configFollow) : undefined;
+  }
+
+  /** Subscribe to config-file follow / live-apply status updates (e.g. keeper IPC notifications). */
+  onConfigFollowChange(fn: (status: ConfigFollowStatus) => void): () => void {
+    this.configFollowSubs.add(fn);
+    return () => {
+      this.configFollowSubs.delete(fn);
+    };
+  }
+
+  private setConfigFollow(status: ConfigFollowStatus): void {
+    const copy = structuredClone(status);
+    this.configFollow = copy;
+    if (this.configFollowSubs.size === 0) return;
+    for (const fn of [...this.configFollowSubs]) {
+      try {
+        fn(structuredClone(copy));
+      } catch {
+        // subscriber failure must not break config reload
+      }
+    }
   }
 
   /** Push a fresh keeper slot status snapshot (TS-10) to `AdminStatus.slots`, `host.slots.status`, `KernelContext.slots.onChange`, and opted-in host connections. */
@@ -3191,6 +3243,7 @@ export class Gateway {
       channelsDisconnected,
       channelsTotal,
       channels,
+      ...(this.configFollow !== undefined ? { configFollow: structuredClone(this.configFollow) } : {}),
     };
   }
 
@@ -3442,6 +3495,7 @@ export class Gateway {
       ...(modules.fields as Partial<AdminStatus>),
       modules: modules.modules,
       ...(slots !== undefined ? { slots } : {}),
+      ...(this.configFollow !== undefined ? { configFollow: structuredClone(this.configFollow) } : {}),
     };
   }
 
@@ -6674,17 +6728,37 @@ ${a.summary}` }],
    * is `failed` (it runs from the next start). Returns undefined when it is off, there is no
    * config file, or the file does not resolve.
    */
-  applyChannels(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied } | undefined> {
+  applyChannels(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied; restartSections?: string[] } | undefined> {
     const p = this.applying.then(() => this.applyChannelsNow());
     this.applying = p.catch(() => undefined);
     return p;
   }
 
-  private async applyChannelsNow(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied } | undefined> {
+  private async applyChannelsNow(): Promise<{ applied: 'live' | 'restart'; channels: AdminChannelsApplied; restartSections?: string[] } | undefined> {
     const store = this.configStore;
     if (this.stopped || !store || !this.o.config.console.liveChannels) return undefined;
-    const cur = store.read();
-    if (cur.parseError) return undefined;
+    this.configWatcher?.syncFingerprint();
+    let cur: { raw: unknown; revision: string; parseError?: string };
+    try {
+      cur = store.read();
+    } catch (e) {
+      const error = (e as Error).message;
+      this.log('warn', `config not applied (running config unchanged): ${error}`);
+      this.setConfigFollow({ state: 'invalid', at: Date.now(), error, message: 'invalid config file; running config unchanged' });
+      return undefined;
+    }
+    if (cur.revision === 'none') {
+      const error = `config file ${store.path} is missing`;
+      this.log('warn', `config not applied (running config unchanged): ${error}`);
+      this.setConfigFollow({ state: 'invalid', at: Date.now(), error, message: 'invalid config file; running config unchanged' });
+      return undefined;
+    }
+    if (cur.parseError) {
+      const error = `the config file is not valid JSON: ${cur.parseError}`;
+      this.log('warn', `config not applied (running config unchanged): ${error}`);
+      this.setConfigFollow({ state: 'invalid', at: Date.now(), revision: cur.revision, error, message: 'invalid config file; running config unchanged' });
+      return undefined;
+    }
     let next: ResolvedChannel[];
     let registry: ChannelRegistry;
     try {
@@ -6693,7 +6767,9 @@ ${a.summary}` }],
         channelRegistry: registry,
       } = await store.resolveImported(cur.raw));
     } catch (e) {
-      this.log('warn', `config channels not applied: ${(e as Error).message}`);
+      const error = (e as Error).message;
+      this.log('warn', `config not applied (running config unchanged): ${error}`);
+      this.setConfigFollow({ state: 'invalid', at: Date.now(), revision: cur.revision, error, message: 'invalid config file; running config unchanged' });
       return undefined;
     }
     const ref = (c: ResolvedChannel) => ({ type: c.type, account: c.account });
@@ -6767,7 +6843,21 @@ ${a.summary}` }],
       const list = (xs: { type: string; account: string }[]) => xs.map((x) => `${x.type} (${x.account})`).join(', ') || 'none';
       this.log('info', `channels applied live: started ${list(out.started)}; stopped ${list(out.stopped)}${failed.length ? `; failed ${list(failed)}` : ''}`);
     }
-    return { applied: store.appliedOf(cur.raw), channels: out };
+    const applied = store.appliedOf(cur.raw);
+    const restartSections = store.pendingRestartSections?.(cur.raw) ?? [];
+    const message = restartSections.length > 0 ? `takes effect at the next start: ${restartSections.join(', ')}` : undefined;
+    if (restartSections.length > 0) {
+      this.log('info', `config changes outside channels (${restartSections.join(', ')}) — takes effect at the next start`);
+    }
+    this.setConfigFollow({
+      state: 'ok',
+      at: Date.now(),
+      revision: cur.revision,
+      applied,
+      ...(restartSections.length > 0 ? { restartSections, message } : {}),
+      channels: out,
+    });
+    return { applied, channels: out, ...(restartSections.length > 0 ? { restartSections } : {}) };
   }
 
   private assertTenantChannelClaimable(ch: ResolvedChannel, index: number, registry: ChannelRegistry): void {
@@ -16210,6 +16300,10 @@ ${a.summary}` }],
     const stopReason = handover ? 'host handover' : 'gateway stopping';
 
     try {
+      runSafe('configWatcher.close', () => {
+        this.configWatcher?.close();
+        this.configWatcher = undefined;
+      });
       for (const t of this.parkedTimers.values()) clearTimeout(t);
       this.parkedTimers.clear();
       // No firing from here (SC-1): one due now waits for the next start; one running ends before modules/stores stop.

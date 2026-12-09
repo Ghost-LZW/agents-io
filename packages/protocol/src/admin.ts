@@ -1,7 +1,7 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { SessionInfo } from './client.js';
 import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, RouteExplanation } from './host.js';
-import { HostSlotsStatus } from './slots.js';
+import { ConfigFollowStatus, HostSlotsStatus } from './slots.js';
 import { Topic } from './topic.js';
 import { Watch } from './watch.js';
 
@@ -165,6 +165,8 @@ export const AdminStatus = Type.Object({
   ),
   /** Two-slot keeper status when running under `aio host keep` (absent for standalone daemons). */
   slots: Type.Optional(HostSlotsStatus),
+  /** Latest config-file follow / live-apply status when `console.liveChannels` is on. */
+  configFollow: Type.Optional(ConfigFollowStatus),
 });
 export type AdminStatus = Static<typeof AdminStatus>;
 
@@ -242,6 +244,8 @@ export const AdminConfigPutResult = Type.Object({
   applied: Type.Union([Type.Literal('live'), Type.Literal('restart')]),
   /** What applying the channels did (`console.liveChannels`); absent when it is off. */
   channels: Type.Optional(AdminChannelsApplied),
+  /** Top-level config sections outside `channels` that differ from the running daemon (take effect at the next start). */
+  restartSections: Type.Optional(Type.Array(Type.String())),
 });
 export type AdminConfigPutResult = Static<typeof AdminConfigPutResult>;
 

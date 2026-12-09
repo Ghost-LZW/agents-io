@@ -528,6 +528,87 @@ export async function runUpdateCommand(opts: {
   }
 }
 
+export async function runReloadCommand(opts: {
+  wait?: boolean;
+  waitProbation?: boolean;
+  probation?: string;
+  timeout?: string;
+  slotsDir?: string;
+  stateDir: string;
+  json: boolean;
+  prog?: string;
+}): Promise<number> {
+  const prog = opts.prog ?? 'aio-exec';
+  let probationMs: number | undefined;
+  let explicitTimeoutMs: number | undefined;
+  try {
+    if (opts.probation !== undefined) probationMs = parseDurationMs(opts.probation);
+    if (opts.timeout !== undefined) explicitTimeoutMs = parseDurationMs(opts.timeout);
+  } catch (err) {
+    return emitErrorOutput(prog, opts.json, {
+      code: 'usage',
+      message: (err as Error).message,
+      exitCode: 2,
+    });
+  }
+
+  const timeoutMs =
+    explicitTimeoutMs ??
+    (opts.waitProbation ? (probationMs ?? DEFAULT_EXECUTOR_PROBATION_MS) + 120_000 : 120_000);
+  const resolvedSlotsDir = opts.slotsDir ? resolve(opts.slotsDir) : defaultSlotsDir(opts.stateDir);
+  const client = new KeeperControlClient(keeperSocketPath(resolvedSlotsDir), {
+    commandHintPrefix: 'aio exec',
+  });
+
+  try {
+    const resp = await client.reload(
+      {
+        ...(probationMs !== undefined ? { probationMs } : {}),
+        ...(opts.wait ? { wait: true } : {}),
+        ...(opts.waitProbation ? { waitProbation: true } : {}),
+      },
+      {
+        timeoutMs,
+        onProgress: opts.json
+          ? undefined
+          : (ev) => {
+              const msg = ev.message ? `: ${ev.message}` : '';
+              process.stderr.write(`[exec] ${ev.event}${msg}\n`);
+            },
+      },
+    );
+
+    if (!resp.ok) {
+      return emitErrorOutput(prog, opts.json, {
+        code: resp.code ?? 'reload_failed',
+        message: resp.error ?? 'reload failed',
+        exitCode: resp.exitCode || 1,
+        hint: resp.hint,
+        status: resp.status,
+      });
+    }
+
+    if (opts.json) {
+      process.stdout.write(JSON.stringify({ ok: true, status: resp.status }, null, 2) + '\n');
+    } else if (resp.status) {
+      process.stdout.write(formatHumanKeeperStatus(resp.status) + '\n');
+    } else {
+      process.stdout.write('ok\n');
+    }
+    return resp.exitCode;
+  } catch (err) {
+    if (err instanceof KeeperControlError) {
+      return emitErrorOutput(prog, opts.json, {
+        code: err.code,
+        message: err.message,
+        exitCode: err.exitCode,
+        hint: err.hint,
+      });
+    }
+    throw err;
+  }
+}
+
 export async function runRollbackCommand(opts: {
   wait?: boolean;
   waitProbation?: boolean;

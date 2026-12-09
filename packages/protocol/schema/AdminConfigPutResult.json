@@ -122,6 +122,12 @@
           }
         }
       }
+    },
+    "restartSections": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

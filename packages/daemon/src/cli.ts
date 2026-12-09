@@ -341,7 +341,7 @@ console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config 
   aio console-link                                                    (prints a one-time login URL, valid 5 min)
 
 two-slot host updates (keeper supervisor, updates, probation & rollback; docs/DEPLOY.md)
-  aio host      keep | status | check | preflight | update <source> | rollback | restore-backup | version | keeper-reload
+  aio host      keep | status | check | preflight | update <source> | reload | rollback | restore-backup | version | keeper-reload
                                                                       (aio host --help: all subcommands and exit codes)
   aio --version                                                       (also -V: print version, protocol & schema versions)
 
