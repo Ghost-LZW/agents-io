@@ -161,6 +161,10 @@ describe('launch material: the command and its answer', () => {
     expect(checkLaunchAnswer([ok], 'command')).toMatchObject({ ok: false, reason: 'invalid' });
     expect(checkLaunchAnswer({ ...ok, rev: 'has space' }, 'command')).toMatchObject({ ok: false, reason: 'invalid' });
     expect(checkLaunchAnswer({ ...ok, rev: 'x'.repeat(129) }, 'command')).toMatchObject({ ok: false, reason: 'invalid' });
+    expect(checkLaunchAnswer({ ...ok, rev: '' }, 'command')).toMatchObject({ ok: false, reason: 'invalid' });
+    expect(checkLaunchAnswer({ v: 1, rev: '', instructions: '' }, 'command')).toEqual({ ok: true, value: { source: 'command', rev: '', instructions: '', ignored: [] } });
+    expect(checkLaunchAnswer({ v: 1, rev: '', instructions: '', layers: [], notes: [] }, 'command')).toEqual({ ok: true, value: { source: 'command', rev: '', instructions: '', ignored: ['layers', 'notes'] } });
+    expect(checkLaunchAnswer({ v: 1, rev: '', instructions: '', env: {} }, 'command')).toMatchObject({ ok: false, reason: 'forbidden' });
     expect(checkLaunchAnswer({ ...ok, instructions: 3 }, 'command')).toMatchObject({ ok: false, reason: 'invalid' });
     const sha = 'a'.repeat(8) + '0123456789abcdef0123456789abcdef';
     expect(checkLaunchAnswer({ ...ok, rev: sha }, 'command')).toMatchObject({ ok: true, value: { rev: sha } });
@@ -241,8 +245,12 @@ describe('launch material: applied to a launch', () => {
     // A pane reads no options.sdk; over 96 KiB in its one argument: too large.
     expect(applyLaunchMaterial({ ...base, options: sdk }, m, { support: CLAUDE, hosting: 'pane' })).toMatchObject({ ok: true, args: { instructions: 'MATERIAL' } });
     expect(applyLaunchMaterial({ ...base, instructions: 'o'.repeat(90 * 1024) }, material('m'.repeat(8 * 1024)), { support: CLAUDE, hosting: 'pane' })).toMatchObject({ ok: false, reason: 'too_large' });
-    // Empty instructions: nothing appended, the rev still set.
+    // Empty instructions: nothing appended, the rev still set; empty rev + empty instructions: untouched, no env set.
     expect(applyLaunchMaterial({ ...base, instructions: 'OWN' }, material(''), { support: CLAUDE, hosting: 'headless' })).toEqual({ ok: true, args: { ...base, instructions: 'OWN', env: { LAUNCH_MATERIAL_REV: 'r-1' } } });
+    const untouched = { ...base, instructions: 'OWN' };
+    const noMat = applyLaunchMaterial(untouched, { source: 'command', rev: '', instructions: '', ignored: [] }, { support: CLAUDE, hosting: 'headless' });
+    expect(noMat).toEqual({ ok: true, args: untouched });
+    expect(noMat.ok && noMat.args).toBe(untouched);
   });
 
   it('without the section, for another kind, the isolated posture or an ephemeral turn: the very same arguments and nothing asked; skip says why and opens as without; refuse fails launch_material_failed #PL-12', async () => {
@@ -287,6 +295,11 @@ describe('launch material: applied to a launch', () => {
     const runs = s.runs().length;
     expect(await prepareLaunch(src, { ...args, run: { ...args.run, model: '-rf' } }, { kind: 'codex', support: CODEX, hosting: 'headless' })).toMatchObject({ ok: true, outcome: { state: 'skipped', reason: 'invalid_request' } });
     expect(s.runs()).toHaveLength(runs);
+    // An explicit empty answer (`{ v: 1, rev: "", instructions: "" }`): nothing to deliver; neither skipped nor refused even under refuse.
+    s.answer({ v: 1, rev: '', instructions: '' });
+    const empty = await prepareLaunch(new LaunchMaterialSource(() => s.section('answer', { onFail: 'refuse' })), args, { kind: 'claude-code', support: CLAUDE, hosting: 'headless' });
+    expect(empty).toEqual({ ok: true, args });
+    expect(empty.ok && empty.args).toBe(args);
   });
 
   it('one budget per launch: a wait for a turn (four run at once) spends it, so a fifth launch is timeout within its budget, not after a whole slot #PL-12', async () => {
