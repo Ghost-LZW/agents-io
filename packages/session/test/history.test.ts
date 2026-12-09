@@ -102,7 +102,12 @@ describe('history on mention', () => {
     expect(w.asked).toEqual([['g-at1', 'chat']]);
     expect(texts(w.turns[0]!.inputs)).toEqual(['before the bot was asked', 'seen while listening', '@bot hi']);
     expect(w.turns[0]!.inputs[0]!.channelContext).toMatchObject({ context: true, history: 'chat' });
-    expect(texts(w.turns[1]!.inputs)).toEqual(['@bot again']);
+    // The group's second turn and the DM's turn run in two sessions: which one starts first is not fixed, so
+    // each is found by its session and not by its place in the list.
+    const groupKey = w.turns[0]!.key;
+    const later = w.turns.slice(1);
+    expect(later.filter((t) => t.key === groupKey).map((t) => texts(t.inputs))).toEqual([['@bot again']]);
+    expect(later.filter((t) => t.key !== groupKey).map((t) => texts(t.inputs))).toEqual([['hello']]);
   });
 
   it('a later topic of the conversation (/new) is a fresh start: no history for it #IN-9 #TP-1', async () => {
