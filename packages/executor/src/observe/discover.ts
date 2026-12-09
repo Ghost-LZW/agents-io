@@ -808,6 +808,26 @@ export class Discovery {
         if (foundAny) codexOpenMap.set(outer, { ...(cwd ? { cwd } : {}), files });
       }
     }
+    // Pre-scan live agy processes so we can detect when herdr reports a colliding workspace id across
+    // multiple agy panes, while still allowing a non-colliding herdr id to supersede argv after /clear.
+    const agyHerdrCounts = new Map<string, number>();
+    const agyHintOwners = new Map<string, Set<string>>();
+    for (const { row, anc } of agents) {
+      if (anc.parentSame || harnessOf(row.command) !== 'agy') continue;
+      const owner = `pid:${row.pid}:${row.startSec}`;
+      const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
+      const hId = pane?.session ? this.herdrSessionId(pane.session, 'agy') : undefined;
+      if (hId) agyHerdrCounts.set(hId, (agyHerdrCounts.get(hId) ?? 0) + 1);
+      const hHint = argvSessionId(row.command, 'agy');
+      if (hHint && SESSION_ID.test(hHint)) {
+        let s = agyHintOwners.get(hHint);
+        if (!s) {
+          s = new Set<string>();
+          agyHintOwners.set(hHint, s);
+        }
+        s.add(owner);
+      }
+    }
     // Live subagent children discovered from process inspection / open FDs during this scan (attributed to parents below).
     const detectedChildren: Array<{ kind: ObservedKind; child: ExecObservedChild }> = [];
     const openCodexSubagentPaths = new Set<string>();
@@ -896,14 +916,15 @@ export class Discovery {
           applyPaneCwd(p, pane);
         }
       } else if (kind === 'agy') {
-        // agy: bound strictly by herdr `agent_session` id (never guessed, OV-2); subagents are never listed or bound.
+        // agy: bound by explicit argv conversation id (`--conversation` / `--resume` / `-r`) when present,
+        // else by herdr `agent_session` id (never guessed, OV-2); subagents are never listed or bound.
         // Because agy runs subagents in-process inside the parent CLI's pane, herdr can momentarily report
-        // the subagent's id on the parent's pane while the subagent writes. When this process is already bound
-        // to its parent conversation or the subagent names an existing non-subagent parent, keep/resolve that parent
-        // instead of hiding the live parent as `notOurs` (unless argv itself launched the subagent).
+        // the subagent's id on the parent's pane while the subagent writes, or report a sibling pane's
+        // conversation when multiple agy panes share a workspace directory. When argv explicitly names a
+        // non-subagent conversation id, prefer it as per-process ground truth.
+        const agyHintSub = hint ? this.detectAgySubagent({ kind: 'id', value: hint }, now) : undefined;
         const agyPaneSub = pane?.session ? this.detectAgySubagent(pane.session, now) : undefined;
-        const agyHintSub = !agyPaneSub && hint ? this.detectAgySubagent({ kind: 'id', value: hint }, now) : undefined;
-        const agySub = agyPaneSub ?? agyHintSub;
+        const agySub = agyHintSub ?? agyPaneSub;
         if (agySub?.parentId) {
           detectedChildren.push({
             kind: 'agy',
@@ -917,16 +938,36 @@ export class Discovery {
             },
           });
         }
+        const validHint = hint && SESSION_ID.test(hint) && !agyHintSub ? hint : undefined;
         const agyParentRes =
-          !agyHintSub && agyPaneSub && hint !== agyPaneSub.id
+          !validHint && !agyHintSub && agyPaneSub && hint !== agyPaneSub.id
             ? this.resolveParentFromPaneSubagent('agy', agyPaneSub, prevBound)
             : undefined;
         const agyParentId = agyParentRes?.id;
-        if (agySub && !agyParentId) {
+        if (agyHintSub || (agyPaneSub && !validHint && !agyParentId)) {
           p.notOurs = 'subagent';
         } else {
           applyPaneCwd(p, pane);
-          if (agyParentId) {
+          // Only honor argv `--conversation` when inside a herdr pane with a known cwd (never bypassing cwdRoots
+          // for agy outside herdr). If herdr reports a non-colliding conversation that switched away from argv
+          // (e.g. after `/clear` or `/new`), let herdrId supersede validHint so conversation switches are detected.
+          const canUseHint = validHint !== undefined && pane !== undefined && p.cwd !== undefined;
+          const herdrCollides =
+            herdrId !== undefined &&
+            ((agyHerdrCounts.get(herdrId) ?? 0) > 1 ||
+              (agyHintOwners.has(herdrId) && !agyHintOwners.get(herdrId)!.has(owner)));
+          const herdrSwitched =
+            canUseHint &&
+            herdrId !== undefined &&
+            herdrId !== validHint &&
+            !herdrCollides &&
+            (prevBound?.nativeId === herdrId ||
+              this.agyTranscriptBornAfter(herdrId, row.startSec - 15));
+          if (herdrSwitched) {
+            p.explicitId = herdrId;
+          } else if (canUseHint) {
+            p.explicitId = validHint;
+          } else if (agyParentId) {
             p.explicitId = agyParentId;
             if (agyParentRes?.fromTranscript) branchBFallbacks.add(p);
           } else if (herdrId) {
@@ -1646,6 +1687,19 @@ export class Discovery {
     return findAgyTranscriptInDirs(this.getAgyDirs(), id);
   }
 
+  /** Whether an agy conversation transcript was created at or after `sec` (epoch seconds). */
+  private agyTranscriptBornAfter(id: string, sec: number): boolean {
+    const f = this.findAgyTranscript(id);
+    if (!f) return false;
+    try {
+      const st = statSync(f);
+      const bornSec = (st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs) / 1000;
+      return bornSec >= sec;
+    } catch {
+      return false;
+    }
+  }
+
   /** Locate the newest Codex rollout (including subagents, for subagent detection) whose id equals `id`. */
   private findCodexRolloutRaw(id: string): string | undefined {
     let best: { path: string; mtimeMs: number } | undefined;
@@ -2279,23 +2333,34 @@ export function agySessionIdFromPath(agyDirs: readonly string[], path: string): 
   return undefined;
 }
 
-/** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl`; when `recentOnly`, keep only files modified within 14 days. */
+/** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl` (and `<codexHome>/archived_sessions/` when `includeArchived`); when `recentOnly`, keep only files modified within 14 days. */
 function walkCodexRolloutsInDirs(
   codexDirs: readonly string[],
   recentOnly: boolean,
   now?: () => number,
+  includeArchived = !recentOnly,
 ): { path: string; mtimeMs: number; birthMs: number }[] {
   const out: { path: string; mtimeMs: number; birthMs: number }[] = [];
   const cutoffMs = recentOnly ? (now ?? Date.now)() - 14 * 24 * 3600 * 1000 : 0;
-  for (const home of codexDirs) {
-    const root = join(home, 'sessions');
-    let years: string[] = [];
+  const pushRollout = (p: string) => {
     try {
-      years = readdirSync(root);
+      const st = statSync(p);
+      if (!st.isFile() || (recentOnly && st.mtimeMs < cutoffMs)) return;
+      out.push({ path: realpathSync(p), mtimeMs: st.mtimeMs, birthMs: st.birthtimeMs || st.mtimeMs });
+    } catch {}
+  };
+  const scanDatedRoot = (root: string, allowFlat: boolean) => {
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
     } catch {
-      continue;
+      return;
     }
-    for (const y of years) {
+    for (const y of entries) {
+      if (allowFlat && y.startsWith('rollout-') && y.endsWith('.jsonl')) {
+        pushRollout(join(root, y));
+        continue;
+      }
       if (!/^\d{4}$/.test(y)) continue;
       let months: string[] = [];
       try {
@@ -2322,16 +2387,15 @@ function walkCodexRolloutsInDirs(
           }
           for (const n of names) {
             if (!n.startsWith('rollout-') || !n.endsWith('.jsonl')) continue;
-            const p = join(folder, n);
-            try {
-              const st = statSync(p);
-              if (!st.isFile() || (recentOnly && st.mtimeMs < cutoffMs)) continue;
-              out.push({ path: realpathSync(p), mtimeMs: st.mtimeMs, birthMs: st.birthtimeMs || st.mtimeMs });
-            } catch {}
+            pushRollout(join(folder, n));
           }
         }
       }
     }
+  };
+  for (const home of codexDirs) {
+    scanDatedRoot(join(home, 'sessions'), false);
+    if (includeArchived) scanDatedRoot(join(home, 'archived_sessions'), true);
   }
   return out;
 }
@@ -2350,18 +2414,20 @@ export function findCodexRolloutInDirs(codexDirs: readonly string[], id: string)
   return best?.path;
 }
 
-/** All canonical `<codexHome>/sessions/` prefixes (including resolved symlink targets of `sessions/` itself). */
+/** All canonical `<codexHome>/sessions/` and `<codexHome>/archived_sessions/` prefixes (including resolved symlink targets). */
 export function codexSessionRoots(codexDirs: readonly string[]): string[] {
   const roots = new Set<string>();
   for (const d of codexDirs) {
-    const s = join(d, 'sessions');
-    roots.add(s + sep);
-    try {
-      roots.add(join(realpathSync(d), 'sessions') + sep);
-    } catch {}
-    try {
-      roots.add(realpathSync(s) + sep);
-    } catch {}
+    for (const sub of ['sessions', 'archived_sessions'] as const) {
+      const s = join(d, sub);
+      roots.add(s + sep);
+      try {
+        roots.add(join(realpathSync(d), sub) + sep);
+      } catch {}
+      try {
+        roots.add(realpathSync(s) + sep);
+      } catch {}
+    }
   }
   return [...roots];
 }

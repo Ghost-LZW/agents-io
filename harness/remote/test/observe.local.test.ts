@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { EXEC_FEATURES, type ExecEv, type ExecObserved, type HarnessEvent, type KernelContext, type ModuleCliArgs } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey, UNTRUSTED_OBSERVE_WARNING } from '../src/host.js';
-import { adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
+import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, formatObservedJson, observeAdapter, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
 import { executorsModule, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
@@ -724,5 +724,259 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(h.host.bindingOf(key1, 'observe')!.native_id).toBe('nat-1');
     expect(route1.esid).toBe(staleEsid);
     expect(route1.nativeId).toBe('nat-1');
+  });
+
+  it('unbound duplicate pane sharing a nativeId never inherits bound sibling adoptError or session, and bound/adopt use one predicate', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    const idDup = '99999999-1111-4111-8111-111111111111';
+    const idDriven = '88888888-2222-4222-8222-222222222222';
+    const boundPane: ExecObserved = {
+      ref: 'd_pane_bound',
+      harness: 'observe-agy',
+      kind: 'agy',
+      nativeId: idDup,
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      cwd: '~/proj',
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p1' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const dupPane: ExecObserved = {
+      ref: 'd_pane_dup',
+      harness: 'observe-agy',
+      kind: 'agy',
+      nativeId: idDup,
+      bound: false,
+      note: 'the same conversation is open in another terminal',
+      live: true,
+      startedAt: 1_700_000_010_000,
+      cwd: '~/proj',
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p2' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const drivenPane: ExecObserved = {
+      ref: 'd_pane_drv',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId: idDriven,
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_020_000,
+      cwd: '~/proj',
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p3' },
+      state: 'idle',
+      input: 'pane',
+    };
+    // Pin a host-driven session owning idDriven (RS-10).
+    const m = h.host.machine('box-a')!;
+    const drvPin = h.host.pin('s:dev:driven1', 'claude', m);
+    h.host.setBinding(drvPin.bid, { nativeId: idDriven });
+
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [boundPane, dupPane, drivenPane], observedRev: 1 }));
+
+    // Record adoptError on idDup: MUST appear on boundPane ONLY, never on unbound dupPane!
+    h.host.recordAdoptError(machineId, idDup, 'observe_gone', 'no terminal agent holds conversation');
+
+    const views = h.host.observedLists('box-a');
+    const vBound = views.find((v) => v.ref === 'd_pane_bound')!;
+    const vDup = views.find((v) => v.ref === 'd_pane_dup')!;
+    const vDriven = views.find((v) => v.ref === 'd_pane_drv')!;
+
+    expect(vBound.adoptError).toEqual({ code: 'observe_gone', message: 'no terminal agent holds conversation' });
+    expect(vDup.adoptError).toBeUndefined();
+    expect(vDup.session).toBeUndefined();
+    expect(vDup.note).toBe('the same conversation is open in another terminal');
+    expect(vDriven.drivenSession).toBe('s:dev:driven1');
+
+    // Single predicate: none of these 3 can be adopted right now, so NONE may show bound=true in placementMachines or "yes" in renderObserved.
+    const pm = placementMachines(h.host).find((x) => x.name === 'box-a')!;
+    for (const pObs of pm.observed ?? []) {
+      expect(pObs.bound).toBe(false);
+      expect(pObs.chat?.status).toBe('not_readable');
+    }
+    expect(pm.observed!.find((x) => x.ref === 'd_pane_dup')?.note).toBe('the same conversation is open in another terminal');
+    expect(pm.observed!.find((x) => x.ref === 'd_pane_drv')?.chat).toMatchObject({ status: 'not_readable', reason: 'native_in_use' });
+
+    const table = renderObserved(views);
+    expect(table).not.toMatch(/d_pane_bound[^\n]*\byes\b/);
+    expect(table).not.toMatch(/d_pane_dup[^\n]*\byes\b/);
+    expect(table).not.toMatch(/d_pane_drv[^\n]*\byes\b/);
+    expect(table).toContain('the same conversation is open in another terminal');
+    expect(table).toContain('belongs to driven session s:dev:driven1');
+
+    // Adopt refusal matches the exact same predicate for drivenPane and dupPane.
+    const kernel = { lanes: { has: () => false, open: async () => undefined }, head: () => 0, events: () => [], stopping: () => false } as unknown as KernelContext;
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_pane_drv', machine: 'box-a', waitForBound: false })).toMatchObject({ ok: false, code: 'native_in_use' });
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_pane_dup', machine: 'box-a', waitForBound: false })).toMatchObject({ ok: false, code: 'unbound', detail: { reason: 'duplicate_session' } });
+
+    // Adopting boundPane manually succeeds (clearing adoptError) and NEVER marks unbound dupPane as adopted!
+    const okAdopt = await adoptObservedSession(kernel, h.host, { ref: 'd_pane_bound', machine: 'box-a', by: 'owner (cli)', waitForBound: false });
+    expect(okAdopt.ok).toBe(true);
+    const afterViews = h.host.observedLists('box-a');
+    expect(afterViews.find((v) => v.ref === 'd_pane_bound')?.session).toBe(observeSessionKey(machineId, idDup));
+    expect(afterViews.find((v) => v.ref === 'd_pane_dup')?.session).toBeUndefined();
+    expect(adoptabilityOf(afterViews.find((v) => v.ref === 'd_pane_bound')!)).toEqual({ ok: true, status: 'adopted', session: observeSessionKey(machineId, idDup) });
+    expect(adoptabilityOf(afterViews.find((v) => v.ref === 'd_pane_dup')!)).toMatchObject({ ok: false, code: 'unbound', reason: 'duplicate_session' });
+  });
+
+  it('aio observe --json prints full structured schema with every table field and adoptability predicate part, documented in --help', async () => {
+    expect(executorsModule.cli!.observe!.options).toMatchObject({ machine: 'string', json: 'boolean' });
+    expect(executorsModule.cli!.observe!.usage).toContain('--json');
+
+    const h = newHost();
+    h.host.configureUpdate({ version: '0.2.0' });
+    const { machineId: mGood } = await enrolled(h.host, 'box-good', 'g'.repeat(22));
+    const { machineId: mOld } = await enrolled(h.host, 'box-old', 'o'.repeat(22));
+    const linkGood = new FakeLink(h.host, mGood);
+    const linkOld = new FakeLink(h.host, mOld);
+
+    const idAdopted = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const idAdoptable = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const idForgotten = 'cccccccc-3333-4333-8333-333333333333';
+    const idOld = 'dddddddd-4444-4444-8444-444444444444';
+
+    linkGood.connect(
+      hello({
+        exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.observeReliable] },
+        observed: [
+          { ref: 'd_adopted1', harness: 'observe-claude', kind: 'claude-code', nativeId: idAdopted, bound: true, live: true, startedAt: 1000, cwd: '~/a', where: { mux: 'herdr', server: 'default', pane: 'w1:p1' }, state: 'idle', input: 'pane' },
+          { ref: 'd_adoptable', harness: 'observe-claude', kind: 'claude-code', nativeId: idAdoptable, bound: true, live: true, startedAt: 2000, cwd: '~/b', where: { mux: 'tmux' }, state: 'idle', input: 'none' },
+          { ref: 'd_forgot1', harness: 'observe-codex', kind: 'codex', nativeId: idForgotten, bound: true, live: true, startedAt: 3000, cwd: '~/c', where: { mux: 'tmux' }, state: 'idle', input: 'none' },
+          { ref: 'd_unbound1', harness: 'observe-codex', kind: 'codex', bound: false, note: 'no conversation of its own yet', live: true, startedAt: 4000, cwd: '~/d', where: { mux: 'tmux' }, state: 'unknown', input: 'none' },
+        ],
+        observedRev: 5,
+      }),
+    );
+    linkOld.connect(
+      hello({
+        exec: { impl: 'aio-exec', version: '0.1.0', features: [] },
+        observed: [
+          { ref: 'd_old1', harness: 'observe-claude', kind: 'claude-code', nativeId: idOld, bound: true, live: true, startedAt: 5000, cwd: '~/e', where: { mux: 'herdr', server: 'default', pane: 'w2:p1' }, state: 'idle', input: 'pane' },
+        ],
+        observedRev: 1,
+      }),
+    );
+
+    h.host.adoptObserved({ sessionKey: observeSessionKey(mGood, idAdopted), machineId: mGood, harness: 'observe-claude', nativeId: idAdopted, by: 'test' });
+    h.host.adoptObserved({ sessionKey: observeSessionKey(mGood, idForgotten), machineId: mGood, harness: 'observe-codex', nativeId: idForgotten, by: 'test' });
+    h.host.observeEnded(observeSessionKey(mGood, idForgotten), 'forgotten');
+
+    const observed = h.host.observedLists();
+    const kernel = { lanes: { has: () => false, open: async () => undefined } } as unknown as KernelContext;
+    const warnings = (await observeCommand(kernel, h.host, { op: 'observed_warnings' })) as Array<{ machine: string; warning: string }>;
+
+    let stdout = '';
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((stdout += String(s)), true));
+    try {
+      const rc = await observeCli(
+        { options: { json: true }, positionals: [], env: {}, socket: () => '/tmp/fake.sock' },
+        async (_sock, cmd) => {
+          if (cmd.op === 'observed') return { ok: true, value: observed };
+          if (cmd.op === 'observed_warnings') return { ok: true, value: warnings };
+          return { ok: false, code: 'unsupported', message: 'unsupported' };
+        },
+      );
+      expect(rc).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const parsed = JSON.parse(stdout) as ReturnType<typeof formatObservedJson>;
+    expect(parsed.warnings).toEqual([{ machine: 'box-old', warning: UNTRUSTED_OBSERVE_WARNING }]);
+    expect(parsed.entries).toHaveLength(5);
+
+    const byRef = new Map(parsed.entries.map((e) => [e.ref, e]));
+    expect(byRef.get('d_adopted1')).toMatchObject({
+      machine: 'box-good',
+      machineLive: true,
+      ref: 'd_adopted1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      whereText: 'herdr default w1:p1',
+      cwd: '~/a',
+      state: 'idle',
+      input: 'pane',
+      bound: true,
+      executorBound: true,
+      adoptable: false,
+      whyNot: null,
+      whyNotMessage: null,
+      session: observeSessionKey(mGood, idAdopted),
+      hasNativeId: true,
+      nativeId: idAdopted,
+      trusted: true,
+      forgotten: false,
+      drivenSession: null,
+      adoptError: null,
+      observeWarning: null,
+    });
+    expect(byRef.get('d_adoptable')).toMatchObject({
+      bound: true,
+      adoptable: true,
+      whyNot: null,
+      session: null,
+      hasNativeId: true,
+      trusted: true,
+      forgotten: false,
+    });
+    expect(byRef.get('d_forgot1')).toMatchObject({
+      bound: true,
+      adoptable: true,
+      forgotten: true,
+      hasNativeId: true,
+    });
+    expect(byRef.get('d_unbound1')).toMatchObject({
+      bound: false,
+      executorBound: false,
+      adoptable: false,
+      whyNot: 'unbound',
+      whyNotMessage: 'no conversation of its own yet',
+      hasNativeId: false,
+      nativeId: null,
+    });
+    expect(byRef.get('d_old1')).toMatchObject({
+      index: null,
+      bound: false,
+      executorBound: true,
+      adoptable: false,
+      whyNot: 'untrusted_executor',
+      trusted: false,
+      observeWarning: UNTRUSTED_OBSERVE_WARNING,
+    });
+    expect(byRef.get('d_adopted1')?.index).toBe(1);
+    expect(byRef.get('d_adoptable')?.index).toBe(2);
+    expect(byRef.get('d_forgot1')?.index).toBe(3);
+    expect(byRef.get('d_unbound1')?.index).toBe(4);
+
+    // Usage errors (like `follow --json`) exit 2 without touching the daemon socket.
+    let stderr = '';
+    const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation((s) => ((stderr += String(s)), true));
+    try {
+      const badRc = await observeCli(
+        {
+          options: { json: true },
+          positionals: ['follow', '1'],
+          env: {},
+          socket: () => {
+            throw new Error('socket must not be called on usage error');
+          },
+        },
+        async () => ({ ok: true, value: null }),
+      );
+      expect(badRc).toBe(2);
+      expect(stderr).toContain('--json');
+    } finally {
+      errSpy.mockRestore();
+    }
+
+    // Re-adopting an already-adopted entry when its machine is away refuses cleanly (`away`).
+    linkGood.close(1000, 'away');
+    const awayRetry = await adoptObservedSession(kernel, h.host, { ref: 'd_adopted1', machine: 'box-good', waitForBound: false });
+    expect(awayRetry).toMatchObject({ ok: false, code: 'away' });
   });
 });

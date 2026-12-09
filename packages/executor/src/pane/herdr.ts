@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { cleanMuxLabel, sessionOf, type HerdrAgentSession, type HerdrStatus } from '../observe/herdr.js';
+import { resolveExecutableWithEnv } from '../shell-path.js';
 
 /*
  * The machine's herdr, for agents agents-io starts in a tab (docs/design/session-placement §5.2,
@@ -31,19 +32,28 @@ export type PaneHerdrResult = { ok: true; stdout: string } | { ok: false; missin
 /** Runs the binary. Tests replace it. */
 export type PaneHerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<PaneHerdrResult>;
 
-export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
-  new Promise((done) => {
+export const execPaneHerdr: PaneHerdrExec = async (path, args, timeoutMs) => {
+  const resolved = await resolveExecutableWithEnv(path);
+  const bin = resolved?.path ?? path;
+  const env = resolved?.envPath ? { ...process.env, PATH: resolved.envPath } : undefined;
+  return new Promise((done) => {
     try {
-      const child = execFile(path, [...args], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-        if (!err) return done({ ok: true, stdout });
-        const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
-        done({ ok: false, missing: e.code === 'ENOENT', timedOut: e.killed === true || e.signal === 'SIGKILL' });
-      });
+      const child = execFile(
+        bin,
+        [...args],
+        { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) },
+        (err, stdout) => {
+          if (!err) return done({ ok: true, stdout });
+          const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+          done({ ok: false, missing: e.code === 'ENOENT', timedOut: e.killed === true || e.signal === 'SIGKILL' });
+        },
+      );
       child.stdin?.end();
     } catch {
       done({ ok: false, missing: false, timedOut: false });
     }
   });
+};
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
 const VERBS = new Set(['session list', 'workspace list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
