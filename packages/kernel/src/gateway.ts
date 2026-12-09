@@ -1846,6 +1846,7 @@ export class Gateway {
       bindingOfSession: (key) => this.latestBindingOfSession(key),
       isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      isCallerWaiting: (key) => this.isCallerWaiting(key),
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
         return principals.some((p) => owners.has(p));
@@ -1862,7 +1863,7 @@ export class Gateway {
         if (holder !== undefined) return owners.includes(holder);
         return undefined;
       },
-      resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
+      resolveSessionUpstream: (key, opts) => this.resolveSessionUpstream(key, opts),
     });
     this.ioRuleEngine = new IoRuleEngine({
       store: this.ioRules,
@@ -1875,6 +1876,7 @@ export class Gateway {
       isOwnerScreenSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
       isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      isCallerWaiting: (key) => this.isCallerWaiting(key),
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
       isSessionOwnerEligible: (key) => {
         if (this.moduleSessionIsolated.get(key) === true) return false;
@@ -9773,14 +9775,58 @@ ${a.summary}` }],
     return { found: true };
   }
 
+  /** Connection-scoped live blocking callers currently waiting on a session (e.g. `aio new`, `aio input --wait`). */
+  private readonly callerWaiters = new Map<string, Set<symbol>>();
+
+  canCallerWait(sessionKey: string, origin: Origin): boolean {
+    if (origin.kind === 'peer') return false;
+    if (origin.principal?.id.startsWith('backend:')) return false;
+    const owners = this.ownerPrincipals();
+    if (this.ownerOrHost(origin, owners)) return true;
+    const caller = origin.principal?.id;
+    if (caller === undefined) return false;
+    const holder = this.sessionHolder(sessionKey, owners);
+    if (holder !== undefined) return holder === caller;
+    const creator = this.placeRecord(sessionKey)?.creator;
+    return creator !== undefined && creator === caller;
+  }
+
+  isCallerWaiting(sessionKey: string): boolean {
+    const set = this.callerWaiters.get(sessionKey);
+    return set !== undefined && set.size > 0;
+  }
+
+  addCallerWaiter(sessionKey: string, token: symbol): void {
+    let set = this.callerWaiters.get(sessionKey);
+    const wasEmpty = !set || set.size === 0;
+    if (!set) {
+      set = new Set();
+      this.callerWaiters.set(sessionKey, set);
+    }
+    set.add(token);
+    if (wasEmpty) {
+      void this.lanes.get(sessionKey)?.rearmPendingRequests().catch(() => undefined);
+    }
+  }
+
+  removeCallerWaiter(sessionKey: string, token: symbol): void {
+    const set = this.callerWaiters.get(sessionKey);
+    if (!set || !set.delete(token)) return;
+    if (set.size === 0) {
+      this.callerWaiters.delete(sessionKey);
+      void this.lanes.get(sessionKey)?.rearmPendingRequests().catch(() => undefined);
+    }
+  }
+
   /**
    * Resolve the direct upstream addressee of a session notice (docs/design/notice-addressee/README.md §3.1):
    * 1) Active Wait on `sessionKey` (session waiter -> agent; owner person waiter -> owner)
+   * 1b) Live waiting caller connected to `sessionKey` -> `none` (`reason: 'caller_waiting'`)
    * 2) Harness-spawned subagent / side-chain parent (never falls through to owner)
    * 3) Durable DispatchStore records (respects orphaned state; never resurrects stopped owner waits)
    * 4) Hosted session starter (merely-followed observed sessions have no upstream -> `none`)
    */
-  resolveSessionUpstream(sessionKey: string): IoNoticeUpstream {
+  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
@@ -9794,6 +9840,11 @@ ${a.summary}` }],
       if ('person' in w.waiter && owners.has(w.waiter.person)) {
         return { kind: 'owner', principal: w.waiter.person, basis: 'wait' };
       }
+    }
+
+    // 1b. Live blocking CLI caller attached to this session: notices go to that caller only.
+    if (opts?.ignoreCallerWaiting !== true && this.isCallerWaiting(sessionKey)) {
+      return { kind: 'none', reason: 'caller_waiting' };
     }
 
     // 2. Subagent / side-chain parent (generic signal; never falls through to owner)
@@ -10858,7 +10909,7 @@ ${a.summary}` }],
         update.parkedResumeHint ??
         buildResumeHint(update.sessionKey, update.title, update.settledReason === 'expired_unparkable');
       this.hub.afterCommit(() => {
-        if (this.stopped) return;
+        if (this.stopped || this.isCallerWaiting(update.sessionKey)) return;
         this.waits.addOwnerNotice(
           `request_parked:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
           {
@@ -10885,7 +10936,7 @@ ${a.summary}` }],
         ? `[${agentLabel}] Assumed declared default for "${update.title}": ${safeVals}. Send a message to correct if needed.`
         : `[${agentLabel}] Assumed declared default for "${update.title}". Send a message to correct if needed.`;
       this.hub.afterCommit(() => {
-        if (this.stopped) return;
+        if (this.stopped || this.isCallerWaiting(update.sessionKey)) return;
         this.waits.addOwnerNotice(
           `default_assumed:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
           {
@@ -14207,13 +14258,22 @@ ${a.summary}` }],
    * again. A refusal that may pass later (the machine away, its answer late) is not kept: a retry
    * with the same `opId` checks again.
    */
-  createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome> {
+  createSession(
+    args: SessionCreateArgs & { opId: string },
+    origin: Origin,
+    opts?: { onSessionReady?: (sessionKey: string) => void },
+  ): Promise<Outcome> {
     if (this.stopped) return Promise.resolve(fail('stopped', 'daemon is stopping'));
     const principal = origin.principal?.id ?? 'local';
-    return this.clientOps.run({ principal, opId: args.opId, frameType: 'session.create', sessionKey: '' }, () => this.createOnce(args, origin, principal), CREATE_UNDECIDED);
+    return this.clientOps.run({ principal, opId: args.opId, frameType: 'session.create', sessionKey: '' }, () => this.createOnce(args, origin, principal, opts), CREATE_UNDECIDED);
   }
 
-  private async createOnce(args: SessionCreateArgs & { opId: string }, origin: Origin, principal: string): Promise<Outcome> {
+  private async createOnce(
+    args: SessionCreateArgs & { opId: string },
+    origin: Origin,
+    principal: string,
+    opts?: { onSessionReady?: (sessionKey: string) => void },
+  ): Promise<Outcome> {
     // A key the caller names: any key `session.prepare`, an input or `lanes.open` may open, so every caller that may create may name it; never a task run's.
     const named = args.sessionKey;
     if (named !== undefined && (typeof named !== 'string' || !named || named.startsWith('run:'))) return refusal('invalid_frame', `${JSON.stringify(named)} is not a key a session is created under (run:… keys are task runs', run.start makes them)`, { sessionKey: named });
@@ -14285,6 +14345,7 @@ ${a.summary}` }],
       }
     }
     const checked = plan ? plan.checked : prior?.unchecked !== true;
+    opts?.onSessionReady?.(sessionKey);
     let input: SessionCreateAnswer['input'];
     if (args.input) {
       const inputId = createdInputId(sessionKey);

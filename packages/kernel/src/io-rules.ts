@@ -170,12 +170,14 @@ export interface IoRuleStoreDeps {
   isObservedSession?: (sessionKey: string) => boolean;
   /** Optional read-only check of whether a session currently has an active watcher. */
   isSessionWatched?: (sessionKey: string) => boolean;
+  /** Optional read-only check of whether a live blocking caller is currently waiting on this session. */
+  isCallerWaiting?: (sessionKey: string) => boolean;
   /** Optional check of whether any principal in `principals` is a deployment owner. */
   isOwnerPrincipals?: (principals: readonly string[]) => boolean;
   /** Optional read-only owner-eligibility lookup for a live session (`undefined` if unknown). */
   isSessionOwnerEligible?: (sessionKey: string) => boolean | undefined;
   /** Optional read-only direct-upstream resolver for a live session. */
-  resolveSessionUpstream?: (sessionKey: string) => IoNoticeUpstream;
+  resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }) => IoNoticeUpstream;
   now?: () => number;
 }
 
@@ -795,6 +797,13 @@ export class IoRuleStore {
         effectiveSample.watched = this.d.isSessionWatched(effectiveSample.sessionKey);
         extraNotes.push(`resolved watched=${effectiveSample.watched} for session ${effectiveSample.sessionKey}`);
       }
+      if (effectiveSample.callerWaiting === undefined && this.d.isCallerWaiting) {
+        const cw = this.d.isCallerWaiting(effectiveSample.sessionKey);
+        if (cw) {
+          effectiveSample.callerWaiting = true;
+          extraNotes.push(`resolved callerWaiting=true for session ${effectiveSample.sessionKey}`);
+        }
+      }
       if (
         effectiveSample.upstream === undefined &&
         effectiveSample.event !== 'request' &&
@@ -803,8 +812,13 @@ export class IoRuleStore {
       ) {
         if (effectiveSample.event === 'letter') {
           effectiveSample.upstream = { kind: 'owner', basis: 'letter' };
+        } else if (effectiveSample.callerWaiting === true) {
+          effectiveSample.upstream = { kind: 'none', reason: 'caller_waiting' };
         } else if (this.d.resolveSessionUpstream) {
-          effectiveSample.upstream = this.d.resolveSessionUpstream(effectiveSample.sessionKey);
+          effectiveSample.upstream = this.d.resolveSessionUpstream(
+            effectiveSample.sessionKey,
+            effectiveSample.callerWaiting === false ? { ignoreCallerWaiting: true } : undefined,
+          );
           extraNotes.push(
             `resolved upstream=${effectiveSample.upstream.kind}${effectiveSample.upstream.kind === 'agent' ? `:${effectiveSample.upstream.sessionKey}` : ''} for session ${effectiveSample.sessionKey}`,
           );
@@ -899,6 +913,8 @@ export interface IoRuleEngineDeps {
   dispatches?: DispatchStore;
   isObservedSession?: (sessionKey: string) => boolean;
   isSessionWatched?: (sessionKey: string) => boolean;
+  /** Optional read-only check of whether a live blocking caller is currently waiting on this session. */
+  isCallerWaiting?: (sessionKey: string) => boolean;
   /** Direct-upstream resolver for session notices (shared by live routing, backfill, and rules.test). */
   resolveSessionUpstream?: (sessionKey: string) => IoNoticeUpstream;
   /** Optional owner-eligibility check for a session (`undefined` treated as owner-eligible). */
@@ -1203,6 +1219,11 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return this.d.isSessionWatched(sessionKey);
   }
 
+  private sessionCallerWaitingOf(sessionKey: string | undefined): boolean {
+    if (!sessionKey || !this.d.isCallerWaiting) return false;
+    return this.d.isCallerWaiting(sessionKey);
+  }
+
   private buildRuleLookup(activeRules: readonly LegacyLoweredIoRule[], hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[]): Map<string, LegacyLoweredIoRule> {
     const map = new Map<string, LegacyLoweredIoRule>();
     for (const r of activeRules) map.set(r.id, r);
@@ -1224,6 +1245,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
     const origin = this.sessionOriginOf(query.sessionKey, query.screen === true);
     const watched = this.sessionWatchedOf(query.sessionKey);
+    const callerWaiting = this.sessionCallerWaitingOf(query.sessionKey);
 
     const sample: IoRuleTestSample = {
       event: requestEventForKind(query.request.kind),
@@ -1232,6 +1254,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       ...(bindingId !== undefined ? { bindingId } : {}),
       ...(origin !== undefined ? { origin } : {}),
       ...(watched !== undefined ? { watched } : {}),
+      ...(callerWaiting ? { callerWaiting: true } : {}),
       requestKind: query.request.kind,
       riskLevel: query.riskLevel,
       hasSecretQuestion,
@@ -1331,7 +1354,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     // Legacy `policy.requests` / `agents.*.requests` / `bindings[].requests` (and built-in default
     // waiting policy when no native config/runtime rule matches) advance durable reminder stages for
     // `requests.list` / subscribers even when no timed channel steps are configured.
-    if (!steps.some((s) => s.afterMs > 0)) {
+    if (!callerWaiting && !steps.some((s) => s.afterMs > 0)) {
       let legacyRemind: readonly number[] | undefined;
       let hasNativeMatchingRule = false;
       for (const m of planned.matched) {
@@ -1722,6 +1745,9 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const origin = this.sessionOriginOf(ctx.sessionKey);
     const watched = this.sessionWatchedOf(ctx.sessionKey);
 
+    // Do NOT pass `callerWaiting` here: a live waiting caller suppresses owner paging while
+    // connected, but does NOT negate owner reachability (and if the caller disconnects,
+    // `rearmPendingRequests()` falls back to these owner rules).
     const { plan } = planIoEvent(
       activeRules,
       {
@@ -1815,6 +1841,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = sessionKey ? this.d.bindingOfSession(sessionKey) : undefined;
     const origin = this.sessionOriginOf(sessionKey);
     const watched = args.fromWait === true ? true : this.sessionWatchedOf(sessionKey);
+    const callerWaiting = args.fromWait !== true && args.category !== 'letter' && this.sessionCallerWaitingOf(sessionKey);
     const upstream = this.resolveNoticeUpstream(args);
     const ownerEligible =
       upstream.kind === 'owner'
@@ -1834,6 +1861,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(bindingId !== undefined ? { bindingId } : {}),
         ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
+        ...(callerWaiting ? { callerWaiting: true } : {}),
         upstream,
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
         isOwner: ownerEligible,
@@ -1925,6 +1953,9 @@ export class IoRuleEngine implements RequestScheduleDriver {
     // or the request's category (`'approval'` | `'question'`), delivering immediately to each
     // unique channel destination (even if the request rule's channel step had `after > 0`).
     if (args.category === 'approval' || args.category === 'question') {
+      if (args.notice.wait === null && this.sessionCallerWaitingOf(args.sessionKey)) {
+        return [];
+      }
       const seenDest = new Set<string>();
       const out: RuleChannelNoticeStep[] = [];
       for (const rule of activeRules) {
@@ -2018,6 +2049,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
     const watched = this.sessionWatchedOf(ctx.sessionKey);
+    const callerWaiting = this.sessionCallerWaitingOf(ctx.sessionKey);
 
     const { plan } = planIoEvent(
       activeRules,
@@ -2028,6 +2060,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(bindingId !== undefined ? { bindingId } : {}),
         origin: 'hosted',
         ...(watched !== undefined ? { watched } : {}),
+        ...(callerWaiting ? { callerWaiting: true } : {}),
         requestKind: req.kind,
         riskLevel: risk,
         hasSecretQuestion: false,
@@ -2737,6 +2770,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     isAgentPhase: boolean,
   ): void {
     if (!this.d.enqueueRuleItem) return;
+    if (this.sessionCallerWaitingOf(askingSessionKey)) return;
     const now = this.now();
     const activeRules = this.d.store.getPlanningRules({ includeAll: false, now });
     const hostBindings = this.d.hostBindings?.();
@@ -3633,16 +3667,18 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const notePart = note ? ` — Note: ${note}` : '';
     const noticeText = `[${askingLabel}] ${summary} for "${requestTitle}" — answered for you by ${delegateLabel} (appointed by ${appointedBy}, appointment ${appointmentId})${notePart}. Inspect or overturn with: aio requests overturn ${args.sessionKey} ${args.requestId}`;
 
-    this.d.addOwnerNotice?.(
-      `agent_answered:${args.sessionKey}:${turnKey}:${args.requestId}`,
-      {
-        code: 'request.answered_by_agent',
-        text: noticeText,
-        target: args.sessionKey,
-        requestKind,
-      },
-      args.sessionKey,
-    );
+    if (!this.sessionCallerWaitingOf(args.sessionKey)) {
+      this.d.addOwnerNotice?.(
+        `agent_answered:${args.sessionKey}:${turnKey}:${args.requestId}`,
+        {
+          code: 'request.answered_by_agent',
+          text: noticeText,
+          target: args.sessionKey,
+          requestKind,
+        },
+        args.sessionKey,
+      );
+    }
 
     return recorded;
   }

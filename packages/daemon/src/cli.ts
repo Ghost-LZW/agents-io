@@ -126,7 +126,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage owner-only unified IO rules and run read-only event routing dry-runs;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
@@ -1275,7 +1275,15 @@ async function input(a: CliArgs): Promise<number> {
     }
     // `card`, not `final`: it also carries `input.rejected` / `input.cancelled`, so a wait for an input
     // that never starts a turn (e.g. the harness failed to start) ends instead of blocking forever.
-    const sub = a.values.wait ? await client.subscribe({ sessionKey, tier: 'card', fromSeq: (await client.sessions({ archived: 'include' })).find((s) => s.sessionKey === sessionKey)?.head ?? 0 }) : undefined;
+    const callerWaits = a.values.wait === true && !a.values.notify;
+    const sub = a.values.wait
+      ? await client.subscribe({
+          sessionKey,
+          tier: 'card',
+          fromSeq: (await client.sessions({ archived: 'include' })).find((s) => s.sessionKey === sessionKey)?.head ?? 0,
+          ...(callerWaits ? { callerWaits: true } : {}),
+        })
+      : undefined;
     let r: { inputId: string; disposition: string };
     try {
       r = await client.input(sessionKey, text, (str(a, 'mode') ?? 'queue') as 'queue', inputId);
@@ -1297,10 +1305,12 @@ async function input(a: CliArgs): Promise<number> {
     // log, behind this subscription's start. --wait reads it from the beginning, so a retry after a
     // lost connection ends with that turn's answer and exit code, as the first call would have.
     let follow = sub;
+    let liveAfterSeq: number | undefined;
     if (r.disposition === 'duplicate') {
       if (!asJson) console.error(`${r.inputId} was sent before: nothing new runs; waiting for the turn it started`);
-      await sub.close();
-      follow = await client.subscribe({ sessionKey, tier: 'card', fromSeq: 0 });
+      if (!callerWaits) await sub.close();
+      follow = await client.subscribe({ sessionKey, tier: 'card', fromSeq: 0, ...(callerWaits ? { callerWaits: true } : {}) });
+      liveAfterSeq = follow.head;
     }
     let timedOut = false;
     if (timeoutMs !== undefined) {
@@ -1310,7 +1320,7 @@ async function input(a: CliArgs): Promise<number> {
       }, timeoutMs);
     }
     const got: TurnOutcome | undefined = asJson ? {} : undefined;
-    const code = await followTurn(follow, r.inputId, got);
+    const code = await followTurn(follow, r.inputId, got, liveAfterSeq !== undefined ? { liveAfterSeq } : undefined);
     if (code === undefined && timedOut) {
       console.error(`input: no answer within ${limit}`);
       if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got, status: 'timeout' });
@@ -1330,11 +1340,29 @@ async function input(a: CliArgs): Promise<number> {
  * The turn an input starts, as `aio input --wait` shows it: its answer on stdout, 0 when it
  * completed, 1 when it failed or the input was refused; undefined when the subscription ended first.
  */
-async function followTurn(sub: AsyncIterable<SessionEvent>, inputId: string, got?: TurnOutcome): Promise<number | undefined> {
+async function followTurn(
+  sub: AsyncIterable<SessionEvent>,
+  inputId: string,
+  got?: TurnOutcome,
+  opts?: { alreadyNotedStartup?: boolean; liveAfterSeq?: number },
+): Promise<number | undefined> {
   let turnId: string | undefined;
+  let skippedStartup = false;
+  const notedRequests = new Set<string>();
   for await (const e of sub) {
     const b = e.body;
     if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
+    if (b.t === 'request.opened' && !notedRequests.has(b.requestId)) {
+      notedRequests.add(b.requestId);
+      if (opts?.liveAfterSeq !== undefined && e.seq <= opts.liveAfterSeq) {
+        continue;
+      }
+      if (opts?.alreadyNotedStartup && !skippedStartup) {
+        skippedStartup = true;
+      } else {
+        console.error(`waiting: ${b.title} (use \`aio requests\` to answer)`);
+      }
+    }
     if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) {
       if (got) got.answer = got.answer === undefined ? b.text : `${got.answer}\n${b.text}`;
       else console.log(b.text);
@@ -1476,6 +1504,7 @@ async function newSession(a: CliArgs): Promise<number> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     let r: SessionCreateAnswer;
+    const callerWaits = !a.values.detach && Boolean(text);
     const dispatchedBy = str(a, 'by') ?? (process.env.AIO_SESSION_KEY?.trim() || undefined);
     try {
       r = await client.createSession({
@@ -1488,6 +1517,7 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
         ...(dispatchedBy !== undefined ? { dispatchedBy } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
+        ...(callerWaits ? { callerWaits: true } : {}),
         ...(pane !== undefined ? { pane } : {}),
         // This client prints the pane's answer: a machine's `pane.default` applies to a create that names it without a pane flag.
         declares: ['session.pane'],
@@ -1525,7 +1555,7 @@ async function newSession(a: CliArgs): Promise<number> {
       return 0;
     }
     // The session is new: everything from its first event is its own, so the subscription replays from the start.
-    const sub = await client.subscribe({ sessionKey: r.sessionKey, tier: 'card', fromSeq: 0 });
+    const sub = await client.subscribe({ sessionKey: r.sessionKey, tier: 'card', fromSeq: 0, callerWaits: true });
     let timedOut = false;
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
@@ -1534,7 +1564,7 @@ async function newSession(a: CliArgs): Promise<number> {
       }, timeoutMs);
     }
     const got: TurnOutcome | undefined = asJson ? {} : undefined;
-    const code = await followTurn(sub, r.input.inputId, got);
+    const code = await followTurn(sub, r.input.inputId, got, { alreadyNotedStartup: r.paneStart?.state === 'waiting' });
     if (code === undefined && timedOut) {
       console.error(`new: no answer within ${limit}`);
       if (got) print({ ...r, turn: { ...got, status: 'timeout' } });
@@ -2787,6 +2817,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         origin: { type: 'string', multiple: true },
         watched: { type: 'boolean' },
         unwatched: { type: 'boolean' },
+        'caller-waiting': { type: 'boolean' },
+        'no-caller-waiting': { type: 'boolean' },
         'req-kind': { type: 'string' },
         risk: { type: 'string' },
         'duration-ms': { type: 'string' },
@@ -2810,7 +2842,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     '  aio rules add --file <json|-> [--json]\n' +
     '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3135,6 +3167,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
       if (values.watched === true && values.unwatched === true) {
         throw new ConfigError('aio rules test: specify either --watched or --unwatched, not both');
       }
+      if (values['caller-waiting'] === true && values['no-caller-waiting'] === true) {
+        throw new ConfigError('aio rules test: specify either --caller-waiting or --no-caller-waiting, not both');
+      }
       const originRaw = singleFlag(values.origin, '--origin');
       let origin: 'hosted' | 'observed' | undefined;
       if (originRaw !== undefined) {
@@ -3153,6 +3188,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(origin !== undefined ? { origin } : {}),
           ...(values.watched === true ? { watched: true } : {}),
           ...(values.unwatched === true ? { watched: false } : {}),
+          ...(values['caller-waiting'] === true ? { callerWaiting: true } : {}),
+          ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
           ...(requestKind !== undefined ? { requestKind } : {}),
           ...(riskLevel !== undefined ? { riskLevel } : {}),
           ...(values.secret === true ? { hasSecretQuestion: true } : {}),

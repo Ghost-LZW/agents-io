@@ -77,6 +77,9 @@
         "watched": {
           "type": "boolean"
         },
+        "callerWaiting": {
+          "type": "boolean"
+        },
         "upstream": {
           "anyOf": [
             {
@@ -185,6 +188,10 @@
                     },
                     {
                       "const": "orphaned",
+                      "type": "string"
+                    },
+                    {
+                      "const": "caller_waiting",
                       "type": "string"
                     }
                   ]

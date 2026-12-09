@@ -122,6 +122,8 @@ export const ClientCommand = Type.Union([
     fromSeq: Type.Optional(Type.Number()),
     tier: Tier,
     filter: Type.Optional(Type.Object({ minLevel: Type.Optional(Level), optOut: Type.Optional(Type.Array(Type.String())) })),
+    /** True when the calling process is actively blocking on this session's turn (suppresses owner inbox/channel rules while connected). */
+    callerWaits: Type.Optional(Type.Boolean()),
   }),
   Type.Object({ type: Type.Literal('unsubscribe'), sessionKey: Type.String() }),
 ]);
@@ -272,6 +274,8 @@ const SessionCreateFields = {
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
   /** Session key of the dispatcher creating this session (feature `dispatches`, EX-9). */
   dispatchedBy: Type.Optional(Type.String()),
+  /** True when the calling process is actively waiting on the created turn on this connection (suppresses owner inbox/channel rules while connected). */
+  callerWaits: Type.Optional(Type.Boolean()),
 };
 
 /** `session.create`'s arguments (`KernelContext.sessions.create`). */

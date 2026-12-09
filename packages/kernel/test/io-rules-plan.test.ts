@@ -1422,4 +1422,106 @@ describe('io-rules-plan', () => {
       expect.objectContaining({ code: 'not_owner_upstream' }),
     ]);
   });
+
+  it('suppresses owner inbox and channel rules with code caller_waiting while a live caller is waiting #IR-2 #FD-1', () => {
+    const ownerRequests: LegacyLoweredIoRule = {
+      id: 'owner-requests',
+      enabled: true,
+      priority: 50,
+      on: ['request'],
+      steps: [
+        { after: '0s', target: { kind: 'inbox' }, standing: 'answer' },
+        { after: '30s', target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-owner' }, standing: 'answer' },
+      ],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const ownerHostedFailed: LegacyLoweredIoRule = {
+      id: 'owner-hosted-failed',
+      enabled: true,
+      priority: 50,
+      on: ['failed'],
+      when: { origin: ['hosted'] },
+      steps: [
+        { after: '0s', target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-owner' }, standing: 'observe' },
+      ],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const rules = [ownerRequests, ownerHostedFailed, ...buildDefaultRules()];
+
+    // Request with live waiting caller: matched rules reported, all steps skipped with `caller_waiting`.
+    const reqWaiting = planIoEvent(rules, {
+      event: 'request',
+      sessionKey: 'worker:live-1',
+      origin: 'hosted',
+      callerWaiting: true,
+      requestKind: 'tool_approval',
+      riskLevel: 'medium',
+      isOwner: true,
+    });
+    expect(reqWaiting.matched.map((m) => m.ruleId)).toContain('owner-requests');
+    expect(reqWaiting.plan.inbox).toBe(false);
+    expect(reqWaiting.plan.steps).toEqual([]);
+    expect(reqWaiting.plan.channelSteps).toEqual([]);
+    expect(reqWaiting.plan.agentAnswerSteps).toEqual([]);
+    expect(reqWaiting.plan.agentObserveSteps).toEqual([]);
+    expect(reqWaiting.plan.defaultAnswer).toBeUndefined();
+    expect(reqWaiting.plan.expire).toBeUndefined();
+    expect(reqWaiting.plan.allowsHeadlessUpgrade).toBe(false);
+    expect(reqWaiting.plan.skipped.length).toBeGreaterThan(0);
+    expect(reqWaiting.plan.skipped.every((s) => s.code === 'caller_waiting')).toBe(true);
+    expect(reqWaiting.notes?.some((n) => n.includes('live waiting caller'))).toBe(true);
+
+    // Failed notice with live waiting caller: neither inbox nor channel fires.
+    const failWaiting = planIoEvent(rules, {
+      event: 'failed',
+      sessionKey: 'worker:live-1',
+      origin: 'hosted',
+      callerWaiting: true,
+      isOwner: true,
+    });
+    expect(failWaiting.matched.map((m) => m.ruleId)).toContain('owner-hosted-failed');
+    expect(failWaiting.matched.map((m) => m.ruleId)).toContain('default:notice-upstream');
+    expect(failWaiting.plan.inbox).toBe(false);
+    expect(failWaiting.plan.steps).toEqual([]);
+    expect(failWaiting.plan.channelSteps).toEqual([]);
+    expect(failWaiting.plan.skipped.every((s) => s.code === 'caller_waiting')).toBe(true);
+    expect(failWaiting.notes?.some((n) => n.includes('live waiting caller'))).toBe(true);
+
+    // Same events without a waiting caller: normal delivery applies.
+    const reqNormal = planIoEvent(rules, {
+      event: 'request',
+      sessionKey: 'worker:live-1',
+      origin: 'hosted',
+      requestKind: 'tool_approval',
+      riskLevel: 'medium',
+      isOwner: true,
+    });
+    expect(reqNormal.plan.inbox).toBe(true);
+    expect(reqNormal.plan.channelSteps).toHaveLength(1);
+
+    const failNormal = planIoEvent(rules, {
+      event: 'failed',
+      sessionKey: 'worker:live-1',
+      origin: 'hosted',
+      upstream: { kind: 'owner', principal: 'owner:alice', basis: 'starter' },
+      isOwner: true,
+    });
+    expect(failNormal.plan.inbox).toBe(true);
+    expect(failNormal.plan.channelSteps).toHaveLength(1);
+
+    // Explicit `letter` (`aio tell owner`) is NOT suppressed by `callerWaiting`.
+    const letterWaiting = planIoEvent(rules, {
+      event: 'letter',
+      sessionKey: 'worker:live-1',
+      origin: 'hosted',
+      callerWaiting: true,
+      isOwner: true,
+    });
+    expect(letterWaiting.plan.inbox).toBe(true);
+    expect(letterWaiting.plan.skipped.some((s) => s.code === 'caller_waiting')).toBe(false);
+  });
 });

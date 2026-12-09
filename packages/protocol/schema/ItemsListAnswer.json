@@ -497,6 +497,10 @@
                       {
                         "const": "orphaned",
                         "type": "string"
+                      },
+                      {
+                        "const": "caller_waiting",
+                        "type": "string"
                       }
                     ]
                   }
