@@ -3,6 +3,7 @@ import type { HarnessModule } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
 import type { PaneHerdr } from '../pane/herdr.js';
 import type { LaunchedPane } from './bind.js';
+import type { DiscoverOptions } from './discover.js';
 import type { CardsPace } from './cards.js';
 import type { HerdrExec } from './herdr.js';
 import { isAttachmentStore, type InputPace } from './input.js';
@@ -70,7 +71,7 @@ export function observeInstance(
 export function addObserveInstances(
   cfg: ExecutorConfig,
   o: {
-    ps?: () => string;
+    ps?: DiscoverOptions['ps'];
     excluded?: () => Iterable<string>;
     launched?: () => Iterable<LaunchedPane>;
     scanMs?: number;

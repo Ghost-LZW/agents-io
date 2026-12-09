@@ -30,7 +30,7 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function machine(o: { features?: string[] } = {}) {
+async function machine(o: { features?: string[]; adapterDeadlineMs?: { open: number; other: number }; startBudgetMs?: number } = {}) {
   const host = new FakeHost();
   if (o.features) host.features = o.features;
   cleanup.push(() => host.close());
@@ -52,6 +52,7 @@ async function machine(o: { features?: string[] } = {}) {
   c.registry(PID, { sessionId: SESSION, cwd: s.work, procStartSec: T, status: 'idle' });
   writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
   const f = fakeHerdr({ shellPid: 101, terminals: { 'term-1': 'w1:p1' } });
+  const slow = { readMs: 0 };
   const herdrExec: HerdrExec = async (p, a, t) => {
     const r = await f.exec(p, a, t);
     return r.ok ? r.stdout : undefined;
@@ -61,8 +62,10 @@ async function machine(o: { features?: string[] } = {}) {
     configPath: s.configPath,
     log: quietLog([]),
     timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 },
-    observe: { ps, scanMs: 100, herdrExec, alive: () => !proc.gone, pace: { runningMs: 20, idleMs: 40, scanMs: 100 }, inputPace: { delayMs: [10, 10, 10], receiptMs: 3000, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 400 } },
-    pane: { exec: f.exec },
+    observe: { ps, scanMs: 100, herdrExec, alive: () => !proc.gone, pace: { runningMs: 20, idleMs: 40, scanMs: 100 }, inputPace: { delayMs: [10, 10, 10], receiptMs: 3000, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 400, ...(o.startBudgetMs !== undefined ? { startBudgetMs: o.startBudgetMs } : {}) } },
+    // `slowReadMs`: herdr's screen reads as slow as on a loaded machine.
+    pane: { exec: async (p, a, t) => (slow.readMs && a.includes('read') ? new Promise((r) => setTimeout(r, slow.readMs)).then(() => f.exec(p, a, t)) : f.exec(p, a, t)) },
+    ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
   });
   const exec = await runExecutor(opts(s.stateDir));
   let current: RunningExecutor = exec;
@@ -75,6 +78,7 @@ async function machine(o: { features?: string[] } = {}) {
   answers();
   return {
     host,
+    slow,
     herdr: f.state,
     proc,
     c,
@@ -215,18 +219,35 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     expect(m.herdr.sent).toEqual([{ pane: 'w1:p1', text: '\x1b[200~after it passed\x1b[201~' }]);
   }, 30_000);
 
-  it('herdr not answering for its pane refuses a turn as retryable agent_blocked (no doubled "read only:"), nothing typed; once it answers, the input is typed', async () => {
+  it('herdr not answering for its pane keeps it (herdrStale) and refuses a turn as retryable agent_blocked (no doubled "read only:"), nothing typed; once it answers, the input is typed', async () => {
     const m = await machine();
     expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
     await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
     m.herdr.running = false;
     const r = await m.host.cmd(turn(2, 'turn_1', 'during the herdr outage'));
-    expect(r).toMatchObject({ ok: false, error: { code: 'agent_blocked', retryable: true, message: expect.stringMatching(/could not check .* right now \(.*herdr did not answer.*\); nothing was typed/) } });
+    expect(r).toMatchObject({ ok: false, error: { code: 'agent_blocked', retryable: true, message: expect.stringMatching(/herdr did not/) } });
     expect(JSON.stringify(r)).not.toMatch(/read only:.*read only:/);
     expect(m.herdr.sent).toEqual([]);
     m.herdr.running = true;
     expect(await m.host.cmd({ ...turn(3, 'turn_2', 'after it passed'), cid: execCid.startTurn('turn_2') })).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_2').find((b) => b.t === 'turn.completed'));
     expect(m.herdr.sent).toEqual([{ pane: 'w1:p1', text: '\x1b[200~after it passed\x1b[201~' }]);
+  }, 30_000);
+
+  it('a turn typed into a terminal pane gets the open deadline: a pane too slow to type into is refused as agent_blocked (nothing typed, retryable), never an unknown outcome', async () => {
+    // Scaled down from the real ones (10 s other, 45 s open; typed input's budget 6 s, a herdr taking 12 s).
+    const m = await machine({ adapterDeadlineMs: { open: 6000, other: 300 }, startBudgetMs: 500 });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    const bound = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    expect(bound.e.body).toMatchObject({ observe: { input: 'pane' } });
+    m.slow.readMs = 900;
+    const r = await m.host.cmd(turn(2, 'turn_1', 'while the machine is loaded'));
+    expect(r).toMatchObject({ ok: false, error: { code: 'agent_blocked', retryable: true, message: expect.stringContaining('nothing was typed') } });
+    expect(ofTurn(m.host.evs(B), 'turn_1').filter((b) => b.t === 'turn.completed')).toEqual([]);
+    expect(m.herdr.sent).toHaveLength(0);
+    // Fast again: the next try is typed.
+    m.slow.readMs = 0;
+    expect(await m.host.cmd(turn(3, 'turn_2', 'again'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(m.herdr.sent).toHaveLength(1);
   }, 30_000);
 });

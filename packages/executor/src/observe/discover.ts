@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -45,25 +45,75 @@ export interface PsRow {
 /** The one `ps` discovery runs: own uid, no environment, full width. */
 export const psArgs = (uid: number): string[] => ['-U', String(uid), '-ww', '-o', 'pid=,ppid=,tty=,lstart=,command='];
 
-export function runPs(uid: number): string {
-  return execFileSync('ps', psArgs(uid), {
-    encoding: 'utf8',
-    env: { LC_ALL: 'C', TZ: 'UTC', PATH: process.env.PATH ?? '/usr/bin:/bin' },
-    timeout: 5000,
-    maxBuffer: 32 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
+/** How long one `ps` may take: `max(5 s, 3x the last good run)`, at most 30 s (a loaded machine answers slowly, never forever). */
+export const PS_TIMEOUT = { minMs: 5_000, maxMs: 30_000, factor: 3 } as const;
+
+/** The `ps` timeout after a good run of `lastGoodMs` (none yet: the floor). */
+export function psTimeoutMs(lastGoodMs: number | undefined, o: { minMs?: number; maxMs?: number } = {}): number {
+  const min = o.minMs ?? PS_TIMEOUT.minMs;
+  const max = Math.max(min, o.maxMs ?? PS_TIMEOUT.maxMs);
+  return Math.min(max, Math.max(min, Math.ceil((lastGoodMs ?? 0) * PS_TIMEOUT.factor)));
+}
+
+const psEnv = (tz = true): Record<string, string> => ({ LC_ALL: 'C', ...(tz ? { TZ: 'UTC' } : {}), PATH: process.env.PATH ?? '/usr/bin:/bin' });
+
+/**
+ * Run `ps` asynchronously (`execFile`: a slow `ps` on a loaded machine never holds the executor's
+ * event loop, its links, acks, pings and deadline timers). Rejects on a timeout (`ETIMEDOUT`), an
+ * abort, or a failure.
+ */
+export function execPs(args: readonly string[], o: { timeoutMs: number; signal?: AbortSignal; tz?: boolean; maxBuffer?: number }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    try {
+      const child = execFile(
+        'ps',
+        [...args],
+        { encoding: 'utf8', env: psEnv(o.tz ?? true), timeout: o.timeoutMs, killSignal: 'SIGKILL', maxBuffer: o.maxBuffer ?? 32 * 1024 * 1024, ...(o.signal ? { signal: o.signal } : {}) },
+        (err, stdout) => {
+          if (!err) return resolve(stdout);
+          const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+          if (e.killed && e.name !== 'AbortError' && !o.signal?.aborted) reject(Object.assign(new Error(`ps did not answer within ${o.timeoutMs} ms`), { code: 'ETIMEDOUT' }));
+          else reject(err);
+        },
+      );
+      child.stdin?.end();
+    } catch (e) {
+      reject(e);
+    }
   });
 }
+
+/** The one `ps` discovery runs (own uid, no environment, full width), asynchronously. */
+export function runPs(uid: number, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<string> {
+  return execPs(psArgs(uid), { timeoutMs: o.timeoutMs ?? PS_TIMEOUT.minMs, ...(o.signal ? { signal: o.signal } : {}) });
+}
+
+/**
+ * The last successful discovery scan's rows by pid (any `Discovery` of this process), with when it
+ * ended: `procStat` answers from it while it is young, so a check right after a scan runs no `ps`.
+ */
+let lastRows: { at: number; byPid: ReadonlyMap<number, PsRow> } | undefined;
+
+/** Discovery's scan hands its rows here (tests: `undefined` forgets them). */
+export function rememberPsRows(rows: readonly PsRow[] | undefined, at = Date.now()): void {
+  lastRows = rows ? { at, byPid: new Map(rows.map((r) => [r.pid, r])) } : undefined;
+}
+
+/** How young the last scan's rows must be for `procStat` to answer from them. */
+export const PROC_ROWS_MAX_AGE_MS = 5_000;
 
 /**
  * One process's start time (epoch seconds, UTC as `ps` gives it under `TZ=UTC`) and command line
  * (session-placement §5.6 step 1c: a pane's process is followed again only when its pid and start
- * match the journal's); undefined when it is not there or `ps` did not answer.
+ * match the journal's); undefined when it is not there or `ps` did not answer. From the last scan's
+ * rows when they are young and list the pid, else one asynchronous `ps -p`.
  */
-export function procStat(pid: number): { startSec: number; command: string } | undefined {
+export async function procStat(pid: number): Promise<{ startSec: number; command: string } | undefined> {
+  const cached = lastRows && Date.now() - lastRows.at < PROC_ROWS_MAX_AGE_MS ? lastRows.byPid.get(pid) : undefined;
+  if (cached) return { startSec: cached.startSec, command: cached.command };
   let out: string;
   try {
-    out = execFileSync('ps', ['-ww', '-o', 'lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC', PATH: process.env.PATH ?? '/usr/bin:/bin' }, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
+    out = await execPs(['-ww', '-o', 'lstart=,command=', '-p', String(pid)], { timeoutMs: 3000 });
   } catch {
     return undefined;
   }
@@ -72,10 +122,10 @@ export function procStat(pid: number): { startSec: number; command: string } | u
   return m && startSec !== undefined ? { startSec, command: m[2]!.trim() } : undefined;
 }
 
-/** `ps` state of one pid (`Z`: a zombie, ended and not reaped yet); undefined when `ps` does not list it. */
-export function procState(pid: number): string | undefined {
+/** `ps` state of one pid (`Z`: a zombie, ended and not reaped yet); undefined when `ps` does not list it. Asynchronous. */
+export async function procState(pid: number): Promise<string | undefined> {
   try {
-    const out = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', PATH: process.env.PATH ?? '/usr/bin:/bin' }, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const out = (await execPs(['-o', 'stat=', '-p', String(pid)], { timeoutMs: 3000, tz: false })).trim();
     return out || undefined;
   } catch {
     return undefined;
@@ -485,6 +535,11 @@ export interface ObservedEntry {
   /** `pane`: in a herdr pane herdr answered for, with `observe.input: "pane"` (typed input, increment 4); else `none`. */
   input: 'none' | 'pane';
   note?: string;
+  /**
+   * herdr did not answer for its pane in the last scan (slow, or incomplete): its pane, state and
+   * `input` are the ones herdr gave last for the same process. Never by itself a change of the list.
+   */
+  herdrStale?: true;
   /** Feature `origin` (SI-3, OV-8): registry metadata only, never titles or content. */
   version?: string;
   client?: string;
@@ -536,8 +591,10 @@ export interface DiscoverOptions {
   claudeConfigDirs?: readonly string[];
   codexHomes?: readonly string[];
   agyHomes?: readonly string[];
-  /** The `ps` output (tests); default: run it. */
-  ps?: () => string;
+  /** The `ps` output (tests); default: run it, asynchronously, bounded by `timeoutMs` and stopped by `signal`. */
+  ps?: (o: { timeoutMs: number; signal: AbortSignal }) => string | Promise<string>;
+  /** Bounds of the `ps` timeout (`psTimeoutMs`; default 5 s to 30 s). */
+  psTimeout?: { minMs?: number; maxMs?: number };
   /** Open files and cwd of a Codex pid (tests); default: `/proc/<pid>` on Linux or `lsof` on macOS. */
   openFiles?: (pid: number) => OpenProcessFiles | undefined;
   /** Linux `/proc/<pid>/stat` starttime ticks reader (tests); default: `readLinuxProcStartTicks`. */
@@ -714,6 +771,24 @@ export class Discovery {
     return this.latestList;
   }
 
+  /** How long the last good `ps` took (ms): its next timeout is sized from it. */
+  private psGoodMs: number | undefined;
+  /** Stops the `ps` in flight (`cancel`). */
+  private abort = new AbortController();
+  /** The herdr pane each live owner (`pid:<pid>:<startSec>`) had when herdr last answered for it. */
+  private readonly herdrLast = new Map<string, HerdrMatch>();
+
+  /** The timeout the next `ps` gets. */
+  psTimeoutMs(): number {
+    return psTimeoutMs(this.psGoodMs, this.o.psTimeout);
+  }
+
+  /** Stop the `ps` in flight (the executor stops); the next scan runs a new one. */
+  cancel(): void {
+    this.abort.abort();
+    this.abort = new AbortController();
+  }
+
   /** Monotonic scan revision incremented on each completed scan. */
   scanRev(): number {
     return this.rev;
@@ -725,8 +800,8 @@ export class Discovery {
   }
 
   /**
-   * List the terminal agents now. Asynchronous only for herdr (its calls never hold the event loop);
-   * one scan at a time: a caller during a scan gets that scan's list.
+   * List the terminal agents now. Asynchronous throughout (`ps`, herdr and `lsof` never hold the
+   * event loop); one scan at a time: a caller during a scan gets that scan's list.
    */
   scan(): Promise<ObservedLocal[]> {
     if (this.scanning) return this.scanning;
@@ -741,18 +816,43 @@ export class Discovery {
     const now = (this.o.now ?? Date.now)();
     const uid = this.o.uid ?? process.getuid?.();
     if (uid === undefined) throw new Error('this platform has no user id to list processes by');
-    const rows = parsePs(this.o.ps ? this.o.ps() : runPs(uid));
+    const timeoutMs = this.psTimeoutMs();
+    const signal = this.abort.signal;
+    const t0 = Date.now();
+    const text = this.o.ps ? await this.o.ps({ timeoutMs, signal }) : await runPs(uid, { timeoutMs, signal });
+    this.psGoodMs = Date.now() - t0;
+    const rows = parsePs(text);
+    if (!this.o.ps) rememberPsRows(rows);
     this.liveOwnersSet = new Set(rows.map((r) => `pid:${r.pid}:${r.startSec}`));
     for (const owner of [...this.codexSawOpenRollout]) if (!this.hasLiveOwner(owner)) this.codexSawOpenRollout.delete(owner);
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
     const branchBFallbacks = new Set<BindProc>();
-    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; openPath?: string; herdr?: HerdrMatch; herdrSilent?: boolean }>();
+    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; openPath?: string; herdr?: HerdrMatch; herdrSilent?: boolean; herdrStale?: true }>();
     // The terminal agents, and for those in a herdr pane, herdr's word on which pane (§3.2 step 2a).
     const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
-    const herdr = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
+    const herdrAnswer = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
+    // A copy: the panes kept from herdr's last word below are this scan's, never written into herdr's answer.
+    const herdr = herdrAnswer ? { ...herdrAnswer, byPid: new Map(herdrAnswer.byPid) } : undefined;
+    // herdr that did not answer (or not for every pane) is no news about a pane: a process it answered
+    // for before keeps that pane, its state and its input, marked `herdrStale` (a slow herdr never
+    // flips a pane agent to read-only, nor its binding between pane and none).
+    const herdrStale = new Set<number>();
+    if (herdr && (!herdr.answered || herdr.incomplete)) {
+      for (const pid of inHerdr) {
+        if (herdr.byPid.has(pid)) continue;
+        const row = byPid.get(pid)!;
+        const last = this.herdrLast.get(`pid:${row.pid}:${row.startSec}`);
+        if (!last) continue;
+        herdr.byPid.set(pid, last);
+        herdrStale.add(pid);
+      }
+    }
+    const inHerdrOwners = new Set(inHerdr.map((pid) => `pid:${pid}:${byPid.get(pid)!.startSec}`));
+    for (const owner of [...this.herdrLast.keys()]) if (!inHerdrOwners.has(owner)) this.herdrLast.delete(owner);
+    if (herdr) for (const [pid, m] of herdr.byPid) if (!herdrStale.has(pid) && byPid.has(pid)) this.herdrLast.set(`pid:${pid}:${byPid.get(pid)!.startSec}`, m);
     // Batch open-file / cwd lookup once per scan for Codex processes (including same-kind descendants
     // such as npm wrapper `node .../codex.js` -> native `codex` binary; async, non-blocking).
     const codexAgents = agents.filter((a) => !a.anc.agentsIo && harnessOf(a.row.command) === 'codex');
@@ -1135,7 +1235,7 @@ export class Discovery {
           }
         : anc.where;
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
-      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
+      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}), ...(pane && herdrStale.has(row.pid) ? { herdrStale: true as const } : {}) });
     }
     // Collect direct (non-fallback) explicit holders across TTY and headless processes first so
     // branch-(b) subagent-parent fallbacks resolve order-independently and never hijack a live
@@ -1247,6 +1347,7 @@ export class Discovery {
         state,
         input: this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
+        ...(m.herdrStale ? { herdrStale: true as const } : {}),
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
       };

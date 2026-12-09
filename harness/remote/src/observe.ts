@@ -698,6 +698,15 @@ export interface ObservedJsonEntry {
   adoptError: { code: string; message: string } | null;
   note: string | null;
   observeWarning: string | null;
+  /** When the executor's good scan this list is from ended (epoch ms); null when it did not say. */
+  scannedAt: number | null;
+  /**
+   * The machine's list is kept, not confirmed: its executor's scans fail (`ps` does not answer on a
+   * loaded machine) or it has not listed yet since it started; since when (epoch ms) and why. Null: confirmed.
+   */
+  stale: { since: number; reason: string } | null;
+  /** herdr did not answer for this entry's pane in the last scan: its pane, state and input are herdr's last word. */
+  herdrStale: boolean;
 }
 
 /** Structured JSON payload printed by `aio observe [--machine <m>] --json`. */
@@ -759,6 +768,9 @@ export function formatObservedJson(
       adoptError: e.adoptError ? { code: e.adoptError.code, message: e.adoptError.message } : null,
       note: e.note ?? null,
       observeWarning: warning ?? null,
+      scannedAt: e.scannedAt ?? null,
+      stale: e.stale ? { since: e.stale.since, reason: e.stale.reason } : null,
+      herdrStale: e.herdrStale === true,
     };
   });
   return {
@@ -799,7 +811,7 @@ export function renderObserved(
     const v = adoptabilityOf(e);
     return [
       String(i + 1),
-      e.machine + (e.machineLive ? '' : ` (away, last seen ${time(e.at)})`),
+      e.machine + (e.machineLive ? (e.stale ? ` (stale since ${time(e.stale.since)})` : '') : ` (away, last seen ${time(e.at)})`),
       e.ref,
       e.kind === 'claude-code' ? 'claude' : e.kind,
       whereOf(e),

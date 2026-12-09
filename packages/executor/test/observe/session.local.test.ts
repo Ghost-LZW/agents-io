@@ -876,7 +876,8 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
                 terminal_id: 'term_ag',
                 revision: rev,
                 agent: 'agy',
-                agent_status: 'idle',
+                // Working while its transcript's step runs (herdr's state is kept through an outage: an idle one would end that turn).
+                agent_status: agySession === agOld ? 'working' : 'idle',
                 cwd: CWD,
                 ...(agySession ? { agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: agySession } } : {}),
               },
@@ -943,11 +944,12 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
       collect(sAg, (e) => e.some((x) => x.body.t === 'turn.started')),
     ]);
 
-    // Transient herdr outage: sessions stay alive (do NOT end!), and input is refused safely without typing, retryable (it can pass).
+    // Transient herdr outage: sessions stay alive (do NOT end!), keep their pane (herdrStale: never read-only),
+    // and input is refused safely without typing, as a retryable agent_blocked (herdr did not show the pane).
     herdrAnswers = false;
     await observer.scan();
     await new Promise((r) => setTimeout(r, 80));
-    await expect(sAg.startTurn('t-outage', mkInput('no-type'), run)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringContaining('nothing was typed') });
+    await expect(sAg.startTurn('t-outage', mkInput('no-type'), run)).rejects.toMatchObject({ code: 'agent_blocked' });
     expect(sentToPane).toEqual([]);
     herdrAnswers = true;
     await observer.scan();

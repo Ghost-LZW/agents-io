@@ -12,7 +12,8 @@ import type { KernelDatabase } from '@agents-io/protocol';
  * `link_epoch`.
  *
  * Observe-only (docs/design/observe-only §2.3): `module_executors_observed` keeps each machine's last
- * list of terminal agents (shown while it is away, "last seen"); `module_executors_observe` the
+ * list of terminal agents (shown while it is away, "last seen"), with `stale_json` while the
+ * executor could not confirm it and `scanned_at`, the executor's good scan it is from; `module_executors_observe` the
  * sessions adopted from them (`observe:<machineId>/<nativeId>`): the machine, its observe instance,
  * the native ids it had (a `/clear` adds one), who adopted it and when, and when it ended (the
  * terminal agent exited) or was forgotten.
@@ -68,6 +69,10 @@ export function ensureTables(db: KernelDatabase): void {
   // `exec_json` (what the machine's last `hello` said of itself: its default directory and features; session.placement) came later.
   const cols = (db.prepare('PRAGMA table_info(module_executors_machines)').all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes('exec_json')) db.exec('ALTER TABLE module_executors_machines ADD COLUMN exec_json TEXT');
+  // A kept list's `stale` (the executor's scans fail, or it has not listed yet since it started) and the scan it is from came later.
+  const obsCols = (db.prepare('PRAGMA table_info(module_executors_observed)').all() as { name: string }[]).map((c) => c.name);
+  if (!obsCols.includes('stale_json')) db.exec('ALTER TABLE module_executors_observed ADD COLUMN stale_json TEXT');
+  if (!obsCols.includes('scanned_at')) db.exec('ALTER TABLE module_executors_observed ADD COLUMN scanned_at INTEGER');
   created.add(db);
 }
 

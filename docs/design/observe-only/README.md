@@ -351,6 +351,22 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
    default one, and the pane id its API uses, e.g. `w1:p1`; pane ids are unique only per server)
    and `state` comes from herdr's `agent_status` (§3.1), so an unadopted agent herdr reports
    `blocked` shows `requires_action` too; herdr's `title`/`terminal_title` are never sent (OV-8).
+
+   **A list the executor could not prove is never announced as empty** (a loaded machine, where
+   `ps` times out). The scan runs `ps` asynchronously (never on the event loop), one at a time for
+   every caller, with a timeout of `max(5 s, 3x the last good run)` (at most 30 s); the next scan is
+   due `scanMs` after one ends, doubling per failure up to 60 s and back on a success. A failed scan
+   keeps the list. Before the executor's first good scan its `hello` carries no `observed` and
+   `observedRev`, but `observedState: "unknown"`: the host keeps the machine's stored list, marked
+   stale (`since`, `reason`), and the `observed` frame after the first good scan replaces it. A
+   `hello` with neither still means the executor observes nothing (the list goes). After a good
+   scan, the first failure sends one `observed` frame with the same `rev` and entries plus
+   `stale: {since, reason}`; nothing more is sent while scans fail, and the next good scan sends one
+   without `stale`. Frames carry `scannedAt` (epoch ms of the good scan the list is from). The host
+   keeps `stale` and `scannedAt` per machine and shows them on every entry (`aio observe --json`:
+   `stale`, `scannedAt`). When herdr does not answer for a pane it answered for before (same
+   `pid:startSec`), the entry keeps that pane, `state` and `input: "pane"` with `herdrStale: true`;
+   that flag alone raises no `rev`.
 3. New host → executor frame `{"t":"exclude","nativeIds":["claude-code:5b1e…"]}`: native sessions
    the host drives on that machine through another path (another executor binding); sent after
    `resume` and on change; the executor never lists them (§3.5).
