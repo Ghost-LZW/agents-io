@@ -417,7 +417,8 @@ export function snapshotRealHomeHarnessRoots(realHome = homedir(), origEnv = pro
 
   for (const base of skillBases) {
     shallowSet.add(join(base, 'skills'));
-    shallowSet.add(join(base, 'skills', 'aio-reach'));
+    // The skill agents-io installs (`aio`) and its old name (`aio-reach`, removed by `aio skill install`).
+    for (const name of ['aio', 'aio-reach']) shallowSet.add(join(base, 'skills', name));
   }
 
   /** @type {Map<string, boolean>} */

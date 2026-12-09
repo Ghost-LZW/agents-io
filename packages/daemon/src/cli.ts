@@ -86,7 +86,7 @@ daemon
   aio secret    (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>]
                                                                (manage this machine's named-secret store; values via stdin only)
   aio skill     (install | status | remove) [--dir <path>] [--json]
-                                                               (install, inspect, or remove the aio-reach skill for hand-opened agents)
+                                                               (install, inspect, or remove the aio skill for hand-opened agents)
   aio pane      startup-policy [--local | --agent <name>] [--config <path>] [--json]
   aio pane      startup-policy set [--local | --agent <name>] [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> …] [--clear-trust-roots] [--config <path>] [--json]
   aio pane      startup-policy clear [--local | --agent <name>] [--config <path>] [--json]

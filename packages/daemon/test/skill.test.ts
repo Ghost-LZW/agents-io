@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { REACH_SKILL_TEXT } from '@agents-io/protocol';
+import { AIO_SKILL_TEXT } from '@agents-io/protocol';
 import { commandHelp, parseCli } from '../src/cli.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -48,6 +48,11 @@ function extractReachCliSpec(src: string): { commands: Set<string>; options: Set
   return { commands, options };
 }
 
+/** `aio <cmd> --help` of the executor's reach CLI, read from its `REACH_CLI_HELP` entry in the source. */
+function extractReachCliHelp(src: string, cmd: string): string | undefined {
+  return new RegExp('\\n  ' + cmd + ': `((?:\\\\`|[^`])*)`').exec(src)?.[1];
+}
+
 function extractDaemonCommands(src: string): Set<string> {
   const line = /const COMMANDS:[^\n]*=\s*\{([\s\S]*?)\};/.exec(src)?.[1] ?? '';
   const names = new Set<string>();
@@ -59,15 +64,18 @@ function extractDaemonCommands(src: string): Set<string> {
   return names;
 }
 
-describe('aio-reach skill CLI consistency #SK-1', () => {
-  it('every backticked aio command, subcommand, and flag in REACH_SKILL_TEXT exists in BOTH daemon/src/cli.ts and executor/src/reach-cli.ts #SK-1', () => {
+describe('aio skill CLI consistency #SK-1', () => {
+  it('every backticked aio command, subcommand, target word, and flag in AIO_SKILL_TEXT exists in BOTH daemon/src/cli.ts and the executor aio #SK-1', () => {
     const daemonCliSrc = readFileSync(join(root, 'packages', 'daemon', 'src', 'cli.ts'), 'utf8');
     const reachCliSrc = readFileSync(join(root, 'packages', 'executor', 'src', 'reach-cli.ts'), 'utf8');
+    const execMainSrc = readFileSync(join(root, 'packages', 'executor', 'src', 'main.ts'), 'utf8');
+    const launcherSrc = /export async function aioLauncher\([\s\S]*?\n\}/.exec(execMainSrc)?.[0] ?? '';
+    expect(launcherSrc, 'executor main.ts defines aioLauncher').not.toBe('');
     expect(reachCliSrc, 'runReachCli parses REACH_CLI_OPTIONS').toContain('options: REACH_CLI_OPTIONS,');
 
     const daemonCommands = extractDaemonCommands(daemonCliSrc);
     const reachCli = extractReachCliSpec(reachCliSrc);
-    const { invocations, standaloneFlags } = extractSkillCliRefs(REACH_SKILL_TEXT);
+    const { invocations, standaloneFlags } = extractSkillCliRefs(AIO_SKILL_TEXT);
 
     expect(invocations.length).toBeGreaterThan(0);
 
@@ -80,12 +88,28 @@ describe('aio-reach skill CLI consistency #SK-1', () => {
     }
 
     for (const inv of invocations) {
+      // A top-level flag (`aio --help`): the daemon parses it alone; the executor's aio launcher handles it.
+      if (inv.cmd.startsWith('-')) {
+        expect(() => parseCli([inv.cmd]), `daemon parseCli accepts ${inv.raw}`).not.toThrow();
+        expect(parseCli([inv.cmd]).cmd, `daemon ${inv.raw} prints help`).toBe('help');
+        expect(launcherSrc, `executor aioLauncher handles ${inv.cmd}`).toContain(`'${inv.cmd}'`);
+        continue;
+      }
+
       // 1. Daemon CLI: command registered, help text documents command + subcommand + flags, parseCli accepts flags.
       expect(daemonCommands.has(inv.cmd), `daemon COMMANDS includes ${inv.cmd} (from "${inv.raw}")`).toBe(true);
       const help = commandHelp(inv.cmd);
       expect(help, `daemon commandHelp("${inv.cmd}") exists`).toBeDefined();
 
-      if (inv.sub) {
+      // A literal where the usage has `<target>` (`aio tell owner`) is a target word, not a subcommand:
+      // both CLIs' help for the command must name it.
+      const targetWord = inv.sub !== undefined && new RegExp(`aio ${inv.cmd}\\s+<`).test(help!) ? inv.sub : undefined;
+      if (targetWord) {
+        expect(help!, `daemon help for ${inv.cmd} names target ${targetWord}`).toMatch(new RegExp(`\\b${targetWord}\\b`));
+        const execHelp = extractReachCliHelp(reachCliSrc, inv.cmd);
+        expect(execHelp, `reach-cli REACH_CLI_HELP has ${inv.cmd}`).toBeDefined();
+        expect(execHelp!, `reach-cli help for ${inv.cmd} names target ${targetWord}`).toMatch(new RegExp(`\\b${targetWord}\\b`));
+      } else if (inv.sub) {
         expect(help!, `daemon help for ${inv.cmd} documents subcommand ${inv.sub}`).toContain(inv.sub);
       }
       for (const flag of inv.flags) {
@@ -98,7 +122,7 @@ describe('aio-reach skill CLI consistency #SK-1', () => {
       // 2. Executor reach-cli.ts: command in REACH_CLI_COMMANDS, switch case exists, subcommand handled, options parsed.
       expect(reachCli.commands.has(inv.cmd), `reach-cli REACH_CLI_COMMANDS includes ${inv.cmd} (from "${inv.raw}")`).toBe(true);
       expect(reachCliSrc, `reach-cli.ts handles case '${inv.cmd}'`).toContain(`case '${inv.cmd}':`);
-      if (inv.sub) {
+      if (inv.sub && !targetWord) {
         expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toContain(`case '${inv.sub}':`);
       }
       for (const flag of inv.flags) {

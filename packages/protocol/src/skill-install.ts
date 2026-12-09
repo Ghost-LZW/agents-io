@@ -21,9 +21,10 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { HarnessModule, SkillDirSpec } from './harness-module.js';
-import { REACH_SKILL_NAME, REACH_SKILL_SHA256, REACH_SKILL_TEXT } from './reach-skill.js';
+import { AIO_SKILL_NAME, AIO_SKILL_OLD_NAMES, AIO_SKILL_SHA256, AIO_SKILL_TEXT } from './aio-skill.js';
 
-export type SkillInstallState = 'installed' | 'updated' | 'unchanged' | 'modified' | 'unsafe';
+/** `removed`: only for a copy under an old name (`AIO_SKILL_OLD_NAMES`) that install replaced. */
+export type SkillInstallState = 'installed' | 'updated' | 'unchanged' | 'removed' | 'modified' | 'unsafe';
 export type SkillStatusState = 'current' | 'outdated' | 'modified' | 'absent' | 'unsafe';
 export type SkillRemoveState = 'removed' | 'absent' | 'modified' | 'unsafe';
 
@@ -468,8 +469,8 @@ interface TargetCheck {
   file?: { text: string; sha256: string };
 }
 
-function inspectTarget(base: string): TargetCheck {
-  const skillDir = join(base, REACH_SKILL_NAME);
+function inspectTarget(base: string, name: string = AIO_SKILL_NAME): TargetCheck {
+  const skillDir = join(base, name);
   const skillFile = join(skillDir, 'SKILL.md');
 
   const baseRes = lstatSafe(base);
@@ -663,7 +664,7 @@ function writeSkillFileAtomic(base: string, skillDir: string, skillFile: string)
   let fd: number | undefined;
   try {
     fd = openSync(tmp, flags, 0o644);
-    writeFileSync(fd, REACH_SKILL_TEXT, 'utf8');
+    writeFileSync(fd, AIO_SKILL_TEXT, 'utf8');
     fchmodSync(fd, 0o644);
     closeSync(fd);
     fd = undefined;
@@ -682,9 +683,38 @@ function writeSkillFileAtomic(base: string, skillDir: string, skillFile: string)
   }
 }
 
+/** Copies under an old name (`AIO_SKILL_OLD_NAMES`) present at `base`; one whose folder is missing is not reported. */
+function oldCopies(base: string): TargetCheck[] {
+  return AIO_SKILL_OLD_NAMES.map((name) => inspectTarget(base, name)).filter(
+    (c) => c.skillDirExists && (c.file !== undefined || c.unsafeNote !== undefined),
+  );
+}
+
+/** agents-io wrote this copy and nobody edited it since: its hash is the one skills.json recorded. */
+function isRecordedCopy(info: TargetCheck, records: Record<string, string>): boolean {
+  const recorded = records[info.skillFile];
+  return info.file !== undefined && recorded !== undefined && info.file.sha256 === recorded;
+}
+
+/** Delete a copy found ours, its folder when left empty, and its record; true when the records changed. */
+function deleteCopy(info: TargetCheck, records: Record<string, string>): boolean {
+  unlinkSync(info.skillFile);
+  try {
+    rmdirSync(info.skillDir);
+  } catch {
+    // Leave skill folder if non-empty or already removed.
+  }
+  if (!(info.skillFile in records)) return false;
+  delete records[info.skillFile];
+  return true;
+}
+
+const OLD_NAME_NOTE = `old name, now ${AIO_SKILL_NAME}`;
+
 /**
- * Install or upgrade `aio-reach/SKILL.md` across all resolved target directories.
- * Never overwrites user-edited, foreign, or unsafe files/directories.
+ * Install or upgrade `aio/SKILL.md` across all resolved target directories, and remove a copy under
+ * an old name that agents-io wrote and nobody edited once `aio` is in place beside it.
+ * Never overwrites or deletes user-edited, foreign, or unsafe files/directories.
  */
 export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInstallState> {
   const stateFile = resolveSkillStatePath(opts);
@@ -694,48 +724,52 @@ export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInst
   const bases = resolveSkillTargets(opts);
   const targets: SkillTargetResult<SkillInstallState>[] = [];
 
-  for (const base of bases) {
-    const info = inspectTarget(base);
-    if (info.unsafeNote) {
-      targets.push({ path: info.skillFile, state: 'unsafe', note: info.unsafeNote });
-      continue;
-    }
+  const installAt = (info: TargetCheck): SkillTargetResult<SkillInstallState> => {
+    if (info.unsafeNote) return { path: info.skillFile, state: 'unsafe', note: info.unsafeNote };
 
     if (!info.file) {
       const postProblem = writeSkillFileAtomic(info.base, info.skillDir, info.skillFile);
-      if (postProblem) {
-        targets.push({ path: info.skillFile, state: 'unsafe', note: postProblem });
-        continue;
-      }
-      records[info.skillFile] = REACH_SKILL_SHA256;
+      if (postProblem) return { path: info.skillFile, state: 'unsafe', note: postProblem };
+      records[info.skillFile] = AIO_SKILL_SHA256;
       recordsDirty = true;
-      targets.push({ path: info.skillFile, state: 'installed' });
-      continue;
+      return { path: info.skillFile, state: 'installed' };
     }
 
-    const recorded = records[info.skillFile];
-    if (info.file.sha256 === REACH_SKILL_SHA256) {
-      if (recorded !== REACH_SKILL_SHA256) {
-        records[info.skillFile] = REACH_SKILL_SHA256;
+    if (info.file.sha256 === AIO_SKILL_SHA256) {
+      if (records[info.skillFile] !== AIO_SKILL_SHA256) {
+        records[info.skillFile] = AIO_SKILL_SHA256;
         recordsDirty = true;
       }
-      targets.push({ path: info.skillFile, state: 'unchanged' });
-      continue;
+      return { path: info.skillFile, state: 'unchanged' };
     }
 
-    if (recorded !== undefined && info.file.sha256 === recorded) {
+    if (isRecordedCopy(info, records)) {
       const postProblem = writeSkillFileAtomic(info.base, info.skillDir, info.skillFile);
-      if (postProblem) {
-        targets.push({ path: info.skillFile, state: 'unsafe', note: postProblem });
-        continue;
-      }
-      records[info.skillFile] = REACH_SKILL_SHA256;
+      if (postProblem) return { path: info.skillFile, state: 'unsafe', note: postProblem };
+      records[info.skillFile] = AIO_SKILL_SHA256;
       recordsDirty = true;
-      targets.push({ path: info.skillFile, state: 'updated' });
-      continue;
+      return { path: info.skillFile, state: 'updated' };
     }
 
-    targets.push({ path: info.skillFile, state: 'modified', note: 'left as is' });
+    return { path: info.skillFile, state: 'modified', note: 'left as is' };
+  };
+
+  for (const base of bases) {
+    const current = installAt(inspectTarget(base));
+    targets.push(current);
+    const inPlace = current.state === 'installed' || current.state === 'updated' || current.state === 'unchanged';
+    for (const old of oldCopies(base)) {
+      if (old.unsafeNote) {
+        targets.push({ path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` });
+      } else if (!isRecordedCopy(old, records)) {
+        targets.push({ path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` });
+      } else if (!inPlace) {
+        targets.push({ path: old.skillFile, state: 'unchanged', note: `${OLD_NAME_NOTE}; kept until ${AIO_SKILL_NAME} is in place here` });
+      } else {
+        if (deleteCopy(old, records)) recordsDirty = true;
+        targets.push({ path: old.skillFile, state: 'removed', note: OLD_NAME_NOTE });
+      }
+    }
   }
 
   if (recordsDirty) {
@@ -745,7 +779,8 @@ export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInst
 }
 
 /**
- * Inspect `aio-reach/SKILL.md` status across all resolved targets without modifying files or state.
+ * Inspect `aio/SKILL.md` status, and any copy under an old name, across all resolved targets without
+ * modifying files or state. An old copy agents-io wrote is `outdated` (install replaces it).
  */
 export function statusSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillStatusState> {
   const stateFile = resolveSkillStatePath(opts);
@@ -757,30 +792,32 @@ export function statusSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillStatu
     const info = inspectTarget(base);
     if (info.unsafeNote) {
       targets.push({ path: info.skillFile, state: 'unsafe', note: info.unsafeNote });
-      continue;
-    }
-    if (!info.file) {
+    } else if (!info.file) {
       targets.push({ path: info.skillFile, state: 'absent' });
-      continue;
-    }
-    if (info.file.sha256 === REACH_SKILL_SHA256) {
+    } else if (info.file.sha256 === AIO_SKILL_SHA256) {
       targets.push({ path: info.skillFile, state: 'current' });
-      continue;
-    }
-    const recorded = records[info.skillFile];
-    if (recorded !== undefined && info.file.sha256 === recorded) {
+    } else if (isRecordedCopy(info, records)) {
       targets.push({ path: info.skillFile, state: 'outdated' });
-      continue;
+    } else {
+      targets.push({ path: info.skillFile, state: 'modified', note: 'left as is' });
     }
-    targets.push({ path: info.skillFile, state: 'modified', note: 'left as is' });
+    for (const old of oldCopies(base)) {
+      if (old.unsafeNote) {
+        targets.push({ path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` });
+      } else if (isRecordedCopy(old, records)) {
+        targets.push({ path: old.skillFile, state: 'outdated', note: `${OLD_NAME_NOTE}; install replaces it` });
+      } else {
+        targets.push({ path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` });
+      }
+    }
   }
 
   return { targets };
 }
 
 /**
- * Remove `aio-reach/SKILL.md` from targets where it matches our recorded hash or current text.
- * Never deletes user-edited, foreign, or unsafe files/directories.
+ * Remove `aio/SKILL.md`, and any copy under an old name, from targets where it matches our recorded
+ * hash (or, for `aio`, the current text). Never deletes user-edited, foreign, or unsafe files/directories.
  */
 export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemoveState> {
   const stateFile = resolveSkillStatePath(opts);
@@ -794,35 +831,28 @@ export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemov
     const info = inspectTarget(base);
     if (info.unsafeNote) {
       targets.push({ path: info.skillFile, state: 'unsafe', note: info.unsafeNote });
-      continue;
-    }
-    if (!info.file) {
+    } else if (!info.file) {
       if (info.skillFile in records) {
         delete records[info.skillFile];
         recordsDirty = true;
       }
       targets.push({ path: info.skillFile, state: 'absent' });
-      continue;
-    }
-
-    const recorded = records[info.skillFile];
-    const ours = (recorded !== undefined && info.file.sha256 === recorded) || info.file.text === REACH_SKILL_TEXT;
-    if (!ours) {
+    } else if (isRecordedCopy(info, records) || info.file.text === AIO_SKILL_TEXT) {
+      if (deleteCopy(info, records)) recordsDirty = true;
+      targets.push({ path: info.skillFile, state: 'removed' });
+    } else {
       targets.push({ path: info.skillFile, state: 'modified', note: 'left as is' });
-      continue;
     }
-
-    unlinkSync(info.skillFile);
-    try {
-      rmdirSync(info.skillDir);
-    } catch {
-      // Leave skill folder if non-empty or already removed.
+    for (const old of oldCopies(base)) {
+      if (old.unsafeNote) {
+        targets.push({ path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` });
+      } else if (isRecordedCopy(old, records)) {
+        if (deleteCopy(old, records)) recordsDirty = true;
+        targets.push({ path: old.skillFile, state: 'removed', note: OLD_NAME_NOTE });
+      } else {
+        targets.push({ path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` });
+      }
     }
-    if (info.skillFile in records) {
-      delete records[info.skillFile];
-      recordsDirty = true;
-    }
-    targets.push({ path: info.skillFile, state: 'removed' });
   }
 
   if (recordsDirty) {
@@ -832,7 +862,7 @@ export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemov
 }
 
 /**
- * Return true when at least one resolved target currently holds an up-to-date copy of `aio-reach`.
+ * Return true when at least one resolved target currently holds an up-to-date copy of `aio`.
  * Best-effort: never throws so daemon/executor startup hints cannot fail startup.
  */
 export function hasCurrentSkill(opts: SkillOpOptions = {}): boolean {

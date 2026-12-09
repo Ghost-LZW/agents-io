@@ -41,7 +41,7 @@ export * from './preface.js';
 export * from './launch-material.js';
 export * from './secret-store.js';
 export * from './cred-proxy.js';
-export * from './reach-skill.js';
+export * from './aio-skill.js';
 export * from './skill-install.js';
 export * from './stdio.js';
 export * from './tls.js';

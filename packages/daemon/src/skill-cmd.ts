@@ -139,5 +139,5 @@ export function runDaemonSkill(args: RunDaemonSkillArgs): number {
 export function serveSkillHint(opts: { configPath?: string; env?: Readonly<Record<string, string | undefined>> } = {}): string | undefined {
   const skillOpts = collectDaemonSkillOptions(opts);
   if (hasCurrentSkill(skillOpts)) return undefined;
-  return '[aio] tip: run `aio skill install` to install the aio-reach skill for hand-opened agents';
+  return '[aio] tip: run `aio skill install` to install the aio skill for hand-opened agents';
 }

@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  REACH_SKILL_DESC_MAX_CHARS,
-  REACH_SKILL_MAX_BYTES,
-  REACH_SKILL_NAME,
-  REACH_SKILL_SHA256,
-  REACH_SKILL_TEXT,
+  AIO_SKILL_DESC_MAX_CHARS,
+  AIO_SKILL_MAX_BYTES,
+  AIO_SKILL_NAME,
+  AIO_SKILL_OLD_NAMES,
+  AIO_SKILL_SHA256,
+  AIO_SKILL_TEXT,
   collectSkillInputsFromModules,
   resolveSkillTargets,
 } from '../src/index.js';
@@ -23,29 +24,34 @@ function parseFrontmatter(md: string): { name?: string; description?: string; bo
   return { name: fields.name, description: fields.description, body: m[2]! };
 }
 
-describe('aio-reach skill specification #SK-1', () => {
+describe('aio skill specification #SK-1', () => {
   it('stays within the 1536-byte UTF-8 budget, 200-char description, includes when-not-to-use, and matches sha256 #SK-1', () => {
-    expect(REACH_SKILL_NAME).toBe('aio-reach');
-    expect(REACH_SKILL_MAX_BYTES).toBe(1536);
-    expect(REACH_SKILL_DESC_MAX_CHARS).toBe(200);
+    expect(AIO_SKILL_NAME).toBe('aio');
+    expect(AIO_SKILL_OLD_NAMES).toEqual(['aio-reach']);
+    expect(AIO_SKILL_MAX_BYTES).toBe(1536);
+    expect(AIO_SKILL_DESC_MAX_CHARS).toBe(200);
 
-    const bytes = Buffer.byteLength(REACH_SKILL_TEXT, 'utf8');
+    const bytes = Buffer.byteLength(AIO_SKILL_TEXT, 'utf8');
     expect(bytes).toBeGreaterThan(0);
-    expect(bytes).toBeLessThanOrEqual(REACH_SKILL_MAX_BYTES);
+    expect(bytes).toBeLessThanOrEqual(AIO_SKILL_MAX_BYTES);
 
-    const fm = parseFrontmatter(REACH_SKILL_TEXT);
-    expect(fm.name).toBe(REACH_SKILL_NAME);
+    const fm = parseFrontmatter(AIO_SKILL_TEXT);
+    expect(fm.name).toBe(AIO_SKILL_NAME);
     expect(typeof fm.description).toBe('string');
     expect(fm.description!.length).toBeGreaterThan(0);
-    expect(fm.description!.length).toBeLessThanOrEqual(REACH_SKILL_DESC_MAX_CHARS);
+    expect(fm.description!.length).toBeLessThanOrEqual(AIO_SKILL_DESC_MAX_CHARS);
 
     // Must state when NOT to use the skill.
     expect(fm.body).toMatch(/\bnot for\b/i);
 
-    const expectedSha = createHash('sha256').update(REACH_SKILL_TEXT, 'utf8').digest('hex');
-    expect(REACH_SKILL_SHA256).toBe(expectedSha);
-    expect(REACH_SKILL_TEXT).toContain('- `aio agents`:');
-    expect(REACH_SKILL_TEXT).toContain('`you` marks yours');
+    const expectedSha = createHash('sha256').update(AIO_SKILL_TEXT, 'utf8').digest('hex');
+    expect(AIO_SKILL_SHA256).toBe(expectedSha);
+    expect(AIO_SKILL_TEXT).toContain('- `aio agents`:');
+    expect(AIO_SKILL_TEXT).toContain('`you` marks yours');
+    // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
+    expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: rules for your own session.');
+    expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a one-line letter to the owner');
+    expect(AIO_SKILL_TEXT).toContain('`aio --help` lists everything else.');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {
