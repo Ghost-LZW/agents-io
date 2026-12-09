@@ -37,6 +37,10 @@ export interface HubEventsConfig {
   defaultPushTarget?: string;
   dedupWindowMs?: number;
   dedupMaxEntries?: number;
+  /** Initial retry delay for transient WS emit refusals in ms (default `250`). */
+  emitRetryBaseMs?: number;
+  /** Maximum retry attempts for transient WS emit refusals (default `5`). */
+  emitRetryMaxAttempts?: number;
   fetchFn?: typeof fetch;
   onState?: (state: { connected: boolean; error?: string }) => void;
 }
@@ -547,8 +551,15 @@ export class HubEventStream {
 
   /** Process one raw Hub event frame, deduplicating and emitting via `ctx.emit`. */
   async handleRawEvent(raw: unknown, ctx: ChannelContext): Promise<boolean> {
+    return (await this.handleRawEventOutcome(raw, ctx)) === 'emitted';
+  }
+
+  private async handleRawEventOutcome(
+    raw: unknown,
+    ctx: ChannelContext,
+  ): Promise<'emitted' | 'ignored' | 'permanent' | 'transient'> {
     const root = asRecord(raw);
-    if (!root) return false;
+    if (!root) return 'ignored';
 
     const eventType =
       nonEmptyString(root.type) ??
@@ -556,15 +567,15 @@ export class HubEventStream {
       nonEmptyString(root.event_type) ??
       nonEmptyString(root.name);
     if (!eventType || !this.allowedEvents.has(eventType)) {
-      return false;
+      return 'ignored';
     }
 
     const manager = this.cfg.manager ?? 'persona';
     const dedupInfo = computeHubEventDedupKeys(raw, manager);
-    if (!dedupInfo) return false;
+    if (!dedupInfo) return 'ignored';
 
     if (!this.dedup.beginInflight(dedupInfo.keys)) {
-      return false;
+      return 'ignored';
     }
 
     const env = mapHubEventToEnvelope(raw, {
@@ -577,14 +588,14 @@ export class HubEventStream {
     });
     if (!env) {
       this.dedup.releaseInflight(dedupInfo.keys);
-      return false;
+      return 'ignored';
     }
 
     try {
       const result = await ctx.emit(env);
       if (result.accepted) {
         this.dedup.commit(dedupInfo.keys);
-        return true;
+        return 'emitted';
       }
       if (result.permanent) {
         this.dedup.commit(dedupInfo.keys);
@@ -592,21 +603,33 @@ export class HubEventStream {
           eventType,
           id: env.id,
         });
-        return false;
+        return 'permanent';
       }
       this.dedup.releaseInflight(dedupInfo.keys);
       ctx.log('warn', `persona hub event not accepted (will allow retry): ${result.error ?? 'transient'}`, {
         eventType,
         id: env.id,
       });
-      return false;
+      return 'transient';
     } catch (err) {
       this.dedup.releaseInflight(dedupInfo.keys);
       ctx.log('warn', `persona hub event emit error: ${(err as Error).message}`, {
         eventType,
         id: env.id,
       });
-      return false;
+      return 'transient';
+    }
+  }
+
+  /** Deliver a WS-pushed Hub event, retrying bounded transient refusals (IN-7, e.g. gateway starting). */
+  private async deliverWsEvent(raw: unknown, ctx: ChannelContext): Promise<void> {
+    const maxRetries = this.cfg.emitRetryMaxAttempts ?? 5;
+    const baseMs = this.cfg.emitRetryBaseMs ?? 250;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const outcome = await this.handleRawEventOutcome(raw, ctx);
+      if (outcome !== 'transient' || ctx.signal.aborted || attempt === maxRetries) return;
+      const delay = Math.min(10_000, baseMs * 2 ** attempt);
+      await abortableSleep(delay, ctx.signal);
     }
   }
 
@@ -661,10 +684,12 @@ export class HubEventStream {
       }
 
       let emitted = 0;
+      let hadTransient = false;
       for (const item of list) {
         if (ctx.signal.aborted) break;
-        const ok = await this.handleRawEvent(item, ctx);
-        if (ok) emitted++;
+        const outcome = await this.handleRawEventOutcome(item, ctx);
+        if (outcome === 'emitted') emitted++;
+        else if (outcome === 'transient') hadTransient = true;
         const itemObj = asRecord(item);
         if (!nextCursor && itemObj) {
           const seq = scalarSeq(itemObj.seq);
@@ -672,7 +697,7 @@ export class HubEventStream {
         }
       }
 
-      if (nextCursor) this.pollCursor = nextCursor;
+      if (nextCursor && !hadTransient) this.pollCursor = nextCursor;
       return emitted;
     } catch (err) {
       if (!ctx.signal.aborted) {
@@ -794,7 +819,7 @@ export class HubEventStream {
           }
           return;
         }
-        void this.handleRawEvent(parsed, ctx);
+        void this.deliverWsEvent(parsed, ctx);
       });
 
       ws.on('error', (err) => {

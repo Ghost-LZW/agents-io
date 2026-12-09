@@ -55,6 +55,10 @@ export interface WebhookConfig {
   defaultPushTarget?: string;
   /** Injectable clock for tests (default `Date.now`). */
   now?: () => number;
+  /** Initial retry delay for transient emit refusals in ms (default `250`). */
+  retryBaseDelayMs?: number;
+  /** Maximum retry delay for transient emit refusals in ms (default `30_000`). */
+  retryMaxDelayMs?: number;
 }
 
 export interface WebhookStoredEvent {
@@ -550,6 +554,13 @@ export class PersonaWebhookReceiver {
   private server: Server | undefined;
   private ctx: ChannelContext | undefined;
   private readonly inflightEmits = new Set<Promise<void>>();
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryScheduledAt: number | undefined;
+  private readonly retryAttempts = new Map<string, number>();
+  private readonly nextAttemptAt = new Map<string, number>();
+  private draining = false;
+  private drainRequested = false;
+  private stopped = false;
 
   constructor(
     private readonly cfg: WebhookConfig,
@@ -681,6 +692,7 @@ export class PersonaWebhookReceiver {
 
   /** Start the optional HTTP listener (if `port` is set) and drain any pending persisted events. */
   async start(ctx: ChannelContext): Promise<void> {
+    this.stopped = false;
     this.ctx = ctx;
 
     if (this.cfg.port !== undefined) {
@@ -701,39 +713,76 @@ export class PersonaWebhookReceiver {
   }
 
   /** Replay any persisted `'pending'` webhook events from SQLite. */
-  async drainPending(ctx?: ChannelContext): Promise<number> {
+  async drainPending(ctx?: ChannelContext, opts?: { respectBackoff?: boolean }): Promise<number> {
     const emitter = ctx ? (env: InboundEnvelope) => ctx.emit(env) : this.getEmitter();
-    if (!emitter) return 0;
-
-    const pending = this.store.listPending();
-    let count = 0;
-    for (const row of pending) {
-      let payload: Record<string, unknown> | undefined;
-      try {
-        payload = asRecord(JSON.parse(row.payloadJson));
-      } catch {
-        this.store.markFailed(row.eventId, 'corrupt_payload_json');
-        continue;
-      }
-      if (!payload) {
-        this.store.markFailed(row.eventId, 'corrupt_payload_object');
-        continue;
-      }
-      const env = mapWebhookPayloadToEnvelope(row.eventId, payload, {
-        account: this.cfg.account,
-        ...(this.cfg.provider !== undefined ? { provider: this.cfg.provider } : {}),
-        ...(this.cfg.webhookName !== undefined ? { webhookName: this.cfg.webhookName } : {}),
-        ...(this.cfg.defaultPushTarget !== undefined ? { defaultPushTarget: this.cfg.defaultPushTarget } : {}),
-        sentAt: row.receivedAt,
-      });
-      const ok = await this.dispatchOne(row.eventId, env, emitter);
-      if (ok) count++;
+    if (!emitter || this.stopped) return 0;
+    if (this.draining) {
+      this.drainRequested = true;
+      return 0;
     }
-    return count;
+    this.draining = true;
+    let totalCount = 0;
+    try {
+      do {
+        this.drainRequested = false;
+        const signal = ctx?.signal ?? this.ctx?.signal;
+        if (this.stopped || signal?.aborted) break;
+        const pending = this.store.listPending();
+        const nowMs = (this.cfg.now ?? Date.now)();
+        let earliestNextRetry: number | undefined;
+
+        for (const row of pending) {
+          if (this.stopped || signal?.aborted) break;
+          if (opts?.respectBackoff) {
+            const readyAt = this.nextAttemptAt.get(row.eventId) ?? 0;
+            if (readyAt > nowMs) {
+              if (earliestNextRetry === undefined || readyAt < earliestNextRetry) earliestNextRetry = readyAt;
+              continue;
+            }
+          }
+          let payload: Record<string, unknown> | undefined;
+          try {
+            payload = asRecord(JSON.parse(row.payloadJson));
+          } catch {
+            this.store.markFailed(row.eventId, 'corrupt_payload_json');
+            this.clearRetryState(row.eventId);
+            continue;
+          }
+          if (!payload) {
+            this.store.markFailed(row.eventId, 'corrupt_payload_object');
+            this.clearRetryState(row.eventId);
+            continue;
+          }
+          const env = mapWebhookPayloadToEnvelope(row.eventId, payload, {
+            account: this.cfg.account,
+            ...(this.cfg.provider !== undefined ? { provider: this.cfg.provider } : {}),
+            ...(this.cfg.webhookName !== undefined ? { webhookName: this.cfg.webhookName } : {}),
+            ...(this.cfg.defaultPushTarget !== undefined ? { defaultPushTarget: this.cfg.defaultPushTarget } : {}),
+            sentAt: row.receivedAt,
+          });
+          const outcome = await this.dispatchOne(row.eventId, env, emitter);
+          if (outcome === 'emitted') {
+            totalCount++;
+          } else if (outcome === 'transient') {
+            const retryAt = this.recordRetry(row.eventId);
+            if (earliestNextRetry === undefined || retryAt < earliestNextRetry) earliestNextRetry = retryAt;
+          }
+        }
+
+        if (earliestNextRetry !== undefined && !this.stopped && !signal?.aborted) {
+          this.scheduleRetryTimer(Math.max(10, earliestNextRetry - (this.cfg.now ?? Date.now)()));
+        }
+      } while (this.drainRequested && !this.stopped && !(ctx?.signal ?? this.ctx?.signal)?.aborted);
+    } finally {
+      this.draining = false;
+    }
+    return totalCount;
   }
 
   /** Wait for in-flight dispatches, stop the HTTP server, and close SQLite. */
   async close(): Promise<void> {
+    this.stopped = true;
+    this.clearRetryTimer();
     await this.stopServer();
     if (this.inflightEmits.size > 0) {
       await Promise.allSettled([...this.inflightEmits]);
@@ -748,43 +797,96 @@ export class PersonaWebhookReceiver {
 
   private scheduleDispatch(eventId: string, env: InboundEnvelope): void {
     const emitter = this.getEmitter();
-    if (!emitter) return;
+    if (!emitter || this.stopped) return;
     const p = this.dispatchOne(eventId, env, emitter)
-      .then(() => undefined)
+      .then((outcome) => {
+        if (outcome === 'transient' && !this.stopped && !this.ctx?.signal.aborted) {
+          const retryAt = this.recordRetry(eventId);
+          this.scheduleRetryTimer(Math.max(10, retryAt - (this.cfg.now ?? Date.now)()));
+        }
+      })
       .finally(() => {
         this.inflightEmits.delete(p);
       });
     this.inflightEmits.add(p);
   }
 
+  private recordRetry(eventId: string): number {
+    const baseDelay = this.cfg.retryBaseDelayMs ?? 250;
+    const maxDelay = this.cfg.retryMaxDelayMs ?? 30_000;
+    const attempts = (this.retryAttempts.get(eventId) ?? 0) + 1;
+    this.retryAttempts.set(eventId, attempts);
+    const delay = Math.min(maxDelay, baseDelay * 2 ** Math.max(0, attempts - 1));
+    const retryAt = (this.cfg.now ?? Date.now)() + delay;
+    this.nextAttemptAt.set(eventId, retryAt);
+    return retryAt;
+  }
+
+  private clearRetryState(eventId: string): void {
+    this.retryAttempts.delete(eventId);
+    this.nextAttemptAt.delete(eventId);
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+      this.retryScheduledAt = undefined;
+    }
+  }
+
+  private scheduleRetryTimer(delayMs: number): void {
+    if (this.stopped || this.ctx?.signal.aborted) return;
+    const targetAt = (this.cfg.now ?? Date.now)() + delayMs;
+    if (this.retryTimer && this.retryScheduledAt !== undefined && this.retryScheduledAt <= targetAt) {
+      return;
+    }
+    this.clearRetryTimer();
+    this.retryScheduledAt = targetAt;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.retryScheduledAt = undefined;
+      if (this.stopped || this.ctx?.signal.aborted) return;
+      const p = this.drainPending(undefined, { respectBackoff: true })
+        .then(() => undefined)
+        .finally(() => {
+          this.inflightEmits.delete(p);
+        });
+      this.inflightEmits.add(p);
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
   private async dispatchOne(
     eventId: string,
     env: InboundEnvelope,
     emitter: (env: InboundEnvelope) => Promise<EmitResult>,
-  ): Promise<boolean> {
+  ): Promise<'emitted' | 'permanent' | 'transient'> {
     try {
       const result = await emitter(env);
       if (result.accepted) {
         this.store.markEmitted(eventId, (this.cfg.now ?? Date.now)());
-        return true;
+        this.clearRetryState(eventId);
+        return 'emitted';
       }
       if (result.permanent) {
         this.store.markFailed(eventId, result.error ?? 'permanently_rejected');
+        this.clearRetryState(eventId);
         this.ctx?.log('error', `persona webhook event permanently rejected: ${result.error ?? 'unknown'}`, {
           eventId,
         });
-        return false;
+        return 'permanent';
       }
-      // Leave status = 'pending' so a subsequent drainPending/restart can retry.
+      // Leave status = 'pending' and let the caller schedule a retry (IN-7).
       this.ctx?.log('warn', `persona webhook event kept pending: ${result.error ?? 'transient'}`, {
         eventId,
       });
-      return false;
+      return 'transient';
     } catch (err) {
       this.ctx?.log('warn', `persona webhook dispatch error (kept pending): ${(err as Error).message}`, {
         eventId,
       });
-      return false;
+      return 'transient';
     }
   }
 
@@ -827,13 +929,19 @@ export class PersonaWebhookReceiver {
     }
   }
 
-  private stopServer(): Promise<void> {
+  private async stopServer(): Promise<void> {
+    this.stopped = true;
+    this.clearRetryTimer();
     const server = this.server;
     this.server = undefined;
-    if (!server) return Promise.resolve();
-    return new Promise((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections?.();
-    });
+    if (server) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    }
+    if (this.inflightEmits.size > 0) {
+      await Promise.allSettled([...this.inflightEmits]);
+    }
   }
 }

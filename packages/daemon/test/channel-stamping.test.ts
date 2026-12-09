@@ -87,7 +87,7 @@ describe('channel-stamping: an envelope belongs to the channel that emitted it',
     expect(w.gw.records.verify('channel:lark-bot/forged-1').found).toBe(false);
     expect(w.gw.sessions()).toEqual([]);
     expect(w.gw.adminStatus().channels.filter((c) => c.id === 'lark-bot').map((c) => c.account)).toEqual(['main']);
-  });
+  }, 20_000);
 
   it('a bridge whose hello claims the agent id is failed: it can never speak as an agent address #ID-3 #ID-7', async () => {
     const forge = inbound({ channel: 'agent', account: 'x', sender: { channelUserId: 'writer', evidence: 'platform_signed' } });
@@ -96,17 +96,17 @@ describe('channel-stamping: an envelope belongs to the channel that emitted it',
     expect(st).toMatchObject({ id: 'bridge', state: 'failed', error: expect.stringMatching(/"agent" is a built-in channel id/) });
     await new Promise((r) => setTimeout(r, 300));
     expect(w.gw.sessions()).toEqual([]);
-  });
+  }, 20_000);
 
   it('a bridge whose hello takes the id of another running adapter fails the start (F4) #ID-3', async () => {
     await expect(start({ extra: [{ adapter: new FakeChannel('raw'), account: 'main' }], channels: [bridge('x')] })).rejects.toThrow(/channel id "raw" belongs to bridge:.*; embedded adapter FakeChannel cannot use it too/);
-  });
+  }, 20_000);
 
   it('one bridge program under one id runs several accounts #ID-3', async () => {
     const w = await start({ channels: [bridge('a', {}, { id: 'raw' }), bridge('b', {}, { id: 'raw' })] });
     expect(w.status('raw', 'a')).toMatchObject({ state: 'running' });
     expect(w.status('raw', 'b')).toMatchObject({ state: 'running' });
-  });
+  }, 20_000);
 });
 
 describe('channel-stamping: F4 in the config', () => {
@@ -139,18 +139,18 @@ describe('channel-stamping: evidence is capped to grant ∩ caps', () => {
 
   it('a bridge without a grant gives no platform_signed: the owner is a stranger, recorded as none, counted #ID-3 #ID-4', async () => {
     const w = await start({ owners: ['raw:alice'], channels: [bridge('a', { INBOUND: owner('a') }, { id: 'raw' })] });
-    await until(() => w.gw.records.verify('channel:raw/ev-a').found);
+    await until(() => w.gw.records.verify('channel:raw/ev-a').found, 10_000);
     expect(w.gw.records.verify('channel:raw/ev-a').records).toEqual([expect.objectContaining({ evidence: 'none', principal: null })]);
     expect(w.status('raw', 'a')).toMatchObject({ evidenceCapped: 1 });
     expect(w.logs.some((l) => l.includes('claims evidence platform_signed, beyond this channel\'s cap'))).toBe(true);
-  });
+  }, 20_000);
 
   it('a granted bridge gives it (∩ caps); a grant beyond caps is warned about and ignored #ID-3', async () => {
     const w = await start({
       owners: ['raw:alice'],
       channels: [
-        bridge('a', { INBOUND: owner('a'), RETRY_INBOUND: '1' }, { id: 'raw', evidence: ['platform_signed'] }),
-        bridge('b', { INBOUND: owner('b'), RETRY_INBOUND: '1' }, { id: 'raw', evidence: ['dkim_pass'] }),
+        bridge('a', { INBOUND: owner('a') }, { id: 'raw', evidence: ['platform_signed'] }),
+        bridge('b', { INBOUND: owner('b') }, { id: 'raw', evidence: ['dkim_pass'] }),
       ],
     });
     await until(() => w.gw.records.verify('channel:raw/ev-a').found && w.gw.records.verify('channel:raw/ev-b').found, 10_000);

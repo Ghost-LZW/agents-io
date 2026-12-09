@@ -116,4 +116,33 @@ describe.skipIf(!hasPython)('python adapter', () => {
     const lines = readFileSync(record, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     expect(lines).toEqual([{ providerMessageId: a.providerMessageId, text: 'echo: hello from python', operationId: 'py-op' }]);
   });
+
+  it('retries initial inbound when host refuses transiently (gateway starting) #IN-7', async () => {
+    const ch = await track(
+      spawnChannel({
+        command: 'python3',
+        args: [join(here, '..', 'examples', 'echo_channel.py')],
+        account: 'acct',
+      }),
+    );
+    const ctl = new AbortController();
+    let attempts = 0;
+    const accepted: unknown[] = [];
+    const started = ch.start({
+      account: 'acct',
+      config: undefined,
+      signal: ctl.signal,
+      log: () => {},
+      emit: async (env) => {
+        attempts++;
+        if (attempts < 3) return { accepted: false, error: 'gateway starting' };
+        accepted.push(env);
+        return { accepted: true, inputId: 'in-py-1' };
+      },
+    });
+    await waitFor(() => accepted.length === 1);
+    expect(attempts).toBe(3);
+    ctl.abort();
+    await started;
+  });
 });

@@ -398,7 +398,7 @@ export class ProviderRunner {
       });
 
       const handleDecoded = (frame: unknown) => {
-        enqueue(() => this.handleDaemonFrame(frame, ctx, redactor, writeFrame, child));
+        enqueue(() => this.handleDaemonFrame(frame, ctx, redactor, writeFrame, child, signal));
       };
 
       child.stdout.setEncoding('utf8');
@@ -466,6 +466,7 @@ export class ProviderRunner {
     redactor: SecretRedactor,
     writeFrame: (frame: unknown) => void,
     child: SpawnedChild,
+    signal: AbortSignal,
   ): Promise<void> {
     if (!isObject(raw)) {
       ctx.log('warn', `provider ${this.providerId} dropped non-object frame`);
@@ -521,16 +522,21 @@ export class ProviderRunner {
     if (type === 'inbound') {
       const id = typeof raw.id === 'string' ? raw.id : undefined;
       const dedupKey = typeof raw.dedupKey === 'string' ? raw.dedupKey : undefined;
-      const outcome = await this.processInbound(raw.envelope, dedupKey, ctx, redactor);
       if (id) {
+        const outcome = await this.processInbound(raw.envelope, dedupKey, ctx, redactor);
         sendInboundResult(writeFrame, id, outcome);
+        return;
       }
+      // Fire-and-forget inbound frame without an ack id: retry transient IN-7 refusals
+      // (e.g. `gateway starting`) with bounded abortable backoff so the message is not lost.
+      await this.processInboundWithRetry(raw.envelope, dedupKey, ctx, redactor, signal);
       return;
     }
 
-    // Bare InboundEnvelope frame (no `type` field).
+    // Bare InboundEnvelope frame (no `type` field, no ack id): retry transient IN-7 refusals
+    // (e.g. `gateway starting`) with bounded abortable backoff so the first message is not lost.
     if (type === undefined && isBareEnvelopeCandidate(raw)) {
-      await this.processInbound(raw, undefined, ctx, redactor);
+      await this.processInboundWithRetry(raw, undefined, ctx, redactor, signal);
       return;
     }
 
@@ -737,6 +743,23 @@ export class ProviderRunner {
   }
 
   // ---- shared helpers -----------------------------------------------------
+
+  private async processInboundWithRetry(
+    rawEnvelope: unknown,
+    explicitDedupKey: string | undefined,
+    ctx: ChannelContext,
+    redactor: SecretRedactor,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const maxRetries = 5;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const outcome = await this.processInbound(rawEnvelope, explicitDedupKey, ctx, redactor);
+      if (outcome.status !== 'transient_error' || signal.aborted || attempt === maxRetries) {
+        return;
+      }
+      await sleep(Math.min(5_000, 100 * 2 ** attempt), signal);
+    }
+  }
 
   private async processInbound(
     rawEnvelope: unknown,

@@ -10,6 +10,7 @@ Set ECHO_RECORD=<path> to also append each recorded send to that file as JSONL.
 import json
 import os
 import sys
+import threading
 
 V = 1
 CAPS = {
@@ -26,11 +27,18 @@ CAPS = {
 }
 
 sent = {}  # operationId -> providerMessageId (idempotency)
+pending_inbound = {}  # inbound frame id -> frame (for retryable IN-7 refusals)
+out_lock = threading.Lock()
+retry_timers = {}  # inbound frame id -> active threading.Timer
 
 
 def out(frame):
-    sys.stdout.write(json.dumps(frame) + "\n")
-    sys.stdout.flush()
+    with out_lock:
+        try:
+            sys.stdout.write(json.dumps(frame) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, ValueError):
+            pass
 
 
 def result(req_id, value=None, error=None):
@@ -45,7 +53,7 @@ def result(req_id, value=None, error=None):
 def on_hello(frame):
     account = frame["account"]
     result(frame["id"], {"adapterId": "echo-py", "caps": CAPS, "methods": []})
-    out({
+    inbound = {
         "v": V,
         "type": "inbound",
         "id": "echo-in-1",
@@ -59,7 +67,9 @@ def on_hello(frame):
             "content": [{"type": "text", "text": "hello from python"}],
             "replyRoute": {"channel": "echo-py", "account": account, "conversationId": "room"},
         },
-    })
+    }
+    pending_inbound[inbound["id"]] = inbound
+    out(inbound)
 
 
 def on_send(frame):
@@ -90,8 +100,33 @@ def main():
         elif kind == "send":
             on_send(frame)
         elif kind == "result":
-            print("host answered %s ok=%s" % (frame.get("id"), frame.get("ok")), file=sys.stderr)
+            req_id = frame.get("id")
+            ok = frame.get("ok")
+            err = frame.get("error") or {}
+            print("host answered %s ok=%s" % (req_id, ok), file=sys.stderr)
+            if ok:
+                pending_inbound.pop(req_id, None)
+                prev = retry_timers.pop(req_id, None)
+                if prev:
+                    prev.cancel()
+            elif err.get("retryable") and req_id in pending_inbound:
+                retry_frame = pending_inbound[req_id]
+                prev = retry_timers.pop(req_id, None)
+                if prev:
+                    prev.cancel()
+                timer = threading.Timer(0.05, out, args=(retry_frame,))
+                timer.daemon = True
+                retry_timers[req_id] = timer
+                timer.start()
+            else:
+                pending_inbound.pop(req_id, None)
+                prev = retry_timers.pop(req_id, None)
+                if prev:
+                    prev.cancel()
         elif kind == "shutdown":
+            for timer in retry_timers.values():
+                timer.cancel()
+            retry_timers.clear()
             return
         elif "id" in frame:
             result(frame["id"], error={"code": "unsupported", "message": "no such method: %s" % kind})
