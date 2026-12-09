@@ -2225,6 +2225,15 @@ export class ListenManager {
   }
 
   /**
+   * Who ever addressed an item to `target` (`from` of every tell, ask, answer, wait notice, timer and
+   * rule item, in any state: delivered, typed, pulled, pending or dropped), each once. Items are never
+   * deleted, so this is everything handed to `target` through listening (RF-22: whose words it holds).
+   */
+  sendersTo(target: string): string[] {
+    return (this.db.prepare('SELECT DISTINCT from_id FROM listen_items WHERE target = ?').all(target) as { from_id: string }[]).map((r) => r.from_id);
+  }
+
+  /**
    * One read by a session's agent (`session.read`, and `items.list` in session scope; RF-22): the
    * same per-sender caps as a tell or ask (`perMinute`, `perHour`), counted in buckets of their own
    * so reading never spends what telling has, nor the other way round. A slot is taken only when

@@ -1,7 +1,7 @@
 # Direct-Upstream Notice Addressing & Unified Item Record (`notice-addressee`)
 
 > Status: Stage 0 Design Note (Revised after adversarial review)  
-> Scope: Routes every session notice to its direct upstream (or nobody when none exists), treats harness-spawned subagents/side-chains via generic parent/kind signals, and exposes a composed owner/host-only record of every item received or produced and where it went (`io.items`, `items.list`, `KernelContext.items`, `aio items`).  
+> Scope: Routes every session notice to its direct upstream (or nobody when none exists), treats harness-spawned subagents/side-chains via generic parent/kind signals, and exposes a composed record of every item (owners and hosts see all of it; a session caller only its own session's items, RF-23) received or produced and where it went (`io.items`, `items.list`, `KernelContext.items`, `aio items`).  
 > Related invariants: `IR-1`–`IR-5`, `WN-1`–`WN-9`, `EX-9`, `OV-8`, `FD-1`–`FD-5`, `RQ-1`–`RQ-8`, `ID-10`, `PB-1`, `PB-7`, `TS-7` (`MIN_READER_VERSION = 1`).
 
 ---
@@ -14,7 +14,7 @@ Four guarantees must hold:
 
 1. **Direct-upstream addressing**: A notice about a session (`turn.failed`, `turn.completed`, `stalled`, `session_ended`, `turn_cut`) goes to its direct upstream (the agent session, run, or person that dispatched it or waits on it). The owner is the addressee only when the owner IS that upstream (started the hosted session, watches it via a `Wait`, holds a request to answer, or is the target of a `tell` letter) or an explicit operator rule names `inbox`. A session with no upstream has no addressee: the item is recorded and delivered to nobody. Requests keep their existing chain (`default:request-lifecycle`) untouched.
 2. **Harness-started subagent / side-chain upstream**: Any conversation a harness started as part of its own work has that harness's parent conversation as its direct upstream via general signals (`parent`, `sessionKind: 'subagent'`, `DispatchStore`, `ExecObserved.children`) — never by naming a harness in core.
-3. **Unified item record (`io.items`)**: Every item received from outside (channel message, webhook, tell/ask, fired timer/schedule) or produced by the host (notice, request, reminder) is queryable by the owner and host only (`items.list`, `KernelContext.items`, `aio items`), showing what it is, where it came from, which rule(s) decided, and each destination + outcome — including items that went to nobody.
+3. **Unified item record (`io.items`)**: Every item received from outside (channel message, webhook, tell/ask, fired timer/schedule) or produced by the host (notice, request, reminder) is queryable by the owner and host (a session caller: only its own session's items, RF-23) (`items.list`, `KernelContext.items`, `aio items`), showing what it is, where it came from, which rule(s) decided, and each destination + outcome — including items that went to nobody.
 4. **Channel ingress isolation**: An inbound message on a channel account that matches no binding/watch (or only `drop`) goes to nobody, never becomes an owner notice, and is visible in `items.list` (`--nobody`).
 
 ---
@@ -133,7 +133,7 @@ Core (`protocol`, `session`, `kernel`) never names any harness. `ObserveDeclarat
 - **One minimal strictly-additive SQLite table (`io_item_outcomes`)** (`SCHEMA_VERSION = 4`, `MIN_READER_VERSION = 1`, `TS-7` rollback-safe, 30-day retention) + additive `CREATE INDEX IF NOT EXISTS` on `listen_items(created_at DESC)`, `listen_timers(fired_at DESC)`, `request_wait_state(opened_at DESC)`, `feed_deliveries(kind, sent_at DESC)`, `wait_notices(at DESC)`:
   - Stores ONLY: (1) notice/run-end routing outcomes (`out:`) — capturing `nobody`, agent-only, channel-only, multi-waiter merged `ON CONFLICT(id)`, and deciding `rule_ids`, and (2) historical schedule firings (`sched:`), because `schedules` overwrites `last_fired_at`.
   - Supports separate DB handles (when `MemorySessionLog` is used in tests) and chunked advancing scans so selective post-filters (`--nobody`, `--session`, `--addressee`) never starve pagination.
-- **Surfaces (`feature: 'io.items'`, strictly owner/host only, excluded from `BACKEND_FRAMES`/`READ_FRAMES`)**:
+- **Surfaces (`feature: 'io.items'`, owners and hosts; a session caller only its own session's items, RF-23; excluded from `BACKEND_FRAMES`/`READ_FRAMES`)**:
   - Client frame `items.list` (`since?`, `until?`, `kind?`, `kinds?`, `sessionKey?`, `addressee?`, `nobody?`, `limit?` `1..500` default `50`, `cursor?`) → `{ items: IoItemRecord[], nextCursor?: string, hasMore: boolean }`.
   - `IoItemDestination` includes `inbox`, `channel` (`sending`/`delivered`/`closed`/`failed`/`folded`/`skipped`), `agent`, `host` (`backend?`), and `nobody`.
   - `KernelContext.items: { list(origin, opts?), onChange(origin, fn) }` enforcing `ID-10` `moduleOriginRefusal` + `origin.kind === 'human'` for external modules.

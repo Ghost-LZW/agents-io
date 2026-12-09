@@ -13132,7 +13132,7 @@ ${a.summary}` }],
     return { ok: true };
   }
 
-  /** Unified owner/host-only IO item record (feature `io.items`). */
+  /** Unified IO item record (feature `io.items`) for owners and hosts; a session caller lists its own session's items through `serveSessionRpc` (RF-23). */
   itemsList(q: ItemsListQuery, origin: Origin): Outcome {
     return this.ioItems.list(origin, q);
   }
@@ -15533,7 +15533,11 @@ ${a.summary}` }],
     if (!this.readableBy(caller, key)) {
       return refusal('not_allowed', `${key} is not a session ${S} may read: only a row aio agents lists with can=tell`, { reason: 'not_allowed' });
     }
-    const r = await this.readTarget(q, { session: key }, `session:${S}`, this.ownerPrincipals());
+    // What a session holds that is not its owner's would enter the reader with the read: not read (never laundered).
+    if (!this.worksForOwnerOnly(key)) {
+      return refusal('not_allowed', `${key} has taken input from someone other than its owner (directly or through another session): another session's agent may not read it`, { reason: 'not_allowed', target: 'not_for_owner' });
+    }
+    const r = await this.readTarget(q, { session: key }, `session:${S}`, this.ownerPrincipals(), { external: true });
     if (r.ok) {
       const a = r.value as SessionReadAnswer;
       const part = a.mode === 'turn' ? `turn ${a.turns.first ?? '?'}` : a.turns.first !== undefined ? `turns ${a.turns.first}-${a.turns.last}` : 'no turns';
@@ -15563,15 +15567,25 @@ ${a.summary}` }],
   }
 
   /**
-   * Whether session `S` works for its owner alone (RF-22), so it may read other sessions: it is not
-   * isolated or shared (RF-16: no non-owner person, not a group), and nothing it was handed came from
-   * outside the owner: no input from an outside agent (`peer`), without a principal, from a group or
-   * watched group, or relaying a turn that had any of these (`cause.carried`, never laundered). A
-   * hand-opened terminal session has no inputs on the host: what is typed there is the person's.
+   * Whether session `S` works for its owner alone (RF-22): it may read other sessions, and other
+   * sessions' agents may read it. It is not isolated or shared (RF-16: no non-owner person, not a
+   * group), nothing in its log came from outside the owner (an outside agent, `peer`; a sender
+   * without a principal; a group or watched group; a relay of a turn that had any of these,
+   * `cause.carried`), and everything another session handed it came from a session that works for
+   * its owner alone, transitively (never laundered in any number of hops): an input relayed from a
+   * turn of another session (`cause.from`), and every tell, ask, answer or wait notice addressed to
+   * it in the listen store (`ListenManager.sendersTo`), delivered as an input, typed, pulled with
+   * `aio listen next`, or still pending. A listen item from neither a session nor the owner's side
+   * (an owner, the local person, a host connection, the owner's own IO rules) is someone else's.
+   * A relay from a session not known here cannot be checked: refused. One walk per question; a
+   * session already on the walk adds nothing.
    */
-  private worksForOwnerOnly(S: string): boolean {
+  private worksForOwnerOnly(S: string, seen = new Set<string>()): boolean {
+    if (seen.has(S)) return true;
+    seen.add(S);
     if (this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S)) return false;
     if (this.lanes.get(S)?.recentProvenance().some((p) => p.external || p.group)) return false;
+    const handedBy = new Set<string>();
     const log = this.hub.log;
     const head = log.head(S);
     let cursor = log.floor(S);
@@ -15582,15 +15596,35 @@ ${a.summary}` }],
         if (e.body.t !== 'input.admitted' || !e.body.input) continue;
         const i = e.body.input;
         if (i.origin.kind === 'peer' || isExternalInput(i) || isGroupInput(i)) return false;
+        const from = i.cause?.from?.sessionKey;
+        if (from !== undefined && from !== S) {
+          if (!this.sessionKnownHere(from)) return false;
+          handedBy.add(from);
+        }
       }
       cursor = batch[batch.length - 1]!.seq;
     }
+    // The owner's side: an owner, the person at this machine's socket (HOSTS §4.35), a host connection, the owner's IO rules.
+    const owners = new Set([...this.ownerPrincipals(), this.o.config.local.principal.id]);
+    for (const raw of this.listen.manager.sendersTo(S)) {
+      const from = raw.startsWith('session:') ? raw.slice('session:'.length) : raw;
+      if (from === S) continue;
+      if (owners.has(from) || from === 'cli' || from.startsWith('host:') || from.startsWith('rule:')) continue;
+      if (!this.sessionKnownHere(from)) return false;
+      handedBy.add(from);
+    }
+    for (const from of handedBy) if (!this.worksForOwnerOnly(from, seen)) return false;
     return true;
   }
 
+  /** A session this host knows: it has a log, an index row, or is a listen target here (a hand-opened one). */
+  private sessionKnownHere(key: string): boolean {
+    return this.hub.log.head(key) > 0 || this.knownListenTarget(key);
+  }
+
   /** The read itself, once the reader may: the target's turns, reduced, and the holder's handle minted only when something was read. */
-  private async readTarget(q: SessionReadQuery, target: RefTarget, holder: string, owners: string[]): Promise<Outcome> {
-    const got = await this.readTurnsOf(target, owners);
+  private async readTarget(q: SessionReadQuery, target: RefTarget, holder: string, owners: string[], o: { external?: boolean } = {}): Promise<Outcome> {
+    const got = await this.readTurnsOf(target, owners, o);
     if (!got.ok) return got;
     const home = homedir();
     let red: Reduced | undefined;
@@ -15622,13 +15656,13 @@ ${a.summary}` }],
   }
 
   /** A target's turns for `sessionRead`: the hosted session's log, or this machine's harness transcript; a refusal with its `RefReason` as the code. */
-  private async readTurnsOf(target: RefTarget, owners: string[]): Promise<TurnsRead> {
+  private async readTurnsOf(target: RefTarget, owners: string[], o: { external?: boolean } = {}): Promise<TurnsRead> {
     const no = (reason: string, message: string) => refusal(reason, message, { reason });
     if ('pane' in target || 'observed' in target) return no('unsupported', 'a pane or an observed entry is not read yet: give its session key, or machine/kind/nativeId');
-    if ('session' in target) return this.readHostedTurns(target.session);
+    if ('session' in target) return this.readHostedTurns(target.session, o);
     // A native id a hosted session is (or was) bound to: that session, from the log (a native id is one harness session wherever it is).
     for (const r of this.index.natives()) {
-      if (r.nativeIds.some((id) => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id) === target.nativeId)) return this.readHostedTurns(r.sessionKey);
+      if (r.nativeIds.some((id) => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id) === target.nativeId)) return this.readHostedTurns(r.sessionKey, o);
     }
     if (target.machine !== LOCAL_MACHINE) {
       if (!this.machines().some((m) => m.name === target.machine)) return no('not_found', `no machine ${target.machine} here`);
@@ -15663,24 +15697,38 @@ ${a.summary}` }],
     return readers ? no('not_found', `no ${target.kind} session ${target.nativeId} on this machine`) : no('not_yet', `no harness instance here reads ${target.kind} sessions yet`);
   }
 
-  /** A hosted session's turns from the host's log, and what its header says. */
-  private readHostedTurns(key: string): TurnsRead {
+  /**
+   * A hosted session's turns from the host's log, and what its header says. `external` (a session's
+   * agent reading, RF-22): through the exit check's withholding (U20, DL-7), as every reader for a
+   * client other than the host or an owner: a checked turn's answer, reasoning, cards and rotate
+   * titles not past the check are read as empty, and a checked session's header shows its first
+   * line, not a title an agent's rotate may have set.
+   */
+  private readHostedTurns(key: string, o: { external?: boolean } = {}): TurnsRead {
     const log = this.hub.log;
     const row = this.index.get(key);
     if (log.head(key) === 0 && !row) return refusal('not_found', `no session ${key} here`, { reason: 'not_found' });
     const turns = new LogTurns();
-    const BATCH = 1000;
-    for (let from = 0; ; ) {
-      const batch = log.read(key, from, BATCH);
-      for (const e of batch) turns.add(e);
-      if (batch.length < BATCH) break;
-      from = batch.at(-1)!.seq;
+    let checked = false;
+    if (o.external === true && log.hasChecked?.(key) !== false) {
+      const all = log.read(key, 0);
+      const w = withholding(all);
+      checked = !w.none;
+      for (const e of all) turns.add(checked ? w.apply(e, e) : e);
+    } else {
+      const BATCH = 1000;
+      for (let from = 0; ; ) {
+        const batch = log.read(key, from, BATCH);
+        for (const e of batch) turns.add(e);
+        if (batch.length < BATCH) break;
+        from = batch.at(-1)!.seq;
+      }
     }
     const machine = row?.machine ?? LOCAL_MACHINE;
     const m = machine !== LOCAL_MACHINE ? this.machines().find((x) => x.name === machine) : undefined;
     const snap = this.hub.snapshot(key);
     const state = row?.archivedAt !== undefined ? 'archived' : snap.state === 'running' ? 'working' : snap.state === 'requires_action' ? 'needs_you' : snap.state;
-    const title = row?.title ?? row?.firstLine;
+    const title = checked ? row?.firstLine : (row?.title ?? row?.firstLine);
     return {
       ok: true,
       turns: turns.turns(),

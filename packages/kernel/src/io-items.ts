@@ -20,7 +20,7 @@ import {
 /*
  * Unified IO item record (`io.items`, docs/design/notice-addressee/README.md §3.4).
  *
- * Composes one owner/host-only read model from existing tables:
+ * Composes one read model from existing tables (owners and hosts see all of it; a session caller its own session's items, RF-23):
  *   - `router_explain`       -> `channel_message` / `webhook` (id prefix `in:`)
  *   - `listen_items`         -> `tell` / `ask`                (id prefix `li:`)
  *   - `listen_timers`        -> `timer`                       (id prefix `lt:`)
@@ -789,7 +789,7 @@ export class IoItemStore {
   }
 
   /**
-   * Composed owner/host-only paginated query (`items.list`, `KernelContext.items.list`, `aio items`).
+   * Composed paginated query for owners and hosts (`items.list`, `KernelContext.items.list`, `aio items`; a session caller goes through `listOfSession`, RF-23).
    */
   list(
     origin: Origin,
