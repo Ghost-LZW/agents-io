@@ -1675,7 +1675,7 @@ Under feature `turn.end`, `turn.completed` may carry `end`, the reason the turn 
 - **`status` and `end` differ on purpose**: `status` says how the turn's work stands (and whether it may be retried), `end` says why it stopped. A turn the idle deadline stopped is `status: "failed"` with `end: { reason: "interrupted", by: "host" }`; a Claude Code turn cut at its output limit is `status: "completed"` with `end: { reason: "limit", limit: "output" }`.
 - **Absent**: a producer that does not know says nothing (an older daemon or executor, a harness that gives no reason, an `ambiguous` turn). A reader treats a value it does not know as absent.
 - **Notices carry it too**: a wait's `turn.completed` notice block (`WaitNoticeBlock.end`) and the owner's turn feed notice (`FeedNoticeBlock.end`, codes `turn.completed` and `turn.failed`).
-- **Usage** is unchanged: `turn.completed.usage` stays the harness's own report, passed through (`run.ended.usage`).
+- **Usage**: `turn.completed.usage` stays the harness's own report, passed through (`run.ended.usage`). One addition, Claude Code (hosted): `usage.costUsd`, the turn's own estimated cost. The CLI's `total_cost_usd` (`usage.totalCostUsd`) is a running total over the process's turns, so `costUsd` is its growth over the turn; absent when that cannot be told (the first turn of a resumed or reattached session, whose total holds earlier turns; a turn with a zeroed crash result). A lower total is taken as a reset (`/clear`).
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 

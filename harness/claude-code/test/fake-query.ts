@@ -151,6 +151,7 @@ export const sdk = {
     result?: string;
     terminal_reason?: string;
     stop_reason?: string | null;
+    total_cost_usd?: number;
     errors?: string[];
     queued_turn_count?: number;
   }) => ({
@@ -162,7 +163,7 @@ export const sdk = {
     num_turns: 1,
     result: p.result ?? '',
     stop_reason: p.stop_reason !== undefined ? p.stop_reason : 'end_turn',
-    total_cost_usd: 0.001,
+    total_cost_usd: p.total_cost_usd ?? 0.001,
     usage: { input_tokens: 10, output_tokens: 5 },
     modelUsage: {},
     permission_denials: [],
