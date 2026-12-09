@@ -27,6 +27,7 @@ import {
 } from './rules.js';
 import { SessionReadFields } from './refs.js';
 import {
+  CallerLimits,
   ListenAddFields,
   ListenConsentFields,
   ListenListFields,
@@ -1888,6 +1889,8 @@ export const CallerWhoamiAnswer = Type.Object({
   isolated: Type.Boolean(),
   via: Type.Optional(Type.Union([Type.Literal('token'), Type.Literal('process'), Type.Literal('local')])),
   harness: Type.Optional(Type.String({ minLength: 1 })),
+  /** For a session caller: the limits that bind it and where it stands (`CallerLimits`). */
+  limits: Type.Optional(CallerLimits),
 });
 export type CallerWhoamiAnswer = Static<typeof CallerWhoamiAnswer>;
 

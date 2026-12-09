@@ -4,6 +4,7 @@ import {
   STORED_RULE_ID_PATTERN,
   USER_RULE_ID_PATTERN,
   classifyRequestRisk,
+  formatTimeLimit,
   parseRuleDuration,
   redactLine,
   restoreEach,
@@ -2680,7 +2681,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const allowedForAgent = req.allowedDecisions.filter(
       (d) => d === 'allow_once' || d === 'deny' || d === 'answer',
     );
-    const timeoutSec = Math.max(1, Math.round(args.timeoutMs / 1000));
     const header =
       args.reviewToken !== undefined
         ? `[Appointed Agent Review — rule ${args.ruleId} (appointment ${args.appointmentId}), appointed by ${args.appointedBy}]`
@@ -2697,7 +2697,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       `Title: ${req.title}`,
       `Risk level: ${args.risk} (flags: writes=${Boolean(req.risk.writes)}, network=${Boolean(req.risk.network)}, elevated=${Boolean(req.risk.elevated)})`,
       `Allowed decisions: ${allowedForAgent.length > 0 ? allowedForAgent.join(', ') : '(pass-on only)'}`,
-      `Grant limits: kinds=[${args.allowedKinds.join(', ')}], maxRisk=${args.maxRisk}, timeout=${timeoutSec}s, deadline=${new Date(args.deadlineAt).toISOString()} (allow_session and native are forbidden; timeout always passes on)`,
+      `Grant limits: kinds=[${args.allowedKinds.join(', ')}], maxRisk=${args.maxRisk}, ${formatTimeLimit(args.timeoutMs, args.deadlineAt)} (allow_session and native are forbidden; timeout always passes on)`,
     ];
 
     if (req.inputPreview && !req.questions?.some((q) => q.secret === true)) {

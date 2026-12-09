@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   LISTEN_KINDS,
+  type CallerLimits,
   formatListenLine,
   formatListenSystemInput,
   type ListenAddRequest,
@@ -284,6 +285,29 @@ export class KernelListen {
   // ---- Tell & Ask ---------------------------------------------------------
 
   /**
+   * The limits that bind session `session` as a sender and as a target, with where it stands now
+   * (`caller.whoami` → `limits`): tell/ask rates and caps, its self-wake streak, its listeners' expiry.
+   */
+  callerLimits(session: string): CallerLimits {
+    const m = this.manager;
+    return {
+      ...m.senderRates(session),
+      maxHops: m.limits.maxHops,
+      lineMaxChars: m.limits.lineMaxChars,
+      bodyMaxChars: m.limits.bodyMaxChars,
+      selfWakes: { count: m.getStreak(session).count, max: m.limits.maxConsecutiveSelfWakes },
+      listeners: m.activeListeners(session).map((l) => ({ id: l.id, via: l.channel.via, kinds: l.kinds, expiresAt: l.expiresAt })),
+    };
+  }
+
+  /** A refused enqueue; one about a rate is retryable and says when (`detail.retryAt`, `detail.retryAfterMs`). */
+  private refused(enq: { code: string; message: string; retryAt?: number }): Outcome {
+    if (enq.retryAt === undefined) return fail(enq.code, enq.message);
+    const now = (this.d.now ?? Date.now)();
+    return { ok: false, code: enq.code, message: enq.message, retryable: true, detail: { retryAt: enq.retryAt, retryAfterMs: Math.max(0, enq.retryAt - now) } };
+  }
+
+  /**
    * `session.tell`: send a fire-and-forget notice (`expect: "none"`). Never requires a waiter.
    * Reports `{ delivery: "delivered" | "queued" | "unknown_recipient" }`.
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
@@ -339,7 +363,7 @@ export class KernelListen {
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
       ...(f.hop !== undefined ? { hop: f.hop } : {}),
     });
-    if (!enq.ok) return fail(enq.code, enq.message);
+    if (!enq.ok) return this.refused(enq);
 
     // Wait briefly for an in-flight push delivery or woken puller to settle so delivery status is truthful.
     const status = await this.observeDelivery(f.target, enq.item.id, 'tell');
@@ -446,7 +470,7 @@ export class KernelListen {
     });
     if (!enq.ok) {
       this.d.waits.drop(waitId);
-      return fail(enq.code, enq.message);
+      return this.refused(enq);
     }
 
     if (!f.waiter && listenerSession !== undefined && hasFromListener) {

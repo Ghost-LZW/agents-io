@@ -12,7 +12,7 @@ import {
   type ListenConsent,
   type ListenItem,
 } from '@agents-io/protocol';
-import { runReachCli } from '../src/reach-cli.js';
+import { REACH_CLI_COMMANDS, REACH_CLI_HELP, REACH_CLI_OPTIONS, runReachCli } from '../src/reach-cli.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -256,5 +256,43 @@ describe('executor reach-cli process proof, default socket, formatting, and exit
     const askErr = await runReach(['ask', 'observe:m_box/s2', 'ping', '--waiter', 'me', '--json'], env);
     expect(askErr.code).toBe(65);
     expect(JSON.parse(askErr.out)).toMatchObject({ ok: false, error: { code: 'not_answerable' } });
+  });
+});
+
+describe('executor reach-cli help (an agent finds every option)', () => {
+  it('aio <command> --help shows that command\'s options, names only options the CLI reads, and covers every routed command', async () => {
+    const tell = await runReach(['tell', '--help'], {});
+    expect(tell.code).toBe(0);
+    for (const flag of ['--body <text>', '--id <clientId>', '--hop <n>', '--json']) expect(tell.out).toContain(flag);
+    expect(tell.out).toMatch(/retry/);
+    expect(tell.out).toMatch(/^exit codes: /m);
+
+    const whoami = await runReach(['whoami', '-h'], {});
+    expect(whoami.code).toBe(0);
+    for (const word of ['limits', 'perMinute', 'perPair', 'maxHops', 'lineMaxChars', 'bodyMaxChars', 'self-wake', 'listeners']) expect(whoami.out).toContain(word);
+
+    const ask = await runReach(['ask', '--help'], {});
+    expect(ask.out).toContain('--waiter me');
+
+    const known = new Set(Object.keys(REACH_CLI_OPTIONS));
+    for (const cmd of REACH_CLI_COMMANDS) {
+      const help = REACH_CLI_HELP[cmd];
+      expect(help, `aio ${cmd} --help`).toBeDefined();
+      expect(help!.startsWith(`usage: aio ${cmd}`), cmd).toBe(true);
+      for (const [, flag] of help!.matchAll(/(?<![\w-])--([a-z][a-z-]*)/g)) expect(known.has(flag!), `aio ${cmd} --help names --${flag}`).toBe(true);
+    }
+  });
+
+  it('the commands that do nothing for a session are not offered as if they worked #RF-16', async () => {
+    const bare = await runReach(['--json'], {});
+    expect(bare.code).toBe(2);
+    expect(bare.out).toMatch(/^usage: aio <command> \[options\]/);
+    for (const cmd of ['whoami', 'agents', 'tell', 'ask', 'listen', 'timer', 'wait', 'schedule', 'answer', 'request']) expect(bare.out).toMatch(new RegExp(`^  ${cmd} `, 'm'));
+    expect(bare.out).not.toMatch(/^  (notify|requests) /m);
+    for (const cmd of ['notify', 'requests']) {
+      const r = await runReach([cmd, '--help'], {});
+      expect(r.code).toBe(0);
+      expect(r.out).toMatch(/not available to a session \(refused, exit 77\)/);
+    }
   });
 });

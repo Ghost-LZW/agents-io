@@ -265,6 +265,65 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     mgr.close();
   });
 
+  it('a refusal by a rate says when to retry; senderRates shows each cap, what is used and when its window resets #RF-16', () => {
+    let t = 1_000_000;
+    const mgr = new ListenManager({ now: () => t, limits: { pairCount: 2, perMinute: 3, perHour: 10 } });
+    expect(mgr.senderRates('s:a')).toEqual({
+      perMinute: { max: 3, windowMs: 60_000, used: 0 },
+      perHour: { max: 10, windowMs: 3_600_000, used: 0 },
+      perPair: { max: 2, windowMs: LISTEN_LIMITS.pairWindowMs, pairs: [] },
+    });
+
+    expect(mgr.enqueue({ target: 's:b', kind: 'tell', expect: 'none', from: 's:a', summary: 'b1' }).ok).toBe(true);
+    t += 5_000;
+    expect(mgr.enqueue({ target: 's:b', kind: 'tell', expect: 'none', from: 's:a', summary: 'b2' }).ok).toBe(true);
+    // The per-pair cap: refused, and told when the pair's window (opened at the first send) ends.
+    const pair = mgr.enqueue({ target: 's:b', kind: 'tell', expect: 'none', from: 's:a', summary: 'b3' });
+    const pairEnd = 1_000_000 + LISTEN_LIMITS.pairWindowMs;
+    expect(pair).toMatchObject({ ok: false, code: 'loop_guard', retryAt: pairEnd });
+    expect(!pair.ok && pair.message).toContain(`retry in ${(pairEnd - t) / 1000} s (${new Date(pairEnd).toISOString()})`);
+
+    expect(mgr.enqueue({ target: 's:c', kind: 'tell', expect: 'none', from: 's:a', summary: 'c1' }).ok).toBe(true);
+    // The per-minute cap (3 used): refused, retry when the minute that began at the first send ends.
+    const minute = mgr.enqueue({ target: 's:d', kind: 'tell', expect: 'none', from: 's:a', summary: 'd1' });
+    expect(minute).toMatchObject({ ok: false, code: 'rate_limited', retryAt: 1_060_000 });
+    expect(!minute.ok && minute.message).toMatch(/per minute; retry in 55 s \(/);
+
+    expect(mgr.senderRates('s:a')).toEqual({
+      perMinute: { max: 3, windowMs: 60_000, used: 3, resetsAt: 1_060_000 },
+      perHour: { max: 10, windowMs: 3_600_000, used: 3, resetsAt: 1_000_000 + 3_600_000 },
+      perPair: {
+        max: 2,
+        windowMs: LISTEN_LIMITS.pairWindowMs,
+        pairs: [
+          { target: 's:b', used: 2, resetsAt: pairEnd },
+          { target: 's:c', used: 1, resetsAt: 1_005_000 + LISTEN_LIMITS.pairWindowMs },
+        ],
+      },
+    });
+    // Another sender's counters are its own.
+    expect(mgr.senderRates('s:b').perMinute.used).toBe(0);
+    // A window that ended counts as unused.
+    t += 60_000;
+    expect(mgr.senderRates('s:a').perMinute).toEqual({ max: 3, windowMs: 60_000, used: 0 });
+    mgr.close();
+  });
+
+  it('a refusal by several exhausted rates names each and gives the time the last of them ends; a retry then is taken #RF-16', () => {
+    let t = 1_000_000;
+    const mgr = new ListenManager({ now: () => t, limits: { perMinute: 3, perHour: 3 } });
+    for (const s of ['b', 'c', 'd']) {
+      expect(mgr.enqueue({ target: `s:${s}`, kind: 'tell', expect: 'none', from: 's:a', summary: s }).ok).toBe(true);
+    }
+    const refused = mgr.enqueue({ target: 's:e', kind: 'tell', expect: 'none', from: 's:a', summary: 'e1' });
+    const hourEnd = 1_000_000 + 3_600_000;
+    expect(refused).toMatchObject({ ok: false, code: 'rate_limited', retryAt: hourEnd });
+    expect(!refused.ok && refused.message).toMatch(/per minute; .* per hour; retry in 3600 s \(/);
+    t = hourEnd;
+    expect(mgr.enqueue({ target: 's:e', kind: 'tell', expect: 'none', from: 's:a', summary: 'e2' }).ok).toBe(true);
+    mgr.close();
+  });
+
   it('persists durable timers in SQLite and recovers missed firings on restart without double-firing #RF-16', () => {
     const file = tempDb();
     let now = 100_000;

@@ -965,11 +965,12 @@ describe('ReachServer witness mode & HostRuntime.flushObservedIfNeeded #RF-18', 
       const res = await cRate.sendAndWait({ id: `d_${i}`, type: 'session.challenge' });
       expect(res.ok).toBe(true);
     }
-    // 21st within 60s of the first challenge -> rate_limited (retryable: true)
+    // 21st within 60s of the first challenge -> rate_limited (retryable: true), saying when to retry:
+    // the earliest challenge (5_001_000) leaves the window at 5_061_000, 41 s after now (5_020_000).
     expect(await cRate.sendAndWait({ id: 'd_20', type: 'session.challenge' })).toMatchObject({
       id: 'd_20',
       ok: false,
-      error: { code: 'rate_limited', retryable: true },
+      error: { code: 'rate_limited', retryable: true, message: expect.stringMatching(/\(20 a minute\); retry in 41 s$/), detail: { retryAt: 5_061_000, retryAfterMs: 41_000 } },
     });
     // Advance past 60_000ms from the earliest challenge (5_001_000 + 60_000 = 5_061_000) -> window slides open
     nowDefault = 5_061_000;

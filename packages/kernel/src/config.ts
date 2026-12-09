@@ -12,6 +12,7 @@ import {
   HarnessCredentialsSchema,
   IdentityEntry,
   IoRuleDraft,
+  LISTEN_LIMITS,
   PaneStartupPolicySchema,
   ScheduleDraft,
   Tier,
@@ -673,6 +674,27 @@ const KernelFile = Type.Object(
           /** Maximum consecutive self-wakes (self-set timers or agent self-turn schedules) without human or external-channel input, default 5. */
           maxConsecutiveSelfWakes: Type.Optional(Type.Integer({ minimum: 1 })),
           /**
+           * The limits on agent tell/ask (`aio tell`, `aio ask`; RF-16), each defaulting to today's
+           * value: per sender 6 a minute (`perMinute`) and 60 an hour (`perHour`); 10 to one
+           * session (`pairCount`) per 15 min (`pairWindowMs`); 8 hops (`maxHops`); a 240-character
+           * line (`lineMaxChars`) and a 4096-character body (`bodyMaxChars`), which the wire caps
+           * too, so they can only be lowered. A session sees them with `aio whoami --json`.
+           */
+          reach: Type.Optional(
+            Type.Object(
+              {
+                perMinute: Type.Optional(Type.Integer({ minimum: 1 })),
+                perHour: Type.Optional(Type.Integer({ minimum: 1 })),
+                pairCount: Type.Optional(Type.Integer({ minimum: 1 })),
+                pairWindowMs: Type.Optional(Type.Integer({ minimum: 1000 })),
+                maxHops: Type.Optional(Type.Integer({ minimum: 1 })),
+                lineMaxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.lineMaxChars })),
+                bodyMaxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.bodyMaxChars })),
+              },
+              Closed,
+            ),
+          ),
+          /**
            * Sources an agent may watch without asking (defaultPolicy `watchAllowlist`):
            * each entry matches when every field it sets equals the watch source's.
            */
@@ -1051,6 +1073,8 @@ export interface Config {
     timerMinSeconds: number;
     /** Maximum consecutive self-wakes without human or external-channel input. */
     maxConsecutiveSelfWakes: number;
+    /** `policy.reach`: the limits on agent tell/ask, defaults from `LISTEN_LIMITS`. */
+    reach: ReachLimits;
     /** `policy.answerOnBehalf` (default false): `resolve { onBehalfOf }` is allowed. */
     answerOnBehalf: boolean;
     /** `policy.loopGuard` (defaults in `LOOP_GUARD_DEFAULTS`). */
@@ -1167,6 +1191,17 @@ export interface TenantsSettings {
   console?: ConsoleConfig;
   /** Deployment-declared module channels for non-local tenants (`tenants.channelModules`, §15.3). */
   channelModules?: TenantChannelModuleEntry[];
+}
+
+/** The limits on agent tell/ask (`policy.reach`, RF-16), resolved with `LISTEN_LIMITS` as defaults. */
+export interface ReachLimits {
+  perMinute: number;
+  perHour: number;
+  pairCount: number;
+  pairWindowMs: number;
+  maxHops: number;
+  lineMaxChars: number;
+  bodyMaxChars: number;
 }
 
 /** Request waiting policy (`policy.requests`, `agents.<name>.requests`, `bindings[].requests`, `RQ-7`). */
@@ -1772,6 +1807,15 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       timerLimit: c.policy?.timerLimit ?? 16,
       timerMinSeconds: c.policy?.timerMinSeconds ?? 60,
       maxConsecutiveSelfWakes: c.policy?.maxConsecutiveSelfWakes ?? 5,
+      reach: {
+        perMinute: c.policy?.reach?.perMinute ?? LISTEN_LIMITS.perMinute,
+        perHour: c.policy?.reach?.perHour ?? LISTEN_LIMITS.perHour,
+        pairCount: c.policy?.reach?.pairCount ?? LISTEN_LIMITS.pairCount,
+        pairWindowMs: c.policy?.reach?.pairWindowMs ?? LISTEN_LIMITS.pairWindowMs,
+        maxHops: c.policy?.reach?.maxHops ?? LISTEN_LIMITS.maxHops,
+        lineMaxChars: c.policy?.reach?.lineMaxChars ?? LISTEN_LIMITS.lineMaxChars,
+        bodyMaxChars: c.policy?.reach?.bodyMaxChars ?? LISTEN_LIMITS.bodyMaxChars,
+      },
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
       loopGuard: c.policy?.loopGuard ?? {},
       agentContacts: (c.policy?.agentContacts ?? []) as AgentContactRule[],

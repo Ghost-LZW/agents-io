@@ -1786,6 +1786,7 @@ export class Gateway {
         maxTimersPerTarget: c.policy.timerLimit,
         minTimerDelayMs: Math.round(c.policy.timerMinSeconds * 1000),
         maxConsecutiveSelfWakes: c.policy.maxConsecutiveSelfWakes,
+        ...c.policy.reach,
         ...rl?.limits,
       },
       ...(rl?.now ? { now: rl.now } : {}),
@@ -11679,6 +11680,7 @@ ${a.summary}` }],
         isolated: caller.isolated,
         via: caller.via,
         ...(caller.harness !== undefined ? { harness: caller.harness } : {}),
+        limits: this.listen.callerLimits(S),
       };
       return { ok: true, value };
     }

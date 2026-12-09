@@ -41,7 +41,8 @@ function extractReachCliSpec(src: string): { commands: Set<string>; options: Set
   const cmdBlock = /export const REACH_CLI_COMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? '';
   const commands = new Set([...cmdBlock.matchAll(/'([^']+)'/g)].map((m) => m[1]!));
 
-  const parseBlock = /export async function runReachCli[\s\S]*?options:\s*\{([\s\S]*?)\n\s*\},\n\s*\}\);/.exec(src)?.[1] ?? '';
+  // The options `runReachCli` parses (`REACH_CLI_OPTIONS`, which its per-command help also names only from).
+  const parseBlock = /export const REACH_CLI_OPTIONS = \{([\s\S]*?)\n\} as const;/.exec(src)?.[1] ?? '';
   const options = new Set([...parseBlock.matchAll(/['"]?([a-z0-9-]+)['"]?\s*:\s*\{/g)].map((m) => m[1]!));
 
   return { commands, options };
@@ -62,6 +63,7 @@ describe('aio-reach skill CLI consistency #SK-1', () => {
   it('every backticked aio command, subcommand, and flag in REACH_SKILL_TEXT exists in BOTH daemon/src/cli.ts and executor/src/reach-cli.ts #SK-1', () => {
     const daemonCliSrc = readFileSync(join(root, 'packages', 'daemon', 'src', 'cli.ts'), 'utf8');
     const reachCliSrc = readFileSync(join(root, 'packages', 'executor', 'src', 'reach-cli.ts'), 'utf8');
+    expect(reachCliSrc, 'runReachCli parses REACH_CLI_OPTIONS').toContain('options: REACH_CLI_OPTIONS,');
 
     const daemonCommands = extractDaemonCommands(daemonCliSrc);
     const reachCli = extractReachCliSpec(reachCliSrc);

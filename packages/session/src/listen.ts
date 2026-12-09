@@ -222,7 +222,29 @@ export interface EnqueueRuleItemInput {
 
 export type EnqueueItemResult =
   | { ok: true; item: ListenItem; duplicate: boolean; pendingCount: number }
-  | { ok: false; code: 'self' | 'loop_guard' | 'rate_limited' | 'queue_full' | 'bad_request'; message: string };
+  | {
+      ok: false;
+      code: 'self' | 'loop_guard' | 'rate_limited' | 'queue_full' | 'bad_request';
+      message: string;
+      /** For a refusal about a rate (the sender's per-minute or per-hour cap, the per-pair cap): when its window ends. */
+      retryAt?: number;
+    };
+
+/** One rate window as it stands now: at most `max` in `windowMs`, `used` so far, `resetsAt` when the window ends (absent: none used). */
+export interface RateUsage {
+  max: number;
+  windowMs: number;
+  used: number;
+  resetsAt?: number;
+}
+
+/** The tell/ask rates that bind one sender now (`aio whoami --json`, RF-16). */
+export interface SenderRates {
+  perMinute: RateUsage;
+  perHour: RateUsage;
+  /** The cap per receiving session, and the sessions this sender reached within the window. */
+  perPair: { max: number; windowMs: number; pairs: { target: string; used: number; resetsAt: number }[] };
+}
 
 const PUSH_CHANNELS = new Set<ListenChannel['via']>(['input', 'line']);
 const PUSH_PRIORITY: Record<ListenChannel['via'], number> = { input: 0, line: 1, exit: 2, wait: 3, queue: 4 };
@@ -658,6 +680,7 @@ export class ListenManager {
       ),
       // Rates
       rGet: p('SELECT window_start, count FROM listen_rates WHERE key = ?'),
+      rByPrefix: p('SELECT key, window_start, count FROM listen_rates WHERE substr(key, 1, ?) = ?'),
       rPut: p('INSERT INTO listen_rates (key, window_start, count) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start, count=excluded.count'),
       rPrune: p('DELETE FROM listen_rates WHERE window_start < ?'),
     };
@@ -1106,19 +1129,22 @@ export class ListenManager {
 
     if (!input.skipRateCheck) {
       // Check all rate limits before mutating counters so a refused send doesn't burn unrelated buckets.
-      if (!this.peekRate(pairKey, this.limits.pairCount, this.limits.pairWindowMs)) {
-        return {
-          ok: false,
-          code: 'loop_guard',
-          message: `pair ${from} -> ${target} reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
-        };
-      }
-      if (!this.peekRate(minKey, this.limits.perMinute, 60_000)) {
-        return { ok: false, code: 'rate_limited', message: `${from} exceeded ${this.limits.perMinute} messages per minute` };
-      }
-      if (!this.peekRate(hrKey, this.limits.perHour, 3_600_000)) {
-        return { ok: false, code: 'rate_limited', message: `${from} exceeded ${this.limits.perHour} messages per hour` };
-      }
+      // A refusal names every exhausted cap (the first one sets the code) and says when the last of
+      // their windows ends: a retry at that time is not refused by any of them again.
+      const exhausted = (
+        [
+          {
+            code: 'loop_guard',
+            message: `pair ${from} -> ${target} reached ${this.limits.pairCount} messages in ${Math.round(this.limits.pairWindowMs / 60_000)} min`,
+            key: pairKey,
+            max: this.limits.pairCount,
+            windowMs: this.limits.pairWindowMs,
+          },
+          { code: 'rate_limited', message: `${from} exceeded ${this.limits.perMinute} messages per minute`, key: minKey, max: this.limits.perMinute, windowMs: 60_000 },
+          { code: 'rate_limited', message: `${from} exceeded ${this.limits.perHour} messages per hour`, key: hrKey, max: this.limits.perHour, windowMs: 3_600_000 },
+        ] as const
+      ).filter((cap) => !this.peekRate(cap.key, cap.max, cap.windowMs));
+      if (exhausted.length > 0) return this.rateRefusal(exhausted);
     }
 
     const now = this.now();
@@ -2215,7 +2241,58 @@ export class ListenManager {
     return true;
   }
 
+  /**
+   * The tell/ask rates that bind `from` now: the per-minute and per-hour caps with what is used of
+   * them, and the per-pair cap with each session `from` reached within its window. Reads only.
+   */
+  senderRates(from: string): SenderRates {
+    const pairs: SenderRates['perPair']['pairs'] = [];
+    const prefix = JSON.stringify(['pair', from]).slice(0, -1) + ',';
+    for (const r of this.q.rByPrefix!.all(prefix.length, prefix) as { key: string; window_start: number; count: number }[]) {
+      const usage = this.rateUsage(r.key, this.limits.pairCount, this.limits.pairWindowMs);
+      if (!usage.used || usage.resetsAt === undefined) continue;
+      let target: unknown;
+      try {
+        target = (JSON.parse(r.key) as unknown[])[2];
+      } catch {
+        continue;
+      }
+      if (typeof target === 'string') pairs.push({ target, used: usage.used, resetsAt: usage.resetsAt });
+    }
+    pairs.sort((a, b) => a.target.localeCompare(b.target));
+    return {
+      perMinute: this.rateUsage(JSON.stringify(['min', from]), this.limits.perMinute, 60_000),
+      perHour: this.rateUsage(JSON.stringify(['hr', from]), this.limits.perHour, 3_600_000),
+      perPair: { max: this.limits.pairCount, windowMs: this.limits.pairWindowMs, pairs },
+    };
+  }
+
   // ---- Rate helpers -------------------------------------------------------
+
+  private rateUsage(key: string, max: number, windowMs: number): RateUsage {
+    const now = this.now();
+    const r = this.q.rGet!.get(key) as { window_start: number; count: number } | undefined;
+    if (!r || now - Number(r.window_start) >= windowMs) return { max, windowMs, used: 0 };
+    return { max, windowMs, used: Number(r.count), resetsAt: Number(r.window_start) + windowMs };
+  }
+
+  /**
+   * A refusal about a rate: the first exhausted cap sets the code, the message names each of them and
+   * ends with when to try again, the end of the latest of their windows; `retryAt` carries the time.
+   */
+  private rateRefusal(
+    exhausted: readonly { code: 'loop_guard' | 'rate_limited'; message: string; key: string; windowMs: number }[],
+  ): EnqueueItemResult {
+    const now = this.now();
+    let retryAt = now;
+    for (const cap of exhausted) {
+      const r = this.q.rGet!.get(cap.key) as { window_start: number } | undefined;
+      if (r) retryAt = Math.max(retryAt, Number(r.window_start) + cap.windowMs);
+    }
+    const seconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
+    const message = exhausted.map((cap) => cap.message).join('; ');
+    return { ok: false, code: exhausted[0]!.code, message: `${message}; retry in ${seconds} s (${new Date(retryAt).toISOString()})`, retryAt };
+  }
 
   private peekRate(key: string, max: number, windowMs: number): boolean {
     const now = this.now();
