@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FrameDecoder,
   PROTOCOL_VERSION,
-  REACH_SKILL_NAME,
+  AIO_SKILL_NAME,
   discoverRunningExecutors,
   encodeFrame,
   reachSocketPathFor,
@@ -317,7 +317,7 @@ describe('running-executor discovery for reach CLI, aio skill, and ambiguity han
     const sk1 = await capture(() => aioLauncher(['skill', 'status', '--json'], baseEnv));
     expect(sk1.code, sk1.err).toBe(0);
     const sk1Targets = (JSON.parse(sk1.out) as { targets: Array<{ path: string }> }).targets.map((t) => t.path);
-    expect(sk1Targets).toContain(resolve(claudeDir1, 'skills', REACH_SKILL_NAME, 'SKILL.md'));
+    expect(sk1Targets).toContain(resolve(claudeDir1, 'skills', AIO_SKILL_NAME, 'SKILL.md'));
 
     // Register executor 2 -> now 2 live executors exist.
     const reg2 = registerRunningExecutor(
@@ -354,7 +354,7 @@ describe('running-executor discovery for reach CLI, aio skill, and ambiguity han
     const skByState = await capture(() => aioLauncher(['skill', 'status', '--state', state1, '--json'], baseEnv));
     expect(skByState.code, skByState.err).toBe(0);
     expect((JSON.parse(skByState.out) as { targets: Array<{ path: string }> }).targets.map((t) => t.path)).toContain(
-      resolve(claudeDir1, 'skills', REACH_SKILL_NAME, 'SKILL.md'),
+      resolve(claudeDir1, 'skills', AIO_SKILL_NAME, 'SKILL.md'),
     );
   });
 });

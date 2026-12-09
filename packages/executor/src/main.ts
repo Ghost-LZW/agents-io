@@ -838,8 +838,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
   aio secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>]
                                                manage this machine's named-secret store (values on stdin only)
   aio skill (install | status | remove) [--dir <path>] [--json]
-                                               install, inspect, or remove the aio-reach skill for hand-opened agents
-  aio (whoami | agents | tell | ask | listen | timer | wait | schedule | answer | request | session read | items) …
+                                               install, inspect, or remove the aio skill for hand-opened agents
+  aio (whoami | agents | tell | ask | listen | timer | wait | schedule | answer | request | session read | items | rules) …
                                                agent reach commands (session pass or process proof over reach.sock);
                                                aio <command> --help: that command's options
   aio exec --help                              the options`;

@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { REACH_SKILL_NAME, removeSkill, statusSkill } from '@agents-io/protocol';
+import { AIO_SKILL_NAME, removeSkill, statusSkill } from '@agents-io/protocol';
 import { aioLauncher, collectExecutorSkillOptions, main as execMain } from '../src/main.js';
 import { tmp } from './helpers.js';
 
@@ -67,8 +67,8 @@ describe('executor aio skill launcher & join hint #SK-1', () => {
     expect(code, err).toBe(0);
     expect(JSON.parse(out)).toEqual({
       targets: [
-        { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
-        { path: join(extraDir, REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
+        { path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' },
+        { path: join(extraDir, AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' },
       ],
     });
 
@@ -77,8 +77,8 @@ describe('executor aio skill launcher & join hint #SK-1', () => {
     expect(execOpts.instanceDirs).toEqual({ configDir: [execCfgDir] });
     const statusAfter = statusSkill(execOpts);
     expect(statusAfter.targets).toEqual([
-      { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'current' },
-      { path: join(execCfgDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'absent' },
+      { path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'current' },
+      { path: join(execCfgDir, 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'absent' },
     ]);
 
     // collectExecutorSkillOptions without --config or XDG_CONFIG_HOME honours env.HOME (never process.env.HOME).

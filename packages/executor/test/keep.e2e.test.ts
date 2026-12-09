@@ -14,7 +14,7 @@ import {
 import { delimiter, dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { inspectGzipTarHeaders, readCurrentSlot } from '@agents-io/keeper';
-import { ensurePrivateDir, REACH_SKILL_NAME, reachSocketPathFor, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
+import { ensurePrivateDir, AIO_SKILL_NAME, reachSocketPathFor, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
 // @ts-expect-error ESM build script without .d.ts
 import { buildExecBundle } from '../../../scripts/build-exec-bundle.mjs';
 import { hostDir, tokenPath } from '../src/paths.js';
@@ -799,7 +799,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     const skillRes = runAio(['skill', 'status', '--json']);
     expect(skillRes.status, skillRes.stderr + skillRes.stdout).toBe(0);
     const skillJson = JSON.parse(skillRes.stdout) as { targets: Array<{ path: string; state: string }> };
-    expect(skillJson.targets.some((t) => t.path === join(claudeCfgDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(
+    expect(skillJson.targets.some((t) => t.path === join(claudeCfgDir, 'skills', AIO_SKILL_NAME, 'SKILL.md'))).toBe(
       true,
     );
 

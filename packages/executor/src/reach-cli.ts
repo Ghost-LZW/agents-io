@@ -118,7 +118,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
   tell: `usage: aio tell <target> <line…> [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
-  unknown_recipient (exit 65)
+  unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules
   --body <text>     a longer body after the line (the line and body caps: aio whoami --json)
   --id <clientId>   the same id again sends once (a safe retry)
   --hop <n>         how many agents this message already passed through (the loop guard stops it past maxHops)

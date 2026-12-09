@@ -144,8 +144,8 @@ describe('hermetic test & gate environment', () => {
     const canary = createCanaryScaffold(base);
     expect(verifyCanaryUntouched(canary.canaryRoot, canary.expectedDirs)).toEqual([]);
 
-    const leakedSkill = join(canary.dirs.CLAUDE_CONFIG_DIR, 'skills', 'aio-reach', 'SKILL.md');
-    mkdirSync(join(canary.dirs.CLAUDE_CONFIG_DIR, 'skills', 'aio-reach'), { recursive: true });
+    const leakedSkill = join(canary.dirs.CLAUDE_CONFIG_DIR, 'skills', 'aio', 'SKILL.md');
+    mkdirSync(join(canary.dirs.CLAUDE_CONFIG_DIR, 'skills', 'aio'), { recursive: true });
     writeFileSync(leakedSkill, 'leaked');
     const leakedHomeFile = join(canary.dirs.HOME, 'stray.txt');
     writeFileSync(leakedHomeFile, 'stray');
@@ -164,10 +164,10 @@ describe('hermetic test & gate environment', () => {
     const before = snapshotRealHomeHarnessRoots(fakeRealHome, origEnv);
     expect(diffRealHomeHarnessRoots(before, snapshotRealHomeHarnessRoots(fakeRealHome, origEnv))).toEqual([]);
 
-    // Creating a previously-absent ~/.codex and writing into CLAUDE_CONFIG_DIR/skills/aio-reach/SKILL.md are both caught.
+    // Creating a previously-absent ~/.codex and writing into CLAUDE_CONFIG_DIR/skills/aio/SKILL.md are both caught.
     mkdirSync(join(fakeRealHome, '.codex'), { recursive: true });
-    mkdirSync(join(customClaude, 'skills', 'aio-reach'), { recursive: true });
-    const skillPath = join(customClaude, 'skills', 'aio-reach', 'SKILL.md');
+    mkdirSync(join(customClaude, 'skills', 'aio'), { recursive: true });
+    const skillPath = join(customClaude, 'skills', 'aio', 'SKILL.md');
     writeFileSync(skillPath, 'oops');
 
     const after = snapshotRealHomeHarnessRoots(fakeRealHome, origEnv);
