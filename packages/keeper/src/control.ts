@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import type { HostSlotsStatus, SlotId, SlotState } from '@agents-io/protocol';
+import { watchOwnership, type HostSlotsStatus, type OwnershipWatch, type SlotId, type SlotState } from '@agents-io/protocol';
 import {
   ensurePrivateSocketDir,
   MAX_UNIX_SOCKET_PATH_BYTES,
@@ -209,6 +209,16 @@ function isValidRequest(raw: unknown): raw is KeeperControlRequest {
 
 // ---- KeeperControlServer --------------------------------------------------
 
+/**
+ * Watch the bound `keeper.sock` (and the slots dir) with `watchOwnership` while listening: `onGone`
+ * runs once the socket is unlinked or replaced or the directory is removed.
+ */
+export interface KeeperSocketWatch {
+  stateDir?: string;
+  everyMs?: number;
+  onGone: (reason: string) => void;
+}
+
 const MAX_LINE_BYTES = 256 * 1024;
 
 export class KeeperControlServer {
@@ -219,15 +229,28 @@ export class KeeperControlServer {
   private ino: number | null = null;
   private readonly sockets = new Set<Socket>();
   private closed = false;
+  private readonly watchOpts: KeeperSocketWatch | undefined;
+  private ownership: OwnershipWatch | undefined;
 
   constructor(
     socketPath: string,
     handler: KeeperControlHandler,
-    opts?: { commandHintPrefix?: string },
+    opts?: { commandHintPrefix?: string; watch?: KeeperSocketWatch },
   ) {
     this.socketPath = socketPath;
     this.handler = handler;
     this.commandHintPrefix = opts?.commandHintPrefix ?? 'aio host';
+    this.watchOpts = opts?.watch;
+  }
+
+  private stopWatch(): void {
+    this.ownership?.stop();
+    this.ownership = undefined;
+  }
+
+  /** Why the watched socket or directory is no longer this keeper's, checked now; undefined while it is (or unwatched). */
+  ownershipGone(): string | undefined {
+    return this.ownership?.check();
   }
 
   /**
@@ -304,6 +327,16 @@ export class KeeperControlServer {
       this.ino = lstatSync(this.socketPath).ino;
     } catch {
       this.ino = null;
+    }
+    if (this.watchOpts) {
+      this.stopWatch();
+      const w = this.watchOpts;
+      this.ownership = watchOwnership({
+        socketPath: this.socketPath,
+        ...(w.stateDir !== undefined ? { stateDir: w.stateDir } : {}),
+        ...(w.everyMs !== undefined ? { everyMs: w.everyMs } : {}),
+        onGone: w.onGone,
+      });
     }
   }
 
@@ -382,6 +415,7 @@ export class KeeperControlServer {
       },
       flushAndCloseForReload: async (response) => {
         reloadFlushed = true;
+        this.stopWatch();
         // Unlink `keeper.sock` BEFORE writing the response so a client polling `waitForReady()`
         // immediately after receiving the ack can never connect back to the pre-execve keeper.
         if (this.ino !== null) {
@@ -451,19 +485,30 @@ export class KeeperControlServer {
   async close(opts?: { drainMs?: number }): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.stopWatch();
 
+    let replaced = false;
     if (this.ino !== null) {
+      try {
+        replaced = lstatSync(this.socketPath).ino !== this.ino;
+      } catch {
+        replaced = false;
+      }
       unlinkIfSameInode(this.socketPath, this.ino);
       this.ino = null;
     }
 
     const server = this.server;
     this.server = null;
-    const serverClosed = server
-      ? new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        })
-      : Promise.resolve();
+    // Closing a listening Unix socket unlinks its path by name (libuv): when another keeper's socket
+    // has replaced ours, leave the handle to the process exit rather than remove that one.
+    if (server && replaced) server.unref();
+    const serverClosed =
+      server && !replaced
+        ? new Promise<void>((resolve) => {
+            server.close(() => resolve());
+          })
+        : Promise.resolve();
 
     const drainMs = opts?.drainMs ?? 0;
     if (drainMs > 0 && this.sockets.size > 0) {

@@ -157,6 +157,14 @@ export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
   onStatusChange?: (status: HostSlotsStatus) => void;
   /** Callback invoked if synchronous `process.execve` fails after `keeper.sock` was closed. */
   onFatalReloadError?: (err: Error) => void;
+  /**
+   * Called, with why, after the keeper stopped by itself because what owns it is gone: `keeper.sock`
+   * was unlinked or replaced, or the slots dir was removed (`watchOwnership`). Its serve child has
+   * been stopped; the caller ends the process.
+   */
+  onOwnerGone?: (reason: string) => void;
+  /** How often `keeper.sock` and the slots dir are checked (default 3 s). */
+  ownershipWatchMs?: number;
 }
 
 function readEnvInt(name: string): number | undefined {
@@ -751,6 +759,8 @@ export class KeeperSupervisor {
   private started = false;
   private stopping = false;
   private reloading = false;
+  /** Set once the slots dir or `keeper.sock` is no longer this keeper's: nothing is written there any more. */
+  private ownerGoneReason: string | undefined;
   private signalCleanup: (() => void) | null = null;
   private backgroundOp: Promise<void> = Promise.resolve();
   private mutatingOp: string | null = null;
@@ -771,8 +781,26 @@ export class KeeperSupervisor {
     this.server = new KeeperControlServer(
       this.socketPath,
       (req, ctx) => this.handleControl(req, ctx),
-      { commandHintPrefix: this.hintCmd },
+      {
+        commandHintPrefix: this.hintCmd,
+        watch: {
+          stateDir: this.slotsDir,
+          ...(opts.ownershipWatchMs !== undefined ? { everyMs: opts.ownershipWatchMs } : {}),
+          onGone: (why) => void this.ownerGone(why),
+        },
+      },
     );
+  }
+
+  /** The slots dir or `keeper.sock` is gone or someone else's: stop the serve child and this keeper. */
+  private async ownerGone(why: string): Promise<void> {
+    if (this.stopping || this.reloading || this.ownerGoneReason !== undefined) return;
+    this.ownerGoneReason = why;
+    try {
+      await this.stop();
+    } finally {
+      this.opts.onOwnerGone?.(why);
+    }
   }
 
   /** Start the keeper: bind `keeper.sock`, reap orphans, optional seed, `settle()`, boot target slot. */
@@ -918,9 +946,12 @@ export class KeeperSupervisor {
       this.activeChild = null;
     }
 
-    this.keeperState = readKeeperState(this.slotsDir);
-    delete this.keeperState.activePid;
-    writeKeeperState(this.slotsDir, this.keeperState);
+    // Once the slots dir is gone or another keeper's, writing there would recreate or clobber it.
+    if (this.ownsSlotsDir()) {
+      this.keeperState = readKeeperState(this.slotsDir);
+      delete this.keeperState.activePid;
+      writeKeeperState(this.slotsDir, this.keeperState);
+    }
 
     await this.server.close();
     await this.backgroundOp.catch(() => {});
@@ -1147,7 +1178,22 @@ export class KeeperSupervisor {
   }
 
   private persistKeeperState(): void {
+    if (!this.ownsSlotsDir()) return;
     writeKeeperState(this.slotsDir, this.keeperState);
+  }
+
+  /**
+   * False once the slots dir or `keeper.sock` is no longer this keeper's (checked now, not only on the
+   * watch's next tick): writing `keeper.json` then would recreate an abandoned slots dir. The keeper
+   * then stops, if the watch has not stopped it yet.
+   */
+  private ownsSlotsDir(): boolean {
+    if (this.ownerGoneReason !== undefined) return false;
+    const why = this.server.ownershipGone();
+    if (why === undefined) return true;
+    // Not from inside the caller's state change: stop on the next turn, as the watch would.
+    setImmediate(() => void this.ownerGone(why));
+    return false;
   }
 
   private clearBootingState(): void {

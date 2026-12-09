@@ -420,6 +420,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
 
   const info = getDaemonBuildInfo(env);
   let resolveRunExit: ((code: number) => void) | null = null;
+  let ownerGone = false;
   const supervisor = new KeeperSupervisor({
     slotsDir,
     ...(dataDir ? { dataDir } : {}),
@@ -434,6 +435,12 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
     keeperVersion: info.version,
     ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
     installSignalHandlers: false,
+    // The slots dir or keeper.sock is gone (watchOwnership): nothing can reach this keeper again.
+    onOwnerGone: (reason) => {
+      console.error(`[keeper] ${reason}: stopped the daemon and exiting`);
+      ownerGone = true;
+      resolveRunExit?.(0);
+    },
     onFatalReloadError: (err) => {
       console.error(`[keeper] fatal keeper-reload execve error: ${err.message}`);
       resolveRunExit?.(1);
@@ -460,6 +467,7 @@ async function runKeep(args: string[], env: NodeJS.ProcessEnv): Promise<number> 
     `[keeper] v${st.keeperVersion} (pid ${process.pid}) listening on ${supervisor.socketPath}; state=${st.state} active=${st.activeSlot ?? 'none'}`,
   );
 
+  if (ownerGone) return 0;
   return await new Promise<number>((resolveExit) => {
     resolveRunExit = resolveExit;
     let stopping = false;

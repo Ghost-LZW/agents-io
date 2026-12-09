@@ -374,6 +374,7 @@ export async function runKeepCommand(opts: {
 
   let resolveRunExit: ((code: number) => void) | null = null;
   let registration: { unregister(): void } | undefined;
+  let ownerGone = false;
   const supervisor = new KeeperSupervisor({
     profile: EXECUTOR_SLOT_PROFILE,
     slotsDir: resolvedSlotsDir,
@@ -387,6 +388,13 @@ export async function runKeepCommand(opts: {
     keeperVersion: info.version,
     ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
     installSignalHandlers: false,
+    // The slots dir or keeper.sock is gone (watchOwnership): nothing can reach this keeper again.
+    onOwnerGone: (reason) => {
+      process.stderr.write(`[keeper] ${reason}: stopped the executor and exiting\n`);
+      ownerGone = true;
+      registration?.unregister();
+      resolveRunExit?.(0);
+    },
     onFatalReloadError: (err) => {
       registration?.unregister();
       process.stderr.write(`[keeper] fatal keeper-reload execve error: ${err.message}\n`);
@@ -444,6 +452,10 @@ export async function runKeepCommand(opts: {
     `[keeper] v${st.keeperVersion} (pid ${process.pid}) listening on ${supervisor.socketPath}; state=${st.state} active=${st.activeSlot ?? 'none'}\n`,
   );
 
+  if (ownerGone) {
+    registration?.unregister();
+    return 0;
+  }
   return await new Promise<number>((resolveExit) => {
     resolveRunExit = resolveExit;
     let stopping = false;

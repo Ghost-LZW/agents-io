@@ -665,6 +665,13 @@ async function resolveInstance(
       };
     }
   }
+  // A codex `spawn: "own"` app-server gets a guard that stops it once its socket or state dir is gone;
+  // this binary runs it (`codex-own-guard`), as the hold daemon above, since a single-file build has no script for it.
+  if (common.use === 'codex' && resolved.launch && typeof resolved.launch === 'object') {
+    const t = (resolved.launch as { transport?: { kind?: string; spawn?: string; guardCommand?: { command: string; args: string[] } } }).transport;
+    const cmdSelf = t?.kind === 'unix' && t.spawn === 'own' && !t.guardCommand ? resolvedSelf(self) : undefined;
+    if (t && cmdSelf) t.guardCommand = { command: cmdSelf[0]!, args: [...cmdSelf.slice(1), 'codex-own-guard'] };
+  }
   const unavailable = resolved.unavailable ?? (missing.length ? `missing: ${missing.join(', ')}` : undefined);
   const profiles = common.profiles ?? {};
   const adaptersByBlobs = new WeakMap<BlobAccess, HarnessAdapter>();

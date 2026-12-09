@@ -4,6 +4,7 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import WebSocket from 'ws';
+import { ownGuardCommand } from './own-guard.js';
 import type { Transport } from './rpc.js';
 
 /**
@@ -102,6 +103,8 @@ export interface OwnServerState {
   startedAt: number;
   /** Fingerprint of bin, CODEX_HOME and launch flags (absent in records from older versions). */
   launch?: string;
+  /** The guard that stops the server once its socket or state dir is gone (`own-guard.ts`), when one runs. */
+  guard?: number;
 }
 
 const stateFile = (dir: string) => join(dir, 'server.json');
@@ -154,6 +157,8 @@ export async function canConnect(path: string): Promise<boolean> {
  * --listen unix://PATH` is spawned detached, in its own process group, so it
  * survives the host. Two hosts racing is safe: codex refuses to bind a socket
  * that is already accepting connections, and the loser connects to the winner.
+ * A guard process starts beside a server it spawns (`own-guard.ts`): the server stops once its
+ * socket is unlinked or replaced or `stateDir` is removed, so it never lingers unreachable.
  */
 export async function ensureOwnServer(opts: {
   stateDir: string;
@@ -165,6 +170,12 @@ export async function ensureOwnServer(opts: {
   /** Launch fingerprint; a recorded live server with a different one is refused. */
   launch?: string;
   startTimeoutMs?: number;
+  /**
+   * How to start the guard (`own-guard.ts`), its arguments appended: injected by a runtime whose
+   * single-file build has no `own-guard.js` beside this module (the executor: `aio-exec codex-own-guard`).
+   * Default {@link ownGuardCommand}.
+   */
+  guardCommand?: { command: string; args: string[] };
 }): Promise<{ socket: string; state: OwnServerState; spawned: boolean }> {
   ensurePrivateDir(opts.stateDir);
   const socket = opts.socket ?? join(opts.stateDir, 'app-server.sock');
@@ -209,15 +220,46 @@ export async function ensureOwnServer(opts: {
     })();
     throw new Error(`codex app-server on ${socket} ${typeof ready === 'string' ? ready : 'did not start in time'}\n${tail}`);
   }
-  const state: OwnServerState = { pid: child.pid!, socket, bin: opts.bin, startedAt: Date.now(), ...(opts.launch ? { launch: opts.launch } : {}) };
+  const guard = startGuard(opts.guardCommand ?? ownGuardCommand(), child.pid!, socket, opts.stateDir);
+  const state: OwnServerState = {
+    pid: child.pid!,
+    socket,
+    bin: opts.bin,
+    startedAt: Date.now(),
+    ...(opts.launch ? { launch: opts.launch } : {}),
+    ...(guard ? { guard } : {}),
+  };
   writeJson(stateFile(opts.stateDir), state);
   return { socket, state, spawned: true };
 }
 
-/** Stops the recorded own server (SIGTERM to its process group). */
+/** Starts the guard beside a spawned own server, detached like it; its pid, or undefined when none can run. */
+function startGuard(cmd: { command: string; args: string[] } | undefined, pid: number, socket: string, stateDir: string): number | undefined {
+  if (!cmd) return undefined;
+  try {
+    const g = spawn(cmd.command, [...cmd.args, '--pid', String(pid), '--socket', socket, '--state-dir', stateDir], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    g.once('error', () => undefined);
+    g.unref();
+    return g.pid;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stops the recorded own server (SIGTERM to its process group) and its guard. */
 export function stopOwnServer(stateDir: string): boolean {
   const s = readJson<OwnServerState>(stateFile(stateDir));
   removeFile(stateFile(stateDir));
+  if (s?.guard && pidAlive(s.guard)) {
+    try {
+      process.kill(s.guard, 'SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
   if (!s?.pid || !pidAlive(s.pid)) return false;
   try {
     process.kill(-s.pid, 'SIGTERM');

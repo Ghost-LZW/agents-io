@@ -446,7 +446,9 @@ export async function ensureOwnHoldDaemon(opts: HoldOptions & { startTimeoutMs?:
     return { socketPath, stateDir, spawned: false };
   }
 
-  const daemonArgs = ['--socket', socketPath];
+  // `--state-dir`: the daemon stops once this state directory (or its socket) is gone (`watchOwnership`).
+  const daemonArgs = ['--socket', socketPath, '--state-dir', stateDir];
+  if (opts.idleExitMs !== undefined) daemonArgs.push('--idle-exit-ms', String(opts.idleExitMs));
   if (opts.ringMaxBytes !== undefined) daemonArgs.push('--ring-max-bytes', String(opts.ringMaxBytes));
   if (opts.ringMaxLines !== undefined) daemonArgs.push('--ring-max-lines', String(opts.ringMaxLines));
   if (opts.exitGraceMs !== undefined) daemonArgs.push('--exit-grace-ms', String(opts.exitGraceMs));
