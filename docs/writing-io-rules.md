@@ -107,7 +107,7 @@ What happens when `worker-agent` opens a request:
 
 ## Managing & Dry-Running Rules at Runtime
 
-All `aio rules` commands are strictly **owner-only** (`ID-10`):
+Full rule management is **owner-only** (`ID-10`), while an agent running inside its own session may use the same `aio rules` verbs over reach to manage additive rules for its own session only (see [Rules an Agent Adds for Itself](#rules-an-agent-adds-for-itself)):
 
 ```bash
 # List active rules (config, runtime, lowered legacy, and built-in defaults)
@@ -125,6 +125,28 @@ aio rules add --file ./rule.json --json
 # Remove a runtime rule or revoke a static/legacy rule (built-in default:* rules cannot be removed)
 aio rules remove helper-low-risk --json
 ```
+
+---
+
+## Rules an Agent Adds for Itself
+
+An agent session can run the same `aio rules list | add | remove | test` verbs from its shell on any machine (over the local socket or an executor reach socket, features `reach.rules` / `agent.rpc.rules`) to add escalation or notice rules for **its own session only** (`IR-6`).
+
+```bash
+# Example: if my own questions go unanswered for 10s, also send them to the owner's chat channel
+aio rules add --on question --channel chat-channel --after 10s --json
+aio rules list --json
+aio rules test --event question --req-kind question --risk low --json
+aio rules remove <id> --json
+```
+
+Constraints enforced by the host:
+
+- **Forced own-session scope**: the host sets `when.sessions` to `[<caller-session>]`. Any rule naming another session, a wildcard/prefix (`*`), `when.agents`, or `when.bindings`, or any call from an unmapped/isolated/guest/stranger/restricted session, is refused (`forbidden` / `unauthorized`).
+- **Owner-named destinations only**: allowed targets are `inbox`, or a `channel` destination `(channel, account, conversationId, threadId)` that an active owner rule (`config`, `runtime`, or lowered `feed.routes`) in the same tenant already names. `agent`, `upstream`, `default_answer`, `expire`, and custom `burst` are refused. A session rule never grants `standing: "answer"` to anyone other than the owner, and if the owner later removes the backing owner rule, the session rule's channel step stops firing automatically.
+- **Strictly additive**: in the planner, every owner/config/legacy/default rule sorts strictly before `source: "session"` rules regardless of `priority` or `specificity`. A session rule adds deliveries (e.g., an earlier `10s` channel push) without removing, delaying, or suppressing the owner's deliveries, weakening burst folding (`3 per 5m`), or flipping empty-config headless auto-deny.
+- **Bounded & session-lived**: at most `5` active rules per session (`4` steps per rule), with a minimum `10s` `after` delay on request channel steps. Session rules end automatically when the session closes, ends, or is archived.
+- **Visibility & tenant isolation**: an agent's `aio rules list` and `aio rules test` see only its own session rules (never owner or other-session rules). The owner sees all session rules with `source: "session"` and `by:session:<key>` in `aio rules list --all` and can remove any of them with `aio rules remove <id>`. Under tenants (`TN-1`), a session only gets its own tenant's owner destinations.
 
 ---
 

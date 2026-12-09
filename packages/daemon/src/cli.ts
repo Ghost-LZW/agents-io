@@ -132,8 +132,9 @@ local ends (as the local principal)
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
   aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
-                                                                      (manage owner-only unified IO rules and run read-only event routing dry-runs;
-                                                                       aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
+                                                                      (manage unified IO rules and run read-only event routing dry-runs; owner has full
+                                                                       control, while an agent over reach may manage additive rules for its own session only;
+                                                                       aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
   aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
                                                                       (from an appointed delegate session: answer or pass up a delegated request using its single-use review token;
                                                                        65 bad_request/review_expired/decision_not_allowed, 69 older daemon, 77 forbidden)
@@ -154,9 +155,10 @@ local ends (as the local principal)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
                                                                        --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
-                                                                      (send a fire-and-forget NOTICE (expect: none) to another session;
+                                                                      (send a fire-and-forget NOTICE (expect: none) to another session, or target \`owner\`
+                                                                       to write a one-line letter (<=200 chars) delivered by the owner's rules;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
-                                                                       exit 0 delivered/queued, 65 unknown_recipient/self, 75 rate/loop, 77 shared_session/forbidden)
+                                                                       exit 0 delivered/queued, 65 unknown_recipient/self/bad_request, 75 rate/loop, 77 shared_session/forbidden)
   aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or
                                                                        an active listener on --from (else 65 no_waiter); for a notice use aio tell)
@@ -2388,9 +2390,14 @@ async function requestsOverturnCmd(a: CliArgs, rest: string[]): Promise<number> 
   };
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -2440,9 +2447,14 @@ async function requestsByAgentCmd(a: CliArgs): Promise<number> {
   };
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -2482,9 +2494,14 @@ async function requestsCmd(a: CliArgs): Promise<number> {
   const includeParked = a.values.parked === true;
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -2560,9 +2577,14 @@ async function runAppointCommand(argv: string[]): Promise<number> {
   };
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -2669,8 +2691,8 @@ async function rulesSupported(client: LocalClient): Promise<boolean> {
     console.error('aio: this daemon is older: it has no io.rules (upgrade it)');
     return false;
   } catch (e) {
-    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
-      console.error('aio: this daemon is older: it has no io.rules (upgrade it)');
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported' || e.code === 'forbidden')) {
+      console.error('aio: this daemon is older: it has no io.rules / reach.rules (upgrade it)');
       return false;
     }
     throw e;
@@ -2723,8 +2745,9 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.minDurationMs !== undefined) whenParts.push(`minDurationMs=${rule.when.minDurationMs}`);
     const whenStr = whenParts.length > 0 ? whenParts.join(' ') : '*';
     const stepsStr = rule.steps.map(formatRuleStepBrief).join(', ');
+    const originStr = rule.source === 'session' ? `\tby:${rule.createdBy}` : '';
     const labelStr = rule.label ? `\t${JSON.stringify(rule.label)}` : '';
-    return `${rule.id}\t${rule.source}\t${state}\tp:${rule.priority}\ton:${rule.on.join(',')}\twhen:${whenStr}\tsteps:${stepsStr}${labelStr}`;
+    return `${rule.id}\t${rule.source}\t${state}\tp:${rule.priority}\ton:${rule.on.join(',')}\twhen:${whenStr}\tsteps:${stepsStr}${originStr}${labelStr}`;
   });
 }
 
@@ -3207,9 +3230,14 @@ async function runRulesCommand(argv: string[]): Promise<number> {
 
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -3247,6 +3275,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         return emitCliError(a, e, 65);
       }
       if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      if (e.code === 'limit') return emitCliError(a, e, 75);
       if (e.code === 'bad_request' || e.code === 'conflict' || e.code === 'high_risk_human_only') return emitCliError(a, e, 65);
       return emitCliError(a, e);
     }
@@ -3312,9 +3341,14 @@ async function requestCmd(a: CliArgs): Promise<number> {
 
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -4379,9 +4413,14 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
 
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {
@@ -5497,9 +5536,14 @@ async function answerCmd(a: CliArgs): Promise<number> {
   if (why.length && a.values.deny !== true) throw new ConfigError(usage);
   let client: LocalClient;
   try {
-    client = await LocalClient.connect(socketOf(a));
+    client = await connectReach(a);
   } catch (e) {
-    if (e instanceof CommandError) return emitCliError(a, e);
+    if (e instanceof CommandError) {
+      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
+        return emitCliError(a, e, 77);
+      }
+      return emitCliError(a, e);
+    }
     throw e;
   }
   try {

@@ -1637,6 +1637,17 @@ session.tell  { to, text, id?,   expect: 'none' }       // a notice: never refus
   the channel.
 - **Never further upstream**: delivering a notice registers nothing, tells no waiter of the
   recipient and writes nothing into the sender's wait. A notice's chain ends at its recipient.
+- **Letter to the owner (`aio tell owner "<line>"`, IR-7)**: targeting `"owner"` from an
+  owner-upstream session writes a wait-free `letter` notice (`code: "tell"`, `WN-9`) capped at one
+  line of `<= 200` chars (longer as a reference), subject to the same hop, pair, and per-sender
+  rate limits, delivered exclusively by the owner's IO rules (inbox and owner-configured channels
+  with burst folding; the agent chooses no destination). Guest, stranger, restricted, isolated, and
+  non-owner-upstream sessions are refused `forbidden`.
+- **Session-scoped IO rules (`aio rules list|add|remove|test`, IR-6)**: available over both local
+  and executor reach sockets (features `reach.rules` / `agent.rpc.rules`), forcing `when.sessions`
+  to the caller's own session, restricting targets to `inbox` and active owner-named channel
+  destinations, sorting strictly after owner rules (additive only), bounded (`<= 5` rules/session,
+  `>= 10s` channel delay on requests), and ending automatically when the session closes or archives.
 
 **In the CLI**, the two words are the two commands, and the help says which is which:
 

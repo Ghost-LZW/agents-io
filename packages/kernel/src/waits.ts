@@ -227,6 +227,19 @@ export class KernelWaits {
     return seqs;
   }
 
+  /** Whether at least one canonical owner feed is configured. */
+  hasOwnerFeed(): boolean {
+    return this.groups().length > 0;
+  }
+
+  /** Whether a wait-free owner notice with `eventId` has already been written. */
+  hasOwnerNotice(eventId: string): boolean {
+    for (const owner of new Set(this.groups().map((g) => g.canonical))) {
+      if (this.dispatcher.registry.hasNoticeEventId(owner, eventId)) return true;
+    }
+    return false;
+  }
+
   /**
    * A task run ended: `notice { code: "session_ended" }` in its log, before any cleanup, then its
    * waits are told at once (a person waiter's row is in the feed before `run.ended` goes out).

@@ -21,7 +21,7 @@
         ],
         "properties": {
           "ruleId": {
-            "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+            "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
             "type": "string"
           },
           "label": {
@@ -39,6 +39,10 @@
               },
               {
                 "const": "legacy",
+                "type": "string"
+              },
+              {
+                "const": "session",
                 "type": "string"
               },
               {
@@ -147,7 +151,7 @@
             ],
             "properties": {
               "ruleId": {
-                "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+                "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
                 "type": "string"
               },
               "ruleSource": {
@@ -162,6 +166,10 @@
                   },
                   {
                     "const": "legacy",
+                    "type": "string"
+                  },
+                  {
+                    "const": "session",
                     "type": "string"
                   },
                   {
@@ -350,7 +358,7 @@
             ],
             "properties": {
               "ruleId": {
-                "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+                "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
                 "type": "string"
               },
               "ruleSource": {
@@ -365,6 +373,10 @@
                   },
                   {
                     "const": "legacy",
+                    "type": "string"
+                  },
+                  {
+                    "const": "session",
                     "type": "string"
                   },
                   {
@@ -553,7 +565,7 @@
             ],
             "properties": {
               "ruleId": {
-                "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+                "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
                 "type": "string"
               },
               "ruleSource": {
@@ -568,6 +580,10 @@
                   },
                   {
                     "const": "legacy",
+                    "type": "string"
+                  },
+                  {
+                    "const": "session",
                     "type": "string"
                   },
                   {
@@ -754,7 +770,7 @@
           ],
           "properties": {
             "ruleId": {
-              "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+              "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
               "type": "string"
             },
             "ruleSource": {
@@ -769,6 +785,10 @@
                 },
                 {
                   "const": "legacy",
+                  "type": "string"
+                },
+                {
+                  "const": "session",
                   "type": "string"
                 },
                 {
@@ -954,7 +974,7 @@
           ],
           "properties": {
             "ruleId": {
-              "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+              "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
               "type": "string"
             },
             "ruleSource": {
@@ -969,6 +989,10 @@
                 },
                 {
                   "const": "legacy",
+                  "type": "string"
+                },
+                {
+                  "const": "session",
                   "type": "string"
                 },
                 {
@@ -1156,7 +1180,7 @@
             ],
             "properties": {
               "ruleId": {
-                "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+                "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
                 "type": "string"
               },
               "ruleSource": {
@@ -1171,6 +1195,10 @@
                   },
                   {
                     "const": "legacy",
+                    "type": "string"
+                  },
+                  {
+                    "const": "session",
                     "type": "string"
                   },
                   {
@@ -1358,7 +1386,7 @@
             ],
             "properties": {
               "ruleId": {
-                "pattern": "^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+                "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
                 "type": "string"
               },
               "stepIndex": {

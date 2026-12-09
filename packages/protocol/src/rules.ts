@@ -11,9 +11,9 @@ import { RequestKind, RequestRiskLevel } from './requests.js';
 /** User-authored rule IDs (`rules[]` in config and `rules.add`): no `:` allowed (reserves `default:` / `legacy:`). */
 export const USER_RULE_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
 
-/** Stored/returned rule IDs (`IoRule.id` and `rules.remove`): permits system-reserved `default:` and `legacy:` namespaces up to 128 chars. */
+/** Stored/returned rule IDs (`IoRule.id` and `rules.remove`): permits system-reserved `default:`, `legacy:`, and `session:` namespaces up to 128 chars. */
 export const STORED_RULE_ID_PATTERN =
-  '^(?:(?:default|legacy):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$';
+  '^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$';
 
 /**
  * Duration literal: non-negative integer milliseconds OR compact duration string
@@ -197,6 +197,7 @@ export const IoRuleSource = Type.Union([
   Type.Literal('runtime'),
   Type.Literal('config'),
   Type.Literal('legacy'),
+  Type.Literal('session'),
   Type.Literal('default'),
 ]);
 export type IoRuleSource = Static<typeof IoRuleSource>;

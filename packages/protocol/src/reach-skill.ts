@@ -16,6 +16,8 @@ Run these in your shell. \`--json\` gives structured output.
 - \`aio whoami\`: which session you are, and on which machine.
 - \`aio agents\`: the sessions you can reach, one line each; \`you\` marks yours.
 - \`aio tell <session> <line>\`: one line, no answer expected. Prints \`delivered\` or \`queued\`.
+- Letter to the owner (<=200 chars, delivered by their rules): pass \`owner\` as the target of \`aio tell\`.
+- Own-session rules: \`aio rules list\`, \`aio rules add\`, \`aio rules remove <id>\`, \`aio rules test\`.
 - \`aio listen add --for tell,ask,session,answer --ttl 2h\`: choose to be told. Nothing reaches you before you do.
 - \`aio listen --once --wait --timeout 5m\`: read the next item (blocks). Each item names its sender.
 - \`aio ask <session> <line>\`: a question; listen for \`session,answer\` first (or pass \`--waiter me\`).

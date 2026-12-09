@@ -106,6 +106,7 @@ export interface RuleChannelRequestStep {
   stepKey: string;
   afterMs: number;
   target: RuleChannelDestination;
+  standing?: 'observe' | 'answer';
   label?: string;
   isLegacy: boolean;
   legacyReminderIndex?: number;
@@ -1248,6 +1249,7 @@ export class FeedDeliverer {
         reminderIndex = priorForDest;
       }
 
+      const stepReadOnly = isReadOnly || step.standing === 'observe';
       const rendered = this.renderRequest(
         req,
         sessionKey,
@@ -1256,7 +1258,7 @@ export class FeedDeliverer {
         dest,
         canonical,
         hasSecret,
-        isReadOnly,
+        stepReadOnly,
         preview,
         questions,
         turnId,

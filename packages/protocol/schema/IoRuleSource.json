@@ -15,6 +15,10 @@
       "type": "string"
     },
     {
+      "const": "session",
+      "type": "string"
+    },
+    {
       "const": "default",
       "type": "string"
     }
