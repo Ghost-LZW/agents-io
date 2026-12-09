@@ -882,4 +882,67 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(calls).toBe(2);
     expect(host.observedLists('box-gen')[0]?.adoptError).toBeUndefined();
   });
+
+  it('reconciles a non-live driven pane session onto a live hand-opened herdr terminal on executor hello without creating an observe: duplicate #RS-10', async () => {
+    const { k } = kernel();
+    const reopenedDriven: string[] = [];
+    const openedObserve: string[] = [];
+    const kWithDriven = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: () => false,
+        open: async (sk: string) => {
+          openedObserve.push(sk);
+        },
+      },
+      reopenDrivenPane: async (sk: string) => {
+        reopenedDriven.push(sk);
+        return true;
+      },
+    } as unknown as KernelContext;
+    // Even with observeAdopt='ask', a host-driven session whose conversation is live in herdr is re-followed.
+    const inst = executorsInstance(kWithDriven, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-heal', 'h'.repeat(22));
+    const m = host.machine('box-heal')!;
+    const drivenKey = 's:driven:heal-1';
+    const nativeId = 'nat-driven-heal-1';
+    const row = host.pin(drivenKey, '@box-heal/claude', m);
+    host.setBinding(row.bid, { esid: `e_${'a'.repeat(26)}`, nativeId });
+    // Broken state: no live session attached to the driven binding (`drivenLive: false`).
+    expect(host.drivenSessionForNative(machineId, nativeId)).toEqual({ sessionKey: drivenKey, live: false });
+
+    const entry: ExecObserved = {
+      ref: 'd_heal_1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId,
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where: { mux: 'herdr', server: 'default', pane: 'w2:p7' },
+      state: 'idle',
+      input: 'pane',
+    };
+    const link = new FakeLink(host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [entry], observedRev: 1 }));
+    host.becameLive(link);
+
+    await vi.waitFor(() => expect(reopenedDriven).toEqual([drivenKey]));
+    expect(openedObserve).toEqual([]);
+
+    // Repeated identical observed frames on the same link do not spin reopenDrivenPane.
+    host.observed(link, { t: 'observed', rev: 2, list: [entry] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(reopenedDriven).toEqual([drivenKey]);
+
+    // A subsequent reconnect retries once if the driven session is still not live.
+    host.becameLive(link);
+    await vi.waitFor(() => expect(reopenedDriven).toEqual([drivenKey, drivenKey]));
+    expect(openedObserve).toEqual([]);
+  });
 });

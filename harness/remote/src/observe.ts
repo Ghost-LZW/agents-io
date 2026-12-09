@@ -249,11 +249,24 @@ interface AutoAdoptCandidate {
   nativeId: string;
 }
 
+interface DrivenReopenCandidate {
+  sessionKey: string;
+  machineId: string;
+  machineName: string;
+  ref: string;
+  nativeId: string;
+  liveGen: number;
+  stamp: string;
+}
+
 interface AutoAdoptState {
   policy: ObserveAdoptPolicy;
   host: ExecutorHost;
   active: Set<string>;
   queued: Map<string, AutoAdoptCandidate>;
+  drivenActive: Set<string>;
+  drivenQueued: Map<string, DrivenReopenCandidate>;
+  drivenAttempted: Map<string, string>;
   stopped: boolean;
 }
 
@@ -271,10 +284,49 @@ function shouldAutoAdopt(host: ExecutorHost, policy: ObserveAdoptPolicy, e: Obse
 }
 
 function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
-  while (state.active.size < AUTO_ADOPT_MAX_CONCURRENT && state.queued.size > 0) {
+  while (state.active.size + state.drivenActive.size < AUTO_ADOPT_MAX_CONCURRENT && (state.drivenQueued.size > 0 || state.queued.size > 0)) {
     if (state.stopped || kernel.stopping?.()) {
       state.queued.clear();
+      state.drivenQueued.clear();
       return;
+    }
+    if (state.drivenQueued.size > 0 && kernel.reopenDrivenPane) {
+      const nextDriven = state.drivenQueued.values().next().value;
+      if (!nextDriven) return;
+      state.drivenQueued.delete(nextDriven.sessionKey);
+      const stillEligible = state.host
+        .observedLists(nextDriven.machineName)
+        .some(
+          (e) =>
+            e.machineId === nextDriven.machineId &&
+            e.machineLive &&
+            e.live &&
+            e.bound &&
+            e.nativeId === nextDriven.nativeId &&
+            e.where.mux === 'herdr' &&
+            e.drivenSession === nextDriven.sessionKey &&
+            !e.drivenLive,
+        );
+      if (!stillEligible || state.host.hasDrivenPendingOpen(nextDriven.machineId, nextDriven.nativeId)) continue;
+      state.drivenAttempted.set(nextDriven.sessionKey, nextDriven.stamp);
+      state.drivenActive.add(nextDriven.sessionKey);
+      void kernel
+        .reopenDrivenPane(nextDriven.sessionKey)
+        .catch((err) => {
+          if (state.stopped || kernel.stopping?.()) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          kernel.log?.('warn', `observe: re-follow driven session ${nextDriven.sessionKey} (${nextDriven.machineName}/${nextDriven.ref}): ${msg}`);
+        })
+        .finally(() => {
+          state.drivenActive.delete(nextDriven.sessionKey);
+          if (state.stopped || kernel.stopping?.()) return;
+          if (state.host.machineLiveGen(nextDriven.machineId) !== nextDriven.liveGen) {
+            reconcileAutoAdopt(kernel, state.host, state.policy, nextDriven.machineId);
+            return;
+          }
+          drainAutoAdopt(kernel, state);
+        });
+      continue;
     }
     const next = state.queued.values().next().value;
     if (!next) return;
@@ -341,7 +393,16 @@ export function reconcileAutoAdopt(
   if (kernel.stopping?.()) return;
   let state = autoAdoptStates.get(kernel);
   if (!state || state.stopped) {
-    state = { policy, host, active: new Set(), queued: new Map(), stopped: false };
+    state = {
+      policy,
+      host,
+      active: new Set(),
+      queued: new Map(),
+      drivenActive: new Set(),
+      drivenQueued: new Map(),
+      drivenAttempted: new Map(),
+      stopped: false,
+    };
     autoAdoptStates.set(kernel, state);
   } else {
     state.policy = policy;
@@ -350,6 +411,32 @@ export function reconcileAutoAdopt(
   const list = host.observedLists();
   for (const e of list) {
     if (machineId !== undefined && e.machineId !== machineId) continue;
+    if (
+      kernel.reopenDrivenPane &&
+      e.machineLive &&
+      e.live &&
+      e.bound &&
+      e.nativeId !== undefined &&
+      e.where.mux === 'herdr' &&
+      e.drivenSession !== undefined &&
+      !e.drivenLive &&
+      !host.hasDrivenPendingOpen(e.machineId, e.nativeId)
+    ) {
+      const liveGen = host.machineLiveGen(e.machineId);
+      const stamp = `${liveGen}:${e.ref}:${e.nativeId}`;
+      if (!state.drivenActive.has(e.drivenSession) && state.drivenAttempted.get(e.drivenSession) !== stamp) {
+        state.drivenQueued.set(e.drivenSession, {
+          sessionKey: e.drivenSession,
+          machineId: e.machineId,
+          machineName: e.machine,
+          ref: e.ref,
+          nativeId: e.nativeId,
+          liveGen,
+          stamp,
+        });
+      }
+      continue;
+    }
     if (!shouldAutoAdopt(host, policy, e)) continue;
     const key = `${e.machineId}/${e.nativeId!}`;
     if (state.active.has(key)) continue;
@@ -370,6 +457,8 @@ export function clearAutoAdopt(kernel: KernelContext): void {
   if (!state) return;
   state.stopped = true;
   state.queued.clear();
+  state.drivenQueued.clear();
+  state.drivenAttempted.clear();
   autoAdoptStates.delete(kernel);
 }
 

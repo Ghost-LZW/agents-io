@@ -1348,7 +1348,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(session.processLive()).toBe(false);
 
     const it = session.events[Symbol.asyncIterator]();
-    // 1. Stale esid session.bound does NOT clear panePending.
+    // 1. Stale esid session.bound is fenced (dropped & acked): does NOT clear panePending or overwrite route.esid.
     a.host.event(a.link, {
       t: 'ev',
       bid: openCmd.bid,
@@ -1357,10 +1357,8 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
       x: 1,
       e: { ts: 10, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', id: 'w1:p1' } } } },
     });
-    await it.next();
-    expect(session.processLive()).toBe(false);
 
-    // 2. Lower generation session.bound does NOT clear panePending.
+    // 2. Lower generation session.bound is fenced (dropped & acked): does NOT clear panePending.
     a.host.event(a.link, {
       t: 'ev',
       bid: openCmd.bid,
@@ -1369,8 +1367,6 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
       x: 2,
       e: { ts: 11, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', pane: { mux: 'herdr', id: 'w1:p1' } } } },
     });
-    await it.next();
-    expect(session.processLive()).toBe(false);
 
     // 3. Settled turn.started does NOT clear panePending (turn.started is dropped, turn.completed yields continuity).
     a.host.event(a.link, {
@@ -1389,8 +1385,10 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
       x: 4,
       e: { ts: 12, turnId: 'turn-old', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn-old', status: 'completed' } },
     });
+    // Both stale session.bound frames (x=1, x=2) were skipped; first yielded event is x=4's continuity notice.
     const contEv = await it.next();
     expect(contEv.value).toMatchObject({ body: { t: 'notice', code: 'continuity' } });
+    expect(a.host.route(openCmd.bid)!.esid).toBe(newEsid);
     expect(session.processLive()).toBe(false);
 
     // 4. Live host-dispatched turn.started (settled === undefined, even though filter drops duplicate turn.started) DOES clear panePending!
@@ -1443,5 +1441,149 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     });
     expect(s2.processLive()).toBe(true);
     s2.end();
+  });
+
+  it('fences stale session.bound, session.closing, and closed events from an older generation or superseded esid without touching current placement or ending the live session #RS-10', async () => {
+    const a = await machine(newHost(), 'box-a', 'chat:fence-1');
+    const oldEsid = `e_${'1'.repeat(26)}`;
+    const curEsid = `e_${'2'.repeat(26)}`;
+    const harness = new RemoteHarness({
+      name: '@box-a/claude',
+      launch: { machine: 'box-a', target: 'claude-a' },
+      placed: { cwdOf: () => '/work/proj', paneOf: () => ({ label: 'proj' }) },
+      kernel: { db: a.db, events: a.log.events } as never,
+      log: () => {},
+    });
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+
+    // Open generation 2 following a hand-opened terminal under `curEsid`.
+    const openP = harness.open({
+      sessionKey: 'chat:fence-1',
+      generation: 2,
+      cwd: '/work/proj',
+      run: { harness: '@box-a/claude', model: 'sonnet', profile: 'default' },
+    });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.setBinding(openCmd.bid, { esid: oldEsid, nativeId: 'nat-1' });
+    a.host.answer(a.link, {
+      t: 'res',
+      cid: openCmd.cid,
+      ok: true,
+      value: { mode: 'rebound', hosting: 'pane', esid: curEsid, nativeId: 'nat-1', paneStart: { state: 'started' } },
+    });
+    const session = (await openP) as RemoteSession;
+    expect(session.processLive()).toBe(true);
+    const it = session.events[Symbol.asyncIterator]();
+
+    // Current session.bound for hand pane `w2:p9` (gen=2, curEsid) passes through.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: curEsid,
+      gen: 2,
+      x: 1,
+      e: { ts: 100, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr w2:p9', pane: { mux: 'herdr', server: 'default', id: 'w2:p9' } } } },
+    });
+    const first = await it.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toMatchObject({ body: { t: 'session.bound', observe: { pane: { id: 'w2:p9' } } } });
+
+    // Stale events for old closed tab `w1:p1`:
+    // (a) superseded esid at gen=2: session.bound, session.closing, and ev.closed notice
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: oldEsid,
+      gen: 2,
+      x: 2,
+      e: { ts: 101, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-old', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', where: 'herdr w1:p1', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } } } },
+    });
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: oldEsid,
+      gen: 2,
+      x: 3,
+      e: { ts: 102, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.closing', why: 'idle', transcript: { instance: 'claude-a', nativeId: 'nat-1' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } } } as never,
+    });
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: oldEsid,
+      gen: 2,
+      x: 4,
+      e: { ts: 103, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'closed herdr w1:p1 (asked by idle)' } },
+      closed: { reason: 'closed herdr w1:p1 (asked by idle)' },
+    });
+    // (b) older generation (gen=1) even carrying curEsid: ev.closed must not tear down gen=2.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: curEsid,
+      gen: 1,
+      x: 5,
+      e: { ts: 104, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'closed herdr w1:p1 (asked by idle)' } },
+      closed: { reason: 'closed herdr w1:p1 (asked by idle)' },
+    });
+    // (c) current (gen=2, curEsid) live event proves all four stale events were dropped without ending the session.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: curEsid,
+      gen: 2,
+      x: 6,
+      e: { ts: 105, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'still alive on w2:p9' } },
+    });
+
+    const alive = await it.next();
+    expect(alive.done).toBe(false);
+    expect(alive.value).toMatchObject({ body: { t: 'notice', message: 'still alive on w2:p9' } });
+    expect(session.processLive()).toBe(true);
+    expect(a.host.route(openCmd.bid)!.esid).toBe(curEsid);
+    expect(a.host.route(openCmd.bid)!.nativeId).toBe('nat-1');
+
+    // Finally, a fresh non-superseded esid transitioning in-place at the current generation (e.g. executor
+    // restart switching to a new hand terminal) advances the binding, fences curEsid, and its ev.closed ends the session.
+    const nextEsid = `e_${'3'.repeat(26)}`;
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: nextEsid,
+      gen: 2,
+      x: 7,
+      e: { ts: 106, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'nat-1', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr w3:p4', pane: { mux: 'herdr', server: 'default', id: 'w3:p4' } } } },
+    });
+    const transitioned = await it.next();
+    expect(transitioned.done).toBe(false);
+    expect(transitioned.value).toMatchObject({ body: { t: 'session.bound', observe: { pane: { id: 'w3:p4' } } } });
+    expect(a.host.route(openCmd.bid)!.esid).toBe(nextEsid);
+
+    // Now curEsid is superseded too: a late ev.closed from curEsid is fenced.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: curEsid,
+      gen: 2,
+      x: 8,
+      e: { ts: 107, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the agent in herdr w2:p9 exited' } },
+      closed: { reason: 'the agent in herdr w2:p9 exited' },
+    });
+    // And a genuine close on the current (gen=2, nextEsid) DOES deliver and end the session.
+    a.host.event(a.link, {
+      t: 'ev',
+      bid: openCmd.bid,
+      esid: nextEsid,
+      gen: 2,
+      x: 9,
+      e: { ts: 108, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the agent in herdr w3:p4 exited' } },
+      closed: { reason: 'the agent in herdr w3:p4 exited' },
+    });
+    const exited = await it.next();
+    expect(exited.done).toBe(false);
+    expect(exited.value).toMatchObject({ body: { t: 'notice', message: 'the agent in herdr w3:p4 exited' } });
+    const ended = await it.next();
+    expect(ended.done).toBe(true);
+    expect(session.processLive()).toBe(false);
   });
 });

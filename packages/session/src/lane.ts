@@ -1235,6 +1235,30 @@ export class Lane {
     });
   }
 
+  /**
+   * Re-probe a non-live (closed or `panePending`) harness session without sending a remote `close`
+   * command or disturbing active/queued turns (used by driven pane re-follow on executor reconnect, RS-10).
+   */
+  reopenPendingHarness(): Promise<boolean> {
+    return this.serial(async () => {
+      if (this.closed || this.harnessOpen()) return false;
+      if (this.turn !== undefined || this.queue.length > 0) return false;
+      if (this.session !== undefined) {
+        const old = this.session;
+        this.unsubItemDiff?.();
+        this.unsubItemDiff = undefined;
+        this.session = undefined;
+        this.sessionOpenedProfile = undefined;
+        this.replayableResolved.clear();
+        old.detachSession?.();
+      }
+      const run = this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] }));
+      this.lastRun = run;
+      await this.ensureSession(run, { eager: true });
+      return this.harnessOpen();
+    });
+  }
+
   /** Queued input ids, in order. */
   queued(): string[] {
     return this.queue.map((q) => q.input.inputId);

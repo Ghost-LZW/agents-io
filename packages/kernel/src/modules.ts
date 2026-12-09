@@ -1389,6 +1389,7 @@ export interface KernelBackend {
   revokeMachineTokens?(machineId: string): void;
   revokeBindingTokens?(bid: string): void;
   retryDeferredListen?(): void;
+  reopenDrivenPane?(sessionKey: string): Promise<boolean>;
 }
 
 const frozenPolicies = new WeakMap<Policy, Policy>();
@@ -2289,6 +2290,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     ...(k.revokeMachineTokens ? { revokeMachineTokens: (machineId) => live().revokeMachineTokens!(machineId) } : {}),
     ...(k.revokeBindingTokens ? { revokeBindingTokens: (bid) => live().revokeBindingTokens!(bid) } : {}),
     ...(k.retryDeferredListen ? { retryDeferredListen: () => live().retryDeferredListen!() } : {}),
+    ...(k.reopenDrivenPane ? { reopenDrivenPane: (sessionKey) => live().reopenDrivenPane!(sessionKey) } : {}),
     ...(k.http
       ? {
           http: {

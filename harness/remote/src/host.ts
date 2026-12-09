@@ -159,6 +159,10 @@ export interface BindingSession {
   lost(reason: string): void;
   /** A newer session took the binding (the lane opened it again): end the stream now, leaving the queue to the newer one. */
   end(): void;
+  /** Whether a live harness process currently backs this binding session (false while pane-pending). */
+  processLive?(): boolean;
+  /** Record the compute binding established by this session's `open` answer (`esid` and `mode`). */
+  setOpenBinding?(esid: string, mode?: string): void;
   /** Update pending-start state and compute binding esid when an async `open` result arrives. */
   setPanePending?(pending: boolean, esid?: string): void;
 }
@@ -183,6 +187,8 @@ export interface Route {
   /** The log `seq` the cursor was last read up to. */
   logSeq: number;
   esid: string | undefined;
+  /** Prior compute-binding esids superseded on this route (fenced against stale binding-lifecycle events, RS-10). */
+  readonly supersededEsids: Set<string>;
   nativeId: string | undefined;
   /** Target `lastX` reported at the last `sync()` for replay progress tracking. */
   replayTargetX?: number;
@@ -719,6 +725,7 @@ export class ExecutorHost {
       appliedX: c?.applied_x ?? 0,
       logSeq: c?.log_seq ?? 0,
       esid: row.esid ?? undefined,
+      supersededEsids: new Set(),
       nativeId: row.native_id ?? undefined,
       evBytes: new Map(),
     };
@@ -747,7 +754,16 @@ export class ExecutorHost {
     const r = this.route(bid);
     if (!r) return;
     const nativeId = o.nativeId !== undefined && !o.nativeId.startsWith('pending:') ? o.nativeId : undefined;
-    if (o.esid !== undefined) r.esid = o.esid;
+    if (o.esid !== undefined) {
+      if (r.esid !== undefined && r.esid !== o.esid) {
+        r.supersededEsids.add(r.esid);
+        if (r.supersededEsids.size > 64) {
+          const oldest = r.supersededEsids.values().next().value;
+          if (oldest !== undefined) r.supersededEsids.delete(oldest);
+        }
+      }
+      r.esid = o.esid;
+    }
     if (nativeId !== undefined) r.nativeId = nativeId;
     this.db.prepare('UPDATE module_executors_sessions SET esid = COALESCE(?, esid), native_id = COALESCE(?, native_id) WHERE bid = ?').run(o.esid ?? null, nativeId ?? null, bid);
   }
@@ -1686,6 +1702,9 @@ export class ExecutorHost {
         this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
         if (row.op === 'open' && value) {
           this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+          if (typeof value.esid === 'string') {
+            r.session?.setOpenBinding?.(value.esid, typeof value.mode === 'string' ? value.mode : undefined);
+          }
           const isPaneOpen = value.hosting === 'pane' || (JSON.parse(row.body_json) as { pane?: unknown }).pane !== undefined;
           if (isPaneOpen) {
             const paneStart = value.paneStart as { state?: unknown } | undefined;
@@ -2031,11 +2050,24 @@ export class ExecutorHost {
     let fallback: { sessionKey: string; live: boolean } | undefined;
     for (const r of rows) {
       if (r.session_key.startsWith('observe:')) continue;
-      const live = this.routes.get(r.bid)?.session !== undefined;
+      const sess = this.routes.get(r.bid)?.session;
+      const live = sess !== undefined && (sess.processLive?.() ?? true);
       if (live) return { sessionKey: r.session_key, live: true };
       fallback ??= { sessionKey: r.session_key, live: false };
     }
     return fallback;
+  }
+
+  /** Whether any driven (non-observe) binding owning `(machineId, nativeId)` currently has an in-flight `open` command. */
+  hasDrivenPendingOpen(machineId: string, nativeId: string): boolean {
+    const rows = this.db
+      .prepare("SELECT session_key, bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ? AND native_id = ? AND instance != 'observe'")
+      .all(TENANT, machineId, nativeId) as { session_key: string; bid: string }[];
+    for (const r of rows) {
+      if (r.session_key.startsWith('observe:')) continue;
+      if (this.rows(r.bid, ['queued', 'sent']).some((o) => o.op === 'open')) return true;
+    }
+    return false;
   }
 
   /** Remove a brand-new adoption row whose initial open failed before anything was followed. */
