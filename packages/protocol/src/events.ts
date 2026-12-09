@@ -142,6 +142,17 @@ const TurnStatus = Type.Union([
   Type.Literal('failed'),
   /** Outcome unknown (e.g. harness died mid-turn). Never auto-retried. */
   Type.Literal('ambiguous'),
+  /**
+   * The turn never began: the harness refused it before anything of it reached the agent (feature
+   * `turn.not_started`, INVARIANTS IN-10). Written by the session layer only, for a retryable refusal
+   * of that kind (`error.code: "agent_blocked"`: a terminal agent that is working, a dialog, someone
+   * typing in its terminal). Not a failed reply: nothing ran, nothing is retried under a new id. Its
+   * inputs are queued again (an `input.admitted` with `disposition: "queued"` for each follows) and
+   * wait, held, until the agent is free (its next idle signal, or the end of the turn it runs by
+   * itself) or until they are withdrawn (`input.cancelled`); `error.message` says why it waits. A
+   * reader that does not know this value treats it as neither completed nor failed.
+   */
+  Type.Literal('not_started'),
 ]);
 
 /**
@@ -319,6 +330,10 @@ export const Body = Type.Union([
      * host: started by startTurn. harness: the harness started it by itself (e.g. a
      * background task finished). foreign: another client of the same native thread.
      * For non-host turns the adapter mints turnId, inputIds may be empty and run may be absent.
+     * A turn the session runs that the host did not start (harness or foreign, e.g. one a person
+     * typed in the agent's terminal) holds the input queue like the host's own (feature
+     * `turn.not_started`, INVARIANTS IN-10): inputs sent meanwhile are admitted `queued` and start
+     * a turn once it ends (its `turn.completed`, or the session's next idle signal).
      */
     initiator: Type.Optional(Type.Union([Type.Literal('host'), Type.Literal('harness'), Type.Literal('foreign')])),
     nativeTurnId: Type.Optional(Type.String()),

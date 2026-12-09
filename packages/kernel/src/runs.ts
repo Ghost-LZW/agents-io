@@ -450,6 +450,11 @@ export class Runs {
       if (b.t === 'notice' && Object.hasOwn(CAUSES, b.code)) cause ??= b.code as keyof typeof CAUSES;
       if (end) continue;
       if (b.t === 'turn.completed') {
+        // A turn that never began (IN-10): not the run's; the input waits for the next.
+        if (b.status === 'not_started') {
+          if (b.turnId === turnId) turnId = undefined;
+          continue;
+        }
         const error = b.error ? { code: b.error.code, ...(b.error.message ? { message: b.error.message } : {}) } : undefined;
         end =
           b.status === 'interrupted'
@@ -510,8 +515,9 @@ export class Runs {
       }
       return false;
     }
+    // A turn that never began (`not_started`, IN-10) is no end: the input waits for the next one.
     const ends =
-      (b.t === 'turn.completed' && (b.turnId === run.turnId || run.started)) ||
+      (b.t === 'turn.completed' && b.status !== 'not_started' && (b.turnId === run.turnId || run.started)) ||
       ((b.t === 'input.rejected' || b.t === 'input.cancelled') && b.inputIds.includes(run.inputId) && !run.started);
     if (ends) void this.end(run);
     return ends;

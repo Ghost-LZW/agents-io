@@ -453,6 +453,13 @@ export class LogTurns {
       case 'turn.completed': {
         const t = this.byId.get(b.turnId);
         if (!t || t.turn.status !== 'running') return;
+        if (b.status === 'not_started') {
+          // Never began (IN-10): not a turn; its inputs are a later turn's prompts.
+          this.out.splice(this.out.indexOf(t.turn), 1);
+          this.byId.delete(b.turnId);
+          if (this.open === t) this.open = undefined;
+          return;
+        }
         t.turn.status = b.status;
         t.turn.endedAt = e.ts;
         if (this.open === t) this.open = undefined;

@@ -184,6 +184,11 @@ export class AgUiProjection {
       case 'request.resolved':
         return [{ type: EventType.CUSTOM, name: 'agents-io.request.resolved', value: { requestId: b.requestId, decision: b.decision?.kind ?? null } }];
       case 'turn.completed':
+        // One run for one input: a turn that never began (IN-10) is not its end; the input waits for a later turn.
+        if (one && b.status === 'not_started') {
+          r.turnId = undefined;
+          return [...this.endReasoning(r), ...this.endText(r)];
+        }
         return this.end(r, b);
       default:
         return [];

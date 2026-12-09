@@ -65,7 +65,7 @@ export class EventRenderer {
       case 'turn.adopted':
         return this.line(this.paint('36', `── turn ${short(b.turnId)} adopted after restart (events in the gap were not seen)`));
       case 'turn.completed': {
-        const color = b.status === 'completed' ? '32' : b.status === 'interrupted' ? '33' : '31';
+        const color = b.status === 'completed' ? '32' : b.status === 'interrupted' || b.status === 'not_started' ? '33' : '31';
         const err = b.error ? ` (${b.error.code}${b.error.message ? `: ${oneLine(b.error.message, 80)}` : ''})` : '';
         return this.line(this.paint(color, `── turn ${short(b.turnId)} ${b.status}${err}`));
       }

@@ -1626,7 +1626,8 @@ export class Gateway {
     });
     // Emit local turn.completed events into agentEvent watches.
     this.hub.onEvent((e) => {
-      if (e.body.t !== 'turn.completed') return;
+      // A turn that never began (`not_started`, IN-10) is no turn to tell of.
+      if (e.body.t !== 'turn.completed' || e.body.status === 'not_started') return;
       const agent = this.agentOfSession(e.sessionKey);
       this.emitAgentEvent({
         event: 'turn.completed',
@@ -14923,6 +14924,8 @@ ${a.summary}` }],
           if (fbNow) return { fallback: true, skipped: fbNow };
           return failed(b.reason);
         }
+        // Refused before it was typed (`not_started`, IN-10): the message waits for the agent; not a failed start.
+        if (b.t === 'turn.completed' && b.status === 'not_started' && b.turnId === turnId) turnId = undefined;
         if (b.t === 'turn.completed' && turnId !== undefined && b.turnId === turnId) {
           const fbNow = this.paneFallbackSkipped.get(sessionKey);
           if (fbNow) return { fallback: true, skipped: fbNow };

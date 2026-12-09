@@ -247,7 +247,8 @@ const hasFinalAnswer = (v: TurnView) => v.finalText !== null && (v.status === nu
 export function progressOf(v: TurnView): ProgressView {
   return {
     turnId: v.turnId,
-    status: v.status ?? (v.pending.length ? 'requires_action' : 'running'),
+    // A turn that never began (`not_started`, IN-10) ends here as one stopped before it ran; its inputs wait for a later turn.
+    status: v.status === 'not_started' ? 'interrupted' : (v.status ?? (v.pending.length ? 'requires_action' : 'running')),
     ...(v.headline !== null ? { headline: v.headline } : {}),
     steps: v.steps.map((s) => ({ ...s })),
     ...(v.plan ? { plan: v.plan.map((p) => ({ ...p })) } : {}),
@@ -260,7 +261,13 @@ export function progressOf(v: TurnView): ProgressView {
 }
 
 const DECISION_LABEL: Record<string, string> = { allow_once: 'Allow', allow_session: 'Always allow', deny: 'Deny' };
-const STATUS_LABEL: Record<string, string> = { completed: 'Done', interrupted: 'Interrupted', failed: 'Failed', ambiguous: 'Outcome unknown' };
+const STATUS_LABEL: Record<string, string> = {
+  completed: 'Done',
+  interrupted: 'Interrupted',
+  failed: 'Failed',
+  ambiguous: 'Outcome unknown',
+  not_started: 'Not started: the agent is busy; the message waits until it is free',
+};
 
 /**
  * What a sender is told when their message is rejected before any turn showed it
@@ -771,6 +778,8 @@ export class Compositor {
         }
         return;
       case 'turn.completed':
+        // Never began (IN-10): its inputs are still queued, still working.
+        if (b.status === 'not_started') return;
         for (const [id, a] of this.acks) {
           if (a.turnId !== b.turnId) continue;
           this.acks.delete(id);
@@ -1126,6 +1135,8 @@ export class Compositor {
     r.openTimer = undefined;
     if (r.previewTimer) clearTimeout(r.previewTimer);
     r.previewTimer = undefined;
+    // A turn that never began (IN-10) with nothing sent yet: no message at all (its inputs run in a later turn).
+    if (r.view.status === 'not_started' && !r.opened && !r.messageId) return;
     if (!r.opened && r.previewDue) this.preview(r, true);
     let settled!: () => void;
     if (r.checked) {

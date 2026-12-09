@@ -7,9 +7,8 @@ import { ManualHarness, bodies, draft, input, setup, until } from './helpers.js'
  * refused with the read-only reason, on the sender's route, while the session declares
  * `input: "none"`; where it takes input, only an owner may send. Read from the log at the first input
  * (a module agent's session, `observable`) and from the harness's `session.bound` afterwards.
- * Typed input its terminal refused (`agent_blocked`, observe-only §5.3; session-placement §5.2): kept
- * for the session's next idle signal, then tried again (once for an observed session, for
- * `blockedRetryMs` for a pane-hosted one), then rejected with the terminal's reason on its route.
+ * Typed input its terminal refused (`agent_blocked`, observe-only §5.3): held, IN-10
+ * (`held-queue.test.ts`).
  */
 
 const readOnly = { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'iTerm2', note: 'read only: iTerm2; type in its terminal' };
@@ -120,62 +119,6 @@ describe('observed session admission (observe-only §5.5)', () => {
     expect(bodies(events(), 'request.opened')[2]).toMatchObject({ requestId: waiting.requestId, resolver: { kind: 'human', principals: [] } });
     expect(await lane.command({ type: 'resolve', sessionKey: 's1', requestId: waiting.requestId, decision: { kind: 'deny' }, origin: input('x').origin } as never)).toMatchObject({ ok: false, reason: 'not_eligible' });
     expect(s.responses).toHaveLength(1);
-  });
-
-  it('agent_blocked: the input waits for the next idle signal (not a timer), is tried once more, then rejected with the reason on its route; a refusal after the paste is rejected at once', async () => {
-    const harness = new ManualHarness();
-    const { lane, hub, events } = setup({ harness, observable: true });
-    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/5b1e', observe: { ...readOnly, input: 'pane', note: 'messages are typed into herdr default w1:p1 as you' } }));
-    const i = input('please fix it');
-    expect(await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' })).toMatchObject({ ok: true });
-    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
-    const s = harness.session!;
-    const blocked = (turnId: string, retryable = true) => s.push({ t: 'turn.completed', turnId, status: 'failed', error: { code: 'agent_blocked', retryable, message: 'herdr default w1:p1: someone is typing in the terminal' } }, { turnId });
-    blocked(s.starts[0]!.turnId);
-    await new Promise((r) => setTimeout(r, 60));
-    // Held: no second start until the terminal is idle again.
-    expect(s.starts).toHaveLength(1);
-    expect(bodies(events(), 'input.rejected')).toEqual([]);
-    s.push({ t: 'session.state', state: 'idle' });
-    await until(() => s.starts.length === 2);
-    expect(s.starts[1]!.inputs.map((x) => x.inputId)).toEqual([i.inputId]);
-    blocked(s.starts[1]!.turnId);
-    await until(() => bodies(events(), 'input.rejected').length === 1);
-    expect(bodies(events(), 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: [i.inputId], reason: 'agent_blocked: herdr default w1:p1: someone is typing in the terminal', replyRoute: i.replyRoute }]);
-    s.push({ t: 'session.state', state: 'idle' });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s.starts).toHaveLength(2);
-    // Pasted, not sent (the box differed): not retried.
-    const j = input('second');
-    await lane.command({ type: 'input', sessionKey: 's1', input: j, mode: 'queue' });
-    await until(() => s.starts.length === 3);
-    blocked(s.starts[2]!.turnId, false);
-    await until(() => bodies(events(), 'input.rejected').length === 2);
-    expect(bodies(events(), 'input.rejected')[1]).toMatchObject({ inputIds: [j.inputId], reason: expect.stringMatching(/^agent_blocked: /) });
-  });
-
-  it('a pane-hosted session keeps trying at each idle signal until blockedRetryMs, then rejects it with the reason; the rest of the queue moves', async () => {
-    const harness = new ManualHarness();
-    const { lane, hub, events } = setup({ harness, observable: true, blockedRetryMs: 300 });
-    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/u1', observe: { ...readOnly, input: 'pane', origin: 'pane', note: 'messages are typed into herdr w1:p3' } }));
-    const i = input('hi');
-    await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' });
-    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
-    const s = harness.session!;
-    const blocked = (k: number) => s.push({ t: 'turn.completed', turnId: s.starts[k]!.turnId, status: 'failed', error: { code: 'agent_blocked', retryable: true, message: 'herdr w1:p3: it is working' } }, { turnId: s.starts[k]!.turnId });
-    for (let k = 0; k < 3; k += 1) {
-      blocked(k);
-      await new Promise((r) => setTimeout(r, 20));
-      s.push({ t: 'session.state', state: 'idle' });
-      await until(() => s.starts.length === k + 2);
-    }
-    blocked(3);
-    // No idle signal any more: past blockedRetryMs the input is rejected with the reason.
-    await until(() => bodies(events(), 'input.rejected').length === 1, 2000);
-    expect(bodies(events(), 'input.rejected')[0]).toMatchObject({ inputIds: [i.inputId], reason: 'agent_blocked: herdr w1:p3: it is working', replyRoute: i.replyRoute });
-    const j = input('next');
-    await lane.command({ type: 'input', sessionKey: 's1', input: j, mode: 'queue' });
-    await until(() => s.starts.length === 5);
   });
 
   it('hosted pane (origin: "pane") allows trusted kernel system wakes and policy-admitted inputs (no terminal_owner_only), while hand-opened observed sessions still refuse them as terminal_owner_only #WN-3 #OV-4', async () => {

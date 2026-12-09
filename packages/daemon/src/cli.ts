@@ -1417,6 +1417,12 @@ async function followTurn(
       console.error(`${b.t === 'input.rejected' ? 'rejected' : 'cancelled'}: ${b.reason}`);
       return 1;
     }
+    if (b.t === 'turn.completed' && b.turnId === turnId && b.status === 'not_started') {
+      // Refused before it was typed (IN-10): the input waits, queued, for the agent; a later turn takes it.
+      console.error(`waiting for the agent${b.error?.message ? `: ${b.error.message}` : ''}`);
+      turnId = undefined;
+      continue;
+    }
     if (b.t === 'turn.completed' && b.turnId === turnId) {
       if (got) Object.assign(got, { turnId, status: b.status, ...(b.error ? { error: b.error } : {}) });
       if (b.status !== 'completed') console.error(`turn ${b.status}${b.error ? `: ${b.error.code}${b.error.message ? ` ${b.error.message}` : ''}` : ''}`);
@@ -5989,7 +5995,7 @@ async function runCmd(a: CliArgs): Promise<number> {
     const pump = (async () => {
       for await (const e of sub) {
         if (e.body.t === 'text.snapshot' && e.body.final && e.audience === 'answer') answer = e.body.text;
-        if (e.body.t === 'turn.completed') completedSeen = true;
+        if (e.body.t === 'turn.completed' && e.body.status !== 'not_started') completedSeen = true;
         const line = quiet ? undefined : progressLine(e);
         if (line) process.stderr.write(line + '\n');
       }
