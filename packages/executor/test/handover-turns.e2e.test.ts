@@ -1,18 +1,17 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isAlive, signalGroup, spawnTracked, tmpDir, trackPid } from '@agents-io/testkit';
 import { MAX_UNIX_SOCKET_PATH_BYTES } from '@agents-io/keeper';
 import {
   ensurePrivateDir,
@@ -28,37 +27,16 @@ import { holdSocketPath, hostDir, journalDir, reachSocketPath, sessionTokenPath,
 import { runReachCli } from '../src/reach-cli.js';
 import { FakeHost, HOST_ID, TOKEN, bid, input as hostInput, root, run } from './helpers.js';
 
-const trackedProcs: ChildProcess[] = [];
-const trackedDirs: string[] = [];
 const trackedHosts: FakeHost[] = [];
 const trackedPids = new Set<number>();
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aioht-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killPidQuiet(pid: number, sig: NodeJS.Signals = 'SIGKILL'): void {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return;
-  try {
-    process.kill(pid, sig);
-  } catch {
-    // already gone
-  }
 }
 
 async function until<T>(
@@ -87,7 +65,7 @@ function runBin(
   opts: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(cmd, args, {
+    const child = spawnTracked(cmd, args, {
       cwd: opts.cwd,
       env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -109,7 +87,7 @@ function runNodeCli(
   opts: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, [entry, ...args], {
+    const child = spawnTracked(process.execPath, [entry, ...args], {
       cwd: opts.cwd,
       env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -132,7 +110,7 @@ function startKeepProcess(
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
   const keepHome = env.HOME ? undefined : makeTmpDir('aioht-home-');
-  const proc = spawn(process.execPath, [entry, ...args], {
+  const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
       ...(keepHome
@@ -152,12 +130,10 @@ function startKeepProcess(
       AIO_KEEPER_STEPBACK_BACKOFF_MS: '30,60',
       ...env,
     },
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout?.on('data', (d) => logs.push(String(d)));
   proc.stderr?.on('data', (d) => logs.push(String(d)));
-  trackedProcs.push(proc);
   return { proc, logs };
 }
 
@@ -173,15 +149,7 @@ async function stopKeepProcess(proc: ChildProcess): Promise<number | null> {
     if (proc.exitCode !== null || proc.signalCode !== null) return proc.exitCode;
     await sleep(40);
   }
-  if (proc.pid) {
-    try {
-      process.kill(-proc.pid, 'SIGKILL');
-    } catch {
-      try {
-        proc.kill('SIGKILL');
-      } catch {}
-    }
-  }
+  signalGroup(proc.pid, 'SIGKILL');
   return proc.exitCode;
 }
 
@@ -533,18 +501,11 @@ function attachRpcResponder(host: FakeHost, sessionName: string): void {
 }
 
 afterEach(async () => {
-  for (const p of trackedProcs.splice(0)) {
-    await stopKeepProcess(p);
-  }
-  for (const pid of trackedPids) {
-    killPidQuiet(pid, 'SIGKILL');
-  }
+  // The keepers, their executors and hold daemons stop with the test (testkit `spawnTracked`).
+  for (const pid of trackedPids) trackPid(pid);
   trackedPids.clear();
   for (const h of trackedHosts.splice(0)) {
     await h.close().catch(() => {});
-  }
-  for (const d of trackedDirs.splice(0)) {
-    rmSync(d, { recursive: true, force: true });
   }
 });
 
@@ -1099,11 +1060,11 @@ describe('executor handover turn & open-request continuity (Part 2)', () => {
       const keepExit = await stopKeepProcess(keepProc);
       expect(keepExit).toBe(0);
       await until('aio-hold daemon and all held fake-claude workers exit on shutdown', () => {
-        const alive = [...trackedPids].filter((pid) => pidAlive(pid));
+        const alive = [...trackedPids].filter((pid) => isAlive(pid));
         if (alive.length === 0) return true;
         return false;
       }).catch((err) => {
-        const alive = [...trackedPids].filter((pid) => pidAlive(pid));
+        const alive = [...trackedPids].filter((pid) => isAlive(pid));
         throw new Error(`${(err as Error).message}; alive=${JSON.stringify(alive)}; holdPid=${holdRec.pid}\nLOGS:\n${logs.join('')}`);
       });
       trackedPids.clear();

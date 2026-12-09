@@ -1,7 +1,8 @@
-import { fork, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { spawnTracked, tmpDir } from '@agents-io/testkit';
 import {
   ensurePrivateDir,
   execCid,
@@ -22,10 +23,9 @@ const PACKAGES_KEEP_TIMEOUT_MS = 30_000;
 const cleanups: Array<() => Promise<void> | void> = [];
 const dirs: string[] = [];
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aio-sp-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  dirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function populateLargeJournal(jDir: string, numTurns = 3_000, eventsPerTurn = 6): void {
@@ -118,14 +118,11 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
     dirs.push(s.base);
     populateLargeJournal(journalDir(s.stateDir, HOST_ID), 12_000, 6); // ~96,000 records (~20 MB)
 
-    const child = spawn(
+    const child = spawnTracked(
       process.execPath,
       [BUNDLE_DIST_MAIN, 'run', '--state', s.stateDir, '--config', s.configPath],
       { stdio: ['ignore', 'pipe', 'pipe'] },
     );
-    cleanups.push(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    });
 
     // Wait until the executor has actually connected and started replaying before sending SIGTERM.
     await host.waitFor(() => host.links[0]?.frames.find((f) => f.t === 'starting' && f.stage === 'replaying'), 10_000);
@@ -171,9 +168,9 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
     );
     populateLargeJournal(journalDir(stateDir, HOST_ID), 12_000, 6); // ~96,000 records (~20 MB)
 
-    const child: ChildProcess = fork(
-      BUNDLE_DIST_MAIN,
-      ['run', '--state', stateDir, '--config', configPath],
+    const child: ChildProcess = spawnTracked(
+      process.execPath,
+      [BUNDLE_DIST_MAIN, 'run', '--state', stateDir, '--config', configPath],
       {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: {
@@ -186,9 +183,6 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
         },
       },
     );
-    cleanups.push(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    });
 
     const msgs: DaemonToKeeperMsg[] = [];
     let sentDrain = false;

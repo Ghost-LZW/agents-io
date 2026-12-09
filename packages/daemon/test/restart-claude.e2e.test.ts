@@ -1,6 +1,5 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import type { ChildProcess } from 'node:child_process';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { BodyOf, SessionEvent } from '@agents-io/protocol';
 import { LocalClient } from '@agents-io/kernel';
 import { stopOwnHoldDaemon } from '@agents-io/harness-claude-code';
+import { isAlive, spawnTracked, tmpDir, trackPid } from '@agents-io/testkit';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..', '..');
@@ -21,16 +21,14 @@ interface WorkerProc {
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
 
-const dirs: string[] = [];
-const procs: WorkerProc[] = [];
 const holdStateDirs: string[] = [];
 const spawnedPids = new Set<number>();
 const cleanups: (() => Promise<void> | void)[] = [];
 
+/** A private dir under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeDir(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
+  const d = tmpDir(prefix);
   chmodSync(d, 0o700);
-  dirs.push(d);
   return d;
 }
 
@@ -43,15 +41,6 @@ function killPidQuiet(pid: number, sig: NodeJS.Signals = 'SIGKILL'): void {
   }
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) {
     try {
@@ -60,34 +49,19 @@ afterEach(async () => {
       // best-effort cleanup
     }
   }
-  for (const p of procs.splice(0)) {
-    if (p.child.exitCode === null && p.child.signalCode === null) {
-      killPidQuiet(p.child.pid!, 'SIGKILL');
-      await p.exited;
-    }
-  }
+  // Workers, the hold daemons they started and the fake CLIs stop with the test (testkit
+  // `spawnTracked`, by their owner mark). The hold daemons are asked first, and owned by pid too, in
+  // case the process table cannot be read.
   for (const sd of holdStateDirs.splice(0)) {
-    let holdPid: number | undefined;
     try {
-      const rec = JSON.parse(readFileSync(join(sd, 'hold.json'), 'utf8')) as { pid?: number };
-      holdPid = rec.pid;
+      trackPid((JSON.parse(readFileSync(join(sd, 'hold.json'), 'utf8')) as { pid?: number }).pid);
     } catch {
       // no record
     }
     stopOwnHoldDaemon(sd);
-    if (holdPid && pidAlive(holdPid)) {
-      const deadline = Date.now() + 500;
-      while (Date.now() < deadline && pidAlive(holdPid)) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      if (pidAlive(holdPid)) killPidQuiet(holdPid, 'SIGKILL');
-    }
   }
-  for (const pid of spawnedPids) {
-    killPidQuiet(pid, 'SIGKILL');
-  }
+  for (const pid of spawnedPids) trackPid(pid);
   spawnedPids.clear();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 async function waitFor<T>(
@@ -110,7 +84,7 @@ async function waitFor<T>(
 
 async function spawnWorker(env: Record<string, string>): Promise<WorkerProc> {
   let out = '';
-  const child = spawn(process.execPath, [...loader, worker], {
+  const child = spawnTracked(process.execPath, [...loader, worker], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...env },
@@ -121,7 +95,6 @@ async function spawnWorker(env: Record<string, string>): Promise<WorkerProc> {
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });
   const p: WorkerProc = { child, out: () => out, exited };
-  procs.push(p);
   await waitFor(`worker READY (${out})`, () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`worker exited early:\n${out}`);
     return out.includes('READY ');
@@ -212,7 +185,7 @@ describe('real child-process SIGKILL restart recovery (Part D: Claude Code Hold 
     process.kill(w1.child.pid!, 'SIGKILL');
     const exit1 = await w1.exited;
     expect(exit1.signal).toBe('SIGKILL');
-    expect(pidAlive(cliPid)).toBe(true);
+    expect(isAlive(cliPid)).toBe(true);
 
     // 3. Restart Daemon 2 on the same dataDir & hold stateDir!
     const w2 = await spawnWorker(baseEnv);
@@ -316,11 +289,11 @@ describe('real child-process SIGKILL restart recovery (Part D: Claude Code Hold 
     // SIGKILL Daemon 1 while CLI is still running.
     process.kill(w1.child.pid!, 'SIGKILL');
     await w1.exited;
-    expect(pidAlive(cliPid)).toBe(true);
+    expect(isAlive(cliPid)).toBe(true);
 
     // Let the held CLI finish its turn and EXIT 0 while the daemon is completely down!
     writeFileSync(finishFile, 'go');
-    await waitFor('held CLI exited while daemon down', () => !pidAlive(cliPid));
+    await waitFor('held CLI exited while daemon down', () => !isAlive(cliPid));
 
     // Restart Daemon 2 -> must reattach (alive: false), drain buffered result before exit, and settle completed once!
     const w2 = await spawnWorker(baseEnv);
@@ -368,7 +341,7 @@ describe('real child-process SIGKILL restart recovery (Part D: Claude Code Hold 
     await w1.exited;
     killPidQuiet(holdRec.pid, 'SIGKILL');
     killPidQuiet(cliPid, 'SIGKILL');
-    await waitFor('hold and cli dead', () => !pidAlive(holdRec.pid) && !pidAlive(cliPid));
+    await waitFor('hold and cli dead', () => !isAlive(holdRec.pid) && !isAlive(cliPid));
 
     // Restart Daemon 2 on the same dataDir.
     const w2 = await spawnWorker(baseEnv);

@@ -10,9 +10,11 @@ const dirs = '{packages,harness,channel,plugin,examples}/*/test/**';
 const tiers = ['local', 'e2e', 'live'] as const;
 const hermeticGlobalSetup = fileURLToPath(new URL('./scripts/vitest-hermetic-global-setup.mjs', import.meta.url));
 const hermeticSetupFile = fileURLToPath(new URL('./scripts/vitest-hermetic-setup.mjs', import.meta.url));
+// Every test file owns the processes it starts (packages/testkit/src/procs.ts); after the hermetic setup.
+const procsSetupFile = fileURLToPath(new URL('./scripts/vitest-procs-setup.mjs', import.meta.url));
 const hermeticProjectTest = {
   globalSetup: [hermeticGlobalSetup],
-  setupFiles: [hermeticSetupFile],
+  setupFiles: [hermeticSetupFile, procsSetupFile],
 };
 
 // Workspace packages resolve to their sources, so no tier depends on a prior `pnpm build`.
@@ -60,7 +62,7 @@ export default defineConfig({
         test: {
           name: t,
           include: [`${dirs}/*.${t}.test.ts`],
-          ...(t === 'live' ? {} : hermeticProjectTest),
+          ...(t === 'live' ? { setupFiles: [procsSetupFile] } : hermeticProjectTest),
         },
       })),
     ],

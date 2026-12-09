@@ -1,13 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,9 +13,11 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isAlive, signalGroup, spawnTracked, tmpDir, waitExit } from '@agents-io/testkit';
 import WebSocket from 'ws';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import { EXEC_CLOSE, EXEC_SUBPROTOCOL, parseExecInviteLink, type HostSlotsStatus, type TenantListResult } from '@agents-io/protocol';
+import { ownKeeperDaemons } from './keeper-helpers.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
@@ -26,45 +25,9 @@ const DAEMON_CLI_DIST = join(REPO_ROOT, 'packages', 'daemon', 'dist', 'cli.js');
 const DAEMON_CLI_URL = pathToFileURL(DAEMON_CLI_DIST).href;
 const TYPEBOX_URL = pathToFileURL(createRequire(import.meta.url).resolve('@sinclair/typebox')).href;
 
-interface TrackedProcess {
-  proc: ChildProcess;
-  slotsDir?: string;
-}
-
-const trackedProcs: TrackedProcess[] = [];
-const trackedDirs: string[] = [];
+/** Slot dirs of the keepers started by the running test, whose recorded daemons it owns. */
+const keeperSlotsDirs: string[] = [];
 const trackedCleanups: Array<() => Promise<void> | void> = [];
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already gone
-    }
-  }
-}
-
-async function waitPidExit(pid: number, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
-    await sleep(25);
-  }
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -89,10 +52,9 @@ async function until<T>(
   throw new Error(`timed out after ${timeoutMs}ms${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aio2st-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 async function freePort(): Promise<number> {
@@ -124,47 +86,9 @@ afterEach(async () => {
       // ignore
     }
   }
-  for (const item of trackedProcs.splice(0).reverse()) {
-    const pid = item.proc.pid;
-    if (pid && item.proc.exitCode === null && item.proc.signalCode === null) {
-      try {
-        item.proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitPidExit(pid, 2_500);
-      if (isPidAlive(pid)) {
-        killGroupSafe(pid, 'SIGKILL');
-        await waitPidExit(pid, 1_000);
-      }
-    }
-    if (item.slotsDir) {
-      const stateFile = join(item.slotsDir, 'keeper.json');
-      if (existsSync(stateFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
-            activePid?: number;
-            pending?: { pid?: number };
-          };
-          for (const orphanPid of [parsed.activePid, parsed.pending?.pid]) {
-            if (orphanPid && isPidAlive(orphanPid)) {
-              killGroupSafe(orphanPid, 'SIGKILL');
-              await waitPidExit(orphanPid, 1_000);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  for (const dir of trackedDirs.splice(0).reverse()) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
+  // The keepers, their daemons and the executors stop with the test (testkit `spawnTracked`); the
+  // daemons a keeper recorded are owned too, in case the process table cannot be read.
+  for (const slotsDir of keeperSlotsDirs.splice(0)) ownKeeperDaemons(slotsDir);
 });
 
 function makeSlotDir(parentDir: string, name: string, spec: { version: string; stopMuxPortAfterServing?: number }): string {
@@ -335,7 +259,7 @@ interface CliResult {
 function runCli(cliBin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<CliResult> {
   return new Promise<CliResult>((resolveRes, reject) => {
     const isJs = /\.(?:m?js|cjs)$/.test(cliBin);
-    const child = spawn(isJs ? process.execPath : cliBin, isJs ? [cliBin, ...args] : args, {
+    const child = spawnTracked(isJs ? process.execPath : cliBin, isJs ? [cliBin, ...args] : args, {
       cwd: REPO_ROOT,
       env: { ...process.env, ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -389,16 +313,15 @@ const FAST_KEEPER_ENV: NodeJS.ProcessEnv = {
 
 function startKeeper(entryBin: string, args: string[], slotsDir: string, extraEnv: NodeJS.ProcessEnv = {}) {
   const isJs = /\.(?:m?js|cjs)$/.test(entryBin);
-  const proc = spawn(isJs ? process.execPath : entryBin, isJs ? [entryBin, 'host', 'keep', ...args] : ['host', 'keep', ...args], {
+  const proc = spawnTracked(isJs ? process.execPath : entryBin, isJs ? [entryBin, 'host', 'keep', ...args] : ['host', 'keep', ...args], {
     cwd: REPO_ROOT,
     env: { ...process.env, ...FAST_KEEPER_ENV, ...extraEnv },
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errBuf = '';
   proc.stderr?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
   proc.stdout?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
-  trackedProcs.push({ proc, slotsDir });
+  keeperSlotsDirs.push(slotsDir);
   return {
     proc,
     stderr: () => errBuf,

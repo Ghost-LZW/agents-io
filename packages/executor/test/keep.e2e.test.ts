@@ -1,18 +1,17 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readlinkSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { signalGroup, spawnTracked, tmpDir } from '@agents-io/testkit';
 import { inspectGzipTarHeaders, readCurrentSlot } from '@agents-io/keeper';
 import { ensurePrivateDir, AIO_SKILL_NAME, reachSocketPathFor, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
 // @ts-expect-error ESM build script without .d.ts
@@ -23,14 +22,11 @@ import { FakeHost, HOST_ID, TOKEN, loader, root } from './helpers.js';
 const BUNDLE_DIST_MAIN = join(root, 'packages', 'executor', 'dist', 'main.js');
 const SOURCE_MAIN = join(root, 'packages', 'executor', 'src', 'main.ts');
 
-const trackedProcs: ChildProcess[] = [];
-const trackedDirs: string[] = [];
 const trackedHosts: FakeHost[] = [];
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aioek-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -63,7 +59,7 @@ function runNodeCli(
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
     const nodeArgs = opts.useSourceLoader ? [...loader, entry, ...args] : [entry, ...args];
-    const child = spawn(process.execPath, nodeArgs, {
+    const child = spawnTracked(process.execPath, nodeArgs, {
       cwd: opts.cwd,
       env: { ...process.env, ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -86,7 +82,7 @@ function startKeepProcess(
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
   const keepHome = env.HOME ? undefined : makeTmpDir('aioek-home-');
-  const proc = spawn(process.execPath, [entry, ...args], {
+  const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
       ...(keepHome
@@ -104,12 +100,10 @@ function startKeepProcess(
       AIO_KEEPER_STEPBACK_BACKOFF_MS: '30,60',
       ...env,
     },
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout?.on('data', (d) => logs.push(String(d)));
   proc.stderr?.on('data', (d) => logs.push(String(d)));
-  trackedProcs.push(proc);
   return { proc, logs };
 }
 
@@ -125,26 +119,13 @@ async function stopKeepProcess(proc: ChildProcess): Promise<void> {
     if (proc.exitCode !== null || proc.signalCode !== null) return;
     await sleep(40);
   }
-  if (proc.pid) {
-    try {
-      process.kill(-proc.pid, 'SIGKILL');
-    } catch {
-      try {
-        proc.kill('SIGKILL');
-      } catch {}
-    }
-  }
+  signalGroup(proc.pid, 'SIGKILL');
 }
 
 afterEach(async () => {
-  for (const p of trackedProcs.splice(0)) {
-    await stopKeepProcess(p);
-  }
+  // The keepers, their executors and hold daemons stop with the test (testkit `spawnTracked`).
   for (const h of trackedHosts.splice(0)) {
     await h.close().catch(() => {});
-  }
-  for (const d of trackedDirs.splice(0)) {
-    rmSync(d, { recursive: true, force: true });
   }
 }, 30_000);
 
@@ -154,14 +135,10 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
   let sharedB2: Awaited<ReturnType<typeof buildExecBundle>>;
 
   beforeAll(async () => {
-    sharedBundleDir = mkdtempSync(join('/tmp', 'aioek-shared-'));
+    sharedBundleDir = makeTmpDir('aioek-shared-');
     sharedB1 = await buildExecBundle({ root, outDir: sharedBundleDir, version: '0.1.0' });
     sharedB2 = await buildExecBundle({ root, outDir: sharedBundleDir, version: '0.2.0', skipSmoke: true });
   }, 120_000);
-
-  afterAll(() => {
-    if (sharedBundleDir) rmSync(sharedBundleDir, { recursive: true, force: true });
-  });
 
   it('builds a zero-.node portable tarball that runs version and read-only check outside any monorepo #TS-5 #EU-1', async () => {
     const base = makeTmpDir('aioek-bundle-');

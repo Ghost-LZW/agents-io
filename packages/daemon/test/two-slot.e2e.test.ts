@@ -1,14 +1,12 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -17,10 +15,12 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isAlive, signalGroup, spawnTracked, tmpDir, waitExit } from '@agents-io/testkit';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import type { HostSlotsStatus, SessionEvent, SlotsChanged } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION, readSchemaMeta } from '@agents-io/session';
 import { SOURCE_LOADER } from './helpers.js';
+import { ownKeeperDaemons } from './keeper-helpers.js';
 
 /*
  * Multi-process E2E verification suite for two-slot host updates (docs/design/two-slot/README.md §6.4;
@@ -38,45 +38,9 @@ const DAEMON_CLI_URL = pathToFileURL(DAEMON_CLI_DIST).href;
 const EXECUTOR_CLI_DIST = join(REPO_ROOT, 'packages', 'executor', 'dist', 'main.js');
 const FAKE_BRIDGE_HARNESS = join(REPO_ROOT, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs');
 
-interface TrackedProcess {
-  proc: ChildProcess;
-  slotsDir?: string;
-}
-
-const trackedProcs: TrackedProcess[] = [];
-const trackedDirs: string[] = [];
+/** Slot dirs of the keepers started by the running test, whose recorded daemons it owns. */
+const keeperSlotsDirs: string[] = [];
 const trackedCleanups: Array<() => Promise<void> | void> = [];
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already gone
-    }
-  }
-}
-
-async function waitPidExit(pid: number, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
-    await sleep(25);
-  }
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -97,11 +61,9 @@ async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined
   throw new Error(`timed out after ${timeoutMs}ms${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aio2s-'): string {
-  // Short /tmp path keeps Unix domain sockets well under macOS 103-byte sun_path limit.
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 async function freePort(): Promise<number> {
@@ -139,49 +101,9 @@ afterEach(async () => {
     }
   }
 
-  for (const item of trackedProcs.splice(0).reverse()) {
-    const pid = item.proc.pid;
-    if (pid && item.proc.exitCode === null && item.proc.signalCode === null) {
-      try {
-        item.proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitPidExit(pid, 2_500);
-      if (isPidAlive(pid)) {
-        killGroupSafe(pid, 'SIGKILL');
-        await waitPidExit(pid, 1_000);
-      }
-    }
-    // Also reap any detached daemon child recorded in keeper.json so zero orphans ever survive.
-    if (item.slotsDir) {
-      const stateFile = join(item.slotsDir, 'keeper.json');
-      if (existsSync(stateFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
-            activePid?: number;
-            pending?: { pid?: number };
-          };
-          for (const orphanPid of [parsed.activePid, parsed.pending?.pid]) {
-            if (orphanPid && isPidAlive(orphanPid)) {
-              killGroupSafe(orphanPid, 'SIGKILL');
-              await waitPidExit(orphanPid, 1_000);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
-  for (const dir of trackedDirs.splice(0).reverse()) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
+  // The keepers, their daemons and the executors stop with the test (testkit `spawnTracked`); the
+  // daemons a keeper recorded are owned too, in case the process table cannot be read.
+  for (const slotsDir of keeperSlotsDirs.splice(0)) ownKeeperDaemons(slotsDir);
 });
 
 // ---- Test fixture generators (slot dirs, fake channel, fake harness) -------
@@ -608,7 +530,7 @@ function runCli(
     const isJs = /\.(?:m?js|cjs)$/.test(cliBin);
     const cmd = isJs ? process.execPath : cliBin;
     const cmdArgs = isJs ? [cliBin, ...args] : args;
-    const child = spawn(cmd, cmdArgs, {
+    const child = spawnTracked(cmd, cmdArgs, {
       cwd: opts.cwd ?? REPO_ROOT,
       env: { ...process.env, ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -683,16 +605,15 @@ function startKeeper(
   const isJs = /\.(?:m?js|cjs)$/.test(entryBin);
   const cmd = isJs ? process.execPath : entryBin;
   const cmdArgs = isJs ? [entryBin, 'host', 'keep', ...args] : ['host', 'keep', ...args];
-  const proc = spawn(cmd, cmdArgs, {
+  const proc = spawnTracked(cmd, cmdArgs, {
     cwd: REPO_ROOT,
     env: { ...process.env, ...FAST_KEEPER_ENV, ...extraEnv },
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errBuf = '';
   proc.stderr?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
   proc.stdout?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
-  trackedProcs.push({ proc, slotsDir });
+  keeperSlotsDirs.push(slotsDir);
 
   return {
     proc,
@@ -701,17 +622,17 @@ function startKeeper(
     async stop() {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
       proc.kill('SIGTERM');
-      if (proc.pid) await waitPidExit(proc.pid, 5_000);
-      if (proc.pid && isPidAlive(proc.pid)) {
-        killGroupSafe(proc.pid, 'SIGKILL');
-        await waitPidExit(proc.pid, 1_500);
+      if (proc.pid) await waitExit(proc.pid, 5_000);
+      if (proc.pid && isAlive(proc.pid)) {
+        signalGroup(proc.pid, 'SIGKILL');
+        await waitExit(proc.pid, 1_500);
       }
     },
     async sigkill() {
-      if (proc.pid && isPidAlive(proc.pid)) {
+      if (proc.pid && isAlive(proc.pid)) {
         // Kill ONLY the keeper PID (not the daemon child's separate process group) to test TS-8!
         process.kill(proc.pid, 'SIGKILL');
-        await waitPidExit(proc.pid, 2_000);
+        await waitExit(proc.pid, 2_000);
       }
     },
   };
@@ -919,7 +840,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     ]);
     expect(updC.exitCode, `stdout=${updC.stdout}\nstderr=${updC.stderr}`).toBe(0);
     // Slot B PID MUST be dead once Slot C is serving.
-    expect(isPidAlive(pidB)).toBe(false);
+    expect(isAlive(pidB)).toBe(false);
     const cEventsAfter = readJsonl<{ t: string; pid: number; version: string; at: number }>(chanLedger);
     expect(cEventsAfter.some((e) => e.t === 'close_hung' && e.version === '0.2.0')).toBe(true);
     expect(cEventsAfter.some((e) => e.t === 'connected' && e.version === '0.3.0')).toBe(true);
@@ -1010,15 +931,14 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     ]);
     expect(joinRes.exitCode, joinRes.stderr).toBe(0);
 
-    const execProc = spawn(
+    const execProc = spawnTracked(
       process.execPath,
       [EXECUTOR_CLI_DIST, 'run', '--state', execStateDir, '--config', execCfgFile, '--verbose'],
-      { cwd: REPO_ROOT, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let execLog = '';
     execProc.stderr?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
     execProc.stdout?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
-    trackedProcs.push({ proc: execProc });
 
     const { client: cA } = await connectHostClient(sockPath);
     const localA = await LocalClient.connect(sockPath);
@@ -1469,7 +1389,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     // 4. SIGKILL keeper mid-probation -> restart keeper -> MUST resume Slot B instead of boot-looping Slot A!
     const slotBPid1 = stProb.slots.b?.pid!;
     await keeper1.sigkill();
-    await waitPidExit(slotBPid1, 4_000);
+    await waitExit(slotBPid1, 4_000);
 
     const keeper2 = startKeeper(
       join(slotASrc, 'bin', 'aio'),
@@ -1568,7 +1488,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
 
     await keeper1.sigkill();
     // Detached Slot B MUST self-drain and exit promptly on IPC `disconnect`!
-    await until(() => !isPidAlive(slotBPid), 5_000);
+    await until(() => !isAlive(slotBPid), 5_000);
 
     const keeper2 = startKeeper(
       join(slotASrc, 'bin', 'aio'),
@@ -1597,7 +1517,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     const wedgedPid = parseJsonStdout<{ status: HostSlotsStatus }>(upd2).status.slots.b?.pid!;
     await keeper2.sigkill();
     await sleep(300);
-    expect(isPidAlive(wedgedPid)).toBe(true); // confirms it really ignored disconnect!
+    expect(isAlive(wedgedPid)).toBe(true); // confirms it really ignored disconnect!
 
     const keeper3 = startKeeper(
       join(slotASrc, 'bin', 'aio'),
@@ -1608,7 +1528,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
       const s = await queryHostStatus(slotsDir);
       return s.state === 'steady' && s.activeSlot === 'a' ? s : false;
     }, 15_000);
-    expect(isPidAlive(wedgedPid)).toBe(false);
+    expect(isAlive(wedgedPid)).toBe(false);
     expect(stSettled2.failed.some((f) => f.version === '0.2.2')).toBe(true);
 
     // 6c: Confirmed Slot B later crash-loops (5 quick exits) -> one-shot TS-9 rescue to Slot A!
@@ -2203,8 +2123,8 @@ export function createChannel(init) {
       expect(parseJsonStdout<{ status: HostSlotsStatus }>(reload3Res).status.slots.b?.pid).toBe(adoptedPidB);
 
       await keeper.sigkill();
-      await until(() => !isPidAlive(adoptedPidB), 10_000);
-      expect(isPidAlive(adoptedPidB)).toBe(false);
+      await until(() => !isAlive(adoptedPidB), 10_000);
+      expect(isAlive(adoptedPidB)).toBe(false);
 
       // 9e: Write a corrupted `adopt` record into `keeper.json` before starting a fresh keeper ->
       //     adoption fails cleanly, clears `adopt`, reconciles via `settle()`, and serves steady with zero overlap!
@@ -2338,15 +2258,14 @@ export function createChannel(init) {
     ]);
     expect(joinRes.exitCode, joinRes.stderr).toBe(0);
 
-    const execProc = spawn(
+    const execProc = spawnTracked(
       process.execPath,
       [EXECUTOR_CLI_DIST, 'run', '--state', execStateDir, '--config', execCfgFile, '--verbose'],
-      { cwd: REPO_ROOT, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let execLog = '';
     execProc.stderr?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
     execProc.stdout?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
-    trackedProcs.push({ proc: execProc });
 
     const { client: c1 } = await connectHostClient(sockPath);
     await until(async () => {

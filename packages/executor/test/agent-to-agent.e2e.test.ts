@@ -1,10 +1,11 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reachSocketPathFor, type AgentsListAnswer, type ItemsListAnswer, type SessionReadAnswer } from '@agents-io/protocol';
+import { spawnTracked, stopTracked, trackPid } from '@agents-io/testkit';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { freePort } from './fault-proxy.js';
 import { root, tmp } from './helpers.js';
@@ -44,7 +45,6 @@ interface Proc {
 }
 
 const procs: Proc[] = [];
-const detachedPids: number[] = [];
 
 function cleanEnv(over: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env };
@@ -79,7 +79,7 @@ function startProc(
 ): Proc {
   let out = '';
   let err = '';
-  const child = spawn(cmd, args, {
+  const child = spawnTracked(cmd, args, {
     cwd: o.cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: cleanEnv(o.env),
@@ -133,7 +133,7 @@ function spawnPtyStub(
     env: cleanEnv(o.env),
   });
   const pid = Number.parseInt((r.stdout ?? '').trim(), 10);
-  if (Number.isFinite(pid) && pid > 0) detachedPids.push(pid);
+  if (Number.isFinite(pid) && pid > 0) trackPid(pid);
 }
 
 async function ctlCall<T = unknown>(ctlSock: string, payload: Record<string, unknown>, timeoutMs = 25_000): Promise<T> {
@@ -298,8 +298,9 @@ import { serveHarness } from ${JSON.stringify(BRIDGE_DIST)};
 
 const ctlSock = process.env.HOSTED_CTL_SOCK;
 let fake;
+let srv;
 if (ctlSock) {
-  const srv = createServer((conn) => {
+  srv = createServer((conn) => {
     let buf = '';
     conn.on('data', (chunk) => {
       buf += chunk.toString('utf8');
@@ -357,6 +358,9 @@ await serveHarness(() => {
   }, 'hosted-a2a-program');
   return fake;
 });
+// The host closed stdin: this fixture ends with it (its control server must not keep it alive).
+srv?.close();
+process.exit(0);
 `;
   writeFileSync(scriptPath, source);
 }
@@ -579,45 +583,8 @@ afterAll(async () => {
   for (const c of [remoteCtl, hostedCtl]) {
     if (c && existsSync(c)) await ctlCall(c, { op: 'quit' }).catch(() => undefined);
   }
-  for (const pid of detachedPids) {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {}
-    }
-  }
-  for (const p of procs) {
-    if (p.child.exitCode === null) {
-      try {
-        p.child.kill('SIGTERM');
-      } catch {}
-    }
-  }
-  await Promise.all(
-    procs.map((p) =>
-      p.child.exitCode !== null
-        ? Promise.resolve()
-        : Promise.race([p.exited, new Promise<void>((r) => setTimeout(r, 2_000))]),
-    ),
-  );
-  for (const pid of detachedPids) {
-    try {
-      process.kill(-pid, 'SIGKILL');
-    } catch {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
-    }
-  }
-  for (const p of procs) {
-    if (p.child.exitCode === null) {
-      try {
-        p.child.kill('SIGKILL');
-      } catch {}
-    }
-  }
+  // Each process stops gracefully first; the stubs, their PTYs and anything else this file started stop with it (testkit).
+  await Promise.all(procs.map((p) => stopTracked(p.child)));
   for (const p of [dir, execBase, fakeHome]) {
     if (p) rmSync(p, { recursive: true, force: true });
   }

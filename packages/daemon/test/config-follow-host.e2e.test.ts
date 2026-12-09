@@ -1,12 +1,14 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readTokenFile, tokenPath } from '@agents-io/kernel';
 import type { AdminStatus, HostSlotsStatus } from '@agents-io/protocol';
+import { spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
 import { SOURCE_LOADER } from './helpers.js';
+import { ownKeeperDaemons } from './keeper-helpers.js';
 
 /*
  * Multi-process CLI E2E test for:
@@ -21,8 +23,8 @@ const REPO_ROOT = resolve(HERE, '..', '..', '..');
 const DAEMON_CLI_DIST = join(REPO_ROOT, 'packages', 'daemon', 'dist', 'cli.js');
 const FAKE_BRIDGE_HARNESS = join(REPO_ROOT, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs');
 
-const trackedProcs: ChildProcess[] = [];
-const trackedDirs: string[] = [];
+const keepers: ChildProcess[] = [];
+const keeperSlotsDirs: string[] = [];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -61,15 +63,15 @@ function runCli(
   timeoutMs = 30_000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [DAEMON_CLI_DIST, ...args], {
+    const child = spawnTracked(process.execPath, [DAEMON_CLI_DIST, ...args], {
       cwd: REPO_ROOT,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (d) => (stdout += String(d)));
-    child.stderr.on('data', (d) => (stderr += String(d)));
+    child.stdout!.on('data', (d) => (stdout += String(d)));
+    child.stderr!.on('data', (d) => (stderr += String(d)));
     const timer = setTimeout(() => {
       try {
         child.kill('SIGKILL');
@@ -85,45 +87,16 @@ function runCli(
   });
 }
 
+// The keeper stops through its own shutdown path first; its daemons and anything else the test
+// started stop with the test (testkit), its dirs too.
 afterEach(async () => {
-  for (const proc of trackedProcs.splice(0).reverse()) {
-    if (proc.pid && proc.exitCode === null) {
-      try {
-        process.kill(-proc.pid, 'SIGTERM');
-      } catch {
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }
-      await new Promise<void>((r) => {
-        const t = setTimeout(() => {
-          if (proc.pid) {
-            try {
-              process.kill(-proc.pid, 'SIGKILL');
-            } catch {
-              // ignore
-            }
-          }
-          r();
-        }, 5_000);
-        proc.once('exit', () => {
-          clearTimeout(t);
-          r();
-        });
-      });
-    }
-  }
-  for (const d of trackedDirs.splice(0).reverse()) {
-    rmSync(d, { recursive: true, force: true });
-  }
+  for (const slotsDir of keeperSlotsDirs.splice(0)) ownKeeperDaemons(slotsDir);
+  for (const proc of keepers.splice(0).reverse()) await stopTracked(proc, { graceMs: 5_000 });
 }, 20_000);
 
 describe('aio host config-follow, reload, and --force CLI e2e', () => {
   it('reports invalid & non-channel config edits on aio host status --json and console status, reloads via aio host reload, and accepts aio host update --force #CF-2 #TS-5 #TS-10', async () => {
-    const base = mkdtempSync(join('/tmp', 'aiocf-'));
-    trackedDirs.push(base);
+    const base = tmpDir('aiocf-');
     const dataDir = join(base, 'data');
     const slotsDir = join(base, 'slots');
     const cfgPath = join(base, 'aio.config.json');
@@ -152,7 +125,7 @@ describe('aio host config-follow, reload, and --force CLI e2e', () => {
       AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS: '2000',
     };
 
-    const keepProc = spawn(
+    const keepProc = spawnTracked(
       process.execPath,
       [
         DAEMON_CLI_DIST,
@@ -171,14 +144,14 @@ describe('aio host config-follow, reload, and --force CLI e2e', () => {
       {
         cwd: REPO_ROOT,
         env: keeperEnv,
-        detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
-    trackedProcs.push(keepProc);
+    keepers.push(keepProc);
+    keeperSlotsDirs.push(slotsDir);
     let keepOut = '';
-    keepProc.stdout.on('data', (d) => (keepOut += String(d)));
-    keepProc.stderr.on('data', (d) => (keepOut += String(d)));
+    keepProc.stdout!.on('data', (d) => (keepOut += String(d)));
+    keepProc.stderr!.on('data', (d) => (keepOut += String(d)));
     let lastStatusOut = '';
 
     const getStatus = async (): Promise<HostSlotsStatus | false> => {
