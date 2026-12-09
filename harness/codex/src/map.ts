@@ -1,4 +1,4 @@
-import { parseApplyPatch, prefaceContext, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
+import { parseApplyPatch, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
 import type { FileUpdateChange } from './generated/v2/FileUpdateChange.js';
 import type { ThreadItem } from './generated/v2/ThreadItem.js';
 import type { UserInput } from './generated/v2/UserInput.js';
@@ -108,9 +108,13 @@ export async function renderInputs(
           if (b.type === 'image') out.push('path' in resolved ? { type: 'localImage', path: resolved.path } : { type: 'image', url: resolved.url });
           else out.push('path' in resolved ? { type: 'localAudio', path: resolved.path } : { type: 'audio', url: resolved.url });
         } else if (resolved && 'path' in resolved) {
-          lines.push(`[file ${b.name ?? ''} (${b.mime}) at ${resolved.path}]`);
+          const safeName = safeAttachmentLabel(b.name);
+          const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+          lines.push(escapeOwnLines(`[file${safeName ? ` ${safeName}` : ''} (${safeMime}) at ${resolved.path}]`));
         } else {
-          lines.push(`[${b.type} ${b.name ?? b.ref} (${b.mime}) not available]`);
+          const safeName = safeAttachmentLabel(b.name);
+          const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+          lines.push(escapeOwnLines(`[${b.type} ${safeName ?? b.ref} (${safeMime}) not available]`));
         }
         continue;
       }

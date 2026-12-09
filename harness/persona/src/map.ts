@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
   prefaceContext,
+  safeAttachmentLabel,
+  safeAttachmentMime,
   type BodyOf,
   type ContentBlock,
   type Decision,
@@ -81,8 +83,11 @@ function renderBlock(b: ContentBlock): string {
       return `[event ${b.name}] ${JSON.stringify(b.data)}`;
     case 'image':
     case 'file':
-    case 'audio':
-      return `[${b.type} ${b.name ?? b.ref} (${b.mime})]`;
+    case 'audio': {
+      const safeName = safeAttachmentLabel(b.name);
+      const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+      return `[${b.type} ${safeName ?? b.ref} (${safeMime})]`;
+    }
   }
 }
 

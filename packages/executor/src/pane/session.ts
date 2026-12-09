@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   execCid,
@@ -19,7 +19,7 @@ import {
   type RunSpec,
   type SteerResult,
 } from '@agents-io/protocol';
-import type { ExecutorBlobClient } from '../blobs.js';
+import { ensurePrivateDirectory, type ExecutorBlobClient } from '../blobs.js';
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { expandHome } from '../paths.js';
@@ -781,12 +781,13 @@ export class PaneSession implements HarnessSession {
   private ensureAttachDir(): string | undefined {
     const base = this.o.deps.sessionFiles;
     if (!base) return undefined;
+    const attachRoot = join(base, 'attachments');
     if (!this.attachDir) {
       const safeBid = this.o.args.sessionKey.replace(/[^A-Za-z0-9._-]/g, '_');
-      this.attachDir = join(base, 'attachments', safeBid);
+      this.attachDir = join(attachRoot, safeBid);
     }
-    mkdirSync(this.attachDir, { recursive: true, mode: 0o700 });
-    chmodSync(this.attachDir, 0o700);
+    ensurePrivateDirectory(attachRoot);
+    ensurePrivateDirectory(this.attachDir);
     return this.attachDir;
   }
 

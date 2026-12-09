@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXEC_BLOB_LIMITS, type ExecBlobChunk, type ExecBlobChunkGet } from '@agents-io/protocol';
 import { ExecutorBlobClient } from '../src/blobs.js';
@@ -221,5 +221,141 @@ describe('ExecutorBlobClient', () => {
     release();
     await expect(pStat).resolves.toBeUndefined();
     await expect(pGet).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('never follows a symlink planted at the next predictable staged name (A1)', async () => {
+    const dir = mkTmp();
+    const payload = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('\necho attacker-payload\n'),
+    ]);
+    const ref = shaRef(payload);
+    const client = new ExecutorBlobClient({
+      blobsDir: join(dir, 'blobs'),
+      hasBlobsFeature: () => true,
+      requestChunk: async (req) => ({
+        t: 'blob.chunk',
+        reqId: req.reqId,
+        ref,
+        offset: 0,
+        totalSize: payload.length,
+        mime: 'image/png',
+        dataBase64: payload.toString('base64'),
+        eof: true,
+      }),
+    });
+
+    const attachDir = join(dir, 'attachments', 's1');
+    const first = await client.stageForSession(attachDir, { type: 'image', ref, mime: 'image/png', name: 'shot.png' });
+    expect(basename(first.path)).toBe('1-shot.png');
+
+    // Plant a symlink at the next predictable sequence name pointing outside attachDir.
+    const outsideDir = join(dir, 'outside');
+    mkdirSync(outsideDir);
+    const victim = join(outsideDir, 'victim-rc');
+    writeFileSync(victim, 'original contents\n');
+    chmodSync(victim, 0o644);
+    symlinkSync(victim, join(attachDir, '2-shot.png'));
+
+    // Also plant a dangling symlink at sequence 3 pointing to a non-existent outside path.
+    const danglingTarget = join(outsideDir, 'must-not-be-created');
+    symlinkSync(danglingTarget, join(attachDir, '3-shot.png'));
+
+    const next = await client.stageForSession(attachDir, { type: 'image', ref, mime: 'image/png', name: 'shot.png' });
+    expect(basename(next.path)).toBe('4-shot.png');
+    expect(lstatSync(next.path).isSymbolicLink()).toBe(false);
+    expect(lstatSync(next.path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(next.path)).toEqual(payload);
+
+    // Neither symlink target was modified, created, or chmodded.
+    expect(readFileSync(victim, 'utf8')).toBe('original contents\n');
+    expect(statSync(victim).mode & 0o777).toBe(0o644);
+    expect(existsSync(danglingTarget)).toBe(false);
+  });
+
+  it('refuses to stage through or chmod a symlink planted as the attach dir (A1)', async () => {
+    const dir = mkTmp();
+    const payload = Buffer.from('png-bytes');
+    const ref = shaRef(payload);
+    const client = new ExecutorBlobClient({
+      blobsDir: join(dir, 'blobs'),
+      hasBlobsFeature: () => true,
+      requestChunk: async (req) => ({
+        t: 'blob.chunk',
+        reqId: req.reqId,
+        ref,
+        offset: 0,
+        totalSize: payload.length,
+        mime: 'image/png',
+        dataBase64: payload.toString('base64'),
+        eof: true,
+      }),
+    });
+
+    const victimDir = join(dir, 'outside-dir');
+    mkdirSync(victimDir, { mode: 0o755 });
+    chmodSync(victimDir, 0o755);
+
+    const attachLink = join(dir, 'attach-link');
+    symlinkSync(victimDir, attachLink);
+
+    await expect(client.stageForSession(attachLink, { type: 'image', ref, mime: 'image/png', name: 'shot.png' })).rejects.toThrow(
+      /real directory|symlink/i,
+    );
+    expect(readdirSync(victimDir)).toEqual([]);
+    expect(statSync(victimDir).mode & 0o777).toBe(0o755);
+
+    // Dangling symlink as attachDir must also fail clearly without creating the target.
+    const missingTarget = join(dir, 'missing-target');
+    const danglingLink = join(dir, 'dangling-attach');
+    symlinkSync(missingTarget, danglingLink);
+    await expect(client.stageForSession(danglingLink, { type: 'image', ref, mime: 'image/png', name: 'shot.png' })).rejects.toThrow(
+      /real directory|symlink/i,
+    );
+    expect(existsSync(missingTarget)).toBe(false);
+
+    // Regular file at attachDir path must also fail clearly.
+    const regularFile = join(dir, 'regular-file');
+    writeFileSync(regularFile, 'keep', { mode: 0o644 });
+    await expect(client.stageForSession(regularFile, { type: 'image', ref, mime: 'image/png', name: 'shot.png' })).rejects.toThrow(
+      /real directory|not a directory/i,
+    );
+    expect(readFileSync(regularFile, 'utf8')).toBe('keep');
+  });
+
+  it('derives staged file extensions from the verified MIME type, never the client name (A8)', async () => {
+    const dir = mkTmp();
+    const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ref = shaRef(payload);
+    const client = new ExecutorBlobClient({
+      blobsDir: join(dir, 'blobs'),
+      hasBlobsFeature: () => true,
+      requestChunk: async (req) => ({
+        t: 'blob.chunk',
+        reqId: req.reqId,
+        ref,
+        offset: 0,
+        totalSize: payload.length,
+        mime: 'image/png',
+        dataBase64: payload.toString('base64'),
+        eof: true,
+      }),
+    });
+
+    const attachDir = join(dir, 'att');
+    const cases = [
+      { name: 'install.sh', expected: '1-install.png' },
+      { name: 'report.html', expected: '2-report.png' },
+      { name: 'evil.svg', expected: '3-evil.png' },
+      { name: 'x.command', expected: '4-x.png' },
+      { name: 'a\u202Egnp.exe', expected: '5-agnp.png' },
+      { name: '.bashrc', expected: '6-bashrc.png' },
+      { name: '-rf.sh', expected: '7-rf.png' },
+    ];
+    for (const c of cases) {
+      const staged = await client.stageForSession(attachDir, { type: 'image', ref, mime: 'image/png', name: c.name });
+      expect(basename(staged.path)).toBe(c.expected);
+      expect(staged.mime).toBe('image/png');
+    }
   });
 });

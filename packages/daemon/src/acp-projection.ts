@@ -1,4 +1,4 @@
-import type { BodyOf, ContentBlock as AioBlock, Decision, ItemSummary, SessionEvent } from '@agents-io/protocol';
+import { safeAttachmentLabel, type BodyOf, type ContentBlock as AioBlock, type Decision, type ItemSummary, type SessionEvent } from '@agents-io/protocol';
 import type { PermissionOption, SessionUpdate, StopReason, ToolCallStatus, ToolCallUpdate, ToolKind } from '@agentclientprotocol/sdk';
 
 /*
@@ -138,8 +138,10 @@ function inputText(content: readonly AioBlock[]): string {
           return b.title ? `[${b.title}](${b.uri})` : b.uri;
         case 'event':
           return `[${b.name}]`;
-        default:
-          return `[${b.type}${'name' in b && b.name ? ` ${b.name}` : ''}]`;
+        default: {
+          const safeName = 'name' in b ? safeAttachmentLabel(b.name) : undefined;
+          return `[${b.type}${safeName ? ` ${safeName}` : ''}]`;
+        }
       }
     })
     .filter((s) => s !== '')

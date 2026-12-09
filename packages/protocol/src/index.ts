@@ -1,4 +1,5 @@
 export * from './common.js';
+export * from './attachment.js';
 export * from './address.js';
 export * from './inbound.js';
 export * from './run.js';

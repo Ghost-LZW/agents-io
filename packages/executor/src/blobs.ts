@@ -2,23 +2,27 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
-  existsSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
+  type Stats,
 } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import {
   EXEC_BLOB_LIMITS,
+  safeAttachmentLabel,
+  safeAttachmentMime,
   type BlobAccess,
   type ExecBlobChunk,
   type ExecBlobChunkGet,
@@ -26,8 +30,8 @@ import {
 } from '@agents-io/protocol';
 
 const SHA256_REF_RE = /^sha256:([0-9a-f]{64})$/;
-const SAFE_EXT_RE = /^\.[A-Za-z0-9]{1,16}$/;
 const DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024;
+const MAX_STAGE_SEQ_ATTEMPTS = 1024;
 
 export interface ExecutorBlobClientOptions {
   /** Cache directory under `<stateDir>/blobs`. */
@@ -72,7 +76,6 @@ function extOfMime(mime: string): string {
     'image/bmp': 'bmp',
     'image/tiff': 'tiff',
     'image/heic': 'heic',
-    'image/svg+xml': 'svg',
     'application/pdf': 'pdf',
     'text/plain': 'txt',
     'text/markdown': 'md',
@@ -120,47 +123,104 @@ function assertSafeAttachmentName(name: string): void {
   }
 }
 
-const SAFE_MIME_RE = /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+-]{0,62}$/;
-
-function sanitizeAttachmentMime(mime: string | undefined): string {
-  const base = (mime ?? '').split(';')[0]!.trim().toLowerCase();
-  return SAFE_MIME_RE.test(base) ? base : 'application/octet-stream';
-}
-
 function sanitizeAttachmentName(name: string | undefined, mime: string, fallbackStem: string): string {
   if (name !== undefined) assertSafeAttachmentName(name);
   const rawExt = name ? extname(name) : '';
   const hasStemBeforeExt = name !== undefined && rawExt !== '' && name.length > rawExt.length;
-  const ext = hasStemBeforeExt && SAFE_EXT_RE.test(rawExt) ? rawExt.toLowerCase() : `.${extOfMime(mime)}`;
+  // Always derive the staged file extension from the verified MIME type, never the client name.
+  const ext = `.${extOfMime(mime)}`;
   const rawStem = name ? (hasStemBeforeExt ? name.slice(0, name.length - rawExt.length) : name) : fallbackStem;
-  const cleaned = rawStem
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/^[._-]+/, '')
-    .replace(/_+$/, '')
-    .slice(0, 64);
-  const stem = cleaned || fallbackStem;
+  const stem = safeAttachmentLabel(rawStem, 64) ?? fallbackStem;
   return `${stem}${ext}`;
+}
+
+function writeAllSync(fd: number, data: Uint8Array): void {
+  let written = 0;
+  while (written < data.byteLength) {
+    written += writeSync(fd, data, written, data.byteLength - written);
+  }
 }
 
 function atomicWritePrivate(path: string, bytes: Uint8Array | string): void {
   const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  let fd = -1;
   try {
-    writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' });
-    chmodSync(tmp, 0o600);
+    fd = openSync(tmp, flags, 0o600);
+    fchmodSync(fd, 0o600);
+    writeAllSync(fd, typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes);
+    closeSync(fd);
+    fd = -1;
     renameSync(tmp, path);
   } catch (e) {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
     rmSync(tmp, { force: true });
     throw e;
   }
 }
 
-function ensurePrivateDirectory(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
+function assertPrivateDirStat(dir: string, st: Stats): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`${dir} must be a real directory`);
+    throw new Error(`${dir} must be a real directory (refusing symlink or non-directory)`);
   }
-  chmodSync(dir, 0o700);
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`${dir} must be owned by uid ${uid} (found uid ${st.uid})`);
+  }
+}
+
+/**
+ * Ensure `dir` exists as a private (0700) real directory owned by the current user.
+ * Checks `lstat` before creating/using so symlinks (including dangling symlinks) are never
+ * followed or `chmod`ded, and tightens permissions via `O_DIRECTORY|O_NOFOLLOW` + `fchmodSync`.
+ */
+export function ensurePrivateDirectory(dir: string): void {
+  let st: Stats | undefined;
+  try {
+    st = lstatSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  if (st) {
+    assertPrivateDirStat(dir, st);
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    st = lstatSync(dir);
+    assertPrivateDirStat(dir, st);
+  }
+  if (constants.O_DIRECTORY !== undefined && constants.O_NOFOLLOW !== undefined) {
+    let dfd = -1;
+    try {
+      dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      const fst = fstatSync(dfd);
+      assertPrivateDirStat(dir, fst);
+      if ((fst.mode & 0o777) !== 0o700) {
+        fchmodSync(dfd, 0o700);
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
+        throw new Error(`${dir} must be a real directory (refusing symlink or non-directory)`);
+      }
+      throw e;
+    } finally {
+      if (dfd >= 0) {
+        try {
+          closeSync(dfd);
+        } catch {}
+      }
+    }
+  } else {
+    const fresh = lstatSync(dir);
+    assertPrivateDirStat(dir, fresh);
+    if ((fresh.mode & 0o777) !== 0o700) {
+      chmodSync(dir, 0o700);
+    }
+  }
 }
 
 /**
@@ -227,7 +287,8 @@ export class ExecutorBlobClient implements BlobAccess {
 
   /**
    * Stage a `MediaBlock` into a private per-session directory (`attachDir/<seq>-<safeName>`).
-   * Always copies (`copyFileSync` + `chmodSync(..., 0o600)`) from `<stateDir>/blobs/` — never hardlinks.
+   * Always creates the destination exclusively (`O_CREAT|O_EXCL`, mode 0600, advancing `seq` on `EEXIST`),
+   * writes through that descriptor, and never follows symlinks or `chmod`s by path.
    */
   async stageForSession(
     attachDir: string,
@@ -248,17 +309,67 @@ export class ExecutorBlobClient implements BlobAccess {
     if (!cached) {
       throw Object.assign(new Error(`blob not found: ${block.ref}`), { code: 'not_found' });
     }
-    const effectiveMime = sanitizeAttachmentMime(block.mime || cached.mime);
+    // Re-verify attachDir synchronously right before exclusive file creation (after async fetch).
+    ensurePrivateDirectory(resolvedAttachDir);
+
+    const effectiveMime = safeAttachmentMime(block.mime || cached.mime);
     const effectiveName = block.name ?? cached.name;
     const safeName = sanitizeAttachmentName(effectiveName, effectiveMime, block.type);
-    const seq = this.nextSeq(resolvedAttachDir);
-    const dest = join(resolvedAttachDir, `${seq}-${safeName}`);
-    if (dirname(resolve(dest)) !== resolvedAttachDir) {
-      throw new Error(`invalid staged attachment path: ${dest}`);
+
+    const createFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    let dest = '';
+    let destFd = -1;
+    for (let attempt = 0; attempt < MAX_STAGE_SEQ_ATTEMPTS; attempt++) {
+      const seq = this.nextSeq(resolvedAttachDir);
+      const candidate = join(resolvedAttachDir, `${seq}-${safeName}`);
+      if (dirname(resolve(candidate)) !== resolvedAttachDir) {
+        throw new Error(`invalid staged attachment path: ${candidate}`);
+      }
+      try {
+        destFd = openSync(candidate, createFlags, 0o600);
+        dest = candidate;
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw e;
+      }
     }
-    // Copy (never hardlink) so a pane-hosted agent cannot mutate or share the executor's blob cache inode.
-    copyFileSync(cached.path, dest);
-    chmodSync(dest, 0o600);
+    if (destFd < 0) {
+      throw new Error(`failed to allocate unique staged attachment path in ${resolvedAttachDir}`);
+    }
+
+    // Write directly through the exclusively-created fd (never copy/chmod by path, never hardlink).
+    try {
+      fchmodSync(destFd, 0o600);
+      if (cached.bytes !== undefined) {
+        writeAllSync(destFd, cached.bytes);
+      } else {
+        const srcFd = openSync(cached.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        try {
+          const buf = Buffer.allocUnsafe(64 * 1024);
+          for (;;) {
+            const n = readSync(srcFd, buf, 0, buf.length, null);
+            if (n === 0) break;
+            writeAllSync(destFd, buf.subarray(0, n));
+          }
+        } finally {
+          closeSync(srcFd);
+        }
+      }
+      closeSync(destFd);
+      destFd = -1;
+    } catch (e) {
+      if (destFd >= 0) {
+        try {
+          closeSync(destFd);
+        } catch {}
+      }
+      try {
+        unlinkSync(dest);
+      } catch {}
+      throw e;
+    }
+
     return {
       path: dest,
       mime: effectiveMime,
@@ -464,6 +575,7 @@ export class ExecutorBlobClient implements BlobAccess {
           throw new Error(`blob ${ref}: stalled empty chunk before eof`);
         }
       }
+      fchmodSync(fd, 0o600);
       closeSync(fd);
       fd = -1;
 
@@ -476,7 +588,6 @@ export class ExecutorBlobClient implements BlobAccess {
 
       const fileName = `${cacheKey}.${extOfMime(mime)}`;
       const dataPath = join(this.blobsDir, fileName);
-      chmodSync(tmpPath, 0o600);
       renameSync(tmpPath, dataPath);
 
       const meta: CachedBlobMeta = {

@@ -1,8 +1,8 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { ensurePrivateDir, EXEC_HOST_FEATURES, sessionFilesDir, type StartupProgress } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
-import { ExecutorBlobClient } from './blobs.js';
+import { ensurePrivateDirectory, ExecutorBlobClient } from './blobs.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
 import { Journal } from './journal.js';
@@ -95,9 +95,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const preStartAttachEntries = new Map<string, number>();
   const attachRoot = join(sessionFiles, 'attachments');
   try {
-    mkdirSync(sessionFiles, { recursive: true, mode: 0o700 });
-    if (!lstatSync(sessionFiles).isDirectory()) throw new Error(`${sessionFiles} is not a directory`);
-    chmodSync(sessionFiles, 0o700);
+    ensurePrivateDirectory(sessionFiles);
     for (const name of readdirSync(sessionFiles)) {
       if (name === 'attachments') continue;
       try {
@@ -106,7 +104,13 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         // Ignore transient entries that disappeared during snapshot.
       }
     }
-    if (existsSync(attachRoot)) {
+    let attachRootSt: ReturnType<typeof lstatSync> | undefined;
+    try {
+      attachRootSt = lstatSync(attachRoot);
+    } catch {
+      // Absent before first pane session.
+    }
+    if (attachRootSt && !attachRootSt.isSymbolicLink() && attachRootSt.isDirectory()) {
       for (const entry of readdirSync(attachRoot)) {
         try {
           preStartAttachEntries.set(entry, lstatSync(join(attachRoot, entry)).mtimeMs);
@@ -508,7 +512,13 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         rmSync(full, { recursive: true, force: true });
         n += 1;
       }
-      if (existsSync(attachRoot)) {
+      let cleanupAttachRootSt: ReturnType<typeof lstatSync> | undefined;
+      try {
+        cleanupAttachRootSt = lstatSync(attachRoot);
+      } catch {
+        // Absent.
+      }
+      if (cleanupAttachRootSt && !cleanupAttachRootSt.isSymbolicLink() && cleanupAttachRootSt.isDirectory()) {
         for (const [entry, preMtime] of preStartAttachEntries) {
           const p = join(attachRoot, entry);
           if (keptAttach.has(p)) continue;
