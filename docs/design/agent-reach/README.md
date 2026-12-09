@@ -7,7 +7,7 @@
 > `reach.tell`, `reach.listen` and `reach.listen.line`; what was built is in `docs/HOSTS.md` §4.35 and
 > INVARIANTS RF-16, RF-17 and WN-9, which win where they differ from §13 and §14 here. **Not built: parts A and
 > B** (the skill and `aio skill`, the caller's identity, kept briefs: §2 to §6, increments from AR-1, RF-11 to
-> RF-15). Parts A and B are superseded by `stage0-reach-any.md`: A is rebuilt as a process proof, a restrained skill and one read operation; B is deferred. §4 to §6 are kept for history and are not built. Written against `c95a7b0`
+> RF-15). Parts A and B are superseded by `stage0-reach-any.md`: A is rebuilt as a process proof, a restrained skill and one read operation; B is deferred. §4 to §6 are kept for history and are not built. A session caller reading another session of its person and listing its own items (a bounded brief with a handle, framed, rate limited, recorded) is `session-read.md` (built, RF-22, RF-23). Written against `c95a7b0`
 > (the references note merged) and the references note as amended to the pointer model on its own
 > branch, not yet merged (its §0.1: a reference is a pointer; the agent reads on demand;
 > `AIO_SESSION_TOKEN` for sessions agents-io launched; `uq` through the executor). Every file or

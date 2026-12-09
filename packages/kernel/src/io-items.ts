@@ -20,13 +20,14 @@ import {
 /*
  * Unified IO item record (`io.items`, docs/design/notice-addressee/README.md §3.4).
  *
- * Composes one owner/host-only read model from existing tables:
+ * Composes one read model from existing tables (owners and hosts see all of it; a session caller its own session's items, RF-23):
  *   - `router_explain`       -> `channel_message` / `webhook` (id prefix `in:`)
  *   - `listen_items`         -> `tell` / `ask`                (id prefix `li:`)
  *   - `listen_timers`        -> `timer`                       (id prefix `lt:`)
  *   - `request_wait_state`   -> `request`                     (id prefix `req:`)
  *   - `feed_deliveries`      -> `reminder`                    (id prefix `rem:`)
  *   - `io_item_outcomes`     -> `notice` / `tell` / `timer`   (id prefix `out:` / `sched:`)
+ *                               and `read` (a session read by another session's agent, `read:`, RF-22)
  *   - `wait_notices`         -> pre-upgrade fallback `notice` (id prefix `wn:`)
  *
  * Strictly additive schema (`SCHEMA_VERSION` stays 4, `MIN_READER_VERSION = 1`, TS-7).
@@ -788,7 +789,7 @@ export class IoItemStore {
   }
 
   /**
-   * Composed owner/host-only paginated query (`items.list`, `KernelContext.items.list`, `aio items`).
+   * Composed paginated query for owners and hosts (`items.list`, `KernelContext.items.list`, `aio items`; a session caller goes through `listOfSession`, RF-23).
    */
   list(
     origin: Origin,
@@ -796,7 +797,24 @@ export class IoItemStore {
   ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
     const auth = this.d.authorize(origin);
     if (!auth.ok) return auth;
+    return this.query(query);
+  }
 
+  /**
+   * The items of one session, for that session's own agent (`items.list` in session scope, RF-23):
+   * the same query with `sessionKey` fixed to it, so only items it sent, received or is the subject
+   * of; the caller has proved it is that session (`Gateway.handleSessionRpc`).
+   */
+  listOfSession(
+    sessionKey: string,
+    query: ItemsListQuery = {},
+  ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
+    return this.query({ ...query, sessionKey });
+  }
+
+  private query(
+    query: ItemsListQuery,
+  ): { ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> } {
     const limit = query.limit ?? ITEMS_LIMIT_DEFAULT;
     if (!Number.isInteger(limit) || limit < 1 || limit > ITEMS_LIMIT_MAX) {
       return { ok: false, code: 'bad_request', message: `limit must be an integer between 1 and ${ITEMS_LIMIT_MAX}` };
@@ -854,7 +872,7 @@ export class IoItemStore {
     if (wantKind('reminder')) {
       streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
     }
-    if (wantKind('notice') || wantKind('tell') || wantKind('timer')) {
+    if (wantKind('notice') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
       streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey));
     }
     if (wantKind('notice') || wantKind('tell')) {
