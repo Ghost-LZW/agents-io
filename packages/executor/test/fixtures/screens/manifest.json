@@ -124,6 +124,39 @@
       "surfaceOutcome": "policy"
     },
     {
+      "file": "claude-add-dir-trust.txt",
+      "harness": "claude-code",
+      "confirmationKind": "folder_trust",
+      "cwd": "/workspace/app",
+      "screen": "dialog",
+      "menu": {
+        "kind": "question",
+        "promptClass": "add_dir",
+        "trust": true,
+        "denyKey": "escape",
+        "options": [
+          {
+            "n": 1,
+            "role": "deny"
+          },
+          {
+            "n": 2
+          }
+        ]
+      },
+      "cardRisk": "low",
+      "allowedDecisions": [
+        "answer",
+        "deny"
+      ],
+      "launchPolicy": {
+        "default": "request",
+        "ownAttachmentsDir": "auto",
+        "trustedRoot": "auto"
+      },
+      "surfaceOutcome": "request"
+    },
+    {
       "file": "claude-api-401-retry.txt",
       "harness": "claude-code",
       "confirmationKind": "login_auth",

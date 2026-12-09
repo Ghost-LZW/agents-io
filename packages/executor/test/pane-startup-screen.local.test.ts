@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,7 +6,7 @@ import { execCid, mergePaneStartupPolicy, type ExecEv, type PaneStartupPolicy } 
 import { runExecutor, type RunningExecutor } from '../src/executor.js';
 import { textNamesDir } from '../src/observe/cards.js';
 import { readMenu } from '../src/observe/screen.js';
-import { isTrustedDir, launchAutoPolicy } from '../src/pane/session.js';
+import { isOwnAttachmentsDir, isTrustedDir, launchAutoPolicy } from '../src/pane/session.js';
 import { FakeHost, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 
@@ -64,6 +64,13 @@ function writeAgyTranscript(agyHome: string, id: string, _cwd: string, prompt: s
 function claudeTrustWithCursor(raw: string, cursor: 1 | 2): string {
   if (cursor === 1) return raw;
   return raw.replace(' ❯ No, exit', '   No, exit').replace('   Yes, I trust this folder', ' ❯ Yes, I trust this folder');
+}
+
+/** Substitute the directory path and shift the cursor glyph (`❯`) in `claude-add-dir-trust.txt`. */
+function claudeAddDirScreen(raw: string, dirPath: string, cursor: 1 | 2): string {
+  const withPath = raw.replace('/home/demo/.local/share/agents-io-exec/state/session-files/attachments/b_session01', dirPath);
+  if (cursor === 1) return withPath;
+  return withPath.replace(' ❯ No, exit', '   No, exit').replace('   Yes, add it', ' ❯ Yes, add it');
 }
 
 async function startHarness(opts: {
@@ -639,4 +646,273 @@ describe('pane startup screens across real captured fixtures #OV-5 #PL-9', () =>
     // Zero orphan tabs created.
     expect(t.herdr.tabs).toEqual([]);
   });
+
+  it('captured Claude Code 2.1.326 add-dir screen: auto-answers executor own attachmentsDir (even with trustRoots), applies trustRoots to OTHER dirs (not cwd), respects trust: ask, rejects look-alike/symlink paths, and keeps mid-session add-dir as a request', async () => {
+    const rawAddDir = fixture('claude-add-dir-trust.txt');
+    const rawWsTrust = fixture('claude-folder-trust.txt');
+
+    // 1. Pure real-path & policy checks (prefix match, subdirectory, symlinks in/out of state dir, other dirs inside/outside trustRoots, trust: ask).
+    const sandbox = tmp('aio-add-dir-policy-');
+    const stateDir = join(sandbox, 'session-files');
+    const ownAttach = join(stateDir, 'attachments', 'b_s01');
+    const prefixEvil = join(stateDir, 'attachments', 'b_s01-evil');
+    const subEvil = join(ownAttach, 'nested');
+    const outsideDir = join(sandbox, 'outside-secret');
+    const symlinkOut = join(stateDir, 'attachments', 'b_symlink_out');
+    const symlinkInto = join(sandbox, 'alias-to-attach');
+    const workspaceRoot = join(sandbox, 'workspace');
+    const workspaceApp = join(workspaceRoot, 'app');
+    const workspaceExtra = join(workspaceRoot, 'extra');
+    const symlinkInWorkspaceToOutside = join(workspaceRoot, 'escape-link');
+    mkdirSync(subEvil, { recursive: true });
+    mkdirSync(prefixEvil, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(workspaceApp, { recursive: true });
+    mkdirSync(workspaceExtra, { recursive: true });
+    symlinkSync(outsideDir, symlinkOut);
+    symlinkSync(ownAttach, symlinkInto);
+    symlinkSync(outsideDir, symlinkInWorkspaceToOutside);
+
+    const menuFor = (p: string) => readMenu('claude-code', claudeAddDirScreen(rawAddDir, p, 1))!;
+    // Executor's own directory (both logical path and realpath, with or without trailing slash): auto!
+    expect(isOwnAttachmentsDir(ownAttach, ownAttach, stateDir)).toBe(true);
+    expect(isOwnAttachmentsDir(realpathSync(ownAttach), ownAttach, stateDir)).toBe(true);
+    expect(isOwnAttachmentsDir(`${ownAttach}/`, ownAttach, stateDir)).toBe(true);
+    expect(launchAutoPolicy(menuFor(ownAttach), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir })).toEqual({ action: 'auto', targetOption: 2 });
+    // Even when trustRoots restricts workspaces to workspaceRoot, executor's own attachmentsDir is still auto-answered.
+    expect(
+      launchAutoPolicy(menuFor(ownAttach), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot] } }),
+    ).toEqual({ action: 'auto', targetOption: 2 });
+    // `trust: ask` still asks even for executor's own attachmentsDir.
+    expect(
+      launchAutoPolicy(menuFor(ownAttach), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trust: 'ask' } }),
+    ).toEqual({ action: 'request' });
+
+    // Look-alike paths: prefix match, subdirectory, parent, symlink pointing out of state dir, symlink pointing into attachmentsDir,
+    // dot-segment traversal (`symlinkInto/.`, `symlinkInto/nested/..`), external intermediate symlink (`symlinkToAttachments/b_s01`) -> ALL rejected!
+    const symlinkToAttachments = join(sandbox, 'ext-attachments-link');
+    symlinkSync(join(stateDir, 'attachments'), symlinkToAttachments);
+    const brokenSymlinkInWorkspace = join(workspaceRoot, 'broken-escape');
+    symlinkSync(join(sandbox, 'does-not-exist-outside'), brokenSymlinkInWorkspace);
+    const loopA = join(workspaceRoot, 'loop-a');
+    const loopB = join(workspaceRoot, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    const symlinkedAttachmentsState = join(sandbox, 'state-symlinked-attachments');
+    mkdirSync(symlinkedAttachmentsState, { recursive: true });
+    symlinkSync(join(stateDir, 'attachments'), join(symlinkedAttachmentsState, 'attachments'));
+
+    for (const badPath of [
+      prefixEvil,
+      subEvil,
+      join(stateDir, 'attachments'),
+      symlinkOut,
+      `${symlinkOut}/`,
+      symlinkInto,
+      `${symlinkInto}/`,
+      `${symlinkInto}/.`,
+      `${symlinkInto}/nested/..`,
+      join(symlinkToAttachments, 'b_s01'),
+      outsideDir,
+    ]) {
+      expect(isOwnAttachmentsDir(badPath, ownAttach, stateDir), `isOwnAttachmentsDir(${badPath})`).toBe(false);
+      expect(
+        launchAutoPolicy(menuFor(badPath), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir }),
+        `default policy must NOT auto-answer ${badPath}`,
+      ).toEqual({ action: 'request' });
+      expect(
+        launchAutoPolicy(menuFor(badPath), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot] } }),
+        `trustRoots must NOT auto-answer ${badPath}`,
+      ).toEqual({ action: 'request' });
+    }
+    // Symlinked `attachments` parent inside `sessionFilesDir` is also rejected.
+    expect(isOwnAttachmentsDir(join(symlinkedAttachmentsState, 'attachments', 'b_s01'), join(symlinkedAttachmentsState, 'attachments', 'b_s01'), symlinkedAttachmentsState)).toBe(false);
+    // If attachmentsDir itself were replaced by a symlink pointing outside stateDir, it is also rejected.
+    expect(isOwnAttachmentsDir(symlinkOut, symlinkOut, stateDir)).toBe(false);
+    // Symlink inside trustRoots pointing outside trustRoots (existing, nonexistent subpath, broken symlink, symlink loop) is NOT trusted.
+    expect(isTrustedDir(symlinkInWorkspaceToOutside, [workspaceRoot])).toBe(false);
+    expect(isTrustedDir(join(symlinkInWorkspaceToOutside, 'nonexistent'), [workspaceRoot])).toBe(false);
+    expect(isTrustedDir(brokenSymlinkInWorkspace, [workspaceRoot])).toBe(false);
+    expect(isTrustedDir(join(brokenSymlinkInWorkspace, 'sub'), [workspaceRoot])).toBe(false);
+    expect(isTrustedDir(loopA, [workspaceRoot])).toBe(false);
+    expect(
+      launchAutoPolicy(menuFor(symlinkInWorkspaceToOutside), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot] } }),
+    ).toEqual({ action: 'request' });
+
+    // Launch-time guard: when `launchAddDirs` is provided (live PaneSession), a directory NOT passed via `--add-dir` at launch
+    // (e.g., Turn 1 prompt `/add-dir /workspace/extra` or `/add-dir /outside`) is NEVER auto-answered even under `trust: 'auto'` or `trustRoots`.
+    expect(
+      launchAutoPolicy(menuFor(workspaceExtra), {
+        cwd: workspaceApp,
+        attachmentsDir: ownAttach,
+        sessionFilesDir: stateDir,
+        launchAddDirs: [ownAttach],
+        policy: { trustRoots: [workspaceRoot] },
+      }),
+    ).toEqual({ action: 'request' });
+    expect(
+      launchAutoPolicy(menuFor(outsideDir), {
+        cwd: workspaceApp,
+        attachmentsDir: ownAttach,
+        sessionFilesDir: stateDir,
+        launchAddDirs: [ownAttach],
+        policy: { trust: 'auto' },
+      }),
+    ).toEqual({ action: 'request' });
+    // When that directory WAS passed via `--add-dir` at launch, `trustRoots` / `trust: 'auto'` applies to THAT path.
+    expect(
+      launchAutoPolicy(menuFor(workspaceExtra), {
+        cwd: outsideDir,
+        attachmentsDir: ownAttach,
+        sessionFilesDir: stateDir,
+        launchAddDirs: [ownAttach, workspaceExtra],
+        policy: { trustRoots: [workspaceRoot] },
+      }),
+    ).toEqual({ action: 'auto', targetOption: 2 });
+
+    // Another directory: existing trust / trustRoots rule applied to THAT path, NOT to cwd.
+    expect(
+      launchAutoPolicy(menuFor(workspaceExtra), { cwd: outsideDir, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot] } }),
+    ).toEqual({ action: 'auto', targetOption: 2 });
+    expect(
+      launchAutoPolicy(menuFor(outsideDir), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot] } }),
+    ).toEqual({ action: 'request' });
+    expect(
+      launchAutoPolicy(menuFor(outsideDir), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trust: 'auto' } }),
+    ).toEqual({ action: 'auto', targetOption: 2 });
+    expect(
+      launchAutoPolicy(menuFor(workspaceExtra), { cwd: workspaceApp, attachmentsDir: ownAttach, sessionFilesDir: stateDir, policy: { trustRoots: [workspaceRoot], trust: 'ask' } }),
+    ).toEqual({ action: 'request' });
+    rmSync(sandbox, { recursive: true, force: true });
+
+    // 2. End-to-end PaneSession: chained workspace-trust + add-dir-trust for executor's own attachmentsDir (with delayed redraw) -> auto-answered with zero requests,
+    //    AND then mid-session "Adding a new directory:" after ready -> MUST open a request card (never auto-answered!).
+    let stage: 'ws_trust' | 'add_dir' | 'ready' | 'mid_add_dir' = 'ws_trust';
+    let cursor: 1 | 2 = 1;
+    let delayedRedrawReads = 0;
+    let launchedUuid = '';
+    let launchedPrompt = '';
+    let passedAttachDir = '';
+
+    const t = await startHarness({
+      kind: 'claude-code',
+      startTimeoutMs: 1000,
+      stub: (st, h, { claudeDir }) => {
+        launchedUuid = flag(st.argv, '--session-id')!;
+        passedAttachDir = flag(st.argv, '--add-dir')!;
+        launchedPrompt = st.argv[st.argv.indexOf('--') + 1]!;
+        h.screen = () => {
+          if (stage === 'ready') return undefined;
+          if (stage === 'ws_trust') return claudeTrustWithCursor(rawWsTrust, cursor);
+          if (delayedRedrawReads > 0) {
+            delayedRedrawReads -= 1;
+            return claudeAddDirScreen(rawAddDir, passedAttachDir, 1);
+          }
+          return claudeAddDirScreen(rawAddDir, passedAttachDir, cursor);
+        };
+        h.onKey = (_pane, key) => {
+          if (stage === 'ws_trust') {
+            if (key === 'down') cursor = 2;
+            else if (key === 'enter' && cursor === 2) {
+              stage = 'add_dir';
+              cursor = 1;
+            }
+          } else if (stage === 'add_dir') {
+            if (key === 'down' && cursor === 1) {
+              cursor = 2;
+              delayedRedrawReads = 2;
+            } else if (key === 'enter' && cursor === 2) {
+              stage = 'ready';
+              writeRegistry(claudeDir, h.shellPid, launchedUuid, st.cwd);
+              writeTurn(claudeDir, st.cwd, launchedUuid, launchedPrompt, 'ok', { n: 1 });
+            }
+          } else if (stage === 'mid_add_dir') {
+            if (key === 'down' && cursor === 1) cursor = 2;
+            else if (key === 'enter' && cursor === 2) {
+              stage = 'ready';
+            }
+          }
+        };
+      },
+    });
+
+    await t.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'claude', cwd: t.app, run, pane: { start: 'turn', label: 'Add Dir Auto' } });
+    await t.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'Answer with the single word: ok')] });
+
+    await t.host.waitFor(() => bodies(t.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
+    expect(passedAttachDir).toContain('attachments');
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+    expect(t.herdr.keys.map((k) => k.keys[0])).toEqual(['down', 'enter', 'down', 'enter']);
+
+    // Now simulate the exact same screen appearing MID-SESSION (after `phase === 'ready'`): even for `passedAttachDir`, it MUST open a request card!
+    const keysBeforeMid = t.herdr.keys.length;
+    stage = 'mid_add_dir';
+    cursor = 1;
+    t.herdr.agentStatus = 'blocked';
+    const midReqEv = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
+    const midCard = midReqEv.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(midCard.kind).toBe('question');
+    expect(midCard.title).toContain('Claude Code');
+    expect(midCard.inputPreview).toContain('Adding a new directory:');
+    expect(midCard.allowedDecisions).toEqual(['answer', 'deny']);
+    expect(t.herdr.keys.length).toBe(keysBeforeMid);
+
+    // Answering the mid-session card remotely presses down + enter.
+    const ansMid = await t.host.cmd({
+      cid: execCid.respond(midCard.requestId),
+      n: 3,
+      op: 'respond',
+      bid: B,
+      gen: 1,
+      he: 1,
+      requestId: midCard.requestId,
+      decision: { kind: 'answer', answers: { menu: 'Yes, add it' } },
+    });
+    expect(ansMid).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(t.herdr.keys.slice(keysBeforeMid).map((k) => k.keys[0])).toEqual(['down', 'enter']);
+
+    // 3. End-to-end PaneSession with `trust: 'ask'`: even executor's own attachmentsDir opens a request card and completes Turn 1 once answered.
+    let askCursor: 1 | 2 = 1;
+    let askDone = false;
+    let askUuid = '';
+    let askPrompt = '';
+    let askAttach = '';
+    const tAsk = await startHarness({
+      kind: 'claude-code',
+      startTimeoutMs: 1000,
+      startupPolicy: { trust: 'ask' },
+      stub: (st, h, { claudeDir }) => {
+        askUuid = flag(st.argv, '--session-id')!;
+        askAttach = flag(st.argv, '--add-dir')!;
+        askPrompt = st.argv[st.argv.indexOf('--') + 1]!;
+        h.screen = () => (askDone ? undefined : claudeAddDirScreen(rawAddDir, askAttach, askCursor));
+        h.onKey = (_p, k) => {
+          if (askDone) return;
+          if (k === 'down') askCursor = 2;
+          else if (k === 'enter' && askCursor === 2) {
+            askDone = true;
+            writeRegistry(claudeDir, h.shellPid, askUuid, st.cwd);
+            writeTurn(claudeDir, st.cwd, askUuid, askPrompt, 'ask-ok', { n: 1 });
+          }
+        };
+      },
+    });
+    await tAsk.host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'claude', cwd: tAsk.app, run, pane: { start: 'turn' } });
+    await tAsk.host.cmd({ cid: execCid.startTurn('turn_1'), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'hello')] });
+    const askReqEv = await tAsk.host.waitFor(() => tAsk.host.evs(B).find((e) => e.e.body.t === 'request.opened'));
+    const askCard = askReqEv.e.body as Extract<ExecEv['e']['body'], { t: 'request.opened' }>;
+    expect(tAsk.herdr.keys).toEqual([]);
+    await tAsk.host.cmd({
+      cid: execCid.respond(askCard.requestId),
+      n: 3,
+      op: 'respond',
+      bid: B,
+      gen: 1,
+      he: 1,
+      requestId: askCard.requestId,
+      decision: { kind: 'answer', answers: { menu: 'Yes, add it' } },
+    });
+    await tAsk.host.waitFor(() => bodies(tAsk.host).some((b) => b.t === 'turn.completed' && b.turnId === 'turn_1' && b.status === 'completed'));
+    expect(bodies(tAsk.host).some((b) => b.t === 'text.snapshot' && b.text === 'ask-ok')).toBe(true);
+  }, 25_000);
 });

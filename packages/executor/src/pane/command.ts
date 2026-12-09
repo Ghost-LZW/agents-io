@@ -55,6 +55,8 @@ export interface PaneCommand {
   note?: string;
   /** The private settings overlay written for it (a resolved model's settings file, `settingsOverlay`): its session removes it when it ends. */
   settingsFile?: string;
+  /** Directories explicitly passed via `--add-dir` on the launch command line. */
+  addDirs?: string[];
 }
 
 export interface PaneCommandArgs {
@@ -180,6 +182,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     permissionMode: mode,
     ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}),
     ...(settings.file ? { settingsFile: settings.file } : {}),
+    ...(dirs.length ? { addDirs: dirs } : {}),
   };
 }
 
@@ -245,6 +248,7 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
     unset: [...new Set(a.modelUnset ?? [])],
     permissionMode: useBypassFlag ? 'bypass' : clampedApproval,
     ...(notes.length ? { note: notes.join('; ') } : {}),
+    ...(a.attachmentsDir ? { addDirs: [a.attachmentsDir] } : {}),
   };
 }
 
@@ -307,6 +311,7 @@ export function acpPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonl
     env,
     unset: [...new Set(a.modelUnset ?? [])],
     ...(notes.length ? { note: notes.join('; ') } : {}),
+    ...(a.attachmentsDir ? { addDirs: [a.attachmentsDir] } : {}),
   };
 }
 
