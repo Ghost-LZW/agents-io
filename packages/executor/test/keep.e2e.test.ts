@@ -472,13 +472,47 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     const forceOk = await forcePromise;
     expect(forceOk.exitCode, forceOk.stderr + forceOk.stdout).toBe(0);
 
+    // Reload onto active version (`aio exec reload`): refuses on invalid config (changing nothing, no quarantine),
+    // then hands over onto active slot on valid config with a new PID.
+    const stPreReload = JSON.parse((await runNodeCli(rel1Entry, ['status', '--state', stateDir, '--json'])).stdout) as HostSlotsStatus;
+    const preReloadSlot = stPreReload.activeSlot!;
+    const preReloadPid = stPreReload.slots[preReloadSlot]!.pid!;
+    const savedCfg = readFileSync(cfgPath, 'utf8');
+    writeFileSync(cfgPath, '{ invalid json\n', { mode: 0o600 });
+    const badReload = await runNodeCli(rel1Entry, ['reload', '--state', stateDir, '--config', cfgPath, '--wait', '--json']);
+    expect(badReload.exitCode).toBe(1);
+    const stAfterBadReload = JSON.parse((await runNodeCli(rel1Entry, ['status', '--state', stateDir, '--json'])).stdout) as HostSlotsStatus;
+    expect(stAfterBadReload.slots[preReloadSlot]?.pid).toBe(preReloadPid);
+    expect(stAfterBadReload.failed.some((f) => f.version === '0.1.0')).toBe(false);
+
+    writeFileSync(cfgPath, savedCfg, { mode: 0o600 });
+    const linksBeforeReload = host.links.length;
+    const reloadPromise = runNodeCli(rel1Entry, [
+      'reload',
+      '--state',
+      stateDir,
+      '--config',
+      cfgPath,
+      '--wait-probation',
+      '--json',
+    ]);
+    const helloReload = await host.hello(linksBeforeReload + 1);
+    expect(helloReload.exec.version).toBe('0.1.0');
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 5 });
+    const reloadOk = await reloadPromise;
+    expect(reloadOk.exitCode, reloadOk.stderr + reloadOk.stdout).toBe(0);
+    const stAfterReload = JSON.parse(reloadOk.stdout).status as HostSlotsStatus;
+    expect(stAfterReload.state).toBe('steady');
+    expect(stAfterReload.activeSlot).toBe(preReloadSlot);
+    expect(stAfterReload.slots[preReloadSlot]?.pid).not.toBe(preReloadPid);
+
     // Also verify `source-loader` can run `main.ts version --json` cleanly.
     const srcVer = await runNodeCli(SOURCE_MAIN, ['version', '--json'], { useSourceLoader: true });
     expect(srcVer.exitCode).toBe(0);
     expect(JSON.parse(srcVer.stdout)).toMatchObject({ version: '0.1.0', keeperProtocol: 1 });
 
     await stopKeepProcess(proc);
-  }, 90_000);
+  }, 150_000);
 
   it('auto-reloads keeper via process.execve + adopt.sock with explicit --slots-dir and supports manual keeper-reload with zero FakeHost gap #TS-6 #TS-8 #EU-2', async () => {
     const base = makeTmpDir('aioek-adopt-');
@@ -616,7 +650,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     expect(host.links.length).toBe(2);
 
     await stopKeepProcess(proc);
-  }, 90_000);
+  }, 150_000);
 
   it('rejects invalid CLI flag and positional combinations before command dispatch #TS-8', async () => {
     const cases: string[][] = [

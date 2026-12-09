@@ -390,6 +390,31 @@ If a version previously failed probation, it is quarantined in `keeper.json` (`f
 aio host update <source> --retry --wait
 ```
 
+Re-deploying the already-active version without `--retry` or `--force` refuses with exit `65` (`same_version`); pass `--force` (or `--retry`) to force a re-deploy, or use `aio host reload` to apply a config change without staging a new release.
+
+### Applying Configuration Changes (`liveChannels` & `aio host reload`)
+
+1. **Live channel updates (`console.liveChannels: true`)** — when enabled in `aio.config.json` (even if `console.enabled: false` or the console API is not externally reachable), the daemon watches its config file and env file on disk across in-place edits, atomic renames, and Kubernetes ConfigMap directory mounts without `subPath` (`..data` symlink swaps). Changes are debounced, validated as at startup (including module imports), and applied through the single `Gateway.applyChannels()` path (starting/stopping only changed `channels`).
+   - An invalid file is logged (`warn`) and reported in `aio host status --json` (`configFollow.state === "invalid"`) and Console `GET /api/status` without modifying the running config or failing health probes.
+   - Changes outside `channels` leave `channels` applied live and report the affected top-level sections (`configFollow.restartSections`) as `"takes effect at the next start"`.
+2. **Full config reload with no new release (`aio host reload`)** — apply changes outside `channels` (or any config/env edit when `liveChannels` is off) via a sub-second handover onto the active slot without re-staging or overwriting the standby slot:
+
+```bash
+# Run check + live-state preflight, then hand over onto the active version
+aio host reload --wait
+
+# Or wait through probation confirmation
+aio host reload --wait-probation --json
+```
+
+If `aio host check` or live-state preflight fails on the edited config, `aio host reload` refuses before handover without touching the active daemon or quarantining the active version.
+
+For a remote executor running under `aio exec keep`, the same command applies executor config changes via `aio exec check` and handover onto the active slot:
+
+```bash
+aio exec reload --wait
+```
+
 ### Manual Rollback
 
 Abort an active probation immediately or roll back from `steady` to the standby slot:
@@ -611,10 +636,10 @@ Set Node's standard `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` environment variable o
    - Copy the private CA PEM (`ca.pem`) to every executor machine and add `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` to each executor's service unit / plist / container env. Keep `ws://` in each executor's `config.json` for now (`NODE_EXTRA_CA_CERTS` does not affect plain `ws://`).
 2. **Switch the host**:
    - Edit `aio.config.json`: add `executors.listen.tls: { cert, key }` and change `executors.publicUrl` from `http://...` to `https://...` (or omit `publicUrl`).
-   - Validate config with `aio host check --config /etc/agents-io/aio.config.json`, then restart the host service (`systemctl restart agents-io` / container restart).
+   - Under `aio host keep`, run `aio host reload --wait` (which validates with `aio host check` + preflight first and hands over onto the active version); otherwise validate with `aio host check --config /etc/agents-io/aio.config.json` and restart the host service (`systemctl restart agents-io` / container restart).
 3. **Switch each executor**:
    - Edit `config.json` on each executor: change `hosts.<hostId>.url` from `ws://<host>:<port>/executor` to `wss://<host>:<port>/executor` (leaving `hostId` and `<stateDir>/hosts/<hostId>/token` untouched).
-   - Reload the service manager if you edited the unit (`systemctl daemon-reload`) and restart the executor (`systemctl restart aio-exec` / `launchctl kickstart -k ...`).
+   - Reload the service manager if you edited the unit (`systemctl daemon-reload`) and run `aio exec reload --wait` (under `aio exec keep`) or restart the executor (`systemctl restart aio-exec` / `launchctl kickstart -k ...`).
 4. **Verify**:
    - Run `aio executor list` and `aio machines` on the host; every executor should report `connected` / `ready` with `wss://<host>:<port>/executor`.
 

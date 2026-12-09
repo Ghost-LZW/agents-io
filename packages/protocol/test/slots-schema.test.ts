@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AdminConfigPutResult,
   AdminStatus,
+  ConfigFollowStatus,
   DaemonToKeeperMsg,
   EXEC_BYE_REASONS,
   EXEC_CLOSE,
@@ -246,6 +248,17 @@ describe('two-slot protocol schemas', () => {
         channelsClosedAt: 1733599999900,
       },
       { t: 'fatal', gen: 2, stage: 'prewarm', message: 'invalid config' },
+      {
+        t: 'config.status',
+        gen: 2,
+        configFollow: {
+          state: 'invalid',
+          at: 1733600001000,
+          revision: '0123456789abcdef',
+          error: 'the config file is not valid JSON',
+          message: 'invalid config file; running config unchanged',
+        },
+      },
       { t: 'keeper.reload_ready', id: 'rl_1', ok: true },
       { t: 'keeper.reload_ready', id: 'rl_2', ok: false, error: 'daemon draining' },
     ];
@@ -285,6 +298,26 @@ describe('two-slot protocol schemas', () => {
     };
     expect(errors(AdminStatus, baseAdminStatus)).toEqual([]);
     expect(errors(AdminStatus, { ...baseAdminStatus, slots: probationStatus })).toEqual([]);
+    const okFollow = {
+      state: 'ok' as const,
+      at: 1733600000000,
+      revision: 'abcdef0123456789',
+      applied: 'restart' as const,
+      restartSections: ['agents', 'policy'],
+      message: 'takes effect at the next start: agents, policy',
+      channels: { started: [{ type: 'bridge', account: 'b1' }], stopped: [] },
+    };
+    expect(errors(ConfigFollowStatus, okFollow)).toEqual([]);
+    expect(errors(HostSlotsStatus, { ...steadyStatus, configFollow: okFollow })).toEqual([]);
+    expect(errors(AdminStatus, { ...baseAdminStatus, configFollow: okFollow })).toEqual([]);
+    expect(
+      errors(AdminConfigPutResult, {
+        revision: 'abcdef0123456789',
+        issues: [],
+        applied: 'restart',
+        restartSections: ['policy'],
+      }),
+    ).toEqual([]);
     expect(check(AdminStatus, { ...baseAdminStatus, slots: { state: 'invalid' } })).toBe(false);
 
     expect(EXEC_CLOSE.handover).toBe(1012);

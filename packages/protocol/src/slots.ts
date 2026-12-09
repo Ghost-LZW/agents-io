@@ -137,6 +137,39 @@ export const ProbationState = Type.Object({
 export type ProbationState = Static<typeof ProbationState>;
 
 /**
+ * Latest outcome of following the config file on disk (`console.liveChannels`) or applying it
+ * via the console. Reported on `AdminStatus.configFollow`, `HostSlotsStatus.configFollow`, and
+ * daemon->keeper IPC (`config.status` / `serving` / `healthy`). Never carries secret values.
+ */
+export const ConfigFollowStatus = Type.Object({
+  /** `'ok'` when the on-disk file parsed and validated; `'invalid'` when it failed (running config unchanged). */
+  state: Type.Union([Type.Literal('ok'), Type.Literal('invalid')]),
+  /** Unix ms of the last reload attempt. */
+  at: Type.Number(),
+  /** Revision hash of the file that was checked, when readable. */
+  revision: Type.Optional(Type.String()),
+  /** Validation or parse error when `state === 'invalid'`. */
+  error: Type.Optional(Type.String()),
+  /** Whether the running daemon matches the file (`'live'`) or other/failed changes wait for the next start (`'restart'`). */
+  applied: Type.Optional(Type.Union([Type.Literal('live'), Type.Literal('restart')])),
+  /** Top-level config sections outside `channels` that differ from the running daemon (take effect at the next start). */
+  restartSections: Type.Optional(Type.Array(Type.String())),
+  /** Human-readable status detail (e.g. `"takes effect at the next start: agents, policy"`). */
+  message: Type.Optional(Type.String()),
+  /** Outcome of applying `channels` on the last valid reload. */
+  channels: Type.Optional(
+    Type.Object({
+      started: Type.Array(Type.Object({ type: Type.String(), account: Type.String() })),
+      stopped: Type.Array(Type.Object({ type: Type.String(), account: Type.String() })),
+      failed: Type.Optional(
+        Type.Array(Type.Object({ type: Type.String(), account: Type.String(), error: Type.String() })),
+      ),
+    }),
+  ),
+});
+export type ConfigFollowStatus = Static<typeof ConfigFollowStatus>;
+
+/**
  * Stable status snapshot returned identically by `aio host status --json`, host RPC
  * `host.slots.status`, `AdminStatus.slots` (`GET /api/status`), and `slots.changed`.
  */
@@ -157,6 +190,7 @@ export const HostSlotsStatus = Type.Object({
   }),
   probation: Type.Optional(ProbationState),
   health: Type.Optional(HostHealthSnapshot),
+  configFollow: Type.Optional(ConfigFollowStatus),
   failed: Type.Array(FailedVersion),
   lastHandover: Type.Optional(HandoverMetrics),
   startup: Type.Optional(StartupProgress),
@@ -384,6 +418,7 @@ export const DaemonServingMsg = Type.Object({
   listeners: Type.Array(Type.String()),
   handoverReadyMs: NonNegNum,
   adoptSupported: Type.Optional(Type.Boolean()),
+  configFollow: Type.Optional(ConfigFollowStatus),
 });
 export type DaemonServingMsg = Static<typeof DaemonServingMsg>;
 
@@ -401,8 +436,16 @@ export const DaemonHealthyMsg = Type.Object({
   channelsTotal: NonNegInt,
   tenantsFailed: NonNegInt,
   connectedChannelKeys: Type.Optional(Type.Array(Type.String())),
+  configFollow: Type.Optional(ConfigFollowStatus),
 });
 export type DaemonHealthyMsg = Static<typeof DaemonHealthyMsg>;
+
+export const DaemonConfigStatusMsg = Type.Object({
+  t: Type.Literal('config.status'),
+  gen: PosInt,
+  configFollow: ConfigFollowStatus,
+});
+export type DaemonConfigStatusMsg = Static<typeof DaemonConfigStatusMsg>;
 
 export const DaemonReleasedMsg = Type.Object({
   t: Type.Literal('released'),
@@ -437,6 +480,7 @@ export const DaemonToKeeperMsg = Type.Union([
   DaemonBackupDoneMsg,
   DaemonServingMsg,
   DaemonHealthyMsg,
+  DaemonConfigStatusMsg,
   DaemonReleasedMsg,
   DaemonFatalMsg,
   DaemonReloadReadyMsg,

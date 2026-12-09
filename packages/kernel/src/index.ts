@@ -6,6 +6,7 @@
  */
 export * from './config.js';
 export * from './config-modules.js';
+export * from './config-watcher.js';
 export * from './harness-registry.js';
 export * from './channel-registry.js';
 export * from './modules.js';

@@ -374,6 +374,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       listeners,
       handoverReadyMs,
       adoptSupported: true,
+      ...(probe.configFollow ? { configFollow: probe.configFollow } : {}),
     };
   };
 
@@ -525,6 +526,7 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
             channelsTotal: gwProbe.channelsTotal + tenantChannels.length,
             tenantsFailed,
             ...(connectedChannelKeys !== undefined ? { connectedChannelKeys } : {}),
+            ...(gwProbe.configFollow ? { configFollow: gwProbe.configFollow } : {}),
           });
         } catch (err) {
           await sendIpc({
@@ -892,6 +894,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
       throw e;
     }
     gw = startedGw;
+    gw.onConfigFollowChange((configFollow) => {
+      if (!draining) {
+        void sendIpc({ t: 'config.status', gen, configFollow });
+      }
+    });
     if (latestSlotsStatus) {
       gw.updateSlotsStatus(latestSlotsStatus);
     }

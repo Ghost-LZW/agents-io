@@ -49,11 +49,10 @@ import {
  * `GET`, kept for the marker and refused as literals by `PUT`) both they and the
  * daemon's say: a module channel file gone or changed since the start does not
  * unmark what its descriptor marked then. Writes are
- * atomic (temp file + fsync + rename) and 0600. The
- * daemon does not reload its config: a changed file (a module's config
- * section too) takes effect at the next start (`applied: "restart"`), except `channels`
- * with `console.liveChannels` (the gateway applies them and calls
- * `channelsApplied`).
+ * atomic (temp file + fsync + rename) and 0600. Changes outside `channels`
+ * (a module's config section too) take effect at the next start (`applied: "restart"`),
+ * while `channels` with `console.liveChannels` apply live (on `PUT /api/config` and
+ * when the config file or its env file changes on disk; the gateway calls `channelsApplied`).
  */
 
 const envRef = (v: unknown): string | undefined => (typeof v === 'string' && v.startsWith('env:') ? v.slice(4) : undefined);
@@ -319,6 +318,20 @@ export class ConfigStore implements ConsoleConfigStore {
   /** `live` when the running daemon matches `doc`, else `restart`. */
   appliedOf(doc: Json): 'live' | 'restart' {
     return canonical(doc) === canonical(this.running) ? 'live' : 'restart';
+  }
+
+  /** Top-level config sections outside `channels` that differ from the running daemon (sorted). */
+  pendingRestartSections(doc: Json): string[] {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return [];
+    const next = doc as Record<string, unknown>;
+    const keys = new Set([...Object.keys(this.running), ...Object.keys(next)]);
+    keys.delete('channels');
+    const changed: string[] = [];
+    for (const k of keys) {
+      if (canonical(next[k]) !== canonical(this.running[k])) changed.push(k);
+    }
+    changed.sort();
+    return changed;
   }
 
   /** The daemon now runs the `channels` of `doc`. */

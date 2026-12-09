@@ -62,7 +62,8 @@ describe('console.liveChannels', () => {
 
   it('a rotated secret in the env file counts as a change: the channel restarts with the same config document #CF-2', async () => {
     const pids = join(tmp(), 'pids');
-    const { w, doc, put } = await live({ consoleEnv: { T_PIDS: pids } });
+    // This test specifically verifies PUT applying a rotated env file; keep watcher debounce high so it does not race ahead of PUT.
+    const { w, doc, put } = await live({ consoleEnv: { T_PIDS: pids }, configWatchDebounceMs: 60_000 });
     const envFile = (w.config as { source?: { envFile?: string } }).source!.envFile!;
     writeFileSync(envFile, 'T_SECRET=one\n', { mode: 0o600 });
     const r1 = await put({ ...(await doc()).config, channels: [bridge('b1', { env: { PIDS_FILE: 'env:T_PIDS', SECRET: 'env:T_SECRET' } })] });

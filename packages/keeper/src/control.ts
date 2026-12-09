@@ -61,6 +61,16 @@ export type KeeperControlRequest =
       waitProbation?: boolean;
     }
   | {
+      cmd: 'reload';
+      id?: string;
+      probationMs?: number;
+      skipPreflight?: boolean;
+      preflightTimeoutMs?: number;
+      maxSnapshotBytes?: number;
+      wait?: boolean;
+      waitProbation?: boolean;
+    }
+  | {
       cmd: 'rollback';
       id?: string;
       wait?: boolean;
@@ -180,6 +190,7 @@ function isValidRequest(raw: unknown): raw is KeeperControlRequest {
   const obj = raw as Record<string, unknown>;
   switch (obj.cmd) {
     case 'status':
+    case 'reload':
     case 'rollback':
     case 'keeper-reload':
       return true;
@@ -621,6 +632,13 @@ export class KeeperControlClient {
     opts?: KeeperClientRequestOptions,
   ): Promise<KeeperControlResponse> {
     return this.request({ cmd: 'update', ...params }, opts);
+  }
+
+  reload(
+    params: Omit<Extract<KeeperControlRequest, { cmd: 'reload' }>, 'cmd'> = {},
+    opts?: KeeperClientRequestOptions,
+  ): Promise<KeeperControlResponse> {
+    return this.request({ cmd: 'reload', ...params }, opts);
   }
 
   rollback(

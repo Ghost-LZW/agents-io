@@ -518,7 +518,9 @@ export class ConsoleServer {
         if (r.status === 409) throw new HttpError(409, r.code, r.message);
         if (r.status !== 200) return { status: r.status, body: r.body };
         const live = await h.applyChannels?.();
-        const res = live ? { ...r.body, applied: live.applied, channels: live.channels } : r.body;
+        const res = live
+          ? { ...r.body, applied: live.applied, channels: live.channels, ...(live.restartSections?.length ? { restartSections: live.restartSections } : {}) }
+          : r.body;
         this.o.log('info', `console: config written (revision ${res.revision}, ${res.applied === 'restart' ? 'restart required' : live ? 'applied live' : 'unchanged'})`);
         return { status: 200, body: res };
       }

@@ -15,7 +15,9 @@ import { createConnection, type Socket } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   KEEPER_PROTOCOL_VERSION,
+  type ConfigFollowStatus,
   type DaemonBackupDoneMsg,
+  type DaemonConfigStatusMsg,
   type DaemonFatalMsg,
   type DaemonHealthyMsg,
   type DaemonPrewarmedMsg,
@@ -507,6 +509,7 @@ class ManagedChild {
   released: DaemonReleasedMsg | null = null;
   fatal: DaemonFatalMsg | null = null;
   onHealthy: ((msg: DaemonHealthyMsg, at: number) => void) | null = null;
+  onConfigStatus: ((msg: DaemonConfigStatusMsg) => void) | null = null;
 
   private readonly transport: ChildTransport;
   private readonly waiters = new Set<(msg: DaemonToKeeperMsg) => void>();
@@ -533,6 +536,7 @@ class ManagedChild {
       else if (raw.t === 'released') this.released = raw;
       else if (raw.t === 'fatal') this.fatal = raw;
       else if (raw.t === 'healthy') this.onHealthy?.(raw, Date.now());
+      else if (raw.t === 'config.status') this.onConfigStatus?.(raw);
       for (const listener of [...this.waiters]) {
         listener(raw);
       }
@@ -682,6 +686,7 @@ interface ActiveProbation {
   backupPath?: string;
   fromRescue: boolean;
   rescueReason?: string;
+  isReload?: boolean;
   startedAt: number;
   endsAt: number;
   healthyProbes: number;
@@ -734,6 +739,7 @@ export class KeeperSupervisor {
   private steadyUnhealthySince: number | null = null;
   private steadyUnresponsiveSince: number | null = null;
   private lastHealth: HostHealthSnapshot | null = null;
+  private lastConfigFollow: ConfigFollowStatus | undefined;
   private readonly pendingHealthProbes = new Set<string>();
   private consecutiveQuickCrashes = 0;
   private lastKnownConnectedChannels = new Set<string>();
@@ -1009,6 +1015,7 @@ export class KeeperSupervisor {
 
     if (probationView) status.probation = probationView;
     if (healthView) status.health = healthView;
+    if (this.lastConfigFollow) status.configFollow = this.lastConfigFollow;
     if (this.startup) status.startup = { ...this.startup };
     if (this.keeperState.lastHandover) status.lastHandover = this.keeperState.lastHandover;
     if (this.degradedReason) status.degradedReason = this.degradedReason;
@@ -1250,6 +1257,7 @@ export class KeeperSupervisor {
     this.steadyUnhealthySince = null;
     this.steadyUnresponsiveSince = null;
     this.lastHealth = null;
+    this.lastConfigFollow = undefined;
     this.activeSlot = null;
     this.activeMeta = null;
     this.activeChild = null;
@@ -1303,6 +1311,13 @@ export class KeeperSupervisor {
 
   private attachHealthObserver(child: ManagedChild): ManagedChild {
     child.onHealthy = (msg, at) => this.handleIncomingHealthy(child, msg, at);
+    child.onConfigStatus = (msg) => {
+      if (this.stopping || this.activeChild !== child) return;
+      if (!this.lastConfigFollow || msg.configFollow.at >= this.lastConfigFollow.at) {
+        this.lastConfigFollow = msg.configFollow;
+        this.syncStatusToDaemon();
+      }
+    };
     return child;
   }
 
@@ -1418,6 +1433,9 @@ export class KeeperSupervisor {
       ...(msg.maxEventLoopDelayMs !== undefined ? { maxEventLoopDelayMs: msg.maxEventLoopDelayMs } : {}),
       ...(msg.replay !== undefined ? { replay: msg.replay } : {}),
     };
+    if (msg.configFollow !== undefined && (!this.lastConfigFollow || msg.configFollow.at >= this.lastConfigFollow.at)) {
+      this.lastConfigFollow = msg.configFollow;
+    }
   }
 
   private handleIncomingHealthy(child: ManagedChild, msg: DaemonHealthyMsg, at: number): void {
@@ -1576,6 +1594,7 @@ export class KeeperSupervisor {
       }
       this.persistKeeperState();
       this.recordConnectedChannelsFromServing(serving);
+      this.lastConfigFollow = serving.configFollow;
       this.recordConnectedChannelsFromHealth(health);
       this.recordLastHealth(health, true, Date.now());
 
@@ -1633,6 +1652,7 @@ export class KeeperSupervisor {
     this.persistKeeperState();
 
     this.recordConnectedChannelsFromServing(serving);
+    this.lastConfigFollow = serving.configFollow;
     if (health) {
       this.recordConnectedChannelsFromHealth(health);
       this.recordLastHealth(health, true, Date.now());
@@ -1867,6 +1887,7 @@ export class KeeperSupervisor {
         };
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
+        this.lastConfigFollow = serving.configFollow;
         this.recordConnectedChannelsFromHealth(health);
         this.recordLastHealth(health, true, Date.now());
 
@@ -1922,6 +1943,7 @@ export class KeeperSupervisor {
     backupPath?: string;
     fromRescue: boolean;
     rescueReason?: string;
+    isReload?: boolean;
     probationMs: number;
     prevConnectedChannels: Set<string>;
     hadConnectedChannels: boolean;
@@ -1966,6 +1988,7 @@ export class KeeperSupervisor {
       backupPath: params.backupPath,
       fromRescue: params.fromRescue,
       rescueReason: params.rescueReason,
+      ...(params.isReload ? { isReload: true } : {}),
       startedAt: now,
       endsAt: now + Math.max(0, params.probationMs),
       healthyProbes: 1,
@@ -2261,6 +2284,7 @@ export class KeeperSupervisor {
       backupPath: prob.backupPath,
       stage: 'probation',
       reason,
+      ...(prob.isReload ? { skipQuarantine: true } : {}),
     });
     prob.resolveDone(outcome);
   }
@@ -2274,6 +2298,7 @@ export class KeeperSupervisor {
     backupPath?: string;
     stage: string;
     reason: string;
+    skipQuarantine?: boolean;
   }): Promise<'stepped_back' | 'degraded'> {
     this.stopSteadyHealthLoop();
     this.clearBootingState();
@@ -2299,13 +2324,15 @@ export class KeeperSupervisor {
       this.activeChild = null;
     }
 
-    // Quarantine failed version in `keeper.json`.
-    recordFailedVersion(this.keeperState, {
-      version: params.failingVersion,
-      at: Date.now(),
-      stage: params.stage,
-      reason: params.reason,
-    });
+    // Quarantine failed version in `keeper.json` (skipped on config reload of the active version).
+    if (!params.skipQuarantine) {
+      recordFailedVersion(this.keeperState, {
+        version: params.failingVersion,
+        at: Date.now(),
+        stage: params.stage,
+        reason: params.reason,
+      });
+    }
     delete this.keeperState.pending;
     delete this.keeperState.activePid;
 
@@ -2404,7 +2431,7 @@ export class KeeperSupervisor {
     if (this.mutatingOp !== null) {
       return {
         ok: false,
-        code: req.cmd === 'update' ? 'handover_in_progress' : 'busy',
+        code: req.cmd === 'update' || req.cmd === 'reload' ? 'handover_in_progress' : 'busy',
         error: `operation "${this.mutatingOp}" is already in progress`,
         exitCode: 75,
         hint: `wait for it or inspect with: ${this.hintCmd} status --json`,
@@ -2427,6 +2454,8 @@ export class KeeperSupervisor {
       switch (req.cmd) {
         case 'update':
           return await this.handleUpdate(req, ctx, releaseOp);
+        case 'reload':
+          return await this.handleReload(req, ctx, releaseOp);
         case 'rollback':
           return await this.handleRollback(req, ctx, releaseOp);
         case 'keeper-reload':
@@ -2439,8 +2468,74 @@ export class KeeperSupervisor {
     }
   }
 
+  private async handleReload(
+    req: Extract<KeeperControlRequest, { cmd: 'reload' }>,
+    ctx: KeeperCommandContext,
+    releaseOp: () => void,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    return this.executeHandover(
+      {
+        mode: 'reload',
+        probationMs: req.probationMs,
+        skipPreflight: req.skipPreflight,
+        preflightTimeoutMs: req.preflightTimeoutMs,
+        maxSnapshotBytes: req.maxSnapshotBytes,
+        waitProbation: req.waitProbation,
+      },
+      ctx,
+      releaseOp,
+    );
+  }
+
   private async handleUpdate(
     req: Extract<KeeperControlRequest, { cmd: 'update' }>,
+    ctx: KeeperCommandContext,
+    releaseOp: () => void,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    return this.executeHandover(
+      {
+        mode: 'update',
+        source: req.source,
+        sha256: req.sha256,
+        link: req.link,
+        retry: req.retry,
+        force: req.force,
+        allowIrreversibleMigration: req.allowIrreversibleMigration,
+        probationMs: req.probationMs,
+        skipPreflight: req.skipPreflight,
+        preflightTimeoutMs: req.preflightTimeoutMs,
+        maxSnapshotBytes: req.maxSnapshotBytes,
+        waitProbation: req.waitProbation,
+      },
+      ctx,
+      releaseOp,
+    );
+  }
+
+  private async executeHandover(
+    req:
+      | {
+          mode: 'update';
+          source: string;
+          sha256?: string;
+          link?: boolean;
+          retry?: boolean;
+          force?: boolean;
+          allowIrreversibleMigration?: boolean;
+          probationMs?: number;
+          skipPreflight?: boolean;
+          preflightTimeoutMs?: number;
+          maxSnapshotBytes?: number;
+          waitProbation?: boolean;
+        }
+      | {
+          mode: 'reload';
+          probationMs?: number;
+          skipPreflight?: boolean;
+          preflightTimeoutMs?: number;
+          maxSnapshotBytes?: number;
+          waitProbation?: boolean;
+        },
     ctx: KeeperCommandContext,
     releaseOp: () => void,
   ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
@@ -2455,11 +2550,29 @@ export class KeeperSupervisor {
       };
     }
 
+    const isReload = req.mode === 'reload';
     const previousState = this.state;
     const prevSlot = this.activeSlot;
     const prevMeta = this.activeMeta;
     const initialPrevChild = this.activeChild;
-    const targetSlot: SlotId = prevSlot ? otherSlot(prevSlot) : (readCurrentSlot(this.slotsDir) === 'a' ? 'b' : 'a');
+    const reloadSlot = prevSlot ?? readCurrentSlot(this.slotsDir);
+    const reloadMeta = prevMeta ?? (reloadSlot ? readSlotMeta(this.slotsDir, reloadSlot) : null);
+    if (isReload && (!reloadSlot || !reloadMeta)) {
+      return {
+        ok: false,
+        code: 'no_active_slot',
+        error: 'no active slot is staged to reload',
+        exitCode: 65,
+        status: this.getStatus(),
+      };
+    }
+    const targetSlot: SlotId = isReload
+      ? reloadSlot!
+      : prevSlot
+        ? otherSlot(prevSlot)
+        : readCurrentSlot(this.slotsDir) === 'a'
+          ? 'b'
+          : 'a';
 
     let pendingProbation: ActiveProbation | null = null;
     let lockResult: Omit<KeeperControlResponse, 't' | 'id'>;
@@ -2467,71 +2580,81 @@ export class KeeperSupervisor {
       lockResult = await withSlotsLock(
         this.slotsDir,
         async () => {
-        // 1. Stage target source into spare slot (never touching active slot).
-        ctx.emit({ event: 'staging', state: this.state, message: `staging ${req.source} into slot ${targetSlot}` });
+        const hintCmd = this.hintCmd;
         let targetMeta: SlotMetadata;
-        try {
-          targetMeta = await stageSlot(this.slotsDir, targetSlot, req.source, {
-            sha256: req.sha256,
-            link: req.link,
-            runCommand: this.opts.runCommand,
-            fetch: this.opts.fetch,
-            profile: this.profile,
-          });
-        } catch (err) {
-          const stageErr = err instanceof StageError ? err : null;
-          return {
-            ok: false,
-            code: stageErr?.code ?? 'stage_failed',
-            error: (err as Error).message,
-            exitCode: stageErr?.exitCode ?? 2,
-            status: this.getStatus(),
-          };
+        let sourceLabel: string;
+
+        if (isReload) {
+          targetMeta = reloadMeta!;
+          sourceLabel = targetSlot;
+        } else {
+          sourceLabel = req.source;
+          // 1. Stage target source into spare slot (never touching active slot).
+          ctx.emit({ event: 'staging', state: this.state, message: `staging ${req.source} into slot ${targetSlot}` });
+          try {
+            targetMeta = await stageSlot(this.slotsDir, targetSlot, req.source, {
+              sha256: req.sha256,
+              link: req.link,
+              runCommand: this.opts.runCommand,
+              fetch: this.opts.fetch,
+              profile: this.profile,
+            });
+          } catch (err) {
+            const stageErr = err instanceof StageError ? err : null;
+            return {
+              ok: false,
+              code: stageErr?.code ?? 'stage_failed',
+              error: (err as Error).message,
+              exitCode: stageErr?.exitCode ?? 2,
+              status: this.getStatus(),
+            };
+          }
+
+          // 2. Check quarantine, same-version, and downgrade guards.
+          if (!req.retry) {
+            const quarantined = findFailedVersion(this.keeperState, targetMeta.version);
+            if (quarantined) {
+              return {
+                ok: false,
+                code: 'version_failed',
+                error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()})`,
+                exitCode: 65,
+                hint: `fix the issue or pass --retry: ${hintCmd} update ${req.source} --retry`,
+                status: this.getStatus(),
+              };
+            }
+          }
+          if (!req.retry && !req.force) {
+            if (previousState === 'steady' && prevMeta && targetMeta.version === prevMeta.version) {
+              return {
+                ok: false,
+                code: 'same_version',
+                error: `version ${targetMeta.version} is already active in slot ${prevSlot}`,
+                exitCode: 65,
+                hint: `run \`${hintCmd} reload\` to apply config changes, or pass --retry or --force to re-deploy the same version`,
+                status: this.getStatus(),
+              };
+            }
+          }
+          if (
+            !req.force &&
+            this.profile.refuseDowngrade &&
+            previousState === 'steady' &&
+            prevMeta &&
+            compareSemver(targetMeta.version, prevMeta.version) < 0
+          ) {
+            return {
+              ok: false,
+              code: 'downgrade_refused',
+              error: `target ${targetMeta.version} is older than active slot ${prevSlot} (${prevMeta.version})`,
+              exitCode: 65,
+              hint: `pass --force to allow downgrading: ${hintCmd} update ${req.source} --force`,
+              status: this.getStatus(),
+            };
+          }
         }
 
-        // 2. Check quarantine, same-version, and downgrade guards.
-        const hintCmd = this.hintCmd;
-        if (!req.retry) {
-          const quarantined = findFailedVersion(this.keeperState, targetMeta.version);
-          if (quarantined) {
-            return {
-              ok: false,
-              code: 'version_failed',
-              error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()})`,
-              exitCode: 65,
-              hint: `fix the issue or pass --retry: ${hintCmd} update ${req.source} --retry`,
-              status: this.getStatus(),
-            };
-          }
-        }
-        if (!req.retry && !req.force) {
-          if (previousState === 'steady' && prevMeta && targetMeta.version === prevMeta.version) {
-            return {
-              ok: false,
-              code: 'same_version',
-              error: `version ${targetMeta.version} is already active in slot ${prevSlot}`,
-              exitCode: 65,
-              hint: `pass --retry or --force to re-deploy the same version`,
-              status: this.getStatus(),
-            };
-          }
-        }
-        if (
-          !req.force &&
-          this.profile.refuseDowngrade &&
-          previousState === 'steady' &&
-          prevMeta &&
-          compareSemver(targetMeta.version, prevMeta.version) < 0
-        ) {
-          return {
-            ok: false,
-            code: 'downgrade_refused',
-            error: `target ${targetMeta.version} is older than active slot ${prevSlot} (${prevMeta.version})`,
-            exitCode: 65,
-            hint: `pass --force to allow downgrading: ${hintCmd} update ${req.source} --force`,
-            status: this.getStatus(),
-          };
-        }
+        const allowIrreversibleMigration = !isReload && req.allowIrreversibleMigration === true;
 
         const againstSchema =
           prevMeta?.schemaVersion ??
@@ -2554,13 +2677,15 @@ export class KeeperSupervisor {
         // Check non-schema check failures FIRST so `--allow-irreversible-migration` never
         // bypasses a broken config or failing module check.
         if (!checkRes.ok && checkRes.code !== 'incompatible_rollback_schema') {
-          recordFailedVersion(this.keeperState, {
-            version: targetMeta.version,
-            at: Date.now(),
-            stage: 'check',
-            reason: checkRes.reason ?? 'pre-flight check failed',
-          });
-          this.persistKeeperState();
+          if (!isReload) {
+            recordFailedVersion(this.keeperState, {
+              version: targetMeta.version,
+              at: Date.now(),
+              stage: 'check',
+              reason: checkRes.reason ?? 'pre-flight check failed',
+            });
+            this.persistKeeperState();
+          }
           this.setState(previousState);
           return {
             ok: false,
@@ -2574,7 +2699,7 @@ export class KeeperSupervisor {
         const schemaIncompatible =
           checkRes.code === 'incompatible_rollback_schema' || targetMeta.minReaderVersion > againstSchema;
 
-        if (schemaIncompatible && !req.allowIrreversibleMigration) {
+        if (schemaIncompatible && !allowIrreversibleMigration) {
           this.setState(previousState);
           return {
             ok: false,
@@ -2632,7 +2757,7 @@ export class KeeperSupervisor {
               againstSchema,
               ...(req.maxSnapshotBytes !== undefined ? { maxSnapshotBytes: req.maxSnapshotBytes } : {}),
               ...(req.preflightTimeoutMs !== undefined ? { timeoutMs: req.preflightTimeoutMs } : {}),
-              sourceLabel: req.source,
+              sourceLabel,
               runCommand: this.opts.runCommand,
               env: this.opts.env,
               profile: this.profile,
@@ -2649,7 +2774,7 @@ export class KeeperSupervisor {
               if (pf?.logPath) detailLines.push(`preflight log: ${pf.logPath}`);
               const rerun =
                 pf?.rerunCommand ??
-                `${hintCmd} preflight ${req.source}${this.opts.configPath ? ` --config ${this.opts.configPath}` : ''}`;
+                `${hintCmd} preflight ${sourceLabel}${this.opts.configPath ? ` --config ${this.opts.configPath}` : ''}`;
               const hintParts: string[] = [`run preflight alone: ${rerun}`];
               if (
                 pfRes.code === 'preflight_state_too_large' ||
@@ -2669,7 +2794,7 @@ export class KeeperSupervisor {
                 ...(pf ? { data: { preflight: pf } } : {}),
               };
             }
-            if (pfRes.preflight?.schema && !pfRes.preflight.schema.rollbackCompatible && !req.allowIrreversibleMigration) {
+            if (pfRes.preflight?.schema && !pfRes.preflight.schema.rollbackCompatible && !allowIrreversibleMigration) {
               this.setState(previousState);
               return {
                 ok: false,
@@ -2727,13 +2852,15 @@ export class KeeperSupervisor {
           spareChild.killGroup('SIGKILL');
           await spareChild.exitPromise;
           this.prewarmChild = null;
-          recordFailedVersion(this.keeperState, {
-            version: targetMeta.version,
-            at: Date.now(),
-            stage: 'prewarm',
-            reason: (err as Error).message,
-          });
-          this.persistKeeperState();
+          if (!isReload) {
+            recordFailedVersion(this.keeperState, {
+              version: targetMeta.version,
+              at: Date.now(),
+              stage: 'prewarm',
+              reason: (err as Error).message,
+            });
+            this.persistKeeperState();
+          }
           this.setState(previousState);
           return {
             ok: false,
@@ -2748,8 +2875,8 @@ export class KeeperSupervisor {
 
         // Re-check schema gate against prewarmed binary constants.
         const irreversible =
-          req.allowIrreversibleMigration === true || prewarmed.minReaderVersion > againstSchema;
-        if (prewarmed.minReaderVersion > againstSchema && !req.allowIrreversibleMigration) {
+          allowIrreversibleMigration || prewarmed.minReaderVersion > againstSchema;
+        if (prewarmed.minReaderVersion > againstSchema && !allowIrreversibleMigration) {
           this.expectedExitGens.add(spareChild.gen);
           spareChild.killGroup('SIGKILL');
           await spareChild.exitPromise;
@@ -2768,8 +2895,9 @@ export class KeeperSupervisor {
         // 5. Pre-cutover online backup if schema bumps or `--allow-irreversible-migration`.
         let backupPath: string | undefined;
         const needsBackup =
-          (prevMeta !== null && targetMeta.schemaVersion > prevMeta.schemaVersion) ||
-          req.allowIrreversibleMigration === true;
+          !isReload &&
+          ((prevMeta !== null && targetMeta.schemaVersion > prevMeta.schemaVersion) ||
+            allowIrreversibleMigration);
         const backupTargetChild = this.activeChild ?? initialPrevChild;
 
         if (needsBackup && backupTargetChild && !backupTargetChild.exited) {
@@ -2912,6 +3040,7 @@ export class KeeperSupervisor {
             backupPath,
             stage: 'activate',
             reason,
+            ...(isReload ? { skipQuarantine: true } : {}),
           });
           return {
             ok: false,
@@ -2954,8 +3083,24 @@ export class KeeperSupervisor {
         };
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
+        this.lastConfigFollow = serving.configFollow;
         this.recordConnectedChannelsFromHealth(initialHealth);
         this.recordLastHealth(initialHealth, true, now);
+
+        // On config reload, channels intentionally removed from the new config are not expected to reconnect.
+        const expectedPrevChannels = isReload
+          ? new Set(
+              [...prevConnectedChannels].filter((key) =>
+                serving.channels.some((c) => channelKey(c) === key),
+              ),
+            )
+          : prevConnectedChannels;
+
+        const expectedHadConnected = isReload
+          ? prevConnectedChannels.size > 0
+            ? expectedPrevChannels.size > 0
+            : hadConnectedChannels && serving.channels.length > 0
+          : hadConnectedChannels;
 
         const prob = this.startProbation({
           slot: targetSlot,
@@ -2965,9 +3110,10 @@ export class KeeperSupervisor {
           irreversible,
           backupPath,
           fromRescue: false,
+          ...(isReload ? { isReload: true } : {}),
           probationMs: req.probationMs ?? this.config.probationMs,
-          prevConnectedChannels,
-          hadConnectedChannels,
+          prevConnectedChannels: expectedPrevChannels,
+          hadConnectedChannels: expectedHadConnected,
           initialConnectedChannelKeys: initialHealth.connectedChannelKeys,
         });
 
@@ -3075,6 +3221,7 @@ export class KeeperSupervisor {
         backupPath: prob.backupPath,
         stage: 'rollback',
         reason: 'operator requested rollback',
+        ...(prob.isReload ? { skipQuarantine: true } : {}),
       });
       prob.resolveDone(outcome);
       return outcome === 'stepped_back'
@@ -3169,6 +3316,7 @@ export class KeeperSupervisor {
         };
         this.persistKeeperState();
         this.recordConnectedChannelsFromServing(serving);
+        this.lastConfigFollow = serving.configFollow;
         this.recordConnectedChannelsFromHealth(health);
         this.recordLastHealth(health, true, now);
 

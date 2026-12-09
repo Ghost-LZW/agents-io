@@ -55,10 +55,13 @@ usage
   aio host preflight      [<source|a|b>] [--config <path>] [--env-file <path>] [--data-dir <dir>]
                           [--slots-dir <dir>] [--against-schema <n>] [--max-snapshot-bytes <size>]
                           [--timeout <dur>] [--sha256 <hex>] [--keep-snapshot] [--json]
-  aio host update <src>   [--wait] [--wait-probation] [--timeout <dur>] [--retry]
+  aio host update <src>   [--wait] [--wait-probation] [--timeout <dur>] [--retry] [--force]
                           [--probation <dur>] [--allow-irreversible-migration]
                           [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
                           [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
+  aio host reload         [--wait] [--wait-probation] [--timeout <dur>] [--probation <dur>]
+                          [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
+                          [--slots-dir <dir>] [--config <path>] [--data-dir <dir>] [--json]
   aio host rollback       [--wait] [--wait-probation] [--timeout <dur>] [--slots-dir <dir>] [--json]
   aio host restore-backup <dir> --to-slot <a|b> [--yes] [--slots-dir <dir>] [--json]
   aio host version        [--json]
@@ -77,7 +80,7 @@ exit codes
 export const HOST_UPDATE_USAGE = `aio host update <source> — stage, preflight on a live-state snapshot, and hand over to the spare slot
 
 usage
-  aio host update <source> [--wait] [--wait-probation] [--timeout <dur>] [--retry]
+  aio host update <source> [--wait] [--wait-probation] [--timeout <dur>] [--retry] [--force]
                            [--probation <dur>] [--allow-irreversible-migration]
                            [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
                            [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
@@ -88,6 +91,16 @@ preflight (on by default; auto-skipped when host is degraded; bypass with --skip
 
 run preflight alone without handing over
   aio host preflight [<source|a|b>] [--config <path>] [--data-dir <dir>] [--json]`;
+
+export const HOST_RELOAD_USAGE = `aio host reload — apply a config change on the active version via preflight and handover
+
+usage
+  aio host reload [--wait] [--wait-probation] [--timeout <dur>] [--probation <dur>]
+                  [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
+                  [--slots-dir <dir>] [--config <path>] [--data-dir <dir>] [--json]
+
+Validates the on-disk config and env file with \`aio host check\` and live-state preflight first;
+refuses (changing nothing) if either fails, then hands over onto the active version.`;
 
 function strVal(values: Record<string, string | boolean | undefined>, key: string): string | undefined {
   const v = values[key];
@@ -258,6 +271,20 @@ function formatHumanStatus(s: HostSlotsStatus): string {
     lines.push(
       `health: ${s.health.ok ? 'ok' : 'unhealthy'} (lag=${s.health.eventLoopLagMs}ms${maxPart}${replayPart}${unrespPart})`,
     );
+  }
+  if (s.configFollow) {
+    const cf = s.configFollow;
+    if (cf.state === 'invalid') {
+      lines.push(`config: invalid (${cf.error ?? 'validation failed'}; running config unchanged)`);
+    } else if (cf.restartSections && cf.restartSections.length > 0) {
+      lines.push(`config: ok (takes effect at the next start: ${cf.restartSections.join(', ')})`);
+    } else if (cf.applied === 'restart' && cf.channels?.failed && cf.channels.failed.length > 0) {
+      lines.push(
+        `config: ok (applied=restart, failed channels: ${cf.channels.failed.map((f) => `${f.type}:${f.account}`).join(', ')})`,
+      );
+    } else {
+      lines.push(`config: ok (${cf.applied ?? 'live'})`);
+    }
   }
   if (s.lastHandover) {
     const gap = s.lastHandover.consumerGapMs !== undefined ? `, consumer gap ${s.lastHandover.consumerGapMs}ms` : '';
@@ -943,6 +970,7 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
         'wait-probation': { type: 'boolean' },
         timeout: { type: 'string' },
         retry: { type: 'boolean' },
+        force: { type: 'boolean' },
         probation: { type: 'string' },
         'allow-irreversible-migration': { type: 'boolean' },
         'skip-preflight': { type: 'boolean' },
@@ -974,6 +1002,7 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
   const wait = boolVal(values, 'wait');
   const waitProbation = boolVal(values, 'wait-probation');
   const retry = boolVal(values, 'retry');
+  const force = boolVal(values, 'force');
   const allowIrreversibleMigration = boolVal(values, 'allow-irreversible-migration');
   const skipPreflight = boolVal(values, 'skip-preflight');
   const preflightTimeoutMs = parseDurOpt(strVal(values, 'preflight-timeout'), '--preflight-timeout');
@@ -1000,6 +1029,7 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
         ...(sha256 ? { sha256 } : {}),
         ...(link ? { link: true } : {}),
         ...(retry ? { retry: true } : {}),
+        ...(force ? { force: true } : {}),
         ...(probationMs !== undefined ? { probationMs } : {}),
         ...(allowIrreversibleMigration ? { allowIrreversibleMigration: true } : {}),
         ...(skipPreflight ? { skipPreflight: true } : {}),
@@ -1040,6 +1070,132 @@ async function runUpdate(args: string[], env: NodeJS.ProcessEnv): Promise<number
       return emitErrorOutput(asJson, {
         code: resp.code ?? 'update_failed',
         message: resp.error ?? 'update failed',
+        exitCode: resp.exitCode || 1,
+        hint: resp.hint,
+        status: resp.status,
+        ...(preflightData ? { preflight: preflightData } : {}),
+      });
+    }
+
+    if (asJson) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            status: resp.status,
+            ...(preflightData ? { preflight: preflightData } : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } else if (resp.status) {
+      console.log(formatHumanStatus(resp.status));
+    } else {
+      console.log('ok');
+    }
+    return resp.exitCode;
+  } catch (err) {
+    if (err instanceof KeeperControlError) {
+      return emitErrorOutput(asJson, {
+        code: err.code,
+        message: err.message,
+        exitCode: err.exitCode,
+        hint: err.hint,
+      });
+    }
+    throw err;
+  }
+}
+
+async function runReload(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        wait: { type: 'boolean' },
+        'wait-probation': { type: 'boolean' },
+        timeout: { type: 'string' },
+        probation: { type: 'string' },
+        'skip-preflight': { type: 'boolean' },
+        'preflight-timeout': { type: 'string' },
+        'max-snapshot-bytes': { type: 'string' },
+        'slots-dir': { type: 'string' },
+        config: { type: 'string' },
+        'data-dir': { type: 'string' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    throw new ConfigError((e as Error).message);
+  }
+  const { values, positionals } = parsed;
+  if (boolVal(values, 'help')) {
+    console.log(HOST_RELOAD_USAGE);
+    return 0;
+  }
+  if (positionals.length > 0) {
+    throw new ConfigError(`aio host reload: unexpected positional argument ${JSON.stringify(positionals[0])}`);
+  }
+
+  const asJson = boolVal(values, 'json');
+  const wait = boolVal(values, 'wait');
+  const waitProbation = boolVal(values, 'wait-probation');
+  const skipPreflight = boolVal(values, 'skip-preflight');
+  const preflightTimeoutMs = parseDurOpt(strVal(values, 'preflight-timeout'), '--preflight-timeout');
+  const maxBytesRaw = strVal(values, 'max-snapshot-bytes');
+  const maxSnapshotBytes =
+    maxBytesRaw !== undefined ? parseByteSize(maxBytesRaw, '--max-snapshot-bytes') : undefined;
+  const probationMs = parseDurOpt(strVal(values, 'probation'), '--probation');
+  const explicitTimeoutMs = parseDurOpt(strVal(values, 'timeout'), '--timeout');
+  const baseTimeoutMs = waitProbation ? (probationMs ?? 600_000) + 120_000 : 120_000;
+  const timeoutMs = explicitTimeoutMs ?? Math.max(baseTimeoutMs, (preflightTimeoutMs ?? 120_000) + 60_000);
+
+  const slotsDir = resolveSlotsDirForCmd(values, env);
+  const client = new KeeperControlClient(keeperSocketPath(slotsDir));
+
+  try {
+    const resp = await client.reload(
+      {
+        ...(probationMs !== undefined ? { probationMs } : {}),
+        ...(skipPreflight ? { skipPreflight: true } : {}),
+        ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+        ...(maxSnapshotBytes !== undefined ? { maxSnapshotBytes } : {}),
+        ...(wait ? { wait: true } : {}),
+        ...(waitProbation ? { waitProbation: true } : {}),
+      },
+      {
+        timeoutMs,
+        onProgress: asJson
+          ? undefined
+          : (ev) => {
+              const msg = ev.message ? `: ${ev.message}` : '';
+              console.error(`[host] ${ev.event}${msg}`);
+              if (ev.event === 'preflight_ok' && ev.data?.preflight) {
+                const pf = ev.data.preflight as HostPreflightResult;
+                if (pf.restoreFailures.length > 0) {
+                  console.error(
+                    `[host] preflight met ${pf.restoreFailures.length} unrestorable item(s) (non-fatal per RS-10):`,
+                  );
+                  for (const f of pf.restoreFailures) {
+                    const scope = f.tenant ? `[tenant:${f.tenant}] ` : '';
+                    console.error(`  - ${scope}[${f.kind}] ${f.key} (${f.code}): ${f.reason}`);
+                  }
+                }
+              }
+            },
+      },
+    );
+
+    const preflightData = resp.data?.preflight as HostPreflightResult | undefined;
+
+    if (!resp.ok) {
+      return emitErrorOutput(asJson, {
+        code: resp.code ?? 'reload_failed',
+        message: resp.error ?? 'reload failed',
         exitCode: resp.exitCode || 1,
         hint: resp.hint,
         status: resp.status,
@@ -1375,6 +1531,8 @@ export async function runHostCommand(argv: string[], env: NodeJS.ProcessEnv = pr
       return runPreflight(subArgs, env);
     case 'update':
       return runUpdate(subArgs, env);
+    case 'reload':
+      return runReload(subArgs, env);
     case 'rollback':
       return runRollback(subArgs, env);
     case 'restore-backup':

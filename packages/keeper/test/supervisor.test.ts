@@ -2014,4 +2014,96 @@ describe('KeeperSupervisor state machine and control socket', () => {
     expect(keeperDeg.getStatus().state).toBe('steady');
     expect(keeperDeg.getStatus().activeSlot).toBe('b');
   });
+
+  it('reload hands over onto the active slot after check+preflight, preserves standby slot, refuses broken configs without quarantining, and same_version hint agrees with --force #TS-5 #TS-10', async () => {
+    const root = makeShortTempDir('ak-rl-');
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const pfMarker = join(root, 'pf-reload.log');
+    const relA = makeFakeDaemonRelease(join(root, 'rel-a'), {
+      version: '1.0.0',
+      dataDir,
+      preflightOk: true,
+      preflightMarkerFile: pfMarker,
+    });
+    const relB = makeFakeDaemonRelease(join(root, 'rel-b'), {
+      version: '1.1.0',
+      dataDir,
+      preflightOk: true,
+      preflightMarkerFile: pfMarker,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: relA,
+      keeperVersion: '1.0.0',
+      ...fastTimings(),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    // Upgrade to v1.1.0 in slot b so slot a holds standby v1.0.0.
+    const up = await client.update({ source: relB, waitProbation: true });
+    expect(up.ok).toBe(true);
+    const beforeReload = keeper.getStatus();
+    expect(beforeReload.activeSlot).toBe('b');
+    expect(beforeReload.slots.a?.version).toBe('1.0.0');
+    const pidBefore = beforeReload.slots.b!.pid!;
+
+    // 1) Reload with failing check refuses BEFORE handover without quarantining active version.
+    const slotBBehavior = join(slotsDir, 'b', 'behavior.json');
+    writeFileSync(
+      slotBBehavior,
+      JSON.stringify({ version: '1.1.0', dataDir, checkOk: false, checkReason: 'bad config syntax', preflightOk: true, preflightMarkerFile: pfMarker }, null, 2),
+    );
+    const badCheck = await client.reload({ wait: true });
+    expect(badCheck.ok).toBe(false);
+    expect(badCheck.code).toBe('check_failed');
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().slots.b?.pid).toBe(pidBefore);
+    expect(keeper.getStatus().failed).toEqual([]);
+
+    // 2) Reload with passing check but failing preflight refuses BEFORE handover without touching PID or failed[].
+    writeFileSync(
+      slotBBehavior,
+      JSON.stringify({ version: '1.1.0', dataDir, checkOk: true, preflightOk: false, preflightFatal: 'snapshot boot failed', preflightMarkerFile: pfMarker }, null, 2),
+    );
+    const badPf = await client.reload({ wait: true });
+    expect(badPf.ok).toBe(false);
+    expect(badPf.code).toBe('preflight_fatal');
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().slots.b?.pid).toBe(pidBefore);
+    expect(keeper.getStatus().failed).toEqual([]);
+
+    // 3) Valid reload runs check + preflight and hands over onto active slot b with a new PID,
+    //    preserving standby slot a (v1.0.0).
+    writeFileSync(
+      slotBBehavior,
+      JSON.stringify({ version: '1.1.0', dataDir, checkOk: true, preflightOk: true, preflightMarkerFile: pfMarker }, null, 2),
+    );
+    const okReload = await client.reload({ waitProbation: true });
+    expect(okReload.ok).toBe(true);
+    const afterReload = keeper.getStatus();
+    expect(afterReload.state).toBe('steady');
+    expect(afterReload.activeSlot).toBe('b');
+    expect(afterReload.slots.a?.version).toBe('1.0.0');
+    expect(afterReload.slots.b?.pid).not.toBe(pidBefore);
+    expect(afterReload.lastHandover).toMatchObject({ from: '1.1.0', to: '1.1.0', outcome: 'confirmed' });
+
+    // 4) Same-version update without --retry/--force refuses with hint mentioning reload, --retry, and --force;
+    //    passing force: true succeeds.
+    const sameRefused = await client.update({ source: relB, wait: true });
+    expect(sameRefused.ok).toBe(false);
+    expect(sameRefused.exitCode).toBe(65);
+    expect(sameRefused.code).toBe('same_version');
+    expect(sameRefused.hint).toContain('--force');
+    expect(sameRefused.hint).toContain('reload');
+
+    const forceOk = await client.update({ source: relB, force: true, waitProbation: true });
+    expect(forceOk.ok).toBe(true);
+    expect(keeper.getStatus().state).toBe('steady');
+  });
 });
