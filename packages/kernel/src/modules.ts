@@ -36,6 +36,7 @@ import type {
   AdminModule,
   AdminSession,
   AdminStatus,
+  AgentsListAnswer,
   ReplayProgress,
   BodyOf,
   ChannelAdapter,
@@ -1261,6 +1262,8 @@ export interface KernelBackend {
   itemsList?(origin: Origin, opts?: ItemsListQuery): Promise<{ ok: true; value: ItemsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.items.onChange`: subscribe to live IO item record updates (owner-only). */
   onItemChange?(origin: Origin, fn: (item: IoItemRecord) => void): () => void;
+  /** `KernelContext.agents.list`: reachable agent sessions (owner-only, feature `agents.list`). */
+  agentsList?(origin: Origin): Promise<{ ok: true; value: AgentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
   turnNoticeAfterMs(): number;
   /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
@@ -2169,6 +2172,17 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const fn = live().provideAgent;
         if (!fn) throw Object.assign(new Error('agents provided by a module are not supported by this kernel'), { code: 'unsupported' });
         fn(text(name, 'agents.provide: name'), adapter);
+      },
+      list: async (origin) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: agents.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: agents.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: agents.list requires an owner origin`);
+        }
+        const fn = live().agentsList;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'agents.list is not supported' };
+        return fn(origin);
       },
     },
     router: {

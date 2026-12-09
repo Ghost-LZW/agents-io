@@ -38,7 +38,7 @@ import type {
   RulesRemoveResult,
   RulesTestResult,
 } from './rules.js';
-import type { ListenTimer } from './reach.js';
+import type { AgentsListAnswer, ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
 import type { HostSlotsStatus, ReplayProgress } from './slots.js';
@@ -1468,6 +1468,11 @@ export interface KernelContext {
      * not offered to chats (`names()`).
      */
     provide?(name: string, adapter: HarnessAdapter): void;
+    /**
+     * Reachable agent sessions (`agents.list`, feature `agents.list`, INVARIANTS RF-21):
+     * strictly owner-only (`ID-10`, `origin.kind === 'human'` and owner principal).
+     */
+    list?(origin: Origin): Promise<{ ok: true; value: AgentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The binding tables' router. */
   readonly router: {

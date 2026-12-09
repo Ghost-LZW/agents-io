@@ -1143,4 +1143,50 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     expect(captured!.sessions.known('external:ops')).toBe(false);
     expect(captured!.sessions.known('executors:box-a')).toBe(false);
   });
+
+  it('KernelContext.agents.list exposes reachable agents to owner origins and refuses non-owner origins #ID-10', async () => {
+    let captured: KernelContext | undefined;
+    const mod: ModuleManifest = {
+      id: 'agents_probe',
+      kind: 'feature',
+      origin: 'module',
+      config: {
+        section: 'agents_probe',
+        defaultEnabled: true,
+        schema: { ownerBy: Type.Optional(Type.Array(Type.Object({ tenant: Type.Optional(Type.String()) }))) },
+        resolve: (v) => v ?? {},
+      },
+      setup: (k) => {
+        captured = k;
+        return {};
+      },
+    };
+    const w = await daemon(new ModuleRegistry([mod]), {
+      policy: { owners: ['fake:alice'] },
+      agents_probe: { ownerBy: [{ tenant: 't_home' }] },
+    });
+    w.gw.hub.append('s:dev:one', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      harness: 'fake',
+      generation: 1,
+      visibility: 'participants',
+      body: { t: 'notice', code: 'other', message: 'hello' },
+    });
+    const ownerOrigin = {
+      kind: 'human' as const,
+      principal: { id: 'fake:alice', labels: ['owner'] },
+      evidence: 'verified' as const,
+      by: { tenant: 't_home', user: 'sso:alice', via: 'sso' },
+    };
+    const peerOrigin = { kind: 'peer' as const, principal: { id: 'external:x', labels: ['external'] }, evidence: 'device_only' as const };
+    const res = await captured!.agents.list!(ownerOrigin);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.agents.some((a) => a.session === 's:dev:one')).toBe(true);
+    }
+    await expect(captured!.agents.list!(peerOrigin)).rejects.toThrow(/requires an owner origin/);
+  });
 });

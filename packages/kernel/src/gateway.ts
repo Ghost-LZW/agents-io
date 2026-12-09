@@ -378,6 +378,7 @@ import {
   validateHostAgentResolver as compatValidateHostAgentResolver,
 } from './io-rules-compat.js';
 import { lowerLegacyRules } from './io-rules-plan.js';
+import { isInternalStreamKey } from './stream-keys.js';
 import { DEFAULT_WAITS, KernelWaits, agentSessionOf } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
@@ -2546,6 +2547,7 @@ export class Gateway {
       onDeliveryChange: (origin, fn) => gw().onDeliveryChange(origin, fn),
       itemsList: async (origin, opts) => gw().itemsList(opts ?? {}, origin) as Awaited<ReturnType<NonNullable<KernelBackend['itemsList']>>>,
       onItemChange: (origin, fn) => gw().onItemChange(origin, fn),
+      agentsList: async (origin) => gw().agentsListForModule(origin) as Awaited<ReturnType<NonNullable<KernelBackend['agentsList']>>>,
       turnNoticeAfterMs: () => gw().turnNoticeThresholdMs(),
       waitsAdd: async (origin, req) => {
         const key = req.child.sessionKey;
@@ -13119,6 +13121,13 @@ ${a.summary}` }],
     return this.ioItems.onChange(origin, fn);
   }
 
+  /** Owner/host-only reachable agent sessions for external modules (feature `agents.list`). */
+  agentsListForModule(origin: Origin): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'agents.list');
+    if (denied) return denied;
+    return { ok: true, value: this.agentsList() };
+  }
+
   dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
     if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
     if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > DISPATCH_LIMIT_MAX)) {
@@ -14131,12 +14140,13 @@ ${a.summary}` }],
 
     for (const s of sessions) {
       const key = s.sessionKey;
+      const isRun = key.startsWith('run:');
+      if (isInternalStreamKey(key) && !isRun) continue;
       const isSelf = caller !== undefined && key === caller.session;
       const row = this.index.get(key);
       const isEnded = s.state === 'ended' || s.endedAt !== undefined || row?.endedAt !== undefined || this.isSessionEnded(key);
       const isShared = this.isSharedListenSession(key);
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
-      const isRun = key.startsWith('run:');
       const isObserved = s.placement?.observed === true || this.isObservedSession(key, row);
       const listening = listeningOf(key);
 
