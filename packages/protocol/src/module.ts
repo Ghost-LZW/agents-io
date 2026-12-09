@@ -1101,9 +1101,12 @@ export interface KernelContext {
   readonly dispatches: KernelDispatches;
   /** The daemon's sessions. */
   readonly sessions: {
-    /** As `GET /api/sessions` lists them (omits subagents by default; pass `{ includeChildren: true }` to include them). */
+    /**
+     * Interactive sessions (omits subagents by default; pass `{ includeChildren: true }` to include them).
+     * Never returns internal daemon streams (`run:`, `host:`, `external:`, `executors:`; feature `sessions.filtered`).
+     */
     list(opts?: { includeChildren?: boolean }): AdminSession[];
-    /** One this daemon has run or registered: its log, a lane, a pinned agent or launch. */
+    /** One interactive session this daemon has run or registered (excludes internal streams `run:`, `host:`, `external:`, `executors:`). */
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */
     agentOf(sessionKey: string): string | undefined;

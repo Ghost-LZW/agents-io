@@ -1,3 +1,4 @@
+import { isInternalStreamKey } from './stream-keys.js';
 import { WaitAddRequest, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
   SessionDiffFileAnswer,
@@ -1510,8 +1511,11 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     sessions: {
-      list: (opts?: { includeChildren?: boolean }) => live().sessions(opts?.includeChildren === true),
-      known: (sessionKey) => live().knownSession(sessionKey),
+      list: (opts?: { includeChildren?: boolean }) =>
+        live()
+          .sessions(opts?.includeChildren === true)
+          .filter((s) => !isInternalStreamKey(s.sessionKey)),
+      known: (sessionKey) => !isInternalStreamKey(sessionKey) && live().knownSession(sessionKey),
       agentOf: (sessionKey) => live().agentOf(sessionKey),
       create: (args, origin) => {
         if (!isObject(args) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.create takes { opId, … }`);

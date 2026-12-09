@@ -19,6 +19,7 @@ import {
   TokenError,
   canonical,
   capsColumn,
+  isInternalStreamKey,
   modelLines,
   pastPartialLine,
   pastState,
@@ -1660,7 +1661,9 @@ async function sessions(a: CliArgs): Promise<number> {
     return 69;
   }
   const includeChildren = a.values['include-children'] === true;
-  const list = await client.sessions({ ...(archived ? { archived } : {}), ...(includeChildren ? { includeChildren: true } : {}) });
+  const list = (await client.sessions({ ...(archived ? { archived } : {}), ...(includeChildren ? { includeChildren: true } : {}) })).filter(
+    (s) => !isInternalStreamKey(s.sessionKey),
+  );
   client.close();
   if (a.values.json) {
     console.log(JSON.stringify(list, null, 2));
@@ -6687,7 +6690,7 @@ async function runCancel(a: CliArgs): Promise<number> {
         print({ runId: id, cancelled: false, reason: 'run_ended' });
         return 0;
       }
-      if (e.code === 'unknown_run') return refused(e, 65, 'aio sessions lists runs as run:<id>');
+      if (e.code === 'unknown_run') return refused(e, 65, 'check active runs with aio dispatched or aio items');
       throw e;
     }
   } finally {

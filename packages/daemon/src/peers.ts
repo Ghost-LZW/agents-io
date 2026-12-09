@@ -3,7 +3,7 @@ import { Type, type TSchema } from '@sinclair/typebox';
 import type { ContentBlock, IdentityEntry, InputRecord, KernelContext, KernelInputResult, ModuleResolveContext, Origin, Principal } from '@agents-io/protocol';
 import { LaneUnavailableError, OWNER_LABEL, ownerIdentities, ownerPrincipalsOf } from '@agents-io/session';
 import { globMatch, isLoopback } from '@agents-io/host-mcp';
-import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
+import { TokenError, isInternalStreamKey, loadOrCreateTokenFile } from '@agents-io/kernel';
 
 /*
  * What the north projections (core-slimming G9: the ACP server, the AG-UI endpoint) share with
@@ -227,18 +227,15 @@ export const peerVia = (client: string, endpoint: PeerEndpoint) => `${endpoint}:
 /** The prefix of the sessions a client opens itself (`<endpoint>:<client>:`). */
 export const ownPrefix = (client: string, endpoint: PeerEndpoint) => `${endpoint}:${client}:`;
 
-/** Not a session anyone outside may read or write: a task run, a log of deliveries, or an internal executor audit log. */
-const notASession = (key: string) => key.startsWith('run:') || key.startsWith('host:') || key.startsWith('external:') || key.startsWith('executors:');
-
 /** The client may read the session: one of its own, or one its `read` scopes name. */
 export function mayRead(c: PeerClient, endpoint: PeerEndpoint, key: string): boolean {
-  if (notASession(key)) return false;
+  if (isInternalStreamKey(key)) return false;
   return key.startsWith(ownPrefix(c.name, endpoint)) || c.scopes.read.some((p) => globMatch(p, key));
 }
 
 /** The client may queue inputs into the session: one of its own, or one its `input` scopes name. */
 export function mayInput(c: PeerClient, endpoint: PeerEndpoint, key: string): boolean {
-  if (notASession(key)) return false;
+  if (isInternalStreamKey(key)) return false;
   return key.startsWith(ownPrefix(c.name, endpoint)) || c.scopes.input.some((p) => globMatch(p, key));
 }
 

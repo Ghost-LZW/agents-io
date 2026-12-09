@@ -21,7 +21,7 @@ import {
 } from '@agents-io/protocol';
 import { LaneUnavailableError, OWNER_LABEL, passes, project, withholding } from '@agents-io/session';
 import { ExternalMcpServer, ToolError, globMatch, isLoopback, parseScope, type ExternalBackend, type ExternalCaller, type ExternalClient, type ExternalScopes } from '@agents-io/host-mcp';
-import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
+import { TokenError, isInternalStreamKey, loadOrCreateTokenFile } from '@agents-io/kernel';
 import { configuredOwnerPrincipals } from './peers.js';
 
 /*
@@ -316,7 +316,7 @@ export class ExternalMcp implements ExternalBackend {
   }
 
   events(sessionKey: string, a: { fromSeq?: number; tier: Tier; limit: number }): { head: number; events: unknown[]; nextFromSeq?: number } | undefined {
-    if (sessionKey.startsWith('executors:')) return undefined;
+    if (isInternalStreamKey(sessionKey)) return undefined;
     const head = this.k.head(sessionKey);
     if (head === 0 && !this.k.sessions.known(sessionKey)) return undefined;
     const all = this.k.events(sessionKey, a.fromSeq ?? 0).filter((e) => passes(e, a.tier));
@@ -470,8 +470,8 @@ export class ExternalMcp implements ExternalBackend {
     if (this.k.stopping()) throw new ToolError('the daemon is stopping; try again later');
     const key = a.sessionKey;
     if (key.startsWith('run:')) throw new ToolError(`${key} is a task run session: it takes no inputs from outside its run`);
-    // Logs of deliveries (`host:<name>`, `external:<client>`) and executor audit logs (`executors:<machineId>`) are not sessions; nor is a key nobody has used.
-    if (key.startsWith('host:') || key.startsWith('external:') || key.startsWith('executors:') || !this.k.sessions.known(key)) throw new ToolError(`no session ${key} (sessions_list shows the keys)`);
+    // Internal streams (`host:`, `external:`, `executors:`) are not sessions; nor is a key nobody has used.
+    if (isInternalStreamKey(key) || !this.k.sessions.known(key)) throw new ToolError(`no session ${key} (sessions_list shows the keys)`);
     const name = caller.client.name;
     const inputId = `ext_${randomUUID()}`;
     const content: ContentBlock[] = [{ type: 'text', text: a.text }];

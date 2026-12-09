@@ -9,7 +9,7 @@ import { MemorySessionLog, TOPIC_KEY } from '@agents-io/session';
 import { FakeChannel, FakeHarness, fakeEnvelope, type FakeTurnScript } from '@agents-io/testkit';
 import { KERNEL_TOOL_NAMES } from '@agents-io/host-mcp';
 import { builtinHarnesses, builtinModules } from '../src/bundle.js';
-import { ConfigError, FEATURES, LocalClient, ModuleRegistry, readTokenFile, tokenPath } from '@agents-io/kernel';
+import { ConfigError, FEATURES, LocalClient, ModuleRegistry, isInternalStreamKey, readTokenFile, tokenPath } from '@agents-io/kernel';
 import { type Config, ConfigFile, configFileSchema, ConfigStore, Gateway, resolveConfig } from '../src/defaults.js';
 import { presetsModule } from '../src/presets.js';
 import { cleanups, until } from './helpers.js';
@@ -361,7 +361,7 @@ const KERNEL_HELLO = [
   'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
   'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
   'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -371,7 +371,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
       'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
       'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items',
+      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);
@@ -1096,5 +1096,51 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     await expect(Gateway.start({ config, harness: new FakeHarness(), log: new MemorySessionLog(), listen: false, moduleRegistry: new ModuleRegistry([probe('probe', [])]), logger: () => {} })).rejects.toThrow(
       'module probe is registered but the config was resolved without it: give loadConfig and Gateway.start the same moduleRegistry',
     );
+  });
+
+  it('KernelContext.sessions.list and sessions.known exclude internal streams (run:, host:, external:, executors:) via isInternalStreamKey', async () => {
+    expect(isInternalStreamKey('run:r1')).toBe(true);
+    expect(isInternalStreamKey('host:desk')).toBe(true);
+    expect(isInternalStreamKey('external:ops')).toBe(true);
+    expect(isInternalStreamKey('executors:box-a')).toBe(true);
+    expect(isInternalStreamKey('s:dev:abc')).toBe(false);
+    expect(isInternalStreamKey('observe:local/nat-1')).toBe(false);
+
+    let captured: KernelContext | undefined;
+    const w = await daemon(
+      new ModuleRegistry([
+        probe('stream_probe', [], {
+          defaultEnabled: true,
+          instance: (k) => {
+            captured = k;
+            return {};
+          },
+        }),
+      ]),
+    );
+    for (const key of ['s:dev:interactive', 'run:r1', 'host:h1', 'external:ops', 'executors:box-a']) {
+      w.gw.hub.append(key, {
+        ts: Date.now(),
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        harness: 'fake',
+        generation: 1,
+        visibility: 'participants',
+        body: { t: 'notice', code: 'other', message: `entry for ${key}` },
+      });
+    }
+    const keys = captured!.sessions.list().map((s) => s.sessionKey);
+    expect(keys).toContain('s:dev:interactive');
+    expect(keys).not.toContain('run:r1');
+    expect(keys).not.toContain('host:h1');
+    expect(keys).not.toContain('external:ops');
+    expect(keys).not.toContain('executors:box-a');
+
+    expect(captured!.sessions.known('s:dev:interactive')).toBe(true);
+    expect(captured!.sessions.known('run:r1')).toBe(false);
+    expect(captured!.sessions.known('host:h1')).toBe(false);
+    expect(captured!.sessions.known('external:ops')).toBe(false);
+    expect(captured!.sessions.known('executors:box-a')).toBe(false);
   });
 });
