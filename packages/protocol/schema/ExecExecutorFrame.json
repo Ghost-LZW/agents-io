@@ -598,6 +598,9 @@
               "note": {
                 "type": "string"
               },
+              "herdrStale": {
+                "type": "boolean"
+              },
               "version": {
                 "maxLength": 64,
                 "type": "string"
@@ -674,6 +677,10 @@
         "observedRev": {
           "minimum": 0,
           "type": "integer"
+        },
+        "observedState": {
+          "const": "unknown",
+          "type": "string"
         },
         "pane": {
           "additionalProperties": true,
@@ -5368,6 +5375,9 @@
               "note": {
                 "type": "string"
               },
+              "herdrStale": {
+                "type": "boolean"
+              },
               "version": {
                 "maxLength": 64,
                 "type": "string"
@@ -5438,6 +5448,28 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "scannedAt": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "since",
+            "reason"
+          ],
+          "properties": {
+            "since": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "maxLength": 512,
+              "type": "string"
             }
           }
         }

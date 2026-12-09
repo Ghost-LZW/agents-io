@@ -33,6 +33,7 @@ import {
   type ExecHello,
   type ExecHelloBinding,
   type ExecInventoryEntry,
+  type ExecObservedFrame,
   type ExecOpenCmd,
   type ExecPaneCloseCmd,
   type ExecPaneTab,
@@ -285,6 +286,8 @@ export class HostRuntime {
   private readonly observer: Observer | undefined;
   /** The `observed` rev this link has; a newer one goes out at most every `EXEC_OBSERVED_LIMITS.minMs`. */
   private sentRev = -1;
+  /** `stale.since` of the last `observed` this link had (undefined: not stale). */
+  private sentStale: number | undefined;
   private observedTimer: NodeJS.Timeout | undefined;
   private lastObservedAt = 0;
   private unwatch: (() => void) | undefined;
@@ -299,6 +302,8 @@ export class HostRuntime {
   private readonly paneShown = new Map<string, string>();
   /** Pane bindings whose start again asked herdr for a tab since their last open (PL-9: at most one per open; step 1c). */
   private readonly paneTabbed = new Set<string>();
+  /** Bindings whose last `session.bound` declared `observe.input: "pane"`: a turn is typed into a terminal pane (hosted or observed). */
+  private readonly paneTyped = new Set<string>();
   /** A followed pane binding's pane as its last `session.bound` declared it (a move, a renumber): what a `rebound` answer says. */
   private readonly panePlaced = new Map<string, { server?: string; id: string }>();
   /** `pane:<instance>` → its pane harness once made: a close (§5.7) asks a binding's live session. */
@@ -816,13 +821,13 @@ export class HostRuntime {
    * `gone` otherwise; `unknown` when that cannot be told (`ps` did not answer, or a launch journaled
    * before start times with no legacy start time to compare); `never` when no launch is journaled.
    */
-  private paneProcess(p: PaneRecord, inst: Instance): { state: 'alive'; pid: number; startSec: number } | { state: 'gone' } | { state: 'unknown' } | { state: 'never' } {
+  private async paneProcess(p: PaneRecord, inst: Instance): Promise<{ state: 'alive'; pid: number; startSec: number } | { state: 'gone' } | { state: 'unknown' } | { state: 'never' }> {
     if (p.step !== 'launch' || p.pid === undefined) return { state: 'never' };
     const driver = this.paneDriver(inst);
     if (driver.preassignsId && p.uuid === undefined) return { state: 'never' };
     const d = this.paneDeps!;
     if (!(d.alive ?? pidAlive)(p.pid)) return { state: 'gone' };
-    const stat = (d.proc ?? procStat)(p.pid);
+    const stat = await (d.proc ?? procStat)(p.pid);
     if (!stat) return { state: 'unknown' };
     const dirs = this.paneDirs(inst, driver);
     const matched = driver.matchesLaunched(stat.command, p.pid, stat.startSec, dirs, inst);
@@ -925,7 +930,7 @@ export class HostRuntime {
         if (!resumable) return { ok: false, error: execError('pane_start_failed', never, detail) };
         return { ok: true, again: { nativeId: native } };
       }
-      const handProc = this.paneProcess({ ...p, step: 'launch', pid: hand.pid, ...(hand.start !== undefined ? { start: hand.start } : {}) }, inst);
+      const handProc = await this.paneProcess({ ...p, step: 'launch', pid: hand.pid, ...(hand.start !== undefined ? { start: hand.start } : {}) }, inst);
       if (handProc.state === 'alive') {
         return {
           ok: true,
@@ -949,7 +954,7 @@ export class HostRuntime {
       return { ok: true, again: { nativeId: native } };
     }
 
-    const proc = this.paneProcess(p, inst);
+    const proc = await this.paneProcess(p, inst);
     if ((proc.state === 'never' && (o.atStart || native === undefined)) || (driver.preassignsId && native === undefined)) {
       return { ok: false, error: execError('pane_start_failed', never, detail) };
     }
@@ -1373,7 +1378,7 @@ export class HostRuntime {
     if (own.ours === 'live' && (own.moved || own.terminal !== t.terminal)) this.journal.append({ k: 'tab.moved', bid: b.bid, cid: t.cid, pane: own.pane, terminal: own.terminal }, true);
     if (own.ours === 'live') {
       // The clean-up's `tab` is for a tab with no live agent: a launcher there is ended, an agent never (its session's close does that).
-      if (c.tab !== undefined && !launcherRuns(deps, t))
+      if (c.tab !== undefined && !(await launcherRuns(deps, t)))
         return refuse(execError('session_busy', `an agent agents-io started still runs in ${HostRuntime.tabWhere(t, own.pane)}; the clean-up ends none: close its session (aio close), or end it there`, { pane: own.pane }));
       const r = session ? await session.closeRefusal(c.force === true, c.cid) : await this.unfollowedRefusal(b, t, own, c.force === true);
       if (r) return refuse(execError(r.code, r.message, { pane: own.pane }));
@@ -1391,7 +1396,7 @@ export class HostRuntime {
    */
   private async unfollowedRefusal(b: BindingState, t: TabRecord, own: Extract<Own, { ours: 'live' }>, force: boolean): Promise<{ code: 'session_busy' | 'input_pending'; message: string } | undefined> {
     if (force || t.pid === undefined) return undefined;
-    const stat = this.closeDeps().proc(t.pid);
+    const stat = await this.closeDeps().proc(t.pid);
     if (stat && /(^|\s)pane-launch(\s|$)/.test(stat.command)) return undefined;
     const where = HostRuntime.tabWhere(t, own.pane);
     const inst = this.cfg.instances.get(b.harness);
@@ -1423,7 +1428,7 @@ export class HostRuntime {
   /** Steps 4-5 of a journaled close: end the process (SIGTERM, `close.sig` first), then close its pane. */
   private async runClose(rec: CloseRecord, t: TabRecord, force: boolean): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
     const deps = this.closeDeps();
-    if (t.pid !== undefined && liveOurs(deps, t)) {
+    if (t.pid !== undefined && (await liveOurs(deps, t))) {
       const session = this.journal.panes.get(rec.bid)?.cid === t.cid ? this.paneSessionOf(rec.bid) : undefined;
       const ended = await endProcess(deps, t, {
         waitMs: this.paneDeps!.settings.closeWaitMs,
@@ -1457,11 +1462,13 @@ export class HostRuntime {
   private watchClose(rec: CloseRecord, t: TabRecord): void {
     const deps = this.closeDeps();
     const until = Date.now() + this.paneDeps!.settings.closeWaitMs;
-    const tick = () => {
+    const tick = async () => {
       this.closeTimers.delete(rec.cid);
       if (this.stopped || rec.done) return;
-      if (t.pid !== undefined && liveOurs(deps, t)) {
-        if (Date.now() < until) return void this.closeTimers.set(rec.cid, setTimeout(tick, 1000).unref());
+      const ours = t.pid !== undefined && (await liveOurs(deps, t));
+      if (this.stopped || rec.done) return;
+      if (ours) {
+        if (Date.now() < until) return void this.closeTimers.set(rec.cid, setTimeout(run, 1000).unref());
         this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'failed', step: 'process' }, true);
         this.log('warn', `close ${rec.cid}: the agent in ${HostRuntime.tabWhere(t)} did not end; its tab stays`);
         this.closeNotice(rec.bid, `the close of ${HostRuntime.tabWhere(t)} gave up: the agent did not end after it was asked to; it still runs there and its tab stays (close it again with --force, or end it there)`);
@@ -1469,7 +1476,8 @@ export class HostRuntime {
       }
       void this.finishClose(rec, t).catch((e: unknown) => this.log('error', `close ${rec.cid}: ${e instanceof Error ? e.message : String(e)}`));
     };
-    this.closeTimers.set(rec.cid, setTimeout(tick, 1000).unref());
+    const run = () => void tick().catch((e: unknown) => this.log('error', `close ${rec.cid}: ${e instanceof Error ? e.message : String(e)}`));
+    this.closeTimers.set(rec.cid, setTimeout(run, 1000).unref());
   }
 
   /**
@@ -1687,8 +1695,10 @@ export class HostRuntime {
       };
       if (pending) out.push({ ...base, state: 'closing', closable: false });
       // A live agent: closed only by its session's close (`current`); an earlier start's launcher (no agent yet) by the clean-up's `tab`.
-      else if (own.ours === 'live')
-        out.push({ ...base, state: 'running', closable: current || launcherRuns(deps, t), ...(current || launcherRuns(deps, t) ? {} : { why: 'an agent agents-io started still runs there, not followed now: aio close <its session> ends it, or end it there' }) });
+      else if (own.ours === 'live') {
+        const closable = current || (await launcherRuns(deps, t));
+        out.push({ ...base, state: 'running', closable, ...(closable ? {} : { why: 'an agent agents-io started still runs there, not followed now: aio close <its session> ends it, or end it there' }) });
+      }
       else if (own.ours === 'exited') out.push({ ...base, state: 'exited', closable: true });
       else out.push({ ...base, state: 'kept', closable: false, why: own.why });
     }
@@ -1744,21 +1754,21 @@ export class HostRuntime {
     const link = this.link;
     if (!link || !this.synced || !this.observer) return false;
     const rev = this.observer.rev;
-    if (rev === this.sentRev && (minRev === undefined || this.sentRev >= minRev)) {
+    if (!this.observer.known || (rev === this.sentRev && (minRev === undefined || this.sentRev >= minRev))) {
       return false;
     }
     clearTimeout(this.observedTimer);
     this.observedTimer = undefined;
     this.lastObservedAt = Date.now();
     this.sentRev = rev;
-    link.send({ t: 'observed', rev, list: this.observedEntries(false) });
+    link.send(this.observedFrame(rev));
     return true;
   }
 
-  /** The `observed` frame when the list changed since this link last had it, at most every 2 s. */
+  /** The `observed` frame when the list, or whether it is stale, changed since this link last had it, at most every 2 s. */
   private sendObserved(): void {
     const link = this.link;
-    if (!link || !this.synced || !this.observer || this.observer.rev === this.sentRev || this.observedTimer) return;
+    if (!link || !this.synced || !this.observer || !this.observedBehind() || this.observedTimer) return;
     const wait = this.lastObservedAt + EXEC_OBSERVED_LIMITS.minMs - Date.now();
     if (wait > 0) {
       this.observedTimer = setTimeout(() => {
@@ -1770,7 +1780,7 @@ export class HostRuntime {
     }
     this.lastObservedAt = Date.now();
     this.sentRev = this.observer.rev;
-    link.send({ t: 'observed', rev: this.observer.rev, list: this.observedEntries(false) });
+    link.send(this.observedFrame(this.observer.rev));
   }
 
   /** Observed entries capped to the host's advertised limit (`observed.512` or legacy 64) and frame budget. */
@@ -1909,6 +1919,7 @@ export class HostRuntime {
     this.launchNoticed.delete(bid);
     this.paneShown.delete(bid);
     this.panePlaced.delete(bid);
+    this.paneTyped.delete(bid);
     this.itemDiffs.drop(bid);
     this.checkReplays();
   }
@@ -2527,18 +2538,48 @@ export class HostRuntime {
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
       bindings,
-      ...(this.observer ? { observed: this.observedNow(), observedRev: this.observer.rev } : {}),
+      ...(this.observer ? this.observedHello() : {}),
       ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
       update: this.getUpdateReport ? await this.getUpdateReport() : { managed: false, state: 'unmanaged' },
     };
   }
 
-  /** The list `hello` carries: this link has it from then on. */
-  private observedNow() {
-    const list = this.observedEntries(true);
-    this.sentRev = this.observer!.rev;
+  /**
+   * What `hello` says of the terminal agents: the list (this link has it from then on), or, before
+   * the first good scan, that it is unknown (never an empty list it did not scan: the host keeps the
+   * machine's last one, marked stale). A kept list that is stale now goes in a frame right after the sync.
+   */
+  private observedHello(): Pick<ExecHello, 'observed' | 'observedRev' | 'observedState'> {
+    const obs = this.observer!;
     this.lastObservedAt = Date.now();
-    return list;
+    this.sentStale = undefined;
+    if (!obs.known) {
+      this.sentRev = -1;
+      return { observedState: 'unknown' };
+    }
+    const list = this.observedEntries(true);
+    this.sentRev = obs.rev;
+    return { observed: list, observedRev: obs.rev };
+  }
+
+  /** The `observed` frame: the list, the good scan it is from, and whether it is stale. */
+  private observedFrame(rev: number): ExecObservedFrame {
+    const obs = this.observer!;
+    const stale = obs.stale;
+    this.sentStale = stale?.since;
+    return {
+      t: 'observed',
+      rev,
+      list: this.observedEntries(false),
+      ...(obs.scannedAt !== undefined ? { scannedAt: obs.scannedAt } : {}),
+      ...(stale ? { stale: { since: stale.since, reason: stale.reason.slice(0, 512) } } : {}),
+    };
+  }
+
+  /** Whether this link's last `observed` is behind the observer: its list (`rev`) or whether it is stale. */
+  private observedBehind(): boolean {
+    const obs = this.observer!;
+    return obs.known && (obs.rev !== this.sentRev || obs.stale?.since !== this.sentStale);
   }
 
   /** What the config offers, probed once per process; an instance that cannot start is left out (and logged). */
@@ -3195,8 +3236,11 @@ export class HostRuntime {
     this.journal.append({ k: 'intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
     live.credProxy?.setTurn(c.turnId, run?.profile ?? b.open.run.profile);
     // (5) The harness call, bounded.
-    // A pane binding's first turn launches its terminal UI (the launch line and the launcher's report): the open's deadline.
-    const deadline = b.open.pane ? this.deadlines.open : this.deadlines.other;
+    // A pane binding's first turn launches its terminal UI (the launch line and the launcher's report), and
+    // a turn typed into a terminal pane (hosted or observed, as its `session.bound` declares) waits for the
+    // pane's own checks (box, screen, herdr) before anything is typed: the open's deadline. Typed input's
+    // own budget refuses first (`agent_blocked`, "nothing was typed"); this stays the honest backstop.
+    const deadline = b.open.pane || this.paneTyped.has(b.bid) ? this.deadlines.open : this.deadlines.other;
     try {
       await bounded(this.dispatch(live.instance, { type: 'startTurn', sessionKey: b.bid, turnId: c.turnId, inputs: c.inputs, ...(run ? { run } : {}) }), deadline);
     } catch (err) {
@@ -3398,6 +3442,12 @@ export class HostRuntime {
 
   private onEvent(instance: string, bid: string, ev: HarnessEvent, fromProxy = false): void {
     if (this.stopped) return;
+    // How its turns reach it, as the session declares it (never inferred from the harness's name).
+    if (ev.body.t === 'session.bound') {
+      const input = (ev.body as { observe?: { input?: string } }).observe?.input;
+      if (input === 'pane') this.paneTyped.add(bid);
+      else if (input !== undefined) this.paneTyped.delete(bid);
+    }
     const held = this.opening.get(bid);
     if (held) return void held.push(ev);
     const b = this.journal.bindings.get(bid);

@@ -169,7 +169,7 @@ export interface PaneDeps {
   /** Tests: how a close signals the process it launched (§5.7; default `process.kill`). */
   kill?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => void;
   /** A pid's start time and command line (default `ps`, `procStat`): journaled at the launch, compared at a follow (step 1c). */
-  proc?: (pid: number) => { startSec: number; command: string } | undefined;
+  proc?: (pid: number) => { startSec: number; command: string } | undefined | Promise<{ startSec: number; command: string } | undefined>;
   /**
    * Who holds a native id now (step 1c's held check before a start again): live processes by their
    * registry file or argv, with their herdr pane; undefined when it could not be checked.
@@ -1118,7 +1118,7 @@ export class PaneSession implements HarnessSession {
     // A start again reads the transcript from where it ends now: its first new turn is this message's.
     const from = resume !== undefined ? this.transcriptSize() : 0;
     // The shell's start time (step 1c): with its pid, how a restarted executor knows the same process again.
-    const startSec = (d.proc ?? defaultProc)(shellPid)?.startSec;
+    const startSec = (await (d.proc ?? defaultProc)(shellPid))?.startSec;
     this.startSec = startSec;
     // The pid the launcher and then the terminal UI keep (the shell's): with the uuid, how the observe scan knows it (§5.2 step 4).
     opt.hooks.launch({ ...(uuid !== undefined ? { uuid } : {}), server: server.name, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), pid: shellPid, ...(startSec !== undefined ? { start: startSec } : {}), ...(resume !== undefined ? { resume: true as const } : {}), launchId }, turnId !== undefined && resume !== undefined ? execCid.startTurn(turnId) : undefined);

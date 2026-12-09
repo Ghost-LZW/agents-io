@@ -52,7 +52,17 @@ vi.mock('node:child_process', async (importOriginal) => {
     if (cmd !== 'ps') throw new Error(`unexpected program ${cmd}`);
     return spy.ps;
   };
-  return { ...real, execFileSync, default: { ...real, execFileSync } };
+  // The scan runs `ps` asynchronously (it never holds the event loop): recorded the same way.
+  const execFile = (cmd: string, args: string[], opts: unknown, cb?: (err: Error | null, stdout?: string, stderr?: string) => void) => {
+    const done = typeof opts === 'function' ? (opts as typeof cb)! : cb!;
+    const env = typeof opts === 'object' && opts !== null ? (opts as { env?: Record<string, string | undefined> }).env : undefined;
+    spy.runs.push({ cmd, args, ...(env ? { env } : {}) });
+    setImmediate(() => (cmd === 'ps' ? done(null, spy.ps, '') : done(new Error(`unexpected program ${cmd}`))));
+    return { stdin: null, kill: () => true, on() {
+      return this;
+    } };
+  };
+  return { ...real, execFileSync, execFile, default: { ...real, execFileSync, execFile } };
 });
 
 const T = 1_796_000_000;

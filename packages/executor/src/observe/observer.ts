@@ -7,53 +7,103 @@ import { Discovery, type DiscoverOptions, type ObservedLocal } from './discover.
  * When the list changes, `rev` rises and listeners hear it (each host link then sends its `observed`
  * frame, at most every 2 s). What goes on the wire is metadata only (OV-8): bound and adopted
  * entries first, up to `EXEC_OBSERVED_LIMITS.maxEntries` (64 for hosts without `observed.512`).
+ *
+ * On a loaded machine (`ps` slow or timing out) the loop never holds the event loop and never says
+ * more than it proved: one scan runs at a time, shared by every caller (`scan`, `snapshot`); the next
+ * one is due `scanMs` after one ends, and after failures later (`scanMs` doubling per failure, at most
+ * `maxBackoffMs`, back to `scanMs` on a success); `snapshot` takes a failed attempt as fresh (a burst
+ * of callers after a failure runs no `ps` each). A failed scan keeps the last list: before the first
+ * good scan the list is unknown (`known` false: `hello` says so instead of sending an empty list),
+ * and after one, the first failure makes it `stale` (since when, and why), cleared by the next good
+ * scan; each transition tells listeners once (the host links send one frame) and raises no `rev`.
  */
 
 export interface ObserverOptions extends DiscoverOptions {
   /** Between scans. Default 4 s. */
   scanMs?: number;
+  /** The longest wait between scans after failures. Default 60 s. */
+  maxBackoffMs?: number;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+/** A kept list the last scans could not confirm: failing since `since` (epoch ms), for `reason`. */
+export interface ObservedStale {
+  since: number;
+  reason: string;
 }
 
 export class Observer {
   readonly discovery: Discovery;
   private list: ObservedLocal[] = [];
   private scanned = false;
+  /** When the last good scan ended (epoch ms; 0: none yet). */
   private at = 0;
+  /** When the last scan ended, good or failed (epoch ms; 0: none yet). */
+  private attemptAt = 0;
   private wire = '';
   rev = 0;
   private timer: NodeJS.Timeout | undefined;
+  private running = false;
+  private inflight: Promise<ObservedLocal[]> | undefined;
+  /** Failed scans in a row. */
+  private failures = 0;
+  private staleState: ObservedStale | undefined;
   private lastOverflow = 0;
   private readonly listeners = new Set<() => void>();
   private readonly scanMs: number;
+  private readonly maxBackoffMs: number;
   /** Native ids an adopted session holds, by any host: listed first. */
   readonly adopted = new Set<string>();
 
   constructor(private readonly o: ObserverOptions = {}) {
     this.discovery = new Discovery(o);
     this.scanMs = o.scanMs ?? 4000;
+    this.maxBackoffMs = Math.max(this.scanMs, o.maxBackoffMs ?? 60_000);
   }
 
+  /** The scan loop: a scan `nextDelayMs()` after the last one ended (a scan now when none ran yet). */
   start(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => void this.scan(), this.scanMs);
-    this.timer.unref();
+    if (this.running) return;
+    this.running = true;
+    this.schedule(this.attemptAt === 0 ? 0 : this.nextDelayMs());
   }
 
   stop(): void {
-    clearInterval(this.timer);
+    this.running = false;
+    clearTimeout(this.timer);
     this.timer = undefined;
+    this.discovery.cancel();
   }
 
-  /** Hear every change of the list. */
+  private schedule(ms: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.scan().finally(() => {
+        if (this.running && !this.timer) this.schedule(this.nextDelayMs());
+      });
+    }, ms);
+    this.timer.unref();
+  }
+
+  /** The wait before the next scan of the loop: `scanMs`, doubled per failure in a row, at most `maxBackoffMs`. */
+  nextDelayMs(): number {
+    return this.delayAfter(this.failures);
+  }
+
+  /** Hear every change of the list, and of whether it is stale. */
   onChange(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
 
-  /** The last list, scanning first when it is older than `maxAgeMs` (or there is none). */
+  /**
+   * The last list, scanning first when the last attempt (good or failed) is older than `maxAgeMs`
+   * or there is none; a scan in flight is joined.
+   */
   async snapshot(maxAgeMs = this.scanMs): Promise<ObservedLocal[]> {
-    if (!this.scanned || Date.now() - this.at >= maxAgeMs) return this.scan();
+    if (this.inflight) return this.inflight;
+    if (this.attemptAt === 0 || Date.now() - this.attemptAt >= maxAgeMs) return this.scan();
     return this.list;
   }
 
@@ -63,22 +113,83 @@ export class Observer {
    */
   failed = false;
 
+  /** A good scan has listed the terminal agents (before it, the list is unknown, not empty). */
+  get known(): boolean {
+    return this.scanned;
+  }
+
+  /** When the last good scan ended (epoch ms), if any. */
+  get scannedAt(): number | undefined {
+    return this.scanned ? this.at : undefined;
+  }
+
+  /** Set while scans fail after a good one: the list is the last good one, kept. */
+  get stale(): ObservedStale | undefined {
+    return this.scanned ? this.staleState : undefined;
+  }
+
   /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
   ownerAlive(owner: string): boolean {
     return this.discovery.hasLiveOwner(owner);
   }
 
-  /** Scan now (one at a time: the discovery's); a changed list raises `rev` and tells listeners. Recovery from `failed` also tells listeners. */
-  async scan(): Promise<ObservedLocal[]> {
+  /**
+   * Scan now, or join the scan in flight (one at a time, shared by every caller); a changed list
+   * raises `rev` and tells listeners. A failure keeps the list; the first one after a good scan, and
+   * the recovery from failing, tell listeners too.
+   */
+  scan(): Promise<ObservedLocal[]> {
+    if (this.inflight) return this.inflight;
+    const p = this.scanOnce().finally(() => {
+      if (this.inflight === p) this.inflight = undefined;
+    });
+    this.inflight = p;
+    return p;
+  }
+
+  private async scanOnce(): Promise<ObservedLocal[]> {
+    let list: ObservedLocal[];
     try {
-      const list = await this.discovery.scan();
-      const recovered = this.failed;
-      this.failed = false;
-      return this.adopt(list, recovered);
+      list = await this.discovery.scan();
     } catch (e) {
+      // A scan stopped by `stop` (the executor stops) is no failure of the machine.
+      if (!this.running && (e as Error).name === 'AbortError') return this.list;
+      this.attemptAt = Date.now();
       this.failed = true;
-      this.o.log?.('warn', `observe: could not list terminal agents: ${(e as Error).message}`);
+      this.failures += 1;
+      const reason = (e as Error).message || String(e);
+      const first = this.staleState === undefined;
+      if (first) this.staleState = { since: this.attemptAt, reason };
+      const next = this.nextDelayMs();
+      const msg = `observe: could not list terminal agents: ${reason} (${this.failures} in a row; ${this.scanned ? 'the last list is kept, marked stale' : 'none listed yet'}; next try in ${Math.round(next / 1000)} s)`;
+      // At warn once per outage and when the wait first reaches its longest; the rest at debug (a loaded machine fails every scan).
+      const longest = next === this.maxBackoffMs && this.delayAfter(this.failures - 1) < next;
+      this.o.log?.(first || longest ? 'warn' : 'debug', msg);
+      if (first && this.scanned) this.notify();
       return this.list;
+    }
+    const now = Date.now();
+    this.attemptAt = now;
+    const recovered = this.failed;
+    const since = this.staleState?.since;
+    this.failed = false;
+    this.failures = 0;
+    this.staleState = undefined;
+    if (since !== undefined) this.o.log?.('info', `observe: listing terminal agents again (failing since ${Math.round((now - since) / 1000)} s)`);
+    return this.adopt(list, recovered);
+  }
+
+  private delayAfter(failures: number): number {
+    return failures <= 0 ? this.scanMs : Math.min(this.maxBackoffMs, this.scanMs * 2 ** Math.min(failures - 1, 30));
+  }
+
+  private notify(): void {
+    for (const fn of [...this.listeners]) {
+      try {
+        fn();
+      } catch {
+        // a listener's failure is its own
+      }
     }
   }
 
@@ -86,21 +197,14 @@ export class Observer {
     this.list = list;
     this.at = Date.now();
     this.scanned = true;
-    const wire = JSON.stringify(this.entries());
+    // herdr's word missing for one scan (`herdrStale`) is no change of the list: it raises no `rev`.
+    const wire = JSON.stringify(this.entries().map(({ herdrStale: _h, ...e }) => e));
     const changed = wire !== this.wire;
     if (changed) {
       this.wire = wire;
       this.rev += 1;
     }
-    if (changed || recovered) {
-      for (const fn of [...this.listeners]) {
-        try {
-          fn();
-        } catch {
-          // a listener's failure is its own
-        }
-      }
-    }
+    if (changed || recovered) this.notify();
     return list;
   }
 

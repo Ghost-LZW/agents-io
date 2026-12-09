@@ -611,10 +611,11 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(r1.get(301)).toMatchObject({ bound: true, nativeId: cc1 });
     expect(r1.get(302)).toMatchObject({ bound: true, nativeId: ag1 });
 
-    // Transient herdr outage: agy keeps sticky binding with 'herdr did not answer'.
+    // Transient herdr outage: agy keeps its binding and pane from herdr's last word, marked herdrStale (no new note: no change of the list).
     herdrAnswers = false;
     const rOutage = new Map((await d.scan()).map((l) => [l.pid, l.entry]));
-    expect(rOutage.get(302)).toMatchObject({ bound: true, nativeId: ag1, note: 'herdr did not answer' });
+    expect(rOutage.get(302)).toMatchObject({ bound: true, nativeId: ag1, herdrStale: true, where: { mux: 'herdr', pane: 'w1:p1' } });
+    expect(rOutage.get(302)!.note).toBeUndefined();
     herdrAnswers = true;
 
     // Switch both to cc2 / ag2.

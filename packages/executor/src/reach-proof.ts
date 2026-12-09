@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { isHostedAncestor, parseUtcStart, type LatestObservedEntry } from './observe/discover.js';
+import { isHostedAncestor, parseUtcStart, PS_TIMEOUT, type LatestObservedEntry } from './observe/discover.js';
 
 export type PsRunner = (args: string[], env: Readonly<Record<string, string>>) => string | Promise<string>;
 
@@ -32,6 +32,12 @@ export type ProofResult =
 export interface ProveOptions {
   ps?: PsRunner;
   uid?: number;
+  /**
+   * How long each `ps` may take (default 5 s): the executor passes its discovery's, sized from the
+   * last good scan, so a proof on a loaded machine waits as long as a scan would (never the event loop:
+   * `ps` runs asynchronously).
+   */
+  timeoutMs?: number;
 }
 
 const MAX_ANCESTOR_HOPS = 30;
@@ -42,7 +48,7 @@ export function psProofEnv(path = process.env.PATH ?? '/usr/bin:/bin'): Record<s
   return { LC_ALL: 'C', TZ: 'UTC', PATH: path };
 }
 
-function defaultRunPs(args: string[], env: Readonly<Record<string, string>>): Promise<string> {
+function defaultRunPs(args: string[], env: Readonly<Record<string, string>>, timeoutMs: number = PS_TIMEOUT.minMs): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       'ps',
@@ -50,7 +56,8 @@ function defaultRunPs(args: string[], env: Readonly<Record<string, string>>): Pr
       {
         encoding: 'utf8',
         env,
-        timeout: 5_000,
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
         maxBuffer: 32 * 1024 * 1024,
       },
       (err, stdout) => {
@@ -121,7 +128,7 @@ export async function proveCallerProcess(
     return fail('unproven', 'process proof is unavailable without a user id');
   }
 
-  const runPs = opts.ps ?? defaultRunPs;
+  const runPs: PsRunner = opts.ps ?? ((args, env) => defaultRunPs(args, env, opts.timeoutMs));
   const env = psProofEnv();
 
   // Pass 1: numeric-only, UID-filtered snapshot (no free-text column -> immune to argv newline spoofing).

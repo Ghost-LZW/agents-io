@@ -345,12 +345,13 @@ describe('a blocked period across an executor restart (observe-only §6)', () =>
     const init = await evs.until((e) => e.filter((x) => x.body.t === 'turn.started'));
     const cursor = (init[0]!.native as { obs: ObsCursor }).obs;
 
-    // Partial herdr timeout on pane process-info: HerdrScan reports incomplete: true, Discovery marks evidenceUnavailable (never blocked), live session stays alive!
+    // Partial herdr timeout on pane process-info: HerdrScan reports incomplete: true; the process herdr
+    // answered for before keeps that pane, marked herdrStale (never blocked, never read-only), live session stays alive!
     processInfoFails = true;
     const scanPartial = await observer.scan();
-    expect(scanPartial[0]!.evidenceUnavailable).toBe(true);
     expect(scanPartial[0]!.blocked).toBeUndefined();
-    expect(scanPartial[0]!.entry.note).toBe('herdr did not answer');
+    expect(scanPartial[0]!.entry).toMatchObject({ herdrStale: true, bound: true, nativeId: agId, where: { mux: 'herdr', pane: 'w1:p1' } });
+    expect(scanPartial[0]!.entry.note).toBeUndefined();
     const herdrRes = await observer.discovery.herdr!.scan([4001], () => [4001, 101, 50]);
     expect(herdrRes.answered).toBe(true);
     expect(herdrRes.incomplete).toBe(true);

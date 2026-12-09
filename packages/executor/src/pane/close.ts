@@ -29,14 +29,19 @@ import type { PaneHerdr, PaneServer } from './herdr.js';
 
 export interface CloseDeps {
   herdr: PaneHerdr;
-  /** Whether the pid is there and not a zombie. */
-  alive(pid: number): boolean;
-  /** `ps` of the pid: its start time (epoch seconds) and command line. */
-  proc(pid: number): { startSec: number; command: string } | undefined;
+  /** Whether the pid is there and not a zombie (asynchronous: `ps` never holds the event loop). */
+  alive(pid: number): boolean | Promise<boolean>;
+  /** `ps` of the pid: its start time (epoch seconds) and command line (asynchronous, as `alive`). */
+  proc(pid: number): ProcStat | undefined | Promise<ProcStat | undefined>;
   /** Whether `command` (the process `pid` with start `startSec`) is what agents-io launched in `t`: its harness, or its launcher. */
   launched(t: TabRecord, pid: number, command: string, startSec: number): boolean;
   kill(pid: number, sig: 'SIGTERM' | 'SIGKILL'): void;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+export interface ProcStat {
+  startSec: number;
+  command: string;
 }
 
 export type Own =
@@ -47,16 +52,16 @@ export type Own =
   | { ours: 'unknown'; why: string };
 
 /** The journaled process, alive with its start time and running what agents-io launched (never a shell). */
-export function liveOurs(d: CloseDeps, t: TabRecord): boolean {
-  if (t.pid === undefined || t.start === undefined || !d.alive(t.pid)) return false;
-  const stat = d.proc(t.pid);
+export async function liveOurs(d: CloseDeps, t: TabRecord): Promise<boolean> {
+  if (t.pid === undefined || t.start === undefined || !(await d.alive(t.pid))) return false;
+  const stat = await d.proc(t.pid);
   if (!stat || Math.abs(stat.startSec - t.start) > 1) return false;
   return d.launched(t, t.pid, stat.command, stat.startSec);
 }
 
 /** The journaled process is agents-io's launcher (`pane-launch`, before its `exec`): no agent runs there yet. */
-export function launcherRuns(d: CloseDeps, t: TabRecord): boolean {
-  return t.pid !== undefined && /(^|\s)pane-launch(\s|$)/.test(d.proc(t.pid)?.command ?? '');
+export async function launcherRuns(d: CloseDeps, t: TabRecord): Promise<boolean> {
+  return t.pid !== undefined && /(^|\s)pane-launch(\s|$)/.test((await d.proc(t.pid))?.command ?? '');
 }
 
 /** The own check (above), on a fresh `pane list`. */
@@ -67,7 +72,7 @@ export async function ownCheck(d: CloseDeps, t: TabRecord): Promise<Own> {
   const server = c.server;
   const panes = await d.herdr.panes(server);
   if (!panes) return { ours: 'unknown', why: 'herdr did not answer pane list' };
-  const live = liveOurs(d, t);
+  const live = await liveOurs(d, t);
   const listed = panes.find((p) => p.terminal === t.terminal);
   if (listed) {
     const info = await d.herdr.processInfo(server, listed.pane);
@@ -106,28 +111,28 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function endProcess(d: CloseDeps, t: TabRecord, o: { waitMs: number; pollMs?: number; force?: boolean; quiet: () => boolean; quietMs?: number; sig(sig: 'SIGTERM' | 'SIGKILL'): void }): Promise<'gone' | 'alive' | 'not_ours'> {
   const pid = t.pid!;
   const poll = o.pollMs ?? 250;
-  if (!liveOurs(d, t)) return d.alive(pid) ? 'not_ours' : 'gone';
+  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'not_ours' : 'gone';
   o.sig('SIGTERM');
   try {
     d.kill(pid, 'SIGTERM');
   } catch {}
   const wait = async (ms: number) => {
     const until = Date.now() + ms;
-    while (d.alive(pid) && Date.now() < until) await sleep(poll);
-    return !d.alive(pid);
+    while ((await d.alive(pid)) && Date.now() < until) await sleep(poll);
+    return !(await d.alive(pid));
   };
   if (await wait(o.waitMs)) return 'gone';
   if (!o.force) return 'alive';
   // Never mid-write: SIGKILL only once its transcript stopped growing (bounded), and only while it is still ours.
   const until = Date.now() + (o.quietMs ?? 10_000);
   let quiet = o.quiet();
-  while (!quiet && d.alive(pid) && Date.now() < until) {
+  while (!quiet && (await d.alive(pid)) && Date.now() < until) {
     await sleep(poll);
     quiet = o.quiet();
   }
-  if (!d.alive(pid)) return 'gone';
+  if (!(await d.alive(pid))) return 'gone';
   if (!quiet) return 'alive';
-  if (!liveOurs(d, t)) return d.alive(pid) ? 'not_ours' : 'gone';
+  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'not_ours' : 'gone';
   o.sig('SIGKILL');
   try {
     d.kill(pid, 'SIGKILL');
@@ -154,7 +159,7 @@ export async function closePane(d: CloseDeps, t: TabRecord): Promise<{ result: '
   });
 }
 
-/** Signal 0 and `ps` state: a zombie (`Z`) has ended (herdr reaps it later). */
-export function aliveNotZombie(alive: (pid: number) => boolean, state: (pid: number) => string | undefined): (pid: number) => boolean {
-  return (pid) => alive(pid) && !(state(pid) ?? '').startsWith('Z');
+/** Signal 0 and `ps` state: a zombie (`Z`) has ended (herdr reaps it later). `ps` runs only for a pid signal 0 finds. */
+export function aliveNotZombie(alive: (pid: number) => boolean, state: (pid: number) => string | undefined | Promise<string | undefined>): (pid: number) => Promise<boolean> {
+  return async (pid) => alive(pid) && !((await state(pid)) ?? '').startsWith('Z');
 }

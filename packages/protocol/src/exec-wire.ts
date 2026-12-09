@@ -564,6 +564,12 @@ export const ExecObserved = Type.Object(
     state: Type.String(),
     input: Type.String(),
     note: Type.Optional(Type.String()),
+    /**
+     * herdr did not answer for its pane in the executor's last scan: `where.pane`, `state` and
+     * `input` are what herdr said last for the same process (a slow herdr flips nothing). A change of
+     * this flag alone raises no `rev`, so the host may see it late.
+     */
+    herdrStale: Type.Optional(Type.Boolean()),
     /** Feature `origin` (SI-3, OV-8): registry metadata only (never titles or content). */
     version: Type.Optional(Type.String({ maxLength: 64 })),
     client: Type.Optional(Type.String({ maxLength: 64 })),
@@ -582,10 +588,27 @@ export const EXEC_OBSERVED_LIMITS = { maxEntries: 512, minMs: 2_000 } as const;
 export const EXEC_OBSERVED_LEGACY_MAX_ENTRIES = 64 as const;
 
 /**
+ * A kept list the executor could not confirm (its scans fail: `ps` does not answer on a loaded
+ * machine): failing `since` (epoch ms), `reason` in one line. Its entries are the last good scan's.
+ */
+export const ExecObservedStale = Type.Object({ since: Count, reason: Type.String({ maxLength: 512 }) }, { additionalProperties: true });
+export type ExecObservedStale = Static<typeof ExecObservedStale>;
+
+/**
  * Executor → host, whenever its list of terminal agents changed (at most every 2 s): the whole list
  * each time, `rev` rising per executor process. The host keeps the last one per machine.
+ *
+ * Newer, optional: `scannedAt` (epoch ms) the good scan the list is from; `stale` when the scans
+ * after it fail. A failing executor sends one frame with `stale` (same `rev`, same entries) when it
+ * starts failing and one without when it lists again; it never sends an empty list it did not scan.
  */
-export const ExecObservedFrame = Type.Object({ t: Type.Literal('observed'), rev: Count, list: Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries }) });
+export const ExecObservedFrame = Type.Object({
+  t: Type.Literal('observed'),
+  rev: Count,
+  list: Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries }),
+  scannedAt: Type.Optional(Count),
+  stale: Type.Optional(ExecObservedStale),
+});
 export type ExecObservedFrame = Static<typeof ExecObservedFrame>;
 
 /**
@@ -624,6 +647,13 @@ export const ExecHello = Type.Object({
   observed: Type.Optional(Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries })),
   /** The `rev` of `observed`. */
   observedRev: Type.Optional(Count),
+  /**
+   * Newer: `unknown` when the executor observes but has not listed its terminal agents yet (its
+   * first scan has not succeeded: no `observed`, no `observedRev`). The host keeps the machine's last
+   * list, marked stale, instead of replacing it with an empty one; the `observed` frame that follows
+   * the first good scan replaces it. Absent with no `observed`: the executor observes nothing.
+   */
+  observedState: Type.Optional(Type.Literal('unknown')),
   /** Feature `pane`: whether it can start an agent in a new herdr tab now (`ExecPaneInfo`); absent from an executor without the feature. */
   pane: Type.Optional(ExecPaneInfo),
   /** Feature `update`: keeper-managed / update status at connect time. */

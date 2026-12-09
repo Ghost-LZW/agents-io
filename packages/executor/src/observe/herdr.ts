@@ -12,8 +12,9 @@ import { resolveExecutableWithEnv } from '../shell-path.js';
  *
  * herdr's CLI prints a JSON envelope `{"id": …, "result": …}` (`session list --json` prints its
  * object bare). Every call runs asynchronously (`execFile`: a slow herdr never holds the executor's
- * event loop, its links, acks and pings) and is bounded (1 s), and a whole scan is bounded too (2 s:
- * calls past it are not made); one that fails, times out or is not made makes that server, or herdr,
+ * event loop, its links, acks and pings) and is bounded (1 s, more while herdr answers slowly: three
+ * times its latency, at most 5 s), and a whole scan is bounded too (2 s, or two calls' worth: calls
+ * past it are not made); one that fails, times out or is not made makes that server, or herdr,
  * "did not answer" for this scan, never an error. One scan runs at a time. `title` and `terminal_title*` are never kept
  * (they are generated from the conversation, OV-8); `foreground_processes` is never kept either
  * (argv is read only from `ps`, OV-1).
@@ -163,6 +164,8 @@ export interface HerdrClientOptions {
   timeoutMs?: number;
   /** One whole scan (default 2 s): calls past it are not made. */
   budgetMs?: number;
+  /** The most a call's timeout grows to on a slow herdr (default 5 s); a scan's budget grows to twice that at most. */
+  maxTimeoutMs?: number;
 }
 
 /** A pane matched to a listed process. */
@@ -183,8 +186,11 @@ export interface HerdrScan {
 export class HerdrClient {
   readonly path: string;
   private readonly exec: HerdrExec;
-  private readonly timeoutMs: number;
-  private readonly budgetMs: number;
+  private readonly baseTimeoutMs: number;
+  private readonly baseBudgetMs: number;
+  private readonly maxTimeoutMs: number;
+  /** How long herdr took to answer lately (a call that timed out counts as at least its timeout). */
+  private latencyMs = 0;
   /** The running scan (one at a time). */
   private scanning: Promise<HerdrScan> | undefined;
   /** `server\0pane` → the revision and shell pid last read: process-info is asked again only when the revision moved. */
@@ -197,8 +203,32 @@ export class HerdrClient {
   constructor(o: HerdrClientOptions = {}) {
     this.path = o.path ?? 'herdr';
     this.exec = o.exec ?? execHerdr;
-    this.timeoutMs = o.timeoutMs ?? 1000;
-    this.budgetMs = o.budgetMs ?? 2000;
+    this.baseTimeoutMs = o.timeoutMs ?? 1000;
+    this.baseBudgetMs = o.budgetMs ?? 2000;
+    this.maxTimeoutMs = Math.max(this.baseTimeoutMs, o.maxTimeoutMs ?? 5000);
+  }
+
+  /**
+   * One call's timeout, sized from herdr's latency as `ps`'s is: `max(base, 3x latency)`, at most
+   * `maxTimeoutMs`. A herdr slowed by a loaded machine gets more time instead of "did not answer" on
+   * every scan; one that answers fast again gets the base back.
+   */
+  get timeoutMs(): number {
+    return Math.min(this.maxTimeoutMs, Math.max(this.baseTimeoutMs, Math.ceil(this.latencyMs * 3)));
+  }
+
+  /** One scan's budget: the base, or room for two calls at the current timeout, whichever is more. */
+  get budgetMs(): number {
+    return Math.max(this.baseBudgetMs, Math.min(2 * this.maxTimeoutMs, 2 * this.timeoutMs));
+  }
+
+  private async timed(argv: readonly string[], timeoutMs: number): Promise<string | undefined> {
+    const t0 = Date.now();
+    const out = await this.exec(this.path, argv, timeoutMs);
+    const took = Date.now() - t0;
+    if (out !== undefined) this.latencyMs = took;
+    else if (took >= timeoutMs - 5) this.latencyMs = Math.max(this.latencyMs, timeoutMs);
+    return out;
   }
 
   private async run(server: HerdrServer | undefined, args: string[], deadline = Infinity): Promise<string | undefined> {
@@ -208,7 +238,7 @@ export class HerdrClient {
     const left = deadline - Date.now();
     if (left <= 0) return undefined; // the operation's time is up: this call "did not answer"
     this.calls.push(argv);
-    return this.exec(this.path, argv, Math.min(this.timeoutMs, left));
+    return this.timed(argv, Math.min(this.timeoutMs, left));
   }
 
   /** The running servers (`session list --json`); `undefined` when herdr did not answer. */

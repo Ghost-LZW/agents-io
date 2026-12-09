@@ -21,7 +21,7 @@ import { paneDriverFor } from './pane/drivers.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
-import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery } from './observe/discover.js';
+import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
@@ -53,7 +53,7 @@ export interface RunOptions {
   timers?: DialerOptions['timers'];
   adapterDeadlineMs?: { open: number; other: number };
   /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`), typed input's pace. */
-  observe?: { ps?: () => string; proofPs?: PsRunner; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
+  observe?: { ps?: DiscoverOptions['ps']; proofPs?: PsRunner; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
@@ -160,11 +160,12 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         hiddenHostedOwners: () => obs.discovery.hiddenHostedOwners(),
         lastScanAt: () => obs.discovery.lastScanAt(),
         scanRev: () => obs.rev,
+        // A scan newer than the caller, shared with every other caller; while scans fail, not before the next one is due.
         rescan: async () => {
-          await obs.scan();
+          await obs.snapshot(obs.failed ? obs.nextDelayMs() : 0);
         },
       };
-      return proveCallerProcess(pid, nonce, source, o.observe?.proofPs ? { ps: o.observe.proofPs } : {});
+      return proveCallerProcess(pid, nonce, source, { timeoutMs: obs.discovery.psTimeoutMs(), ...(o.observe?.proofPs ? { ps: o.observe.proofPs } : {}) });
     },
   });
   let resolveObserverReady!: () => void;
@@ -242,13 +243,14 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         let last: { at: number; d: Discovery } | undefined;
         const scan = async (maxAgeMs: number): Promise<Discovery | undefined> => {
           if (last && Date.now() - last.at < maxAgeMs) return last.d;
-          const d = await scanNow();
+          const d = await scanNow(maxAgeMs);
           last = d ? { at: Date.now(), d } : undefined;
           return d;
         };
-        const scanNow = async (): Promise<Discovery | undefined> => {
+        const scanNow = async (maxAgeMs: number): Promise<Discovery | undefined> => {
           if (observer) {
-            await observer.scan();
+            // The shared scan (one in flight; a failed attempt counts as fresh): a burst of checks while `ps` fails runs no `ps` each.
+            await observer.snapshot(maxAgeMs);
             return observer.failed ? undefined : observer.discovery;
           }
           // Its instances' own config/home dirs too: where their registry files or transcripts live.

@@ -21,6 +21,7 @@ import {
   type ExecInventoryEntry,
   type ExecObserved,
   type ExecObservedFrame,
+  type ExecObservedStale,
   type ExecPaneInfo,
   type ExecQueryResult,
   type ExecReleaseOffer,
@@ -92,6 +93,13 @@ export interface ObservedView extends ExecObserved {
   /** The machine's list `rev` and when it came. */
   rev: number;
   at: number;
+  /** When the executor's good scan this list is from ended (epoch ms), when it said so. */
+  scannedAt?: number;
+  /**
+   * The list is kept, not confirmed: the executor's scans fail (`ps` does not answer), or it has not
+   * listed its terminal agents yet since it started; since when, and why. Its entries are the last good list's.
+   */
+  stale?: ExecObservedStale;
   /** The host session that adopted it, if any. */
   session?: string;
   /** Last automatic follow/adopt refusal for this terminal agent, cleared on adoption or exit. */
@@ -1409,8 +1417,11 @@ export class ExecutorHost {
     } else {
       this.recordUpdateReport(machineId, { managed: false, state: 'unsupported' });
     }
-    // An executor that observes nothing (off, or older) has no terminal agents: its last list goes.
-    this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
+    // An executor that has not listed its terminal agents yet (its first scan has not succeeded) says
+    // so: the machine's last list stays, marked stale, never replaced by an empty one it did not scan.
+    // One that observes nothing (off, or older) has no terminal agents: its last list goes.
+    if (hello.observed === undefined && hello.observedState === 'unknown') this.markObservedStale(machineId, { since: Date.now(), reason: 'the executor has not listed its terminal agents yet since it started' });
+    else this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
 
     const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, machineId) as { bid: string }[]).map((r) => r.bid);
     const routes = bids.map((bid) => this.route(bid)!);
@@ -1791,7 +1802,7 @@ export class ExecutorHost {
 
   /** An executor's `observed` frame: its whole list now. */
   observed(link: LinkHandle, f: ExecObservedFrame): void {
-    this.storeObserved(link.machineId, f.rev, f.list);
+    this.storeObserved(link.machineId, f.rev, f.list, { ...(f.scannedAt !== undefined ? { scannedAt: f.scannedAt } : {}), ...(f.stale ? { stale: f.stale } : {}) });
   }
 
   private notifyObservedChange(machineId?: string): void {
@@ -1808,12 +1819,26 @@ export class ExecutorHost {
     this.notifyObservedChange(machineId);
   }
 
-  private storeObserved(machineId: string, rev: number, list: ExecObserved[]): void {
+  /**
+   * Keep a machine's stored list as it is and mark it stale (a restarted executor that has not
+   * listed yet): only the first mark counts (`since` stays); a machine with no list stays without one.
+   */
+  private markObservedStale(machineId: string, stale: ExecObservedStale): void {
+    const r = this.db.prepare('UPDATE module_executors_observed SET stale_json = ? WHERE tenant = ? AND machine_id = ? AND stale_json IS NULL').run(JSON.stringify(stale), TENANT, machineId) as { changes?: number | bigint };
+    if (Number(r.changes ?? 0) === 0) return;
+    this.invalidateObserved();
+    const m = this.enroll.machineById(machineId);
+    if (m && m.state === 'approved' && this.isLive(machineId)) this.notifyObservedChange(machineId);
+  }
+
+  private storeObserved(machineId: string, rev: number, list: ExecObserved[], o: { scannedAt?: number; stale?: ExecObservedStale } = {}): void {
     // Defense-in-depth (EX-9): subagents are never stored as standalone observed agents.
     const filtered = list.filter((e) => !isObservedSubagent(e));
     this.db
-      .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
-      .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now());
+      .prepare(
+        'INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at, stale_json, scanned_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at, stale_json = excluded.stale_json, scanned_at = excluded.scanned_at',
+      )
+      .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now(), o.stale ? JSON.stringify({ since: o.stale.since, reason: o.stale.reason }) : null, o.scannedAt ?? null);
     const present = new Set(filtered.flatMap((e) => (e.bound && e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
     for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
     this.invalidateObserved();
@@ -1885,7 +1910,7 @@ export class ExecutorHost {
   }
 
   private buildObservedLists(): ObservedView[] {
-    const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number }[];
+    const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number; stale_json?: string | null; scanned_at?: number | null }[];
     const adopted = new Map<string, string>();
     for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
       for (const id of JSON.parse(r.native_ids) as string[]) adopted.set(`${r.machine_id}/${id}`, r.session_key);
@@ -1900,6 +1925,11 @@ export class ExecutorHost {
       try {
         list = JSON.parse(r.list_json) as ExecObserved[];
       } catch {}
+      let stale: ExecObservedStale | undefined;
+      try {
+        stale = r.stale_json ? (JSON.parse(r.stale_json) as ExecObservedStale) : undefined;
+      } catch {}
+      const scannedAt = typeof r.scanned_at === 'number' ? r.scanned_at : undefined;
       for (const e of list) {
         if (isObservedSubagent(e)) continue;
         // Only bound entries own a conversation key; unbound duplicate panes sharing a nativeId must
@@ -1914,6 +1944,8 @@ export class ExecutorHost {
           machineLive: this.isLive(m.machine_id),
           rev: r.rev,
           at: r.at,
+          ...(scannedAt !== undefined ? { scannedAt } : {}),
+          ...(stale ? { stale } : {}),
           ...(session ? { session } : {}),
           ...(err ? { adoptError: { code: err.code, message: err.message } } : {}),
         });
