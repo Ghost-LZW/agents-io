@@ -375,15 +375,7 @@ export function readPaneDefault(path: string): 'pane' | 'headless' | undefined {
   }
 }
 
-/**
- * `aio exec pane default pane|headless` (session-placement §5.3): writes `pane.default` into the
- * config file (0600), every other key kept; the file must pass the schema afterwards. The running
- * executor says it at its next connection.
- */
-export function writePaneDefault(path: string, value: 'pane' | 'headless'): void {
-  const file = readConfigFile(path);
-  const next = { ...file, pane: { ...(file.pane ?? {}), default: value } };
-  if (!Value.Check(ExecutorConfigSchema, next)) throw new ConfigError(`${path}: pane.default ${value} does not fit the config`);
+function writeExecutorConfigAtomic(path: string, next: ExecutorConfigFile): void {
   // A temporary file renamed over it: a crash mid-write leaves the old config, never half of one.
   const tmp = `${path}.${process.pid}.tmp`;
   try {
@@ -394,6 +386,42 @@ export function writePaneDefault(path: string, value: 'pane' | 'headless'): void
     rmSync(tmp, { force: true });
     throw e;
   }
+}
+
+/**
+ * `aio exec pane default pane|headless` (session-placement §5.3): writes `pane.default` into the
+ * config file (0600), every other key kept; the file must pass the schema afterwards. The running
+ * executor says it at its next connection.
+ */
+export function writePaneDefault(path: string, value: 'pane' | 'headless'): void {
+  const file = readConfigFile(path);
+  const next = { ...file, pane: { ...(file.pane ?? {}), default: value } };
+  if (!Value.Check(ExecutorConfigSchema, next)) throw new ConfigError(`${path}: pane.default ${value} does not fit the config`);
+  writeExecutorConfigAtomic(path, next);
+}
+
+/**
+ * `aio exec pane startup-policy set|clear`: writes or removes `pane.startupPolicy` in the executor
+ * config file (0600), every other key kept; the file must pass the schema afterwards.
+ */
+export function writePaneStartupPolicy(path: string, policy: PaneStartupPolicy | undefined): void {
+  const file = readConfigFile(path);
+  const bad = policy ? badPaneStartupPolicy(policy) : undefined;
+  if (bad) throw new ConfigError(`${path}: pane.startupPolicy ${bad}`);
+  let nextPane: ExecutorConfigFile['pane'];
+  if (policy !== undefined && Object.keys(policy).length > 0) {
+    nextPane = { ...(file.pane ?? {}), startupPolicy: policy };
+  } else if (file.pane) {
+    const { startupPolicy: _old, ...restPane } = file.pane;
+    nextPane = Object.keys(restPane).length > 0 ? restPane : undefined;
+  }
+  const { pane: _oldPane, ...restFile } = file;
+  const next = nextPane ? { ...restFile, pane: nextPane } : restFile;
+  if (!Value.Check(ExecutorConfigSchema, next)) {
+    const first = [...Value.Errors(ExecutorConfigSchema, next)][0];
+    throw new ConfigError(`${path}: pane.startupPolicy ${first ? `${first.path} ${first.message}` : 'does not fit the config'}`);
+  }
+  writeExecutorConfigAtomic(path, next);
 }
 
 /**
@@ -412,15 +440,7 @@ export function writeModelsSource(path: string, value: ModelSourceSection | unde
   }
   const bad = value ? badModelSource(value) : undefined;
   if (bad) throw new ConfigError(`models.${bad}`);
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (e) {
-    rmSync(tmp, { force: true });
-    throw e;
-  }
+  writeExecutorConfigAtomic(path, next);
 }
 
 /**

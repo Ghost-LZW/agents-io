@@ -722,9 +722,14 @@ Claude Code instance of this config (same name, executable, config dir, settings
 `env:NAME` values from `.env.live` resolve there too); `aio new --pane "…"` opens the tab through it,
 and a create without `--pane` still runs in the daemon. `{ "local": { "pane": { "default": "pane" },
 "observe": false } }` sets its default and keeps it from listing this machine's terminal agents
-(`aio exec pane default` is for other machines). `aio sessions` shows `· pane herdr w1:p3` while the
-agent runs there, `aio executor list` `pane: herdr ready (default headless)`. `aio executor revoke
-local` turns it off and `aio executor approve local` back on.
+(`aio exec pane default` is for other machines). Use `aio pane startup-policy [--local | --agent <name>] [set ... | clear] [--json]`
+to inspect or edit `executors.local.pane.startupPolicy` or per-agent `agents.<name>.startupPolicy` in
+`aio.config.json`, and `aio exec pane startup-policy [set ... | clear] [--json]` on remote executor
+machines. `aio sessions` shows `· pane herdr w1:p3` while the agent runs there, `aio executor list`
+`pane: herdr ready (default headless)` (reporting only multiplexer state from the executor wire; CLI
+fix hints state only the general multiplexer commands `herdr` and `herdr workspace create`, since
+`agents-io` does not manage or assume an outer supervisor or installer). `aio executor revoke local`
+turns it off and `aio executor approve local` back on.
 
 On any machine with the executor, `aio exec observe` lists the Claude Code sessions someone started by
 hand in a terminal there (bound to their conversation, or unbound with the reason), and
@@ -741,7 +746,7 @@ arm64), run there:
 curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
 ```
 
-On box-a everything is then `aio exec <op> …` (`join`, `run`, `status`, `observe`, `pane default`; `aio exec --help`
+On box-a everything is then `aio exec <op> …` (`join`, `run`, `status`, `observe`, `pane default`, `pane startup-policy`, `models`; `aio exec --help`
 lists the options). Running the line again updates the executor; restart `aio exec run` between turns
 (a turn in flight when it stops is settled ambiguous, never rerun).
 
@@ -979,10 +984,14 @@ aio backend list | key <id> [--read] | rotate <id> [--read] | revoke <id> [--rea
                                                               (backends and their keys; a key is printed once, on stdout;
                                                                --read: the backend's read key, which only observes)
 aio console-link                                              (one-time console login URL)
-aio tenant add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>] | list [--json] | stop <name> | start <name> | remove <name> [--purge]
+aio tenant add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>] [--json] | list [--json] | stop <name> | start <name> | remove <name> [--purge]
 aio --tenant <name> <command …>                               (or $AIO_TENANT: any command against that tenant's home)
+aio pane startup-policy [--local | --agent <name>] [set … | clear] [--config <path>] [--json]
+                                                              (read, update, or clear pane startup prompt policy in aio.config.json)
+aio secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>]
+                                                              (manage this machine's named-secret store; values via stdin only)
 aio acp --client <name> [--token-file <path>] [--session <key>]   (module acp-server: ACP on stdio, for an editor or t3code)
-aio exec join <invite link> [--no-run] | run | status [--json] | observe [--follow <ref>] [--json]
+aio exec join <invite link> [--no-run] | run | status [--json] | observe [--follow <ref>] [--json] | pane (default [pane|headless] | startup-policy [set … | clear]) [--json] | models [set … | clear] [--json]
                                                               (the executor, on a machine that runs harnesses for a host
                                                                elsewhere; hands over to its program, see "Executors" above)
 ```
@@ -1157,8 +1166,9 @@ aio exec join <invite link> [--no-run] | run | status [--json] | observe [--foll
   its first turn was followed), `aio run` (the `run.ended` frame with `answer`; `--detach`: `runId`,
   `state`, `wait`), `aio answer`, `aio watch`, `aio wait` (the notice, or the list),
   `aio notify` (one notice per line), `aio schedule list | remove`, `aio ack`, `aio tenant add | start
-  | stop | remove`, `aio exec status` and `aio exec panes clean`. Without it the output is as
-  before.
+  | stop | remove`, `aio secret set | list | rm`, `aio pane startup-policy`, `aio exec status`,
+  `aio exec pane default`, `aio exec pane startup-policy`, `aio exec models`, and `aio exec panes clean`.
+  Without it the output is as before.
 - `--dry-run` on `aio archive`, `aio unarchive` and `aio close` (as on `aio panes clean`): each
   session as it is now (state, a running turn, queued inputs, a herdr tab), nothing changed; exit 65
   when a key is not known (what the real command would answer `not_found`).

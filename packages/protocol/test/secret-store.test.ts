@@ -347,6 +347,55 @@ describe('SecretStore & aio secret CLI #CP-1', () => {
       expect(await runSecretCli(['rm', 'svc_tok', '--dir', dir], { stdout: stdout.stream, stderr: stderr.stream })).toBe(1);
       expect(await runSecretCli(['get', 'tty_tok', '--dir', dir], { stdout: stdout.stream, stderr: stderr.stream })).toBe(2);
     }
+
+    // set --json & rm --json (success, error, not-found; never leaks secret value)
+    {
+      const jsonSecret = 'json_secret_value_never_printed';
+      const stdin = new MockStdin(false);
+      const stdout = makeRecorder();
+      const stderr = makeRecorder();
+      const p = runSecretCli(['set', 'json_tok', '--dir', dir, '--json'], {
+        stdin,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+      });
+      stdin.emit('data', Buffer.from(`${jsonSecret}\n`));
+      stdin.emit('end');
+      expect(await p).toBe(0);
+      expect(stderr.text()).toBe('');
+      expect(stdout.text()).not.toContain(jsonSecret);
+      expect(JSON.parse(stdout.text())).toEqual({ ok: true, dir, name: 'json_tok', saved: true });
+
+      const badNameOut = makeRecorder();
+      const badNameErr = makeRecorder();
+      expect(await runSecretCli(['set', 'bad/name', '--dir', dir, '--json'], { stdout: badNameOut.stream, stderr: badNameErr.stream })).toBe(1);
+      expect(badNameErr.text()).toBe('');
+      expect(JSON.parse(badNameOut.text())).toMatchObject({ ok: false, error: expect.stringContaining('invalid secret name') });
+
+      const missingArgOut = makeRecorder();
+      const missingArgErr = makeRecorder();
+      expect(await runSecretCli(['set', '--dir', dir, '--json'], { stdout: missingArgOut.stream, stderr: missingArgErr.stream })).toBe(2);
+      expect(missingArgErr.text()).toBe('');
+      expect(JSON.parse(missingArgOut.text())).toMatchObject({ ok: false, error: expect.any(String) });
+
+      const rmOkOut = makeRecorder();
+      const rmOkErr = makeRecorder();
+      expect(await runSecretCli(['rm', 'json_tok', '--dir', dir, '--json'], { stdout: rmOkOut.stream, stderr: rmOkErr.stream })).toBe(0);
+      expect(rmOkErr.text()).toBe('');
+      expect(JSON.parse(rmOkOut.text())).toEqual({ ok: true, dir, name: 'json_tok', removed: true });
+
+      const rmMissOut = makeRecorder();
+      const rmMissErr = makeRecorder();
+      expect(await runSecretCli(['rm', 'json_tok', '--dir', dir, '--json'], { stdout: rmMissOut.stream, stderr: rmMissErr.stream })).toBe(1);
+      expect(rmMissErr.text()).toBe('');
+      expect(JSON.parse(rmMissOut.text())).toEqual({
+        ok: false,
+        dir,
+        name: 'json_tok',
+        removed: false,
+        error: 'secret "json_tok" not found',
+      });
+    }
   });
 
   it('does not create dir on read-only operations, never chmods symlinks, and refuses FIFOs without blocking #CP-1', async () => {

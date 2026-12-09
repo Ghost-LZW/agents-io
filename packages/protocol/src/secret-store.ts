@@ -586,9 +586,9 @@ async function readSecretFromStdin(
 }
 
 const SECRET_CLI_USAGE = `usage:
-  secret set <name> [--dir <path>]
+  secret set <name> [--dir <path>] [--json]
   secret list [--dir <path>] [--json]
-  secret rm <name> [--dir <path>]
+  secret rm <name> [--dir <path>] [--json]
 `;
 
 /**
@@ -600,12 +600,24 @@ export async function runSecretCli(argv: readonly string[], opts: RunSecretCliOp
   const stderr = opts.stderr ?? process.stderr;
   const stdin = opts.stdin ?? process.stdin;
   const parsed = parseSecretCliArgs(argv);
+  const wantJson = parsed.json || argv.includes('--json');
+
+  const emitError = (message: string, code: number): number => {
+    if (wantJson) stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+    else stderr.write(`${message}\n`);
+    return code;
+  };
 
   if (parsed.error) {
-    stderr.write(`${parsed.error}\n${SECRET_CLI_USAGE}`);
+    if (wantJson) stdout.write(`${JSON.stringify({ ok: false, error: parsed.error })}\n`);
+    else stderr.write(`${parsed.error}\n${SECRET_CLI_USAGE}`);
     return 2;
   }
   if (parsed.help || !parsed.subcommand) {
+    if (!parsed.help && wantJson) {
+      stdout.write(`${JSON.stringify({ ok: false, error: 'missing secret subcommand (set, list, rm)' })}\n`);
+      return 2;
+    }
     stdout.write(SECRET_CLI_USAGE);
     return parsed.help ? 0 : 2;
   }
@@ -622,34 +634,34 @@ export async function runSecretCli(argv: readonly string[], opts: RunSecretCliOp
 
   try {
     if (parsed.subcommand === 'set') {
-      if (parsed.json) {
-        stderr.write('--json is only supported with "list"\n');
-        return 2;
-      }
       if (parsed.positional.length !== 1) {
-        stderr.write(
+        return emitError(
           parsed.positional.length > 1
-            ? 'secret set takes only <name>; provide the secret value on stdin\n'
-            : 'usage: secret set <name> [--dir <path>]\n',
+            ? 'secret set takes only <name>; provide the secret value on stdin'
+            : 'usage: secret set <name> [--dir <path>] [--json]',
+          2,
         );
-        return 2;
       }
       const name = parsed.positional[0]!;
       assertSecretName(name);
       const read = await readSecretFromStdin(stdin, stderr, name);
       if (!read.ok) {
-        if (read.message) stderr.write(`${read.message}\n`);
+        if (read.message) return emitError(read.message, read.exitCode);
+        if (parsed.json) stdout.write(`${JSON.stringify({ ok: false, error: 'interrupted' })}\n`);
         return read.exitCode;
       }
       store.set(name, read.value);
-      stdout.write(`secret "${name}" saved\n`);
+      if (parsed.json) {
+        stdout.write(`${JSON.stringify({ ok: true, dir: store.dir, name, saved: true })}\n`);
+      } else {
+        stdout.write(`secret "${name}" saved\n`);
+      }
       return 0;
     }
 
     if (parsed.subcommand === 'list') {
       if (parsed.positional.length > 0) {
-        stderr.write('usage: secret list [--dir <path>] [--json]\n');
-        return 2;
+        return emitError('usage: secret list [--dir <path>] [--json]', 2);
       }
       const secrets = store.list();
       if (parsed.json) {
@@ -661,28 +673,35 @@ export async function runSecretCli(argv: readonly string[], opts: RunSecretCliOp
     }
 
     if (parsed.subcommand === 'rm') {
-      if (parsed.json) {
-        stderr.write('--json is only supported with "list"\n');
-        return 2;
-      }
       if (parsed.positional.length !== 1) {
-        stderr.write('usage: secret rm <name> [--dir <path>]\n');
-        return 2;
+        return emitError('usage: secret rm <name> [--dir <path>] [--json]', 2);
       }
       const name = parsed.positional[0]!;
       const removed = store.rm(name);
       if (!removed) {
-        stderr.write(`secret "${name}" not found\n`);
+        const error = `secret "${name}" not found`;
+        if (parsed.json) {
+          stdout.write(`${JSON.stringify({ ok: false, dir: store.dir, name, removed: false, error })}\n`);
+        } else {
+          stderr.write(`${error}\n`);
+        }
         return 1;
       }
-      stdout.write(`secret "${name}" removed\n`);
+      if (parsed.json) {
+        stdout.write(`${JSON.stringify({ ok: true, dir: store.dir, name, removed: true })}\n`);
+      } else {
+        stdout.write(`secret "${name}" removed\n`);
+      }
       return 0;
     }
 
-    stderr.write(`unknown secret subcommand "${parsed.subcommand}"\n${SECRET_CLI_USAGE}`);
+    if (parsed.json) {
+      stdout.write(`${JSON.stringify({ ok: false, error: `unknown secret subcommand "${parsed.subcommand}"` })}\n`);
+    } else {
+      stderr.write(`unknown secret subcommand "${parsed.subcommand}"\n${SECRET_CLI_USAGE}`);
+    }
     return 2;
   } catch (err) {
-    stderr.write(`${(err as Error).message}\n`);
-    return 1;
+    return emitError((err as Error).message, 1);
   }
 }

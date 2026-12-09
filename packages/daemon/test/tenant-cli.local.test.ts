@@ -11,10 +11,12 @@ import { cleanups, tmp } from './helpers.js';
 
 describe('aio tenant', () => {
   let out: string[];
+  let err: string[];
   beforeEach(() => {
     out = [];
+    err = [];
     vi.spyOn(console, 'log').mockImplementation((...a: unknown[]) => void out.push(a.map(String).join(' ')));
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => void err.push(a.map(String).join(' ')));
   });
   afterEach(() => vi.restoreAllMocks());
 
@@ -116,5 +118,16 @@ describe('aio tenant', () => {
     expect(await main(['--config', configPath, 'tenant', 'remove', 'dave', '--purge'], {})).toBe(0);
     expect(out.join('\n')).toBe('tenant dave: deleted');
     expect(existsSync(join(dir, 'tenants', 'dave'))).toBe(false);
+  });
+
+  it('add --json emits clean JSON on stdout with no prose on stderr', async () => {
+    const { dir, configPath } = hostDir();
+    expect(await main(['--config', configPath, 'tenant', 'add', 'alice', '--title', 'Alice', '--json'], {})).toBe(0);
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      name: 'alice',
+      dir: join(dir, 'tenants', 'alice'),
+      started: false,
+    });
   });
 });

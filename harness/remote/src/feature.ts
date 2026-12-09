@@ -1758,7 +1758,7 @@ function render(cmd: ExecutorCommand, v: unknown): string {
             m.pane?.state === 'no_workspace'
               ? '; fix: herdr workspace create'
               : m.pane?.state === 'not_running'
-                ? '; fix: herdr server'
+                ? '; fix: herdr'
                 : '';
           const pane = m.pane ? `\tpane: herdr ${m.pane.state.replaceAll('_', ' ')} (default ${m.pane.default}${paneFix})` : '';
           // Executor update status: `v0.1.0 (behind, offered)` or `v0.2.0 (current, automatic)`.

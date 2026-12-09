@@ -4,17 +4,27 @@ import { basename, delimiter, dirname, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  applyStartupPolicyUpdate,
   collectSkillInputsFromModules,
   flushAndExit,
+  formatStartupPolicy,
   hasCurrentSkill,
   installStdioEpipeGuard,
   runSecretCli,
   runSkillAction,
+  StartupPolicyCliError,
   type SkillCliAction,
   type SkillOpOptions,
 } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
-import { loadExecutorHarnessModules, readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
+import {
+  loadExecutorHarnessModules,
+  readConfigFile,
+  splitCommand,
+  writeModelsSource,
+  writePaneDefault,
+  writePaneStartupPolicy,
+} from './config.js';
 import { runExecutor, type RunningExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
@@ -57,10 +67,10 @@ import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json] | secret (set <name> | list [--json] | rm <name>) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | keep [--slots-dir <dir>] [--seed <dir>] [--link] [--probation <dur>] | version [--json] | check [--json] | update <source> [--sha256 <hex>] [--force] [--retry] [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | rollback [--wait] [--wait-probation] [--slots-dir <dir>] [--json] | keeper-reload [--slots-dir <dir>] [--json] | status [--slots-dir <dir>] [--json] | observe [--follow <ref>] [--json] | pane (default [pane|headless] | startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear]) [--json] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] [--json] | panes clean [--dry-run] [--json] | secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>] | skill (install | status | remove) [--dir <path>] [--json]   [--state <dir>] [--config <file>] [--verbose]
 exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 65 refused, 69 no keeper, 75 busy / executor runs here, 124 timeout`;
 
-const JSON_COMMANDS = new Set(['observe', 'status', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload', 'secret', 'skill']);
+const JSON_COMMANDS = new Set(['observe', 'status', 'pane', 'models', 'panes', 'version', 'check', 'update', 'rollback', 'keeper-reload', 'secret', 'skill']);
 const TIMEOUT_COMMANDS = new Set(['models', 'update', 'rollback', 'keeper-reload']);
 const SLOTS_COMMANDS = new Set(['keep', 'status', 'update', 'rollback', 'keeper-reload']);
 const WAIT_COMMANDS = new Set(['update', 'rollback']);
@@ -102,6 +112,12 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
         timeout: { type: 'string' },
         'dry-run': { type: 'boolean' },
         dir: { type: 'string' },
+        trust: { type: 'string' },
+        cosmetic: { type: 'string' },
+        'bypass-warning': { type: 'string' },
+        'api-key': { type: 'string' },
+        'trust-root': { type: 'string', multiple: true },
+        'clear-trust-roots': { type: 'boolean' },
       },
     });
   } catch (e) {
@@ -137,6 +153,12 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       'retry',
       'wait',
       'wait-probation',
+      'trust',
+      'cosmetic',
+      'bypass-warning',
+      'api-key',
+      'trust-root',
+      'clear-trust-roots',
     ] as const).find((flag) => values[flag] !== undefined);
     if (unsupported) {
       process.stderr.write(`${prog} secret: unsupported option --${unsupported}\n${USAGE}\n`);
@@ -170,6 +192,12 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       'wait',
       'wait-probation',
       'state',
+      'trust',
+      'cosmetic',
+      'bypass-warning',
+      'api-key',
+      'trust-root',
+      'clear-trust-roots',
     ] as const).find((flag) => values[flag] !== undefined);
     if (unsupported) {
       process.stderr.write(`${prog} skill: unsupported option --${unsupported}\n${USAGE}\n`);
@@ -191,7 +219,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if (values.dir !== undefined) return (process.stderr.write(`${prog}: --dir is an option of secret and skill\n${USAGE}\n`), 2);
   if (values.socket !== undefined) return (process.stderr.write(`${prog}: --socket is an option of pane-launch\n${USAGE}\n`), 2);
   if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
-  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, panes clean, secret, skill (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (values.json && !JSON_COMMANDS.has(cmd)) return (process.stderr.write(`${prog}: --json is an option of observe, status, pane, models, panes clean, secret, skill (and version, check, update, rollback, keeper-reload)\n${USAGE}\n`), 2);
+  if (cmd !== 'pane' && (values.trust !== undefined || values.cosmetic !== undefined || values['bypass-warning'] !== undefined || values['api-key'] !== undefined || values['trust-root'] !== undefined || values['clear-trust-roots'])) return (process.stderr.write(`${prog}: --trust, --cosmetic, --bypass-warning, --api-key, --trust-root and --clear-trust-roots are options of pane startup-policy\n${USAGE}\n`), 2);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined)) return (process.stderr.write(`${prog}: --list and --resolve are options of models set\n${USAGE}\n`), 2);
   if (!TIMEOUT_COMMANDS.has(cmd) && values.timeout !== undefined) return (process.stderr.write(`${prog}: --timeout is an option of models set, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
   if (!SLOTS_COMMANDS.has(cmd) && values['slots-dir'] !== undefined) return (process.stderr.write(`${prog}: --slots-dir is an option of keep, status, update, rollback, or keeper-reload\n${USAGE}\n`), 2);
@@ -314,7 +343,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
     return serve(stateDir, configPath, log, env);
   }
-  if (cmd === 'pane') return paneCommand(prog, configPath, rest);
+  if (cmd === 'pane') return paneCommand(prog, configPath, rest, values);
   if (cmd === 'panes') return panesCommand(prog, stateDir, configPath, rest, values['dry-run'] === true, values.json === true);
   if (cmd === 'models') return modelsCommand(prog, configPath, rest, values);
   if (cmd === 'observe') {
@@ -424,38 +453,138 @@ async function panesCommand(prog: string, stateDir: string, configPath: string, 
 }
 
 /**
- * `pane default [pane|headless]` (docs/design/session-placement §5.3, step 1b): what a create that
- * names this machine and says no pane gets, for a client that declares `session.pane` (the CLI, the
- * chat). Without a value it says the current one. Written into this machine's executor config; the
- * running executor tells its hosts at its next connection.
+ * `pane default [pane|headless]` (docs/design/session-placement §5.3, step 1b) and
+ * `pane startup-policy [set ... | clear]`: machine-level pane configuration in this machine's
+ * executor config (0600). `pane.default` is sent to hosts at the next connection; `pane.startupPolicy`
+ * is loaded when the executor starts (`restart` to apply it).
  */
-function paneCommand(prog: string, configPath: string, rest: string[]): number {
-  const [sub, value, ...more] = rest;
-  if (sub !== 'default' || more.length || (value !== undefined && value !== 'pane' && value !== 'headless')) return (process.stderr.write(`usage: ${prog} pane default [pane|headless]\n`), 2);
+function paneCommand(
+  prog: string,
+  configPath: string,
+  rest: string[],
+  v: {
+    json?: boolean;
+    trust?: string;
+    cosmetic?: string;
+    'bypass-warning'?: string;
+    'api-key'?: string;
+    'trust-root'?: string[];
+    'clear-trust-roots'?: boolean;
+  },
+): number {
+  const [sub, second, ...more] = rest;
+  const json = v.json === true;
   // Reached through the daemon's `aio exec`: the daemon is installed here, and if `aio serve` runs here, its own
   // executor (`executors.local`) is configured from aio's config, which this file is not.
   const viaDaemon = prog.startsWith('aio exec');
-  const serveNote = `${prog}: for the machine aio serve runs on (local), set executors.local.pane.default in aio's config instead; aio serve writes its own executor's config at every start\n`;
-  try {
-    if (value === undefined) {
-      const file = readConfigFile(configPath);
-      process.stdout.write(`${file.pane?.default ?? 'headless'}${file.pane?.default === undefined ? ' (not set)' : ''}\n`);
-      if (viaDaemon) process.stderr.write(serveNote);
-      return 0;
+  const serveNoteDefault = `${prog}: for the machine aio serve runs on (local), set executors.local.pane.default in aio's config instead; aio serve writes its own executor's config at every start\n`;
+  const serveNotePolicy = `${prog}: for the machine aio serve runs on (local), run \`aio pane startup-policy --local\` (or set executors.local.pane.startupPolicy in aio's config); aio serve writes its own executor's config at every start\n`;
+  const hasPolicyFlags =
+    v.trust !== undefined ||
+    v.cosmetic !== undefined ||
+    v['bypass-warning'] !== undefined ||
+    v['api-key'] !== undefined ||
+    v['trust-root'] !== undefined ||
+    v['clear-trust-roots'] === true;
+
+  const emitError = (message: string, code: number, note?: string): number => {
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+    } else {
+      process.stderr.write(`${message}\n`);
+      if (viaDaemon && note) process.stderr.write(note);
     }
-    writePaneDefault(configPath, value);
-  } catch (e) {
-    process.stderr.write(`${prog}: ${e instanceof Error ? e.message : String(e)}\n`);
-    if (viaDaemon) process.stderr.write(serveNote);
-    return 1;
+    return code;
+  };
+
+  if (sub === 'default') {
+    if (hasPolicyFlags || more.length || (second !== undefined && second !== 'pane' && second !== 'headless')) {
+      return emitError(`usage: ${prog} pane default [pane|headless] [--json]`, 2);
+    }
+    try {
+      if (second === undefined) {
+        const file = readConfigFile(configPath);
+        const configured = file.pane?.default;
+        if (json) {
+          process.stdout.write(`${JSON.stringify({ default: configured ?? 'headless', configured: configured !== undefined, configPath })}\n`);
+        } else {
+          process.stdout.write(`${configured ?? 'headless'}${configured === undefined ? ' (not set)' : ''}\n`);
+          if (viaDaemon) process.stderr.write(serveNoteDefault);
+        }
+        return 0;
+      }
+      writePaneDefault(configPath, second);
+    } catch (e) {
+      return emitError(json ? (e instanceof Error ? e.message : String(e)) : `${prog}: ${e instanceof Error ? e.message : String(e)}`, 1, serveNoteDefault);
+    }
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ default: second, configured: true, configPath })}\n`);
+    } else {
+      if (viaDaemon) process.stderr.write(serveNoteDefault);
+      process.stdout.write(
+        second === 'pane'
+          ? `a create that names this machine and says neither --pane nor --headless now runs in a new herdr tab here when herdr runs (read only from clients until pane input lands); the hosts hear it at the next connection (restart ${prog} run to say it now)\n`
+          : `a create that names this machine runs headless unless it says --pane; the hosts hear it at the next connection (restart ${prog} run to say it now)\n`,
+      );
+    }
+    return 0;
   }
-  if (viaDaemon) process.stderr.write(serveNote);
-  process.stdout.write(
-    value === 'pane'
-      ? `a create that names this machine and says neither --pane nor --headless now runs in a new herdr tab here when herdr runs (read only from clients until pane input lands); the hosts hear it at the next connection (restart ${prog} run to say it now)\n`
-      : `a create that names this machine runs headless unless it says --pane; the hosts hear it at the next connection (restart ${prog} run to say it now)\n`,
-  );
-  return 0;
+
+  if (sub === 'startup-policy') {
+    const policyUsage = `usage: ${prog} pane startup-policy [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--json]`;
+    if (more.length || (second !== undefined && second !== 'set' && second !== 'clear')) {
+      return emitError(policyUsage, 2);
+    }
+    if (second !== 'set' && hasPolicyFlags) {
+      return emitError(policyUsage, 2);
+    }
+    try {
+      if (second === undefined) {
+        const policy = readConfigFile(configPath).pane?.startupPolicy;
+        if (json) {
+          process.stdout.write(`${JSON.stringify({ startupPolicy: policy ?? {}, configured: policy !== undefined, configPath })}\n`);
+        } else {
+          process.stdout.write(`${formatStartupPolicy(policy)}\n`);
+          if (viaDaemon) process.stderr.write(serveNotePolicy);
+        }
+        return 0;
+      }
+      if (second === 'clear') {
+        writePaneStartupPolicy(configPath, undefined);
+        if (json) {
+          process.stdout.write(`${JSON.stringify({ startupPolicy: {}, configured: false, cleared: true, configPath })}\n`);
+        } else {
+          process.stdout.write(`startupPolicy cleared; restart ${prog} run to apply it\n`);
+          if (viaDaemon) process.stderr.write(serveNotePolicy);
+        }
+        return 0;
+      }
+      const current = readConfigFile(configPath).pane?.startupPolicy;
+      const nextPolicy = applyStartupPolicyUpdate(current, {
+        ...(v.trust !== undefined ? { trust: v.trust } : {}),
+        ...(v.cosmetic !== undefined ? { cosmetic: v.cosmetic } : {}),
+        ...(v['bypass-warning'] !== undefined ? { bypassWarning: v['bypass-warning'] } : {}),
+        ...(v['api-key'] !== undefined ? { apiKey: v['api-key'] } : {}),
+        ...(v['trust-root'] !== undefined ? { trustRoots: v['trust-root'] } : {}),
+        ...(v['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
+      });
+      writePaneStartupPolicy(configPath, nextPolicy);
+      if (json) {
+        process.stdout.write(`${JSON.stringify({ startupPolicy: nextPolicy ?? {}, configured: nextPolicy !== undefined, configPath })}\n`);
+      } else {
+        process.stdout.write(`${formatStartupPolicy(nextPolicy)}\nrestart ${prog} run to apply it\n`);
+        if (viaDaemon) process.stderr.write(serveNotePolicy);
+      }
+      return 0;
+    } catch (e) {
+      if (e instanceof StartupPolicyCliError) {
+        return emitError(json ? e.message : `${prog}: ${e.message}`, e.exitCode);
+      }
+      return emitError(json ? (e instanceof Error ? e.message : String(e)) : `${prog}: ${e instanceof Error ? e.message : String(e)}`, 1, serveNotePolicy);
+    }
+  }
+
+  return emitError(`usage: ${prog} pane (default [pane|headless] | startup-policy [set ... | clear]) [--json]`, 2);
 }
 
 /**
@@ -465,36 +594,57 @@ function paneCommand(prog: string, configPath: string, rest: string[]): number {
  * shell runs either). Without a subcommand it shows the commands. Written into this machine's
  * executor config (0600); the running executor takes it at its next start.
  */
-function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string }): number {
+function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string; json?: boolean }): number {
   const [sub, ...more] = rest;
-  const use = `usage: ${prog} models [set --list "<cmd>" --resolve "<cmd> {name}" [--timeout <ms>] | clear]\n`;
-  if (more.length || (sub !== undefined && sub !== 'set' && sub !== 'clear')) return (process.stderr.write(use), 2);
-  if (sub !== 'set' && (v.list !== undefined || v.resolve !== undefined || v.timeout !== undefined)) return (process.stderr.write(use), 2);
+  const json = v.json === true;
+  const use = `usage: ${prog} models [set --list "<cmd>" --resolve "<cmd> {name}" [--timeout <ms>] | clear] [--json]`;
+  const emitError = (message: string, code: number): number => {
+    if (json) process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+    else process.stderr.write(`${message}\n`);
+    return code;
+  };
+  if (more.length || (sub !== undefined && sub !== 'set' && sub !== 'clear')) return emitError(use, 2);
+  if (sub !== 'set' && (v.list !== undefined || v.resolve !== undefined || v.timeout !== undefined)) return emitError(use, 2);
   try {
     if (sub === undefined) {
       const m = readConfigFile(configPath).models;
-      if (!m) process.stdout.write(`no model resolver here (${prog} models set --list "<cmd>" --resolve "<cmd> {name}")\n`);
-      else process.stdout.write(`list:    ${m.list.map(shellWord).join(' ')}\nresolve: ${m.resolve.map(shellWord).join(' ')}\ntimeout: ${m.timeoutMs ?? 5000} ms\n`);
+      if (json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            m
+              ? { configured: true, list: m.list, resolve: m.resolve, timeoutMs: m.timeoutMs ?? 5000, configPath }
+              : { configured: false, configPath },
+          )}\n`,
+        );
+      } else if (!m) {
+        process.stdout.write(`no model resolver here (${prog} models set --list "<cmd>" --resolve "<cmd> {name}")\n`);
+      } else {
+        process.stdout.write(`list:    ${m.list.map(shellWord).join(' ')}\nresolve: ${m.resolve.map(shellWord).join(' ')}\ntimeout: ${m.timeoutMs ?? 5000} ms\n`);
+      }
       return 0;
     }
     if (sub === 'clear') {
       writeModelsSource(configPath, undefined);
-      process.stdout.write(`the model resolver is removed; restart ${prog} run to apply it\n`);
+      if (json) process.stdout.write(`${JSON.stringify({ configured: false, cleared: true, configPath })}\n`);
+      else process.stdout.write(`the model resolver is removed; restart ${prog} run to apply it\n`);
       return 0;
     }
-    if (v.list === undefined || v.resolve === undefined) return (process.stderr.write(use), 2);
+    if (v.list === undefined || v.resolve === undefined) return emitError(use, 2);
     const timeout = v.timeout !== undefined ? Number(v.timeout) : undefined;
-    if (timeout !== undefined && !Number.isInteger(timeout)) return (process.stderr.write(`${prog}: --timeout is a number of milliseconds\n`), 2);
+    if (timeout !== undefined && !Number.isInteger(timeout)) return emitError(json ? '--timeout is a number of milliseconds' : `${prog}: --timeout is a number of milliseconds`, 2);
     const list = splitCommand(v.list);
     const resolve = splitCommand(v.resolve);
-    if (!list.length || !resolve.length) return (process.stderr.write(use), 2);
+    if (!list.length || !resolve.length) return emitError(use, 2);
     writeModelsSource(configPath, { list, resolve, ...(timeout !== undefined ? { timeoutMs: timeout } : {}) });
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ configured: true, list, resolve, timeoutMs: timeout ?? 5000, configPath })}\n`);
+    } else {
+      process.stdout.write(`the model resolver is set; restart ${prog} run to apply it (its names then show in aio models --on <this machine>)\n`);
+    }
+    return 0;
   } catch (e) {
-    process.stderr.write(`${prog}: ${e instanceof Error ? e.message : String(e)}\n`);
-    return 1;
+    return emitError(json ? (e instanceof Error ? e.message : String(e)) : `${prog}: ${e instanceof Error ? e.message : String(e)}`, 1);
   }
-  process.stdout.write(`the model resolver is set; restart ${prog} run to apply it (its names then show in aio models --on <this machine>)\n`);
-  return 0;
 }
 
 /** An argv element as a shell would need it written (for showing a command). */
@@ -624,13 +774,16 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
   aio exec keeper-reload                       reload the keeper supervisor in place without cutting the executor
   aio exec status [--slots-dir <dir>] [--json] which hosts, token state, and keeper slot status
   aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
-  aio exec pane default [pane|headless]        whether a session created here without --pane or
+  aio exec pane default [pane|headless] [--json]
+                                               whether a session created here without --pane or
                                                --headless opens in a new herdr tab (default headless)
-  aio exec models [set --list "<cmd>" --resolve "<cmd> {name}" | clear]
+  aio exec pane startup-policy [set ... | clear] [--json]
+                                               startup prompt policy for pane-hosted sessions here
+  aio exec models [set --list "<cmd>" --resolve "<cmd> {name}" | clear] [--json]
                                                the model names this machine resolves (a command you configure)
   aio exec panes clean [--dry-run] [--json]    with the executor stopped: close the herdr tabs agents-io
                                                opened here whose agent ended
-  aio secret (set <name> | list [--json] | rm <name>) [--dir <path>]
+  aio secret (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>]
                                                manage this machine's named-secret store (values on stdin only)
   aio skill (install | status | remove) [--dir <path>] [--json]
                                                install, inspect, or remove the aio-reach skill for hand-opened agents

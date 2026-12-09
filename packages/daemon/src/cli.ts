@@ -6,8 +6,8 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemDestination, IoItemKind, IoItemRecord, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatWhoamiLine, installStdioEpipeGuard, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemDestination, IoItemKind, IoItemRecord, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -83,10 +83,14 @@ command; aio <command> --help (or aio help <command>): that command's usage, an 
 
 daemon
   aio serve     [--harness <instance>] [--token-file <path>]   (stable host token: read, or generated 0600)
-  aio secret    (set <name> | list [--json] | rm <name>) [--dir <path>]
+  aio secret    (set <name> [--json] | list [--json] | rm <name> [--json]) [--dir <path>]
                                                                (manage this machine's named-secret store; values via stdin only)
   aio skill     (install | status | remove) [--dir <path>] [--json]
                                                                (install, inspect, or remove the aio-reach skill for hand-opened agents)
+  aio pane      startup-policy [--local | --agent <name>] [--config <path>] [--json]
+  aio pane      startup-policy set [--local | --agent <name>] [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> …] [--clear-trust-roots] [--config <path>] [--json]
+  aio pane      startup-policy clear [--local | --agent <name>] [--config <path>] [--json]
+                                                               (read, update, or clear pane startup prompt policy for local or an agent)
 
 local ends (as the local principal)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
@@ -324,12 +328,12 @@ console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config 
   aio console-link                                                    (prints a one-time login URL, valid 5 min)
 
 two-slot host updates (keeper supervisor, updates, probation & rollback; docs/DEPLOY.md)
-  aio host      keep | status | check | update <source> | rollback | restore-backup | version | keeper-reload
+  aio host      keep | status | check | preflight | update <source> | rollback | restore-backup | version | keeper-reload
                                                                       (aio host --help: all subcommands and exit codes)
   aio --version                                                       (also -V: print version, protocol & schema versions)
 
 tenants (one host serving several people, each a home of their own; docs/design/tenants)
-  aio tenant    add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>]
+  aio tenant    add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>] [--json]
                                                                       (makes <tenants dir>/<name>/; starts it when the daemon runs)
   aio tenant    list [--json] | stop <name> | start <name> | remove <name> [--purge]   (stop, start, remove: --json too)
   aio --tenant <name> <command …>                                     (any command against that tenant: its config, socket and env file; or $AIO_TENANT)
@@ -404,6 +408,12 @@ const EXAMPLES: Record<string, string[]> = {
   conversation: ['aio conversation create --operation-id op-7 --channel lark-bot --account me --title "incident 42" --member ou_1'],
   tenant: ['aio tenant list --json'],
   skill: ['aio skill install', 'aio skill status --json', 'aio skill remove'],
+  pane: [
+    'aio pane startup-policy --local --json',
+    'aio pane startup-policy set --local --trust ask --trust-root ~/repos --json',
+    'aio pane startup-policy set --agent coder --cosmetic auto --clear-trust-roots',
+    'aio pane startup-policy clear --agent coder',
+  ],
   agents: ['aio agents', 'aio agents --json'],
 };
 
@@ -1161,7 +1171,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
         // symlinked config points, with its mode and its formatting kept.
         const real = realpathSync(host.path);
         writeFileAtomic(real, withTenantsSection(readFileSync(real, 'utf8'), host.raw), statSync(real).mode & 0o7777);
-        console.error(`added "tenants": {} to ${host.path}`);
+        if (!a.values.json) console.error(`added "tenants": {} to ${host.path}`);
       }
       const s = tenantsSettings({ ...host.raw, tenants: host.raw.tenants ?? {} }, dirname(host.path))!;
       const dir = createTenant(s, n, { ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}), owners: list(a, 'owner'), ...(str(a, 'machine') ? { machine: str(a, 'machine')! } : {}) });
@@ -1171,7 +1181,9 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       if (a.values.json) print({ name: n, dir, ...(r ? { tenant: r.tenant } : { started: false }) });
       else if (r) console.log(tenantLine(r.tenant));
       else console.log(client ? 'the running daemon predates tenants: restart `aio serve` to start it' : 'it starts with `aio serve`');
-      console.error(`next: its bot in ${join(dir, 'aio.config.json')} (channels) with its secrets in ${join(dir, '.env.live')}, then \`aio tenant start ${n}\`; commands for it: aio --tenant ${n} <command>`);
+      if (!a.values.json) {
+        console.error(`next: its bot in ${join(dir, 'aio.config.json')} (channels) with its secrets in ${join(dir, '.env.live')}, then \`aio tenant start ${n}\`; commands for it: aio --tenant ${n} <command>`);
+      }
       return 0;
     }
     case 'list':
@@ -7011,6 +7023,220 @@ async function configModuleCommand(name: string, argv: string[]): Promise<Module
   }
 }
 
+async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const paneUsage =
+    'usage: aio pane startup-policy [--local | --agent <name>] [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--config <path>] [--json]';
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        config: { type: 'string' },
+        'env-file': { type: 'string' },
+        local: { type: 'boolean' },
+        agent: { type: 'string' },
+        trust: { type: 'string' },
+        cosmetic: { type: 'string' },
+        'bypass-warning': { type: 'string' },
+        'api-key': { type: 'string' },
+        'trust-root': { type: 'string', multiple: true },
+        'clear-trust-roots': { type: 'boolean' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    const msg = (e as Error).message;
+    if (argv.includes('--json')) console.log(JSON.stringify({ ok: false, error: msg }));
+    else console.error(`aio pane: ${msg}`);
+    return 2;
+  }
+
+  const values = parsed.values;
+  const jsonOut = values.json === true;
+  const emitErr = (msg: string, code: 1 | 2 = 2): number => {
+    if (jsonOut) console.log(JSON.stringify({ ok: false, error: msg }));
+    else console.error(`aio pane: ${msg}`);
+    return code;
+  };
+
+  if (values.help) {
+    console.log(commandHelp('pane') ?? paneUsage);
+    return 0;
+  }
+
+  const [, sub, op, ...extra] = parsed.positionals;
+  if (sub !== 'startup-policy' || extra.length > 0 || (op !== undefined && op !== 'set' && op !== 'clear')) {
+    return emitErr(paneUsage, 2);
+  }
+  if (values.local && values.agent !== undefined) {
+    return emitErr('specify either --local or --agent <name>, not both', 2);
+  }
+  if (values.agent !== undefined && !values.agent.trim()) {
+    return emitErr('--agent requires an agent name', 2);
+  }
+  const hasPolicyFlags =
+    values.trust !== undefined ||
+    values.cosmetic !== undefined ||
+    values['bypass-warning'] !== undefined ||
+    values['api-key'] !== undefined ||
+    values['trust-root'] !== undefined ||
+    values['clear-trust-roots'] === true;
+  if (op !== 'set' && hasPolicyFlags) {
+    return emitErr(paneUsage, 2);
+  }
+
+  const cfgOpts = cliTenant
+    ? { path: cliTenant.path, env }
+    : { ...(typeof values.config === 'string' ? { path: values.config } : {}), env };
+  let cfgPath: string;
+  let rawVal: unknown;
+  try {
+    ({ path: cfgPath, raw: rawVal } = readConfigFile(cfgOpts));
+  } catch (e) {
+    return emitErr((e as Error).message, 2);
+  }
+  if (!existsSync(cfgPath)) return emitErr(`no config file at ${cfgPath}`, 2);
+  if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
+    return emitErr(`${cfgPath}: not a JSON object`, 2);
+  }
+  const raw = rawVal as Record<string, unknown>;
+  const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const writeConfigRaw = (nextRaw: Record<string, unknown>) => {
+    const real = realpathSync(cfgPath);
+    writeFileAtomic(real, JSON.stringify(nextRaw, null, 2) + '\n', statSync(real).mode & 0o7777);
+  };
+
+  const agentName = values.agent?.trim();
+  if (agentName !== undefined) {
+    if (!isPlainObj(raw.agents) || !Object.hasOwn(raw.agents, agentName) || !isPlainObj(raw.agents[agentName])) {
+      return emitErr(`unknown agent ${JSON.stringify(agentName)} in ${cfgPath}`, 2);
+    }
+    const agentObj = raw.agents[agentName] as Record<string, unknown>;
+    const current = isPlainObj(agentObj.startupPolicy) ? normalizeStartupPolicy(agentObj.startupPolicy as PaneStartupPolicy) : undefined;
+    if (op === undefined) {
+      if (jsonOut) {
+        print({ target: 'agent', agent: agentName, startupPolicy: current ?? {}, configured: current !== undefined, configPath: cfgPath });
+      } else {
+        console.log(formatStartupPolicy(current));
+      }
+      return 0;
+    }
+    if (op === 'clear') {
+      if ('startupPolicy' in agentObj) {
+        const nextAgent = { ...agentObj };
+        delete nextAgent.startupPolicy;
+        writeConfigRaw({ ...raw, agents: { ...(raw.agents as Record<string, unknown>), [agentName]: nextAgent } });
+      }
+      if (jsonOut) {
+        print({ target: 'agent', agent: agentName, startupPolicy: {}, configured: false, cleared: true, configPath: cfgPath });
+      } else {
+        console.log(`cleared startupPolicy for agent ${agentName}`);
+      }
+      return 0;
+    }
+    let nextPolicy: PaneStartupPolicy | undefined;
+    try {
+      nextPolicy = applyStartupPolicyUpdate(current, {
+        ...(values.trust !== undefined ? { trust: values.trust } : {}),
+        ...(values.cosmetic !== undefined ? { cosmetic: values.cosmetic } : {}),
+        ...(values['bypass-warning'] !== undefined ? { bypassWarning: values['bypass-warning'] } : {}),
+        ...(values['api-key'] !== undefined ? { apiKey: values['api-key'] } : {}),
+        ...(values['trust-root'] !== undefined ? { trustRoots: values['trust-root'] } : {}),
+        ...(values['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
+      });
+    } catch (e) {
+      if (e instanceof StartupPolicyCliError) return emitErr(e.message, e.exitCode);
+      throw e;
+    }
+    const nextAgent = { ...agentObj };
+    if (nextPolicy !== undefined) nextAgent.startupPolicy = nextPolicy;
+    else delete nextAgent.startupPolicy;
+    writeConfigRaw({ ...raw, agents: { ...(raw.agents as Record<string, unknown>), [agentName]: nextAgent } });
+    if (jsonOut) {
+      print({ target: 'agent', agent: agentName, startupPolicy: nextPolicy ?? {}, configured: nextPolicy !== undefined, configPath: cfgPath });
+    } else {
+      console.log(formatStartupPolicy(nextPolicy));
+    }
+    return 0;
+  }
+
+  // `--local` (default)
+  if (raw.executors !== undefined && !isPlainObj(raw.executors)) {
+    return emitErr(`${cfgPath}: executors must be a JSON object`, 2);
+  }
+  const executors = isPlainObj(raw.executors) ? raw.executors : undefined;
+  const localVal = executors?.local;
+  if (localVal !== undefined && localVal !== true && localVal !== false && !isPlainObj(localVal)) {
+    return emitErr(`${cfgPath}: executors.local must be a boolean or object`, 2);
+  }
+  const localObj = isPlainObj(localVal) ? localVal : undefined;
+  if (localObj?.pane !== undefined && !isPlainObj(localObj.pane)) {
+    return emitErr(`${cfgPath}: executors.local.pane must be a JSON object`, 2);
+  }
+  const paneObj = isPlainObj(localObj?.pane) ? localObj.pane : undefined;
+  const current = isPlainObj(paneObj?.startupPolicy) ? normalizeStartupPolicy(paneObj.startupPolicy as PaneStartupPolicy) : undefined;
+
+  if (op === undefined) {
+    if (jsonOut) {
+      print({ target: 'local', startupPolicy: current ?? {}, configured: current !== undefined, configPath: cfgPath });
+    } else {
+      console.log(formatStartupPolicy(current));
+    }
+    return 0;
+  }
+
+  if (op === 'clear') {
+    if (localObj && paneObj && 'startupPolicy' in paneObj) {
+      const nextPane = { ...paneObj };
+      delete nextPane.startupPolicy;
+      const nextLocal = { ...localObj };
+      if (Object.keys(nextPane).length > 0) nextLocal.pane = nextPane;
+      else delete nextLocal.pane;
+      writeConfigRaw({ ...raw, executors: { ...(executors ?? {}), local: nextLocal } });
+    }
+    if (jsonOut) {
+      print({ target: 'local', startupPolicy: {}, configured: false, cleared: true, configPath: cfgPath });
+    } else {
+      console.log('cleared startupPolicy for local');
+    }
+    return 0;
+  }
+
+  if (localVal === undefined || localVal === false) {
+    return emitErr('executors.local is not enabled; enable executors.local in config first', 2);
+  }
+  let nextPolicy: PaneStartupPolicy | undefined;
+  try {
+    nextPolicy = applyStartupPolicyUpdate(current, {
+      ...(values.trust !== undefined ? { trust: values.trust } : {}),
+      ...(values.cosmetic !== undefined ? { cosmetic: values.cosmetic } : {}),
+      ...(values['bypass-warning'] !== undefined ? { bypassWarning: values['bypass-warning'] } : {}),
+      ...(values['api-key'] !== undefined ? { apiKey: values['api-key'] } : {}),
+      ...(values['trust-root'] !== undefined ? { trustRoots: values['trust-root'] } : {}),
+      ...(values['clear-trust-roots'] ? { clearTrustRoots: true } : {}),
+    });
+  } catch (e) {
+    if (e instanceof StartupPolicyCliError) return emitErr(e.message, e.exitCode);
+    throw e;
+  }
+  const nextPane = { ...(paneObj ?? {}) };
+  if (nextPolicy !== undefined) nextPane.startupPolicy = nextPolicy;
+  else delete nextPane.startupPolicy;
+  const nextLocal = { ...(localObj ?? {}) };
+  if (Object.keys(nextPane).length > 0) nextLocal.pane = nextPane;
+  else delete nextLocal.pane;
+  const nextExecutors = { ...(executors ?? {}), local: localVal === true && Object.keys(nextLocal).length === 0 ? true : nextLocal };
+  writeConfigRaw({ ...raw, executors: nextExecutors });
+  if (jsonOut) {
+    print({ target: 'local', startupPolicy: nextPolicy ?? {}, configured: nextPolicy !== undefined, configPath: cfgPath });
+  } else {
+    console.log(formatStartupPolicy(nextPolicy));
+  }
+  return 0;
+}
+
 async function runSecretCommand(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const rest: string[] = [];
   let configPath: string | undefined;
@@ -7103,6 +7329,7 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
   if (first === 'appoint') return runAppointCommand(argv);
   if (first === 'rules') return runRulesCommand(argv);
   if (first === 'secret') return runSecretCommand(argv, env);
+  if (first === 'pane') return runPaneCommand(argv, env);
   const directKindCli = first !== undefined && first === argv[0] ? builtinHarnesses.cliCommand(first) : undefined;
   if (directKindCli) return directKindCli({ argv: argv.slice(1), env: cliEnv() });
   // A feature module's command parses its own options (the CLI's parser does not know them).

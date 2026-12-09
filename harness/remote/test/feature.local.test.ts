@@ -167,7 +167,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
     w.mockRestore();
     expect(out).toContain('pane: herdr no workspace (default headless; fix: herdr workspace create)');
-    expect(out).toContain('pane: herdr not running (default headless; fix: herdr server)');
+    expect(out).toContain('pane: herdr not running (default headless; fix: herdr)');
   });
 
   it('invite, join over HTTP, approve and list through the commands aio executor sends', async () => {

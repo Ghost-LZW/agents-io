@@ -57,12 +57,86 @@ describe('aio exec status --json', () => {
     expect(t.out).toBe(`${HOST_ID}  ws://127.0.0.1:1/executor  token: yes\nharnesses: claude\n`);
   });
 
+  it('pane default --json and models --json return clean JSON on stdout with no stderr noise', async () => {
+    const dir = tmp();
+    dirs.push(dir);
+    const config = join(dir, 'config.json');
+    const missing = join(dir, 'missing.json');
+    writeFileSync(config, JSON.stringify({ hosts: { [HOST_ID]: { url: 'ws://127.0.0.1:1/executor' } }, harnesses: {}, cwdRoots: ['/'], defaultCwd: '~' }));
+
+    // pane default --json (read unset -> set -> read set -> error)
+    const pd0 = await capture(() => main(['pane', 'default', '--json', '--config', config], process.env, 'aio exec'));
+    expect(pd0.code).toBe(0);
+    expect(pd0.err).toBe('');
+    expect(JSON.parse(pd0.out)).toEqual({ default: 'headless', configured: false, configPath: config });
+
+    const pdSet = await capture(() => main(['pane', 'default', 'pane', '--json', '--config', config], process.env, 'aio exec'));
+    expect(pdSet.code).toBe(0);
+    expect(pdSet.err).toBe('');
+    expect(JSON.parse(pdSet.out)).toEqual({ default: 'pane', configured: true, configPath: config });
+
+    const pd1 = await capture(() => main(['pane', 'default', '--json', '--config', config], process.env, 'aio exec'));
+    expect(pd1.code).toBe(0);
+    expect(pd1.err).toBe('');
+    expect(JSON.parse(pd1.out)).toEqual({ default: 'pane', configured: true, configPath: config });
+
+    const pdErr = await capture(() => main(['pane', 'default', '--json', '--config', missing], process.env, 'aio exec'));
+    expect(pdErr.code).toBe(1);
+    expect(pdErr.err).toBe('');
+    expect(JSON.parse(pdErr.out)).toMatchObject({ ok: false, error: expect.stringContaining(missing) });
+
+    // models --json (unconfigured -> set -> get -> clear -> error)
+    const m0 = await capture(() => main(['models', '--json', '--config', config]));
+    expect(m0.code).toBe(0);
+    expect(m0.err).toBe('');
+    expect(JSON.parse(m0.out)).toEqual({ configured: false, configPath: config });
+
+    const mSet = await capture(() =>
+      main(['models', 'set', '--list', 'catalog list', '--resolve', 'catalog resolve {name}', '--timeout', '3000', '--json', '--config', config]),
+    );
+    expect(mSet.code).toBe(0);
+    expect(mSet.err).toBe('');
+    expect(JSON.parse(mSet.out)).toEqual({
+      configured: true,
+      list: ['catalog', 'list'],
+      resolve: ['catalog', 'resolve', '{name}'],
+      timeoutMs: 3000,
+      configPath: config,
+    });
+
+    const m1 = await capture(() => main(['models', '--json', '--config', config]));
+    expect(m1.code).toBe(0);
+    expect(m1.err).toBe('');
+    expect(JSON.parse(m1.out)).toEqual({
+      configured: true,
+      list: ['catalog', 'list'],
+      resolve: ['catalog', 'resolve', '{name}'],
+      timeoutMs: 3000,
+      configPath: config,
+    });
+
+    const mClear = await capture(() => main(['models', 'clear', '--json', '--config', config]));
+    expect(mClear.code).toBe(0);
+    expect(mClear.err).toBe('');
+    expect(JSON.parse(mClear.out)).toEqual({ configured: false, cleared: true, configPath: config });
+
+    const mBad = await capture(() => main(['models', 'set', '--list', 'c', '--resolve', 'c', '--json', '--config', config]));
+    expect(mBad.code).toBe(1);
+    expect(mBad.err).toBe('');
+    expect(JSON.parse(mBad.out)).toMatchObject({ ok: false, error: expect.any(String) });
+
+    const mUsage = await capture(() => main(['models', 'set', '--json', '--config', config]));
+    expect(mUsage.code).toBe(2);
+    expect(mUsage.err).toBe('');
+    expect(JSON.parse(mUsage.out)).toMatchObject({ ok: false, error: expect.stringContaining('usage:') });
+  });
+
   it('--json is refused where it means nothing (exit 2), --follow still only observe\'s', async () => {
     const dir = tmp();
     dirs.push(dir);
-    const r = await capture(() => main(['pane', 'default', '--json', '--config', join(dir, 'c.json')]));
+    const r = await capture(() => main(['run', '--json', '--config', join(dir, 'c.json')]));
     expect(r.code).toBe(2);
-    expect(r.err).toMatch(/--json is an option of observe, status, panes clean, secret/);
+    expect(r.err).toMatch(/--json is an option of observe, status, pane, models, panes clean, secret/);
     const f = await capture(() => main(['status', '--follow', 'x', '--config', join(dir, 'c.json')]));
     expect(f.code).toBe(2);
     expect(f.err).toMatch(/--follow is an option of observe/);

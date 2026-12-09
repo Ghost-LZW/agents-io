@@ -109,6 +109,13 @@ describe('cli arguments', () => {
     expect(JSON.parse(listedAfter.out)).toEqual({ dir: secretsDir, secrets: [] });
     expect(typeof runSecretCli).toBe('function');
   });
+
+  it('`aio --help` lists `preflight` under `aio host` and `aio pane`', async () => {
+    const res = await cli(['--help']);
+    expect(res.code).toBe(0);
+    expect(res.out).toMatch(/aio host\s+.*preflight/);
+    expect(res.out).toContain('aio pane');
+  });
 });
 
 describe('aio replay / aio fault (test hooks)', () => {

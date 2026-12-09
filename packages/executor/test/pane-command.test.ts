@@ -2,9 +2,10 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LaunchMaterialSource, prepareLaunch, type RunSpec } from '@agents-io/protocol';
-import { loadConfig, writePaneDefault, type Instance } from '../src/config.js';
+import { loadConfig, readConfigFile, writePaneDefault, writePaneStartupPolicy, type Instance } from '../src/config.js';
+import { main } from '../src/main.js';
 import { CLAUDE_CODE_LAUNCH_MATERIAL, CREDENTIAL_HELPERS } from '@agents-io/harness-claude-code';
 import { claudePaneCommand, codexPaneCommand, acpPaneCommand } from '../src/pane/command.js';
 import { paneDriverFor, paneDriverKinds } from '../src/pane/drivers.js';
@@ -306,5 +307,168 @@ describe('pane: Codex and ACP/agy command lines & drivers', () => {
     expect(isoAgy.argv).not.toContain('--dangerously-skip-permissions');
 
     expect(() => acpPaneCommand(agyInst, { run: run(), modelLaunchArgs: ['--model-arg'] }, {})).toThrow(/resolved model launch arguments/);
+  });
+});
+
+describe('pane startup-policy CLI (executor)', () => {
+  async function captureMain(argv: readonly string[], prog = 'aio-exec') {
+    let out = '';
+    let err = '';
+    const o = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    const e = vi.spyOn(process.stderr, 'write').mockImplementation((s) => ((err += String(s)), true));
+    try {
+      return { code: await main(argv, process.env, prog), out, err };
+    } finally {
+      o.mockRestore();
+      e.mockRestore();
+    }
+  }
+
+  it('reads, sets, merges, validates, and clears pane.startupPolicy atomically (0600) with and without --json #PL-9 #OV-5', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-pane-policy-'));
+    try {
+      const cfgPath = join(dir, 'config.json');
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          hosts: { h_aaaaaaaaaaaaaaaa: { url: 'ws://127.0.0.1:1/executor' } },
+          harnesses: { cc: { use: 'claude-code' } },
+          pane: { default: 'pane' },
+        }),
+        { mode: 0o600 },
+      );
+
+      // Initial read (unset)
+      const r0 = await captureMain(['pane', 'startup-policy', '--json', '--config', cfgPath], 'aio exec');
+      expect(r0.code).toBe(0);
+      expect(r0.err).toBe('');
+      expect(JSON.parse(r0.out)).toEqual({ startupPolicy: {}, configured: false, configPath: cfgPath });
+
+      const r0Text = await captureMain(['pane', 'startup-policy', '--config', cfgPath], 'aio exec');
+      expect(r0Text.code).toBe(0);
+      expect(r0Text.out).toContain('startupPolicy: (not set)');
+      expect(r0Text.err).toContain('aio pane startup-policy --local');
+
+      // Set with repeatable --trust-root and mode flags
+      const rSet = await captureMain(
+        [
+          'pane',
+          'startup-policy',
+          'set',
+          '--trust',
+          'ask',
+          '--cosmetic',
+          'auto',
+          '--trust-root',
+          '~/repos',
+          '--trust-root',
+          '/opt/work',
+          '--json',
+          '--config',
+          cfgPath,
+        ],
+        'aio exec',
+      );
+      expect(rSet.code).toBe(0);
+      expect(rSet.err).toBe('');
+      expect(JSON.parse(rSet.out)).toEqual({
+        startupPolicy: {
+          trust: 'ask',
+          cosmetic: 'auto',
+          trustRoots: ['~/repos', '/opt/work'],
+        },
+        configured: true,
+        configPath: cfgPath,
+      });
+      expect(readConfigFile(cfgPath).pane).toEqual({
+        default: 'pane',
+        startupPolicy: {
+          trust: 'ask',
+          cosmetic: 'auto',
+          trustRoots: ['~/repos', '/opt/work'],
+        },
+      });
+      expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir)).toEqual(['config.json']);
+
+      // Merge update: clear trust, set bypassWarning and apiKey, clear trustRoots
+      const rMerge = await captureMain(
+        [
+          'pane',
+          'startup-policy',
+          'set',
+          '--trust',
+          'clear',
+          '--bypass-warning',
+          'auto',
+          '--api-key',
+          'ask',
+          '--clear-trust-roots',
+          '--json',
+          '--config',
+          cfgPath,
+        ],
+      );
+      expect(rMerge.code).toBe(0);
+      expect(JSON.parse(rMerge.out)).toEqual({
+        startupPolicy: {
+          cosmetic: 'auto',
+          bypassWarning: 'auto',
+          apiKey: 'ask',
+        },
+        configured: true,
+        configPath: cfgPath,
+      });
+
+      // Validation errors return exit 2 and clean JSON when --json is set
+      const badRoot = await captureMain([
+        'pane',
+        'startup-policy',
+        'set',
+        '--trust-root',
+        'relative/dir',
+        '--json',
+        '--config',
+        cfgPath,
+      ]);
+      expect(badRoot.code).toBe(2);
+      expect(badRoot.err).toBe('');
+      expect(JSON.parse(badRoot.out)).toMatchObject({ ok: false, error: expect.stringContaining('absolute path') });
+
+      const badMode = await captureMain([
+        'pane',
+        'startup-policy',
+        'set',
+        '--trust',
+        'always',
+        '--json',
+        '--config',
+        cfgPath,
+      ]);
+      expect(badMode.code).toBe(2);
+      expect(JSON.parse(badMode.out)).toMatchObject({ ok: false, error: expect.stringContaining('ask, auto, or clear') });
+
+      const noFlags = await captureMain(['pane', 'startup-policy', 'set', '--json', '--config', cfgPath]);
+      expect(noFlags.code).toBe(2);
+      expect(JSON.parse(noFlags.out)).toMatchObject({ ok: false, error: expect.stringContaining('at least one setting') });
+
+      // Clear preserves pane.default and leaves 0600
+      const rClear = await captureMain(['pane', 'startup-policy', 'clear', '--json', '--config', cfgPath]);
+      expect(rClear.code).toBe(0);
+      expect(rClear.err).toBe('');
+      expect(JSON.parse(rClear.out)).toEqual({
+        startupPolicy: {},
+        configured: false,
+        cleared: true,
+        configPath: cfgPath,
+      });
+      expect(readConfigFile(cfgPath).pane).toEqual({ default: 'pane' });
+      expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
+
+      // Direct helper rejects invalid path
+      expect(() => writePaneStartupPolicy(cfgPath, { trustRoots: ['not-abs'] })).toThrow(/absolute path/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
