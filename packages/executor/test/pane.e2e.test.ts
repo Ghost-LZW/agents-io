@@ -1,9 +1,11 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SessionEvent, SessionInfo } from '@agents-io/protocol';
+import { stopOwnHoldDaemon } from '@agents-io/harness-claude-code';
+import { spawnTracked, stopTracked, trackPid } from '@agents-io/testkit';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { freePort } from './fault-proxy.js';
 import { loader, root, tmp } from './helpers.js';
@@ -39,7 +41,7 @@ const procs: Proc[] = [];
 function start(args: string[], o: { cwd: string; env?: Record<string, string> }): Proc {
   let out = '';
   let err = '';
-  const child = spawn(process.execPath, [...loader, ...args], { cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...o.env } });
+  const child = spawnTracked(process.execPath, [...loader, ...args], { cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...o.env } });
   child.stdout!.on('data', (d) => (out += String(d)));
   child.stderr!.on('data', (d) => (err += String(d)));
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -186,8 +188,19 @@ afterAll(async () => {
       process.kill(p.shellPid, 'SIGKILL');
     } catch {}
   }
-  for (const p of procs) if (p.child.exitCode === null && p.child.signalCode === null) p.child.kill('SIGKILL');
-  await Promise.all(procs.map((p) => p.exited));
+  // The executor first, through its own shutdown path; then the hold daemon its claude-code harness
+  // started (detached, outliving it by design). Anything left stops with the file (testkit).
+  if (exec) await stopTracked(exec.child, { graceMs: 10_000 });
+  if (execBase) {
+    const holdState = join(execBase, 'state', 'claude-hold');
+    try {
+      trackPid((JSON.parse(readFileSync(join(holdState, 'hold.json'), 'utf8')) as { pid?: number }).pid);
+    } catch {
+      // no record: no hold daemon was started
+    }
+    stopOwnHoldDaemon(holdState);
+  }
+  await Promise.all(procs.map((p) => stopTracked(p.child)));
   db?.close();
 });
 

@@ -1,19 +1,18 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
 import { WebSocket } from 'ws';
 import {
   check,
@@ -56,42 +55,15 @@ let bundle020: BuiltBundle;
 let bundle030: BuiltBundle;
 let bundle020Broken: BuiltBundle;
 
-const trackedProcs: ChildProcess[] = [];
-const trackedDirs: string[] = [];
 const trackedCleanups: Array<() => Promise<void> | void> = [];
 
+/** Under the run's hermetic TMPDIR, removed after the test (or the file, from `beforeAll`) (testkit). */
 function makeTmpDir(prefix = 'aioeu-'): string {
-  // Short /tmp paths stay well under macOS 103-byte sun_path limits.
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // ignore
-    }
-  }
 }
 
 async function until<T>(
@@ -131,7 +103,7 @@ function runDaemonCli(
   env: NodeJS.ProcessEnv = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, [DAEMON_CLI_DIST, ...args], {
+    const child = spawnTracked(process.execPath, [DAEMON_CLI_DIST, ...args], {
       env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -152,7 +124,7 @@ function runExecutorCli(
   env: NodeJS.ProcessEnv = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, [entry, ...args], {
+    const child = spawnTracked(process.execPath, [entry, ...args], {
       env: {
         ...process.env,
         AIO_CONFIG: '',
@@ -185,7 +157,7 @@ function startBackgroundProc(
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
   const bgHome = env.HOME ? undefined : makeTmpDir('aioeu-home-');
-  const proc = spawn(process.execPath, [entry, ...args], {
+  const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
       ...(bgHome
@@ -205,33 +177,16 @@ function startBackgroundProc(
       AIO_KEEPER_STEPBACK_BACKOFF_MS: '30,60',
       ...env,
     },
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout?.on('data', (d) => logs.push(String(d)));
   proc.stderr?.on('data', (d) => logs.push(String(d)));
-  trackedProcs.push(proc);
   return { proc, logs };
 }
 
-async function stopProc(proc: ChildProcess): Promise<void> {
-  const pid = proc.pid;
-  if (!pid || proc.exitCode !== null || proc.signalCode !== null) return;
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    return;
-  }
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    await sleep(40);
-  }
-  killGroupSafe(pid, 'SIGKILL');
-  const killDeadline = Date.now() + 2_000;
-  while (Date.now() < killDeadline && isPidAlive(pid)) {
-    await sleep(25);
-  }
+/** Stop a background process and its group: SIGTERM, SIGKILL after 5 s (testkit). */
+function stopProc(proc: ChildProcess): Promise<void> {
+  return stopTracked(proc, { graceMs: 5_000 });
 }
 
 class LocalSocketClient {
@@ -781,7 +736,7 @@ async function listMachinesJson(world: DaemonWorld): Promise<PlacementMachine[]>
 
 describe('remote executor auto-update E2E', () => {
   beforeAll(async () => {
-    cachedSuiteDir = mkdtempSync(join('/tmp', 'aioeu-suite-'));
+    cachedSuiteDir = makeTmpDir('aioeu-suite-');
     const buildMod = (await import(
       pathToFileURL(join(REPO_ROOT, 'scripts', 'build-exec-bundle.mjs')).href
     )) as {
@@ -839,16 +794,7 @@ describe('remote executor auto-update E2E', () => {
         // ignore
       }
     }
-    for (const proc of trackedProcs.splice(0).reverse()) {
-      await stopProc(proc);
-    }
-    for (const dir of trackedDirs.splice(0).reverse()) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  afterAll(() => {
-    if (cachedSuiteDir) rmSync(cachedSuiteDir, { recursive: true, force: true });
+    // Background processes, their children and their dirs go with the test (testkit `spawnTracked`, `tmpDir`).
   });
 
   it('Scenario 1 & 2: air-gapped WS bundle offer, display, Console route, and aio executor update --wait to slot b #EU-1 #EU-2 #EU-5', async () => {

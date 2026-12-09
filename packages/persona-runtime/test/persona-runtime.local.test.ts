@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ClientCommand, Decision, InputRecord, KernelContext, KernelSubscription, Origin, SessionEvent } from '@agents-io/protocol';
 import { LoopGuard } from '@agents-io/session';
+import { tmpDir } from '@agents-io/testkit';
 import {
   Peer,
   PERSONA_RUNTIME_PRINCIPAL_ID,
@@ -44,7 +45,7 @@ interface FakeNode {
 }
 
 async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub?: boolean } = {}): Promise<FakeNode> {
-  const dir = mkdtempSync('/tmp/aio-prt-');
+  const dir = tmpDir('aio-prt-');
   const socketPath = join(dir, 'runtime.sock');
   let markReady!: () => void;
   const ready = new Promise<void>((r) => {
@@ -1153,7 +1154,7 @@ describe('PersonaRuntime with caps.assistant', () => {
 
   it('attests real lane harness worker PID, enforces structured/symlink/case-folded deny_read_paths + native disallowedTools, handles busy session.modes, and isolates inbox lanes', async () => {
     // 1. Structured, symlink, directory-self, case-folded, $HOME, and @path matching checks.
-    const tmp = mkdtempSync('/tmp/aio-inbox-deny-');
+    const tmp = tmpDir('aio-inbox-deny-');
     cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
     const secretDir = join(tmp, 'SecretDir');
     mkdirSync(secretDir, { recursive: true });

@@ -1,12 +1,10 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -14,6 +12,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isAlive, signalGroup, spawnTracked, tmpDir, waitExit } from '@agents-io/testkit';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import {
   errors,
@@ -22,6 +21,7 @@ import {
   type HostSlotsStatus,
 } from '@agents-io/protocol';
 import { readSchemaMeta } from '@agents-io/session';
+import { ownKeeperDaemons } from './keeper-helpers.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
@@ -29,42 +29,11 @@ const DAEMON_CLI_DIST = join(REPO_ROOT, 'packages', 'daemon', 'dist', 'cli.js');
 const DAEMON_CLI_URL = pathToFileURL(DAEMON_CLI_DIST).href;
 const TYPEBOX_URL = pathToFileURL(createRequire(import.meta.url).resolve('@sinclair/typebox')).href;
 
-const trackedProcs: Array<{ proc: ChildProcess; slotsDir?: string }> = [];
-const trackedDirs: string[] = [];
+/** Slot dirs of the keepers started by the running test, whose recorded daemons it owns. */
+const keeperSlotsDirs: string[] = [];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already gone
-    }
-  }
-}
-
-async function waitPidExit(pid: number, timeoutMs = 2_500): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
-    await sleep(25);
-  }
 }
 
 async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs = 15_000, pollMs = 40): Promise<T> {
@@ -82,10 +51,9 @@ async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined
   throw new Error(`timed out after ${timeoutMs}ms${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aiopf-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function sha256OfFile(path: string): string {
@@ -102,47 +70,8 @@ function readJsonl<T = Record<string, unknown>>(path: string): T[] {
 }
 
 afterEach(async () => {
-  for (const item of trackedProcs.splice(0).reverse()) {
-    const pid = item.proc.pid;
-    if (pid && item.proc.exitCode === null && item.proc.signalCode === null) {
-      try {
-        item.proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitPidExit(pid, 2_500);
-      if (isPidAlive(pid)) {
-        killGroupSafe(pid, 'SIGKILL');
-        await waitPidExit(pid, 1_000);
-      }
-    }
-    if (item.slotsDir) {
-      const stateFile = join(item.slotsDir, 'keeper.json');
-      if (existsSync(stateFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
-            activePid?: number;
-            pending?: { pid?: number };
-          };
-          for (const orphanPid of [parsed.activePid, parsed.pending?.pid]) {
-            if (orphanPid && isPidAlive(orphanPid)) {
-              killGroupSafe(orphanPid, 'SIGKILL');
-              await waitPidExit(orphanPid, 1_000);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  for (const dir of trackedDirs.splice(0).reverse()) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
+  // Keepers, their daemons and everything else the test started stop with it (testkit `spawnTracked`).
+  for (const slotsDir of keeperSlotsDirs.splice(0)) ownKeeperDaemons(slotsDir);
 });
 
 interface SlotSpec {
@@ -449,7 +378,7 @@ async function runCli(
   const cmd = isJs ? process.execPath : entry;
   const fullArgs = isJs ? [entry, ...args] : args;
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(cmd, fullArgs, {
+    const child = spawnTracked(cmd, fullArgs, {
       env: { ...process.env, AIO_TEST_HOOKS: '1', ...envExtra },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -468,8 +397,7 @@ function startKeeper(
   slotsDir: string,
   envExtra: Record<string, string> = {},
 ): { proc: ChildProcess; stop: () => Promise<void> } {
-  const proc = spawn(slotBin, ['host', 'keep', ...args], {
-    detached: true,
+  const proc = spawnTracked(slotBin, ['host', 'keep', ...args], {
     env: {
       ...process.env,
       AIO_TEST_HOOKS: '1',
@@ -481,16 +409,16 @@ function startKeeper(
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  trackedProcs.push({ proc, slotsDir });
+  keeperSlotsDirs.push(slotsDir);
   return {
     proc,
     async stop() {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
       try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      if (proc.pid) await waitPidExit(proc.pid, 4_000);
-      if (proc.pid && isPidAlive(proc.pid)) {
-        killGroupSafe(proc.pid, 'SIGKILL');
-        await waitPidExit(proc.pid, 1_000);
+      if (proc.pid) await waitExit(proc.pid, 4_000);
+      if (proc.pid && isAlive(proc.pid)) {
+        signalGroup(proc.pid, 'SIGKILL');
+        await waitExit(proc.pid, 1_000);
       }
     },
   };

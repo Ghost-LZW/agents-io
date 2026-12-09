@@ -1,18 +1,17 @@
-import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawnSync, type ChildProcess } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
 import type { PlacementMachine } from '@agents-io/protocol';
 
 /*
@@ -58,52 +57,20 @@ let echoBridgeScript: string;
 let bundle010: BuiltBundle;
 let bundle020: BuiltBundle;
 
-const trackedProcs: ChildProcess[] = [];
-const trackedDirs: string[] = [];
 const trackedCleanups: Array<() => Promise<void> | void> = [];
 
+/** Under the run's hermetic TMPDIR, removed after the test (or the file, from `beforeAll`) (testkit). */
 function makeTmpDir(prefix = 'aiotls-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function stopProc(proc: ChildProcess): Promise<void> {
-  const pid = proc.pid;
-  if (!pid || proc.exitCode !== null || proc.signalCode !== null) return;
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    return;
-  }
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    await sleep(40);
-  }
-  killGroupSafe(pid, 'SIGKILL');
-  const killDeadline = Date.now() + 2_000;
-  while (Date.now() < killDeadline) {
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    await sleep(25);
-  }
+/** Stop a background process and its group: SIGTERM, SIGKILL after 5 s (testkit). */
+function stopProc(proc: ChildProcess): Promise<void> {
+  return stopTracked(proc, { graceMs: 5_000 });
 }
 
 async function until<T>(
@@ -242,7 +209,7 @@ function runProc(
   delete childEnv.AIO_CONFIG;
   delete childEnv.AIO_SOCKET;
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, [entry, ...args], {
+    const child = spawnTracked(process.execPath, [entry, ...args], {
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -275,14 +242,12 @@ function startBg(entry: string, args: string[], env: NodeJS.ProcessEnv = {}): { 
   };
   delete childEnv.AIO_CONFIG;
   delete childEnv.AIO_SOCKET;
-  const proc = spawn(process.execPath, [entry, ...args], {
+  const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: childEnv,
-    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout?.on('data', (d) => logs.push(String(d)));
   proc.stderr?.on('data', (d) => logs.push(String(d)));
-  trackedProcs.push(proc);
   return { proc, logs };
 }
 
@@ -406,7 +371,7 @@ function writeBridgeIntoExecConfig(configPath: string, workDir: string): void {
 
 describe('executor native TLS + private CA E2E', () => {
   beforeAll(async () => {
-    suiteDir = mkdtempSync(join('/tmp', 'aiotls-suite-'));
+    suiteDir = makeTmpDir('aiotls-suite-');
     pki = generateTestPki(suiteDir);
     echoBridgeScript = makeEchoBridge(suiteDir);
 
@@ -441,16 +406,7 @@ describe('executor native TLS + private CA E2E', () => {
         // ignore
       }
     }
-    for (const proc of trackedProcs.splice(0).reverse()) {
-      await stopProc(proc);
-    }
-    for (const dir of trackedDirs.splice(0).reverse()) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  afterAll(() => {
-    if (suiteDir) rmSync(suiteDir, { recursive: true, force: true });
+    // Background processes, their children and their dirs go with the test (testkit `spawnTracked`, `tmpDir`).
   });
 
   it('enrols, runs turns, survives restart, updates via private-CA HTTPS mirror over wss://, and refuses missing/wrong CA', async () => {

@@ -1,21 +1,20 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readlinkSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { spawnTracked, tmpDir } from '@agents-io/testkit';
 import { DaemonRecords, LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import { PROTOCOL_VERSION, type HostSlotsStatus, type SessionEvent } from '@agents-io/protocol';
 import { readSchemaMeta, SqliteSessionLog, WaitRegistry } from '@agents-io/session';
+import { ownKeeperDaemons } from './keeper-helpers.js';
 
 /*
  * A2 Multi-process E2E verification for fast two-slot handover (`aio host keep` + `aio host update`)
@@ -28,48 +27,12 @@ const DAEMON_CLI_DIST = join(REPO_ROOT, 'packages', 'daemon', 'dist', 'cli.js');
 const DAEMON_CLI_URL = pathToFileURL(DAEMON_CLI_DIST).href;
 const TYPEBOX_URL = pathToFileURL(createRequire(import.meta.url).resolve('@sinclair/typebox')).href;
 
-interface TrackedProcess {
-  proc: ChildProcess;
-  slotsDir?: string;
-}
-
-const trackedProcs: TrackedProcess[] = [];
-const trackedDirs: string[] = [];
+/** Slot dirs of the keepers started by the running test, whose recorded daemons it owns. */
+const keeperSlotsDirs: string[] = [];
 const trackedCleanups: Array<() => Promise<void> | void> = [];
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function killGroupSafe(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already gone
-    }
-  }
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitPidExit(pid: number, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
-    await sleep(25);
-  }
 }
 
 async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs = 20_000, pollMs = 40): Promise<T> {
@@ -87,10 +50,9 @@ async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined
   throw new Error(`timed out after ${timeoutMs}ms${lastErr ? `: ${(lastErr as Error).message}` : ''}`);
 }
 
+/** Under the run's hermetic TMPDIR, removed after the test (testkit). */
 function makeTmpDir(prefix = 'aiofs-'): string {
-  const dir = mkdtempSync(join('/tmp', prefix));
-  trackedDirs.push(dir);
-  return dir;
+  return tmpDir(prefix);
 }
 
 afterEach(async () => {
@@ -101,43 +63,8 @@ afterEach(async () => {
       // best effort
     }
   }
-  for (const { proc, slotsDir } of trackedProcs.splice(0).reverse()) {
-    if (proc.pid && isPidAlive(proc.pid)) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await waitPidExit(proc.pid, 2_000);
-      if (isPidAlive(proc.pid)) {
-        killGroupSafe(proc.pid, 'SIGKILL');
-        await waitPidExit(proc.pid, 1_000);
-      }
-    }
-    if (slotsDir) {
-      const stateFile = join(slotsDir, 'state.json');
-      if (existsSync(stateFile)) {
-        try {
-          const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as { activePid?: number; pending?: { pid?: number } };
-          for (const orphanPid of [parsed.activePid, parsed.pending?.pid]) {
-            if (orphanPid && isPidAlive(orphanPid)) {
-              killGroupSafe(orphanPid, 'SIGKILL');
-              await waitPidExit(orphanPid, 1_000);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  for (const dir of trackedDirs.splice(0).reverse()) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  }
+  // Keepers, their daemons and everything else the test started stop with it (testkit `spawnTracked`).
+  for (const slotsDir of keeperSlotsDirs.splice(0)) ownKeeperDaemons(slotsDir);
 });
 
 function makeSlotDir(parentDir: string, name: string, version: string): string {
@@ -299,7 +226,7 @@ function runCli(cliBin: string, args: string[], opts: { env?: NodeJS.ProcessEnv;
     const isJs = /\.(?:m?js|cjs)$/.test(cliBin);
     const cmd = isJs ? process.execPath : cliBin;
     const cmdArgs = isJs ? [cliBin, ...args] : args;
-    const child = spawn(cmd, cmdArgs, {
+    const child = spawnTracked(cmd, cmdArgs, {
       cwd: REPO_ROOT,
       env: { ...process.env, ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -490,20 +417,19 @@ describe('A2: Fast two-slot handover on a large synthetic log (55k+ events, 117 
     const slotASrc = makeSlotDir(root, 'src-a', '0.1.0');
     const slotBSrc = makeSlotDir(root, 'src-b', '0.2.0');
 
-    const proc = spawn(
+    const proc = spawnTracked(
       join(slotASrc, 'bin', 'aio'),
       ['host', 'keep', '--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '1s'],
       {
         cwd: REPO_ROOT,
         env: { ...process.env, ...FAST_KEEPER_ENV },
-        detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
     let errBuf = '';
     proc.stderr?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
     proc.stdout?.on('data', (c: Buffer) => (errBuf += c.toString('utf8')));
-    trackedProcs.push({ proc, slotsDir });
+    keeperSlotsDirs.push(slotsDir);
 
     // Wait for Slot A steady (runs one-time v3->v4 backfill on 55k+ events).
     const stA = await until(async () => {
