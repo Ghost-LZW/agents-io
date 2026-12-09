@@ -14,7 +14,7 @@ import type {
   Resolver,
   TurnContext,
 } from '@agents-io/protocol';
-import { routeKey } from '@agents-io/protocol';
+import { routeKey, safeAttachmentLabel } from '@agents-io/protocol';
 
 /**
  * Messages from people the deployment does not know, addressed to it (a DM, or an @ in a
@@ -305,7 +305,16 @@ function isClick(env: InboundEnvelope): boolean {
 
 function quote(env: InboundEnvelope): string {
   const text = env.content
-    .map((c) => (c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : c.type === 'file' ? `[file${c.name ? ` ${c.name}` : ''}]` : c.type === 'audio' ? '[audio]' : ''))
+    .map((c) => {
+      if (c.type === 'text') return c.text;
+      if (c.type === 'image') return '[image]';
+      if (c.type === 'file') {
+        const safeName = safeAttachmentLabel(c.name);
+        return `[file${safeName ? ` ${safeName}` : ''}]`;
+      }
+      if (c.type === 'audio') return '[audio]';
+      return '';
+    })
     .filter(Boolean)
     .join(' ')
     .replace(/\s+/g, ' ')

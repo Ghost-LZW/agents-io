@@ -1,5 +1,5 @@
 import { isAbsolute, relative } from 'node:path';
-import { contentToCreateHunks, diffLinesToHunks, prefaceContext, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
+import { contentToCreateHunks, diffLinesToHunks, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
 import type { ContentBlock, PermissionOption, StopReason, ToolCallContent } from '@agentclientprotocol/sdk';
 import type { AcpToolCallView } from './flavors.js';
 
@@ -98,10 +98,14 @@ export async function renderPrompt(inputs: InputRecord[], o: { blobs?: BlobAcces
       }
       if (st) {
         flush();
-        out.push({ type: 'resource_link', uri: `file://${st.path}`, name: b.name ?? st.name ?? b.ref, mimeType: b.mime, size: st.size });
+        const safeName = safeAttachmentLabel(b.name) ?? safeAttachmentLabel(st.name);
+        const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+        out.push({ type: 'resource_link', uri: `file://${st.path}`, name: safeName ?? b.ref, mimeType: safeMime, size: st.size });
         continue;
       }
-      lines.push(`[${b.type} ${b.name ?? b.ref} (${b.mime}) not available]`);
+      const safeName = safeAttachmentLabel(b.name);
+      const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+      lines.push(`[${b.type} ${safeName ?? b.ref} (${safeMime}) not available]`);
     }
     flush();
   }

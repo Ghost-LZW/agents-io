@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  Decision,
-  HarnessAdapter,
-  HarnessCaps,
-  HarnessEvent,
-  HarnessOpenArgs,
-  HarnessSession,
-  InputRecord,
-  RunSpec,
-  SteerResult,
+import {
+  safeAttachmentLabel,
+  safeAttachmentMime,
+  type Decision,
+  type HarnessAdapter,
+  type HarnessCaps,
+  type HarnessEvent,
+  type HarnessOpenArgs,
+  type HarnessSession,
+  type InputRecord,
+  type RunSpec,
+  type SteerResult,
 } from '@agents-io/protocol';
 import { escapeOwnLines, preface } from './content.js';
 import { AsyncQueue } from './queue.js';
@@ -268,23 +270,8 @@ export class ClaudeTuiSession implements HarnessSession {
   }
 
   /** The inputs as one text message: each with its source line; files as paths the TUI can read. */
-  private async render(inputs: InputRecord[]): Promise<string> {
-    const parts: string[] = [];
-    for (const i of inputs) {
-      const body: string[] = [];
-      for (const c of i.content) {
-        if (c.type === 'text') body.push(c.text);
-        else if (c.type === 'quote') body.push(`> ${c.text.split('\n').join('\n> ')}`);
-        else if (c.type === 'image' || c.type === 'file' || c.type === 'audio') {
-          const f = this.fileOf ? await this.fileOf(c.ref).catch(() => undefined) : undefined;
-          const name = ('name' in c && c.name) || f?.name;
-          body.push(f ? `[${c.type}${name ? ` ${name}` : ''} (${f.mime}) at ${f.path}]` : `[${c.type}${name ? ` ${name}` : ''}: ${c.ref}, not available locally]`);
-        } else if (c.type === 'transcript') body.push(`${c.speaker ? `${c.speaker}: ` : ''}${c.text}`);
-        else if (c.type === 'event') body.push(`[event ${c.name}] ${JSON.stringify(c.data).slice(0, 2000)}`);
-      }
-      parts.push(`${preface(i)}\n${escapeOwnLines(body.join('\n'))}`);
-    }
-    return parts.join('\n\n');
+  private render(inputs: InputRecord[]): Promise<string> {
+    return renderTuiInputs(inputs, this.fileOf);
   }
 
   private push(body: HarnessEvent['body'], extra: Partial<Omit<HarnessEvent, 'body'>> = {}): void {
@@ -292,6 +279,30 @@ export class ClaudeTuiSession implements HarnessSession {
     const audience = body.t === 'text.snapshot' ? 'answer' : 'status';
     this.queue.push({ ts: Date.now(), level: 'primary', audience, durability: 'durable', ...extra, body } as HarnessEvent);
   }
+}
+
+/** Render inputs as one text message for the TUI inbox: each with its source line and sanitized attachment labels. */
+export async function renderTuiInputs(
+  inputs: readonly InputRecord[],
+  fileOf?: (ref: string) => Promise<{ path: string; mime: string; name?: string } | undefined>,
+): Promise<string> {
+  const parts: string[] = [];
+  for (const i of inputs) {
+    const body: string[] = [];
+    for (const c of i.content) {
+      if (c.type === 'text') body.push(c.text);
+      else if (c.type === 'quote') body.push(`> ${c.text.split('\n').join('\n> ')}`);
+      else if (c.type === 'image' || c.type === 'file' || c.type === 'audio') {
+        const f = fileOf ? await fileOf(c.ref).catch(() => undefined) : undefined;
+        const name = safeAttachmentLabel(('name' in c ? c.name : undefined) ?? f?.name);
+        const mime = safeAttachmentMime(f?.mime ?? c.mime, { allowWildcard: true });
+        body.push(f ? `[${c.type}${name ? ` ${name}` : ''} (${mime}) at ${f.path}]` : `[${c.type}${name ? ` ${name}` : ''}: ${c.ref}, not available locally]`);
+      } else if (c.type === 'transcript') body.push(`${c.speaker ? `${c.speaker}: ` : ''}${c.text}`);
+      else if (c.type === 'event') body.push(`[event ${c.name}] ${JSON.stringify(c.data).slice(0, 2000)}`);
+    }
+    parts.push(`${preface(i)}\n${escapeOwnLines(body.join('\n'))}`);
+  }
+  return parts.join('\n\n');
 }
 
 function toolId(b: Record<string, unknown>): string {

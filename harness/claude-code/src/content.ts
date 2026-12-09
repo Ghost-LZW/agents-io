@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { prefaceContext, type ContentBlock, type InputRecord, type PrefaceMemo } from '@agents-io/protocol';
+import { prefaceContext, safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type InputRecord, type PrefaceMemo } from '@agents-io/protocol';
 import type { FileResolver, ImageResolver, SDKUserMessage } from './types.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -111,7 +111,9 @@ async function convertRaw(b: ContentBlock, resolveImage?: ImageResolver, resolve
       return { blocks: [{ type: 'text', text: `[event ${b.name}] ${json}` }], notices: [] };
     }
     case 'image': {
-      const label = `${b.name ?? b.ref} (${b.mime})`;
+      const safeName = safeAttachmentLabel(b.name);
+      const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+      const label = `${safeName ?? b.ref} (${safeMime})`;
       if (!resolveImage) {
         return {
           blocks: [{ type: 'text', text: `[image ${label} not shown: no image resolver configured]` }],
@@ -124,7 +126,7 @@ async function convertRaw(b: ContentBlock, resolveImage?: ImageResolver, resolve
         if (!r || !IMAGE_MIMES.has(mime)) {
           return {
             blocks: [{ type: 'text', text: `[image ${label} not shown: unavailable]` }],
-            notices: [`image ${label} skipped: ${r ? `unsupported type ${mime}` : 'resolver returned nothing'}`],
+            notices: [`image ${label} skipped: ${r ? `unsupported type ${safeAttachmentMime(mime, { allowWildcard: true })}` : 'resolver returned nothing'}`],
           };
         }
         return { blocks: [{ type: 'image', source: { type: 'base64', media_type: mime as ImageMime, data: r.base64 } }], notices: [] };
@@ -137,9 +139,11 @@ async function convertRaw(b: ContentBlock, resolveImage?: ImageResolver, resolve
     }
     case 'file':
     case 'audio': {
-      const label = [b.type, b.name, b.mime].filter(Boolean).join(' ');
+      const safeName = safeAttachmentLabel(b.name);
+      const safeMime = safeAttachmentMime(b.mime, { allowWildcard: true });
+      const label = [b.type, safeName, safeMime].filter(Boolean).join(' ');
       // A local copy lets the agent open the file with its own tools.
-      const local = resolveFile ? await resolveFile(b.ref, b.mime, b.name).catch(() => undefined) : undefined;
+      const local = resolveFile ? await resolveFile(b.ref, b.mime, safeName).catch(() => undefined) : undefined;
       return {
         blocks: [{ type: 'text', text: local ? `[${label} at ${local.path}]` : `[${label} ${b.ref}]` }],
         notices: [],

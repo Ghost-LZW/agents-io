@@ -11,6 +11,7 @@ import {
   redactLine,
   restoreOne,
   routeKey,
+  safeAttachmentLabel,
   type AgentScope,
   type AgentScopeChannel,
   type Binding,
@@ -1448,7 +1449,10 @@ function explainSummary(env: InboundEnvelope, source?: InputRecord['source']): s
   if (clickId) return `[action:${clean(clickId, 80)}]`;
   for (const b of env.content) {
     if (b.type === 'image') return '[image]';
-    if (b.type === 'file') return b.name ? `[file:${clean(b.name, 80)}]` : '[file]';
+    if (b.type === 'file') {
+      const safeName = safeAttachmentLabel(b.name, 80);
+      return safeName ? `[file:${safeName}]` : '[file]';
+    }
     if (b.type === 'audio') return '[audio]';
     if (b.type === 'event') return b.name ? `[event:${clean(b.name, 80)}]` : '[event]';
   }

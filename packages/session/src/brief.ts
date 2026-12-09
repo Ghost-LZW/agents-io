@@ -1,4 +1,4 @@
-import { redactWords, type InputRecord, type Origin, type SessionEvent, type TranscriptTurn } from '@agents-io/protocol';
+import { redactWords, safeAttachmentLabel, type InputRecord, type Origin, type SessionEvent, type TranscriptTurn } from '@agents-io/protocol';
 
 /*
  * The brief (docs/design/session-references §3; docs/HOSTS.md §4.28; INVARIANTS RF-1): a bounded,
@@ -297,7 +297,10 @@ export function reducePrompt(p: Pick<BriefPrompt, 'content'>, o: ReduceOptions =
       const q = reduceText(b.text, o);
       s = q ? q.split('\n').map((l) => `> ${l}`).join('\n') : '';
     } else if (b.type === 'image' || b.type === 'audio') s = `[${b.type}]`;
-    else if (b.type === 'file') s = b.name ? `[file ${oneLineOf(baseName(b.name), 120)}]` : '[file]';
+    else if (b.type === 'file') {
+      const safeName = b.name ? safeAttachmentLabel(baseName(b.name), 120) : undefined;
+      s = safeName ? `[file ${safeName}]` : '[file]';
+    }
     else if (b.type === 'event' && typeof b.name === 'string') s = eventLine(b.name, b.data);
     else if (b.type === 'ref' && typeof b.uri === 'string') s = reduceText(`[link${b.title ? ` ${b.title}` : ''}] ${b.uri}`, o);
     if (s) parts.push(s);
