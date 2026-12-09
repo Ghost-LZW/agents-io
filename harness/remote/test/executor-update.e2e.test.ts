@@ -184,9 +184,17 @@ function startBackgroundProc(
   env: NodeJS.ProcessEnv = {},
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
+  const bgHome = env.HOME ? undefined : makeTmpDir('aioeu-home-');
   const proc = spawn(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
+      ...(bgHome
+        ? {
+            HOME: bgHome,
+            XDG_STATE_HOME: join(bgHome, 'xdg-state'),
+            AIO_EXEC_BIN_DIR: join(bgHome, 'bin'),
+          }
+        : {}),
       AIO_CONFIG: '',
       AIO_SOCKET: '',
       AIO_EXEC_PROBATION_MS: '350',
@@ -777,16 +785,16 @@ describe('remote executor auto-update E2E', () => {
     const buildMod = (await import(
       pathToFileURL(join(REPO_ROOT, 'scripts', 'build-exec-bundle.mjs')).href
     )) as {
-      buildExecBundle: (o: { root: string; outDir: string; version: string }) => Promise<{
+      buildExecBundle: (o: { root: string; outDir: string; version: string; skipSmoke?: boolean }) => Promise<{
         tarballPath: string;
         sha256: string;
         version: string;
       }>;
     };
 
-    const prepareExtracted = async (subDir: string, version: string): Promise<BuiltBundle> => {
+    const prepareExtracted = async (subDir: string, version: string, skipSmoke = false): Promise<BuiltBundle> => {
       const outDir = join(cachedSuiteDir, 'bundles', subDir);
-      const b = await buildMod.buildExecBundle({ root: REPO_ROOT, outDir, version });
+      const b = await buildMod.buildExecBundle({ root: REPO_ROOT, outDir, version, skipSmoke });
       const rootDir = join(cachedSuiteDir, 'rel', subDir);
       mkdirSync(rootDir, { recursive: true });
       const untar = spawnSync('tar', ['-xzf', b.tarballPath, '-C', rootDir], { encoding: 'utf8' });
@@ -796,9 +804,9 @@ describe('remote executor auto-update E2E', () => {
       return { rootDir, tarballPath: b.tarballPath, sha256: b.sha256, version: b.version };
     };
 
-    bundle010 = await prepareExtracted('v0.1.0', '0.1.0');
-    bundle020 = await prepareExtracted('v0.2.0', '0.2.0');
-    bundle030 = await prepareExtracted('v0.3.0', '0.3.0');
+    bundle010 = await prepareExtracted('v0.1.0', '0.1.0', false);
+    bundle020 = await prepareExtracted('v0.2.0', '0.2.0', true);
+    bundle030 = await prepareExtracted('v0.3.0', '0.3.0', true);
 
     // Create a broken 0.2.0 candidate that fails on `aio exec run` startup during probation.
     const brokenRoot = join(cachedSuiteDir, 'rel', 'v0.2.0-broken');
@@ -821,7 +829,7 @@ describe('remote executor auto-update E2E', () => {
     const brokenSha = createHash('sha256').update(readFileSync(brokenTar)).digest('hex');
     bundle020Broken = { rootDir: brokenRoot, tarballPath: brokenTar, sha256: brokenSha, version: '0.2.0' };
     sharedFakeClaude = makeFakeClaudeCli(cachedSuiteDir, join(cachedSuiteDir, 'shared-fake-claude.jsonl'));
-  }, 60_000);
+  }, 180_000);
 
   afterEach(async () => {
     for (const fn of trackedCleanups.splice(0).reverse()) {

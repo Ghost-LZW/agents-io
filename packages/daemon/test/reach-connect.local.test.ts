@@ -9,6 +9,7 @@ import {
   PROTOCOL_VERSION,
   encodeFrame,
   reachSocketPathFor,
+  registerRunningExecutor,
   type CallerWhoamiAnswer,
 } from '@agents-io/protocol';
 import { connectReach, exitCodeFor, main, parseCli } from '../src/cli.js';
@@ -570,5 +571,57 @@ describe('daemon connectReach routing, LocalClient.connectWithProof, and reach e
     expect(rSessions.code, rSessions.err).toBe(0);
     expect(JSON.parse(rSessions.out)).toEqual([]);
     void main;
+  });
+
+  it('connectReach discovers a single registered running executor with custom stateDir and fails clearly on two executors #RF-18', async () => {
+    const dir = makeTmpDir();
+    const fakeHome = join(dir, 'home');
+    const xdgState = join(dir, 'xdg-state');
+    const state1 = join(dir, 'exec-1');
+    const state2 = join(dir, 'exec-2');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(xdgState, { recursive: true });
+    mkdirSync(state1, { recursive: true });
+    mkdirSync(state2, { recursive: true });
+
+    const sock1 = reachSocketPathFor(state1);
+    const sock2 = reachSocketPathFor(state2);
+    const nonce = 'aioc_11112222333344445555666677778888';
+    await startStubSocket(sock1, (type) => {
+      if (type === 'session.challenge') return { ok: true, value: { nonce, ttlMs: 10_000 } };
+      if (type === 'session.prove') return { ok: true, value: witnessWhoami({ machine: 'box-custom-1' }) };
+      if (type === 'caller.whoami') return { ok: true, value: witnessWhoami({ machine: 'box-custom-1' }) };
+      return { ok: false, code: 'unsupported', message: 'unsupported' };
+    });
+    await startStubSocket(sock2, (type) => {
+      if (type === 'session.challenge') return { ok: true, value: { nonce, ttlMs: 10_000 } };
+      if (type === 'session.prove') return { ok: true, value: witnessWhoami({ machine: 'box-custom-2' }) };
+      if (type === 'caller.whoami') return { ok: true, value: witnessWhoami({ machine: 'box-custom-2' }) };
+      return { ok: false, code: 'unsupported', message: 'unsupported' };
+    });
+
+    const env = { HOME: fakeHome, XDG_STATE_HOME: xdgState, PATH: process.env.PATH };
+    const reg1 = registerRunningExecutor({ stateDir: state1, reachSocket: sock1 }, env);
+    cleanups.push(() => reg1.unregister());
+
+    const prevCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const c1 = await connectReach(parseCli(['whoami']), { env, retryTimeoutMs: 0 });
+      try {
+        expect(await c1.whoami()).toMatchObject({ machine: 'box-custom-1', via: 'process' });
+      } finally {
+        c1.close();
+      }
+
+      const reg2 = registerRunningExecutor({ stateDir: state2, reachSocket: sock2 }, env);
+      cleanups.push(() => reg2.unregister());
+      const err = await connectReach(parseCli(['whoami']), { env, retryTimeoutMs: 0 }).catch((e) => e);
+      expect(err).toBeInstanceOf(CommandError);
+      expect(err).toMatchObject({ code: 'ambiguous_executor' });
+      expect(exitCodeFor(err)).toBe(69);
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });

@@ -30,20 +30,55 @@ function tmpDir(prefix: string): string {
 }
 
 /** Minimal workspace fixture so build-exec-bundle.mjs runs fast without depending on a prior `pnpm build`. */
-function makeMinimalWorkspace(root: string, opts: { withDist?: boolean } = {}): void {
+function makeMinimalWorkspace(
+  root: string,
+  opts: {
+    withDist?: boolean;
+    executorDeps?: Record<string, string>;
+    extraPkgs?: Array<{ rel: string; name: string; dependencies?: Record<string, string>; mainJs?: string; indexJs?: string }>;
+  } = {},
+): void {
   const withDist = opts.withDist !== false;
   for (const rel of WORKSPACE_PKGS) {
     const pkgDir = join(root, rel);
     mkdirSync(pkgDir, { recursive: true });
+    const isExec = rel === 'packages/executor';
     writeFileSync(
       join(pkgDir, 'package.json'),
-      JSON.stringify({ name: `@agents-io/${rel.split('/').pop()}`, version: '0.1.0', type: 'module', dependencies: {} }) + '\n',
+      JSON.stringify({
+        name: `@agents-io/${rel.split('/').pop()}`,
+        version: '0.1.0',
+        type: 'module',
+        exports: { '.': './dist/index.js' },
+        dependencies: isExec ? (opts.executorDeps ?? {}) : {},
+      }) + '\n',
     );
     if (withDist) {
       mkdirSync(join(pkgDir, 'dist'), { recursive: true });
       writeFileSync(join(pkgDir, 'dist', 'index.js'), 'export {};\n');
-      if (rel === 'packages/executor') {
+      if (isExec) {
         writeFileSync(join(pkgDir, 'dist', 'main.js'), 'console.log("ok");\n');
+      }
+    }
+  }
+  for (const extra of opts.extraPkgs ?? []) {
+    const pkgDir = join(root, extra.rel);
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: extra.name,
+        version: '0.1.0',
+        type: 'module',
+        exports: { '.': './dist/index.js' },
+        dependencies: extra.dependencies ?? {},
+      }) + '\n',
+    );
+    if (withDist) {
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true });
+      writeFileSync(join(pkgDir, 'dist', 'index.js'), extra.indexJs ?? 'export {};\n');
+      if (extra.mainJs !== undefined) {
+        writeFileSync(join(pkgDir, 'dist', 'main.js'), extra.mainJs);
       }
     }
   }
@@ -64,7 +99,7 @@ describe('build scripts main-entry guard through symlinked paths', () => {
     const out1 = join(base, 'out-dir-link');
     const r1 = spawnSync(
       process.execPath,
-      [join(repoLink, 'scripts', 'build-exec-bundle.mjs'), '--root', fixtureRoot, '--out', out1, '--version', '1.2.3'],
+      [join(repoLink, 'scripts', 'build-exec-bundle.mjs'), '--root', fixtureRoot, '--out', out1, '--version', '1.2.3', '--skip-smoke'],
       { encoding: 'utf8' },
     );
     expect(r1.status, r1.stderr).toBe(0);
@@ -79,7 +114,7 @@ describe('build scripts main-entry guard through symlinked paths', () => {
     const out2 = join(base, 'out-file-link');
     const r2 = spawnSync(
       process.execPath,
-      [scriptLink, '--root', fixtureRoot, '--out', out2, '--version', '1.2.4'],
+      [scriptLink, '--root', fixtureRoot, '--out', out2, '--version', '1.2.4', '--skip-smoke'],
       { encoding: 'utf8' },
     );
     expect(r2.status, r2.stderr).toBe(0);
@@ -129,5 +164,74 @@ describe('build scripts main-entry guard through symlinked paths', () => {
     const emptyTargets = spawnSync(process.execPath, [scriptLink, '--targets', ''], { encoding: 'utf8' });
     expect(emptyTargets.status).not.toBe(0);
     expect(emptyTargets.stderr).toContain('no targets selected');
+  });
+
+  it('derives workspace:* dependencies transitively and fails when bundled dist imports an unbundled @agents-io/* package #EU-1', () => {
+    const base = tmpDir('aio-bundle-deps-');
+    const fixtureRoot = join(base, 'fixture');
+    mkdirSync(fixtureRoot, { recursive: true });
+    writeFileSync(join(fixtureRoot, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n  - harness/*\n');
+    makeMinimalWorkspace(fixtureRoot, {
+      withDist: true,
+      executorDeps: {
+        '@agents-io/protocol': 'workspace:*',
+        '@agents-io/harness-extra': 'workspace:*',
+      },
+      extraPkgs: [
+        {
+          rel: 'harness/extra',
+          name: '@agents-io/harness-extra',
+          dependencies: { '@agents-io/helper-trans': 'workspace:*' },
+          indexJs: "import '@agents-io/helper-trans';\nexport const ok = true;\n",
+        },
+        {
+          rel: 'packages/helper-trans',
+          name: '@agents-io/helper-trans',
+          dependencies: {},
+          indexJs: 'export const helper = 1;\n',
+        },
+        {
+          rel: 'packages/unused-pkg',
+          name: '@agents-io/unused-pkg',
+          dependencies: {},
+          indexJs: 'export const unused = 1;\n',
+        },
+      ],
+    });
+    // Executor dist dynamically imports the newly added workspace package.
+    writeFileSync(
+      join(fixtureRoot, 'packages', 'executor', 'dist', 'main.js'),
+      "export async function load() { return import('@agents-io/harness-extra'); }\n",
+    );
+
+    const out = join(base, 'out');
+    const okRun = spawnSync(
+      process.execPath,
+      [BUILD_BUNDLE_SCRIPT, '--root', fixtureRoot, '--out', out, '--version', '1.3.0', '--skip-smoke'],
+      { encoding: 'utf8' },
+    );
+    expect(okRun.status, okRun.stderr).toBe(0);
+    const tarPath = join(out, 'aio-exec-portable-1.3.0.tar.gz');
+    const list = spawnSync('tar', ['-tzf', tarPath], { encoding: 'utf8' });
+    expect(list.status).toBe(0);
+    expect(list.stdout).toContain('harness/extra/dist/index.js');
+    expect(list.stdout).toContain('node_modules/@agents-io/harness-extra');
+    expect(list.stdout).toContain('packages/helper-trans/dist/index.js');
+    expect(list.stdout).toContain('node_modules/@agents-io/helper-trans');
+    expect(list.stdout).not.toContain('unused-pkg');
+
+    // Now import an undeclared `@agents-io/*` package -> bundle self-check MUST fail non-zero!
+    writeFileSync(
+      join(fixtureRoot, 'packages', 'executor', 'dist', 'main.js'),
+      "export async function load() { return import('@agents-io/unused-pkg'); }\n",
+    );
+    const badRun = spawnSync(
+      process.execPath,
+      [BUILD_BUNDLE_SCRIPT, '--root', fixtureRoot, '--out', out, '--version', '1.3.1', '--skip-smoke'],
+      { encoding: 'utf8' },
+    );
+    expect(badRun.status).not.toBe(0);
+    expect(badRun.stderr).toContain('@agents-io/unused-pkg');
+    expect(existsSync(join(out, 'aio-exec-portable-1.3.1.tar.gz'))).toBe(false);
   });
 });

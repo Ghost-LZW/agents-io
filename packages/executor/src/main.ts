@@ -6,7 +6,10 @@ import { parseArgs } from 'node:util';
 import {
   applyStartupPolicyUpdate,
   collectSkillInputsFromModules,
+  discoverRunningExecutors,
+  findRunningExecutorForState,
   flushAndExit,
+  formatAmbiguousExecutorsMessage,
   formatStartupPolicy,
   hasCurrentSkill,
   installStdioEpipeGuard,
@@ -16,6 +19,7 @@ import {
   type SkillCliAction,
   type SkillOpOptions,
 } from '@agents-io/protocol';
+import { inspectAioOnPath } from './aio-link.js';
 import type { ExecLog } from './bindings.js';
 import {
   loadExecutorHarnessModules,
@@ -191,7 +195,6 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       'retry',
       'wait',
       'wait-probation',
-      'state',
       'trust',
       'cosmetic',
       'bypass-warning',
@@ -207,6 +210,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       ...rest,
       ...(values.dir !== undefined ? ['--dir', values.dir] : []),
       ...(values.config !== undefined ? ['--config', values.config] : []),
+      ...(values.state !== undefined ? ['--state', values.state] : []),
       ...(values.json ? ['--json'] : []),
       ...(values.help ? ['--help'] : []),
     ];
@@ -266,6 +270,34 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       prog,
     });
   }
+  let effectiveStateDir = stateDir;
+  let effectiveConfigPath = configPath;
+  let effectiveSlotsDir = values['slots-dir'];
+  if (
+    (cmd === 'status' || cmd === 'update' || cmd === 'rollback' || cmd === 'keeper-reload') &&
+    values.state === undefined &&
+    !env.AIO_EXEC_STATE?.trim() &&
+    values['slots-dir'] === undefined
+  ) {
+    const discovered = discoverRunningExecutors(env);
+    if (discovered.kind === 'ambiguous') {
+      const msg = formatAmbiguousExecutorsMessage(discovered.entries, 'pass --state <dir> or --slots-dir <dir>');
+      if (values.json) {
+        process.stdout.write(JSON.stringify({ ok: false, code: 'ambiguous_executor', error: msg }, null, 2) + '\n');
+      } else {
+        process.stderr.write(`${prog} ${cmd}: ${msg}\n`);
+      }
+      return 69;
+    }
+    if (discovered.kind === 'single') {
+      effectiveStateDir = discovered.entry.stateDir;
+      if (discovered.entry.slotsDir) effectiveSlotsDir = discovered.entry.slotsDir;
+      if (values.config === undefined && !env.AIO_EXEC_CONFIG?.trim() && discovered.entry.configPath) {
+        effectiveConfigPath = discovered.entry.configPath;
+      }
+    }
+  }
+
   if (cmd === 'update') {
     const { runUpdateCommand } = await import('./keep.js');
     return runUpdateCommand({
@@ -278,8 +310,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       ...(values.link ? { link: true } : {}),
       ...(values.probation !== undefined ? { probation: values.probation } : {}),
       ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
-      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
-      stateDir,
+      ...(effectiveSlotsDir !== undefined ? { slotsDir: effectiveSlotsDir } : {}),
+      stateDir: effectiveStateDir,
       json: values.json === true,
       prog,
     });
@@ -303,8 +335,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       ...(values.wait ? { wait: true } : {}),
       ...(values['wait-probation'] ? { waitProbation: true } : {}),
       ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
-      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
-      stateDir,
+      ...(effectiveSlotsDir !== undefined ? { slotsDir: effectiveSlotsDir } : {}),
+      stateDir: effectiveStateDir,
       json: values.json === true,
       prog,
     });
@@ -313,8 +345,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     const { runKeeperReloadCommand } = await import('./keep.js');
     return runKeeperReloadCommand({
       ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
-      ...(values['slots-dir'] !== undefined ? { slotsDir: values['slots-dir'] } : {}),
-      stateDir,
+      ...(effectiveSlotsDir !== undefined ? { slotsDir: effectiveSlotsDir } : {}),
+      stateDir: effectiveStateDir,
       json: values.json === true,
       prog,
     });
@@ -368,7 +400,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   }
   if (cmd === 'status') {
     const explicitSlotsDir = values['slots-dir'];
-    const slotsDir = explicitSlotsDir ?? defaultSlotsDir(stateDir);
+    const slotsDir = effectiveSlotsDir ?? defaultSlotsDir(effectiveStateDir);
     const { formatHumanKeeperStatus, queryKeeperStatus } = await import('./keep.js');
     const keeperRes = await queryKeeperStatus(slotsDir);
     if (explicitSlotsDir && !keeperRes.ok) {
@@ -381,9 +413,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       return keeperRes.err.exitCode;
     }
 
-    const hasConfig = existsSync(configPath);
-    const cfg = hasConfig ? readConfigFile(configPath) : undefined;
-    const hosts = cfg ? Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(stateDir, id)) })) : [];
+    const aio = inspectAioOnPath({ stateDir: effectiveStateDir, env });
+    const hasConfig = existsSync(effectiveConfigPath);
+    const cfg = hasConfig ? readConfigFile(effectiveConfigPath) : undefined;
+    const hosts = cfg ? Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(effectiveStateDir, id)) })) : [];
     const harnesses = cfg ? Object.keys(cfg.harnesses) : [];
 
     if (keeperRes.ok) {
@@ -392,7 +425,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
           JSON.stringify(
             {
               ...keeperRes.status,
-              ...(hasConfig ? { config: configPath, joined: true, hosts, harnesses } : {}),
+              ...(hasConfig ? { config: effectiveConfigPath, joined: true, hosts, harnesses } : {}),
+              aio,
             },
             null,
             2,
@@ -405,17 +439,21 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
         process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n`);
       }
       process.stdout.write(formatHumanKeeperStatus(keeperRes.status) + '\n');
+      const aioReachNote = aio.reachesExecutor
+        ? 'reaches this executor'
+        : `does not reach this executor${aio.reason ? `: ${aio.reason}` : ''}`;
+      process.stdout.write(`aio: ${aio.path ?? 'none'} (${aio.kind}, ${aioReachNote})\n`);
       return 0;
     }
 
-    // --json: `{ config, joined, hosts: [{ id, url, token }], harnesses }` (`joined: false` and exit 1 with no config here).
+    // --json: `{ config, joined, hosts: [{ id, url, token }], harnesses, aio }` (`joined: false` and exit 1 with no config here).
     if (!hasConfig) {
-      if (values.json) process.stdout.write(JSON.stringify({ config: configPath, joined: false, hosts: [], harnesses: [] }) + '\n');
-      else process.stdout.write(`no executor config at ${configPath}\n`);
+      if (values.json) process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: false, hosts: [], harnesses: [], aio }) + '\n');
+      else process.stdout.write(`no executor config at ${effectiveConfigPath}\n`);
       return 1;
     }
     if (values.json) {
-      process.stdout.write(JSON.stringify({ config: configPath, joined: true, hosts, harnesses }) + '\n');
+      process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: true, hosts, harnesses, aio }) + '\n');
       return 0;
     }
     for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
@@ -843,7 +881,7 @@ export function shadowedAio(path: string | undefined, self: string): string | un
   return undefined;
 }
 
-const SKILL_USAGE = 'usage: aio skill (install | status | remove) [--dir <path>] [--json]';
+const SKILL_USAGE = 'usage: aio skill (install | status | remove) [--dir <path>] [--state <dir>] [--config <file>] [--json]';
 
 function readOptionalExecutorHarnesses(configPath: string): unknown {
   try {
@@ -895,6 +933,7 @@ async function runExecutorSkillCommand(
         dir: { type: 'string' },
         json: { type: 'boolean' },
         config: { type: 'string' },
+        state: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     });
@@ -916,8 +955,31 @@ async function runExecutorSkillCommand(
     err(`aio skill: --dir requires a path\n${SKILL_USAGE}\n`);
     return 2;
   }
+  let resolvedConfigPath = values.config?.trim() || env.AIO_EXEC_CONFIG?.trim() || undefined;
+  if (!resolvedConfigPath) {
+    const explicitState = values.state?.trim() || env.AIO_EXEC_STATE?.trim() || undefined;
+    if (explicitState) {
+      resolvedConfigPath = findRunningExecutorForState(explicitState, env)?.configPath;
+    } else {
+      const discovered = discoverRunningExecutors(env);
+      if (discovered.kind === 'ambiguous') {
+        const message = formatAmbiguousExecutorsMessage(
+          discovered.entries,
+          'pass --state <dir> or --config <file>',
+        );
+        if (values.json) {
+          out(JSON.stringify({ ok: false, error: { code: 'ambiguous_executor', message } }, null, 2) + '\n');
+        }
+        err(`aio skill: ${message}\n`);
+        return 1;
+      }
+      if (discovered.kind === 'single' && discovered.entry.configPath) {
+        resolvedConfigPath = discovered.entry.configPath;
+      }
+    }
+  }
   const skillOpts = await collectExecutorSkillOptions({
-    ...(values.config !== undefined ? { configPath: values.config } : {}),
+    ...(resolvedConfigPath !== undefined ? { configPath: resolvedConfigPath } : {}),
     env,
     ...(values.dir !== undefined ? { dir: values.dir } : {}),
   });

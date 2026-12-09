@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, formatItemLines, itemsFrameLine, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, flushAndExit, formatAgentsListLines, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, formatItemLines, itemsFrameLine, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, discoverRunningExecutors, flushAndExit, formatAgentsListLines, formatAmbiguousExecutorsMessage, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -949,7 +949,20 @@ export async function connectReach(a: CliArgs, opts: ConnectReachOptions = {}): 
   }
 
   if (!cliTenant && !existsSync(daemonSocket)) {
-    const execReachSock = reachSocketPathFor(opts.execStateDir ?? defaultExecStateDir(env));
+    let execReachSock: string;
+    const explicitExecState = opts.execStateDir ?? (str(a, 'state')?.trim() || env.AIO_EXEC_STATE?.trim() || undefined);
+    if (explicitExecState) {
+      execReachSock = reachSocketPathFor(explicitExecState);
+    } else {
+      const discovered = discoverRunningExecutors(env);
+      if (discovered.kind === 'ambiguous') {
+        throw new CommandError('ambiguous_executor', formatAmbiguousExecutorsMessage(discovered.entries), undefined, false);
+      }
+      execReachSock =
+        discovered.kind === 'single'
+          ? discovered.entry.reachSocket
+          : reachSocketPathFor(defaultExecStateDir(env));
+    }
     const retryTimeoutMs = opts.retryTimeoutMs ?? (existsSync(execReachSock) ? 3500 : 0);
     try {
       const { client } = await LocalClient.connectWithProof(execReachSock, { retryTimeoutMs });
@@ -4675,7 +4688,7 @@ function parseListenKinds(raw: string): ListenKind[] {
 function listenErrorExit(e: CommandError, a?: CliArgs): number {
   const code = (() => {
     if (e.retryable === true) return 75;
-    if (e.code === 'invalid_frame' || e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'unsupported') return 69;
+    if (e.code === 'invalid_frame' || e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'ambiguous_executor' || e.code === 'unsupported') return 69;
     if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session' || e.code === 'self_resolution_forbidden' || e.code === 'hosted' || e.code === 'unproven') return 77;
     if (e.code === 'loop_guard' || e.code === 'rate_limited' || e.code === 'limit' || e.code === 'queue_full' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy') return 75;
     if (
@@ -7413,7 +7426,7 @@ export function exitCodeFor(e: unknown): number {
     return 77;
   }
   // A daemon without feature `waits` is as unavailable as no daemon; too many waits: try again later (EX_TEMPFAIL).
-  if (e instanceof CommandError && (e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'unsupported')) return 69;
+  if (e instanceof CommandError && (e.code === 'no_waits' || e.code === 'ambiguous_host' || e.code === 'ambiguous_executor' || e.code === 'unsupported')) return 69;
   if (
     e instanceof CommandError &&
     (e.retryable === true ||

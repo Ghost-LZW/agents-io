@@ -10,7 +10,13 @@ import {
   resolveReleaseRoot,
   StageError,
 } from '@agents-io/keeper';
-import { sessionFilesDir, type HostSlotsStatus } from '@agents-io/protocol';
+import {
+  reachSocketPathFor,
+  registerRunningExecutor,
+  sessionFilesDir,
+  type HostSlotsStatus,
+} from '@agents-io/protocol';
+import { ensureKeeperAioLink } from './aio-link.js';
 import { loadConfig } from './config.js';
 import { defaultSlotsDir } from './paths.js';
 import { EXECUTOR_SLOT_PROFILE, getExecutorBuildInfo } from './serve-keeper.js';
@@ -367,6 +373,7 @@ export async function runKeepCommand(opts: {
   }
 
   let resolveRunExit: ((code: number) => void) | null = null;
+  let registration: { unregister(): void } | undefined;
   const supervisor = new KeeperSupervisor({
     profile: EXECUTOR_SLOT_PROFILE,
     slotsDir: resolvedSlotsDir,
@@ -381,6 +388,7 @@ export async function runKeepCommand(opts: {
     ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
     installSignalHandlers: false,
     onFatalReloadError: (err) => {
+      registration?.unregister();
       process.stderr.write(`[keeper] fatal keeper-reload execve error: ${err.message}\n`);
       resolveRunExit?.(1);
     },
@@ -401,6 +409,36 @@ export async function runKeepCommand(opts: {
     throw err;
   }
 
+  try {
+    registration = registerRunningExecutor(
+      {
+        stateDir: resolvedStateDir,
+        slotsDir: resolvedSlotsDir,
+        configPath: resolvedConfigPath,
+        reachSocket: reachSocketPathFor(resolvedStateDir),
+        keeperSocket: supervisor.socketPath,
+      },
+      env,
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[keeper] warning: failed to register running executor for default lookup: ${(err as Error).message}\n`,
+    );
+  }
+
+  if (opts.link) {
+    try {
+      const linkRes = ensureKeeperAioLink({
+        slotsDir: resolvedSlotsDir,
+        stateDir: resolvedStateDir,
+        env,
+      });
+      process.stderr.write(`[keeper] aio link: ${linkRes.message}\n`);
+    } catch (err) {
+      process.stderr.write(`[keeper] aio link: warning: ${(err as Error).message}\n`);
+    }
+  }
+
   const st = supervisor.getStatus();
   process.stderr.write(
     `[keeper] v${st.keeperVersion} (pid ${process.pid}) listening on ${supervisor.socketPath}; state=${st.state} active=${st.activeSlot ?? 'none'}\n`,
@@ -411,9 +449,11 @@ export async function runKeepCommand(opts: {
     let stopping = false;
     const shutdown = (sig: 'SIGTERM' | 'SIGINT') => {
       if (stopping) {
+        registration?.unregister();
         process.exit(130);
       }
       stopping = true;
+      registration?.unregister();
       process.stderr.write(`[keeper] ${sig}: draining active executor and stopping\n`);
       void supervisor
         .stop()

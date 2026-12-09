@@ -257,8 +257,16 @@ function runProc(
 
 function startBg(entry: string, args: string[], env: NodeJS.ProcessEnv = {}): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
+  const bgHome = env.HOME ? undefined : makeTmpDir('aiotls-home-');
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    ...(bgHome
+      ? {
+          HOME: bgHome,
+          XDG_STATE_HOME: join(bgHome, 'xdg-state'),
+          AIO_EXEC_BIN_DIR: join(bgHome, 'bin'),
+        }
+      : {}),
     AIO_EXEC_PROBATION_MS: '350',
     AIO_KEEPER_HEALTH_INTERVAL_MS: '50',
     AIO_KEEPER_CHANNEL_GRACE_MS: '1000',
@@ -405,15 +413,15 @@ describe('executor native TLS + private CA E2E', () => {
     const buildMod = (await import(
       pathToFileURL(join(REPO_ROOT, 'scripts', 'build-exec-bundle.mjs')).href
     )) as {
-      buildExecBundle: (o: { root: string; outDir: string; version: string }) => Promise<{
+      buildExecBundle: (o: { root: string; outDir: string; version: string; skipSmoke?: boolean }) => Promise<{
         tarballPath: string;
         sha256: string;
         version: string;
       }>;
     };
 
-    const prep = async (sub: string, version: string): Promise<BuiltBundle> => {
-      const b = await buildMod.buildExecBundle({ root: REPO_ROOT, outDir: join(suiteDir, 'bundles', sub), version });
+    const prep = async (sub: string, version: string, skipSmoke = false): Promise<BuiltBundle> => {
+      const b = await buildMod.buildExecBundle({ root: REPO_ROOT, outDir: join(suiteDir, 'bundles', sub), version, skipSmoke });
       const rootDir = join(suiteDir, 'rel', sub);
       mkdirSync(rootDir, { recursive: true });
       const untar = spawnSync('tar', ['-xzf', b.tarballPath, '-C', rootDir], { encoding: 'utf8' });
@@ -421,9 +429,9 @@ describe('executor native TLS + private CA E2E', () => {
       return { rootDir, tarballPath: b.tarballPath, sha256: b.sha256, version: b.version };
     };
 
-    bundle010 = await prep('v0.1.0', '0.1.0');
-    bundle020 = await prep('v0.2.0', '0.2.0');
-  }, 60_000);
+    bundle010 = await prep('v0.1.0', '0.1.0', false);
+    bundle020 = await prep('v0.2.0', '0.2.0', true);
+  }, 180_000);
 
   afterEach(async () => {
     for (const fn of trackedCleanups.splice(0).reverse()) {

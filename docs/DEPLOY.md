@@ -470,7 +470,7 @@ Remote executor machines (`@agents-io/executor`) support in-place, air-gapped tw
 - **Node.js `>=24`** (provides `process.execve`, `node:crypto`, and native ESM; zero native `.node` addons are bundled).
 - **`tar`** on `PATH` (for archive extraction).
 - **Harnesses** (`claude`, `codex`, `herdr`, etc.) installed and managed independently on `PATH`.
-- **Portable JS payload**: Remote self-update v1 standardizes on one platform-independent portable JS tarball (`aio-exec-portable-<version>.tar.gz`, ~2–3 MiB) across macOS and Linux. Standalone compiled `aio-exec` binaries remain out of scope for remote auto-update (`aio exec run` reports `unmanaged`).
+- **Portable JS payload**: Remote self-update v1 standardizes on one platform-independent portable JS tarball (`aio-exec-portable-<version>.tar.gz`, ~2–7 MiB) across macOS and Linux. Its workspace packages are derived transitively from `@agents-io/executor`'s `workspace:*` dependencies (verified outside the monorepo by `scripts/build-exec-bundle.mjs` and `scripts/smoke-exec.sh <dist> portable`). Standalone compiled `aio-exec` binaries remain out of scope for remote auto-update (`aio exec run` reports `unmanaged`).
 
 ### 5.2 Service Manager Deployment (`systemd` & `launchd`)
 
@@ -530,6 +530,8 @@ WantedBy=multi-user.target
 ```
 
 Initialize slot `a` on first install with `--seed /opt/aio-exec-seed` (auto-seeding without `--seed` is permitted only when the running root carries `release.json`; dev checkouts require explicit `--seed <dir> --link`).
+
+Passing `--link` to `aio exec keep` also ensures `$AIO_EXEC_BIN_DIR/aio` (default `~/.local/bin/aio`) links to `<slotsDir>/current/packages/executor/dist/main.js` when no other `aio` is on `PATH` (or updates an older agents-io executor link). It reports clearly what it found and what it did, and never overwrites a daemon `aio` link or any non-agents-io file. While `aio exec keep` runs, it records its active `stateDir`, `slotsDir`, `configPath`, and `reachSocket` under `${XDG_STATE_HOME || ~/.local/state}/aio-exec/running/` so hand-opened agents (`aio whoami`, `agents`, `tell`, `ask`, `listen`, `timer`) and `aio skill` find the running executor regardless of `--state` or `--slots-dir` (`AIO_SOCKET` and explicit `--state` still win; two concurrent executors fail clearly rather than guessing). Run `aio exec status --json` to inspect `aio.path`, `aio.kind`, and `aio.reachesExecutor`.
 
 ### 5.3 Supervised Container Deployment
 
