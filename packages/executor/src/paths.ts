@@ -32,7 +32,8 @@ export function defaultStateDir(env: Env = process.env): string {
 
 export function defaultConfigPath(env: Env = process.env): string {
   if (env.AIO_EXEC_CONFIG) return resolve(env.AIO_EXEC_CONFIG);
-  return join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'aio-exec', 'config.json');
+  const home = env.HOME?.trim() || homedir();
+  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'aio-exec', 'config.json');
 }
 
 const assertPathSegment = (label: string, v: string): string => {

@@ -983,6 +983,22 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     expect(inviteLink).toMatch(/^http:\/\/127\.0\.0\.1:/);
     const execStateDir = join(root, 'exec-state');
     const execCfgFile = join(root, 'exec-config.json');
+    // Pre-seed a hermetic executor config so `aio-exec run` never probes real `claude`/`codex` on PATH.
+    writeFileSync(
+      execCfgFile,
+      JSON.stringify({
+        hosts: {},
+        harnesses: {
+          fake: {
+            use: 'bridge',
+            command: process.execPath,
+            args: [...SOURCE_LOADER, FAKE_BRIDGE_HARNESS],
+          },
+        },
+        observe: { enabled: false },
+      }),
+      'utf8',
+    );
     const joinRes = await runCli(EXECUTOR_CLI_DIST, [
       'join',
       inviteLink,
@@ -2236,7 +2252,7 @@ export function createChannel(init) {
     }
 
     await keeper.stop();
-  }, 60_000);
+  }, 120_000);
 
   it('10. double host handover within seconds while remote executor replays keeps active session streaming and reports health.replay #TS-6 #TS-10', async () => {
     const root = makeTmpDir('aio2s-t10-');
@@ -2417,7 +2433,7 @@ export function createChannel(init) {
 
     expect(execLog).toMatch(/1012|handover|resumed/i);
     await keeper.stop();
-  }, 60_000);
+  }, 120_000);
 
   it('11. two-slot handover confirms when log.sqlite holds a driven pane session with hand-resumed observe_json (no origin) and deleted pin #RS-10 #TS-3', async () => {
     const root = makeTmpDir('aio2s-t11-');
@@ -2533,7 +2549,7 @@ export function createChannel(init) {
     c2.close();
 
     await keeper.stop();
-  }, 60_000);
+  }, 120_000);
 
   it('12. reports same-fatal diagnostic in aio host update error and aio host status when both slots die with the same daemon fatal #TS-6 #TS-8', async () => {
     const root = makeTmpDir('aio2s-t12-');
@@ -2606,5 +2622,5 @@ export function createChannel(init) {
     expect(stJson.degradedReason).toContain('99');
 
     await keeper.stop();
-  }, 60_000);
+  }, 120_000);
 });

@@ -35,7 +35,7 @@ function peersModule(id: string, acts: { now: boolean }, asked: string[]): { man
 async function start(modules: ModuleManifest<any>[], fields: Record<string, ModuleFields> = {}) {
   const dir = tmp('aio-peer-schedules-');
   const registries = { harnessRegistry: new HarnessRegistry([]), channelRegistry: new ChannelRegistry([]), moduleRegistry: new ModuleRegistry(modules, { fields }) };
-  const raw = { policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir };
+  const raw = { dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir };
   const config = { ...resolveConfig(raw, { env: {}, baseDir: dir, cwd: dir, ...registries }), socketPath: join(dir, 'run', 'aio.sock') };
   const chat = new FakeChannel('fake');
   const logs: string[] = [];

@@ -29,6 +29,7 @@ async function setup(o: { fixed?: boolean; script?: FakeTurnScript; marked?: boo
   const channelId = o.marked ? 'lark-bot' : 'fake';
   const base = resolveConfig(
     {
+      dataDir: dir,
       ...(o.codex ? { harnesses: { codex: { use: 'codex' as const }, 'claude-code': { use: 'claude-code' as const } }, defaultHarness: 'codex' } : {}),
       agents: { helper: { harness: o.helper ?? (o.codex ? 'codex' : 'claude-code') }, coder: { harness: 'claude-code', model: 'sonnet' } },
       defaultAgent: 'helper',
@@ -106,6 +107,7 @@ describe('commands', () => {
     const config = {
       ...resolveConfig(
         {
+          dataDir: dir,
           harnesses: { cx: { use: 'codex' }, cc: { use: 'claude-code', run: { model: 'sonnet' } } },
           presets: { fast: { harness: 'cx', model: 'gpt-x', effort: 'low' }, claude: { harness: 'cc', model: 'opus', effort: 'high', description: 'Claude on the gateway' } },
           agents: { helper: { preset: 'fast', cwd: 'work', instructionsFile: 'helper.md' } },

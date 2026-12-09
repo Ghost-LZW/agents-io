@@ -27,7 +27,7 @@ async function start(during?: (t: FakeTurnApi, k: KernelContext) => Promise<void
   let k!: KernelContext;
   const probe: ModuleManifest<undefined> = { id: 'probe', kind: 'feature', setup: (ctx) => ((k = ctx), {}) };
   const registries = { harnessRegistry: new HarnessRegistry([]), channelRegistry: new ChannelRegistry([]), moduleRegistry: new ModuleRegistry([probe]) };
-  const raw = { policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir };
+  const raw = { dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir };
   const config = { ...resolveConfig(raw, { env: {}, baseDir: dir, cwd: dir, ...registries }), socketPath: join(dir, 'run', 'aio.sock') };
   const given: InputRecord[] = [];
   const harness = new FakeHarness(async (t) => {
@@ -191,6 +191,7 @@ describe('a module with ownerBy acts as the owner only for matching requests (ID
     };
     const registries = { harnessRegistry: new HarnessRegistry([]), channelRegistry: new ChannelRegistry([]), moduleRegistry: new ModuleRegistry([hub]) };
     const raw: Record<string, unknown> = {
+      dataDir: dir,
       policy: { owners: ['fake:alice'] },
       local: { principal: 'me' },
       cwd: dir,

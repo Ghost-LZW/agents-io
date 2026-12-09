@@ -32,7 +32,7 @@ const SESSION = 'main';
 async function setup(script: FakeTurnScript) {
   const dir = mkdtempSync(join(tmpdir(), 'aio-lark-'));
   const base = resolveConfig(
-    { policy: { owners: ['lark-bot:on_alice'], ownerSessionKey: SESSION }, local: { principal: 'me' }, outputTools: true },
+    { dataDir: dir, policy: { owners: ['lark-bot:on_alice'], ownerSessionKey: SESSION }, local: { principal: 'me' }, outputTools: true },
     { env: {}, baseDir: dir, cwd: dir },
   );
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };

@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,19 +326,31 @@ func TestSettingsCheckRefusesBadDestinations(t *testing.T) {
 
 func TestStatusWhenNotConfiguredOrOff(t *testing.T) {
 	fr := newFakeRouter(t)
+	// Use a test-specific path so an un-drained reconnect from a prior test reusing the same
+	// ephemeral loopback port (which dials /ws) cannot cause a false positive under load.
+	var offConnects atomic.Int32
+	offSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/off-check" {
+			offConnects.Add(1)
+		}
+		http.NotFound(w, req)
+	}))
+	t.Cleanup(offSrv.Close)
+	offURL := offSrv.URL + "/off-check"
+
 	r := startRig(t, fr, newFakeHub(t), withConfig("router_url", ""))
 	if st := r.status(); st.State != wire.ConnectorStateNotConfigured || st.Error != wordsNoAddress || len(st.Guide) == 0 {
 		t.Errorf("no address: %+v", st)
 	}
-	r = startRig(t, fr, newFakeHub(t), withInit(func(p *wire.InitializeParams) { p.Secrets = nil }))
+	r = startRig(t, fr, newFakeHub(t), withConfig("router_url", offURL), withInit(func(p *wire.InitializeParams) { p.Secrets = nil }))
 	if st := r.status(); st.State != wire.ConnectorStateNotConfigured || st.Error != wordsNoKey {
 		t.Errorf("no key: %+v", st)
 	}
 	// The connector is turned off in the app: nothing is started.
-	r = startRig(t, fr, newFakeHub(t), withInit(func(p *wire.InitializeParams) { p.Active = map[string][]string{"connectors": {}} }))
+	r = startRig(t, fr, newFakeHub(t), withConfig("router_url", offURL), withInit(func(p *wire.InitializeParams) { p.Active = map[string][]string{"connectors": {}} }))
 	time.Sleep(50 * time.Millisecond)
-	if st := r.status(); st.State == wire.ConnectorStateOk || fr.connectCount() != 0 {
-		t.Errorf("off: %+v, %d connections", st, fr.connectCount())
+	if st := r.status(); st.State == wire.ConnectorStateOk || offConnects.Load() != 0 {
+		t.Errorf("off: %+v, %d connections", st, offConnects.Load())
 	}
 }
 

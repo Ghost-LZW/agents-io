@@ -36,7 +36,7 @@ export async function mcpTools(mcp: Mcp): Promise<string[]> {
 export async function setup(script: FakeTurnScript, raw: Record<string, unknown> = { outputTools: true }) {
   const dir = mkdtempSync(join(tmpdir(), 'aio-out-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, ...raw }, { env: {}, baseDir: dir, cwd: dir });
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, ...raw }, { env: {}, baseDir: dir, cwd: dir });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };
   const chat = new FakeChannel('fake');
   const harness = new FakeHarness(script);

@@ -27,6 +27,7 @@ async function setup(o: { fixed?: boolean; script?: FakeTurnScript; marked?: boo
   const channelId = o.marked ? 'lark-bot' : 'fake';
   const base = resolveConfig(
     {
+      dataDir: dir,
       ...(o.codex ? { harnesses: { codex: { use: 'codex' as const }, 'claude-code': { use: 'claude-code' as const } }, defaultHarness: 'codex' } : {}),
       agents: { helper: { harness: o.helper ?? (o.codex ? 'codex' : 'claude-code') }, coder: { harness: 'claude-code', model: 'sonnet' } },
       defaultAgent: 'helper',

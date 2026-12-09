@@ -428,10 +428,11 @@ export const REACH_CHALLENGE_NONCE_PATTERN = /^aioc_[0-9a-f]{32}$/;
  */
 export function defaultExecStateDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
+  home?: string,
 ): string {
   if (env.AIO_EXEC_STATE) return resolve(env.AIO_EXEC_STATE);
-  return join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'aio-exec');
+  const resolvedHome = home ?? (env.HOME?.trim() || homedir());
+  return join(env.XDG_STATE_HOME || join(resolvedHome, '.local', 'state'), 'aio-exec');
 }
 
 /** Format `caller.whoami` for human-readable CLI output. */

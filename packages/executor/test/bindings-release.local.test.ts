@@ -619,7 +619,7 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     const c = claudeDir(base);
     mkdirSync(join(base, 'bin'), { recursive: true });
     const fakeClaudeBin = join(base, 'bin', 'claude');
-    writeFileSync(fakeClaudeBin, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
+    writeFileSync(fakeClaudeBin, '#!/bin/sh\ncase "$*" in *--version*) echo "2.1.322 (Claude Code)"; exit 0 ;; esac\nexec sleep 60\n');
     chmodSync(fakeClaudeBin, 0o755);
     const s = setup(url, {
       harnesses: {

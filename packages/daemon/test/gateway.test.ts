@@ -183,6 +183,7 @@ describe('named harness instances', () => {
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const config = resolveConfig(
       {
+        dataDir: dir,
         harnesses: {
           a: { use: 'claude-code', cwd: 'wa', profiles: { bypass: { permissionMode: 'bypassPermissions' } }, options: { forwardSubagentText: true } },
           b: { use: 'codex', run: { model: 'gpt-b' } },
@@ -249,7 +250,7 @@ describe('persistence', () => {
   it('Gateway.start with a MemorySessionLog logs a "not persistent" warning #RS-9', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-gwm-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const config = { ...resolveConfig({ local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
+    const config = { ...resolveConfig({ dataDir: dir, local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
     const logs: { level: string; msg: string }[] = [];
     const gw = await Gateway.start({ config, harness: new FakeHarness(), log: new MemorySessionLog(), channels: [], logger: (level, msg) => void logs.push({ level, msg }) });
     cleanups.push(() => gw.stop());

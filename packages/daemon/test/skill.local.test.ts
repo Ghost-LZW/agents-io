@@ -27,18 +27,24 @@ import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { exitCodeFor, main } from '../src/cli.js';
 import { collectDaemonSkillOptions, serveSkillHint } from '../src/skill-cmd.js';
 import { cli } from './cli-helpers.js';
-import { cleanups, tmp } from './helpers.js';
+import { tmp } from './helpers.js';
 
 function makeHomeEnv(prefix = 'aio-skill-'): { root: string; home: string; stateHome: string; env: Record<string, string> } {
   const root = realpathSync(tmp(prefix));
   const home = join(root, 'home');
   const stateHome = join(root, 'xdg-state');
+  const configHome = join(root, 'xdg-config');
   mkdirSync(home, { recursive: true, mode: 0o755 });
   return {
     root,
     home,
     stateHome,
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: stateHome },
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: home,
+      XDG_STATE_HOME: stateHome,
+      XDG_CONFIG_HOME: configHome,
+    },
   };
 }
 
@@ -223,27 +229,32 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
 
   it('daemon CLI supports install/status/remove --dir --json without config, uses aio.config.json harness configDir, enforces non-local --tenant guard, and prints serve hint #SK-1', async () => {
     const { root, home, env } = makeHomeEnv();
-    const prevHome = process.env.HOME;
-    const prevXdg = process.env.XDG_STATE_HOME;
-    process.env.HOME = home;
-    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
-    cleanups.push(() => {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
-      else process.env.XDG_STATE_HOME = prevXdg;
-    });
 
     // No aio.config.json in cwd or --config -> still succeeds.
     const customDir = join(root, 'explicit-skills');
     const missingConfig = join(root, 'does-not-exist.json');
-    const res1 = await cli(['skill', 'install', '--config', missingConfig, '--dir', customDir, '--json']);
+    const res1 = await cli(['skill', 'install', '--config', missingConfig, '--dir', customDir, '--json'], env);
     expect(res1.code).toBe(0);
     const parsed1 = JSON.parse(res1.out) as { targets: { path: string; state: string }[] };
     expect(parsed1.targets).toEqual([
       { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
       { path: join(customDir, REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
     ]);
+
+    // Explicit CLAUDE_CONFIG_DIR in env is honoured when it exists and redirectable per call.
+    const envClaudeDir = join(root, 'env-claude');
+    mkdirSync(envClaudeDir, { mode: 0o755 });
+    const envWithClaude = { ...env, CLAUDE_CONFIG_DIR: envClaudeDir };
+    const envClaudeRes = await cli(['skill', 'install', '--config', missingConfig, '--json'], envWithClaude);
+    expect(envClaudeRes.code).toBe(0);
+    expect(JSON.parse(envClaudeRes.out)).toEqual({
+      targets: [
+        { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'unchanged' },
+        { path: join(envClaudeDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' },
+      ],
+    });
+    expect((await cli(['skill', 'remove', '--config', missingConfig, '--json'], envWithClaude)).code).toBe(0);
+    expect((await cli(['skill', 'install', '--config', missingConfig, '--dir', customDir, '--json'], env)).code).toBe(0);
 
     // Hint disappears once current skill is installed, reappears after remove.
     expect(serveSkillHint({ configPath: missingConfig, env })).toBeUndefined();
@@ -263,7 +274,7 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
       }),
     );
 
-    const statusRes = await cli(['skill', 'status', '--config', cfgPath, '--json']);
+    const statusRes = await cli(['skill', 'status', '--config', cfgPath, '--json'], env);
     expect(statusRes.code).toBe(0);
     const statusParsed = JSON.parse(statusRes.out) as { targets: { path: string; state: string }[] };
     expect(statusParsed.targets).toEqual([
@@ -271,16 +282,16 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
       { path: join(instConfigDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'absent' },
     ]);
 
-    const rmRes = await cli(['skill', 'remove', '--config', cfgPath, '--dir', customDir, '--json']);
+    const rmRes = await cli(['skill', 'remove', '--config', cfgPath, '--dir', customDir, '--json'], env);
     expect(rmRes.code).toBe(0);
     expect(serveSkillHint({ configPath: cfgPath, env })).toContain('aio skill install');
 
     // Help works.
-    const helpRes = await cli(['skill', '--help']);
+    const helpRes = await cli(['skill', '--help'], env);
     expect(helpRes.code).toBe(0);
     expect(helpRes.out).toContain('aio skill');
 
-    // Non-local --tenant: refuses host-home writes without --dir, allows explicit --dir without touching host home.
+    // Non-local --tenant: refuses host-home writes without --dir, allows explicit --dir without touching host home or CLAUDE_CONFIG_DIR.
     const hostCfg = join(root, 'host.config.json');
     const tenantHome = join(root, 'tenants', 'bob');
     mkdirSync(tenantHome, { recursive: true, mode: 0o700 });
@@ -295,26 +306,28 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
       }),
     );
 
-    const errInstall = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install'], env).then(
+    const errInstall = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install'], envWithClaude).then(
       () => undefined,
       (e: unknown) => e,
     );
     expect(exitCodeFor(errInstall)).toBe(77);
     expect(existsSync(join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(envClaudeDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
 
-    const errRemove = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'remove'], env).then(
+    const errRemove = await main(['--config', hostCfg, '--tenant', 'bob', 'skill', 'remove'], envWithClaude).then(
       () => undefined,
       (e: unknown) => e,
     );
     expect(exitCodeFor(errRemove)).toBe(77);
 
     const tenantSkillDir = join(root, 'bob-skills');
-    const okTenant = await cli(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install', '--dir', tenantSkillDir, '--json']);
+    const okTenant = await cli(['--config', hostCfg, '--tenant', 'bob', 'skill', 'install', '--dir', tenantSkillDir, '--json'], envWithClaude);
     expect(okTenant.code).toBe(0);
     expect(JSON.parse(okTenant.out)).toEqual({
       targets: [{ path: join(tenantSkillDir, REACH_SKILL_NAME, 'SKILL.md'), state: 'installed' }],
     });
     expect(existsSync(join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(envClaudeDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(false);
     expect(existsSync(join(tenantHome, 'skills.json'))).toBe(true);
 
     // Non-local --tenant: status without --dir is refused, and --dir ~/... is rejected & contained.
@@ -450,23 +463,13 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
   });
 
   it('daemon CLI returns exit 1 on state/IO error with --json and exit 2 on invalid args or disallowed flags #SK-1', async () => {
-    const { root, home, stateHome, env } = makeHomeEnv('aio-skill-cli-err-');
-    const prevHome = process.env.HOME;
-    const prevXdg = process.env.XDG_STATE_HOME;
-    process.env.HOME = home;
-    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
-    cleanups.push(() => {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
-      else process.env.XDG_STATE_HOME = prevXdg;
-    });
+    const { stateHome, env } = makeHomeEnv('aio-skill-cli-err-');
 
     // Exit 1 on state/IO error with --json.
     const badStateDir = join(stateHome, 'agents-io');
     mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
     chmodSync(badStateDir, 0o777);
-    const errRes = await cli(['skill', 'install', '--json']);
+    const errRes = await cli(['skill', 'install', '--json'], env);
     expect(errRes.code).toBe(1);
     expect(JSON.parse(errRes.out)).toMatchObject({
       ok: false,

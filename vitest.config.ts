@@ -8,6 +8,12 @@ import { defineConfig } from 'vitest/config';
 //   *.live.test.ts   live   real platforms and harnesses, gated by env; by hand
 const dirs = '{packages,harness,channel,plugin,examples}/*/test/**';
 const tiers = ['local', 'e2e', 'live'] as const;
+const hermeticGlobalSetup = fileURLToPath(new URL('./scripts/vitest-hermetic-global-setup.mjs', import.meta.url));
+const hermeticSetupFile = fileURLToPath(new URL('./scripts/vitest-hermetic-setup.mjs', import.meta.url));
+const hermeticProjectTest = {
+  globalSetup: [hermeticGlobalSetup],
+  setupFiles: [hermeticSetupFile],
+};
 
 // Workspace packages resolve to their sources, so no tier depends on a prior `pnpm build`.
 const src = (dir: string) => fileURLToPath(new URL(`./${dir}/src/index.ts`, import.meta.url));
@@ -46,9 +52,17 @@ export default defineConfig({
           name: 'core',
           include: [`${dirs}/*.test.ts`],
           exclude: ['**/node_modules/**', ...tiers.map((t) => `**/*.${t}.test.ts`)],
+          ...hermeticProjectTest,
         },
       },
-      ...tiers.map((t) => ({ extends: true, test: { name: t, include: [`${dirs}/*.${t}.test.ts`] } })),
+      ...tiers.map((t) => ({
+        extends: true,
+        test: {
+          name: t,
+          include: [`${dirs}/*.${t}.test.ts`],
+          ...(t === 'live' ? {} : hermeticProjectTest),
+        },
+      })),
     ],
   },
 });

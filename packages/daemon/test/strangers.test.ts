@@ -19,7 +19,7 @@ const eve = { channelUserId: 'eve', displayName: 'Eve', evidence: 'platform_sign
 async function setup(o: { strangers?: 'drop' | 'ask'; script?: FakeTurnScript; more?: FakeChannel[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aio-strangers-'));
   const base = resolveConfig(
-    { policy: { owners: ['fake:alice'], ownerSessionKey: 'main', strangers: o.strangers ?? 'ask' }, local: { principal: 'me' } },
+    { dataDir: dir, policy: { owners: ['fake:alice'], ownerSessionKey: 'main', strangers: o.strangers ?? 'ask' }, local: { principal: 'me' } },
     { env: {}, baseDir: dir, cwd: dir },
   );
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };

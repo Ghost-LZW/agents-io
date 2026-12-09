@@ -418,6 +418,15 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     expect(
       await gw.handleSessionRpc(
         { as: { session: unadopted, harness: 'codex' } },
+        'listen.next',
+        { once: true, waitMs: 0 },
+        { machineId: MACHINE_A },
+      ),
+    ).toMatchObject({ ok: true, value: { items: [] } });
+
+    expect(
+      await gw.handleSessionRpc(
+        { as: { session: unadopted, harness: 'codex' } },
         'session.tell',
         { target: 's:hosted', line: 'ping hosted' },
         { machineId: MACHINE_A },
@@ -432,15 +441,6 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
         { machineId: MACHINE_A },
       ),
     ).toMatchObject({ ok: true, value: { delivery: 'queued', waitId: expect.any(String) } });
-
-    expect(
-      await gw.handleSessionRpc(
-        { as: { session: unadopted, harness: 'codex' } },
-        'listen.next',
-        { once: true, waitMs: 0 },
-        { machineId: MACHINE_A },
-      ),
-    ).toMatchObject({ ok: true, value: { items: [] } });
 
     expect(
       await gw.handleSessionRpc({ as: { session: unadopted, harness: 'codex' } }, 'listen.stop', { listenerId }, { machineId: MACHINE_A }),

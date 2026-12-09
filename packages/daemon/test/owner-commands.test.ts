@@ -34,7 +34,7 @@ const tmp = () => {
 async function deployment(raw: Record<string, unknown>, o: { dir?: string; moduleRegistry?: ModuleRegistry } = {}) {
   const dir = o.dir ?? tmp();
   const registry = o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {};
-  const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'fake:alice' }, ...(o.dir ? { dataDir: dir } : {}), ...raw }, { env: {}, baseDir: dir, cwd: dir, ...registry });
+  const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'fake:alice' }, dataDir: dir, ...raw }, { env: {}, baseDir: dir, cwd: dir, ...registry });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };
   const fakes: Record<string, FakeHarness> = {};
   const chat = new FakeChannel('fake');

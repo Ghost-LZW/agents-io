@@ -144,7 +144,10 @@ describe('module harness: what its factory and opens get', () => {
         local: { principal: 'me' },
         cwd: dir,
         // The default instance is built at start, so it is another one.
-        harnesses: { cc: { use: 'claude-code' }, plug: { use: 'module', module: './fixtures/harness-env.mjs', config: { key: `e${++keys}`, token: 'env:AIO_TEST_UNSET_TOKEN' } } },
+        harnesses: {
+          cc: { use: 'claude-code', executable: join(dir, 'missing-claude'), configDir: join(dir, 'claude-cfg') },
+          plug: { use: 'module', module: './fixtures/harness-env.mjs', config: { key: `e${++keys}`, token: 'env:AIO_TEST_UNSET_TOKEN' } },
+        },
         defaultHarness: 'cc',
         agents: { dev: { harness: 'plug', sessionParams: { cwdRoots: [join(dir, 'ws')], envKeys: ['FOO'] } } },
         defaultAgent: 'dev',
@@ -171,7 +174,15 @@ describe('built-in harness instances', () => {
   it("get the daemon's blob store as module harnesses do (read-only) and declare how a session env reaches them", async () => {
     const dir = tmp();
     const config = resolveConfig(
-      { dataDir: dir, harnesses: { cc: { use: 'claude-code' }, cx: { use: 'codex' }, ux: { use: 'codex', transport: { kind: 'unix', spawn: 'own', stateDir: join(dir, 'ux') } } }, local: { principal: 'me' } },
+      {
+        dataDir: dir,
+        harnesses: {
+          cc: { use: 'claude-code', executable: join(dir, 'missing-claude'), configDir: join(dir, 'claude-cfg') },
+          cx: { use: 'codex', executable: join(dir, 'missing-codex'), home: join(dir, 'codex-home') },
+          ux: { use: 'codex', executable: join(dir, 'missing-codex'), home: join(dir, 'codex-home'), transport: { kind: 'unix', spawn: 'own', stateDir: join(dir, 'ux') } },
+        },
+        local: { principal: 'me' },
+      },
       { env: {}, baseDir: dir, cwd: dir },
     );
     const gw = await Gateway.start({ config: { ...config, socketPath: join(dir, 'run', 'aio.sock') }, logger: () => {} });

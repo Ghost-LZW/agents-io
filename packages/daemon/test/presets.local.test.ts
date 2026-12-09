@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Type } from '@sinclair/typebox';
+import { FakeHarness } from '@agents-io/testkit';
 import type { ModuleManifest, NamedRunDefaults, SessionEvent } from '@agents-io/protocol';
 import { builtinHarnesses, builtinModules } from '../src/bundle.js';
 import { ConfigError, ModuleRegistry } from '@agents-io/kernel';
@@ -124,7 +125,7 @@ describe('the presets module and the run-defaults seam', () => {
     // And when the daemon starts: Config.presets (deprecated) written since the config resolved decides, checked as the config was.
     const dir = tmp();
     const base = resolveConfig({ harnesses, dataDir: dir }, { env: {}, baseDir: dir, cwd: dir });
-    const start = (presets: unknown) => Gateway.start({ config: { ...base, socketPath: join(dir, 'run', 'aio.sock'), presets } as never, listen: false, logger: () => {} });
+    const start = (presets: unknown) => Gateway.start({ config: { ...base, socketPath: join(dir, 'run', 'aio.sock'), presets } as never, harness: new FakeHarness(), listen: false, logger: () => {} });
     await expect(start({ p: { name: 'p', harness: 'nope' } })).rejects.toThrow('module presets: runDefaults.resolve("p"): harness instance "nope" is not configured');
     const gw = await start({ p: { name: 'p', harness: 'cx', model: 'x' } });
     expect(gw.namedRuns.names()).toEqual(['p']);
