@@ -1,7 +1,8 @@
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { execCid, type ExecEv } from '@agents-io/protocol';
+import { EXEC_HOST_FEATURES, execCid, type ExecEv } from '@agents-io/protocol';
 import { runExecutor, type RunningExecutor, type RunOptions } from '../src/executor.js';
 import type { HerdrExec } from '../src/observe/herdr.js';
 import { FakeHost, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
@@ -29,20 +30,25 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function machine() {
+async function machine(o: { features?: string[] } = {}) {
   const host = new FakeHost();
+  if (o.features) host.features = o.features;
   cleanup.push(() => host.close());
   const url = await host.ready();
   const base = tmp('aio-obs-input-');
   const c = claudeDir(base);
   const s = setup(url, { observe: { claudeConfigDirs: [c.dir], harnesses: ['claude-code'], herdrPath: join(base, 'no-herdr') } });
   // claude in herdr pane w1:p1: herdr's server (50) → the pane's shell (101) → claude.
-  const ps = () =>
-    psText([
+  const proc = { psFails: false, gone: false };
+  const ps = () => {
+    if (proc.psFails) throw new Error('ps timed out');
+    if (proc.gone) return psText([{ pid: 50, ppid: 1, startSec: T - 1000, command: 'herdr server' }]);
+    return psText([
       { pid: 50, ppid: 1, startSec: T - 1000, command: 'herdr server' },
       { pid: 101, ppid: 50, startSec: T - 60, command: '-zsh' },
       { pid: PID, ppid: 101, startSec: T, command: 'claude' },
     ]);
+  };
   c.registry(PID, { sessionId: SESSION, cwd: s.work, procStartSec: T, status: 'idle' });
   writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
   const f = fakeHerdr({ shellPid: 101, terminals: { 'term-1': 'w1:p1' } });
@@ -55,7 +61,7 @@ async function machine() {
     configPath: s.configPath,
     log: quietLog([]),
     timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 },
-    observe: { ps, scanMs: 100, herdrExec, alive: () => true, pace: { runningMs: 20, idleMs: 40, scanMs: 100 }, inputPace: { delayMs: [10, 10, 10], receiptMs: 3000, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 400 } },
+    observe: { ps, scanMs: 100, herdrExec, alive: () => !proc.gone, pace: { runningMs: 20, idleMs: 40, scanMs: 100 }, inputPace: { delayMs: [10, 10, 10], receiptMs: 3000, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 400 } },
     pane: { exec: f.exec },
   });
   const exec = await runExecutor(opts(s.stateDir));
@@ -70,6 +76,7 @@ async function machine() {
   return {
     host,
     herdr: f.state,
+    proc,
     c,
     s,
     answers,
@@ -160,5 +167,66 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     expect(await m.host.cmd({ ...turn(3, 'turn_2', 'next'), cid: execCid.startTurn('turn_2') })).toMatchObject({ ok: false, error: { code: 'input_unavailable' } });
     expect(m.herdr.sent).toHaveLength(1);
     expect(m.herdr.keys).toHaveLength(1);
+  }, 30_000);
+
+  it('an image is staged into the binding\'s attachments directory and typed as for a pane-hosted session; the terminal agent\'s exit removes it', async () => {
+    const m = await machine({ features: ['respond', EXEC_HOST_FEATURES.blobs] });
+    const png = Buffer.from('png-observed-payload');
+    const ref = `sha256:${createHash('sha256').update(png).digest('hex')}`;
+    m.host.link.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { t?: string; reqId?: string; ref?: string };
+      if (msg.t !== 'blob.chunk.get' || !msg.reqId || msg.ref !== ref) return;
+      m.host.send({ t: 'blob.chunk', reqId: msg.reqId, ref, offset: 0, totalSize: png.length, mime: 'image/png', name: 'shot.png', dataBase64: png.toString('base64'), eof: true } as never);
+    });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+
+    const withImage = { ...turn(2, 'turn_1', 'see this'), inputs: [{ ...input('in_2', 'see this'), content: [{ type: 'text' as const, text: 'see this' }, { type: 'image' as const, ref, mime: 'image/png', name: 'shot.png' }] }] };
+    expect(await m.host.cmd(withImage)).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_1').find((b) => b.t === 'turn.completed'));
+    const dir = join(m.s.stateDir, 'session-files', 'attachments', B);
+    const staged = readdirSync(dir);
+    expect(staged).toHaveLength(1);
+    const path = join(dir, staged[0]!);
+    expect(readFileSync(path)).toEqual(png);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(m.herdr.sent).toEqual([{ pane: 'w1:p1', text: `\x1b[200~see this\n\n[Attached image (image/png): ${path}]\x1b[201~` }]);
+    expect(m.herdr.keys).toEqual([{ pane: 'w1:p1', keys: ['enter'] }]);
+    expect(ofTurn(m.host.evs(B), 'turn_1').at(-1)).toMatchObject({ t: 'turn.completed', status: 'completed' });
+
+    // The terminal agent exits: nothing reads what was staged for it any more.
+    m.proc.gone = true;
+    await m.host.waitFor(() => !existsSync(dir));
+  }, 30_000);
+
+  it('a scan that fails refuses a turn as retryable agent_blocked, nothing typed; once it answers, the input is typed', async () => {
+    const m = await machine();
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    m.proc.psFails = true;
+    expect(await m.host.cmd(turn(2, 'turn_1', 'during the scan failure'))).toMatchObject({
+      ok: false,
+      error: { code: 'agent_blocked', retryable: true, message: expect.stringMatching(/could not check .* right now \(the scan of terminal agents failed\); nothing was typed/) },
+    });
+    expect(m.herdr.sent).toEqual([]);
+    m.proc.psFails = false;
+    expect(await m.host.cmd({ ...turn(3, 'turn_2', 'after it passed'), cid: execCid.startTurn('turn_2') })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_2').find((b) => b.t === 'turn.completed'));
+    expect(m.herdr.sent).toEqual([{ pane: 'w1:p1', text: '\x1b[200~after it passed\x1b[201~' }]);
+  }, 30_000);
+
+  it('herdr not answering for its pane refuses a turn as retryable agent_blocked (no doubled "read only:"), nothing typed; once it answers, the input is typed', async () => {
+    const m = await machine();
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    m.herdr.running = false;
+    const r = await m.host.cmd(turn(2, 'turn_1', 'during the herdr outage'));
+    expect(r).toMatchObject({ ok: false, error: { code: 'agent_blocked', retryable: true, message: expect.stringMatching(/could not check .* right now \(.*herdr did not answer.*\); nothing was typed/) } });
+    expect(JSON.stringify(r)).not.toMatch(/read only:.*read only:/);
+    expect(m.herdr.sent).toEqual([]);
+    m.herdr.running = true;
+    expect(await m.host.cmd({ ...turn(3, 'turn_2', 'after it passed'), cid: execCid.startTurn('turn_2') })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_2').find((b) => b.t === 'turn.completed'));
+    expect(m.herdr.sent).toEqual([{ pane: 'w1:p1', text: '\x1b[200~after it passed\x1b[201~' }]);
   }, 30_000);
 });

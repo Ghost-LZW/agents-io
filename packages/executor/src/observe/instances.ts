@@ -5,7 +5,7 @@ import type { PaneHerdr } from '../pane/herdr.js';
 import type { LaunchedPane } from './bind.js';
 import type { CardsPace } from './cards.js';
 import type { HerdrExec } from './herdr.js';
-import type { InputPace } from './input.js';
+import { isAttachmentStore, type InputPace } from './input.js';
 import { Observer } from './observer.js';
 import { ObserveHarness, type ObservePace } from './session.js';
 
@@ -30,7 +30,7 @@ const observeModule: HarnessModule<undefined> = {
 export function observeInstance(
   kind: ObserveSettings['kinds'][number],
   observer: Observer,
-  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace> } = {},
+  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; sessionFiles?: string } = {},
 ): Instance {
   const name = OBSERVE_INSTANCE[kind];
   let adapter: ObserveHarness | undefined;
@@ -43,8 +43,8 @@ export function observeInstance(
     profiles: {},
     options: {},
     run: {},
-    adapter: (log) =>
-      (adapter ??= new ObserveHarness({
+    adapter: (log, blobs) => {
+      adapter ??= new ObserveHarness({
         name,
         kind,
         observer,
@@ -54,7 +54,11 @@ export function observeInstance(
         ...(o.herdr ? { herdr: o.herdr } : {}),
         ...(o.inputPace ? { inputPace: o.inputPace } : {}),
         ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}),
-      })),
+        ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}),
+      });
+      // A host's blob client (one per host): its sessions' attachments are staged as a pane-hosted session's are.
+      return isAttachmentStore(blobs) ? adapter.withAttachments(blobs) : adapter;
+    },
   };
 }
 
@@ -78,6 +82,8 @@ export function addObserveInstances(
     cardsPace?: Partial<CardsPace>;
     /** Tests: how discovery runs herdr. */
     herdrExec?: HerdrExec;
+    /** The executor's session files directory: where typed input stages a binding's attachments. */
+    sessionFiles?: string;
   } = {},
 ): Observer | undefined {
   const s = cfg.observe;
@@ -99,6 +105,6 @@ export function addObserveInstances(
     ...(o.herdrExec ? { herdrExec: o.herdrExec } : {}),
   });
   for (const kind of s.kinds)
-    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}) }));
+    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}), ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) }));
   return observer;
 }

@@ -15,7 +15,7 @@ import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
-import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
+import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, type AttachmentStore, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { ScreenWatch } from './watch.js';
@@ -58,6 +58,12 @@ import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine 
  * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
  * exact-box rule (`input.ts`): the native turn its receipt finds is the host's turn. Elsewhere read
  * only, as before. Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
+ * Attachments go the way they go for a pane-hosted session (one input path): staged into the
+ * binding's `<sessionFiles>/attachments/<bid>/` and typed as `[Attached image (mime): path]`; that
+ * directory is removed when the terminal agent exits. A refusal is final (`input_unavailable`) only
+ * for a fact: the session ended, the agent exited or left this conversation, or it is not in a pane
+ * this executor types into. What can pass (the scan failed, herdr did not answer, the agent could not
+ * be verified just now) is `agent_blocked`, retryable, with the readiness watch armed.
  *
  * Cards and stop (increment 5, §6 and §5.7; `cards.ts`): where typed input goes into the pane, the
  * declaration also says `answers: "screen"` and `interrupt: "keys"`. While herdr says `blocked`, a
@@ -181,6 +187,8 @@ export interface ObserveHarnessOptions {
   herdr?: PaneHerdr;
   inputPace?: Partial<InputPace>;
   cardsPace?: Partial<CardsPace>;
+  /** The executor's session files directory: a binding's attachments are staged under `attachments/<bid>/` there. Absent: attachments are refused. */
+  sessionFiles?: string;
 }
 
 export class ObserveHarness implements HarnessAdapter {
@@ -195,7 +203,22 @@ export class ObserveHarness implements HarnessAdapter {
     return { version: OBSERVE_VERSION, caps: { ...OBSERVE_CAPS } };
   }
 
-  async open(args: HarnessOpenArgs): Promise<HarnessSession> {
+  /**
+   * This harness for a host whose blob client stages attachments (`Instance.adapter(log, blobs)`):
+   * its opens stage into the binding's attachments directory; one per store, sharing this harness's
+   * sessions and lifecycle.
+   */
+  withAttachments(store: AttachmentStore): HarnessAdapter {
+    let a = this.byStore.get(store);
+    if (!a) {
+      a = { id: this.id, probe: () => this.probe(), open: (args) => this.open(args, store), dispose: () => this.dispose() };
+      this.byStore.set(store, a);
+    }
+    return a;
+  }
+  private readonly byStore = new WeakMap<AttachmentStore, HarnessAdapter>();
+
+  async open(args: HarnessOpenArgs, store?: AttachmentStore): Promise<HarnessSession> {
     const id = args.resume;
     if (id === undefined) throw coded('observe_gone', 'adopting a terminal agent needs its conversation id (resume); see the observed list');
     const raw = args.options?.[OBSERVE_CURSOR_OPTION];
@@ -204,10 +227,11 @@ export class ObserveHarness implements HarnessAdapter {
     const inputRaw = args.options?.[INPUT_OPTION];
     const input = isInputOption(inputRaw) ? inputRaw : undefined;
     const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : this.o.name === 'observe-agy' ? 'agy' : 'claude-code');
+    const attachments = store && this.o.sessionFiles !== undefined ? { attachments: { store, dir: attachDirOf(this.o.sessionFiles, args.sessionKey) } } : {};
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
-      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}) });
+      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...attachments });
     } else {
       // A reopen: its terminal agent is not listed and bound now. If discovery itself failed, ask the
       // caller to retry on the next scan instead of ending the session; otherwise drain what it wrote
@@ -218,7 +242,7 @@ export class ObserveHarness implements HarnessAdapter {
         throw coded('observe_unavailable', 'could not verify terminal agents right now (scan failed)');
       }
       if (!reopen || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
-      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}) });
+      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}), ...attachments });
     }
     this.sessions.add(s);
     this.o.observer.adopted.add(id);
@@ -266,6 +290,8 @@ interface SessionOptions {
   input?: InputOption;
   inputPace?: Partial<InputPace>;
   cardsPace?: Partial<CardsPace>;
+  /** Where this binding's attachments are staged (created at first use), and by what. Absent: attachments are refused. */
+  attachments?: { store: AttachmentStore; dir: string };
 }
 
 /** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`, `AgyTranscriptParser`). */
@@ -527,6 +553,8 @@ export class ObserveSession implements HarnessSession {
     // delivery an earlier process journaled is still looked for in the transcript and ends (never typed again).
     const interactiveKind: ObservedKind = o.kind;
     const port = o.input;
+    // Attachments are staged as for a pane-hosted session (one input path): into this binding's directory.
+    const stage = attachmentStager(o.attachments?.store, () => (o.attachments ? ensureAttachDir(o.attachments.dir) : undefined));
     if (port)
       this.input = new PaneInput({
         kind: interactiveKind,
@@ -535,6 +563,7 @@ export class ObserveSession implements HarnessSession {
         step: (s) => port.step(s),
         emit: (events) => this.signal(events),
         nativeId: () => this.native,
+        ...(stage ? { stageAttachment: stage } : {}),
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.inputPace ? { pace: o.inputPace } : {}),
       });
@@ -643,9 +672,7 @@ export class ObserveSession implements HarnessSession {
     if (this.done || this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
-    if (!this.input) {
-      throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
-    }
+    if (!this.input) throw this.readOnly();
     // Fresh scan before typing so an immediate `/clear` or exit cannot race ahead of the periodic scanMs poll.
     const pid = this.target?.pid ?? this.awaiting?.pid;
     const dead = pid === undefined || !this.o.alive(pid);
@@ -670,15 +697,11 @@ export class ObserveSession implements HarnessSession {
     if (this.done || this.closing) {
       throw coded('input_unavailable', "this session has ended; nothing was typed — open the pane's current conversation or type in its terminal");
     }
-    if (this.o.observer.failed) {
-      throw coded('input_unavailable', 'could not verify the terminal agent right now (scan failed); nothing was typed — try again or type in its terminal');
-    }
+    if (this.o.observer.failed) throw this.notNow('the scan of terminal agents failed');
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const now = owner !== undefined ? list.find((l) => ownersMatch(l.owner, owner)) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
     if (!now) {
-      if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) {
-        throw coded('input_unavailable', 'the terminal agent could not be verified right now; nothing was typed — try again or type in its terminal');
-      }
+      if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) throw this.notNow('the scan does not list it');
       this.forceScan = true;
       this.wake?.();
       throw coded('input_unavailable', 'the terminal agent exited; nothing was typed — open a new session or start the agent again');
@@ -702,22 +725,39 @@ export class ObserveSession implements HarnessSession {
         this.wake?.();
       }
       const why = now.entry.note ?? 'no active conversation proved';
+      if (transient) throw this.notNow(why);
       throw coded(
         'input_unavailable',
-        transient
-          ? `this terminal is not bound to this conversation (${why}); nothing was typed — type in its terminal`
-          : `the terminal left this conversation and its new conversation is not proved yet (${why}); nothing was typed — send a message in its terminal or reopen it with its session id`,
+        `the terminal left this conversation and its new conversation is not proved yet (${why}); nothing was typed — send a message in its terminal or reopen it with its session id`,
       );
     }
     this.target = now;
     this.awaiting = undefined;
     if (!this.inputPane()) {
-      throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+      // Under herdr, typed into, but herdr gave no pane for it now (it did not answer, or not yet): that can pass.
+      const t = this.target;
+      if (this.o.herdr && t?.entry.where.mux === 'herdr' && (!t.herdr || !t.entry.where.pane)) throw this.notNow(t.entry.note ?? 'herdr did not answer for its pane');
+      throw this.readOnly();
     }
     // What the transcript holds now: the receipt is looked for after it.
     if (this.tail) this.drain();
     await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
     this.wake?.();
+  }
+
+  /** A proved fact: this agent is not in a pane this executor types into (the declaration's note says where to type). */
+  private readOnly(): Error {
+    return coded('input_unavailable', this.declarationNow().note ?? 'read only: type in its terminal');
+  }
+
+  /**
+   * A condition that can pass (a scan or herdr hiccup): nothing was typed and the host may try again
+   * (`agent_blocked`, retryable); the readiness watch says `session.state idle` once its pane would
+   * take a paste.
+   */
+  private notNow(why: string): Error {
+    this.input?.armReady();
+    return coded('agent_blocked', `could not check ${whereLine(this.target?.entry.where)} right now (${why}); nothing was typed`);
   }
 
   async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
@@ -1082,6 +1122,8 @@ export class ObserveSession implements HarnessSession {
           this.cards?.drop();
           this.signal(this.parser.end('process_exited'));
           this.input?.exited(whereLine(this.target?.entry.where));
+          // Nothing reads what was staged for it any more.
+          if (this.o.attachments) this.o.attachments.store.cleanupSessionAttachments(this.o.attachments.dir);
           break;
         }
         if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {

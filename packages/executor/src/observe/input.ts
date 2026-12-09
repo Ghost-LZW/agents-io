@@ -1,5 +1,6 @@
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock } from '@agents-io/protocol';
+import { ensurePrivateDirectory } from '../blobs.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
 import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
@@ -10,9 +11,11 @@ import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, type
  * (docs/design/session-placement §5.6 step 2). One host-dispatched turn:
  *
  *   1. render: the inputs' text as typed (`/compact` works), control characters but `\n` and `\t`
- *      removed, `ESC[201~` too; over 16 KiB: `input_too_long`; anything but text, or text starting
- *      with `!` (Claude Code's bash mode: a shell command run without its permission prompt) or `#`
- *      (its memory mode): `input_unavailable`, nothing typed;
+ *      removed, `ESC[201~` too; over 16 KiB: `input_too_long`; an image or file is staged into the
+ *      session's attachments directory and typed as `[Attached image (mime): path]` (`attachmentStager`,
+ *      the same for a pane-hosted and an observed session); a media block without a stager, or text
+ *      starting with `!` (Claude Code's bash mode: a shell command run without its permission prompt)
+ *      or `#` (its memory mode): `input_unavailable`, nothing typed;
  *   2. read the screen: herdr's state must be `idle` or `done` (when it detected the agent) and the
  *      bottom the idle input box, empty; the pane must still hold the agent this session bound
  *      (`holds`: its process, and its terminal under that pane id); else `agent_blocked` with the
@@ -110,6 +113,44 @@ export interface InputPace {
 export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000, unknownRetries: 4, unknownRetryMs: 350, feedbackDismissMs: 250 };
 
 export type StageAttachmentFn = (block: MediaBlock) => Promise<{ path: string; mime: string; name?: string }>;
+
+/** What typed input needs of the executor's blob client (`ExecutorBlobClient`) to stage attachments. */
+export interface AttachmentStore {
+  /** The connected host serves blobs. */
+  readonly available: boolean;
+  /** Copy a media block into a session's attachments directory (0600); its path, mime and name. */
+  stageForSession(attachDir: string, block: MediaBlock): Promise<{ path: string; mime: string; name?: string }>;
+  /** Remove a session's attachments directory. */
+  cleanupSessionAttachments(attachDir: string): void;
+}
+
+export const isAttachmentStore = (v: unknown): v is AttachmentStore =>
+  !!v && typeof v === 'object' && typeof (v as AttachmentStore).stageForSession === 'function' && typeof (v as AttachmentStore).cleanupSessionAttachments === 'function';
+
+/** A session's attachments directory: `<sessionFiles>/attachments/<sessionKey>` (the key as a safe file name). */
+export const attachDirOf = (sessionFiles: string, sessionKey: string): string => join(sessionFiles, 'attachments', sessionKey.replace(/[^A-Za-z0-9._-]/g, '_'));
+
+/** `attachDirOf`'s directory and its root, created private (0700) where absent; returns `dir`. */
+export function ensureAttachDir(dir: string): string {
+  ensurePrivateDirectory(dirname(dir));
+  ensurePrivateDirectory(dir);
+  return dir;
+}
+
+/**
+ * How typed input stages a media block, for a pane-hosted and an observed session alike: copied by
+ * `store` into the session's attachments directory (`dir()`, created at first use) and typed as
+ * `[Attached image (mime): path]`. Undefined without a store (media is then refused, nothing typed).
+ */
+export function attachmentStager(store: AttachmentStore | undefined, dir: () => string | undefined): StageAttachmentFn | undefined {
+  if (!store) return undefined;
+  return (block) => {
+    if (!store.available) throw new Error('host does not support blob transfer');
+    const d = dir();
+    if (!d) throw new Error('session attachments directory is unavailable');
+    return store.stageForSession(d, block);
+  };
+}
 
 export interface PaneInputOptions {
   /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
@@ -453,7 +494,12 @@ export class PaneInput {
   /** Steps 1-4 for one host turn: resolves once pasted (accepted); throws the refusal. `offset`: the transcript read so far. */
   async start(turnId: string, inputs: readonly InputRecord[], offset: number): Promise<void> {
     const pane = this.o.pane();
-    if (!pane || this.closed) throw coded('input_unavailable', 'no way to type into this terminal now');
+    if (this.closed) throw coded('input_unavailable', 'this session has ended; nothing was typed');
+    if (!pane) {
+      // Its pane is not known right now (herdr did not answer, a move): that can pass.
+      this.armReady();
+      throw coded('agent_blocked', 'could not check its pane right now; nothing was typed');
+    }
     if (this.delivery && !this.delivery.done) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
     const text = this.o.stageAttachment
       ? (await renderInputWithAttachments(inputs, pane.where(), this.kind, this.o.stageAttachment)).text

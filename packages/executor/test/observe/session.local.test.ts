@@ -943,11 +943,11 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
       collect(sAg, (e) => e.some((x) => x.body.t === 'turn.started')),
     ]);
 
-    // Transient herdr outage: sessions stay alive (do NOT end!), and input is refused safely without typing!
+    // Transient herdr outage: sessions stay alive (do NOT end!), and input is refused safely without typing, retryable (it can pass).
     herdrAnswers = false;
     await observer.scan();
     await new Promise((r) => setTimeout(r, 80));
-    await expect(sAg.startTurn('t-outage', mkInput('no-type'), run)).rejects.toMatchObject({ code: 'input_unavailable' });
+    await expect(sAg.startTurn('t-outage', mkInput('no-type'), run)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringContaining('nothing was typed') });
     expect(sentToPane).toEqual([]);
     herdrAnswers = true;
     await observer.scan();
