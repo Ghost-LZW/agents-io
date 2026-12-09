@@ -1155,6 +1155,8 @@ export function planIoEvent(
       runtimeChecks.noticeCode?.startsWith('listen.consent.') === true;
     if (sample.event === 'letter' && ownerEligible) {
       effectiveUpstream = { kind: 'owner', basis: 'letter' };
+    } else if (sample.callerWaiting === true) {
+      effectiveUpstream = { kind: 'none', reason: 'caller_waiting' };
     } else if (isHostOperational && ownerEligible) {
       effectiveUpstream = { kind: 'owner', basis: 'system' };
     } else if (effectiveOrigin === 'observed') {
@@ -1226,6 +1228,66 @@ export function planIoEvent(
     }
     list.push({ stepIndex, targetKind: target.kind, code, reason });
   };
+
+  // 5b. Live waiting caller gate: while a caller process is actively waiting on this session
+  //     (e.g., blocking `aio new` / `aio input --wait`), requests and session notices go to the
+  //     caller only; suppress external owner inbox/channel/agent/timer steps until the caller
+  //     detaches or disconnects. Explicit `letter` events (`aio tell owner`) remain addressed to
+  //     the owner.
+  if (sample.callerWaiting === true && sample.event !== 'letter') {
+    notes.push(
+      'live waiting caller attached: requests and notices go to the waiting caller only; owner inbox and channel rules suppressed',
+    );
+    for (const { rule } of matchedEntries) {
+      if (rule.legacyRouteId !== undefined && rule.legacyFeedChannelTarget !== undefined) {
+        recordSkip(
+          rule.id,
+          0,
+          rule.legacyFeedChannelTarget,
+          isRequest ? 'answer' : 'observe',
+          'caller_waiting',
+          'a live waiting caller is attached to this session; requests and notices go to the caller only',
+        );
+        continue;
+      }
+      for (let idx = 0; idx < rule.steps.length; idx++) {
+        const step = rule.steps[idx]!;
+        const standing: IoRuleStanding | undefined =
+          step.target.kind === 'expire' || step.target.kind === 'default_answer'
+            ? undefined
+            : step.target.kind === 'upstream'
+              ? 'observe'
+              : (step.standing ?? (isRequest ? 'answer' : 'observe'));
+        recordSkip(
+          rule.id,
+          idx,
+          step.target,
+          standing,
+          'caller_waiting',
+          'a live waiting caller is attached to this session; requests and notices go to the caller only',
+        );
+      }
+    }
+    const matched: IoRuleTestMatch[] = matchedEntries.map(({ rule, specificity }) => {
+      const ruleSkips = skippedByRule.get(rule.id);
+      return {
+        ruleId: rule.id,
+        ...(rule.label !== undefined ? { label: rule.label } : {}),
+        source: rule.source,
+        priority: rule.priority,
+        specificity,
+        ...(ruleSkips && ruleSkips.length > 0 ? { skippedSteps: ruleSkips } : {}),
+      };
+    });
+    return {
+      matched,
+      plan: {
+        ...emptyPlan(ownerEligible),
+        skipped,
+      },
+      notes,
+    };
+  }
 
   // 6. Single-valued lifecycle steps (`expire`, `default_answer`) & merged legacy `remindAfterMs`
   let winningExpire: IoRulePlannedStep | undefined;

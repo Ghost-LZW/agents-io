@@ -1239,11 +1239,17 @@ export class LocalClient {
   }
 
   /** One subscription per session per connection; subscribing again replaces it. */
-  async subscribe(o: { sessionKey: string; tier: Tier; fromSeq?: number }): Promise<ClientSubscription> {
+  async subscribe(o: { sessionKey: string; tier: Tier; fromSeq?: number; callerWaits?: boolean }): Promise<ClientSubscription> {
     const q = new AsyncQueue<SessionEvent>();
     this.subs.get(o.sessionKey)?.close();
     this.subs.set(o.sessionKey, q);
-    const { head, caps, placement } = await this.command<{ head: number; caps?: SessionCaps; placement?: Placement }>({ type: 'subscribe', sessionKey: o.sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
+    const { head, caps, placement } = await this.command<{ head: number; caps?: SessionCaps; placement?: Placement }>({
+      type: 'subscribe',
+      sessionKey: o.sessionKey,
+      tier: o.tier,
+      ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}),
+      ...(o.callerWaits ? { callerWaits: true } : {}),
+    });
     return {
       sessionKey: o.sessionKey,
       head,

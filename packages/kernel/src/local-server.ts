@@ -68,7 +68,15 @@ export interface LocalHost {
   /** Feature `agents.list`: reachable sessions for owner/host connections; without it the frame is `unsupported`. */
   agentsList?(): AgentsListAnswer;
   /** Feature `session.create.place`: the `session.create` frame (once per principal and `opId`); without it the frame is `unsupported`. */
-  createSession?(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  createSession?(
+    args: SessionCreateArgs & { opId: string },
+    origin: Origin,
+    opts?: { onSessionReady?: (sessionKey: string) => void },
+  ): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Connection-scoped live waiting caller tracking: suppresses owner inbox/channel IO rules while the caller is connected. */
+  canCallerWait?(sessionKey: string, origin: Origin): boolean;
+  addCallerWaiter?(sessionKey: string, token: symbol): void;
+  removeCallerWaiter?(sessionKey: string, token: symbol): void;
   /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
   modelsAnswer?(q: ModelsQuery): Outcome | Promise<Outcome>;
   /** Feature `session.config`: the `session.config` frame's answer; without it the frame (and `session.config.set`) is `unsupported`. */
@@ -389,6 +397,7 @@ export class FrameConn implements Peer {
   readonly id = `conn_${++connSeq}`;
   auth?: Peer['auth'];
   private readonly subs = new Map<string, Subscription>();
+  private readonly callerWaitTokens = new Map<string, symbol>();
   private readonly ac = new AbortController();
   /** Requests this side sent (inbound pushes, callouts), by id. */
   private readonly pending = new Map<string, (r: ResultFrame) => void>();
@@ -561,7 +570,7 @@ export class FrameConn implements Peer {
     }
     const f: ClientFrame = p.frame;
     if (f.type === 'session.hello') {
-      if (this.auth || this.opts.backend !== undefined || this.subs.size > 0 || this.connecting || this.sessionAuthenticating) {
+      if (this.auth || this.opts.backend !== undefined || this.subs.size > 0 || this.callerWaitTokens.size > 0 || this.connecting || this.sessionAuthenticating) {
         return this.result(f.id, {
           ok: false,
           code: 'forbidden',
@@ -627,9 +636,33 @@ export class FrameConn implements Peer {
     if (f.type === 'session.create') {
       if (!this.host.createSession) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.create is not supported by this server' });
       const { v: _v, type: _t, id: _i, ...args } = f;
+      const callerWaits = args.callerWaits === true && args.input !== undefined;
+      let createdKey: string | undefined;
       try {
-        return this.result(f.id, { ...(await this.host.createSession(args, this.origin(''))), opId: f.opId });
+        const res = await this.host.createSession(
+          args,
+          this.origin(''),
+          callerWaits
+            ? {
+                onSessionReady: (key) => {
+                  createdKey = key;
+                  this.registerCallerWait(key);
+                },
+              }
+            : undefined,
+        );
+        if (callerWaits) {
+          const val = res.ok ? (res.value as { sessionKey?: string; input?: { error?: unknown }; paneStart?: { state?: string } } | undefined) : undefined;
+          const keepWaiting = res.ok && typeof val?.sessionKey === 'string' && !val.input?.error && val.paneStart?.state !== 'failed';
+          if (keepWaiting) {
+            this.registerCallerWait(val.sessionKey!);
+          } else if (createdKey !== undefined) {
+            this.releaseCallerWait(createdKey);
+          }
+        }
+        return this.result(f.id, { ...res, opId: f.opId });
       } catch (e) {
+        if (createdKey !== undefined) this.releaseCallerWait(createdKey);
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, opId: f.opId });
       }
     }
@@ -1145,6 +1178,7 @@ export class FrameConn implements Peer {
       if (cmd.type === 'unsubscribe') {
         this.subs.get(cmd.sessionKey)?.close();
         this.subs.delete(cmd.sessionKey);
+        this.releaseCallerWait(cmd.sessionKey);
         return this.result(f.id, { ok: true, value: {} });
       }
       this.result(f.id, await this.host.command(cmd, this.origin(cmd.sessionKey)));
@@ -1201,6 +1235,21 @@ export class FrameConn implements Peer {
     for (const v of early) void this.onFrame(v);
   }
 
+  private registerCallerWait(sessionKey: string): void {
+    if (this.closed || this.callerWaitTokens.has(sessionKey)) return;
+    if (this.host.canCallerWait && !this.host.canCallerWait(sessionKey, this.origin(sessionKey))) return;
+    const token = Symbol(`callerWait:${this.id}:${sessionKey}`);
+    this.callerWaitTokens.set(sessionKey, token);
+    this.host.addCallerWaiter?.(sessionKey, token);
+  }
+
+  private releaseCallerWait(sessionKey: string): void {
+    const token = this.callerWaitTokens.get(sessionKey);
+    if (!token) return;
+    this.callerWaitTokens.delete(sessionKey);
+    this.host.removeCallerWaiter?.(sessionKey, token);
+  }
+
   private subscribe(cmd: Extract<ClientCommand, { type: 'subscribe' }>): Outcome {
     this.subs.get(cmd.sessionKey)?.close();
     const sub = this.host.hub.subscribe({
@@ -1210,6 +1259,11 @@ export class FrameConn implements Peer {
       ...(cmd.filter ? { filter: cmd.filter } : {}),
     });
     this.subs.set(cmd.sessionKey, sub);
+    if (cmd.callerWaits === true) {
+      this.registerCallerWait(cmd.sessionKey);
+    } else {
+      this.releaseCallerWait(cmd.sessionKey);
+    }
     // The result is written before the pump starts, so it always precedes the replay.
     queueMicrotask(() => void this.pump(sub));
     // Feature `session.caps`: the same object as the session's `SessionInfo.caps`, when it is known.
@@ -1266,6 +1320,13 @@ export class FrameConn implements Peer {
     this.ac.abort();
     for (const s of this.subs.values()) s.close();
     this.subs.clear();
+    if (this.callerWaitTokens.size > 0) {
+      const tokens = [...this.callerWaitTokens.entries()];
+      this.callerWaitTokens.clear();
+      for (const [key, token] of tokens) {
+        this.host.removeCallerWaiter?.(key, token);
+      }
+    }
     for (const [id, r] of [...this.pending]) r({ v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: 'disconnected', message: 'connection closed' } });
     this.pending.clear();
     this.host.hostFrames?.gone(this);

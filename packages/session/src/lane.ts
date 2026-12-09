@@ -4624,6 +4624,28 @@ export class Lane {
     return true;
   }
 
+  /** Re-evaluate and re-arm IO-rule milestones for all open confirmed human/host requests (e.g., after a live waiting caller attaches or disconnects). */
+  rearmPendingRequests(): Promise<void> {
+    if (this.requests.size === 0 || this.closed) return Promise.resolve();
+    return this.serial(async () => {
+      for (const [id, p] of this.requests) {
+        if (this.closed) return;
+        if (p.confirmed === false) continue;
+        if (p.resolver.kind !== 'human' && p.resolver.kind !== 'host') continue;
+        if (p.waitState === 'pending_agent') continue;
+        if (!p.waitTracked) {
+          const track =
+            p.resolver.kind === 'host' ||
+            p.resolver.principals.length > 0 ||
+            (this.o.requestScheduler !== undefined &&
+              this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, Date.now())) !== undefined);
+          if (track) p.waitTracked = true;
+        }
+        await this.arm(id, p, { initial: false, preNotified: false });
+      }
+    });
+  }
+
   /**
    * Schedule or catch up waiting milestones (`default_assume`, `remind`/`deliver_steps`, `expire_park`) for `p` (`RQ-7`).
    * Strictly gated by `p.confirmed !== false` (`RS-7`).
