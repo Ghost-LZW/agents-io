@@ -76,6 +76,13 @@ export const LOCAL_MACHINE_NAME = 'local';
 /** Honest warning shown when a live remote executor is behind the host and lacks `observe.reliable`. */
 export const UNTRUSTED_OBSERVE_WARNING = "this machine's sessions are not known exactly: update its executor";
 
+/** Legacy CLI/adapter kind aliases normalized to canonical harness kinds in `harness/remote`. */
+export const HARNESS_KIND_ALIASES: Readonly<Record<string, string>> = {
+  claude: 'claude-code',
+  antigravity: 'agy',
+  'antigravity-cli': 'agy',
+};
+
 /** An observed terminal agent as the host lists it: the machine's entry, and the session that adopted it. */
 export interface ObservedView extends ExecObserved {
   machine: string;

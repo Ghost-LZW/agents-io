@@ -1187,4 +1187,77 @@ describe('waiting requests risk classification and additive schemas', () => {
     expect(lines[1]).toContain('can=tell,ask');
     expect(lines[1]).not.toMatch(/\tyou$/);
   });
+
+  it('validates canonicalHarnessKind, authoritativeConversationId, and additive join fields on Placement, PlacementObserved, and ExecObserved #PL-1 #OV-9', async () => {
+    const {
+      ExecObserved,
+      Placement,
+      PlacementObserved,
+      authoritativeConversationId,
+      canonicalHarnessKind,
+    } = await import('../src/index.js');
+
+    const aliases = { claude: 'claude-code', antigravity: 'agy', 'antigravity-cli': 'agy' };
+    expect(canonicalHarnessKind('claude', aliases)).toBe('claude-code');
+    expect(canonicalHarnessKind('Claude-Code')).toBe('claude-code');
+    expect(canonicalHarnessKind('claude_code')).toBe('claude-code');
+    expect(canonicalHarnessKind('antigravity', aliases)).toBe('agy');
+    expect(canonicalHarnessKind('antigravity-cli', aliases)).toBe('agy');
+    expect(canonicalHarnessKind('AGY')).toBe('agy');
+    expect(canonicalHarnessKind('codex')).toBe('codex');
+    expect(canonicalHarnessKind('acp')).toBe('acp');
+    expect(canonicalHarnessKind('')).toBeUndefined();
+    expect(canonicalHarnessKind('   ')).toBeUndefined();
+    expect(canonicalHarnessKind('x'.repeat(65))).toBeUndefined();
+    expect(canonicalHarnessKind('toString', aliases)).toBe('tostring');
+    expect(canonicalHarnessKind('__proto__', aliases)).toBe('--proto--');
+    expect(canonicalHarnessKind('constructor', aliases)).toBe('constructor');
+    expect(canonicalHarnessKind('claude', { claude: '  Claude_Code  ' })).toBe('claude-code');
+    expect(canonicalHarnessKind(undefined)).toBeUndefined();
+
+    expect(authoritativeConversationId('m_aaaaaaaaaaaaaaaaaaaa/conv-1', 'm_aaaaaaaaaaaaaaaaaaaa')).toBe('conv-1');
+    expect(authoritativeConversationId('m_bbbbbbbbbbbbbbbbbbbb/conv-2')).toBe('conv-2');
+    expect(authoritativeConversationId('m_bbbbbbbbbbbbbbbbbbbb/  conv-2  ')).toBe('conv-2');
+    expect(authoritativeConversationId('m_bbbbbbbbbbbbbbbbbbbb/')).toBeUndefined();
+    expect(authoritativeConversationId('m_bbbbbbbbbbbbbbbbbbbb/   ')).toBeUndefined();
+    expect(authoritativeConversationId('m_bbbbbbbbbbbbbbbbbbbb/   pending:abc')).toBeUndefined();
+    expect(authoritativeConversationId('/conv-1', '')).toBe('/conv-1');
+    expect(authoritativeConversationId('pending:abc')).toBeUndefined();
+    expect(authoritativeConversationId('x'.repeat(257))).toBeUndefined();
+    expect(authoritativeConversationId('   ')).toBeUndefined();
+    expect(authoritativeConversationId('conv-3')).toBe('conv-3');
+
+    const basePlacement = { machine: 'local', self: true, observed: false };
+    expect(errors(Placement, basePlacement)).toEqual([]);
+    expect(errors(Placement, { ...basePlacement, harnessKind: 'claude-code', conversationId: 'conv-1' })).toEqual([]);
+    expect(check(Placement, { ...basePlacement, harnessKind: '' })).toBe(false);
+    expect(check(Placement, { ...basePlacement, conversationId: '' })).toBe(false);
+
+    const baseObs = {
+      ref: 'd_1',
+      kind: 'agy',
+      startedAt: 1,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p1' },
+      state: 'idle',
+      bound: true,
+    };
+    expect(errors(PlacementObserved, baseObs)).toEqual([]);
+    expect(errors(PlacementObserved, { ...baseObs, harnessKind: 'agy', conversationId: 'conv-1' })).toEqual([]);
+    expect(check(PlacementObserved, { ...baseObs, harnessKind: '' })).toBe(false);
+
+    const baseExecObs = {
+      ref: 'd_1',
+      harness: 'observe-agy',
+      kind: 'agy',
+      bound: true,
+      live: true,
+      startedAt: 1,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p1' },
+      state: 'idle',
+      input: 'pane',
+    };
+    expect(errors(ExecObserved, baseExecObs)).toEqual([]);
+    expect(errors(ExecObserved, { ...baseExecObs, harnessKind: 'agy', conversationId: 'conv-1' })).toEqual([]);
+    expect(check(ExecObserved, { ...baseExecObs, conversationId: '' })).toBe(false);
+  });
 });

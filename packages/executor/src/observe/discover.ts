@@ -3,7 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSyn
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { ExecObservedChild } from '@agents-io/protocol';
+import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChild } from '@agents-io/protocol';
 import { base32 } from '../ids.js';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
@@ -468,7 +468,11 @@ export interface ObservedEntry {
   /** The observe instance that adopts it (`open.harness`). */
   harness: 'observe-claude' | 'observe-codex' | 'observe-agy';
   kind: ObservedKind;
+  /** Canonical harness kind (`claude-code`, `codex`, `agy`). */
+  harnessKind?: string;
   nativeId?: string;
+  /** Authoritative top-level conversation id when `bound` is true (never emitted on unbound/duplicate entries). */
+  conversationId?: string;
   bound: boolean;
   live: true;
   /** Process start, epoch ms. */
@@ -1226,11 +1230,15 @@ export class Discovery {
       const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
       const silent = m.herdrSilent ? (herdr?.answered && !herdr.incomplete ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
       const note = b.bound ? silent : [b.note, silent && !b.note.toLowerCase().includes('herdr') ? silent : undefined].filter(Boolean).join('; ');
+      const harnessKind = canonicalHarnessKind(p.kind) ?? p.kind;
+      const conversationId = b.bound ? authoritativeConversationId(b.nativeId) : undefined;
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
         harness: p.kind === 'codex' ? 'observe-codex' : p.kind === 'agy' ? 'observe-agy' : 'observe-claude',
         kind: p.kind,
+        harnessKind,
         ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
+        ...(conversationId !== undefined ? { conversationId } : {}),
         bound: b.bound,
         live: true,
         startedAt: p.startSec * 1000,

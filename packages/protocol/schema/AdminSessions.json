@@ -495,6 +495,11 @@
                   }
                 }
               },
+              "harnessKind": {
+                "minLength": 1,
+                "maxLength": 64,
+                "type": "string"
+              },
               "model": {
                 "type": "string"
               },
@@ -514,6 +519,11 @@
                 "type": "string"
               },
               "nativeId": {
+                "type": "string"
+              },
+              "conversationId": {
+                "minLength": 1,
+                "maxLength": 256,
                 "type": "string"
               },
               "observed": {

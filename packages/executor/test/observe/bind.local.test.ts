@@ -1199,8 +1199,9 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     });
     const list2 = await d2.scan();
     const byPid2 = new Map(list2.map((e) => [e.pid, e.entry]));
-    expect(byPid2.get(301)).toMatchObject({ bound: true, nativeId: idC });
-    expect(byPid2.get(305)).toMatchObject({ bound: false, note: expect.stringContaining('agy outside herdr') });
+    expect(byPid2.get(301)).toMatchObject({ bound: true, harnessKind: 'agy', nativeId: idC, conversationId: idC });
+    expect(byPid2.get(305)).toMatchObject({ bound: false, harnessKind: 'agy', note: expect.stringContaining('agy outside herdr') });
+    expect(byPid2.get(305)!.conversationId).toBeUndefined();
   });
 
   it('tmux: binds Codex holding an open rollout FD in archived_sessions/, while leaving Codex without rollout and Claude without transcript cleanly unbound', async () => {
@@ -1254,17 +1255,21 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     });
     const list = await d.scan();
     const byPid = new Map(list.map((e) => [e.pid, e.entry]));
-    expect(byPid.get(901)).toMatchObject({ bound: true, nativeId: cxArchId, where: { mux: 'tmux' }, cwd: '~/work/repo-a' });
+    expect(byPid.get(901)).toMatchObject({ bound: true, harnessKind: 'codex', nativeId: cxArchId, conversationId: cxArchId, where: { mux: 'tmux' }, cwd: '~/work/repo-a' });
     expect(byPid.get(902)).toMatchObject({
       bound: false,
+      harnessKind: 'codex',
       where: { mux: 'tmux' },
       note: 'no conversation of its own yet (Codex writes its rollout after the first message)',
     });
+    expect(byPid.get(902)!.conversationId).toBeUndefined();
     expect(byPid.get(903)).toMatchObject({
       bound: false,
+      harnessKind: 'claude-code',
       nativeId: ccUnwrittenId,
       where: { mux: 'tmux' },
       note: 'starting: no transcript yet',
     });
+    expect(byPid.get(903)!.conversationId).toBeUndefined();
   });
 });

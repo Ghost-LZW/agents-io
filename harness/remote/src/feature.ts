@@ -4,7 +4,9 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
+  authoritativeConversationId,
   badPaneStartupPolicy,
+  canonicalHarnessKind,
   compareSemver,
   encodeFrame,
   execCid,
@@ -40,7 +42,7 @@ import {
   type StartupProgress,
 } from '@agents-io/protocol';
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, adoptObservedSession, adoptabilityOf, chatAvailabilityOf, clearAutoAdopt, observeAdapter, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
@@ -1145,9 +1147,16 @@ function observedEntry(e: ObservedView): PlacementObserved {
         }
       : undefined;
   const v = adoptabilityOf(e);
+  const harnessKind =
+    canonicalHarnessKind(e.harnessKind, HARNESS_KIND_ALIASES) ??
+    canonicalHarnessKind(e.kind, HARNESS_KIND_ALIASES);
+  const resolvedId = v.ok
+    ? (authoritativeConversationId(e.conversationId, e.machineId) ?? authoritativeConversationId(e.nativeId, e.machineId))
+    : undefined;
   return {
     ref: e.ref,
     kind: e.kind,
+    ...(harnessKind !== undefined ? { harnessKind } : {}),
     ...(e.cwd !== undefined ? { cwd: e.cwd } : {}),
     startedAt: e.startedAt,
     where: {
@@ -1164,7 +1173,7 @@ function observedEntry(e: ObservedView): PlacementObserved {
     ...(tab ? { tab } : {}),
     hosting: 'terminal',
     chat: chatAvailabilityOf(e),
-    ...(v.ok && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
+    ...(resolvedId !== undefined ? { nativeId: resolvedId, conversationId: resolvedId } : {}),
     ...(typeof modelId === 'string' && modelId ? { modelId } : {}),
     state: e.state,
     input: e.input,

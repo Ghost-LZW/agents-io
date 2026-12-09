@@ -28,7 +28,9 @@ describe('session placement', () => {
     await settled(w, 's');
     const info = (await c.sessions()).find((s) => s.sessionKey === 's')!;
     expect(errors(SessionInfo, info)).toEqual([]);
-    expect(info.placement).toMatchObject({ machine: 'local', self: true, hostname: hostname(), state: 'ready', cwd: shortenHome(join(w.dir, 'work')), harness: { kind: 'claude-code' }, observed: false });
+    expect(info.placement).toMatchObject({ machine: 'local', self: true, hostname: hostname(), state: 'ready', cwd: shortenHome(join(w.dir, 'work')), harness: { kind: 'claude-code' }, harnessKind: 'claude-code', observed: false });
+    // FakeHarness emits no session.bound nativeId; conversationId stays omitted when unbound (PL-1).
+    expect(info.placement!.conversationId).toBe(info.placement!.nativeId);
     expect(info.placement!.state).toBe(info.caps!.available);
     const sub = await c.subscribe({ sessionKey: 's', tier: 'card' });
     expect(sub.placement).toEqual(info.placement);
@@ -183,5 +185,100 @@ describe('session placement', () => {
     const b = await daemon({ raw: { backends: { alpha: {} } } });
     const { c: key } = await b.backend('alpha');
     await expect(key.machines()).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('observed placement matches machine-prefixed observeNative against bare conversationId, prefers live pane on trusted machines, ignores untrusted overrides, and suppresses pending:* conversationId #PL-1', async () => {
+    const machineId = 'm_aaaaaaaaaaaaaaaaaaaa';
+    const convId = '11111111-1111-4111-8111-111111111111';
+    const obsKey = `observe:${machineId}/${convId}`;
+    let observeTrusted: boolean | undefined = undefined;
+    let livePaneId = 'w2:p9';
+    const place: HarnessPlace = { machine: 'box-a', machineId, hostname: 'box-a.example', cwd: '~/work', target: 'observe-agy', kind: 'agy' };
+    const mod: ModuleManifest = {
+      id: 'places-obs',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: (): PlacementMachine[] => [
+            {
+              name: 'box-a',
+              machineId,
+              self: false,
+              state: 'ready',
+              kinds: ['agy'],
+              ...(observeTrusted === false ? { observeTrusted: false, observeWarning: 'update executor' } : {}),
+              observed: [
+                {
+                  ref: 'd_obs1',
+                  kind: 'agy',
+                  harnessKind: 'agy',
+                  startedAt: 1,
+                  where: { mux: 'herdr', server: 'default', pane: livePaneId },
+                  pane: { mux: 'herdr', server: 'default', id: livePaneId },
+                  nativeId: convId,
+                  conversationId: convId,
+                  state: 'idle',
+                  bound: true,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    };
+    const w = await daemon({ moduleRegistry: new ModuleRegistry([mod]), declares: { placeOf: () => place } as never });
+    const harnessId = Object.keys(w.config.harnesses)[0]!;
+    // Record an observed session.bound with <machineId>/ prefix and older pane w1:p1 (and no sessionKey on observed[]).
+    w.gw.hub.log.append(obsKey, {
+      ts: Date.now(),
+      harness: harnessId,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: {
+        t: 'session.bound',
+        nativeId: `${machineId}/${convId}`,
+        mode: 'observed',
+        observe: {
+          machine: 'box-a',
+          pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+          input: 'pane',
+          origin: 'terminal',
+        },
+      },
+    } as never);
+    // Rebuild index by restarting on same dir.
+    await w.stop();
+    const w2 = await daemon({ dir: w.dir, moduleRegistry: new ModuleRegistry([mod]), declares: { placeOf: () => place } as never });
+
+    // Trusted machine: machine-prefixed observeNative matches bare observed.conversationId -> running: true and live pane w2:p9 wins.
+    const pTrusted = w2.gw.placement(obsKey);
+    expect(pTrusted.running).toBe(true);
+    expect(pTrusted.pane).toEqual({ mux: 'herdr', server: 'default', id: 'w2:p9' });
+    expect(pTrusted.harnessKind).toBe('agy');
+    expect(pTrusted.conversationId).toBe(convId);
+
+    // Untrusted machine: live observed entry must NOT override recorded pane w1:p1.
+    observeTrusted = false;
+    livePaneId = 'w9:p9';
+    const pUntrusted = w2.gw.placement(obsKey);
+    expect(pUntrusted.pane).toEqual({ mux: 'herdr', server: 'default', id: 'w1:p1' });
+    expect(pUntrusted.conversationId).toBe(convId);
+
+    // A session bound only to a pending:* placeholder must omit conversationId.
+    const pendingKey = 's:pending-conv';
+    w2.gw.hub.log.append(pendingKey, {
+      ts: Date.now(),
+      harness: harnessId,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: `${machineId}/pending:123` },
+    } as never);
+    await w2.stop();
+    const w3 = await daemon({ dir: w.dir, moduleRegistry: new ModuleRegistry([mod]), declares: { placeOf: () => place } as never });
+    const pPending = w3.gw.placement(pendingKey);
+    expect(pPending.harnessKind).toBe('agy');
+    expect(pPending.conversationId).toBeUndefined();
   });
 });

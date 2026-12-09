@@ -1037,6 +1037,44 @@ export const PlacementTab = Type.Object(
 export type PlacementTab = Static<typeof PlacementTab>;
 
 /**
+ * Canonical harness kind name shared by `Placement.harnessKind`, `PlacementObserved.harnessKind`,
+ * and `ExecObserved.harnessKind` so clients never normalize harness aliases. Core normalization is
+ * vendor-neutral (trim, lowercase, `_` → `-`, bounded 1..64); harness-aware callers pass an explicit
+ * `aliases` table to map legacy CLI names onto canonical adapter kinds.
+ */
+export function canonicalHarnessKind(
+  raw: string | undefined,
+  aliases?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim().toLowerCase().replaceAll('_', '-');
+  if (!s || s.length > 64) return undefined;
+  const aliased = aliases && Object.hasOwn(aliases, s) ? aliases[s] : s;
+  if (typeof aliased !== 'string') return undefined;
+  const mapped = aliased.trim().toLowerCase().replaceAll('_', '-');
+  if (!mapped || mapped.length > 64) return undefined;
+  return mapped;
+}
+
+/**
+ * Strip a leading `<machineId>/` prefix from a harness native/conversation id and drop placeholder
+ * `pending:*` ids so join fields always carry the bare authoritative conversation id.
+ */
+export function authoritativeConversationId(raw: string | undefined, machineId?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let id = raw.trim();
+  if (!id) return undefined;
+  if (machineId && id.startsWith(`${machineId}/`)) {
+    id = id.slice(machineId.length + 1).trim();
+  } else {
+    const m = /^m_[a-z2-7]{20}\/(.*)$/.exec(id);
+    if (m) id = m[1]!.trim();
+  }
+  if (!id || id.startsWith('pending:') || id.length > 256) return undefined;
+  return id;
+}
+
+/**
  * Where a session runs, on which harness and model (feature `session.placement`, INVARIANTS PL-1;
  * docs/HOSTS.md §4.19): one object for a driven local session, a session on another machine
  * (`remote`) and an observed terminal agent. Derived by the daemon from what it knows; a field it
@@ -1092,6 +1130,8 @@ export const Placement = Type.Object(
     tab: Type.Optional(PlacementTab),
     /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine; `version` (feature `sessions.where`): what the harness said it is when it was last probed, absent while nothing probed it. */
     harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()), version: Type.Optional(Type.String()) })),
+    /** Canonical harness kind (`claude-code`, `codex`, `agy`, …), normalized by the host so clients never guess aliases. */
+    harnessKind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
     model: Type.Optional(Type.String()),
     /** Where `model` came from: `id` (a model id as given), `preset`, `instance` (a harness instance's own model; on another machine its executor's instance); later `catalog`. */
@@ -1105,6 +1145,8 @@ export const Placement = Type.Object(
     mode: Type.Optional(Type.String()),
     /** The harness's own session id, without a machine prefix. */
     nativeId: Type.Optional(Type.String()),
+    /** Authoritative top-level conversation id for joining this session to its terminal pane (never prefixed with `machineId/`, never `pending:*`, never a subagent id). */
+    conversationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     /** A terminal agent a person started by hand (`SessionInfo.observed`). */
     observed: Type.Boolean(),
     /** Feature `session.adopt` (observe-only §15.5): whether chat is available (`adopted`, `adoptable`, `not_readable`). */
@@ -1140,6 +1182,8 @@ export const PlacementObserved = Type.Object(
   {
     ref: Type.String(),
     kind: Type.String(),
+    /** Canonical harness kind (`claude-code`, `codex`, `agy`, …), normalized by the executor/host. */
+    harnessKind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     cwd: Type.Optional(Type.String()),
     startedAt: Type.Number(),
     where: Type.Record(Type.String(), Type.Unknown()),
@@ -1151,6 +1195,8 @@ export const PlacementObserved = Type.Object(
     /** Whether a chat view is available (`adopted` / `adoptable` / `not_readable` and why). */
     chat: Type.Optional(ChatAvailability),
     nativeId: Type.Optional(Type.String()),
+    /** Authoritative top-level conversation id resolved by the executor/host (argv, registry, subagent parent); emitted only when `bound` is true, never on unbound/duplicate/untrusted entries. */
+    conversationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     modelId: Type.Optional(Type.String()),
     state: Type.String(),
     input: Type.Optional(Type.String()),

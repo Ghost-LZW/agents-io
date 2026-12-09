@@ -551,7 +551,11 @@ export const ExecObserved = Type.Object(
     ref: Type.String({ minLength: 1, maxLength: 64 }),
     harness: Type.String({ minLength: 1 }),
     kind: Type.String({ minLength: 1 }),
+    /** Canonical harness kind (`claude-code`, `codex`, `agy`, …), normalized by the executor. */
+    harnessKind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
     nativeId: Type.Optional(Type.String()),
+    /** Authoritative top-level conversation id resolved by the executor (argv, registry, subagent parent); emitted only when `bound` is true. */
+    conversationId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     bound: Type.Boolean(),
     live: Type.Boolean(),
     startedAt: Count,

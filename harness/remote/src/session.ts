@@ -1,4 +1,5 @@
 import {
+  canonicalHarnessKind,
   EXEC_FEATURES,
   EXEC_LIMITS,
   EXEC_RUN_FIELDS,
@@ -20,7 +21,7 @@ import {
   type ExecEv,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
 /*
@@ -251,7 +252,7 @@ export class RemoteHarness implements HarnessAdapter {
       ...(m?.hostname ? { hostname: m.hostname } : {}),
       ...(cwd ? { cwd } : {}),
       ...(launch.target ? { target: launch.target } : {}),
-      ...(inv ? { kind: inv.kind } : {}),
+      ...(inv ? { kind: canonicalHarnessKind(inv.kind, HARNESS_KIND_ALIASES) ?? inv.kind } : {}),
       ...(launch.machine === LOCAL_MACHINE_NAME ? { self: true } : {}),
     };
   }

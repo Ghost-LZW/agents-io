@@ -98,11 +98,13 @@ describe('session placement on the executors side', () => {
         {
           ref: 'd_aaaaaaaaaa',
           kind: 'claude-code',
+          harnessKind: 'claude-code',
           cwd: '~/src/app',
           startedAt: 7,
           where: { mux: 'herdr', server: 'default', pane: 'w1:p1' },
           pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
           nativeId: NATIVE,
+          conversationId: NATIVE,
           modelId: 'model-x',
           state: 'idle',
           input: 'pane',
@@ -115,6 +117,74 @@ describe('session placement on the executors side', () => {
     });
     expect(list[1]).toMatchObject({ name: 'box-b', state: 'away', connectionState: 'away', lastSeen: expect.any(Number), kinds: ['claude-code'], observed: [] });
     expect(JSON.stringify(list)).not.toContain('never listed');
+  });
+
+  it('observed join fields: host normalizes harnessKind from legacy executors, emits conversationId only when bound and trusted, and withholds it on unbound duplicates or untrusted machines #PL-1', async () => {
+    const h = newHost();
+    h.host.configureUpdate({ version: '0.2.0' });
+    const a = await enrolled(h.host, 'box-a');
+    const b = await enrolled(h.host, 'box-b', 'n'.repeat(22));
+    const boundEntry = {
+      ref: 'd_bound11111',
+      harness: 'observe-agy',
+      kind: 'antigravity',
+      nativeId: NATIVE,
+      bound: true,
+      live: true,
+      startedAt: 10,
+      cwd: '~/src/app',
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p1' },
+      state: 'idle',
+      input: 'pane',
+    } as ExecObserved;
+    const dupEntry = {
+      ref: 'd_dup2222222',
+      harness: 'observe-agy',
+      kind: 'agy',
+      nativeId: NATIVE,
+      bound: false,
+      live: true,
+      startedAt: 20,
+      cwd: '~/src/app',
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p2' },
+      state: 'idle',
+      input: 'pane',
+      note: 'the same conversation is open in another terminal',
+    } as ExecObserved;
+    // Current executor (trusted, advertises observe.reliable) with legacy kind alias on bound entry + unbound duplicate.
+    new FakeLink(h.host, a.machineId).connect(
+      hello({
+        inventory: [inv('observe-agy', 'agy', 'observe')],
+        exec: { impl: 'aio-exec', version: '0.2.0', features: ['observe', 'observe.reliable'] },
+        observed: [boundEntry, dupEntry],
+        observedRev: 1,
+      }),
+    );
+    // Behind executor without observe.reliable -> untrusted, must withhold conversationId and emit observeTrusted: false.
+    new FakeLink(h.host, b.machineId).connect(
+      hello({
+        inventory: [inv('observe-claude', 'claude-code', 'observe')],
+        exec: { impl: 'aio-exec', version: '0.1.0', features: ['observe'] },
+        observed: [{ ...boundEntry, ref: 'd_old3333333', kind: 'claude' }],
+        observedRev: 1,
+      }),
+    );
+
+    const list = placementMachines(h.host);
+    const ma = list.find((m) => m.name === 'box-a')!;
+    const mb = list.find((m) => m.name === 'box-b')!;
+    expect(ma.observeTrusted).toBeUndefined();
+    expect(ma.observed).toHaveLength(2);
+    expect(ma.observed![0]).toMatchObject({ ref: 'd_bound11111', harnessKind: 'agy', nativeId: NATIVE, conversationId: NATIVE, bound: true });
+    expect(ma.observed![1]).toMatchObject({ ref: 'd_dup2222222', harnessKind: 'agy', bound: false });
+    expect(ma.observed![1]!.conversationId).toBeUndefined();
+    expect(ma.observed![1]!.nativeId).toBeUndefined();
+
+    expect(mb.observeTrusted).toBe(false);
+    expect(mb.observeWarning).toBeTruthy();
+    expect(mb.observed![0]).toMatchObject({ ref: 'd_old3333333', harnessKind: 'claude-code', bound: false });
+    expect(mb.observed![0]!.conversationId).toBeUndefined();
+    expect(mb.observed![0]!.nativeId).toBeUndefined();
   });
 
   it('the module provides them while it runs; aio executor invite local is refused: it is this host\'s own machine', async () => {

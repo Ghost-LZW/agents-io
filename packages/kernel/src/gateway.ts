@@ -28,6 +28,8 @@ import {
   SessionTellRequest,
   WaitAddRequest,
   watchSourceKind,
+  authoritativeConversationId,
+  canonicalHarnessKind,
   check,
   classifyRequestRisk,
   errors,
@@ -13900,21 +13902,34 @@ ${a.summary}` }],
     const handFollowed = !observed && row?.observe !== undefined && row.observe.origin !== 'pane' && this.lanes.get(sessionKey)?.harnessOpen() === true;
     const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
     const hosting: Placement['hosting'] = observed || handFollowed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
-    // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
-    // started is not shown (herdr may have given its id to another tab since).
-    const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
     const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machines() : undefined;
     const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt, machines: machinesList });
+    const liveMachine =
+      observed && running === true
+        ? (machinesList ?? this.machines()).find((x) => x.name === machine && x.observeTrusted !== false)
+        : undefined;
+    const bareObserveNative = authoritativeConversationId(row?.observeNative, liveMachine?.machineId ?? place?.machineId);
+    const liveObsEntry = liveMachine?.observed?.find((e) => {
+      if (e.sessionKey === sessionKey) return true;
+      if (bareObserveNative === undefined) return false;
+      const obsId =
+        authoritativeConversationId(e.conversationId, liveMachine.machineId) ??
+        authoritativeConversationId(e.nativeId, liveMachine.machineId);
+      return obsId === bareObserveNative;
+    });
+    // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
+    // started is not shown (herdr may have given its id to another tab since). For a live observed session, prefer the live
+    // observed pane so pane moves are reflected immediately.
+    const paneShown =
+      (liveObsEntry?.pane ? liveObsEntry.pane : undefined) ??
+      (row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined);
     let tabShown: Placement['tab'];
     if (running === true) {
       if (observed) {
-        const obsEntry = (machinesList ?? this.machines())
-          .find((x) => x.name === machine)
-          ?.observed?.find((e) => e.sessionKey === sessionKey || (row?.observeNative !== undefined && e.nativeId === row.observeNative));
         // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
-        if (obsEntry) {
-          if (obsEntry.tab) tabShown = { ...obsEntry.tab };
+        if (liveObsEntry) {
+          if (liveObsEntry.tab) tabShown = { ...liveObsEntry.tab };
         } else if (row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
           tabShown = { ...row.start.tab };
         }
@@ -13922,6 +13937,14 @@ ${a.summary}` }],
         tabShown = { ...row.start.tab };
       }
     }
+    const harnessKind =
+      canonicalHarnessKind(liveObsEntry?.harnessKind) ??
+      canonicalHarnessKind(kind) ??
+      canonicalHarnessKind(liveObsEntry?.kind);
+    const conversationId =
+      authoritativeConversationId(liveObsEntry?.conversationId, liveMachine?.machineId ?? place?.machineId) ??
+      authoritativeConversationId(liveObsEntry?.nativeId, liveMachine?.machineId ?? place?.machineId) ??
+      authoritativeConversationId(nativeId, place?.machineId);
     return {
       machine,
       self,
@@ -13934,6 +13957,7 @@ ${a.summary}` }],
       // Feature `session.running` (SI-7): derived here, beside `state` and `caps.available`; left out when it cannot be told.
       ...(running === undefined ? {} : { running }),
       ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),
+      ...(harnessKind !== undefined ? { harnessKind } : {}),
       ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
       ...(chosen.profile !== undefined ? { profile: chosen.profile } : {}),
@@ -13942,6 +13966,7 @@ ${a.summary}` }],
       ...(effort !== undefined ? { effort } : {}),
       ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
       ...(nativeId !== undefined ? { nativeId } : {}),
+      ...(conversationId !== undefined ? { conversationId } : {}),
       observed,
       chat: { status: 'adopted' as const },
       // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
@@ -13969,7 +13994,17 @@ ${a.summary}` }],
       // it was adopted under, else by the native id its binding carries.
       const m = (o.machines ?? this.machines()).find((x) => x.name === o.machine);
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
-      if (m.observed.some((e) => e.sessionKey === sessionKey || (o.observeNative !== undefined && e.nativeId === o.observeNative))) return true;
+      const bareObserveNative = authoritativeConversationId(o.observeNative, m.machineId);
+      if (
+        m.observed.some((e) => {
+          if (e.sessionKey === sessionKey) return true;
+          if (bareObserveNative === undefined) return false;
+          const obsId =
+            authoritativeConversationId(e.conversationId, m.machineId) ??
+            authoritativeConversationId(e.nativeId, m.machineId);
+          return obsId === bareObserveNative;
+        })
+      ) return true;
       return m.observeTrusted === false ? undefined : false;
     }
     // Headless, and a tab agents-io opened: the lane that drives it, here (a remote session's lane is
