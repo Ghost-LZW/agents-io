@@ -113,6 +113,40 @@ export const LISTEN_LIMITS = {
 
 export const CONSENT_CODE_PATTERN = /^aio-consent-[a-z0-9]{8,32}$/;
 
+/** One rate window as it stands for the caller: at most `max` in `windowMs`; `used` so far; `resetsAt` (ms) when the window ends, absent when none is used. */
+export const ReachRateUsage = Type.Object({
+  max: Type.Integer({ minimum: 0 }),
+  windowMs: Type.Integer({ minimum: 1 }),
+  used: Type.Integer({ minimum: 0 }),
+  resetsAt: Type.Optional(Type.Number()),
+});
+export type ReachRateUsage = Static<typeof ReachRateUsage>;
+
+/**
+ * The limits that bind a session caller, with where it stands (`caller.whoami` → `limits`; RF-16).
+ * `aio tell` and `aio ask` share the rates, the per-pair cap, the hop cap and the line and body caps;
+ * a refusal by a rate carries `detail.retryAt` and says when to retry. `selfWakes` counts timer and
+ * schedule wakes since a person or an outside event last reached the session; at `max` its own timers
+ * pause until one does. `listeners`: the session's active listeners and when each expires (ms).
+ */
+export const CallerLimits = Type.Object({
+  perMinute: ReachRateUsage,
+  perHour: ReachRateUsage,
+  perPair: Type.Object({
+    max: Type.Integer({ minimum: 0 }),
+    windowMs: Type.Integer({ minimum: 1 }),
+    pairs: Type.Array(Type.Object({ target: Type.String(), used: Type.Integer({ minimum: 0 }), resetsAt: Type.Number() })),
+  }),
+  maxHops: Type.Integer({ minimum: 0 }),
+  lineMaxChars: Type.Integer({ minimum: 1 }),
+  bodyMaxChars: Type.Integer({ minimum: 0 }),
+  selfWakes: Type.Object({ count: Type.Integer({ minimum: 0 }), max: Type.Integer({ minimum: 0 }) }),
+  listeners: Type.Array(
+    Type.Object({ id: Type.String(), via: ListenChannelVia, kinds: Type.Array(ListenKind), expiresAt: Type.Number() }),
+  ),
+});
+export type CallerLimits = Static<typeof CallerLimits>;
+
 /** One registered listener for a session or pane target. */
 export const Listener = Type.Object({
   id: Type.String({ minLength: 1 }),

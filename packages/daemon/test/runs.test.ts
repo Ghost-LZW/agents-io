@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { HOST_RESULT_VALUES, errors } from '@agents-io/protocol';
+import { HOST_RESULT_VALUES, errors, formatTimeLimit, prefaceContext } from '@agents-io/protocol';
 import type { InputRecord, RouteExplanation, RunEnded } from '@agents-io/protocol';
 import { Hub, MemorySessionLog } from '@agents-io/session';
 import type { Lane } from '@agents-io/session';
@@ -560,6 +560,27 @@ describe('run.start inputId and correlation', () => {
     const g = await h.runStart({ runId: 'c2', agent: 'exec', input: [{ type: 'text', text: 'go' }] });
     expect(g.inputId).toMatch(/^in_run_/);
     expect(await h.explain(g.inputId!)).toMatchObject({ run: { runId: 'c2' } });
+  });
+
+  it('a run with a timeout is told its deadline in its first input, in the form every time limit shown to an agent takes; one without is told none #RN-1', async () => {
+    const seen: InputRecord[] = [];
+    const w = await daemon({ raw: { agents: AGENTS }, script: async (t) => void seen.push(...t.inputs) });
+    const h = await w.host();
+    const before = Date.now();
+    await h.runStart({ runId: 'dl', agent: 'exec', input: [{ type: 'text', text: 'go' }], timeoutMs: 600_000 });
+    await h.runEndedOf('dl');
+    const limits = seen[0]!.channelContext.limits;
+    expect(limits).toMatch(/^timeout=600s, deadline=\S+Z \(the run is interrupted then\)$/);
+    const deadline = Date.parse(/deadline=(\S+Z)/.exec(String(limits))![1]!);
+    expect(deadline).toBeGreaterThanOrEqual(before + 600_000 - 1000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 600_000);
+    expect(String(limits).startsWith(formatTimeLimit(600_000, deadline))).toBe(true);
+    // The model is shown it: it is in the sender preface every harness renders.
+    expect(prefaceContext(seen[0]!)).toContainEqual(['limits', JSON.stringify(limits)]);
+
+    await h.runStart({ runId: 'nd', agent: 'exec', input: [{ type: 'text', text: 'go' }] });
+    await h.runEndedOf('nd');
+    expect(seen[1]!.channelContext).not.toHaveProperty('limits');
   });
 
   it('refuses an inputId another input has, ids that are not plain tokens and bad correlation ids; nothing runs #EX-7', async () => {

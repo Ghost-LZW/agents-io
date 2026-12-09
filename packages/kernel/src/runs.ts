@@ -2,6 +2,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import {
   PROTOCOL_VERSION,
+  formatTimeLimit,
   restoreEach,
   routeKey,
   type ContentBlock,
@@ -229,6 +230,9 @@ export class Runs {
     const observe = f.observe?.routes ?? [];
     // The waiter's route (WN-7): one rendering of the run's turn there, unless an observe route is it already.
     const mirrors = [...observe.slice(1), ...(wait?.route && !observe.some((r) => routeKey(r) === routeKey(wait!.route!)) ? [wait.route] : [])];
+    // The run is told the time it has (the same form as every limit shown to an agent): its deadline is not a surprise.
+    const timeoutMs = f.timeoutMs !== undefined && f.timeoutMs > 0 ? f.timeoutMs : undefined;
+    const limits: Record<string, string> = timeoutMs !== undefined ? { limits: `${formatTimeLimit(timeoutMs, Date.now() + timeoutMs)} (the run is interrupted then)` } : {};
     const input: InputRecord = {
       inputId: f.inputId ?? `in_run_${randomSuffix()}`,
       origin,
@@ -237,7 +241,7 @@ export class Runs {
       source: { kind: 'agents_api' },
       // Out of channelContext: that is shown to the model, the correlation id never is.
       ...(f.correlation !== undefined ? { correlation: f.correlation } : {}),
-      channelContext: { channel: 'host', runId: f.runId, agent: agent.name },
+      channelContext: { channel: 'host', runId: f.runId, agent: agent.name, ...limits },
     };
     // Before the first await: a concurrent run.start with the same inputId finds this record.
     const recorded = { input, runId: f.runId, agent: agent.name, sessionKey };
@@ -272,8 +276,8 @@ export class Runs {
     };
     this.active.set(f.runId, run);
     void this.watch(run);
-    if (f.timeoutMs !== undefined && f.timeoutMs > 0) {
-      const ms = f.timeoutMs;
+    if (timeoutMs !== undefined) {
+      const ms = timeoutMs;
       run.timer = setTimeout(() => {
         // In the log: the run's end reads `timeout` (not a cancel), now and when re-sent.
         if (!run.done) this.cause(run, 'run_timeout', `run.start timeoutMs (${ms} ms) elapsed; interrupting the run`);

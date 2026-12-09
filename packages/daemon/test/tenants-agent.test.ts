@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it } from 'vitest';
 import type { ChannelCaps, HarnessAdapter, ResolvedBy } from '@agents-io/protocol';
+import { formatTimeLimit } from '@agents-io/protocol';
 import { questionActionId } from '@agents-io/session';
 import {
   LocalClient,
@@ -476,6 +477,7 @@ describe('Agent tenant (policy.agentOwner) & TN-7 / RQ-6 / ID-7 / ID-10', () => 
 
     const settledDecisions = new Map<string, unknown>();
     let triagePendingReq: { sessionKey: string; requestId: string } | undefined;
+    let timeoutReviewPrompt: string | undefined;
 
     const script: FakeTurnScript = async (t) => {
       const txt = textOf(t);
@@ -485,6 +487,7 @@ describe('Agent tenant (policy.agentOwner) & TN-7 / RQ-6 / ID-7 / ID-10', () => 
         } else if (txt.includes('req-passon-1')) {
           triagePendingReq = { sessionKey: 'ext:user', requestId: 'req-passon-1' };
         } else if (txt.includes('req-timeout-1')) {
+          timeoutReviewPrompt = txt;
           // Hold the review turn open so the 5s timeout fires instead of escalating via early turn-end.
           await new Promise<void>((resolve) => {
             if (t.signal.aborted) {
@@ -726,6 +729,11 @@ describe('Agent tenant (policy.agentOwner) & TN-7 / RQ-6 / ID-7 / ID-10', () => 
     });
     const evTimeout = await waitOpened('ext:user', 'req-timeout-1');
     expect(evTimeout.body.t === 'request.opened' && evTimeout.body.resolver.kind).toBe('agent');
+    // The review is told its time limit in the one form every agent-facing limit takes (formatTimeLimit).
+    await asyncUntil(async () => timeoutReviewPrompt !== undefined);
+    const shownDeadline = /Grant limits: .*, timeout=5s, deadline=(\S+Z) \(/.exec(timeoutReviewPrompt!)?.[1];
+    expect(shownDeadline, timeoutReviewPrompt).toBeDefined();
+    expect(timeoutReviewPrompt).toContain(formatTimeLimit(5_000, Date.parse(shownDeadline!)));
     // Wait for the 5s agent timeout to escalate req-timeout-1 to human (routes: [])
     await asyncUntil(
       async () =>

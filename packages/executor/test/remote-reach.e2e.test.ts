@@ -313,6 +313,17 @@ describe('remote agent reach over executor link (A1-A4)', () => {
         machine: 'box-a',
         scope: 'session',
         isolated: false,
+        // The limits that bind this session, through the executor's reach socket too (RF-16).
+        limits: {
+          perMinute: { max: 6, windowMs: 60_000, used: expect.any(Number) },
+          perHour: { max: 60, windowMs: 3_600_000, used: expect.any(Number) },
+          perPair: { max: 10, windowMs: 900_000, pairs: expect.any(Array) },
+          maxHops: 8,
+          lineMaxChars: 240,
+          bodyMaxChars: 4096,
+          selfWakes: { count: expect.any(Number), max: expect.any(Number) },
+          listeners: expect.any(Array),
+        },
       });
     }
 

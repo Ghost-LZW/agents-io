@@ -144,7 +144,10 @@ local ends (as the local principal)
                                                                       (unified owner-only IO item record, newest first, including items that went to nobody;
                                                                        --json: { items, nextCursor?, hasMore }; 69 older daemon, 77 not allowed)
   aio whoami    [--json]                                              (who this connection is: owner scope, or session key and isolation
-                                                                       when running under a session pass)
+                                                                       when running under a session pass; --json then also carries limits:
+                                                                       the tell/ask rates with what is used and when each resets, the
+                                                                       per-pair cap, hops, line and body caps, self-wakes and when your
+                                                                       listeners expire)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
                                                                        --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
@@ -4636,7 +4639,7 @@ async function waitSessionMode(
 function emitCliError(a: { values: Record<string, unknown> }, e: CommandError, codeOverride?: number): number {
   const code = codeOverride ?? exitCodeFor(e);
   if (a.values.json) {
-    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75) } });
+    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75), ...(e.detail ? { detail: e.detail } : {}) } });
   }
   console.error(`${e.code}: ${e.message}`);
   return code;
@@ -4681,7 +4684,7 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
     return 1;
   })();
   if (a?.values.json) {
-    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75) } });
+    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75), ...(e.detail ? { detail: e.detail } : {}) } });
   }
   console.error(`${e.code}: ${e.message}`);
   return code;

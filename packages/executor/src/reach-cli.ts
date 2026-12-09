@@ -50,6 +50,83 @@ export const REACH_CLI_COMMANDS = new Set([
   'answer',
 ]);
 
+/** Exit codes every reach command shares (the daemon's `aio` uses the same). */
+const REACH_EXIT_CODES = `exit codes: 0 ok, 2 usage, 65 refused (the code says why), 69 unavailable here, 75 try again later
+  (a rate refusal says when), 77 not allowed`;
+
+/** `aio --help` here: the commands that work for a session on this machine. */
+const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --help: that command's options
+  whoami     which session you are, on which machine, and the limits that bind you
+  agents     the sessions you can reach
+  tell       send a notice to another session
+  ask        send a request to another session (needs a waiter)
+  listen     receive tells, answers and child events; add, list and stop listeners
+  timer      durable follow-up timers that wake you
+  wait       block until another session's turn or run ends
+  schedule   recurring turns for your session
+  answer     answer a request routed to you under a rule
+  request    reply to a delegated review with its single-use token
+common: --socket <path> (default $AIO_SOCKET), --json
+${REACH_EXIT_CODES}`;
+
+/**
+ * `aio <command> --help` here: the command's usage with every option it reads. Limits that can
+ * change with the host's config are not written here: `aio whoami --json` shows them as they are.
+ */
+export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
+  whoami: `usage: aio whoami [--json]
+  which session you are and on which machine; --json also carries \`limits\`: the tell/ask rates
+  (perMinute, perHour, perPair with the sessions you reached) with what you used and when each
+  window resets, maxHops, lineMaxChars, bodyMaxChars, your self-wake count and cap, and when each
+  of your listeners expires (times in ms since the epoch)`,
+  agents: `usage: aio agents [--json]
+  the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
+  tell: `usage: aio tell <target> <line…> [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
+  send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
+  unknown_recipient (exit 65)
+  --body <text>     a longer body after the line (the line and body caps: aio whoami --json)
+  --id <clientId>   the same id again sends once (a safe retry)
+  --hop <n>         how many agents this message already passed through (the loop guard stops it past maxHops)
+  --from <session>  only your own session
+  a refusal by a rate (rate_limited, or loop_guard for the per-pair cap) exits 75 and says when to retry`,
+  ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
+  send a request (expect: reply) to another session; prints its delivery and request id
+  --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
+  --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
+  listen: `usage: aio listen [next] [<target>] [--once] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
+       aio listen wait [<target>] [--timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
+       aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
+       aio listen (status | list) [<target>] [--all] [--json]
+       aio listen stop <listenerId> [--json]
+       aio listen consent (request | status | revoke) <target> | consent verify <target> <code> [--json]
+       aio listen timer …   (as aio timer)
+  receive what is sent to you (tells, asks, answers, child session events, timers); <target> defaults
+  to your session; next claims pending items (--wait or --timeout long-polls, exit 124 when nothing came);
+  --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
+  listener lives (each listener's expiry: aio whoami --json); typing into a pane (line, observed input)
+  needs echo-proved consent from inside that pane`,
+  timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
+       aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
+  a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time);
+  wakes by your own timers and schedules count toward the self-wake cap, reset when a person or an
+  outside event reaches you (count and cap: aio whoami --json)`,
+  wait: `usage: aio wait <child> [--for needs_you,turn,finished] [--until turn|end] [--timeout <dur>] [--detach] [--id <id>] [--json]
+       aio wait list [--child <key>] [--waiter me] [--json] | (stop | remove) <id | session> | resume <id>
+  block until <child>'s turn (or run) ends and print what happened; --detach registers the wait and
+  returns; exit 0 done, 1 failed, 10 needs you, 124 --timeout passed`,
+  schedule: `usage: aio schedule add --id <id> --text <text> (--cron <expr> [--tz <zone>] | --at <iso> | --every <minutes>) [--session <key>] [--missed once|skip]
+       aio schedule list [--session <key>] [--json] | remove <id> [--json]
+  turns of your session on a schedule (prints the schedule as JSON); its wakes count toward the self-wake cap`,
+  answer: `usage: aio answer <sessionKey> <requestId> (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]
+  answer a request a rule routed to you, within its grant; --pass-on hands it back; --note: at most 1000 characters`,
+  request: `usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
+  reply to a delegated review with its single-use token (the review's prompt gives the token and its deadline)`,
+  notify: `usage: aio notify
+  the owner's notices: not available to a session (refused, exit 77)`,
+  requests: `usage: aio requests
+  the owner's list of open requests: not available to a session (refused, exit 77)`,
+};
+
 class ReachCliError extends Error {
   constructor(
     readonly code: string,
@@ -57,6 +134,8 @@ class ReachCliError extends Error {
     readonly exitCode: number,
     readonly retryable = false,
     readonly connectCode?: string,
+    /** The host's `error.detail` (a rate refusal's `retryAt`, `retryAfterMs`). */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'ReachCliError';
@@ -230,7 +309,7 @@ interface ReachResultFrame {
   id: string;
   ok: boolean;
   value?: unknown;
-  error?: { code?: string; message?: string; retryable?: boolean };
+  error?: { code?: string; message?: string; retryable?: boolean; detail?: Record<string, unknown> };
 }
 
 function connectReachSocketOnce(socketPath: string, timeoutMs: number): Promise<Socket> {
@@ -393,7 +472,7 @@ class ReachSocketClient {
       const code = res.error?.code ?? 'error';
       const message = res.error?.message ?? code;
       const retryable = res.error?.retryable ?? false;
-      throw new ReachCliError(code, message, mapCodeToExit(code, retryable), retryable);
+      throw new ReachCliError(code, message, mapCodeToExit(code, retryable), retryable, undefined, res.error?.detail);
     }
     return res.value as T;
   }
@@ -483,53 +562,56 @@ function buildAgentAnswerDecision(a: {
   return { kind: 'answer', answers: { '*': rawText } };
 }
 
+/** Every option the reach commands read (`aio <command> --help` names only these). */
+export const REACH_CLI_OPTIONS = {
+  socket: { type: 'string' },
+  target: { type: 'string' },
+  session: { type: 'string' },
+  from: { type: 'string' },
+  body: { type: 'string' },
+  id: { type: 'string' },
+  hop: { type: 'string' },
+  waiter: { type: 'string' },
+  via: { type: 'string' },
+  for: { type: 'string' },
+  child: { type: 'string' },
+  ttl: { type: 'string' },
+  note: { type: 'string' },
+  timeout: { type: 'string' },
+  max: { type: 'string' },
+  once: { type: 'boolean' },
+  wait: { type: 'boolean' },
+  all: { type: 'boolean' },
+  detach: { type: 'boolean' },
+  until: { type: 'string' },
+  route: { type: 'string' },
+  cron: { type: 'string' },
+  tz: { type: 'string' },
+  at: { type: 'string' },
+  every: { type: 'string' },
+  text: { type: 'string' },
+  missed: { type: 'string' },
+  'to-host': { type: 'boolean' },
+  follow: { type: 'boolean' },
+  'no-ack': { type: 'boolean' },
+  allow: { type: 'boolean' },
+  always: { type: 'boolean' },
+  deny: { type: 'boolean' },
+  choose: { type: 'string' },
+  token: { type: 'string' },
+  'pass-up': { type: 'boolean' },
+  'pass-on': { type: 'boolean' },
+  json: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+} as const;
+
 export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   let parsed;
   try {
     parsed = parseArgs({
       args: [...argv],
       allowPositionals: true,
-      options: {
-        socket: { type: 'string' },
-        target: { type: 'string' },
-        session: { type: 'string' },
-        from: { type: 'string' },
-        body: { type: 'string' },
-        id: { type: 'string' },
-        hop: { type: 'string' },
-        waiter: { type: 'string' },
-        via: { type: 'string' },
-        for: { type: 'string' },
-        child: { type: 'string' },
-        ttl: { type: 'string' },
-        note: { type: 'string' },
-        timeout: { type: 'string' },
-        max: { type: 'string' },
-        once: { type: 'boolean' },
-        wait: { type: 'boolean' },
-        all: { type: 'boolean' },
-        detach: { type: 'boolean' },
-        until: { type: 'string' },
-        route: { type: 'string' },
-        cron: { type: 'string' },
-        tz: { type: 'string' },
-        at: { type: 'string' },
-        every: { type: 'string' },
-        text: { type: 'string' },
-        missed: { type: 'string' },
-        'to-host': { type: 'boolean' },
-        follow: { type: 'boolean' },
-        'no-ack': { type: 'boolean' },
-        allow: { type: 'boolean' },
-        always: { type: 'boolean' },
-        deny: { type: 'boolean' },
-        choose: { type: 'string' },
-        token: { type: 'string' },
-        'pass-up': { type: 'boolean' },
-        'pass-on': { type: 'boolean' },
-        json: { type: 'boolean' },
-        help: { type: 'boolean', short: 'h' },
-      },
+      options: REACH_CLI_OPTIONS,
     });
   } catch (e) {
     process.stderr.write(`aio: ${e instanceof Error ? e.message : String(e)}\n`);
@@ -540,7 +622,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   const [cmd, ...rest] = parsed.positionals;
   const jsonOut = values.json === true;
   if (!cmd || values.help) {
-    process.stdout.write(`usage: aio (whoami | agents | tell | ask | listen | timer | wait | schedule | answer | request) [options]\n`);
+    const help = cmd !== undefined ? REACH_CLI_HELP[cmd] : undefined;
+    process.stdout.write(`${help !== undefined ? `${help}\n${REACH_EXIT_CODES}` : REACH_CLI_USAGE}\n`);
     return cmd ? 0 : 2;
   }
 
@@ -1002,13 +1085,14 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         }
       }
 
+      // The owner's commands: a session is refused by the host (77); whatever the host answers is printed.
       case 'notify': {
-        await client.call('notices.read', { limit: 1 });
+        print(await client.call('notices.read', { limit: 1 }));
         return 0;
       }
 
       case 'requests': {
-        await client.call('requests.list', {});
+        print(await client.call('requests.list', {}));
         return 0;
       }
 
@@ -1103,7 +1187,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
     }
   } catch (e) {
     if (e instanceof ReachCliError) {
-      if (jsonOut) print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable } });
+      if (jsonOut) print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable, ...(e.detail ? { detail: e.detail } : {}) } });
       process.stderr.write(`${e.code}: ${e.message}\n`);
       return e.exitCode;
     }

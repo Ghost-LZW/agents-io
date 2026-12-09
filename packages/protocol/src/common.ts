@@ -22,6 +22,15 @@ export function routeKey(r: ReplyRoute): string {
 }
 
 /**
+ * How a model is told the time it has: `timeout=<s>s, deadline=<ISO>`. The one wording for every
+ * time limit shown to an agent (a delegated review's grant, a task run's `timeoutMs`), so an agent
+ * reads the same form wherever a deadline binds it.
+ */
+export function formatTimeLimit(timeoutMs: number, deadlineAt: number): string {
+  return `timeout=${Math.max(1, Math.round(timeoutMs / 1000))}s, deadline=${new Date(deadlineAt).toISOString()}`;
+}
+
+/**
  * Content of an input. Large payloads are never inlined: `ref` points to a blob the
  * host stores (e.g. `sha256:<hex>`), so envelopes stay small.
  */

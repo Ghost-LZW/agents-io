@@ -342,13 +342,15 @@ export class ReachServer {
           }
           const limit = this.options.challengeLimitPerMin ?? DEFAULT_CHALLENGE_LIMIT_PER_MIN;
           if (this.challengeTimestamps.length >= limit) {
+            const retryAt = this.challengeTimestamps[0]! + CHALLENGE_WINDOW_MS;
             write(
               resultFrame(id, {
                 ok: false,
                 error: {
                   code: 'rate_limited',
-                  message: 'too many process-proof challenges; try again shortly',
+                  message: `too many process-proof challenges (${limit} a minute); retry in ${Math.max(1, Math.ceil((retryAt - now) / 1000))} s`,
                   retryable: true,
+                  detail: { retryAt, retryAfterMs: Math.max(0, retryAt - now) },
                 },
               }),
             );
