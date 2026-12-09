@@ -272,6 +272,8 @@ export class AcpProjection {
       case 'turn.completed': {
         this.turns.delete(b.turnId);
         if (this.current === b.turnId) this.current = undefined;
+        // Never began (`not_started`, IN-10): no prompt ends; its inputs wait for a later turn, whose end answers them.
+        if (b.status === 'not_started') return [];
         return [{ turnEnd: { turnId: b.turnId, ...stopReasonOf(b) } }];
       }
       default:

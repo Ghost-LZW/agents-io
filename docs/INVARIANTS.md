@@ -93,6 +93,8 @@
 >
 > 2026-12-09: Why a turn ended (feature `turn.end`, docs/HOSTS.md §4.49): HC-11 added.
 >
+> 2026-12-10: The lane holds its queue for every turn it did not start, and a refusal before typing is no turn (feature `turn.not_started`, docs/HOSTS.md §4.50): IN-10 added; IN-2 no longer counts such a refusal as an attempt.
+>
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
 
 ## 0. 怎么读
@@ -136,7 +138,7 @@
 
 ### IN-2 未消费的输入重排一次，再拒绝
 
-- **承诺**：harness 没消费的输入在 turn 正常结束或可重试失败后重排一次（`requeueLimit` 默认 1），之后 `input.rejected not_consumed`。
+- **承诺**：harness 没消费的输入在 turn 正常结束或可重试失败后重排一次（`requeueLimit` 默认 1），之后 `input.rejected not_consumed`。A refusal before anything was typed (`not_started`, IN-10) is not an attempt: its inputs are queued again however often it happens.
 - **实现**：`lane.ts:1800-1825`。
 - **测试**：`lane.test.ts` "re-queues admitted-but-unconsumed inputs once, then rejects them #IN-1 #IN-2"。
 - **状态**：有测试。
@@ -205,6 +207,13 @@
 - **状态**：有测试。
 - **按次关掉**（U21，feature `callout.history`，2026-10-24）：路由回调的答复、`inbound.redispatch` 带 `history: false` 时，这一次 dispatch 不取历史（不调用 `ChannelAdapter.history`）；只有宿主的回调答复能写它；同一 session 被几条规则命中、胜出的不是这次回调（例如配置里的规则）时，它和 `launch` 一样随胜出的投递带过去：这次 dispatch 照样不取。不带时照旧。实现：`packages/session/src/router.ts`（`RouteDelivery.noHistory`）、`ingress.ts` `handHistory` / `redispatch`。测试：`packages/daemon/test/u20-exit.test.ts`（`#IN-9`）。
 - **注意**：历史不走路由表、不触发监听、不经宿主回调：它跟着已经 dispatch 的那条消息进同一个 session，所以宿主不会因为历史里的发送者改变参与者记录。去重以 session 为单位：新 session（例如宿主换了会话键）没有旧 session 的记录，同一段话题历史会再交一次。嵌入方自己给 `newId` 时，历史条目与事件的 id 对不上，只在内存窗口内去重。历史条目没有 `ref`（网关没有收到过这条消息，`aio verify` 核不了）。
+
+### IN-10 A turn the lane did not start holds the queue; a refusal before typing is no turn
+
+- **承诺**（2026-12-10，feature `turn.not_started`，docs/HOSTS.md §4.50）：Every turn the session runs that the lane did not start (`turn.started.initiator` `harness`: a delegation or the agent going on by itself; `foreign`: typed in the agent's terminal), arriving while no turn of the lane's runs, holds the input queue through the same path as the lane's own: an input sent meanwhile is admitted `queued` (also when sent as a steer: nobody here owns a turn typed in the terminal) and no turn is started until that turn's `turn.completed`, or, for one without inputs, the session's next `session.state idle`; an observed session's such turn whose end is not seen holds a waiting queue at most `blockedRetryMs` (default 10 min), then the queue tries (the executor types nothing into an agent that is not ready). A turn of the lane's that the harness refused before anything of it reached the agent (`turn.completed` `failed` with `error.code: "agent_blocked"`, `retryable: true`, nothing consumed, not adopted, parked or interrupted) is recorded as `status: "not_started"` (its `error` kept, no `end`), never `failed`; its inputs are re-admitted `queued` (`input.admitted`, one per input: the held marker) with no attempt counted and wait, the queue held, for the session's next idle signal or the start of a turn it runs by itself, else `blockedRetryMs`, after which the queue tries again and holds again if refused again: kept as long as the session lives, whatever the number of refusals or the time, until delivered once or withdrawn (`input.cancelled`, e.g. `withdrawn`). A refusal after our text was pasted (`agent_blocked`, not retryable) stays a `failed` turn and rejects its inputs with the reason on their route. A `not_started` turn is no turn to readers: modules' `onTurnCompleted`, waits, agent events, runs, briefs, `aio input --wait`, the ACP and AG-UI projections and the pane start check skip it; a channel's card of it, if one was sent, ends with the line that the message waits.
+- **实现**：`packages/session/src/lane.ts` `onHarnessEvent` (`turn.started` → `onUnstartedTurn`; `session.state idle` → `letGo`), `onUnstartedTurn`, `letGo`, `probeUnstarted`, `refusedBeforeTyping`, `endTurn`, `holdForIdle`, `blockedRetry`, `enqueue`, `trySteer`; `packages/protocol/src/events.ts` `TurnStatus` (`not_started`), `turn.started.initiator`; `packages/protocol/src/module.ts` `ModuleTurnStatus`; readers: `packages/session/src/wait.ts`, `brief.ts`, `compositor.ts`; `packages/kernel/src/gateway.ts` (agent events, `paneStarted`), `runs.ts`, `io-rules.ts`; `packages/daemon/src/cli.ts` `followTurn`, `acp-projection.ts`, `ag-ui-projection.ts`.
+- **测试**：标签 `#IN-10`；`packages/session/test/held-queue.test.ts` "a turn typed in the terminal holds the queue: an input is admitted queued and starts no turn until that turn ends"、"the agent saying it is idle ends the hold of a turn typed in the terminal whose end was not seen"、"an observed turn whose end is never seen holds the queue at most blockedRetryMs: then the queue tries, and the executor refuses or types"、"after the turn typed in the terminal ends, the held input is delivered exactly once"、"a refusal before typing (observed) is no failed turn: it ends not_started and the input stays queued, past 15 minutes and many refusals"、"a refusal before typing (pane) is no failed turn: it ends not_started and the input stays queued, past 15 minutes and many refusals"、"without an idle signal the held queue tries again after blockedRetryMs, and holds again if refused"、"a held input withdrawn is never delivered"、"a refusal after the paste (not retryable) is a failed turn: the input is rejected with the reason on its route, never typed again"。
+- **状态**：部分覆盖（the readers that skip a `not_started` turn are covered by code reading only; the hold is in memory: after a host restart the restored queue tries once and is refused again while the agent is busy）。
 
 ---
 

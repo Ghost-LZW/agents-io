@@ -427,9 +427,11 @@ export interface LaneOptions {
   /** How many times an admitted-but-unconsumed input is re-queued before it is rejected (default 1). */
   requeueLimit?: number;
   /**
-   * How long a pane-hosted session keeps an input its terminal refused `agent_blocked` (someone
-   * typing there, a dialog), trying again at each idle signal (default 10 min); an observed one tries
-   * once. Also the longest the queue waits for that signal.
+   * After a refusal before typing (`agent_blocked`, retryable: the turn ends `not_started`, IN-10) the
+   * queue waits for the session's next idle signal or the end of a turn the agent runs by itself;
+   * with neither, it tries again after this long (default 10 min), and again after each refusal. The
+   * input is kept as long as the session lives, whatever the number of refusals: only a withdrawal
+   * (`take`) or the lane closing takes it off the queue.
    */
   blockedRetryMs?: number;
   /** Synthetic ephemeral headline right after `turn.started` (default `Thinking…`; null disables). */
@@ -458,7 +460,7 @@ export interface LaneOptions {
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
    */
-  onTurnCompleted?: (turnId: string, status: BodyOf<'turn.completed'>['status'], checked: boolean) => void;
+  onTurnCompleted?: (turnId: string, status: Exclude<BodyOf<'turn.completed'>['status'], 'not_started'>, checked: boolean) => void;
   /** A live (realtime voice) on this session ended, whichever side ended it (decision 11). */
   onLiveEnded?: (liveId: string, reason: string) => void;
   /**
@@ -589,6 +591,12 @@ interface ActiveTurn {
   owner: string | null;
   replyRoute: ReplyRoute | null;
   run: RunSpec | undefined;
+  /**
+   * The session runs this turn without the lane having started it (`turn.started.initiator`: `harness`,
+   * a delegation or the agent going on by itself; `foreign`, typed in its terminal). It holds the
+   * queue all the same (IN-10), until its `turn.completed` or the session's next idle signal.
+   */
+  unstarted?: 'harness' | 'foreign';
   /** Between planning and the harness accepting the turn. */
   starting: boolean;
   /**
@@ -764,6 +772,14 @@ const sameRoute = (a: ReplyRoute | null, b: ReplyRoute | null) =>
 const stopperOf = (o: Origin): TurnEnd['by'] | null => (o.kind === 'human' ? 'person' : o.kind === 'agent' ? 'agent' : null);
 
 /**
+ * The harness refused the lane's turn before anything of it reached the agent (observe-only §5.3:
+ * `agent_blocked`, retryable; nothing consumed): the turn never began and ends `not_started` (IN-10).
+ */
+function refusedBeforeTyping(t: ActiveTurn, b: BodyOf<'turn.completed'>): boolean {
+  return b.status === 'failed' && b.error?.code === AGENT_BLOCKED && b.error.retryable === true && t.consumed.size === 0 && !t.unstarted && !t.adopted?.size && !t.parkReason && !t.interruptRequested;
+}
+
+/**
  * A turn's `end` once the lane asked to stop it (`by`; null: on behalf of someone not known; undefined:
  * not asked), HC-11: a turn that did not complete reads `interrupted` by them, whatever the harness
  * said beyond that (it does not know who asked), unless it gave its own reason (a limit, a refusal) or
@@ -883,12 +899,13 @@ export class Lane {
   /** The away period (`HarnessAvailability.since`) the `executor_away` notice was recorded for. */
   private awayNoticed: number | undefined;
   /**
-   * The terminal refused the last turn `agent_blocked` (observe-only §5.3): the queue waits for the
-   * session's next idle signal (the harness's `session.state idle`), at most `blockedRetryMs`.
+   * The terminal refused the last turn before typing (`agent_blocked`, observe-only §5.3; the turn
+   * ended `not_started`, IN-10): the queue waits for the session's next idle signal (the harness's
+   * `session.state idle`) or a turn the agent runs by itself; with neither, `blockedRetryMs`.
    */
   private blockedHold: { timer: ReturnType<typeof setTimeout>; reason: string } | undefined;
-  /** When each input was first refused `agent_blocked`. */
-  private readonly blockedSince = new Map<string, number>();
+  /** An observed session's turn the agent runs by itself: when the queue tries again without its end (`probeUnstarted`). */
+  private unstartedProbe: ReturnType<typeof setTimeout> | undefined;
   /** Wakes the pump when the oldest input queued while away expires. */
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** `restoreQueued` ran (once per lane). */
@@ -1881,6 +1898,7 @@ export class Lane {
     }
     this.stopWaitingAway();
     this.releaseHold();
+    this.stopProbe();
     this.rejectQueue();
     this.rejectHandoffs([...this.handoffs.keys()], `${LANE_CLOSED}: ${reason}`);
     this.endLive(reason);
@@ -2206,7 +2224,8 @@ export class Lane {
   }
 
   private async enqueue(input: InputRecord, decided?: CommandHooks['decided']): Promise<CommandResult> {
-    const idle = !this.turn && this.queue.length === 0;
+    // Held for a busy agent (IN-10): it waits like behind a turn.
+    const idle = !this.turn && this.queue.length === 0 && !this.blockedHold;
     const disposition = idle ? 'new_turn' : 'queued';
     // Queued once its admission is written (with `decided`, it may roll back).
     this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input } }, { ok: true, disposition }, decided));
@@ -2232,6 +2251,8 @@ export class Lane {
       return undefined;
     };
     if (!t) return undefined;
+    // Typed in the agent's terminal (IN-10): nobody here owns it.
+    if (t.unstarted === 'foreign') return degrade('not_turn_owner');
     if (t.starting || !this.session || !t.run) return degrade('turn_starting');
     if (!this.caps || this.caps.steer === 'none') return degrade('unsupported');
     const p = principalId(input);
@@ -3330,7 +3351,12 @@ export class Lane {
         return;
       case 'turn.started': {
         this.clearReplayableForTurn(undefined);
-        if (!t && b.initiator === 'harness') return this.onDelegatedStart(e, b, gen);
+        // A turn the lane did not start (a delegation, the agent going on by itself, one typed in its terminal) holds the queue (IN-10).
+        if (b.initiator === 'harness' || b.initiator === 'foreign') {
+          // Another turn the agent runs by itself: an earlier one whose end was not seen is over.
+          if (t?.unstarted && t.turnId !== b.turnId && !t.inputs.length) this.letGo(t);
+          if (!this.turn) return this.onUnstartedTurn(e, b, b.initiator, gen);
+        }
         const ours = t && t.turnId === b.turnId;
         if (ours && t.logged) return;
         const owned = ours && b.owner === undefined && t.owner !== null ? { ...b, owner: t.owner } : b;
@@ -3451,7 +3477,7 @@ export class Lane {
         this.clearReplayableForTurn(b.turnId);
         const danglingPark = this.dangling?.turnId === b.turnId ? this.dangling.parkReason : undefined;
         if (this.dangling?.turnId === b.turnId) this.dangling = undefined;
-        if (t && t.turnId === b.turnId && t.checked) this.checkedPending = t.turnId;
+        if (t && t.turnId === b.turnId && t.checked && !refusedBeforeTyping(t, b)) this.checkedPending = t.turnId;
         if (t && t.turnId === b.turnId) {
           this.endTurn(t, b, e, gen);
           return this.pump();
@@ -3475,6 +3501,12 @@ export class Lane {
         // The terminal that refused an input is ready again: the held queue moves (not written: the lane's state says idle).
         if (b.state === 'idle' && this.blockedHold && !this.turn) {
           this.releaseHold();
+          return this.pump();
+        }
+        // The agent is idle while a turn it ran by itself looks open (its end not seen yet, IN-10): that
+        // turn holds the queue no longer. Its `turn.completed`, if it comes, is recorded as any turn's not ours.
+        if (b.state === 'idle' && t?.unstarted && !t.inputs.length) {
+          this.letGo(t);
           return this.pump();
         }
         return;
@@ -3566,17 +3598,24 @@ export class Lane {
     return;
   }
 
-  /** A `turn.started` the harness began itself for a delegation, with no turn of the lane's running. */
-  private async onDelegatedStart(e: HarnessEvent, b: BodyOf<'turn.started'>, gen: number): Promise<void> {
-    // A turn the harness started for a delegation: the lane runs it like its own (queue
-    // waits, tools and provenance see it). No reply route: the voice speaks the answer.
+  /**
+   * A `turn.started` the lane did not start, with no turn of the lane's running (IN-10): the harness
+   * began it itself (`harness`: for a delegation, or the agent going on by itself) or a person typed it
+   * in the agent's terminal (`foreign`). The lane runs it like its own: the queue waits for it (inputs
+   * sent meanwhile are `queued`), tools and provenance see it, its requests end with it. No reply
+   * route: the voice speaks a delegation's answer, the terminal shows the rest.
+   */
+  private async onUnstartedTurn(e: HarnessEvent, b: BodyOf<'turn.started'>, initiator: 'harness' | 'foreign', gen: number): Promise<void> {
     const inputs = b.inputIds.map((id) => this.handoffs.get(id)).filter((r): r is InputRecord => !!r);
     for (const id of b.inputIds) this.handoffs.delete(id);
     const liveId = inputs.find((i) => i.channelContext.live === true)?.channelContext.liveId;
     const live = typeof liveId === 'string' ? this.liveTurn(liveId) : undefined;
-    // Decision 11 amendment: planned from its own inputs like a text turn (the speaker's
-    // identity), not inherited from the thread's last turn.
-    const run = await this.planDelegated(inputs);
+    // Decision 11 amendment: planned from its own inputs like a text turn (the speaker's identity), not
+    // inherited from the thread's last turn. A turn typed in the terminal is not the lane's to plan: it
+    // runs as its terminal says, and the log records no run for it.
+    const run = initiator === 'harness' ? await this.planDelegated(inputs) : undefined;
+    // The turn holds the queue from here: a hold for the agent's idle signal gives way to it (its end moves the queue).
+    this.releaseHold();
     this.turn = {
       turnId: b.turnId,
       inputs,
@@ -3584,6 +3623,7 @@ export class Lane {
       owner: null,
       replyRoute: null,
       run,
+      unstarted: initiator,
       ...(b.run ? { harnessProfile: b.run.profile } : {}),
       ...(live ? { live } : {}),
       starting: false,
@@ -3595,11 +3635,57 @@ export class Lane {
     };
     this.track(b.turnId, inputs);
     // The log records the run the lane planned; the harness's own (what it began under) is in the notice below when it differs.
-    this.emitHarness(e, gen, { body: { ...b, run, ...this.checkedField(this.turn, null) } });
+    this.emitHarness(e, gen, { body: { ...b, ...(run ? { run } : {}), ...this.checkedField(this.turn, null) } });
     this.refreshState();
+    this.probeUnstarted(this.turn);
+    if (initiator === 'foreign') return;
     const stopped = b.inputIds.filter((id) => this.stoppedHandoffs.has(id));
     if (stopped.length) await this.interruptStopped(b.turnId, stopped);
     else await this.checkDelegatedProfile(this.turn, b.run?.profile);
+  }
+
+  /**
+   * A turn the agent runs by itself stops holding the queue (IN-10): the session said it is idle, or
+   * (an observed session) its end was not seen for `blockedRetryMs`. The lane no longer counts it as
+   * running; its `turn.completed`, if it comes, is recorded as a turn not the lane's.
+   */
+  private letGo(t: ActiveTurn): void {
+    if (this.turn !== t) return;
+    this.stopProbe();
+    if (t.parkTimer) {
+      clearTimeout(t.parkTimer);
+      t.parkTimer = undefined;
+    }
+    this.turn = undefined;
+    this.refreshState();
+  }
+
+  /**
+   * An observed session's turn the agent runs by itself (IN-10): if its end is not seen within
+   * `blockedRetryMs` while inputs wait, the queue tries again: the executor types nothing into an
+   * agent that is not ready (`agent_blocked`, the turn `not_started`), so a lost end never holds the
+   * queue for good. A headless harness's own turn has its end reported by the harness: no probe.
+   */
+  private probeUnstarted(t: ActiveTurn): void {
+    this.stopProbe();
+    if (!this.observeDeclaration() || t.inputs.length) return;
+    const timer = setTimeout(
+      () =>
+        void this.serial(async () => {
+          if (this.closed || this.turn !== t) return;
+          if (!this.queue.length) return this.probeUnstarted(t);
+          this.letGo(t);
+          await this.pump();
+        }).catch(() => undefined),
+      this.o.blockedRetryMs ?? BLOCKED_RETRY_MS,
+    );
+    timer.unref?.();
+    this.unstartedProbe = timer;
+  }
+
+  private stopProbe(): void {
+    clearTimeout(this.unstartedProbe);
+    this.unstartedProbe = undefined;
   }
 
   private async finishTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): Promise<void> {
@@ -3613,10 +3699,13 @@ export class Lane {
     await this.pump();
   }
 
-  /** Hold the queue for the terminal's next idle signal; past `blockedRetryMs` the inputs it refused are rejected. */
+  /**
+   * Hold the queue for the terminal's next idle signal, or a turn the agent runs by itself (IN-10);
+   * with neither, the queue tries again after `blockedRetryMs`, and holds again if refused again.
+   */
   private holdForIdle(reason: string): void {
     this.releaseHold();
-    const timer = setTimeout(() => void this.serial(() => this.blockedTimeout()).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
+    const timer = setTimeout(() => void this.serial(() => this.blockedRetry()).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
     timer.unref?.();
     this.blockedHold = { timer, reason };
   }
@@ -3627,15 +3716,10 @@ export class Lane {
     this.blockedHold = undefined;
   }
 
-  /** No idle signal came in time: the inputs the terminal refused are rejected with its reason; the rest of the queue moves. */
-  private async blockedTimeout(): Promise<void> {
-    const hold = this.blockedHold;
-    if (!hold || this.closed) return;
+  /** No idle signal came: the queue tries again (nothing is typed into an agent that is not ready). */
+  private async blockedRetry(): Promise<void> {
+    if (!this.blockedHold || this.closed) return;
     this.releaseHold();
-    const out = this.queue.filter((q) => this.blockedSince.has(q.input.inputId));
-    this.queue = this.queue.filter((q) => !out.includes(q));
-    for (const q of out) this.blockedSince.delete(q.input.inputId);
-    for (const g of byRoute(out.map((q) => q.input))) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AGENT_BLOCKED}: ${hold.reason}`, ...(g.route ? { replyRoute: g.route } : {}) } });
     if (!this.turn) await this.pump();
   }
 
@@ -3662,16 +3746,24 @@ export class Lane {
       });
       this.notifySettledWaitState(p, 'withdrawn', settledNow, cancelReason ?? 'turn_completed');
     }
+    if (this.turn === t) this.stopProbe();
+    // Refused before anything was typed (observe-only §5.3; `agent_blocked`, retryable): the turn never
+    // began, so it is not a failed reply (IN-10). It ends `not_started`; its inputs are queued again,
+    // with no attempt counted, and wait for the agent to be free, for as long as the session lives.
+    const notStarted = refusedBeforeTyping(t, b);
     // admitted ≠ consumed: consuming inputs we never gave this turn means the harness merged on its own.
-    const status = b.status === 'completed' && t.foreignConsumed ? 'ambiguous' : b.status;
+    const status = notStarted ? 'not_started' : b.status === 'completed' && t.foreignConsumed ? 'ambiguous' : b.status;
     const error = t.parkReason
       ? { code: t.parkReason.code, retryable: false, message: t.parkReason.message }
       : b.error;
-    const end = stoppedEnd(b, t.parkReason ? 'host' : t.stopBy);
-    const body = { ...b, status, ...(error !== undefined ? { error } : {}), ...(end ? { end } : {}) };
+    const end = notStarted ? undefined : stoppedEnd(b, t.parkReason ? 'host' : t.stopBy);
+    const body: BodyOf<'turn.completed'> = { ...b, status, ...(error !== undefined ? { error } : {}) };
+    if (end) body.end = end;
+    else delete body.end;
     if (e) this.emitHarness(e, gen, { body });
     else this.emit({ turnId: t.turnId, body });
-    this.o.onTurnCompleted?.(t.turnId, status, t.checked === true);
+    // A turn that never began is no turn of the session's to report (its inputs run in a later one).
+    if (status !== 'not_started') this.o.onTurnCompleted?.(t.turnId, status, t.checked === true);
 
     const unconsumed = t.inputs.filter((i) => !t.consumed.has(i.inputId));
     // A turn the idle deadline ended (HC-8) ran its own inputs; follow-ups it never started go on
@@ -3681,31 +3773,19 @@ export class Lane {
     const limit = this.o.requeueLimit ?? 1;
     const requeue: Queued[] = [];
     const rejected: string[] = [];
-    // The terminal refused it (observe-only §5.3): kept for its next idle signal; an observed session
-    // tries once more, a pane-hosted one for `blockedRetryMs`; then rejected with the terminal's reason.
-    const blocked = status === 'failed' && b.error?.code === AGENT_BLOCKED;
+    // Refused after our text was pasted (`agent_blocked`, not retryable: it may be in the agent's input
+    // box): never typed again; the sender hears why, on its route.
     const blockedOut: InputRecord[] = [];
     const now = Date.now();
-    const pane = blocked && this.observeDeclaration()?.origin === 'pane';
-    for (const id of t.consumed) this.blockedSince.delete(id);
     for (const i of unconsumed) {
       const attempts = t.attempts.get(i.inputId) ?? 0;
-      if (blocked) {
-        const first = this.blockedSince.get(i.inputId) ?? now;
-        const again = b.error?.retryable === true && (pane ? now - first < (this.o.blockedRetryMs ?? BLOCKED_RETRY_MS) : attempts < limit);
-        if (again) {
-          this.blockedSince.set(i.inputId, first);
-          requeue.push({ input: i, attempts: attempts + 1, at: now });
-        } else {
-          this.blockedSince.delete(i.inputId);
-          blockedOut.push(i);
-        }
-      } else if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: Date.now() });
+      if (notStarted) requeue.push({ input: i, attempts, at: now });
+      else if (status === 'failed' && b.error?.code === AGENT_BLOCKED) blockedOut.push(i);
+      else if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: now });
       else rejected.push(i.inputId);
     }
-    // The sender hears why, on its route.
     for (const g of byRoute(blockedOut)) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AGENT_BLOCKED}: ${b.error?.message ?? 'the terminal was not ready'}`, ...(g.route ? { replyRoute: g.route } : {}) } });
-    if (blocked && requeue.length && !this.closed) this.holdForIdle(b.error?.message ?? 'the terminal was not ready');
+    if (notStarted && requeue.length && !this.closed) this.holdForIdle(b.error?.message ?? 'the terminal was not ready');
     // Adopted from an earlier host: no records to requeue, and an earlier process may already have
     // recorded some consumed, so the log (not this process's `consumed`) says which are still open.
     if (t.adopted?.size) {

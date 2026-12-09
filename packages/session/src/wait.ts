@@ -1021,6 +1021,12 @@ export class WaitDispatcher {
           break;
         case 'turn.completed': {
           if (run) break; // a run's one turn is its end: `finished`
+          if (b.status === 'not_started') {
+            // Never began (IN-10): nothing to tell; the input waits for a later turn.
+            if (inputTurn === b.turnId) inputTurn = undefined;
+            safe = e.seq;
+            break;
+          }
           if (covers(b.turnId)) {
             const text = texts.get(b.turnId);
             const block: WaitNoticeBlock = {

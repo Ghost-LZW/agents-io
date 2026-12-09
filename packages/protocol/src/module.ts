@@ -372,8 +372,8 @@ export type KernelScheduleResult = { ok: true; schedule: ScheduleView } | { ok: 
 /** How a schedule the kernel was asked to remove ended (`KernelContext.schedules.remove` / `removeAs`). */
 export type KernelUnscheduleResult = { ok: true; removed: boolean } | { ok: false; code: string; message: string };
 
-/** How a turn ended (`turn.completed.status`). */
-export type ModuleTurnStatus = Extract<SessionEvent['body'], { t: 'turn.completed' }>['status'];
+/** How a turn ended (`turn.completed.status`; never `not_started`: a turn that never began is not reported, IN-10). */
+export type ModuleTurnStatus = Exclude<Extract<SessionEvent['body'], { t: 'turn.completed' }>['status'], 'not_started'>;
 
 /**
  * What a module hooks into. The daemon serves `onTurnCompleted`, `inputHint`, `onUndispatched`,
@@ -404,7 +404,8 @@ export interface ModuleHooks {
    */
   onAction?: { prefix: string; handle(a: { actionId: string; env: InboundEnvelope; origin: Origin }): ModuleActionResult | undefined | Promise<ModuleActionResult | undefined> };
   /**
-   * A turn of a session ended, whatever its status (not a task run's turn): called right after its
+   * A turn of a session ended, whatever its status (not a task run's turn, nor one that never began:
+   * `not_started`, IN-10): called right after its
    * `turn.completed` is in the session's log, from when the daemon runs until it stops its modules,
    * for every module in registration order; a turn an `outbound.scoped` host checks (U20, its
    * `turn.started.checked`) once its checked answers settled (past the host's exit check, or held),

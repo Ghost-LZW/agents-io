@@ -3287,6 +3287,9 @@ export class IoRuleEngine implements RequestScheduleDriver {
             grant.capturedText += b.delta;
           }
         }
+      } else if (b.t === 'turn.completed' && b.status === 'not_started') {
+        // A turn that never began (IN-10) settles nothing: its input runs in a later turn.
+        this.activeGrantsByTurnKey.delete(tKey);
       } else if (b.t === 'turn.completed') {
         for (const grant of [...set]) {
           if (grant.settled) continue;

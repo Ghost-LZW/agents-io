@@ -766,8 +766,12 @@ turn's end (the text can start a turn of its own); it comes later, once receipts
    `turn.completed{status:"ambiguous", error:{code:"delivery_unconfirmed", retryable:false}}` with a
    one-line reason ("pasted into tmux %3; the transcript never showed it").
 
-`agent_blocked` is retryable: the lane keeps the input and retries it once on the session's next
-`session.state idle` (an event, not a timer), then rejects it with the reason, which the sender sees.
+`agent_blocked` is retryable: nothing was typed, so the turn never began. The lane ends it
+`not_started` (not `failed`), keeps the input queued and tries it again on the session's next
+`session.state idle` (an event, not a timer) or after the end of a turn the agent runs by itself, as
+often as it is refused, for as long as the session lives, until it is delivered or withdrawn
+(HOSTS §4.50, INVARIANTS IN-10). A refusal after the paste (`retryable: false`) still rejects the
+input with the reason, which the sender sees.
 
 Edge, stated not hidden: if a background task starts a turn between steps 2 and 5, Claude queues the
 pasted text into that turn (`queued_command`). The receipt matches it there: the host turn ends
@@ -1266,11 +1270,12 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
      detected no agent in is judged by its screen alone.
    - The retry on idle: after a refusal the session reads the screen every second (at most 10
      minutes) and says `session.state idle` once a paste would be taken, at most three times 3 s
-     apart until the next input (so an idle that crosses the refusal on the link is not lost). The lane holds the queue
-     after an `agent_blocked` failure until a harness `session.state idle` (not written), tries
-     once more on an observed session (`requeueLimit`), for `blockedRetryMs` (10 min) on a pane-hosted
-     one, then `input.rejected{reason: "agent_blocked: <message>"}` on the input's route; the hold
-     also ends at that deadline.
+     apart until the next input (so an idle that crosses the refusal on the link is not lost). The lane ends a turn refused
+     `agent_blocked` (retryable) `not_started` and holds the queue until a harness `session.state
+     idle` (not written) or a turn the agent runs by itself ends; with neither it tries again after
+     `blockedRetryMs` (10 min). The input stays queued however often it is refused, until delivered
+     or withdrawn (HOSTS §4.50, INVARIANTS IN-10); only a refusal after the paste (not retryable)
+     ends in `input.rejected{reason: "agent_blocked: <message>"}` on the input's route.
    - Receipts: a typed prompt maps its native turn (`turn.started` gets the host id, `initiator:
      "host"`, `nativeTurnId`), followed by `input.consumed`; a slash command's `<command-name>` line
      is consumed at once, and the turn it opens is the host's, or its `<local-command-stdout>` (as the

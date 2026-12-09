@@ -1919,9 +1919,10 @@ that input as the prompt, in a **new** tab (steps 1-7).
 
 - typing a message: a `foreign` `o:` turn of the same session, shown in every client like any turn;
 - typing while a host input waits (step 2): the exact-box rule refuses the paste (`agent_blocked`,
-  "someone is typing in the terminal"); for a pane-hosted session the lane keeps the input queued and
-  retries it at each `session.state idle` for up to 10 minutes (an observed session retries once,
-  observe-only §5.3), then rejects it with that reason;
+  "someone is typing in the terminal"); the lane ends that turn `not_started` and keeps the input
+  queued, held until the agent is free (its next `session.state idle`, or the end of the turn the
+  person typed), however long that takes, until it is delivered or withdrawn (HOSTS §4.50,
+  INVARIANTS IN-10);
 - answering a menu in the pane: its card resolves `by: harness`, and every client's card closes;
 - `esc`: the running turn ends `interrupted` from the transcript, whoever started it;
 - `/model`: Claude records the command in the transcript (a `<command-name>/model</command-name>`
@@ -2112,7 +2113,7 @@ With a fake `herdr` binary (as observe-only §12's herdr row) and a fake termina
   by hand (or restored by herdr) is bound instead of a new tab, with `hosting: "terminal"` and its
   notice, and no second process on that id.
 - Steps 2-3: observe-only §12's input, screen and card tests against a pane binding; a person typing
-  keeps a host input queued and retried for 10 minutes, then rejected with the reason.
+  keeps a host input queued and held until the agent is free, or until it is withdrawn (IN-10).
 
 ### 5.6 Increments
 
@@ -2369,7 +2370,8 @@ PL-9; observe-only §11 "As built (4)", the same code (`observe/input.ts`). Diff
   Its caps follow (`input: "limited"`, `readOnly: false`).
 - The queued retry: the lane keeps an input the pane refused (`agent_blocked`) for the session's next
   `session.state idle` and tries it at each one for 10 minutes (`LaneOptions.blockedRetryMs`), then
-  rejects it with the reason; an observed session tries once.
+  rejects it with the reason; an observed session tries once. (Superseded 2026-12-10, IN-10: the turn
+  ends `not_started` and the input is held, with no attempt or time cap, until delivered or withdrawn.)
 - The first message's turn now carries `input.consumed` (before, the host requeued the first message
   once after its turn, which typed input would have pasted a second time).
 - Not in this step: the default (`pane.default` stays `headless`: the owner decides that separately),

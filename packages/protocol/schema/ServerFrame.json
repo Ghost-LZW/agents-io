@@ -1234,6 +1234,10 @@
                         {
                           "const": "ambiguous",
                           "type": "string"
+                        },
+                        {
+                          "const": "not_started",
+                          "type": "string"
                         }
                       ]
                     },
