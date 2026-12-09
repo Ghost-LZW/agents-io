@@ -211,6 +211,9 @@ stdout (command) or a `.json` file's bytes (§3.4), at most **64 KiB**, parsed a
 - `rev`: 1 to 128 characters of `[A-Za-z0-9._:@/+=-]`; a rev that looks like a credential (the
   free-text forms below) is `forbidden`. A long hex
   run is fine: a git commit hash is the most natural rev. It goes on the wire and into the record.
+  When a command has nothing to deliver for this launch, it may answer `{ "v": 1, "rev": "",
+  "instructions": "" }`: the launch proceeds as without material (no event, no skip notice, not
+  refused under `onFail: "refuse"`). Non-empty `instructions` still require a non-empty `rev`.
 - `instructions`: a string of at most **32 KiB** (UTF-8). Over the cap: **the whole answer is
   dropped**, never cut (`reason: "too_large"`). Text that holds a credential in one of the forms
   below is `forbidden` (it would go to the model provider and into the harness's own transcript).

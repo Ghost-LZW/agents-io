@@ -179,10 +179,15 @@ export function checkLaunchAnswer(raw: unknown, source: 'command' | 'file'): Lau
   if (!isRecord(raw)) return failed('invalid', `${what} gave no JSON object`);
   for (const k of Object.keys(raw)) if (FORBIDDEN_KEY.test(k)) return failed('forbidden', `${what} names ${nameOf(k)}, which launch material may never set (no environment, config directory, sign-in or credential helper); nothing of it was used`);
   if (raw.v !== 1) return typeof raw.v === 'number' ? failed('version', `${what} answered version ${raw.v}; this agents-io takes version 1`) : failed('invalid', `${what} gave no v: 1`);
-  const rev = raw.rev;
-  if (typeof rev !== 'string' || !rev.length || rev.length > LAUNCH_MATERIAL_LIMITS.revChars || !REV.test(rev)) return failed('invalid', `${what} gave no rev of 1 to ${LAUNCH_MATERIAL_LIMITS.revChars} characters of [A-Za-z0-9._:@/+=-]`);
-  if (secretValueLooking(rev)) return failed('forbidden', `${what}'s rev looks like a credential`);
   if (typeof raw.instructions !== 'string') return failed('invalid', `${what} gave no instructions string`);
+  const rev = raw.rev;
+  if (typeof rev !== 'string') return failed('invalid', `${what} gave no rev of 1 to ${LAUNCH_MATERIAL_LIMITS.revChars} characters of [A-Za-z0-9._:@/+=-]`);
+  if (rev.length === 0) {
+    if (raw.instructions.length > 0) return failed('invalid', `${what} gave no rev of 1 to ${LAUNCH_MATERIAL_LIMITS.revChars} characters of [A-Za-z0-9._:@/+=-]`);
+  } else {
+    if (rev.length > LAUNCH_MATERIAL_LIMITS.revChars || !REV.test(rev)) return failed('invalid', `${what} gave no rev of 1 to ${LAUNCH_MATERIAL_LIMITS.revChars} characters of [A-Za-z0-9._:@/+=-]`);
+    if (secretValueLooking(rev)) return failed('forbidden', `${what}'s rev looks like a credential`);
+  }
   const ignored = Object.keys(raw)
     .filter((k) => !TAKEN.has(k))
     .slice(0, LAUNCH_MATERIAL_LIMITS.ignoredNames)
@@ -402,13 +407,13 @@ type WithMaterial<A> = A & { instructions?: string; env?: Record<string, string>
  * `env` is never touched (Codex: its shared app-server refuses one).
  */
 export function applyLaunchMaterial<A extends LaunchArgs>(args: A, m: LaunchMaterial, o: { support: LaunchMaterialSupport; hosting: 'headless' | 'pane' }): { ok: true; args: WithMaterial<A> } | { ok: false; reason: LaunchMaterialReason; message: string } {
+  if (!m.instructions && (!o.support.revEnv || !m.rev)) return { ok: true, args };
   let base = args.instructions;
   if (base === undefined && o.hosting === 'headless' && o.support.native) {
     const n = o.support.native((args.options ?? {}) as Record<string, unknown>);
     if (n === 'replaced') return { ok: false, reason: 'prompt_replaced', message: "this instance's options replace the harness's own prompt, so nothing is added to it" };
     base = n.text;
   }
-  if (!m.instructions && !o.support.revEnv) return { ok: true, args };
   const instructions = !m.instructions ? base : base ? `${base}\n\n${m.instructions}` : m.instructions;
   if (o.hosting === 'pane' && instructions !== undefined && Buffer.byteLength(instructions, 'utf8') > LAUNCH_MATERIAL_LIMITS.paneTextBytes)
     return { ok: false, reason: 'too_large', message: `the session's instructions and the launch material together are over ${LAUNCH_MATERIAL_LIMITS.paneTextBytes} bytes, more than one command-line argument of the terminal UI takes` };
@@ -417,7 +422,7 @@ export function applyLaunchMaterial<A extends LaunchArgs>(args: A, m: LaunchMate
     args: {
       ...args,
       ...(instructions !== undefined ? { instructions } : {}),
-      ...(o.support.revEnv ? { env: { ...args.env, [LAUNCH_MATERIAL_REV_ENV]: m.rev } } : {}),
+      ...(o.support.revEnv && m.rev ? { env: { ...args.env, [LAUNCH_MATERIAL_REV_ENV]: m.rev } } : {}),
     },
   };
 }
@@ -455,6 +460,8 @@ export async function prepareLaunch<A extends LaunchArgs>(
   const got: LaunchMaterialResult = req.ok ? await source.fetch(req.value) : failed('invalid_request', req.message);
   let why: { reason: LaunchMaterialReason; message: string; stderr?: string };
   if (got.ok) {
+    // Explicit empty answer (`{ v: 1, rev: "", instructions: "" }`): nothing to deliver for this launch.
+    if (!got.value.rev && !got.value.instructions) return { ok: true, args };
     const a = applyLaunchMaterial(args, got.value, { support, hosting: o.hosting });
     if (a.ok) {
       const m = got.value;
