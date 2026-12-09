@@ -1,5 +1,5 @@
 import { isAbsolute, relative } from 'node:path';
-import { contentToCreateHunks, diffLinesToHunks, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
+import { contentToCreateHunks, diffLinesToHunks, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo, type TurnEnd } from '@agents-io/protocol';
 import type { ContentBlock, PermissionOption, StopReason, ToolCallContent } from '@agentclientprotocol/sdk';
 import type { AcpToolCallView } from './flavors.js';
 
@@ -270,20 +270,23 @@ export function elicitationContent(properties: Record<string, Record<string, unk
 
 // ---- turns --------------------------------------------------------------------
 
-/** How a prompt turn ended (`stopReason`) as a turn's status; an unknown or missing reason is `ambiguous`. */
-export function turnOutcome(stop: StopReason | string | null | undefined): { status: BodyOf<'turn.completed'>['status']; error?: BodyOf<'turn.completed'>['error'] } {
+/**
+ * How a prompt turn ended (`stopReason`) as a turn's status, and why (`end`, INVARIANTS HC-11); an unknown
+ * or missing reason is `ambiguous`, with no `end`. ACP does not say who cancelled a turn: the lane names who asked.
+ */
+export function turnOutcome(stop: StopReason | string | null | undefined): { status: BodyOf<'turn.completed'>['status']; error?: BodyOf<'turn.completed'>['error']; end?: TurnEnd } {
   if (typeof stop !== 'string') return { status: 'ambiguous', error: { code: 'unknown_stop_reason', retryable: false, message: 'the agent answered the prompt with no stop reason' } };
   switch (stop) {
     case 'end_turn':
-      return { status: 'completed' };
+      return { status: 'completed', end: { reason: 'finished' } };
     case 'cancelled':
-      return { status: 'interrupted' };
+      return { status: 'interrupted', end: { reason: 'interrupted' } };
     case 'refusal':
-      return { status: 'failed', error: { code: 'refusal', retryable: false, message: 'the agent refused to continue' } };
+      return { status: 'failed', error: { code: 'refusal', retryable: false, message: 'the agent refused to continue' }, end: { reason: 'declined' } };
     case 'max_tokens':
-      return { status: 'failed', error: { code: 'max_tokens', retryable: false, message: 'the agent reached its token limit' } };
+      return { status: 'failed', error: { code: 'max_tokens', retryable: false, message: 'the agent reached its token limit' }, end: { reason: 'limit', limit: 'output' } };
     case 'max_turn_requests':
-      return { status: 'failed', error: { code: 'max_turn_requests', retryable: false, message: 'the agent reached its limit of model requests for one turn' } };
+      return { status: 'failed', error: { code: 'max_turn_requests', retryable: false, message: 'the agent reached its limit of model requests for one turn' }, end: { reason: 'limit', limit: 'turns' } };
     default:
       return { status: 'ambiguous', error: { code: 'unknown_stop_reason', retryable: false, message: `the agent stopped for a reason this adapter does not know: ${stop}` } };
   }

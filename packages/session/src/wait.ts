@@ -1024,6 +1024,7 @@ export class WaitDispatcher {
               turnId: b.turnId,
               status: b.status,
               ...(b.error ? { error: { code: b.error.code, ...(b.error.message !== undefined ? { message: b.error.message } : {}) } } : {}),
+              ...(b.end ? { end: b.end } : {}),
               ...(text !== undefined ? { lastText: this.cut(text) } : {}),
             };
             if (tell({ eventId: `turn:${child}:${b.turnId}`, event: 'turn', block, final: w.until !== 'end' }, e.seq)) return;

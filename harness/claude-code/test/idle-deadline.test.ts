@@ -68,7 +68,7 @@ describe('idle deadline', () => {
     conform(evs);
   });
 
-  it('after a tool that may have changed something, the turn ends failed (idle_timeout), says so, and nothing runs again #HC-8', async () => {
+  it('after a tool that may have changed something, the turn ends failed (idle_timeout), says so, and nothing runs again; its end says the host interrupted it #HC-8 #HC-11', async () => {
     const { s, q, it, give, conform } = await open();
     give('t1', 'a');
     await s.startTurn('t1', [input('a', 'restart the service')]);
@@ -80,7 +80,7 @@ describe('idle deadline', () => {
     const evs = await collectUntil(it, isTurnCompleted);
     expect(finals(evs)).toEqual(['restarting\n\nstopped after 0 s; ran: Bash']);
     expect(bodies(evs, 'turn.completed')).toEqual([
-      expect.objectContaining({ turnId: 't1', status: 'failed', error: expect.objectContaining({ code: 'idle_timeout', retryable: false }) }),
+      expect.objectContaining({ turnId: 't1', status: 'failed', error: expect.objectContaining({ code: 'idle_timeout', retryable: false }), end: { reason: 'interrupted', by: 'host' } }),
     ]);
     expect(evs.filter(isFallback)).toEqual([]);
     conform(evs);

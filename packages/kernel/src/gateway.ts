@@ -226,6 +226,7 @@ import {
   type Tier,
   type TopicSwitchFrame,
   type TurnContext,
+  type TurnEnd,
   type TurnProvenance,
   type WakeStanding,
   type WakeStandingKind,
@@ -9980,6 +9981,8 @@ ${a.summary}` }],
     durationMs?: number;
     critical?: boolean;
     upstream?: IoNoticeUpstream;
+    /** A turn's notice: why it ended (`turn.completed.end`, feature `turn.end`), carried on the feed row's block. */
+    end?: TurnEnd;
   }): void {
     if (this.stopped) return;
     const planned = this.ioRuleEngine.planNotice({
@@ -10012,6 +10015,7 @@ ${a.summary}` }],
             code: args.code,
             text: args.text,
             target,
+            ...(args.end ? { end: args.end } : {}),
           },
           args.sessionKey,
         );
@@ -10249,6 +10253,7 @@ ${a.summary}` }],
       ts: e.ts || Date.now(),
       ...(finishedElapsed !== undefined ? { durationMs: finishedElapsed } : {}),
       upstream,
+      ...(b.end ? { end: b.end } : {}),
     });
   }
 

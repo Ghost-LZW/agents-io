@@ -59,8 +59,8 @@ describe('ACP mapping', () => {
   });
 
   it('stop reasons, tool kinds, inputs and diffs', () => {
-    expect(turnOutcome('end_turn')).toEqual({ status: 'completed' });
-    expect(turnOutcome('cancelled')).toEqual({ status: 'interrupted' });
+    expect(turnOutcome('end_turn')).toEqual({ status: 'completed', end: { reason: 'finished' } });
+    expect(turnOutcome('cancelled')).toEqual({ status: 'interrupted', end: { reason: 'interrupted' } });
     expect(turnOutcome('refusal')).toMatchObject({ status: 'failed', error: { code: 'refusal' } });
     expect(turnOutcome('max_tokens')).toMatchObject({ status: 'failed', error: { code: 'max_tokens' } });
     expect(turnOutcome('something_new')).toMatchObject({ status: 'ambiguous', error: { code: 'unknown_stop_reason' } });

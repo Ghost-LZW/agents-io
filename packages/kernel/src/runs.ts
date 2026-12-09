@@ -281,7 +281,7 @@ export class Runs {
       run.timer = setTimeout(() => {
         // In the log: the run's end reads `timeout` (not a cancel), now and when re-sent.
         if (!run.done) this.cause(run, 'run_timeout', `run.start timeoutMs (${ms} ms) elapsed; interrupting the run`);
-        void this.interrupt(run);
+        void this.interrupt(run, 'host');
       }, ms);
     }
     const r = await run.lane.command({ type: 'input', sessionKey, input, mode: 'queue' }).catch((e: Error) => ({ ok: false as const, reason: e.message }));
@@ -333,7 +333,7 @@ export class Runs {
     this.stopped = true;
     await Promise.all([...this.active.values()].map(async (r) => {
       if (!r.done) this.cause(r, 'run_stopping', 'the daemon is stopping; interrupting the run');
-      await this.interrupt(r);
+      await this.interrupt(r, 'host');
       // Closing the lane closes the harness session, which records how the turn ended.
       await this.end(r, { status: 'interrupted', error: stoppingError() });
     }));
@@ -485,8 +485,9 @@ export class Runs {
     });
   }
 
-  private async interrupt(run: ActiveRun): Promise<void> {
-    const r = await run.lane.command({ type: 'interrupt', sessionKey: run.sessionKey, origin: run.origin, cancelQueue: true }).catch((e: Error) => ({ ok: false as const, reason: e.message }));
+  /** `stopBy`: the host stops the run itself (its deadline, the daemon stopping), not its caller (HC-11). */
+  private async interrupt(run: ActiveRun, stopBy?: 'host'): Promise<void> {
+    const r = await run.lane.command({ type: 'interrupt', sessionKey: run.sessionKey, origin: run.origin, cancelQueue: true }, stopBy ? { stopBy } : undefined).catch((e: Error) => ({ ok: false as const, reason: e.message }));
     if (!r.ok && r.reason !== 'no_active_turn') this.d.log('warn', `run ${run.runId}: interrupt failed: ${r.reason}`);
   }
 

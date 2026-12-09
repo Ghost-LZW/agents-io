@@ -332,6 +332,7 @@
   - **ACP (hosted)**: omitted (ACP reports `usage_update` only on `turn.completed.usage` and does not emit `usage` events).
 - **2026-12-05（每个条目的机器、`hosting` 与 `running`，§4.29；INVARIANTS SI-1、SI-7）对严格校验的宿主可见的协议变化**：都是追加的。`Placement` 多可选的 `running`（布尔，说不准时不给）、`tab`（窗格的 herdr 标签页，要等执行端发）与 `harness.version`；`SessionInfo` 多可选的 `createdAt`、`lastAt`；`PastSession` 多可选的 `hosting`（多一个值 `unknown`，只在它这里）、`running`、`version`、`model`、`effort`（`SessionInfo.json`、`Placement.json`、`SessionsPastAnswer.json` 随之变）；`host.hello` 的 feature 多 `sessions.where` 与 `session.running`。原来整段可能没有的 `SessionInfo.placement` 现在每个列出来的会话都有（机器与 `hosting` 一定在，只有没有实例指着它时 `harness` 不给）：把「没有 placement」当成「不知道在哪」的宿主改读字段。
 - **2026-12-05（读另一个会话：简报，§4.28；INVARIANTS RF-1、RF-9）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `session.read { ref? | target?, before?, limit?, turn? }`（答 `SessionReadAnswer`；JSON Schema `ClientFrame.json` 随之变，新增 `SessionReadAnswer.json`、`RefTarget.json`、`RefReason.json`），还不在 `client.features` 里（它随 `agents.directory` 一起列出）；`HarnessAdapter.readTurns`（可选）与 `TranscriptTurn`、`TranscriptPrompt`、`TranscriptBlock`、`TranscriptRead`；`@agents-io/protocol` 多 `redactWords`。宿主的数据库多一张表 `refs`（句柄，不含内容）。CLI：`aio session read`。回滚：撤回这次改动；旧的守护进程对这个帧答 `invalid_frame`（`aio session read` 退出 69），`refs` 表留着没人用。
+- **2026-12-09 (Why a turn ended, §4.49; INVARIANTS HC-11) additive protocol changes**: new `TurnEnd { reason, limit?, by? }` (`@agents-io/protocol`); optional `end` on the `turn.completed` body (`SessionEvent.json`, `HarnessEvent.json`, `ServerFrame.json`, `HarnessAdapterFrame.json`, `ExecExecutorFrame.json` change), on `WaitNoticeBlock` and on `FeedNoticeBlock` (`WaitNotice.json`, `NoticesReadResult.json`); feature `turn.end` in `host.hello` / `client.features`; `CommandHooks.stopBy` (in-process: who an interrupt issued under another origin names); Claude Code's `turn.completed.usage.turn` (the turn's own cost, output tokens and duration). Rollback: revert the change; older daemons and executors write no `end`, readers that do not know it ignore it.
 
 ### 4.6 模型生成的话题标题（模块 `topic-title`）
 
@@ -1650,6 +1651,31 @@ Under feature `io.items` (advertised in `host.hello.features` and `client.featur
 - **ACL (`ID-10`, `RF-23`)**: Owners and hosts see every item. A session caller (pass or process proof) sees only its own session's items (`sessionKey` fixed to it; naming another is `forbidden`; counted against its read rate, RF-22). Excluded from both `BACKEND_FRAMES` (`PB-1`) and `READ_FRAMES` (`PB-7`); non-owners, peers, and backend keys receive `forbidden`.
 - **Module API**: `KernelContext.items = { list(origin, opts?), onChange(origin, fn) }` beside `KernelContext.deliveries`, enforcing `moduleOriginRefusal` and `origin.kind === "human"` for external modules.
 - **CLI**: `aio items [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]` (exits `69` older daemon, `75` rate_limited, `77` not allowed); connects like `aio tell` (`connectReach`): inside a session, that session's items under one frame line; on an executor-only machine the same command over the reach socket.
+
+### 4.49 Why a turn ended (feature `turn.end`; INVARIANTS HC-11)
+
+Under feature `turn.end`, `turn.completed` may carry `end`, the reason the turn ended, so a display can tell a turn that finished from one a limit stopped, one the model declined, one someone interrupted, and one that failed. Additive: the field is optional and the event's object allows unknown fields, so a host that does not read it sees what it saw before.
+
+```jsonc
+{
+  "t": "turn.completed",
+  "turnId": "t_…",
+  "status": "completed",
+  "usage": { /* the harness's own report, unchanged */ },
+  "end": {
+    "reason": "limit",     // "finished" | "limit" | "declined" | "interrupted" | "failed"
+    "limit": "output",     // with "limit": "context" | "output" | "turns" | "budget" (absent: not said which)
+    "by": "person"         // with "interrupted": "person" | "agent" | "host" (absent: not known)
+  }
+}
+```
+
+- **Where it comes from**: only from what the harness reports or what the host itself did; never from the agent's words, never from a model call. Claude Code: the result's subtype, the model's last stop reason and the CLI's terminal reason (`max_tokens` is `limit`/`output`; `model_context_window_exceeded` and `prompt_too_long` are `context`; `error_max_turns` is `turns`; `error_max_budget_usd` is `budget`; `refusal` is `declined`). Codex: the turn's status and its error info (`contextWindowExceeded`, `sessionBudgetExceeded` are limits; the provider's policy refusals are `declined`). ACP: the prompt's stop reason (`end_turn`, `cancelled`, `refusal`, `max_tokens`, `max_turn_requests`). Observed sessions: how the session record ends the turn and, for Claude Code, its last stop reason.
+- **`by`**: the lane records on whose behalf it asked the harness to stop a turn: an interrupt or an interrupting input from a `human` origin is `person`, from an `agent` origin `agent`; the host's own stops are `host` (the Claude Code idle deadline and first-byte watchdog, a run's `timeoutMs`, the daemon stopping a run, a request that expired and parked its turn, the loop guard, a delegated turn running under a wider profile). An interrupt relayed by a host connection or typed in the agent's own terminal has no `by`.
+- **`status` and `end` differ on purpose**: `status` says how the turn's work stands (and whether it may be retried), `end` says why it stopped. A turn the idle deadline stopped is `status: "failed"` with `end: { reason: "interrupted", by: "host" }`; a Claude Code turn cut at its output limit is `status: "completed"` with `end: { reason: "limit", limit: "output" }`.
+- **Absent**: a producer that does not know says nothing (an older daemon or executor, a harness that gives no reason, an `ambiguous` turn). A reader treats a value it does not know as absent.
+- **Notices carry it too**: a wait's `turn.completed` notice block (`WaitNoticeBlock.end`) and the owner's turn feed notice (`FeedNoticeBlock.end`, codes `turn.completed` and `turn.failed`).
+- **Usage**: `turn.completed.usage` stays the harness's own report, passed through (`run.ended.usage`). One addition, Claude Code (hosted): `usage.turn: { costUsd?, outputTokens?, durationMs? }`, the turn's own figures over every CLI run it took (an attempt the watchdog retried, inputs the CLI ran as its next run), while the rest of `usage` is the last run's report. The CLI's `total_cost_usd` (`usage.totalCostUsd`) is a running total over the process's turns, so `turn.costUsd` is its growth over the turn; absent when that cannot be told (the first turn of a resumed or reattached session, whose total holds earlier turns; a turn with a zeroed crash result). A lower total is taken as a reset (`/clear`). On a `usage` event, `turn` is the turn so far.
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 

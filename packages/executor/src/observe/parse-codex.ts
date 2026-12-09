@@ -11,6 +11,7 @@ import {
   type RequestQuestion,
 } from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
+import { observedEnd } from './end.js';
 
 /*
  * Codex rollout lines → session events, passively (docs/design/observe-only §4.4, §15.4).
@@ -1199,7 +1200,8 @@ export class CodexTranscriptParser {
       t.finalEmitted = true;
     }
     const whole = durationMs !== undefined ? { durationMs } : undefined;
-    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}) });
+    const end = observedEnd(status);
+    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}), ...(end ? { end } : {}) });
     this.turn = undefined;
   }
 

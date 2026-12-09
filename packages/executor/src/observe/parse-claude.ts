@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
 import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary, type RequestQuestion } from '@agents-io/protocol';
+import { observedEnd } from './end.js';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -797,7 +798,8 @@ export class ClaudeTranscriptParser {
     const context = t.lastContext;
     if (whole || context) this.emit({ t: 'usage', usage: whole ?? {}, ...(context ? { context } : {}) });
     if (status === 'completed' && t.apiError) (status = 'failed'), (error = { code: 'api_error', retryable: false, message: t.apiError });
-    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}) });
+    const end = observedEnd(status, t.lastStop);
+    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}), ...(end ? { end } : {}) });
     this.turn = undefined;
   }
 

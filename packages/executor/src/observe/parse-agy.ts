@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
+import { observedEnd } from './end.js';
 import {
   clipCompactionSummary,
   parseModelContextWindow,
@@ -1160,7 +1161,8 @@ export class AgyTranscriptParser {
     const usage = sumUsage(t.usageByStep);
     const context = t.lastContext;
     if (usage || context) this.emit({ t: 'usage', usage: usage ?? {}, ...(context ? { context } : {}) });
-    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}) });
+    const end = observedEnd(status);
+    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}), ...(end ? { end } : {}) });
     this.lastTurnInterrupted = status === 'interrupted';
     this.turn = undefined;
   }

@@ -150,19 +150,23 @@ export const sdk = {
     is_error?: boolean;
     result?: string;
     terminal_reason?: string;
+    stop_reason?: string | null;
+    total_cost_usd?: number;
+    output_tokens?: number;
+    duration_ms?: number;
     errors?: string[];
     queued_turn_count?: number;
   }) => ({
     type: 'result',
     subtype: p.subtype ?? 'success',
     is_error: p.is_error ?? false,
-    duration_ms: 10,
+    duration_ms: p.duration_ms ?? 10,
     duration_api_ms: 5,
     num_turns: 1,
     result: p.result ?? '',
-    stop_reason: 'end_turn',
-    total_cost_usd: 0.001,
-    usage: { input_tokens: 10, output_tokens: 5 },
+    stop_reason: p.stop_reason !== undefined ? p.stop_reason : 'end_turn',
+    total_cost_usd: p.total_cost_usd ?? 0.001,
+    usage: { input_tokens: 10, output_tokens: p.output_tokens ?? 5 },
     modelUsage: {},
     permission_denials: [],
     errors: p.errors ?? [],

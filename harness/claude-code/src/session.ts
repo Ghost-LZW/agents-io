@@ -11,10 +11,12 @@ import type {
   ItemSummary,
   RunSpec,
   SteerResult,
+  TurnEnd,
 } from '@agents-io/protocol';
 import { clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
+import { resultEnd } from './end.js';
 import { removeHoldTurnSnapshot, saveHoldTurnSnapshot, type HoldProcessClient } from './hold-client.js';
 import { addBoundedId, type HoldTurnSnapshot } from './hold-protocol.js';
 import { AsyncQueue } from './queue.js';
@@ -49,6 +51,20 @@ import { IDLE_CONTINUE, READ_ONLY_TOOLS, WATCHDOG_CONTINUE } from './watchdog.js
 
 type Status = 'completed' | 'interrupted' | 'failed' | 'ambiguous';
 type TurnError = { code: string; retryable: boolean; message?: string };
+
+/**
+ * Why a turn ended (`turn.completed.end`, INVARIANTS HC-11): the session's own watchdogs (the idle
+ * deadline, a first-byte timeout with no model left) say `interrupted` by `host`; an interrupt says
+ * `interrupted` (the lane names who asked); else what the CLI's last result reported, or `failed`.
+ * A turn the session cannot account for (`ambiguous`: the CLI exited) has none.
+ */
+function turnEndOf(t: { stalled?: TurnError; ended?: TurnEnd }, status: Status, error: TurnError | undefined): TurnEnd | undefined {
+  if (t.stalled || error?.code === 'idle_timeout' || error?.code === 'first_byte_timeout') return { reason: 'interrupted', by: 'host' };
+  if (status === 'interrupted') return { reason: 'interrupted' };
+  if (status === 'ambiguous') return undefined;
+  if (t.ended && !(status === 'failed' && t.ended.reason === 'finished')) return t.ended;
+  return status === 'failed' ? { reason: 'failed' } : undefined;
+}
 /** One message written to the CLI: a turn's inputs go as one (`toTurnMessage`), so a uuid stands for one or more inputs. */
 type Written = { inputIds: string[]; message: SDKUserMessage };
 
@@ -116,6 +132,13 @@ interface ActiveTurn {
   lastContextUsed?: number;
   lastContextModel?: string;
   usage?: unknown;
+  /** Why the CLI's last run of this turn stopped, from its result (`resultEnd`): the turn's `end` unless the session ended it itself. */
+  ended?: TurnEnd;
+  /** This turn's own cost so far (the CLI's running total's growth over its results); null once a result's could not be told. */
+  cost?: number | null;
+  /** This turn's output tokens and duration so far, added up over every CLI run it took (a retried attempt, a follow-up run). */
+  outputTokens?: number;
+  durationMs?: number;
   finalText?: string;
   /**
    * Claude Code's running thinking-token estimate (`system/thinking_tokens`, one per streamed chunk):
@@ -290,6 +313,12 @@ export class ClaudeCodeSession implements HarnessSession {
   private msgText: { id: string; text: string } | undefined;
   /** Session-level fallback for latest main-thread context occupancy (used when an unsolicited result arrives). */
   private lastContextUsed: number | undefined;
+  /**
+   * The CLI's running cost total as of its last result (`total_cost_usd` adds up over the process's
+   * turns), so a turn's own cost is the difference. Unknown (undefined) until a result says it when the
+   * CLI did not start empty here (a resumed or reattached session carries its earlier turns' total).
+   */
+  private costTotal: number | undefined;
   private lastContextModel: string | undefined;
   /**
    * What the main thread said after its last tool call: the turn's answer when the CLI's result has
@@ -327,6 +356,7 @@ export class ClaudeCodeSession implements HarnessSession {
 
   constructor(private readonly init: SessionInit) {
     this.sessionId = init.sessionId;
+    if (!init.args.resume && !init.adopt) this.costTotal = 0;
     this.model = init.args.run.model;
     this.effort = init.args.run.effort;
     this.profile = init.profile;
@@ -1524,6 +1554,26 @@ export class ClaudeCodeSession implements HarnessSession {
   private onResult(m: SDKResultMessage): void {
     const t = this.turn;
     if (t?.stalled) t.resulted = true;
+    // The CLI's cost total grows over its turns: this result's own is the growth. A lower total is a reset
+    // (a /clear: the total since it), except a zeroed one (a crash result says nothing: the base stays).
+    const total = typeof m.total_cost_usd === 'number' && Number.isFinite(m.total_cost_usd) && m.total_cost_usd >= 0 ? m.total_cost_usd : undefined;
+    const base = this.costTotal;
+    const zeroed = total === 0 && base !== undefined && base > 0;
+    const spent = total === undefined || base === undefined || zeroed ? undefined : total >= base ? total - base : total;
+    if (!zeroed) this.costTotal = total;
+    if (t && t.cost !== null) t.cost = spent === undefined ? null : (t.cost ?? 0) + spent;
+    const out = (m.usage as { output_tokens?: unknown } | undefined)?.output_tokens;
+    if (t && typeof out === 'number' && Number.isFinite(out) && out >= 0) t.outputTokens = (t.outputTokens ?? 0) + out;
+    if (t && typeof m.duration_ms === 'number' && Number.isFinite(m.duration_ms) && m.duration_ms >= 0) t.durationMs = (t.durationMs ?? 0) + m.duration_ms;
+    // This turn's own figures over all its CLI runs so far (the rest is this run's report, passed through); cost
+    // absent when it cannot be told (`totalCostUsd` is the CLI's running total).
+    const own = t
+      ? {
+          ...(typeof t.cost === 'number' ? { costUsd: Math.round(t.cost * 1e6) / 1e6 } : {}),
+          ...(t.outputTokens !== undefined ? { outputTokens: t.outputTokens } : {}),
+          ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+        }
+      : undefined;
     const usage = {
       usage: m.usage,
       modelUsage: m.modelUsage,
@@ -1532,6 +1582,7 @@ export class ClaudeCodeSession implements HarnessSession {
       numTurns: m.num_turns,
       // Claude Code's live estimate, not billed tokens (some gateways bill none: `thinking_tokens` 0).
       ...(t?.thinkingTokens ? { thinkingTokensEstimate: t.thinkingTokens } : {}),
+      ...(own && Object.keys(own).length ? { turn: own } : {}),
     };
     if (t) t.thinkingTokens = undefined; // this CLI run's: the next result reports its own
     if (t?.retry && !t.retry.swallowed && !t.interrupting) {
@@ -1583,6 +1634,7 @@ export class ClaudeCodeSession implements HarnessSession {
     const ctx = buildClaudeContext(t.lastContextUsed, t.lastContextModel ?? this.model, m.modelUsage);
     this.emit({ t: 'usage', usage, ...(ctx ? { context: ctx } : {}) }, { native: m });
     t.usage = usage;
+    t.ended = resultEnd(m);
 
     let status: Status = 'completed';
     let error: TurnError | undefined;
@@ -1668,12 +1720,14 @@ export class ClaudeCodeSession implements HarnessSession {
       this.activeCompactionId = undefined;
     }
     this.lastCompaction = undefined;
+    const end = turnEndOf(t, status, error);
     this.emit({
       t: 'turn.completed',
       turnId: t.turnId,
       status,
       ...(t.usage !== undefined ? { usage: t.usage } : {}),
       ...(error ? { error } : {}),
+      ...(end ? { end } : {}),
     });
     for (const [u, id] of t.pending) this.stray.set(u, id);
     const leftovers = [...t.pending.keys()];
