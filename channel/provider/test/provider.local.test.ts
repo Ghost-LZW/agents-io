@@ -244,6 +244,67 @@ if (runNum === 1) {
     await runPromise;
     expect(adapter.status().state).toBe('stopped');
   }, 20_000);
+
+  it('retries bare and id-less inbound daemon envelopes on transient gateway starting refusal #IN-7', async () => {
+    const dir = makeTempDir();
+    const scriptPath = join(dir, 'bare-daemon.mjs');
+    writeFileSync(
+      scriptPath,
+      `
+process.stdout.write(JSON.stringify({
+  v: 1,
+  id: 'bare-start-1',
+  channel: 'provider',
+  account: 'bare-demo',
+  conversation: { id: 'c1', kind: 'other' },
+  sender: { channelUserId: 'sensor', evidence: 'none' },
+  content: [{ type: 'text', text: 'early bare event' }],
+  replyRoute: null,
+}) + '\\n');
+process.stdout.write(JSON.stringify({
+  type: 'inbound',
+  envelope: {
+    v: 1,
+    id: 'idless-start-2',
+    channel: 'provider',
+    account: 'bare-demo',
+    conversation: { id: 'c1', kind: 'other' },
+    sender: { channelUserId: 'sensor', evidence: 'none' },
+    content: [{ type: 'text', text: 'early idless event' }],
+    replyRoute: null,
+  },
+}) + '\\n');
+process.on('SIGTERM', () => process.exit(0));
+setInterval(() => {}, 10_000);
+`,
+    );
+
+    const attemptsById = new Map<string, number>();
+    const { ctx, emitted } = makeCtx({
+      account: 'bare-demo',
+      onEmit: async (env) => {
+        const n = (attemptsById.get(env.id) ?? 0) + 1;
+        attemptsById.set(env.id, n);
+        if (n < 3) return { accepted: false, error: 'gateway starting' };
+        return { accepted: true, inputId: `in-${env.id}` };
+      },
+    });
+    const adapter = new ProviderChannel({
+      account: 'bare-demo',
+      mode: 'daemon',
+      command: process.execPath,
+      args: [scriptPath],
+      stateDir: dir,
+      shutdownGraceMs: 1_000,
+    });
+    const runPromise = adapter.start(ctx);
+    await waitFor(() => emitted.length === 2);
+    expect(attemptsById.get('bare-start-1')).toBe(3);
+    expect(attemptsById.get('idless-start-2')).toBe(3);
+    expect(emitted.map((e) => e.id)).toEqual(['bare-start-1', 'idless-start-2']);
+    await adapter.close();
+    await runPromise;
+  }, 20_000);
 });
 
 describe('ProviderChannel poll mode', () => {

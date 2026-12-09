@@ -1138,4 +1138,132 @@ describe('Persona channel adapter (@agents-io/channel-persona)', () => {
       }
     });
   });
+
+  describe('IN-7 startup & transient refusal retries', () => {
+    it('retries persisted webhook rows on retry timer after gateway starting refusal #IN-7', async () => {
+      const secret = 'retry-wh-secret';
+      const stateDir = mkdtempSync(join(tmpdir(), 'persona-wh-retry-'));
+      cleanups.push(() => rmSync(stateDir, { recursive: true, force: true }));
+
+      let refusing = true;
+      let attempts = 0;
+      const emitted: InboundEnvelopeType[] = [];
+      const ac = new AbortController();
+      const { ctx } = makeContext('acct-wh-retry', ac.signal, (env) => {
+        attempts++;
+        if (refusing) return { accepted: false, error: 'gateway starting' };
+        emitted.push(env);
+        return { accepted: true, inputId: env.id };
+      });
+
+      const adapter = new PersonaChannelAdapter({
+        account: 'acct-wh-retry',
+        hubUrl: 'http://127.0.0.1:1',
+        token: 'tok',
+        wsEnabled: false,
+        pollEnabled: false,
+        stateDir,
+        webhookSecret: secret,
+        webhook: { port: 0, path: '/wh', retryBaseDelayMs: 25, retryMaxDelayMs: 50 },
+      });
+
+      // Seed a pending event before start (as if persisted before a restart).
+      adapter.webhook!.store.persistEvent({
+        eventId: 'wh-boot-1',
+        receivedAt: Date.now(),
+        headersJson: '{}',
+        payloadJson: JSON.stringify({ id: 'wh-boot-1', event: 'deploy', text: 'ready' }),
+      });
+
+      const runPromise = adapter.start(ctx);
+      cleanups.push(async () => {
+        ac.abort();
+        await runPromise;
+        await adapter.close();
+      });
+
+      // Initial startup drain hits `gateway starting` and schedules a retry timer.
+      await waitFor(() => attempts >= 1);
+      expect(emitted).toHaveLength(0);
+      expect(adapter.webhook!.store.getEvent('wh-boot-1')?.status).toBe('pending');
+
+      // Once gateway finishes starting, the retry timer delivers the persisted row without a restart.
+      refusing = false;
+      await waitFor(() => emitted.length === 1);
+      await waitFor(() => adapter.webhook!.store.getEvent('wh-boot-1')?.status === 'emitted');
+      expect(emitted[0]?.id).toBe('persona:webhook:wh-boot-1');
+    });
+
+    it('retries WS events on transient refusal and holds HTTP poll cursor until accepted #IN-7', async () => {
+      const token = 'retry-hub-tok';
+      const hub = await startMockHub(token);
+      cleanups.push(() => hub.close());
+
+      // 1. WebSocket transient refusal retries until accepted
+      let wsAttempts = 0;
+      const wsEmitted: InboundEnvelopeType[] = [];
+      const acWs = new AbortController();
+      const wsCtx = makeContext('acct-ws-retry', acWs.signal, (env) => {
+        wsAttempts++;
+        if (wsAttempts === 1) return { accepted: false, error: 'gateway starting' };
+        wsEmitted.push(env);
+        return { accepted: true, inputId: env.id };
+      }).ctx;
+
+      const wsAdapter = new PersonaChannelAdapter({
+        account: 'acct-ws-retry',
+        hubUrl: hub.baseUrl,
+        token,
+        wsEnabled: true,
+        pollEnabled: false,
+        emitRetryBaseMs: 20,
+      });
+      const wsRun = wsAdapter.start(wsCtx);
+      cleanups.push(async () => {
+        acWs.abort();
+        await wsRun;
+        await wsAdapter.close();
+      });
+
+      await waitFor(() => hub.wsConnections.length === 1);
+      hub.broadcast({ type: 'agent.finished', id: 'ws-ev-1', seq: 1, payload: { status: 'ok' } });
+      await waitFor(() => wsEmitted.length === 1);
+      expect(wsAttempts).toBe(2);
+      expect(wsEmitted[0]?.id).toBe('persona:event:id:ws-ev-1');
+
+      // 2. HTTP polling does not advance pollCursor when emit fails transiently
+      hub.pollEvents.push({ type: 'agent.finished', id: 'poll-ev-1', seq: 5, payload: { status: 'ok' } });
+      let pollRefusing = true;
+      const pollEmitted: InboundEnvelopeType[] = [];
+      const acPoll = new AbortController();
+      const pollCtx = makeContext('acct-poll-retry', acPoll.signal, (env) => {
+        if (pollRefusing) return { accepted: false, error: 'gateway starting' };
+        pollEmitted.push(env);
+        return { accepted: true, inputId: env.id };
+      }).ctx;
+
+      const pollAdapter = new PersonaChannelAdapter({
+        account: 'acct-poll-retry',
+        hubUrl: hub.baseUrl,
+        token,
+        wsEnabled: false,
+        pollEnabled: true,
+        pollIntervalMs: 60_000,
+      });
+      cleanups.push(() => pollAdapter.close());
+
+      const first = await pollAdapter.events.pollOnce(pollCtx);
+      expect(first).toBe(0);
+      expect(pollEmitted).toHaveLength(0);
+
+      pollRefusing = false;
+      const second = await pollAdapter.events.pollOnce(pollCtx);
+      expect(second).toBe(1);
+      expect(pollEmitted).toHaveLength(1);
+      // Both polls had no `after=cur-1` because the first poll refused transiently.
+      const pollReqs = hub.requests.filter((r) => r.url.startsWith('/api/v1/events'));
+      expect(pollReqs).toHaveLength(2);
+      expect(pollReqs[1]?.url).not.toContain('after=cur-1');
+    });
+  });
 });

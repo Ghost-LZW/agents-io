@@ -65,6 +65,8 @@ export interface PersonaChannelConfig {
   stateDir?: string;
   dedupWindowMs?: number;
   dedupMaxEntries?: number;
+  emitRetryBaseMs?: number;
+  emitRetryMaxAttempts?: number;
   /**
    * Opt-in cross-restart outbound deduplication window in ms (default 0: disabled).
    * Enable only when the backing hub is verified to enforce idempotency on `client_msg_id`
@@ -126,6 +128,8 @@ export class PersonaChannelAdapter implements ChannelAdapter {
       ...(cfg.defaultPushTarget !== undefined ? { defaultPushTarget: cfg.defaultPushTarget } : {}),
       ...(cfg.dedupWindowMs !== undefined ? { dedupWindowMs: cfg.dedupWindowMs } : {}),
       ...(cfg.dedupMaxEntries !== undefined ? { dedupMaxEntries: cfg.dedupMaxEntries } : {}),
+      ...(cfg.emitRetryBaseMs !== undefined ? { emitRetryBaseMs: cfg.emitRetryBaseMs } : {}),
+      ...(cfg.emitRetryMaxAttempts !== undefined ? { emitRetryMaxAttempts: cfg.emitRetryMaxAttempts } : {}),
       ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
       ...(deps.onState !== undefined ? { onState: deps.onState } : {}),
     };
@@ -153,6 +157,8 @@ export class PersonaChannelAdapter implements ChannelAdapter {
         ...(wh?.maxBodyBytes !== undefined ? { maxBodyBytes: wh.maxBodyBytes } : {}),
         ...(wh?.provider !== undefined ? { provider: wh.provider } : {}),
         ...(wh?.webhookName !== undefined ? { webhookName: wh.webhookName } : {}),
+        ...(wh?.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: wh.retryBaseDelayMs } : {}),
+        ...(wh?.retryMaxDelayMs !== undefined ? { retryMaxDelayMs: wh.retryMaxDelayMs } : {}),
         ...(cfg.defaultPushTarget !== undefined ? { defaultPushTarget: cfg.defaultPushTarget } : {}),
         ...(deps.now !== undefined ? { now: deps.now } : {}),
       };
