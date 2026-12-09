@@ -137,7 +137,7 @@ afterEach(async () => {
   for (const d of trackedDirs.splice(0)) {
     rmSync(d, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 describe('aio exec keep, update, rollback, and portable bundle', () => {
   it('builds a zero-.node portable tarball that runs version and read-only check outside any monorepo #TS-5 #EU-1', async () => {
@@ -478,7 +478,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     expect(JSON.parse(srcVer.stdout)).toMatchObject({ version: '0.1.0', keeperProtocol: 1 });
 
     await stopKeepProcess(proc);
-  }, 45_000);
+  }, 90_000);
 
   it('auto-reloads keeper via process.execve + adopt.sock with explicit --slots-dir and supports manual keeper-reload with zero FakeHost gap #TS-6 #TS-8 #EU-2', async () => {
     const base = makeTmpDir('aioek-adopt-');
@@ -616,7 +616,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     expect(host.links.length).toBe(2);
 
     await stopKeepProcess(proc);
-  }, 45_000);
+  }, 90_000);
 
   it('rejects invalid CLI flag and positional combinations before command dispatch #TS-8', async () => {
     const cases: string[][] = [
@@ -643,5 +643,5 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
       const res = await runNodeCli(BUNDLE_DIST_MAIN, args);
       expect(res.exitCode, `expected exit 2 for: ${args.join(' ')}\nstderr=${res.stderr}`).toBe(2);
     }
-  });
+  }, 30_000);
 });

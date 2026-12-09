@@ -3,7 +3,7 @@
 // contribution (`ChannelModule.admin` or `HarnessModule.admin`; channel/lark-bot/schema/: its
 // console endpoints; the built-in harness kinds contribute none).
 // Every `$id` is `agents-io/v<PROTOCOL_VERSION>/<name>`, wherever the file lives.
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as lark from '../channel/lark-bot/dist/index.js';
 import * as p from '../packages/protocol/dist/index.js';
 
@@ -64,15 +64,43 @@ const sets = [
   { dir: '../packages/protocol/schema/', schemas: Object.fromEntries(names.map((n) => [n, p[n]])) },
   ...modules.map((m) => ({ dir: m.dir, schemas: m.module.admin?.schemas ?? {} })),
 ];
+const checkOnly = process.argv.includes('--check');
 let written = 0;
+const drifted = [];
 for (const set of sets) {
   const dir = new URL(set.dir, import.meta.url);
-  mkdirSync(dir, { recursive: true });
+  if (!checkOnly) mkdirSync(dir, { recursive: true });
+  const expectedFiles = new Set();
   for (const [n, s] of Object.entries(set.schemas)) {
     if (!s) throw new Error(`${set.dir}: no schema ${n}`);
+    const fileName = `${n}.json`;
+    expectedFiles.add(fileName);
     const schema = { $schema: 'https://json-schema.org/draft/2020-12/schema', $id: `agents-io/v${p.PROTOCOL_VERSION}/${n}`, ...s };
-    writeFileSync(new URL(`${n}.json`, dir), JSON.stringify(schema, null, 2) + '\n');
+    const text = JSON.stringify(schema, null, 2) + '\n';
+    const fileUrl = new URL(fileName, dir);
+    if (checkOnly) {
+      if (!existsSync(fileUrl) || readFileSync(fileUrl, 'utf8') !== text) {
+        drifted.push(`${set.dir}${fileName}`);
+      }
+    } else {
+      writeFileSync(fileUrl, text);
+    }
     written++;
   }
+  if (checkOnly && existsSync(dir)) {
+    for (const f of readdirSync(dir)) {
+      if (f.endsWith('.json') && !expectedFiles.has(f)) {
+        drifted.push(`${set.dir}${f} (extra)`);
+      }
+    }
+  }
 }
-console.log(`wrote ${written} schemas`);
+if (checkOnly) {
+  if (drifted.length > 0) {
+    console.error(`schema drift (${drifted.length}):\n  ${drifted.join('\n  ')}\nrun \`pnpm schema\` to regenerate`);
+    process.exit(1);
+  }
+  console.log(`schemas OK (${written} schemas, 0 drift)`);
+} else {
+  console.log(`wrote ${written} schemas`);
+}

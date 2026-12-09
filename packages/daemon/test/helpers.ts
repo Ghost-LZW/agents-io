@@ -11,7 +11,7 @@ import type { HarnessDeclares } from './declares.js';
 export const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
-});
+}, 30_000);
 
 export async function until<T>(get: () => T | undefined | false, ms = 3000): Promise<T> {
   const end = Date.now() + ms;

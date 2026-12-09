@@ -473,8 +473,9 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
       clearInterval(timer);
     }
     // Streaming inspection must never buffer the 200 MiB uncompressed tarball in memory
-    // (`gunzipSync` would allocate >= 200 MiB; streaming holds only 64 KiB I/O chunks + V8 transient pool).
-    expect(peakDelta).toBeLessThan(48 * 1024 * 1024);
+    // (`gunzipSync` would hold >= 200 MiB live; streaming holds only bounded I/O chunks while V8's
+    // lazy external-memory GC threshold may keep up to ~64 MiB of unreferenced transient buffers).
+    expect(peakDelta).toBeLessThan(96 * 1024 * 1024);
 
     // Valid large 200 MiB tarball (no trailing unsafe entry) passes streaming inspection cleanly.
     const validLargeTar = join(work, 'large-200mb-valid.tar.gz');

@@ -230,8 +230,16 @@ describe('Fast start on large logs (session layer, A1/A3/A4)', () => {
     }
 
     const measure = async (dbPath: string, keys: { heavySession: string; activeSession: string; queuedSession: string }, expectedSessions: number) => {
-      const t0 = performance.now();
+      const wall0 = performance.now();
+      const cpu0 = process.cpuUsage();
       const log = new SqliteSessionLog({ path: dbPath });
+      let readRows = 0;
+      const origRead = log.read.bind(log);
+      log.read = (sessionKey: string, fromSeq: number) => {
+        const rows = origRead(sessionKey, fromSeq);
+        readRows += rows.length;
+        return rows;
+      };
       try {
         const hub = new Hub(log);
         const heads = log.heads();
@@ -256,7 +264,9 @@ describe('Fast start on large logs (session layer, A1/A3/A4)', () => {
         };
         const comp = new Compositor({ sessionKey: keys.activeSession, hub, adapter, outbox: new Outbox(new MemoryOutboxStore()) });
         comp.start();
-        const elapsed = performance.now() - t0;
+        const cpu = process.cpuUsage(cpu0);
+        const cpuMs = (cpu.user + cpu.system) / 1000;
+        const wallMs = performance.now() - wall0;
 
         expect(heads.size).toBe(expectedSessions);
         expect(sessions.length).toBe(expectedSessions);
@@ -269,7 +279,7 @@ describe('Fast start on large logs (session layer, A1/A3/A4)', () => {
         comp.stop();
         await activeLane.close();
         await queuedLane.close();
-        return elapsed;
+        return { cpuMs, wallMs, readRows };
       } finally {
         log.close();
       }
@@ -277,8 +287,8 @@ describe('Fast start on large logs (session layer, A1/A3/A4)', () => {
 
     // Prime JIT once on a separate DB before timing 5 interleaved 1x vs 10x runs (each on a fresh copy so restoreQueued stays identical).
     await measure(dbWarm, sWarm, 30);
-    const samples1x: number[] = [];
-    const samples10x: number[] = [];
+    const samples1x: Array<{ cpuMs: number; wallMs: number; readRows: number }> = [];
+    const samples10x: Array<{ cpuMs: number; wallMs: number; readRows: number }> = [];
     for (let i = 0; i < 5; i++) {
       const iter1x = join(root, `zipf-1x-iter-${i}.sqlite`);
       const iter10x = join(root, `zipf-10x-iter-${i}.sqlite`);
@@ -288,13 +298,22 @@ describe('Fast start on large logs (session layer, A1/A3/A4)', () => {
       samples10x.push(await measure(iter10x, s10x, 117));
     }
     const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
-    const ms1x = median(samples1x);
-    const ms10x = median(samples10x);
+    const cpu1x = median(samples1x.map((s) => s.cpuMs));
+    const cpu10x = median(samples10x.map((s) => s.cpuMs));
+    const wall1x = median(samples1x.map((s) => s.wallMs));
+    const wall10x = median(samples10x.map((s) => s.wallMs));
 
-    expect(ms1x).toBeLessThan(250);
-    expect(ms10x).toBeLessThan(250);
-    expect(ms10x / Math.max(ms1x, 10)).toBeLessThan(2.5);
-  });
+    // O(1)/O(active) row-read parity: 10x larger log reads the exact same bounded event count.
+    expect(samples10x[0]!.readRows).toBe(samples1x[0]!.readRows);
+    expect(samples10x[0]!.readRows).toBeLessThanOrEqual(20);
+    // Process CPU time (scheduler-noise independent) stays O(1) across 1x vs 10x.
+    expect(cpu1x).toBeLessThan(250);
+    expect(cpu10x).toBeLessThan(250);
+    expect(cpu10x / Math.max(cpu1x, 10)).toBeLessThan(2.5);
+    // Wall-clock hang bound even under CPU saturation.
+    expect(wall1x).toBeLessThan(2500);
+    expect(wall10x).toBeLessThan(2500);
+  }, 30_000);
 
   it('A4: v3->v4 one-time backfill logs once, 2nd start is fast, and v4->v3->v4 step-back catches up delta + compact() reconciliation #TS-7', () => {
     const dbPath = join(root, 'upgrade-stepback.sqlite');

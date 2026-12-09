@@ -682,6 +682,7 @@ describe('the ACP harness: the host MCP endpoint', () => {
       let body = '';
       req.on('data', (d) => (body += d));
       req.on('end', () => {
+        if (!body.trim()) return res.writeHead(202).end();
         const m = JSON.parse(body) as { id?: number; method: string };
         seen.push({ auth: req.headers.authorization, method: m.method });
         if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();

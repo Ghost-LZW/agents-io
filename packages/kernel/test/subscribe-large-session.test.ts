@@ -174,15 +174,19 @@ describe('external subscription replay on large sessions (length-independent bou
           }),
         );
 
-        const times: number[] = [];
+        const cpuTimes: number[] = [];
+        const wallTimes: number[] = [];
         let firstReplayed: SessionEvent[] = [];
         let firstHead = 0;
         for (let i = 0; i < 5; i++) {
           readCalls = 0;
           rowsRead = 0;
-          const t0 = performance.now();
+          const wall0 = performance.now();
+          const cpu0 = process.cpuUsage();
           const sub = ctx.subscribeExternal(key, { fromSeq });
-          const elapsed = performance.now() - t0;
+          const cpu = process.cpuUsage(cpu0);
+          const wallMs = performance.now() - wall0;
+          const cpuMs = (cpu.user + cpu.system) / 1000;
           if (i === 0) {
             firstReplayed = sub.replayed;
             firstHead = sub.head;
@@ -190,7 +194,8 @@ describe('external subscription replay on large sessions (length-independent bou
           expect(readCalls).toBe(1);
           expect(rowsRead).toBe(windowSize);
           sub.close();
-          times.push(elapsed);
+          cpuTimes.push(cpuMs);
+          wallTimes.push(wallMs);
         }
 
         // Verify bit-for-bit parity with the full-scan reference implementation.
@@ -218,7 +223,7 @@ describe('external subscription replay on large sessions (length-independent bou
         expect(readCalls).toBe(0);
         expect(rowsRead).toBe(0);
 
-        return { medianMs: median(times), coldMs: times[0]! };
+        return { medianCpuMs: median(cpuTimes), coldCpuMs: cpuTimes[0]!, medianWallMs: median(wallTimes) };
       } finally {
         log.close();
       }
@@ -227,13 +232,15 @@ describe('external subscription replay on large sessions (length-independent bou
     const m10k = measure(10_000);
     const m100k = measure(100_000);
 
-    // Explicit length-independence bound: 10x larger session (100k vs 10k) stays under 100 ms and
-    // within 2.5x of 10k (with a 10 ms floor for timer/GC jitter).
-    expect(m10k.medianMs).toBeLessThan(100);
-    expect(m100k.medianMs).toBeLessThan(100);
-    expect(m100k.coldMs).toBeLessThan(150);
-    expect(m100k.medianMs / Math.max(m10k.medianMs, 10)).toBeLessThan(2.5);
-  }, 30_000);
+    // Explicit length-independence bound: 10x larger session (100k vs 10k) stays under 100 ms CPU
+    // and within 2.5x of 10k (process CPU time avoids OS scheduler noise under CPU saturation).
+    expect(m10k.medianCpuMs).toBeLessThan(100);
+    expect(m100k.medianCpuMs).toBeLessThan(100);
+    expect(m100k.coldCpuMs).toBeLessThan(150);
+    expect(m100k.medianCpuMs / Math.max(m10k.medianCpuMs, 10)).toBeLessThan(2.5);
+    expect(m10k.medianWallMs).toBeLessThan(2500);
+    expect(m100k.medianWallMs).toBeLessThan(2500);
+  }, 90_000);
 
   it('a clean ExternalView stays zero-read on live unchecked events, reads only the gap on internal events, and lazily hydrates when a live checked turn begins #DL-7', async () => {
     const log = new MemorySessionLog();
@@ -404,7 +411,8 @@ describe('external subscription replay on large sessions (length-independent bou
           ),
         );
 
-        const times: number[] = [];
+        const cpuTimes: number[] = [];
+        const wallTimes: number[] = [];
         let firstReplayed: readonly SessionEvent[] = [];
         let firstHead = 0;
         let firstTruncated: boolean | undefined;
@@ -413,9 +421,12 @@ describe('external subscription replay on large sessions (length-independent bou
           backwardReads = 0;
           backwardRows = 0;
           rawLogReads = 0;
-          const t0 = performance.now();
+          const wall0 = performance.now();
+          const cpu0 = process.cpuUsage();
           const sub = ctx.subscribeExternal(key, { fromSeq: 0, tail });
-          const elapsed = performance.now() - t0;
+          const cpu = process.cpuUsage(cpu0);
+          const wallMs = performance.now() - wall0;
+          const cpuMs = (cpu.user + cpu.system) / 1000;
           if (i === 0) {
             firstReplayed = sub.replayed;
             firstHead = sub.head;
@@ -427,7 +438,8 @@ describe('external subscription replay on large sessions (length-independent bou
           expect(backwardRows).toBeLessThanOrEqual(tail + 100);
           expect(sub.truncated).toBe(true);
           sub.close();
-          times.push(elapsed);
+          cpuTimes.push(cpuMs);
+          wallTimes.push(wallMs);
         }
 
         // Bit-for-bit parity with full-scan tail.
@@ -450,7 +462,7 @@ describe('external subscription replay on large sessions (length-independent bou
         expect(rawLogReads).toBe(0);
         atHead.close();
 
-        return { medianMs: median(times), coldMs: times[0]! };
+        return { medianCpuMs: median(cpuTimes), coldCpuMs: cpuTimes[0]!, medianWallMs: median(wallTimes) };
       } finally {
         log.close();
       }
@@ -459,11 +471,13 @@ describe('external subscription replay on large sessions (length-independent bou
     const m10k = measure(10_000);
     const m100k = measure(100_000);
 
-    expect(m10k.medianMs).toBeLessThan(100);
-    expect(m100k.medianMs).toBeLessThan(100);
-    expect(m100k.coldMs).toBeLessThan(150);
-    expect(m100k.medianMs / Math.max(m10k.medianMs, 10)).toBeLessThan(2.5);
-  }, 30_000);
+    expect(m10k.medianCpuMs).toBeLessThan(100);
+    expect(m100k.medianCpuMs).toBeLessThan(100);
+    expect(m100k.coldCpuMs).toBeLessThan(150);
+    expect(m100k.medianCpuMs / Math.max(m10k.medianCpuMs, 10)).toBeLessThan(2.5);
+    expect(m10k.medianWallMs).toBeLessThan(2500);
+    expect(m100k.medianWallMs).toBeLessThan(2500);
+  }, 90_000);
 
   it('subscribeExternal with tail validates arguments, omits truncated when nothing was cut, and preserves checked waiting release #DL-7', async () => {
     const log = new MemorySessionLog();

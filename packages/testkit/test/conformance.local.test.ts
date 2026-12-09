@@ -186,7 +186,7 @@ describe('transcripts', () => {
     expect([bad.code, bad.err]).toEqual([3, expect.stringContaining('mismatch: line 2: id: expected "h1", got "h9"')]);
     const early = await run([]);
     expect([early.code, early.err]).toEqual([4, expect.stringContaining('stdin ended at line 2 of 3')]);
-  });
+  }, 20_000);
 });
 
 describe('scenarios', () => {

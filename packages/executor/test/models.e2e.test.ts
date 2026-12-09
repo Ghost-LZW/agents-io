@@ -195,7 +195,11 @@ describe('a catalog name on another machine, two processes (session-placement §
     expect(r.out).toContain('echo: hello box');
     const o = opens();
     expect(o).toHaveLength(1);
-    expect(o[0]!.env).toEqual({ GW_KEY: S1 });
+    expect(o[0]!.env).toEqual({
+      GW_KEY: S1,
+      AIO_SOCKET: join(execBase, 'state', 'reach.sock'),
+      AIO_SESSION_PASS: expect.stringMatching(/^aios_/),
+    });
     expect(o[0]!.run).toMatchObject({ model: 'gw-model-1' });
     const started = events(key).find((e) => e.body.t === 'turn.started')!;
     expect(started.harness).toBe('@box-a/fake');

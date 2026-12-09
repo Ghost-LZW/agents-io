@@ -29,8 +29,8 @@ const replies = (w: World) => w.chat.sent.map((s) => s.edits.at(-1)?.text ?? s.m
 async function say(w: World, text: string): Promise<string> {
   const before = replies(w).length;
   await w.chat.inject({ ...dm, sender: alice, text });
-  // The first non-empty one (a compaction turn's card has no text).
-  return until(() => replies(w).slice(before).find((r) => !!r));
+  // The first non-empty, non-placeholder reply (a compaction turn's card has no text or '…').
+  return until(() => replies(w).slice(before).find((r) => !!r && r !== '…'));
 }
 async function liveSession(w: World): Promise<string> {
   await w.chat.inject({ ...dm, sender: alice, text: 'hello' });

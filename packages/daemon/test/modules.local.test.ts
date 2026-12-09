@@ -393,7 +393,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     await w.gw.stop();
     await expect(fetch(st.externalMcp!.url, { method: 'POST' })).rejects.toThrow();
 
-    const taken = createServer();
+    const taken = createServer((s) => s.destroy());
     await new Promise<void>((done) => taken.listen(0, '127.0.0.1', done));
     cleanups.push(() => new Promise<void>((done) => taken.close(() => done())));
     const port = (taken.address() as { port: number }).port;
@@ -804,6 +804,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     expect(k.router.conversationAgent(conversation)).toBe('helper');
 
     // compact(): the declared command, marked native by the kernel, as the owner's message (a turn of its own).
+    await until(() => !w.gw.hub.snapshot(key).turn);
     await w.chat.inject({ sender: alice, text: '/probe' });
     await until(() => inputs.length === 3);
     expect(answers).toEqual([{ ok: true, disposition: 'new_turn' }]);

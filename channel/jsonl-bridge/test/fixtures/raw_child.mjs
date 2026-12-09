@@ -71,6 +71,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (process.env.INBOUND) out(forged());
   } else if (f.type === 'result') {
     process.stderr.write(`got-result ${f.id} ok=${f.ok} code=${f.error?.code} accepted=${f.value?.accepted}\n`);
+    if (!f.ok && f.error?.retryable && process.env.INBOUND && process.env.RETRY_INBOUND === '1') {
+      setTimeout(() => out({ v: 1, type: 'inbound', id: 'forged', envelope: { ...env, id: 'forged-1', ...JSON.parse(process.env.INBOUND) } }), 50);
+    }
   } else if (f.type === 'shutdown') {
     process.exit(0);
   } else if (mode === 'die') {

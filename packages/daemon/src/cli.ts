@@ -1093,7 +1093,7 @@ async function tenantClient(a: CliArgs): Promise<LocalClient | undefined> {
     if (!(e instanceof TokenError)) throw e;
     let probe: LocalClient;
     try {
-      probe = await LocalClient.connect(socketOf(a));
+      probe = await LocalClient.connect(socketOf(a), { retryTimeoutMs: 0 });
     } catch (c) {
       if (c instanceof DaemonUnavailable) return undefined;
       throw c;

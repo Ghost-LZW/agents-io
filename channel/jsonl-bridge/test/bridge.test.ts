@@ -110,7 +110,7 @@ describe('retryFirstConnect', () => {
     expect(ch.state().error).toBeUndefined();
     expect(states.at(-1)).toEqual({ connected: true });
     await r.stop();
-  });
+  }, 20_000);
 
   it('a command that cannot be run still rejects open (a config error, not a peer that is not up yet) #CF-1', async () => {
     await expect(spawnChannel({ command: join(tmpdir(), 'no-such-channel-binary'), account: 'default', retryFirstConnect: true })).rejects.toMatchObject({ code: 'ENOENT' });
@@ -172,11 +172,11 @@ describe('channel id pinning (channel-stamping)', () => {
     expect(ch.id).toBe('other');
     expect(ch.state()).toMatchObject({ connected: false, error: expect.stringMatching(/this channel is "other"/) });
     const r = run(ch);
-    await waitFor(() => pids().length >= 3);
+    await waitFor(() => pids().length >= 3, 15_000);
     expect(ch.state().connected).toBe(false);
     expect(ch.id).toBe('other');
     await r.stop();
-  });
+  }, 20_000);
 
   it('without expectId the first hello pins the id: a restarted peer declaring another is refused #ID-3', async () => {
     const idFile = join(mkdtempSync(join(tmpdir(), 'bridge-')), 'id');

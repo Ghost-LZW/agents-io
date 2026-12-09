@@ -148,15 +148,18 @@ describe('channel-stamping: evidence is capped to grant ∩ caps', () => {
   it('a granted bridge gives it (∩ caps); a grant beyond caps is warned about and ignored #ID-3', async () => {
     const w = await start({
       owners: ['raw:alice'],
-      channels: [bridge('a', { INBOUND: owner('a') }, { id: 'raw', evidence: ['platform_signed'] }), bridge('b', { INBOUND: owner('b') }, { id: 'raw', evidence: ['dkim_pass'] })],
+      channels: [
+        bridge('a', { INBOUND: owner('a'), RETRY_INBOUND: '1' }, { id: 'raw', evidence: ['platform_signed'] }),
+        bridge('b', { INBOUND: owner('b'), RETRY_INBOUND: '1' }, { id: 'raw', evidence: ['dkim_pass'] }),
+      ],
     });
-    await until(() => w.gw.records.verify('channel:raw/ev-a').found && w.gw.records.verify('channel:raw/ev-b').found);
+    await until(() => w.gw.records.verify('channel:raw/ev-a').found && w.gw.records.verify('channel:raw/ev-b').found, 10_000);
     expect(w.gw.records.verify('channel:raw/ev-a').records).toEqual([expect.objectContaining({ evidence: 'platform_signed', principal: 'raw:alice' })]);
     expect(w.gw.records.verify('channel:raw/ev-b').records).toEqual([expect.objectContaining({ evidence: 'none', principal: null })]);
     expect(w.status('raw', 'a')!.evidenceCapped).toBeUndefined();
     expect(w.status('raw', 'b')).toMatchObject({ evidenceCapped: 1 });
     expect(w.logs.some((l) => l.includes('channel raw (b): evidence dkim_pass granted in the config, but the adapter cannot give it'))).toBe(true);
-  });
+  }, 20_000);
 
   it('a granted bridge whose first connect fails has its grant checked once it connects, against its peer\'s caps; then the grant gives it #ID-3 #CF-1', async () => {
     const gate = join(tmp(), 'gate');

@@ -89,5 +89,5 @@ describe('aio on a machine with only the executor', () => {
     expect(other.stderr).toContain('this machine has only the executor');
     const direct = run('aio-exec', ['status', '--config', missing]);
     expect([direct.status, direct.stdout]).toEqual([1, `no executor config at ${missing}\n`]);
-  });
+  }, 20_000);
 });

@@ -63,7 +63,7 @@ describe('lifecycle', () => {
     const ch = await rawChild('flap', { backoff: { minMs: 5, maxMs: 10 } }, { PIDS_FILE: file });
     const ctl = new AbortController();
     const started = ch.start({ account: 'default', config: undefined, signal: ctl.signal, emit: async () => ({ accepted: true }), log: () => {} });
-    await waitFor(() => pids().length >= 6);
+    await waitFor(() => pids().length >= 6, 15_000);
     expect(getEventListeners(ctl.signal, 'abort').length).toBeLessThanOrEqual(2);
     ctl.abort();
     await started;

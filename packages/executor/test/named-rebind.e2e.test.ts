@@ -273,7 +273,7 @@ process.stdout.write(JSON.stringify(cmd === 'list' ? cat.list : cat.resolve[name
   const link = invite.out.split('\n')[0]!;
   exec = start([EXEC, 'join', link, '--state', stateDir, '--config', configPath], {
     cwd: execBase,
-    env: { FAKE_HERDR_STATE: herdrState },
+    env: { FAKE_HERDR_STATE: herdrState, AIO_EXEC_BACKOFF_MAX_MS: '2000' },
   });
   await waitFor('the executor to connect', async () => (await live())?.live === true, 60_000);
 }, 120_000);

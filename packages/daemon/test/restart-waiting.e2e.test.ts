@@ -497,8 +497,8 @@ describe('real child-process SIGKILL restart recovery (Part A: Waiting Requests)
       WORKER_LOG: logFile,
       WORKER_CARD_PUSH: 'on_reminder',
       WORKER_TEXT_PUSH: 'on_reminder',
-      WORKER_REMIND_MS: JSON.stringify([500, 5_000]),
-      WORKER_EXPIRE_MS: '7000',
+      WORKER_REMIND_MS: JSON.stringify([500, 12_000]),
+      WORKER_EXPIRE_MS: '16000',
     };
 
     // 1. Start Worker 1 and open a high-risk tool_approval with `push: 'on_reminder'`.
@@ -561,7 +561,7 @@ describe('real child-process SIGKILL restart recovery (Part A: Waiting Requests)
     expect(readDeliveries(dir, reqId).filter((d) => d.item_key.endsWith(':rem:1'))).toHaveLength(2);
     expect(readWorkerLog(logFile).slice(logCountBeforeRestart).filter((e) => e.kind === 'channel_send')).toEqual([]);
 
-    // 5. Wait for Reminder 2 (t=5000ms) to fire once per channel.
+    // 5. Wait for Reminder 2 (t=12000ms) to fire once per channel.
     await waitFor(
       'Reminder 2 delivered once on both channels',
       () =>
@@ -573,7 +573,7 @@ describe('real child-process SIGKILL restart recovery (Part A: Waiting Requests)
     const rem2TextDelivery = readDeliveries(dir, reqId).find((d) => d.channel === 'text-bot' && d.item_key.endsWith(':rem:2'))!;
     expect(rem2TextDelivery.provider_message_id).toBeTruthy();
 
-    // 6. Wait for expiry (t=7000ms) -> parks turn cleanly (NEVER denies), closes all open cards.
+    // 6. Wait for expiry (t=16000ms) -> parks turn cleanly (NEVER denies), closes all open cards.
     await waitFor(
       'turn 1 parked and all deliveries closed',
       () =>

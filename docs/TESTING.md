@@ -49,10 +49,10 @@
 ## 给改 agents-io 的人和 agent 的规则
 
 1. 改之前：`pnpm invariants:affected <要改的文件>`，读命中的那几节 INVARIANTS。
-2. 改完：总是跑受影响编号的 core 测试（`affected` 打印的命令），再跑 `pnpm test`（core + local，几秒）和 `pnpm boundaries:check`。
-3. **core 红了 = 可能打破了一条承诺。** 先读那条不变量。是有意改变承诺的，先改 INVARIANTS（和相关决定），再改测试；不允许只改断言让它变绿。确实是测试写错了的，要能说清为什么。
-4. **local 红了 = 一个细节变了。** 确认是有意改的，就删掉或重写这个测试；它不是信任的来源。
-5. `affected` 命中的编号在 e2e 里有测试，或改动碰了传输与生命周期代码（`packages/kernel/src/gateway.ts`、`channel/jsonl-bridge/src`、`harness/*/src`）：跑 `pnpm test:e2e`。合并到 `main` 前无论如何跑一次。
+2. 迭代中：跑受影响编号的 core 测试（`affected` 打印的命令），以及 `pnpm test`（core + local）和 `pnpm boundaries:check`。
+3. **合并到 `main` 之前必须跑通本地总门禁：`pnpm gate`。** 它是唯一的前置门禁命令，按顺序以受限 worker 数和超时上限跑完：`pnpm build`、schema 漂移检查（`pnpm schema:check`）、`pnpm invariants:check`、`pnpm boundaries:check`、全量 `core` / `local` / `e2e` 测试套件（以及 PATH 上有 `go` 时 `persona-plugin` 的 `gofmt` / `go vet` / `go test`）。不允许只跑受影响子集就合并，也不允许把其他文件的红灯当作"不相关"跳过；必须整条 `pnpm gate` 全绿才能合并。
+4. **core 红了 = 可能打破了一条承诺。** 先读那条不变量。是有意改变承诺的，先改 INVARIANTS（和相关决定），再改测试；不允许只改断言让它变绿。确实是测试写错了的，要能说清为什么。
+5. **local 红了 = 一个细节变了。** 确认是有意改的，就删掉或重写这个测试；它不是信任的来源。
 6. 改了通道或 harness 适配器：列出要跑的 live 项（`pnpm test:live` 加对应环境变量、`pnpm e2e --only …`（即 `aio-e2e`，`packages/daemon-e2e`）、`docs/E2E.md` 的手工步骤）交给人，写明没跑。Codex 或 ACP 适配器写出的帧有意变了时，录下的 transcript 的回放（`harness/codex/test/transcripts.test.ts`、`harness/acp/test/transcripts.test.ts`）会红：重新录也列给人（要真模型）。
 7. 新承诺：先在 INVARIANTS 写一节、给编号，再写带标签的测试。新功能没有承诺的，测试放 `*.local.test.ts`。
 8. 发现一条不成立的路径：先写 `it.fails`，在 INVARIANTS 的"不成立"里记一条，再决定修不修。

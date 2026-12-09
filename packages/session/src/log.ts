@@ -87,7 +87,7 @@ export function observeContentHash(input: InputRecord): string {
 const carriedFlag = (i: InputRecord, k: 'external' | 'watched' | 'group') => i.cause?.carried?.[k] === true;
 
 /** Arrived through a watch (context, trigger), is a digest of watched items, or relays a watched turn. */
-export const isWatchedInput = (i: InputRecord): boolean => i.channelContext.watch !== undefined || carriedFlag(i, 'watched');
+export const isWatchedInput = (i: InputRecord): boolean => i.channelContext?.watch !== undefined || carriedFlag(i, 'watched');
 
 /** From a sender without a principal (a digest carries its senders' content), or relays an external turn. */
 export const isExternalInput = (i: InputRecord): boolean =>
@@ -95,8 +95,8 @@ export const isExternalInput = (i: InputRecord): boolean =>
 
 /** From a group/thread/meeting/call conversation or watched group. */
 export const isGroupInput = (i: InputRecord): boolean => {
-  const k = i.channelContext.conversationKind;
-  return (typeof k === 'string' && GROUPISH_KINDS.has(k)) || i.channelContext.watchGroup === true || carriedFlag(i, 'group');
+  const k = i.channelContext?.conversationKind;
+  return (typeof k === 'string' && GROUPISH_KINDS.has(k)) || i.channelContext?.watchGroup === true || carriedFlag(i, 'group');
 };
 
 /** Compact per-input metadata stored in v4 `session_inputs`. */

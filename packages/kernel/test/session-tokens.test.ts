@@ -273,7 +273,7 @@ describe('ListenManager clientId migration, dedup, and child filtering (P0-5, P0
     expect(l2).toMatchObject({ ok: false, code: 'limit' });
 
     const now = Date.now();
-    const tm1 = mgr.addTimer({ target: 's:1', fireAt: now + 60_000, note: 'check build', madeBy: 'session:s:1', clientId: 'cid-t1' });
+    const tm1 = mgr.addTimer({ target: 's:1', fireAt: now + 90_000, note: 'check build', madeBy: 'session:s:1', clientId: 'cid-t1' });
     expect(tm1.ok).toBe(true);
     if (!tm1.ok) throw new Error('expected ok');
     // Limit (1) is now full; retrying same clientId must return existing timer instead of 'limit'.

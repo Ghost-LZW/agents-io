@@ -25,7 +25,7 @@ const echo: FakeTurnScript = async (t) => {
   t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
 };
 
-const world = (o: { dir?: string; script?: FakeTurnScript } = {}) => daemon({ raw: { agents: AGENTS }, script: o.script ?? echo, ...(o.dir ? { dir: o.dir } : {}) });
+const world = (o: { dir?: string; script?: FakeTurnScript; raw?: Record<string, unknown> } = {}) => daemon({ raw: { agents: AGENTS, ...o.raw }, script: o.script ?? echo, ...(o.dir ? { dir: o.dir } : {}) });
 
 describe('run.start registers the waiter with the run (WN-1)', () => {
   it('upstream {person}: wait wt_run_<runId> is active before the run\'s turn; the answer names it; a re-sent run.start makes no second wait; the end is one row in the person\'s feed #WN-1 #WN-2', async () => {
@@ -233,7 +233,7 @@ describe('the terminal: aio run, aio wait, aio notify (WN-1 CLI paths, WN-8)', (
   });
 
   it('blocking aio run past the limit runs without a wait (blocking runs never fail for want of one); aio run --detach is refused, exit 75 #WN-1', async () => {
-    const w = await world();
+    const w = await world({ raw: { waits: { maxChildren: 100 } } });
     const s = ['--socket', w.config.socketPath];
     const c = await w.client();
     for (let i = 0; i < 100; i++) await c.waitAdd({ child: { sessionKey: `s${i}` } });
