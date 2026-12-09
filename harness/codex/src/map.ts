@@ -1,4 +1,4 @@
-import { parseApplyPatch, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
+import { parseApplyPatch, prefaceContext, safeAttachmentLabel, safeAttachmentMime, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo, type TurnEnd } from '@agents-io/protocol';
 import type { FileUpdateChange } from './generated/v2/FileUpdateChange.js';
 import type { ThreadItem } from './generated/v2/ThreadItem.js';
 import type { UserInput } from './generated/v2/UserInput.js';
@@ -374,6 +374,25 @@ const RETRYABLE = new Set([
 export function errorCode(info: CodexErrorInfo | null | undefined): string {
   if (!info) return 'other';
   return typeof info === 'string' ? info : (Object.keys(info)[0] ?? 'other');
+}
+
+/** Codex's errors that are a limit of the turn (`TurnEnd.limit`) or a refusal by the model's provider (`declined`). */
+const LIMIT_ERRORS: Record<string, NonNullable<TurnEnd['limit']>> = { contextWindowExceeded: 'context', sessionBudgetExceeded: 'budget' };
+const DECLINED_ERRORS = new Set(['cyberPolicy', 'bioPolicy', 'misalignmentPolicyViolation']);
+
+/**
+ * Why a turn ended, from what Codex reported for it (`turn/completed`: its status and error info;
+ * INVARIANTS HC-11). A status this adapter does not know (`ambiguous`) says nothing. Codex does not say
+ * who interrupted a turn: the lane names who asked.
+ */
+export function turnEnd(status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error']): TurnEnd | undefined {
+  if (status === 'completed') return { reason: 'finished' };
+  if (status === 'interrupted') return { reason: 'interrupted' };
+  if (status !== 'failed') return undefined;
+  const limit = error ? LIMIT_ERRORS[error.code] : undefined;
+  if (limit) return { reason: 'limit', limit };
+  if (error && DECLINED_ERRORS.has(error.code)) return { reason: 'declined' };
+  return { reason: 'failed' };
 }
 
 export function turnError(e: TurnError): NonNullable<BodyOf<'turn.completed'>['error']> {

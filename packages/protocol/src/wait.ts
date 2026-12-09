@@ -1,6 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ReplyRoute } from './common.js';
 import { RequestKind, RequestQuestion } from './requests.js';
+import { TurnEnd } from './events.js';
 
 /*
  * Waits (docs/design/waited-on): who must hear about a session (the child) when it needs someone,
@@ -76,6 +77,8 @@ export const WaitNoticeBlock = Type.Object({
   /** `agent.finished` of a run: its exit code (as `run.ended`). */
   exitCode: Type.Optional(Type.Number()),
   error: Type.Optional(Type.Object({ code: Type.String(), message: Type.Optional(Type.String()) })),
+  /** `turn.completed`: why the turn ended, as its `turn.completed.end` says (feature `turn.end`); absent: not known. */
+  end: Type.Optional(TurnEnd),
   lastText: Type.Optional(Type.String()),
   /**
    * `agent.needs_you`: the child's open request (a `human` resolver's), as its card shows it;
@@ -109,6 +112,8 @@ export const FeedNoticeBlock = Type.Object({
   text: Type.String({ maxLength: 2000 }),
   target: Type.Optional(Type.String({ maxLength: 512 })),
   requestKind: Type.Optional(RequestKind),
+  /** `turn.completed` / `turn.failed` notices: why the turn ended, as its `turn.completed.end` says (feature `turn.end`). */
+  end: Type.Optional(TurnEnd),
 });
 export type FeedNoticeBlock = Static<typeof FeedNoticeBlock>;
 

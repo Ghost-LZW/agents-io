@@ -1,4 +1,4 @@
-import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult } from '@agents-io/protocol';
+import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -303,7 +303,7 @@ export class AcpSession implements HarnessSession {
           // The prompt's own usage when the agent reports it, else its last usage update.
           if (res.usage !== undefined && res.usage !== null) t.usage = res.usage;
           const o = turnOutcome(res.stopReason);
-          this.finish(t, o.status, o.error);
+          this.finish(t, o.status, o.error, o.end);
         },
         (err: unknown) => {
           if (this.link.gone) return this.finish(t, 'ambiguous', { code: 'agent_exited', retryable: false, message: 'the ACP agent process exited during the turn' });
@@ -591,7 +591,8 @@ export class AcpSession implements HarnessSession {
     this.queue.close();
   }
 
-  private finish(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error']): void {
+  /** `end`: why the agent says the turn ended (`turnOutcome`); else an interrupt is `interrupted`, a failure `failed` (HC-11). */
+  private finish(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error'], end?: TurnEnd): void {
     if (t.done) return;
     t.done = true;
     if (t.cancelTimer) clearTimeout(t.cancelTimer);
@@ -615,6 +616,8 @@ export class AcpSession implements HarnessSession {
     const body: BodyOf<'turn.completed'> = { t: 'turn.completed', turnId: t.turnId, status };
     if (t.usage !== undefined) body.usage = t.usage;
     if (error && status !== 'completed') body.error = error;
+    const ended: TurnEnd | undefined = end ?? (status === 'interrupted' ? { reason: 'interrupted' } : status === 'failed' ? { reason: 'failed' } : undefined);
+    if (ended) body.end = ended;
     this.emit(body, { turnId: t.turnId });
     if (this.turn === t) this.turn = undefined;
   }

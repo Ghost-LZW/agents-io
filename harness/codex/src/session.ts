@@ -15,6 +15,7 @@ import type {
   LiveStartArgs,
   RunSpec,
   SteerResult,
+  TurnEnd,
 } from '@agents-io/protocol';
 import { PrefaceMemo } from '@agents-io/protocol';
 import type { RequestId } from './generated/RequestId.js';
@@ -65,6 +66,7 @@ import {
   resolveProfile,
   sandboxPolicyOf,
   summarizeItem,
+  turnEnd,
   turnError,
   turnStatus,
   type CodexProfile,
@@ -469,7 +471,8 @@ export class CodexSession implements HarnessSession {
     let st = turnStatus(turn.status);
     if (st === 'completed' && turn.error) st = 'failed';
     for (const item of turn.items) if (item.type === 'agentMessage' && item.phase !== 'commentary') t.lastAnswer = { itemId: item.id, text: item.text };
-    this.finishTurn(t, st, turn.error && st !== 'completed' ? turnError(turn.error) : undefined);
+    const error = turn.error && st !== 'completed' ? turnError(turn.error) : undefined;
+    this.finishTurn(t, st, error, undefined, turnEnd(st, error));
     return true;
   }
 
@@ -527,7 +530,8 @@ export class CodexSession implements HarnessSession {
         const err = p.turn.error ?? t.error;
         let status = turnStatus(p.turn.status);
         if (status === 'completed' && err) status = 'failed';
-        this.finishTurn(t, status, err && status !== 'completed' ? turnError(err) : undefined, params);
+        const error = err && status !== 'completed' ? turnError(err) : undefined;
+        this.finishTurn(t, status, error, params, turnEnd(status, error));
         return;
       }
       case 'item/started':
@@ -816,7 +820,8 @@ export class CodexSession implements HarnessSession {
     }
   }
 
-  private finishTurn(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error'], native?: unknown): void {
+  /** `end`: why Codex says the turn ended (`turnEnd`), only where Codex reported its end. */
+  private finishTurn(t: Turn, status: BodyOf<'turn.completed'>['status'], error?: BodyOf<'turn.completed'>['error'], native?: unknown, end?: TurnEnd): void {
     if (t.done) return;
     for (const [id, r] of this.requests) if (r.turnId === t.turnId) this.cancelRequest(id);
     // A turn ends with every item it started ended (HC-1). Codex may never complete one: it abandons
@@ -854,6 +859,7 @@ export class CodexSession implements HarnessSession {
     const body: BodyOf<'turn.completed'> = { t: 'turn.completed', turnId: t.turnId, status };
     if (t.usage !== undefined) body.usage = t.usage;
     if (error) body.error = error;
+    if (end) body.end = end;
     this.emit(body, { turnId: t.turnId, native });
     if (this.active === t) this.active = undefined;
     for (const [cid, ids] of this.clientIds) if (ids.every((id) => t.startInputs.includes(id) || t.steerInputs.has(id))) this.clientIds.delete(cid);

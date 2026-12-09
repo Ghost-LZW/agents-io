@@ -33,6 +33,7 @@ import {
   type RunSpec,
   type SessionEvent,
   type TurnContext,
+  type TurnEnd,
   type TurnProvenance,
 } from '@agents-io/protocol';
 import type { Hub } from './hub.js';
@@ -549,6 +550,11 @@ export interface CommandHooks {
   resolved?(turnId: string | null): void;
   /** An interrupt: the turn resolved the first time (`resolved`; null: none ran). Acts on it only, like `turnId`. */
   pinned?: string | null;
+  /**
+   * An interrupt the host issues itself under its caller's origin (a run's deadline, the daemon stopping): who
+   * the turn's `end.by` names, instead of the origin's kind (HC-11).
+   */
+  stopBy?: NonNullable<TurnEnd['by']>;
 }
 
 interface Queued {
@@ -591,6 +597,11 @@ interface ActiveTurn {
    */
   logged?: boolean;
   interruptRequested: boolean;
+  /**
+   * The lane asked the harness to stop this turn, and on whose behalf (`TurnEnd.by`; null: not known):
+   * the first ask. Its `turn.completed.end` names them unless the turn finished anyway (HC-11).
+   */
+  stopBy?: TurnEnd['by'] | null;
   deliveries: ReplyRoute[];
   consumed: Set<string>;
   /** The harness reported consuming inputs this turn was not given. */
@@ -748,6 +759,23 @@ const isNativeCommand = (i: InputRecord) => i.channelContext.nativeCommand === t
 
 const sameRoute = (a: ReplyRoute | null, b: ReplyRoute | null) =>
   (a === null && b === null) || (a !== null && b !== null && routeKey(a) === routeKey(b));
+
+/** On whose behalf an interrupt stops a turn (`TurnEnd.by`), by the origin that asked: a person, an agent; else not known (null). */
+const stopperOf = (o: Origin): TurnEnd['by'] | null => (o.kind === 'human' ? 'person' : o.kind === 'agent' ? 'agent' : null);
+
+/**
+ * A turn's `end` once the lane asked to stop it (`by`; null: on behalf of someone not known; undefined:
+ * not asked), HC-11: a turn that did not complete reads `interrupted` by them, whatever the harness
+ * said beyond that (it does not know who asked), unless it gave its own reason (a limit, a refusal) or
+ * its own `by` (its watchdog). A turn that completed anyway, or whose outcome is not known
+ * (`ambiguous`), keeps what the harness said.
+ */
+function stoppedEnd(b: BodyOf<'turn.completed'>, by: TurnEnd['by'] | null | undefined): TurnEnd | undefined {
+  if (by === undefined || (b.status !== 'interrupted' && b.status !== 'failed')) return b.end;
+  const e = b.end;
+  if (e && ((e.reason !== 'interrupted' && e.reason !== 'failed') || e.by !== undefined)) return e;
+  return { reason: 'interrupted', ...(by ? { by } : {}) };
+}
 
 /**
  * One per session; the single writer of its log and the only caller of its
@@ -2085,7 +2113,7 @@ export class Lane {
         // Queued once its admission is written (with `decided`, it may roll back).
         this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition: 'queued', ...pid(input), input } }, { ok: true, disposition: 'queued' }, decided));
         this.queue.unshift({ input, attempts: 0, at: Date.now() });
-        await this.interruptTurn(t);
+        await this.interruptTurn(t, stopperOf(input.origin));
         return { ok: true, disposition: 'queued' };
       }
     }
@@ -2277,7 +2305,7 @@ export class Lane {
         this.queue = this.queue.filter((q) => !cancel.includes(q));
       }
     }
-    if (t && stoppable) await this.interruptTurn(t);
+    if (t && stoppable) await this.interruptTurn(t, hooks?.stopBy ?? stopperOf(origin));
     else if (t) this.emit({ turnId: t.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt unsupported: this harness cannot be stopped from here; the queue was cleared, the turn goes on' } });
     this.notifyIdle();
     return { ok: true };
@@ -2331,11 +2359,12 @@ export class Lane {
       return;
     }
     this.emit({ turnId: t.turnId, level: 'detail', visibility: 'operators', body: { t: 'notice', code: 'live_profile', message: `turn ${t.turnId} carries a delegation planned ${planned} but runs under ${actual}; interrupted` } });
-    if (t.turnId === this.turn?.turnId) await this.interruptTurn(t).catch(() => undefined);
+    if (t.turnId === this.turn?.turnId) await this.interruptTurn(t, 'host').catch(() => undefined);
   }
 
   private async interruptStopped(turnId: string, inputIds: string[]): Promise<void> {
     this.emit({ turnId, level: 'detail', visibility: 'operators', body: { t: 'notice', code: 'loop_guard', message: `loop guard: turn ${turnId} carries stopped delegation ${inputIds.join(', ')}; interrupted` } });
+    if (this.turn?.turnId === turnId) this.turn.stopBy ??= 'host';
     try {
       await this.session?.interrupt(turnId);
     } catch {
@@ -2343,7 +2372,9 @@ export class Lane {
     }
   }
 
-  private async interruptTurn(t: ActiveTurn): Promise<void> {
+  /** `by`: on whose behalf (`TurnEnd.by`; null: not known), kept for the turn's end (the first ask holds). */
+  private async interruptTurn(t: ActiveTurn, by: TurnEnd['by'] | null): Promise<void> {
+    if (t.stopBy === undefined) t.stopBy = by;
     if (t.starting) {
       t.interruptRequested = true;
       return;
@@ -3426,8 +3457,9 @@ export class Lane {
           return this.pump();
         }
         if (danglingPark && !b.error) {
+          const end = stoppedEnd(b, 'host');
           this.emitHarness(e, gen, {
-            body: { ...b, error: { code: danglingPark.code, retryable: false, message: danglingPark.message } },
+            body: { ...b, error: { code: danglingPark.code, retryable: false, message: danglingPark.message }, ...(end ? { end } : {}) },
           });
         } else {
           this.emitHarness(e, gen);
@@ -3635,7 +3667,8 @@ export class Lane {
     const error = t.parkReason
       ? { code: t.parkReason.code, retryable: false, message: t.parkReason.message }
       : b.error;
-    const body = error !== undefined ? { ...b, status, error } : { ...b, status };
+    const end = stoppedEnd(b, t.parkReason ? 'host' : t.stopBy);
+    const body = { ...b, status, ...(error !== undefined ? { error } : {}), ...(end ? { end } : {}) };
     if (e) this.emitHarness(e, gen, { body });
     else this.emit({ turnId: t.turnId, body });
     this.o.onTurnCompleted?.(t.turnId, status, t.checked === true);

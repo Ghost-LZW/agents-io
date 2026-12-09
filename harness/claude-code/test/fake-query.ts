@@ -150,6 +150,7 @@ export const sdk = {
     is_error?: boolean;
     result?: string;
     terminal_reason?: string;
+    stop_reason?: string | null;
     errors?: string[];
     queued_turn_count?: number;
   }) => ({
@@ -160,7 +161,7 @@ export const sdk = {
     duration_api_ms: 5,
     num_turns: 1,
     result: p.result ?? '',
-    stop_reason: 'end_turn',
+    stop_reason: p.stop_reason !== undefined ? p.stop_reason : 'end_turn',
     total_cost_usd: 0.001,
     usage: { input_tokens: 10, output_tokens: 5 },
     modelUsage: {},

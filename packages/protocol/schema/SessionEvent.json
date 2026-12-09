@@ -1175,6 +1175,74 @@
                   "type": "string"
                 }
               }
+            },
+            "end": {
+              "type": "object",
+              "required": [
+                "reason"
+              ],
+              "properties": {
+                "reason": {
+                  "anyOf": [
+                    {
+                      "const": "finished",
+                      "type": "string"
+                    },
+                    {
+                      "const": "limit",
+                      "type": "string"
+                    },
+                    {
+                      "const": "declined",
+                      "type": "string"
+                    },
+                    {
+                      "const": "interrupted",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "limit": {
+                  "anyOf": [
+                    {
+                      "const": "context",
+                      "type": "string"
+                    },
+                    {
+                      "const": "output",
+                      "type": "string"
+                    },
+                    {
+                      "const": "turns",
+                      "type": "string"
+                    },
+                    {
+                      "const": "budget",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "by": {
+                  "anyOf": [
+                    {
+                      "const": "person",
+                      "type": "string"
+                    },
+                    {
+                      "const": "agent",
+                      "type": "string"
+                    },
+                    {
+                      "const": "host",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
             }
           }
         },

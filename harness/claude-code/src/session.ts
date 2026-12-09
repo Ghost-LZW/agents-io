@@ -11,10 +11,12 @@ import type {
   ItemSummary,
   RunSpec,
   SteerResult,
+  TurnEnd,
 } from '@agents-io/protocol';
 import { clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
+import { resultEnd } from './end.js';
 import { removeHoldTurnSnapshot, saveHoldTurnSnapshot, type HoldProcessClient } from './hold-client.js';
 import { addBoundedId, type HoldTurnSnapshot } from './hold-protocol.js';
 import { AsyncQueue } from './queue.js';
@@ -49,6 +51,20 @@ import { IDLE_CONTINUE, READ_ONLY_TOOLS, WATCHDOG_CONTINUE } from './watchdog.js
 
 type Status = 'completed' | 'interrupted' | 'failed' | 'ambiguous';
 type TurnError = { code: string; retryable: boolean; message?: string };
+
+/**
+ * Why a turn ended (`turn.completed.end`, INVARIANTS HC-11): the session's own watchdogs (the idle
+ * deadline, a first-byte timeout with no model left) say `interrupted` by `host`; an interrupt says
+ * `interrupted` (the lane names who asked); else what the CLI's last result reported, or `failed`.
+ * A turn the session cannot account for (`ambiguous`: the CLI exited) has none.
+ */
+function turnEndOf(t: { stalled?: TurnError; ended?: TurnEnd }, status: Status, error: TurnError | undefined): TurnEnd | undefined {
+  if (t.stalled || error?.code === 'idle_timeout' || error?.code === 'first_byte_timeout') return { reason: 'interrupted', by: 'host' };
+  if (status === 'interrupted') return { reason: 'interrupted' };
+  if (status === 'ambiguous') return undefined;
+  if (t.ended && !(status === 'failed' && t.ended.reason === 'finished')) return t.ended;
+  return status === 'failed' ? { reason: 'failed' } : undefined;
+}
 /** One message written to the CLI: a turn's inputs go as one (`toTurnMessage`), so a uuid stands for one or more inputs. */
 type Written = { inputIds: string[]; message: SDKUserMessage };
 
@@ -116,6 +132,8 @@ interface ActiveTurn {
   lastContextUsed?: number;
   lastContextModel?: string;
   usage?: unknown;
+  /** Why the CLI's last run of this turn stopped, from its result (`resultEnd`): the turn's `end` unless the session ended it itself. */
+  ended?: TurnEnd;
   finalText?: string;
   /**
    * Claude Code's running thinking-token estimate (`system/thinking_tokens`, one per streamed chunk):
@@ -1583,6 +1601,7 @@ export class ClaudeCodeSession implements HarnessSession {
     const ctx = buildClaudeContext(t.lastContextUsed, t.lastContextModel ?? this.model, m.modelUsage);
     this.emit({ t: 'usage', usage, ...(ctx ? { context: ctx } : {}) }, { native: m });
     t.usage = usage;
+    t.ended = resultEnd(m);
 
     let status: Status = 'completed';
     let error: TurnError | undefined;
@@ -1668,12 +1687,14 @@ export class ClaudeCodeSession implements HarnessSession {
       this.activeCompactionId = undefined;
     }
     this.lastCompaction = undefined;
+    const end = turnEndOf(t, status, error);
     this.emit({
       t: 'turn.completed',
       turnId: t.turnId,
       status,
       ...(t.usage !== undefined ? { usage: t.usage } : {}),
       ...(error ? { error } : {}),
+      ...(end ? { end } : {}),
     });
     for (const [u, id] of t.pending) this.stray.set(u, id);
     const leftovers = [...t.pending.keys()];

@@ -145,6 +145,37 @@ const TurnStatus = Type.Union([
 ]);
 
 /**
+ * Why a turn ended (`turn.completed.end`, feature `turn.end`, docs/HOSTS.md §4.49, INVARIANTS HC-11),
+ * as the harness reported it (its stop reason, its exit) or the host knows it (an interrupt it
+ * issued): never read from what the agent said, never asked of a model. A producer fills what it
+ * knows and leaves the rest out; no `end` at all means not known. It says why, `status` says how the
+ * turn's work stands (a turn a watchdog interrupted is `failed`, its `end` `interrupted` by `host`).
+ * A reader treats a value it does not know as absent.
+ */
+export const TurnEnd = Type.Object({
+  /**
+   * `finished`: the agent ended its turn itself. `limit`: a limit stopped it (`limit` says which).
+   * `declined`: the model refused to go on. `interrupted`: it was stopped from outside (`by` says
+   * who, when known). `failed`: an error ended it (`turn.completed.error` says which).
+   */
+  reason: Type.Union([Type.Literal('finished'), Type.Literal('limit'), Type.Literal('declined'), Type.Literal('interrupted'), Type.Literal('failed')]),
+  /**
+   * With `reason: "limit"`: the context window (`context`), the output tokens of one model response
+   * (`output`), the model requests or agent turns of one turn (`turns`), a spending budget (`budget`).
+   * Absent: the harness did not say which.
+   */
+  limit: Type.Optional(Type.Union([Type.Literal('context'), Type.Literal('output'), Type.Literal('turns'), Type.Literal('budget')])),
+  /**
+   * With `reason: "interrupted"`: who stopped it. `person`: a person's interrupt (an input from a
+   * `human` origin); `agent`: another agent's; `host`: the host itself (a watchdog, a run's
+   * deadline, an expired request parking the turn, a loop guard, the daemon stopping). Absent: not
+   * known (e.g. stopped in the harness's own terminal).
+   */
+  by: Type.Optional(Type.Union([Type.Literal('person'), Type.Literal('agent'), Type.Literal('host')])),
+});
+export type TurnEnd = Static<typeof TurnEnd>;
+
+/**
  * The pane an observed session runs in, in the multiplexer's own names (`server`: the herdr session
  * name, or the tmux socket; `id`: the pane id), so a display joins its own live terminal of that pane
  * to this session by `(server, id)` (observe-only §2.5, §9).
@@ -326,6 +357,8 @@ export const Body = Type.Union([
     status: TurnStatus,
     usage: Type.Optional(Type.Unknown()),
     error: Type.Optional(Type.Object({ code: Type.String(), retryable: Type.Boolean(), message: Type.Optional(Type.String()) })),
+    /** Why it ended, as far as the harness or the host knows (`TurnEnd`); absent: not known. */
+    end: Type.Optional(TurnEnd),
   }),
   T('text.delta', {
     delta: Type.String(),

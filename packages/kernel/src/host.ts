@@ -1081,7 +1081,9 @@ export class HostService implements HostFrames {
  * docs/HOSTS.md §4.30): the client frame `session.rename`, `SessionInfo.title` / `.titleSource`, `session.titled` in the
  * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `dispatches` (EX-9; docs/HOSTS.md §4.37):
  * durable dispatch records (`dispatched.list`, `RunStart.dispatchedBy`, `SessionCreateArgs.dispatchedBy`,
- * `KernelContext.dispatches.list`, `aio dispatched`) recording who dispatched whom, who waits, and the outcome. These are the
+ * `KernelContext.dispatches.list`, `aio dispatched`) recording who dispatched whom, who waits, and the outcome. `turn.end`
+ * (HC-11; docs/HOSTS.md §4.49): `turn.completed.end` says why a turn ended (finished, a limit, declined, interrupted and by
+ * whom, failed) as the harness reported it or the host knows it, and wait and feed notice blocks of a turn carry it. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -1163,6 +1165,7 @@ export const FEATURES = [
   'agents.list',
   'io.items',
   'sessions.filtered',
+  'turn.end',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */
