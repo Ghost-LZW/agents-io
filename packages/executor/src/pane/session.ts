@@ -1576,6 +1576,7 @@ export class PaneSession implements HarnessSession {
     let lastScreen: string | undefined;
     let lastMenu: PaneMenu | undefined;
     let lastDialog = false;
+    let justAnswered: { fp: string; until: number } | undefined;
 
     while (!this.closing && !this.done && this.phase !== 'ready') {
       if (!this.isAlive()) {
@@ -1605,8 +1606,7 @@ export class PaneSession implements HarnessSession {
           !this.herdrBlocked;
         if ((proved || idleNow) && lastScreen !== undefined && lastMenu === undefined && !lastDialog && !this.cards.isAnswering) break;
       }
-      const transcriptAdvanced = typeof this.readFrom === 'number' && this.transcriptSize() > this.readFrom;
-      if (!this.followed && !transcriptAdvanced && lastMenu && port?.key && this.tab && !this.cards.isAnswering && this.cards.card?.fp !== lastMenu.fp) {
+      if (!this.followed && lastMenu && port?.key && this.tab && !this.cards.isAnswering && this.cards.card?.fp !== lastMenu.fp) {
         const policy = launchAutoPolicy(lastMenu, launchCtx);
         if (policy.action === 'auto' && !this.autoAnsweredFps.has(lastMenu.fp)) {
           const cid = `l:${this.launchId ?? this.uuid ?? 'pane'}:${lastMenu.promptClass ?? 'launch'}:${lastMenu.fp}`;
@@ -1626,7 +1626,9 @@ export class PaneSession implements HarnessSession {
               ...(deps.cardsPace?.keyPollMs !== undefined ? { keyPollMs: deps.cardsPace.keyPollMs } : {}),
             });
             if (res === 'answered') {
-              this.autoAnsweredFps.add(lastMenu.fp);
+              const answeredFp = lastMenu.fp;
+              this.autoAnsweredFps.add(answeredFp);
+              justAnswered = { fp: answeredFp, until: Date.now() + Math.max(1500, pace.pollMs * 4) };
               deps.log?.('info', `pane ${this.where}: auto-answered ${lastMenu.promptClass ?? 'launch'} prompt at launch`);
               lastProgressAt = Date.now();
               lastScreen = undefined;
@@ -1642,9 +1644,16 @@ export class PaneSession implements HarnessSession {
           }
         }
       }
+      const settlingAutoAnswer =
+        justAnswered !== undefined &&
+        Date.now() < justAnswered.until &&
+        (lastMenu === undefined || lastMenu.fp === justAnswered.fp);
+      if (justAnswered !== undefined && (!settlingAutoAnswer || (lastMenu === undefined && !lastDialog && !this.herdrBlocked))) {
+        justAnswered = undefined;
+      }
       const isFeedback = lastScreen !== undefined && isFeedbackPrompt(this.kind, lastScreen);
-      const activeStartupPrompt = !isFeedback && (lastMenu !== undefined || lastDialog || this.herdrBlocked);
-      if (this.cards.busy || activeStartupPrompt) lastProgressAt = Date.now();
+      const activeStartupPrompt = !isFeedback && !settlingAutoAnswer && (lastMenu !== undefined || lastDialog || this.herdrBlocked);
+      if (this.cards.busy || activeStartupPrompt || settlingAutoAnswer) lastProgressAt = Date.now();
       const timedOut = Date.now() - lastProgressAt >= deps.settings.startTimeoutMs;
       if (!isFeedback && (activeStartupPrompt || timedOut)) {
         if (!this.waiting) this.waiting = true;
