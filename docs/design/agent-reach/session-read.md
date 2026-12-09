@@ -208,7 +208,8 @@ bounds, the frame and the exits. The executor's `aio` now maps `not_allowed` to 
   person at that socket (HOSTS §4.35), as before this change: the boundaries here bind an agent that
   keeps its pass or proves its process, and every agent on a machine with only an executor.
 - The read rate is the tell's (6 a minute) and is shared with own-item listings: an agent paging back
-  through a long session waits up to a minute between bursts. The refusal says when. Making the caps
-  visible to the agent and configurable is separate work on reach limits.
+  through a long session waits up to a minute between bursts. The refusal says when. The caps follow
+  `policy.reach` (`perMinute`, `perHour`), as the tell's do; `aio whoami --json` shows what is used of
+  the tell budget, not yet of the read budget.
 - A reader that works for its owner alone may still pass what it read to any session it can tell; those
   sessions are its owner's too, and the reading itself is in the record.
