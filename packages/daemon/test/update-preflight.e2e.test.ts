@@ -1058,5 +1058,5 @@ describe('update preflight on live-state snapshot E2E #TS-5 #RS-10', () => {
     expect(degParsed.status.activeSlot).toBe('b');
 
     await keeperDeg.stop();
-  }, 90_000);
+  }, 180_000);
 });

@@ -32,7 +32,7 @@ class CtxChannel extends FakeChannel {
 describe('media through the gateway blob store', () => {
   it('every channel gets the blob store, and inputs carry the reply summary of their channel', async () => {
     const dir = tmp();
-    const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, blobs: { dir: 'b', maxBytes: 1000 } }, { env: {}, baseDir: dir, cwd: dir });
+    const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, blobs: { dir: 'b', maxBytes: 1000 } }, { env: {}, baseDir: dir, cwd: dir });
     expect(base.blobs).toEqual({ dir: join(dir, 'b'), maxBytes: 1000 });
     const seen: InputRecord[] = [];
     const harness = new FakeHarness(async (t) => {

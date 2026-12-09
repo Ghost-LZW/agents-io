@@ -75,7 +75,7 @@ describe('gateway data files', () => {
     chmodSync(join(dir, 'old.sqlite'), 0o644);
     const warnings: string[] = [];
     for (const name of ['log.sqlite', 'old.sqlite']) {
-      const base = resolveConfig({ logPath: join(dir, name), blobs: { dir: join(d, 'blobs') } }, { env: {}, baseDir: d, cwd: d });
+      const base = resolveConfig({ dataDir: d, logPath: join(dir, name), blobs: { dir: join(d, 'blobs') } }, { env: {}, baseDir: d, cwd: d });
       const gw = await Gateway.start({ config: base, harness: new FakeHarness(), listen: false, logger: (lvl, msg) => lvl === 'warn' && warnings.push(msg) });
       await gw.stop();
       for (const f of [name, `${name}-wal`, `${name}-shm`]) if (existsSync(join(dir, f))) expect([f, mode(join(dir, f))]).toEqual([f, 0o600]);

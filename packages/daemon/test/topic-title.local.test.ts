@@ -110,6 +110,7 @@ async function titled(raw: Record<string, unknown>, o: { gate?: () => Promise<vo
   const fakes: Record<string, FakeHarness> = {};
   const base = resolveConfig(
     {
+      dataDir: dir,
       harnesses: { cx: { use: 'codex' }, cc: { use: 'claude-code' } },
       defaultHarness: 'cx',
       policy: { owners: ['fake:alice'] },

@@ -56,14 +56,16 @@ const lastRender = (rec: { msg: RenderedMessage; edits: RenderedMessage[] }) => 
 
 describe('end to end: channel → ingress → lane → harness → compositor → channel', () => {
   it('streams a card: send, throttled edits, finalize #DL-1 #DL-3 #DL-4b', async () => {
-    const w = world(async (t) => {
+    let w!: ReturnType<typeof world>;
+    w = world(async (t) => {
       const item = { itemId: 'i1', type: 'command' as const, title: 'ls src', status: 'running' as const };
       t.emit({ t: 'item.started', item });
-      await new Promise((r) => setTimeout(r, 15));
+      // Wait for the throttled edit carrying the running item instead of a fixed 15ms sleep (racy under CPU load).
+      await until(() => w.channel.sent[0]?.edits.some((m) => m.sections?.some((s) => s.text === '▶ ls src')) === true);
       t.emit({ t: 'item.completed', item: { ...item, status: 'completed' } });
       t.emit({ t: 'text.delta', delta: 'Found ', stream: 'answer' }, { durability: 'ephemeral', audience: 'answer' });
       t.emit({ t: 'text.snapshot', text: 'Found 3 files', final: false }, { audience: 'answer', durability: 'ephemeral' });
-      await new Promise((r) => setTimeout(r, 15));
+      await until(() => w.channel.sent[0]?.edits.some((m) => m.text === 'Found 3 files') === true);
       t.emit({ t: 'text.snapshot', text: 'Found 3 files.', final: true }, { audience: 'answer' });
     });
     const r = await w.channel.inject({ sender: alice, text: 'list files' });

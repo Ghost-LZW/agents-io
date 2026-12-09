@@ -30,7 +30,7 @@ async function start(chat: FakeChannel) {
     await held;
     t.emit({ t: 'text.snapshot', text: 'done', final: true }, { audience: 'answer' });
   });
-  const config = { ...resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir }, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
+  const config = { ...resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' }, cwd: dir }, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
   const gw = await Gateway.start({ config, harness, log: new MemorySessionLog(), channels: [{ adapter: chat }], logger: () => {}, listen: false });
   cleanups.push(() => gw.stop());
   await chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, conversation: { id: 'dm', kind: 'dm' }, text: 'work' });

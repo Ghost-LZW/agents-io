@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -41,19 +41,27 @@ interface Proc {
 }
 
 const procs: Proc[] = [];
+const detachedPids: number[] = [];
 
 function cleanEnv(over: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env };
-  delete base.AIO_CONFIG;
-  delete base.AIO_SOCKET;
-  delete base.AIO_SESSION_PASS;
-  delete base.AIO_SESSION_TOKEN;
-  delete base.AIO_EXEC_STATE;
-  delete base.AIO_EXEC_CONFIG;
-  delete base.AIO_TENANT;
-  delete base.CLAUDE_CONFIG_DIR;
-  delete base.CODEX_HOME;
-  delete base.ANTIGRAVITY_CLI_CONFIG_DIR;
+  for (const key of Object.keys(base)) {
+    if (
+      key.startsWith('AIO_') ||
+      key.startsWith('CLAUDE') ||
+      key.startsWith('CODEX_') ||
+      key.startsWith('ANTIGRAVITY_') ||
+      key.startsWith('ANTHROPIC_') ||
+      key.startsWith('OPENAI_') ||
+      key.startsWith('HERDR_') ||
+      key.startsWith('TMUX') ||
+      key.startsWith('ZELLIJ') ||
+      key.startsWith('WEZTERM_') ||
+      key.startsWith('KITTY_')
+    ) {
+      delete base[key];
+    }
+  }
   for (const [k, v] of Object.entries(over)) {
     if (v === undefined) delete base[k];
     else base[k] = v;
@@ -91,15 +99,38 @@ async function runCmd(
   return { code: p.child.exitCode, out: p.out(), err: p.err() };
 }
 
+/**
+ * Spawn a PTY-allocated stub inside a double-forked process (`ppid = 1`) so its ancestry never
+ * includes the test runner's own parent coding agent (which would mark it `parentSame` in real
+ * `ps` Discovery) or multiplexer pane.
+ */
 function spawnPtyStub(
   claudeStubPath: string,
   o: { cwd: string; env: Record<string, string | undefined> },
-): Proc {
+): void {
   const scriptArgs =
     process.platform === 'darwin'
       ? ['-q', '/dev/null', process.execPath, claudeStubPath]
       : ['-qec', `'${process.execPath.replace(/'/g, `'\\''`)}' '${claudeStubPath.replace(/'/g, `'\\''`)}'`, '/dev/null'];
-  return startProc('script', scriptArgs, o);
+  const launcher = `
+    const { spawn } = require('node:child_process');
+    const { writeSync } = require('node:fs');
+    const child = spawn('script', ${JSON.stringify(scriptArgs)}, {
+      cwd: ${JSON.stringify(o.cwd)},
+      detached: true,
+      stdio: 'ignore',
+      env: process.env,
+    });
+    if (child.pid) writeSync(1, String(child.pid) + '\\n');
+    child.unref();
+  `;
+  const r = spawnSync(process.execPath, ['-e', launcher], {
+    cwd: o.cwd,
+    encoding: 'utf8',
+    env: cleanEnv(o.env),
+  });
+  const pid = Number.parseInt((r.stdout ?? '').trim(), 10);
+  if (Number.isFinite(pid) && pid > 0) detachedPids.push(pid);
 }
 
 async function ctlCall<T = unknown>(ctlSock: string, payload: Record<string, unknown>, timeoutMs = 25_000): Promise<T> {
@@ -445,6 +476,7 @@ beforeAll(async () => {
         enabled: true,
         harnesses: ['claude-code'],
         claudeConfigDirs: [remoteClaudeDir],
+        herdr: 'off',
       },
       harnesses: {
         hostedBridge: {
@@ -544,6 +576,15 @@ afterAll(async () => {
   for (const c of [remoteCtl, hostedCtl]) {
     if (c && existsSync(c)) await ctlCall(c, { op: 'quit' }).catch(() => undefined);
   }
+  for (const pid of detachedPids) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+    }
+  }
   for (const p of procs) {
     if (p.child.exitCode === null) {
       try {
@@ -558,6 +599,15 @@ afterAll(async () => {
         : Promise.race([p.exited, new Promise<void>((r) => setTimeout(r, 2_000))]),
     ),
   );
+  for (const pid of detachedPids) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+  }
   for (const p of procs) {
     if (p.child.exitCode === null) {
       try {

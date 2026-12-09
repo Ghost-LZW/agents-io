@@ -39,7 +39,7 @@ async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'aio-wl-'));
   mkdirSync(join(dir, 'work'));
   const base = resolveConfig(
-    { policy: { owners: ['lark-bot:on_alice'] }, local: { principal: 'me' }, cwd: join(dir, 'work'), agents: { dev: { harness: 'claude-code', mode: 'task' }, chat: { harness: 'claude-code' } }, defaultAgent: 'chat' },
+    { dataDir: dir, policy: { owners: ['lark-bot:on_alice'] }, local: { principal: 'me' }, cwd: join(dir, 'work'), agents: { dev: { harness: 'claude-code', mode: 'task' }, chat: { harness: 'claude-code' } }, defaultAgent: 'chat' },
     { env: {}, baseDir: dir, cwd: dir },
   );
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };

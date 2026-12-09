@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { FakeHarness } from '@agents-io/testkit';
 import { isCredential, resolveConfig } from '../src/defaults.js';
 import { daemon, tmp } from './helpers.js';
 
@@ -29,7 +30,7 @@ describe('operator-set host token (host.tokenFile / --token-file)', () => {
     writeFileSync(b, 'b'.repeat(32), { mode: 0o600 });
     const { Gateway } = await import('../src/defaults.js');
     const config = resolveConfig({ dataDir: dir, logPath: ':memory:', host: { tokenFile: a } }, { env: {}, baseDir: dir, cwd: dir });
-    const gw = await Gateway.start({ config, listen: false, tokenFile: b, logger: () => {} });
+    const gw = await Gateway.start({ config, harness: new FakeHarness(), listen: false, tokenFile: b, logger: () => {} });
     expect(gw.token).toBe('b'.repeat(32));
     await gw.stop();
   });

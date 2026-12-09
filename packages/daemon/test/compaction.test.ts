@@ -101,7 +101,7 @@ describe('session.compacted protocol, proxy filter, tiering, U20 withholding, an
       }
       t.emit({ t: 'text.snapshot', text: 'Third turn.', final: true }, { audience: 'answer' });
     });
-    const config = { ...resolveConfig({}, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
+    const config = { ...resolveConfig({ dataDir: dir }, { env: {}, baseDir: dir, cwd: dir }), socketPath: join(dir, 'run', 'aio.sock') };
     const gw = await Gateway.start({ config, harness, log, logger: () => {} });
     cleanups.push(() => gw.stop());
 

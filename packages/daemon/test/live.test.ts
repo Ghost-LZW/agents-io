@@ -156,7 +156,7 @@ async function setup(
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'aio-live-'));
   // The meetings these tests join are preregistered destinations (DL-5: live_join asks Policy.outbound).
   const routes = ['42', '43', '5', '6', '7', '8', '9', 'busy', 'slow1', 'slow2'].map((t) => `fake:default:meeting:${t}`);
-  const base = resolveConfig({ policy: { owners: ['fake:alice'], routes }, local: { principal: 'me' }, outputTools: true }, { env: {}, baseDir: dir, cwd: dir });
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'], routes }, local: { principal: 'me' }, outputTools: true }, { env: {}, baseDir: dir, cwd: dir });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };
   const chat = o.chat ?? new MeetingChannel('fake');
   const harness = o.harness ?? new LiveFakeHarness(script);
@@ -405,7 +405,7 @@ describe('live: ends, transports and destinations', () => {
   it('a live outlives its channel: once no running channel can open a live, live_say and live_leave are still offered while it runs, and live_leave ends both sides #LN-4 #CF-6', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-live-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const base = resolveConfig({ policy: { owners: ['fake:alice'], routes: ['meet:default:meeting:42'] }, local: { principal: 'me' }, outputTools: true }, { env: {}, baseDir: dir, cwd: dir });
+    const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'], routes: ['meet:default:meeting:42'] }, local: { principal: 'me' }, outputTools: true }, { env: {}, baseDir: dir, cwd: dir });
     const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };
     const t = toolTurns({ join: ['live_join', { target: '42', channel: 'meet' }], say: ['live_say', { text: 'still here' }], leave: ['live_leave', {}], again: ['live_leave', {}] });
     // The chat cannot open a live; lives open on `meet`, whose start fails later (the platform refuses it).

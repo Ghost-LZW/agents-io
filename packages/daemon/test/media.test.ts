@@ -36,7 +36,7 @@ describe('media through the gateway blob store', () => {
   it('wires the default harness to the initialized blob store #MD-1', async () => {
     const dir = tmp();
     const config = resolveConfig(
-      { harnesses: { codex: { use: 'codex' } }, defaultHarness: 'codex', local: { principal: 'me' } },
+      { dataDir: dir, harnesses: { codex: { use: 'codex', executable: join(dir, 'missing-codex'), home: join(dir, 'codex-home') } }, defaultHarness: 'codex', local: { principal: 'me' } },
       { env: {}, baseDir: dir, cwd: dir },
     );
     const gw = await Gateway.start({ config, log: new MemorySessionLog(), listen: false, logger: () => {} });

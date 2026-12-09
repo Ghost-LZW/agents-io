@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { BodyOf, SessionEvent } from '@agents-io/protocol';
 import { SqliteSessionLog, rejectionNotice } from '@agents-io/session';
 import { CodexHarness } from '@agents-io/harness-codex';
-import { FakeChannel, fakeEnvelope } from '@agents-io/testkit';
+import { FakeChannel, FakeHarness, fakeEnvelope } from '@agents-io/testkit';
 import { FakeAppServer } from '../../../harness/codex/test/fake-app-server.js';
 import { Gateway, InstanceHarness, resolveConfig } from '../src/defaults.js';
 import { cleanups, daemon, tmp, until } from './helpers.js';
@@ -104,7 +104,7 @@ describe('inputs left when the daemon stops or crashes (INVARIANTS IN-1, RS-6, W
       duringStartResult = await ctx.emit(fakeEnvelope({ channel: 'fake', id: 'early', sender: alice, text: 'too early' }));
       return origStart(ctx);
     };
-    const gw = await Gateway.start({ config, channels: [{ adapter: chat }], logger: () => {} });
+    const gw = await Gateway.start({ config, harness: new FakeHarness(), channels: [{ adapter: chat }], logger: () => {} });
     cleanups.push(() => gw.stop());
     expect(duringStartResult).toEqual({ accepted: false, error: 'gateway starting' });
     // After startup completes, inbound is accepted normally.

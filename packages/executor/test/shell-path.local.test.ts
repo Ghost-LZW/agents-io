@@ -145,10 +145,12 @@ echo '{"id":"cli:ok","result":{}}'
     const prevPath = process.env.PATH;
     const prevHome = process.env.HOME;
     const prevShell = process.env.SHELL;
+    const prevZdotdir = process.env.ZDOTDIR;
     try {
       process.env.PATH = '/usr/bin:/bin';
       process.env.HOME = home;
       process.env.SHELL = '/bin/sh';
+      delete process.env.ZDOTDIR;
       resetLoginShellPathCache();
 
       const paneHerdr = new PaneHerdr();
@@ -161,6 +163,8 @@ echo '{"id":"cli:ok","result":{}}'
       process.env.PATH = prevPath;
       process.env.HOME = prevHome;
       process.env.SHELL = prevShell;
+      if (prevZdotdir === undefined) delete process.env.ZDOTDIR;
+      else process.env.ZDOTDIR = prevZdotdir;
       resetLoginShellPathCache();
     }
   });

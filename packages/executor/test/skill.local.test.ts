@@ -18,12 +18,18 @@ function makeHomeEnv(prefix = 'aio-exec-skill-'): { root: string; home: string; 
   CLEANUP.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home');
   const stateHome = join(root, 'xdg-state');
+  const configHome = join(root, 'xdg-config');
   mkdirSync(home, { recursive: true, mode: 0o755 });
   return {
     root,
     home,
     stateHome,
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: stateHome },
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: home,
+      XDG_STATE_HOME: stateHome,
+      XDG_CONFIG_HOME: configHome,
+    },
   };
 }
 
@@ -74,6 +80,16 @@ describe('executor aio skill launcher & join hint #SK-1', () => {
       { path: join(home, '.agents', 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'current' },
       { path: join(execCfgDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'), state: 'absent' },
     ]);
+
+    // collectExecutorSkillOptions without --config or XDG_CONFIG_HOME honours env.HOME (never process.env.HOME).
+    const defaultCfgDir = join(home, '.config', 'aio-exec');
+    mkdirSync(defaultCfgDir, { recursive: true, mode: 0o755 });
+    writeFileSync(
+      join(defaultCfgDir, 'config.json'),
+      JSON.stringify({ hosts: {}, harnesses: { viaHome: { use: 'claude-code', configDir: execCfgDir } } }),
+    );
+    const homeOnlyOpts = await collectExecutorSkillOptions({ env: { PATH: env.PATH, HOME: home, XDG_STATE_HOME: env.XDG_STATE_HOME } });
+    expect(homeOnlyOpts.instanceDirs).toEqual({ configDir: [execCfgDir] });
 
     // Remove shared skill so aio exec join sees !hasCurrentSkill and prints one-line hint.
     removeSkill({ home, env });

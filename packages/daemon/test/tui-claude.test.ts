@@ -21,7 +21,7 @@ const alice = { channelUserId: 'alice', evidence: 'platform_signed' as const };
 
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'aio-tuic-'));
-  const base = resolveConfig({ policy: { owners: ['fake:alice'], ownerSessionKey: 'main' }, local: { principal: 'fake:alice' } }, { env: {}, baseDir: dir, cwd: dir });
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'], ownerSessionKey: 'main' }, local: { principal: 'fake:alice' } }, { env: {}, baseDir: dir, cwd: dir });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };
   const chat = new FakeChannel('fake');
   // Stands in for the headless claude-code adapter of the instance: like it, its terminal UI takes the session over (Claude Code's own takeover).

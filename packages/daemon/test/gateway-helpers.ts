@@ -26,7 +26,7 @@ export async function until<T>(get: () => T | undefined | false, ms = 3000): Pro
 /** A gateway over an in-memory log, a FakeChannel `fake` (owner fake:alice) and a FakeHarness. */
 export async function setup(o: { script?: FakeTurnScript; policy?: Partial<Policy> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aio-gw-'));
-  const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir });
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };
   const chat = new FakeChannel('fake');
   const harness = new FakeHarness(o.script);

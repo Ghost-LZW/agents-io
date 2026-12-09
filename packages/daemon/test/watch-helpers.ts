@@ -8,7 +8,7 @@ export const eve = { channelUserId: 'eve', evidence: 'platform_signed' as const 
 export const group = { id: 'g1', kind: 'group' as const };
 
 export function config(dir: string, raw: Record<string, unknown> = {}): Config {
-  const base = resolveConfig({ policy: { owners: ['fake:alice'] }, local: { principal: 'me', session: 'main' }, logPath: join(dir, 'log.sqlite'), ...raw }, { env: {}, baseDir: dir, cwd: dir });
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me', session: 'main' }, logPath: join(dir, 'log.sqlite'), ...raw }, { env: {}, baseDir: dir, cwd: dir });
   return { ...base, socketPath: join(dir, 'run', 'aio.sock') };
 }
 

@@ -36,7 +36,7 @@ async function setup(harness: FakeHarness) {
   const dir = mkdtempSync(join(tmpdir(), 'aio-tui-'));
   // A Codex instance (the fake harness stands in for it): its TUI joins, it does not take over.
   const base = resolveConfig(
-    { harnesses: { codex: { use: 'codex', transport: { kind: 'unix', spawn: 'none', path: join(dir, 'x.sock') } } }, policy: { owners: ['fake:alice'], ownerSessionKey: 'main' }, local: { principal: 'fake:alice' } },
+    { dataDir: dir, harnesses: { codex: { use: 'codex', transport: { kind: 'unix', spawn: 'none', path: join(dir, 'x.sock') } } }, policy: { owners: ['fake:alice'], ownerSessionKey: 'main' }, local: { principal: 'fake:alice' } },
     { env: {}, baseDir: dir, cwd: dir },
   );
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };

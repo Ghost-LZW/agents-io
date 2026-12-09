@@ -707,9 +707,11 @@ async function ensureCliTenantChannelRegistry(t: CliTenant): Promise<ChannelRegi
   return t.channelRegistry;
 }
 
+let cliBaseEnv: NodeJS.ProcessEnv = process.env;
+
 /** The environment a command a module or a kind adds gets: for a tenant not in `tenants.local`, its own env file only (TN-3). */
 function cliEnv(): NodeJS.ProcessEnv {
-  if (!cliTenant || cliTenant.local) return process.env;
+  if (!cliTenant || cliTenant.local) return cliBaseEnv;
   return tenantEnv(join(dirname(cliTenant.path), '.env.live'));
 }
 
@@ -1051,7 +1053,7 @@ async function serve(a: CliArgs): Promise<number> {
   if (presets.length) console.error(`[aio] presets: ${presets.join(', ')} (/preset <name> in a chat switches its session)`);
   console.error(`[aio] channels: ${c.channels.map((ch) => ch.type).join(', ') || 'none'}; owners: ${c.policy.owners.length}`);
   if (gw.console) console.error(`[aio] console API on ${gw.console.url} (login link: aio console-link)`);
-  const skillHint = serveSkillHint({ configPath: c.source?.path, env: process.env });
+  const skillHint = serveSkillHint({ configPath: c.source?.path, env: cliEnv() });
   if (skillHint) console.error(skillHint);
   const stopped = new Promise<void>((done) => {
     let stopping = false;
@@ -7059,6 +7061,16 @@ async function runSecretCommand(argv: string[], env: NodeJS.ProcessEnv = process
 }
 
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const prevBaseEnv = cliBaseEnv;
+  cliBaseEnv = env;
+  try {
+    return await runMain(argv, env);
+  } finally {
+    cliBaseEnv = prevBaseEnv;
+  }
+}
+
+async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   // The executor's operations: everything after `exec` is its own (options too), handed over as is.
   if (argv[0] === 'exec') return handOver(argv.slice(1));
   // `--tenant` (or $AIO_TENANT): every command, a module's too, against that tenant's home.
