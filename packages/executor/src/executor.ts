@@ -221,6 +221,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       launched,
       log: o.log,
       herdr,
+      sessionFiles,
       ...(o.observe?.ps ? { ps: o.observe.ps } : {}),
       ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}),
       ...(o.observe?.pace ? { pace: o.observe.pace } : {}),

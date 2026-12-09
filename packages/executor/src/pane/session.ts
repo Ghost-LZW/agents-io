@@ -19,7 +19,7 @@ import {
   type RunSpec,
   type SteerResult,
 } from '@agents-io/protocol';
-import { ensurePrivateDirectory, type ExecutorBlobClient } from '../blobs.js';
+import type { ExecutorBlobClient } from '../blobs.js';
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { expandHome } from '../paths.js';
@@ -27,8 +27,11 @@ import { shortenHome } from '../query.js';
 import { fileKeyOf, procStat } from '../observe/discover.js';
 import { answerLaunchPrompt, harnessLabel, PaneCards, textNamesDir, type CardsPace } from '../observe/cards.js';
 import {
+  attachDirOf,
+  attachmentStager,
   checkPaneIdleEmpty,
   delayFor,
+  ensureAttachDir,
   fingerprint,
   holdsOurs,
   INPUT_PACE,
@@ -722,6 +725,8 @@ export class PaneSession implements HarnessSession {
           })
         : undefined;
     const paneNow = (): InputPane | undefined => (this.phase === 'ready' ? paneHandle() : undefined);
+    // Attachments are staged as for an observed session (one input path): into this binding's directory.
+    const stage = attachmentStager(o.deps.blobs, () => this.ensureAttachDir());
     this.input = new PaneInput({
       kind: this.kind,
       inputLine: initReader.inputLine,
@@ -729,16 +734,7 @@ export class PaneSession implements HarnessSession {
       step: (st) => port!.step(st),
       emit: (events) => this.signal(events),
       nativeId: () => this.uuid,
-      ...(o.deps.blobs
-        ? {
-            stageAttachment: (block: MediaBlock) => {
-              if (!o.deps.blobs!.available) throw new Error('host does not support blob transfer');
-              const dir = this.ensureAttachDir();
-              if (!dir) throw new Error('session attachments directory is unavailable');
-              return o.deps.blobs!.stageForSession(dir, block);
-            },
-          }
-        : {}),
+      ...(stage ? { stageAttachment: stage } : {}),
       ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
       ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
     });
@@ -781,14 +777,8 @@ export class PaneSession implements HarnessSession {
   private ensureAttachDir(): string | undefined {
     const base = this.o.deps.sessionFiles;
     if (!base) return undefined;
-    const attachRoot = join(base, 'attachments');
-    if (!this.attachDir) {
-      const safeBid = this.o.args.sessionKey.replace(/[^A-Za-z0-9._-]/g, '_');
-      this.attachDir = join(attachRoot, safeBid);
-    }
-    ensurePrivateDirectory(attachRoot);
-    ensurePrivateDirectory(this.attachDir);
-    return this.attachDir;
+    this.attachDir ??= attachDirOf(base, this.o.args.sessionKey);
+    return ensureAttachDir(this.attachDir);
   }
 
   private addDataDirs(dirs: readonly string[]): void {
