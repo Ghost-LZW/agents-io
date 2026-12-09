@@ -902,4 +902,75 @@ describe('journal compaction, O(1) indexing, and async scanner', () => {
     expect((evSync.e.body as { text: string }).text).toBe(splitText);
     jSync.close();
   });
+
+  it('preserves PaneRecord.hand and PaneRecord.ended across compaction and prunes completed closes of ended/hand-superseded tabs #RS-10', async () => {
+    const dir = join(tmp(), 'compact-pane-hand');
+    const j = Journal.open(dir);
+    const esid1 = `e_${'1'.repeat(26)}`;
+    const esid2 = `e_${'2'.repeat(26)}`;
+
+    // 1. Launch tab w1:p1, idle-close it, emit closed event (marks pane.ended = true).
+    j.append({ k: 'tab', bid: B1, cid: 'c_tab1', kind: 'claude-code' });
+    j.append({ k: 'tab.done', bid: B1, cid: 'c_tab1', server: 'default', tab: 'w1:t1', pane: 'w1:p1' });
+    j.append({ k: 'launch', bid: B1, cid: 'c_tab1', server: 'default', pane: 'w1:p1', pid: 1111, start: 100, uuid: 'nat-1', launchId: 'l1' });
+    j.append({ k: 'bind', bid: B1, esid: esid1, gen: 1, he: 1, harness: 'claude', open: { harness: 'claude', run, pane: { start: 'turn' } }, nativeId: 'nat-1' });
+    j.append({ k: 'close', bid: B1, cid: 'idle:c_tab1:1', tab: 'c_tab1', why: 'idle', pid: 1111, start: 100 });
+    j.append({ k: 'close.done', bid: B1, cid: 'idle:c_tab1:1', result: 'gone' });
+    j.append({
+      k: 'ev',
+      bid: B1,
+      esid: esid1,
+      gen: 1,
+      x: 1,
+      cls: 'A',
+      e: ev({ t: 'notice', code: 'other', message: 'closed herdr w1:p1 (asked by idle)' }),
+      closed: { reason: 'closed herdr w1:p1 (asked by idle)' },
+    });
+    j.append({ k: 'ack', bid: B1, x: 1 });
+    expect(j.panes.get(B1)?.ended).toBe(true);
+    expect(j.bindings.get(B1)?.ended).toBe(true);
+
+    // 2. Follow a hand-opened terminal w2:p9 under a fresh esid2.
+    j.append({
+      k: 'bind',
+      bid: B1,
+      esid: esid2,
+      gen: 2,
+      he: 1,
+      harness: 'claude',
+      open: { harness: 'claude', run, pane: { start: 'turn' } },
+      nativeId: 'nat-1',
+      hand: { server: 'default', pane: 'w2:p9', terminal: 'term-9', pid: 9999, start: 200 },
+    });
+    expect(j.bindings.get(B1)?.ended).toBeUndefined();
+    expect(j.panes.get(B1)?.hand).toEqual({ server: 'default', pane: 'w2:p9', terminal: 'term-9', pid: 9999, start: 200 });
+    expect(j.panes.get(B1)?.ended).toBe(true);
+
+    // 3. Compact and reopen: hand & ended survive, old completed idle close is pruned!
+    j.compact();
+    expect(j.closes.has('idle:c_tab1:1')).toBe(false);
+    j.close();
+
+    const reopened = await Journal.openAsync(dir, { autoCompact: false });
+    expect(reopened.panes.get(B1)?.hand).toEqual({ server: 'default', pane: 'w2:p9', terminal: 'term-9', pid: 9999, start: 200 });
+    expect(reopened.panes.get(B1)?.ended).toBe(true);
+    expect(reopened.closes.has('idle:c_tab1:1')).toBe(false);
+    expect(reopened.bindings.get(B1)?.esid).toBe(esid2);
+
+    // 4. Hand terminal exits: ev.closed clears hand while preserving ended.
+    reopened.append({
+      k: 'ev',
+      bid: B1,
+      esid: esid2,
+      gen: 2,
+      x: 2,
+      cls: 'A',
+      e: ev({ t: 'notice', code: 'other', message: 'the agent in herdr w2:p9 exited' }),
+      closed: { reason: 'the agent in herdr w2:p9 exited' },
+    });
+    expect(reopened.panes.get(B1)?.hand).toBeUndefined();
+    expect(reopened.panes.get(B1)?.ended).toBe(true);
+    expect(reopened.bindings.get(B1)?.ended).toBe(true);
+    await reopened.closeAsync();
+  });
 });

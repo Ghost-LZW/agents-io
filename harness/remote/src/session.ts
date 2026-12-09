@@ -17,6 +17,7 @@ import {
   type SessionEnvSupport,
   type SteerResult,
   type Decision,
+  type ExecEv,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
@@ -371,6 +372,9 @@ export class RemoteHarness implements HarnessAdapter {
     if (openVal?.started || openVal?.tab) {
       session.started = { ...(openVal.started ?? {}), ...(openVal.tab ? { tab: openVal.tab } : {}) };
     }
+    if (typeof openVal?.esid === 'string') {
+      session.setOpenBinding(openVal.esid, openVal.mode);
+    }
     session.setPanePending(
       openVal?.paneStart?.state === 'pending',
       typeof openVal?.esid === 'string' ? openVal.esid : undefined,
@@ -401,6 +405,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
   private ending = false;
   private panePending = false;
   private pendingEsid: string | undefined;
+  private boundEsid: string | undefined;
+  private openMode: string | undefined;
+  private openAnswered = false;
+  private readonly supersededEsids = new Set<string>();
   private observeEndCause: ObserveCloseCause | undefined;
 
   constructor(
@@ -434,11 +442,67 @@ export class RemoteSession implements HarnessSession, BindingSession {
     return !this.ended && !this.panePending;
   }
 
+  /** Detach locally without sending a remote `close` command (used when re-probing a pending pane session, RS-10). */
+  detachSession(): void {
+    this.end();
+  }
+
+  /** Record the compute binding established by this session's `open` answer (`esid` and `mode`). */
+  setOpenBinding(esid: string, mode?: string): void {
+    this.openAnswered = true;
+    if (mode !== undefined) this.openMode = mode;
+    if (this.boundEsid !== undefined && this.boundEsid !== esid) {
+      this.supersededEsids.add(this.boundEsid);
+    }
+    if (this.initialEsid !== undefined && this.initialEsid !== esid) {
+      this.supersededEsids.add(this.initialEsid);
+    }
+    this.boundEsid = esid;
+  }
+
   /** Mark whether a pane-hosted session is waiting on a deferred tab launch (`paneStart.state === 'pending'`). */
   setPanePending(pending: boolean, esid?: string): void {
     this.panePending = pending;
     if (esid !== undefined) this.pendingEsid = esid;
     else if (!pending) this.pendingEsid = undefined;
+  }
+
+  /**
+   * Single host fencing rule for binding-lifecycle events (`session.bound`, `session.closing`, `ev.closed`,
+   * and clearing `panePending`; RS-10):
+   * an event updates this session's placement or ends its live binding only when it belongs to this session's
+   * current generation (`ev.gen >= this.gen`) and current compute binding (`ev.esid === boundEsid`).
+   * Events from an older generation or a non-current compute binding are acked and ignored for placement and
+   * live-binding state so stale tab/binding events never overwrite or close a newer binding.
+   */
+  private isBindingEventCurrent(ev: ExecEv, bodyType: string): boolean {
+    if (this.supersededEsids.has(ev.esid) || this.route.supersededEsids.has(ev.esid)) return false;
+    const expectedEsid = this.boundEsid ?? this.pendingEsid;
+    if (ev.gen < this.gen) {
+      if (this.observe && !this.openAnswered && ev.closed !== undefined && this.initialEsid !== undefined && ev.esid === this.initialEsid) {
+        return true;
+      }
+      if (this.openMode === 'rebound' && !ev.closed && !this.panePending && expectedEsid !== undefined && ev.esid === expectedEsid) {
+        return true;
+      }
+      return false;
+    }
+    if (expectedEsid === undefined) {
+      if (bodyType === 'session.bound' && !ev.closed) {
+        if (this.initialEsid !== undefined && this.initialEsid !== ev.esid) {
+          this.supersededEsids.add(this.initialEsid);
+        }
+        this.boundEsid = ev.esid;
+      }
+      return true;
+    }
+    if (ev.esid === expectedEsid) return true;
+    if (!this.panePending && !ev.closed && bodyType === 'session.bound') {
+      this.supersededEsids.add(expectedEsid);
+      this.boundEsid = ev.esid;
+      return true;
+    }
+    return false;
   }
 
   /** Inside the session layer's log transaction (§6.2): the dispatch commits with `turn.started`. */
@@ -614,6 +678,15 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       if (ev.x <= r.pulledX) continue; // already handed to the lane in this process
       r.pulledX = ev.x;
+      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
+      const bodyType = typeof rawBody.t === 'string' ? rawBody.t : '';
+      const isBindingLifecycle = bodyType === 'session.bound' || bodyType === 'session.closing' || ev.closed !== undefined;
+      if (isBindingLifecycle && !this.isBindingEventCurrent(ev, bodyType)) {
+        // Stale binding-lifecycle event (older generation or non-current compute binding):
+        // drop and ack without touching route.esid, session placement, panePending, or the live session (RS-10).
+        this.host.droppedX(this.bid, ev.x);
+        continue;
+      }
       const known = r.nativeId;
       const out = filterExecutorEvent(ev, jid, {
         machineId: this.machine.machine_id,
@@ -625,11 +698,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
         ...(this.observe ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
-      const rawBody = ev.e.body as { t?: unknown; requestId?: unknown; requireHuman?: unknown; observe?: { pane?: unknown }; turnId?: unknown };
       if (this.panePending) {
-        const expectedEsid = this.pendingEsid ?? this.route.esid;
-        const freshFrame = ev.gen >= this.gen && (expectedEsid === undefined || ev.esid === expectedEsid);
-        if (freshFrame) {
+        if (this.isBindingEventCurrent(ev, bodyType)) {
           const isLiveBound = rawBody.t === 'session.bound' && rawBody.observe?.pane !== undefined && out.event !== undefined;
           const isLiveReady = rawBody.t === 'session.ready' && out.event !== undefined;
           const isLiveTurn =

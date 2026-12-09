@@ -595,6 +595,11 @@ export interface HarnessSession {
    * a closed or exited pane-hosted session reopened to wait for its next turn). Absent means `true`.
    */
   processLive?(): boolean;
+  /**
+   * Detach a non-live placeholder session locally without sending a remote `close` command
+   * (used when re-probing a deferred/pending pane session to follow a hand-opened terminal, RS-10).
+   */
+  detachSession?(): void;
   /** What this open learned about the harness start (feature `session.info`, SI-3). */
   readonly started?: HarnessSessionStarted;
   /** OS PID of the dedicated child process running this session, when applicable. */

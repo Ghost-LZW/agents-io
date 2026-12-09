@@ -61,7 +61,7 @@ export type JournalRecord =
    * terminal UI exited, with no session (its next `startTurn` opens one, and a tab): never followed
    * at start; cleared by the next `tab` of that binding.
    */
-  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true }
+  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true; hand?: HandPaneRecord }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
   | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string }; obs?: ObsRecordCursor }
@@ -157,6 +157,15 @@ export type JournalRecord =
     }
   | { k: 'turn.snap'; bid: string; turn: TurnRecord };
 
+/** A hand-opened herdr terminal followed by a driven pane binding (persisted across executor restarts, RS-10). */
+export interface HandPaneRecord {
+  server: string;
+  pane: string;
+  terminal?: string;
+  pid: number;
+  start?: number;
+}
+
 /** What the journal knows of a binding's pane start (the last open that asked for one). */
 export interface PaneRecord {
   bid: string;
@@ -176,6 +185,10 @@ export interface PaneRecord {
   resume?: true;
   /** Its binding was opened to start again, with no session yet (`bind` with `paneAgain`, step 1c). */
   again?: true;
+  /** Hand-opened terminal currently followed by this pane binding (cleared on exit, `paneAgain`, or new tab launch). */
+  hand?: HandPaneRecord;
+  /** The launched tab (`cid`) already emitted its terminal `closed` event; never re-emitted on restart. */
+  ended?: true;
 }
 
 /** A tab a pane start opened (§5.7): what proves it this executor's own. */
@@ -1208,7 +1221,7 @@ export class Journal {
       }
     }
     for (const pane of this.panes.values()) {
-      records.push({ k: 'pane.snap', pane: { ...pane } });
+      records.push({ k: 'pane.snap', pane: { ...pane, ...(pane.hand ? { hand: { ...pane.hand } } : {}) } });
     }
     for (const tab of this.tabs.values()) {
       records.push({ k: 'tab.snap', tab: { ...tab } });
@@ -1317,9 +1330,11 @@ export class Journal {
 
     const compactedCloses: Array<[string, CloseRecord]> = [];
     for (const [cid, c] of this.closes) {
+      const pane = this.panes.get(c.bid);
+      const activeTabClose = pane !== undefined && pane.cid === c.tab && !pane.ended && !pane.hand;
       const referenced =
         !c.done ||
-        this.panes.get(c.bid)?.cid === c.tab ||
+        activeTabClose ||
         this.tabs.has(tabKey(c.bid, c.tab)) ||
         keptResultKeys.has(tabKey(c.bid, c.cid));
       if (referenced) {
@@ -1496,7 +1511,7 @@ export class Journal {
         this.obsCursors.set(rec.key, rec.obs);
         return;
       case 'pane.snap':
-        this.panes.set(rec.pane.bid, { ...rec.pane });
+        this.panes.set(rec.pane.bid, { ...rec.pane, ...(rec.pane.hand ? { hand: { ...rec.pane.hand } } : {}) });
         return;
       case 'tab.snap':
         this.tabs.set(tabKey(rec.tab.bid, rec.tab.cid), { ...rec.tab });
@@ -1551,6 +1566,8 @@ export class Journal {
         if (p) {
           if (rec.paneAgain) p.again = true;
           else delete p.again;
+          if (rec.hand) p.hand = { ...rec.hand };
+          else delete p.hand;
         }
         const b = this.bindings.get(rec.bid);
         const pre = this.preBindKeys.get(rec.bid);
@@ -1710,6 +1727,11 @@ export class Journal {
         if (rec.closed) {
           b.ended = true;
           b.openRequests.clear();
+          const p = this.panes.get(rec.bid);
+          if (p) {
+            if (p.hand) delete p.hand;
+            else p.ended = true;
+          }
         }
         const body = rec.e.body;
         if (body.t === 'turn.started' || body.t === 'turn.adopted') {

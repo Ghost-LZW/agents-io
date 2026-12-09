@@ -1675,6 +1675,11 @@ export interface KernelContext {
   revokeBindingTokens?(bid: string): void;
   /** Retry deferred wake deliveries after a machine comes live. */
   retryDeferredListen?(): void;
+  /**
+   * Reopen a non-live, non-archived pane-placed host-driven session so its executor can follow a
+   * live hand-opened terminal holding its conversation without opening a tab or typing input (RS-10).
+   */
+  reopenDrivenPane?(sessionKey: string): Promise<boolean>;
   /** Shared host HTTP/WS mux seam; present on shared-host tenants, undefined standalone (TN-5). */
   readonly http?: KernelHttp;
   /** Read-only host release metadata (version, release root, dataDir) when known by the host. */

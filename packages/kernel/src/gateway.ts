@@ -2862,6 +2862,7 @@ export class Gateway {
         gw().sessionTokens.revokeBinding(bid);
       },
       retryDeferredListen: () => gw().listen.manager.retryDeferred(),
+      reopenDrivenPane: (sessionKey) => gw().reopenDrivenPane(sessionKey),
       ...(http ? { http } : {}),
       ...(release ? { release } : {}),
     };
@@ -7245,6 +7246,27 @@ ${a.summary}` }],
    * whose terminal UI exited opens with no tab: its next input starts it again (`--resume`, a new tab).
    * Only sessions created in a tab on a machine's executor that ran there (a native id), not archived.
    */
+  /**
+   * Re-follow a single non-live, non-archived pane-placed host-driven session whose conversation is
+   * currently held by a live hand-opened terminal on its executor (RS-10). Never opens a tab or
+   * spawns a headless process; never touches archived or headless sessions.
+   */
+  private async reopenDrivenPane(key: string): Promise<boolean> {
+    if (this.stopped || this.o.restoreOnly || key.startsWith('run:') || key.startsWith('observe:')) return false;
+    const place = this.placeRecord(key);
+    if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) return false;
+    if (this.nativeIdOf(key, place.instance) === undefined) return false;
+    const existing = this.lanes.get(key);
+    if (existing?.harnessOpen()) return false;
+    const lane = existing ?? this.lane(key);
+    const live = await lane.reopenPendingHarness();
+    if (live) {
+      this.restoreFailures.delete(key);
+      this.log('info', `${key}: re-followed its agent in a herdr terminal`);
+    }
+    return live;
+  }
+
   private reopenPaneSessions(): void {
     restoreEach(
       this.index.paneKeys(),
