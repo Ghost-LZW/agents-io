@@ -131,9 +131,17 @@ function startKeepProcess(
   env: NodeJS.ProcessEnv = {},
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
+  const keepHome = env.HOME ? undefined : makeTmpDir('aioht-home-');
   const proc = spawn(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
+      ...(keepHome
+        ? {
+            HOME: keepHome,
+            XDG_STATE_HOME: join(keepHome, 'xdg-state'),
+            AIO_EXEC_BIN_DIR: join(keepHome, 'bin'),
+          }
+        : {}),
       AIO_CONFIG: '',
       AIO_SOCKET: '',
       AIO_EXEC_PROBATION_MS: '350',

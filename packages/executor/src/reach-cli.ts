@@ -11,8 +11,10 @@ import {
   LISTEN_CHANNELS,
   LISTEN_KINDS,
   PROTOCOL_VERSION,
+  discoverRunningExecutors,
   encodeFrame,
   formatAgentsListLines,
+  formatAmbiguousExecutorsMessage,
   formatItemLines,
   formatRuleDuration,
   formatWhoamiLine,
@@ -621,6 +623,7 @@ function buildAgentAnswerDecision(a: {
 /** Every option the reach commands read (`aio <command> --help` names only these). */
 export const REACH_CLI_OPTIONS = {
   socket: { type: 'string' },
+  state: { type: 'string' },
   target: { type: 'string' },
   session: { type: 'string' },
   from: { type: 'string' },
@@ -821,11 +824,26 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   }
 
   const socketRaw = values.socket?.trim() || env.AIO_SOCKET?.trim() || undefined;
-  const socketPath = socketRaw ? resolve(socketRaw) : reachSocketPathFor(defaultStateDir(env));
+  const stateRaw = values.state?.trim() || env.AIO_EXEC_STATE?.trim() || undefined;
   const token = env.AIO_SESSION_PASS?.trim() || env.AIO_SESSION_TOKEN?.trim() || undefined;
 
   let client: ReachSocketClient | undefined;
   try {
+    let socketPath: string;
+    if (socketRaw) {
+      socketPath = resolve(socketRaw);
+    } else if (stateRaw) {
+      socketPath = reachSocketPathFor(resolve(stateRaw));
+    } else {
+      const discovered = discoverRunningExecutors(env);
+      if (discovered.kind === 'ambiguous') {
+        throw new ReachCliError('ambiguous_executor', formatAmbiguousExecutorsMessage(discovered.entries), 69, false);
+      }
+      socketPath =
+        discovered.kind === 'single'
+          ? discovered.entry.reachSocket
+          : reachSocketPathFor(defaultStateDir(env));
+    }
     client = await ReachSocketClient.connect(socketPath, token);
     const selfOf = async (): Promise<string> => {
       const w = await client!.call<CallerWhoamiAnswer>('caller.whoami', {});

@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import {
   EXEC_UPDATE_LIMITS,
   type ExecUpdateChunk,
@@ -44,13 +44,16 @@ export interface BundleResolveOptions {
 }
 
 const EXCLUDED_EXACT = new Set(['bufferutil', 'utf-8-validate']);
-const PLATFORM_SUFFIX_RE = /-(?:darwin|linux|win32)-(?:arm64|x64|ia32|universal)$/;
+const PLATFORM_SUFFIX_RE = /-(?:darwin|linux|win32)-(?:arm64|x64|ia32|universal)(?:-musl)?$/;
 const RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const FALLBACK_WORKSPACE_PATTERNS = ['packages/*', 'harness/*', 'channel/*', 'plugin/*'];
 
-function isExcludedExternalPkg(name: string): boolean {
+function isExcludedExternalPkg(name: string, workspaceNames?: ReadonlySet<string>): boolean {
   return (
+    workspaceNames?.has(name) === true ||
     name.startsWith('@agents-io/') ||
     EXCLUDED_EXACT.has(name) ||
+    name.startsWith('@anthropic-ai/claude-agent-sdk-') ||
     PLATFORM_SUFFIX_RE.test(name)
   );
 }
@@ -135,27 +138,61 @@ interface WorkspacePkg {
   symlinkTarget: string;
 }
 
+function parseWorkspacePatterns(releaseRoot: string): string[] {
+  const wsFile = join(releaseRoot, 'pnpm-workspace.yaml');
+  if (!isRegularFile(wsFile)) return FALLBACK_WORKSPACE_PATTERNS;
+  const lines = readFileSync(wsFile, 'utf8').split(/\r?\n/);
+  const patterns: string[] = [];
+  let inPackages = false;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/#.*$/, '');
+    if (!inPackages) {
+      if (/^\s*packages\s*:\s*$/.test(line)) inPackages = true;
+      continue;
+    }
+    if (/^\S/.test(line)) break;
+    const item = /^\s*-\s*(.+?)\s*$/.exec(line);
+    if (!item) continue;
+    const val = item[1]!.replace(/^['"]|['"]$/g, '').trim();
+    if (val && !val.startsWith('!')) patterns.push(val);
+  }
+  return patterns.length > 0 ? patterns : FALLBACK_WORKSPACE_PATTERNS;
+}
+
 function discoverExecutorWorkspacePackages(releaseRoot: string): WorkspacePkg[] {
   const catalog = new Map<string, WorkspacePkg>();
-  for (const group of ['packages', 'harness'] as const) {
-    const groupDir = join(releaseRoot, group);
-    if (!isDir(groupDir)) continue;
-    for (const entry of readdirSync(groupDir)) {
-      const rel = `${group}/${entry}`;
-      const pjPath = join(releaseRoot, rel, 'package.json');
-      if (!isRegularFile(pjPath)) continue;
-      try {
-        const pj = readJson(pjPath);
-        if (typeof pj.name === 'string' && pj.name.startsWith('@agents-io/')) {
-          catalog.set(pj.name, {
-            name: pj.name,
-            rel,
-            symlinkTarget: `../../${rel}`,
-          });
-        }
-      } catch {
-        // Ignore unreadable package manifests.
+  const candidateRels = new Set<string>();
+  for (const rawPattern of parseWorkspacePatterns(releaseRoot)) {
+    const pattern = rawPattern.replace(/\/+$/, '');
+    if (pattern.endsWith('/*')) {
+      const parentRel = pattern.slice(0, -2);
+      const groupDir = join(releaseRoot, parentRel);
+      if (!isDir(groupDir)) continue;
+      for (const entry of readdirSync(groupDir)) {
+        if (entry.startsWith('.') || entry === 'node_modules') continue;
+        const rel = parentRel ? `${parentRel}/${entry}` : entry;
+        if (isRegularFile(join(releaseRoot, rel, 'package.json'))) candidateRels.add(rel);
       }
+    } else if (!pattern.includes('*') && isRegularFile(join(releaseRoot, pattern, 'package.json'))) {
+      candidateRels.add(pattern);
+    }
+  }
+
+  for (const rel of [...candidateRels].sort()) {
+    const pjPath = join(releaseRoot, rel, 'package.json');
+    try {
+      const pj = readJson(pjPath);
+      if (typeof pj.name === 'string' && pj.name.trim()) {
+        const name = pj.name.trim();
+        const linkDirPosix = posix.dirname(posix.join('node_modules', ...name.split('/')));
+        catalog.set(name, {
+          name,
+          rel,
+          symlinkTarget: posix.relative(linkDirPosix, rel),
+        });
+      }
+    } catch {
+      // Ignore unreadable package manifests.
     }
   }
 
@@ -173,8 +210,11 @@ function discoverExecutorWorkspacePackages(releaseRoot: string): WorkspacePkg[] 
     ordered.push(pkg);
     const pj = readJson(join(releaseRoot, pkg.rel, 'package.json'));
     const deps = (pj.dependencies ?? {}) as Record<string, unknown>;
-    for (const depName of Object.keys(deps)) {
-      if (depName.startsWith('@agents-io/') && !seen.has(depName)) {
+    for (const [depName, depSpec] of Object.entries(deps).sort(([a], [b]) => a.localeCompare(b))) {
+      const isWorkspace =
+        (typeof depSpec === 'string' && depSpec.startsWith('workspace:')) ||
+        (depName.startsWith('@agents-io/') && catalog.has(depName));
+      if (isWorkspace && !seen.has(depName)) {
         queue.push(depName);
       }
     }
@@ -183,13 +223,18 @@ function discoverExecutorWorkspacePackages(releaseRoot: string): WorkspacePkg[] 
 }
 
 function collectExternalDeps(releaseRoot: string, workspacePkgs: readonly WorkspacePkg[]): Array<{ realDir: string; destRel: string }> {
+  const workspaceNames = new Set(workspacePkgs.map((p) => p.name));
   const topLevel = new Map<string, { realDir: string; destRel: string }>();
   const nested: Array<{ realDir: string; destRel: string }> = [];
   const visitedRealDirs = new Map<string, { name: string; destRel: string }>();
   const queue: Array<{ realDir: string; destRel: string }> = [];
 
+  for (const pkg of workspacePkgs) {
+    visitedRealDirs.set(realpathSync(join(releaseRoot, pkg.rel)), { name: pkg.name, destRel: pkg.rel });
+  }
+
   const enqueue = (fromRealDir: string, depName: string, required: boolean) => {
-    if (isExcludedExternalPkg(depName)) return;
+    if (isExcludedExternalPkg(depName, workspaceNames)) return;
     const resolved = resolveDepDir(fromRealDir, depName);
     if (!resolved) {
       if (required) {
@@ -301,11 +346,16 @@ function buildPortableBundle(releaseRoot: string, outDir: string, version: strin
       copyTreeFiltered(join(srcPkg, 'dist'), join(destPkg, 'dist'), true);
     }
 
-    const agentsIoNmDir = join(stageDir, 'node_modules', '@agents-io');
-    mkdirSync(agentsIoNmDir, { recursive: true, mode: 0o755 });
+    try {
+      chmodSync(join(stageDir, 'packages', 'executor', 'dist', 'main.js'), 0o755);
+    } catch {
+      // Ignore on unsupported filesystems.
+    }
+
     for (const pkg of workspacePkgs) {
-      const linkName = pkg.name.replace(/^@agents-io\//, '');
-      symlinkSync(pkg.symlinkTarget, join(agentsIoNmDir, linkName));
+      const linkPath = join(stageDir, 'node_modules', ...pkg.name.split('/'));
+      mkdirSync(dirname(linkPath), { recursive: true, mode: 0o755 });
+      symlinkSync(pkg.symlinkTarget, linkPath);
     }
 
     for (const dep of collectExternalDeps(releaseRoot, workspacePkgs)) {

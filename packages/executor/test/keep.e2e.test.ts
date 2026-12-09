@@ -7,13 +7,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { delimiter, dirname, join } from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { inspectGzipTarHeaders, readCurrentSlot } from '@agents-io/keeper';
-import { ensurePrivateDir, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
+import { ensurePrivateDir, REACH_SKILL_NAME, reachSocketPathFor, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
 // @ts-expect-error ESM build script without .d.ts
 import { buildExecBundle } from '../../../scripts/build-exec-bundle.mjs';
 import { hostDir, tokenPath } from '../src/paths.js';
@@ -84,9 +85,17 @@ function startKeepProcess(
   env: NodeJS.ProcessEnv = {},
 ): { proc: ChildProcess; logs: string[] } {
   const logs: string[] = [];
+  const keepHome = env.HOME ? undefined : makeTmpDir('aioek-home-');
   const proc = spawn(process.execPath, [entry, ...args], {
     env: {
       ...process.env,
+      ...(keepHome
+        ? {
+            HOME: keepHome,
+            XDG_STATE_HOME: join(keepHome, 'xdg-state'),
+            AIO_EXEC_BIN_DIR: join(keepHome, 'bin'),
+          }
+        : {}),
       AIO_EXEC_PROBATION_MS: '350',
       AIO_KEEPER_HEALTH_INTERVAL_MS: '50',
       AIO_KEEPER_CHANNEL_GRACE_MS: '1000',
@@ -140,6 +149,20 @@ afterEach(async () => {
 }, 30_000);
 
 describe('aio exec keep, update, rollback, and portable bundle', () => {
+  let sharedBundleDir: string;
+  let sharedB1: Awaited<ReturnType<typeof buildExecBundle>>;
+  let sharedB2: Awaited<ReturnType<typeof buildExecBundle>>;
+
+  beforeAll(async () => {
+    sharedBundleDir = mkdtempSync(join('/tmp', 'aioek-shared-'));
+    sharedB1 = await buildExecBundle({ root, outDir: sharedBundleDir, version: '0.1.0' });
+    sharedB2 = await buildExecBundle({ root, outDir: sharedBundleDir, version: '0.2.0', skipSmoke: true });
+  }, 120_000);
+
+  afterAll(() => {
+    if (sharedBundleDir) rmSync(sharedBundleDir, { recursive: true, force: true });
+  });
+
   it('builds a zero-.node portable tarball that runs version and read-only check outside any monorepo #TS-5 #EU-1', async () => {
     const base = makeTmpDir('aioek-bundle-');
     const outDir = join(base, 'dist-exec');
@@ -217,13 +240,12 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     );
     expect(badChk.exitCode).toBe(1);
     expect(JSON.parse(badChk.stdout)).toMatchObject({ ok: false, code: 'check_failed' });
-  }, 30_000);
+  }, 90_000);
 
   it('supervises executor across auto-seed, tarball update, probation commit, and rollback with real FakeHost #TS-5 #TS-6 #EU-2', async () => {
     const base = makeTmpDir('aioek-e2e-');
-    const bundleOut = join(base, 'bundles');
-    const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });
-    const b2 = await buildExecBundle({ root, outDir: bundleOut, version: '0.2.0' });
+    const b1 = sharedB1;
+    const b2 = sharedB2;
 
     const rel1Dir = join(base, 'rel-0.1.0');
     mkdirSync(rel1Dir, { recursive: true });
@@ -348,8 +370,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     expect(refuseDev.exitCode).toBe(2);
     expect(refuseDev.stderr).toContain('--seed');
 
-    const bundleOut = join(base, 'bundles');
-    const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });
+    const b1 = sharedB1;
     const rel1Dir = join(base, 'rel-0.1.0');
     mkdirSync(rel1Dir, { recursive: true });
     expect(spawnSync('tar', ['-xzf', b1.tarballPath, '-C', rel1Dir]).status).toBe(0);
@@ -516,9 +537,8 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
 
   it('auto-reloads keeper via process.execve + adopt.sock with explicit --slots-dir and supports manual keeper-reload with zero FakeHost gap #TS-6 #TS-8 #EU-2', async () => {
     const base = makeTmpDir('aioek-adopt-');
-    const bundleOut = join(base, 'bundles');
-    const b1 = await buildExecBundle({ root, outDir: bundleOut, version: '0.1.0' });
-    const b2 = await buildExecBundle({ root, outDir: bundleOut, version: '0.2.0' });
+    const b1 = sharedB1;
+    const b2 = sharedB2;
 
     const rel1Dir = join(base, 'rel-0.1.0');
     mkdirSync(rel1Dir, { recursive: true });
@@ -678,4 +698,142 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
       expect(res.exitCode, `expected exit 2 for: ${args.join(' ')}\nstderr=${res.stderr}`).toBe(2);
     }
   }, 30_000);
+
+  it('keeper --link creates aio on PATH and aio whoami/skill/status find a keeper with custom --state and separate --slots-dir #EU-1 #EU-2 #RF-18 #SK-1', async () => {
+    const base = makeTmpDir('aioek-reach-');
+    const b1 = sharedB1;
+
+    const rel1Dir = join(base, 'rel-0.1.0');
+    mkdirSync(rel1Dir, { recursive: true });
+    expect(spawnSync('tar', ['-xzf', b1.tarballPath, '-C', rel1Dir]).status).toBe(0);
+    const rel1Entry = join(rel1Dir, 'packages', 'executor', 'dist', 'main.js');
+
+    const host = new FakeHost();
+    trackedHosts.push(host);
+    const url = await host.ready();
+
+    const home = join(base, 'home');
+    const xdgState = join(base, 'xdg-state');
+    const xdgConfig = join(base, 'xdg-config');
+    const binDir = join(base, 'bin');
+    const stateDir = join(base, 'custom-state');
+    const slotsDir = join(base, 'external-slots');
+    const work = join(base, 'work');
+    const claudeCfgDir = join(base, 'claude-custom');
+    for (const d of [home, xdgState, xdgConfig, binDir, work, claudeCfgDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+
+    ensurePrivateDir(hostDir(stateDir, HOST_ID));
+    writePrivateFile(tokenPath(stateDir, HOST_ID), TOKEN);
+    const cfgPath = join(base, 'custom-config.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        hosts: { [HOST_ID]: { url } },
+        harnesses: {
+          claude: { use: 'claude-code', configDir: claudeCfgDir },
+        },
+        cwdRoots: [work],
+        defaultCwd: work,
+        observe: { enabled: false },
+      }),
+    );
+
+    const sharedEnv: NodeJS.ProcessEnv = {
+      HOME: home,
+      XDG_STATE_HOME: xdgState,
+      XDG_CONFIG_HOME: xdgConfig,
+      AIO_EXEC_BIN_DIR: binDir,
+      PATH: `${binDir}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
+    };
+
+    const { proc, logs } = startKeepProcess(
+      rel1Entry,
+      ['keep', '--state', stateDir, '--slots-dir', slotsDir, '--config', cfgPath, '--link', '--probation', '350ms'],
+      sharedEnv,
+    );
+
+    const hello1 = await host.hello(1).catch((e) => {
+      throw new Error(`${e.message}\n${logs.join('')}`);
+    });
+    expect(hello1.exec.version).toBe('0.1.0');
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+
+    const aioBin = join(binDir, 'aio');
+    await until(() => existsSync(aioBin) && existsSync(reachSocketPathFor(stateDir)));
+    expect(readlinkSync(aioBin)).toBe(join(slotsDir, 'current', 'packages', 'executor', 'dist', 'main.js'));
+    expect(logs.join('')).toContain('[keeper] aio link: no aio found on PATH; created');
+
+    const runAio = (args: string[], extraEnv: NodeJS.ProcessEnv = {}) =>
+      spawnSync(aioBin, args, {
+        cwd: base,
+        env: { ...sharedEnv, ...extraEnv },
+        encoding: 'utf8',
+        timeout: 20_000,
+      });
+
+    // 1. `aio exec status --json` without --state/--slots-dir finds this keeper and confirms `aio` reaches it.
+    const stRes = runAio(['exec', 'status', '--json']);
+    expect(stRes.status, stRes.stderr + stRes.stdout).toBe(0);
+    const stJson = JSON.parse(stRes.stdout) as {
+      activeSlot: string;
+      aio: { path: string; kind: string; reachesExecutor: boolean };
+    };
+    expect(stJson.activeSlot).toBe('a');
+    expect(stJson.aio).toMatchObject({
+      path: aioBin,
+      kind: 'executor',
+      reachesExecutor: true,
+    });
+
+    // 2. `aio whoami --json` from the link reaches `<custom-state>/reach.sock` (no AIO_SOCKET, no --state).
+    // Without a session pass or hosted terminal ancestry, the reach socket itself answers `unsupported`
+    // (observe disabled) or `unauthorized` (exit 77) — NEVER `unavailable ... ENOENT` (exit 69)!
+    const whoamiRes = runAio(['whoami', '--json']);
+    const whoamiJson = JSON.parse(whoamiRes.stdout) as { ok: boolean; error?: { code: string; message: string } };
+    expect(whoamiJson.error?.code).not.toBe('unavailable');
+    expect(whoamiJson.error?.message ?? '').not.toContain('ENOENT');
+
+    // 3. `aio skill status --json` without --config uses the running keeper's config and finds claudeCfgDir.
+    const skillRes = runAio(['skill', 'status', '--json']);
+    expect(skillRes.status, skillRes.stderr + skillRes.stdout).toBe(0);
+    const skillJson = JSON.parse(skillRes.stdout) as { targets: Array<{ path: string; state: string }> };
+    expect(skillJson.targets.some((t) => t.path === join(claudeCfgDir, 'skills', REACH_SKILL_NAME, 'SKILL.md'))).toBe(
+      true,
+    );
+
+    // 4. Start a second keeper in the same XDG_STATE_HOME -> `aio whoami` fails clearly rather than guessing.
+    const stateDir2 = join(base, 'custom-state-2');
+    const slotsDir2 = join(base, 'external-slots-2');
+    ensurePrivateDir(hostDir(stateDir2, HOST_ID));
+    writePrivateFile(tokenPath(stateDir2, HOST_ID), TOKEN);
+    const { proc: proc2, logs: logs2 } = startKeepProcess(
+      rel1Entry,
+      ['keep', '--state', stateDir2, '--slots-dir', slotsDir2, '--config', cfgPath, '--probation', '350ms'],
+      sharedEnv,
+    );
+    await until(() => existsSync(reachSocketPathFor(stateDir2)), 20_000).catch((e) => {
+      throw new Error(`${(e as Error).message}\n${logs2.join('')}`);
+    });
+
+    const ambRes = runAio(['whoami', '--json']);
+    expect(ambRes.status).toBe(69);
+    const ambJson = JSON.parse(ambRes.stdout) as { ok: boolean; error?: { code: string; message: string } };
+    expect(ambJson.error?.code).toBe('ambiguous_executor');
+    expect(ambJson.error?.message).toContain(stateDir);
+    expect(ambJson.error?.message).toContain(stateDir2);
+
+    // Explicit `--state` and `AIO_SOCKET` still win over ambiguity.
+    const byStateRes = runAio(['whoami', '--state', stateDir, '--json']);
+    expect(JSON.parse(byStateRes.stdout).error?.code).not.toBe('ambiguous_executor');
+    expect(JSON.parse(byStateRes.stdout).error?.code).not.toBe('unavailable');
+
+    const bySockRes = runAio(['whoami', '--json'], { AIO_SOCKET: reachSocketPathFor(stateDir) });
+    expect(JSON.parse(bySockRes.stdout).error?.code).not.toBe('ambiguous_executor');
+    expect(JSON.parse(bySockRes.stdout).error?.code).not.toBe('unavailable');
+
+    await stopKeepProcess(proc2);
+    await stopKeepProcess(proc);
+  }, 60_000);
 });

@@ -60,6 +60,7 @@ export const EXECUTOR_SLOT_PROFILE: SlotProgramProfile = {
   fingerprintCompanions: {
     dist: [
       'packages/protocol/dist/slots.js',
+      'packages/executor/dist/aio-link.js',
       'packages/executor/dist/keep.js',
       'packages/executor/dist/serve-keeper.js',
       'packages/executor/dist/paths.js',
@@ -67,6 +68,7 @@ export const EXECUTOR_SLOT_PROFILE: SlotProgramProfile = {
     ],
     src: [
       'packages/protocol/src/slots.ts',
+      'packages/executor/src/aio-link.ts',
       'packages/executor/src/keep.ts',
       'packages/executor/src/serve-keeper.ts',
       'packages/executor/src/paths.ts',

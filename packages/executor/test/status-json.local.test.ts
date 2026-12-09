@@ -34,9 +34,15 @@ describe('aio exec status --json', () => {
     const dir = tmp();
     dirs.push(dir);
     const missing = join(dir, 'config.json');
-    const j = await capture(() => main(['status', '--json', '--config', missing, '--state', join(dir, 'state')]));
+    const j = await capture(() => main(['status', '--json', '--config', missing, '--state', join(dir, 'state')], { ...process.env, PATH: '' }));
     expect(j.code).toBe(1);
-    expect(JSON.parse(j.out)).toEqual({ config: missing, joined: false, hosts: [], harnesses: [] });
+    expect(JSON.parse(j.out)).toEqual({
+      config: missing,
+      joined: false,
+      hosts: [],
+      harnesses: [],
+      aio: { path: null, target: null, kind: 'none', reachesExecutor: false, reason: 'no aio found on PATH' },
+    });
     const t = await capture(() => main(['status', '--config', missing, '--state', join(dir, 'state')]));
     expect(t).toMatchObject({ code: 1, out: `no executor config at ${missing}\n` });
   });
@@ -47,9 +53,15 @@ describe('aio exec status --json', () => {
     const config = join(dir, 'config.json');
     const state = join(dir, 'state');
     writeFileSync(config, JSON.stringify({ hosts: { [HOST_ID]: { url: 'ws://127.0.0.1:1/executor' } }, harnesses: { claude: { use: 'claude-code' } }, cwdRoots: ['/'], defaultCwd: '~' }));
-    const j = await capture(() => main(['status', '--json', '--config', config, '--state', state]));
+    const j = await capture(() => main(['status', '--json', '--config', config, '--state', state], { ...process.env, PATH: '' }));
     expect(j.code).toBe(0);
-    expect(JSON.parse(j.out)).toEqual({ config, joined: true, hosts: [{ id: HOST_ID, url: 'ws://127.0.0.1:1/executor', token: false }], harnesses: ['claude'] });
+    expect(JSON.parse(j.out)).toEqual({
+      config,
+      joined: true,
+      hosts: [{ id: HOST_ID, url: 'ws://127.0.0.1:1/executor', token: false }],
+      harnesses: ['claude'],
+      aio: { path: null, target: null, kind: 'none', reachesExecutor: false, reason: 'no aio found on PATH' },
+    });
     mkdirSync(join(state, 'hosts', HOST_ID), { recursive: true });
     writeFileSync(tokenPath(state, HOST_ID), 'x');
     expect(JSON.parse((await capture(() => main(['status', '--json', '--config', config, '--state', state]))).out).hosts[0].token).toBe(true);

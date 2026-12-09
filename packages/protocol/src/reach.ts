@@ -1,11 +1,23 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir, uptime } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import type { CallerWhoamiAnswer } from './client.js';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
+import { ensurePrivateDir } from './keyfile.js';
 import { Waiter } from './wait.js';
 
 /*
@@ -467,8 +479,324 @@ export function defaultExecStateDir(
   home?: string,
 ): string {
   if (env.AIO_EXEC_STATE) return resolve(env.AIO_EXEC_STATE);
+  return defaultExecBaseStateDir(env, home);
+}
+
+function defaultExecBaseStateDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home?: string,
+): string {
   const resolvedHome = home ?? (env.HOME?.trim() || homedir());
-  return join(env.XDG_STATE_HOME || join(resolvedHome, '.local', 'state'), 'aio-exec');
+  return join(env.XDG_STATE_HOME?.trim() || join(resolvedHome, '.local', 'state'), 'aio-exec');
+}
+
+/**
+ * Default live-executor registry directory (`<XDG_STATE_HOME || ~/.local/state>/aio-exec/running`).
+ * Deliberately ignores `AIO_EXEC_STATE` so a keeper started with `AIO_EXEC_STATE` still registers
+ * where hand-opened agents look by default.
+ */
+export function defaultExecRegistryDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home?: string,
+): string {
+  return join(defaultExecBaseStateDir(env, home), 'running');
+}
+
+export interface RunningExecutorRecord {
+  readonly v: 1;
+  readonly pid: number;
+  readonly stateDir: string;
+  readonly reachSocket: string;
+  readonly slotsDir?: string;
+  readonly configPath?: string;
+  readonly keeperSocket?: string;
+  readonly startedAt: number;
+}
+
+export type DiscoverRunningExecutorsResult =
+  | { readonly kind: 'none'; readonly defaultStateDir: string }
+  | { readonly kind: 'single'; readonly entry: RunningExecutorRecord }
+  | { readonly kind: 'ambiguous'; readonly entries: readonly RunningExecutorRecord[] };
+
+function canonicalExecPath(p: string): string {
+  const abs = resolve(p);
+  const trailing: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return trailing.length > 0 ? join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      trailing.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function isProcessDefinitelyDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+function assertNotSymlinkRegistryDir(dir: string): void {
+  try {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`executor registry directory ${dir} must be a real directory, not a symlink`);
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+}
+
+function parseRunningExecutorRecord(raw: unknown): RunningExecutorRecord | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.pid !== 'number' ||
+    !Number.isInteger(r.pid) ||
+    r.pid <= 0 ||
+    typeof r.stateDir !== 'string' ||
+    !r.stateDir.trim() ||
+    typeof r.reachSocket !== 'string' ||
+    !r.reachSocket.trim()
+  ) {
+    return undefined;
+  }
+  const slotsDir = typeof r.slotsDir === 'string' && r.slotsDir.trim() ? resolve(r.slotsDir) : undefined;
+  const configPath = typeof r.configPath === 'string' && r.configPath.trim() ? resolve(r.configPath) : undefined;
+  const keeperSocket = typeof r.keeperSocket === 'string' && r.keeperSocket.trim() ? resolve(r.keeperSocket) : undefined;
+  const startedAt = typeof r.startedAt === 'number' && Number.isFinite(r.startedAt) ? r.startedAt : 0;
+  return {
+    v: 1,
+    pid: r.pid,
+    stateDir: resolve(r.stateDir),
+    reachSocket: resolve(r.reachSocket),
+    ...(slotsDir ? { slotsDir } : {}),
+    ...(configPath ? { configPath } : {}),
+    ...(keeperSocket ? { keeperSocket } : {}),
+    startedAt,
+  };
+}
+
+/**
+ * Record a running supervised executor under `defaultExecRegistryDir(env)` (`0600`, atomic rename)
+ * so hand-opened agents and `aio skill` find it regardless of `--state` / `--slots-dir`.
+ */
+export function registerRunningExecutor(
+  input: {
+    pid?: number;
+    stateDir: string;
+    reachSocket?: string;
+    slotsDir?: string;
+    configPath?: string;
+    keeperSocket?: string;
+  },
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { path: string; record: RunningExecutorRecord; unregister(): void } {
+  const regDir = defaultExecRegistryDir(env);
+  const baseDir = dirname(regDir);
+  assertNotSymlinkRegistryDir(baseDir);
+  ensurePrivateDir(baseDir, 'executor state directory');
+  assertNotSymlinkRegistryDir(regDir);
+  ensurePrivateDir(regDir, 'executor registry directory');
+
+  const resolvedState = resolve(input.stateDir);
+  const hash = createHash('sha256').update(canonicalExecPath(resolvedState)).digest('hex').slice(0, 12);
+  const targetPath = join(regDir, `${hash}.json`);
+  const record: RunningExecutorRecord = {
+    v: 1,
+    pid: input.pid ?? process.pid,
+    stateDir: resolvedState,
+    reachSocket: resolve(input.reachSocket ?? reachSocketPathFor(resolvedState)),
+    ...(input.slotsDir ? { slotsDir: resolve(input.slotsDir) } : {}),
+    ...(input.configPath ? { configPath: resolve(input.configPath) } : {}),
+    ...(input.keeperSocket ? { keeperSocket: resolve(input.keeperSocket) } : {}),
+    startedAt: Date.now(),
+  };
+
+  const tmpPath = join(regDir, `.${hash}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(record, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Ignore on unsupported filesystems.
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup.
+    }
+    throw err;
+  }
+
+  let removed = false;
+  return {
+    path: targetPath,
+    record,
+    unregister() {
+      if (removed) return;
+      removed = true;
+      try {
+        const current = parseRunningExecutorRecord(JSON.parse(readFileSync(targetPath, 'utf8')));
+        if (current && current.pid !== record.pid) return;
+        unlinkSync(targetPath);
+      } catch {
+        // Already gone or replaced.
+      }
+    },
+  };
+}
+
+function readLiveDefaultLockPid(stateDir: string): number | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(stateDir, 'lock'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  const [pidText, bootText] = text.trim().split(/\s+/);
+  const pid = Number(pidText);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  if (bootText !== undefined) {
+    const boot = Number(bootText);
+    const currentBoot = Math.round((Date.now() / 1000 - uptime()) / 60) * 60;
+    if (Number.isFinite(boot) && Math.abs(boot - currentBoot) > 120) return undefined;
+  }
+  return isProcessAlive(pid) ? pid : undefined;
+}
+
+/**
+ * Discover live executors registered for this user (`defaultExecRegistryDir(env)`), plus any
+ * unregistered live executor running directly at the default state directory.
+ * Prunes entries whose PID is dead (`ESRCH`). Never guesses when 2+ live executors are present.
+ */
+export function discoverRunningExecutors(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): DiscoverRunningExecutorsResult {
+  const regDir = defaultExecRegistryDir(env);
+  const byCanonicalState = new Map<string, RunningExecutorRecord>();
+
+  let regIsRealDir = false;
+  try {
+    const st = lstatSync(regDir);
+    regIsRealDir = !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    regIsRealDir = false;
+  }
+
+  if (regIsRealDir) {
+    let files: string[] = [];
+    try {
+      files = readdirSync(regDir);
+    } catch {
+      files = [];
+    }
+    for (const file of files) {
+      if (!file.endsWith('.json') || file.startsWith('.')) continue;
+      const full = join(regDir, file);
+      let rec: RunningExecutorRecord | undefined;
+      try {
+        const st = lstatSync(full);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        rec = parseRunningExecutorRecord(JSON.parse(readFileSync(full, 'utf8')));
+      } catch {
+        continue;
+      }
+      if (!rec) continue;
+      if (isProcessDefinitelyDead(rec.pid)) {
+        try {
+          unlinkSync(full);
+        } catch {
+          // Best-effort stale prune.
+        }
+        continue;
+      }
+      if (!isProcessAlive(rec.pid)) continue;
+      const hasSocket =
+        existsSync(rec.reachSocket) ||
+        (rec.keeperSocket !== undefined && existsSync(rec.keeperSocket));
+      if (!hasSocket) continue;
+      const key = canonicalExecPath(rec.stateDir);
+      const prev = byCanonicalState.get(key);
+      if (!prev || rec.startedAt >= prev.startedAt) {
+        byCanonicalState.set(key, rec);
+      }
+    }
+  }
+
+  // Also detect an unregistered live executor running directly at the default state dir.
+  const defaultBase = defaultExecBaseStateDir(env);
+  const defaultKey = canonicalExecPath(defaultBase);
+  if (!byCanonicalState.has(defaultKey)) {
+    const defaultSock = reachSocketPathFor(defaultBase);
+    if (existsSync(defaultSock)) {
+      const lockPid = readLiveDefaultLockPid(defaultBase);
+      if (lockPid !== undefined) {
+        byCanonicalState.set(defaultKey, {
+          v: 1,
+          pid: lockPid,
+          stateDir: resolve(defaultBase),
+          reachSocket: defaultSock,
+          startedAt: 0,
+        });
+      }
+    }
+  }
+
+  const live = [...byCanonicalState.values()].sort((a, b) => a.stateDir.localeCompare(b.stateDir));
+  if (live.length === 0) {
+    return { kind: 'none', defaultStateDir: defaultExecStateDir(env) };
+  }
+  if (live.length === 1) {
+    return { kind: 'single', entry: live[0]! };
+  }
+  return { kind: 'ambiguous', entries: live };
+}
+
+/** Look up a live registered executor matching an explicit `stateDir`, if any. */
+export function findRunningExecutorForState(
+  stateDir: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RunningExecutorRecord | undefined {
+  const target = canonicalExecPath(stateDir);
+  const res = discoverRunningExecutors(env);
+  if (res.kind === 'single') {
+    return canonicalExecPath(res.entry.stateDir) === target ? res.entry : undefined;
+  }
+  if (res.kind === 'ambiguous') {
+    return res.entries.find((e) => canonicalExecPath(e.stateDir) === target);
+  }
+  return undefined;
+}
+
+export function formatAmbiguousExecutorsMessage(
+  entries: readonly RunningExecutorRecord[],
+  hint = 'pass --state <dir> or set AIO_SOCKET',
+): string {
+  const list = entries.map((e) => e.stateDir).join(', ');
+  return `multiple executors are running here (${list}); ${hint}`;
 }
 
 /** Format `caller.whoami` for human-readable CLI output. */

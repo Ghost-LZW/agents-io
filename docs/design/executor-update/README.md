@@ -13,7 +13,7 @@
 `@agents-io/executor` (`packages/executor/`) is a pure-ESM TypeScript program (`bin: { "aio-exec": "./dist/main.js" }`, plus a hard/symlink `aio` on executor-only machines handled by `invokedAsAio()` / `aioLauncher()` in `packages/executor/src/main.ts`).
 
 Verified dependency & native-addon audit (`packages/executor/package.json`, `scripts/boundaries.json`):
-- **Workspace dependencies**: `@agents-io/protocol`, `@agents-io/harness-claude-code`, `@agents-io/harness-codex`, `@agents-io/harness-jsonl-bridge` (never `kernel`, `session`, or `harness/acp`).
+- **Workspace dependencies**: derived transitively from `@agents-io/executor`'s `workspace:*` dependencies in `package.json` (`@agents-io/protocol`, `@agents-io/keeper`, `@agents-io/harness-acp`, `@agents-io/harness-claude-code`, `@agents-io/harness-codex`, `@agents-io/harness-jsonl-bridge`; never `kernel` or `session`).
 - **External runtime dependencies**: `@sinclair/typebox`, `ws`, `@anthropic-ai/claude-agent-sdk` (pure JS ESM; `harness/claude-code` invokes the machine's own `claude` CLI on `PATH`, never the SDK's optional platform binary packages).
 - **Zero native `.node` addons**: no `node:sqlite`, `better-sqlite3`, or `node-pty` anywhere in the executor dependency graph (`ws`'s optional native peers `bufferutil` / `utf-8-validate` are unused and excluded). External tools (`claude`, `codex`, `herdr`) are discovered on `PATH` and spawned as subprocesses.
 
@@ -89,6 +89,7 @@ The host runs on one OS/arch and cannot cross-compile native binaries for every 
   packages/protocol/{package.json,dist/}
   packages/keeper/{package.json,dist/}
   packages/executor/{package.json,dist/}
+  harness/acp/{package.json,dist/}
   harness/claude-code/{package.json,dist/}
   harness/codex/{package.json,dist/}
   harness/jsonl-bridge/{package.json,dist/}
@@ -96,14 +97,17 @@ The host runs on one OS/arch and cannot cross-compile native binaries for every 
     @agents-io/protocol             -> ../../packages/protocol
     @agents-io/keeper               -> ../../packages/keeper
     @agents-io/executor             -> ../../packages/executor
+    @agents-io/harness-acp          -> ../../harness/acp
     @agents-io/harness-claude-code  -> ../../harness/claude-code
     @agents-io/harness-codex        -> ../../harness/codex
     @agents-io/harness-jsonl-bridge -> ../../harness/jsonl-bridge
+    @agentclientprotocol/sdk/       # pure JS
     @sinclair/typebox/              # pure JS
     ws/                             # pure JS (optional native peers bufferutil, utf-8-validate explicitly excluded)
+    zod/                            # pure JS
     @anthropic-ai/claude-agent-sdk/ # pure JS (optional @anthropic-ai/claude-agent-sdk-<os>-<arch> explicitly excluded)
   ```
-  The relative symlinks under `node_modules/@agents-io/*` stay strictly inside the archive root, passing both `inspectGzipTarHeaders()` (`packages/keeper/src/stage.ts:677-706`) and `verifyExtractedTree()` (`stage.ts:859-886`). Part 1 includes an out-of-repo smoke test that extracts the tarball into an isolated temp directory (with no parent `node_modules`) and verifies `node <dir>/packages/executor/dist/main.js version --json` and `check`.
+  The workspace package set is derived transitively from `@agents-io/executor`'s `workspace:*` dependencies in `package.json` (no hand-maintained list in `scripts/build-exec-bundle.mjs` or `harness/remote/src/update-bundle.ts`), and `packages/executor/dist/main.js` is packed executable (`0755`). The relative symlinks under `node_modules/@agents-io/*` stay strictly inside the archive root, passing both `inspectGzipTarHeaders()` (`packages/keeper/src/stage.ts:677-706`) and `verifyExtractedTree()` (`stage.ts:859-886`). Both `scripts/build-exec-bundle.mjs` (on build and via `--verify`) and `scripts/smoke-exec.sh <dist> portable` extract the tarball outside the monorepo, verify every static and dynamic `@agents-io/*` import in bundled `dist` resolves, and run `aio skill status --json`, `aio exec check --json`, and `aio exec version --json` through an `aio` symlink.
 - **What the executor machine must have installed**:
   - **Node.js `>=24`** (matches root `package.json` `engines.node`; provides `process.execve`, `node:crypto`, ESM).
   - **`tar`** (standard on macOS/Linux; already required by `@agents-io/keeper` `stage.ts`).
@@ -217,6 +221,7 @@ Configured in one place in `aio.config.json` (matching `executors.observe.adopt`
 
 - **Command**: `aio exec keep [--slots-dir <dir>] [--state <dir>] [--config <file>] [--seed <dir>] [--link] [--probation <dur>]` (default `--slots-dir`: `<stateDir>/slots`).
   - **Safe seeding**: When `slots/current` is absent, `--seed <dir>` initializes `slots/a` + `slots/current -> a`. Auto-seeding from the running executor's own root is permitted **only when `<root>/release.json` exists** — never copying an unbuilt/dev git checkout (`.git`, full `node_modules`) by accident; dev checkouts require explicit `--seed <dir> --link`.
+  - **PATH link (`--link`) and default executor lookup**: Passing `--link` also manages the `aio` symlink at `$AIO_EXEC_BIN_DIR/aio` (default `~/.local/bin/aio`) pointing to `<slotsDir>/current/packages/executor/dist/main.js`. It logs what it found on `PATH` and what it did, updates stale/previous agents-io executor symlinks, and never overwrites a daemon CLI symlink, another running executor's link, or any file/link not made by agents-io. While running, `aio exec keep` registers its `{ pid, stateDir, slotsDir, configPath, reachSocket, keeperSocket }` under `${XDG_STATE_HOME || ~/.local/state}/aio-exec/running/<hash>.json` (atomic `0600`, unlinked on stop, dead PIDs pruned on lookup) so hand-opened agents (`aio whoami`, `agents`, `tell`, `ask`, `listen`, `timer`), `aio skill`, and `aio exec status` automatically find the running executor for any `--state` and `--slots-dir`. Explicit `AIO_SOCKET` / `--socket` and `--state` / `AIO_EXEC_STATE` always win; two live executors fail clearly (`ambiguous_executor`) rather than guessing. `aio exec status --json` includes an `aio` object (`path`, `target`, `kind`, `reachesExecutor`, `reason?`) reporting which `aio` is first on `PATH` and whether it reaches this executor.
   - **Socket path length (`sun_path`)**: `keeperSocketPath(slotsDir)` and `keeperAdoptSocketPath(slotsDir)` use `<slotsDir>/keeper.sock` / `<slotsDir>/adopt.sock` when `<= MAX_UNIX_SOCKET_PATH_BYTES` (103 on macOS, 107 on Linux), falling back deterministically to `<tmpdir>/aio-k-<uid>-<sha256(realpath(slotsDir)).slice(0,12)>/{k,a}.sock` (`0700` non-symlink parent dir, matching `host-lock.ts` and `reachSocketPath`) so long home directories or macOS temp paths never fail.
   - **Service manager (systemd / launchd)**: Unit runs `aio exec keep --state ... --config ...`. On systemd, configure `KillMode=process` so `herdr` tabs and detached `aio-hold` workers are not SIGKILLed during handover; on intentional `systemctl stop`, `aio exec keep` handles `SIGTERM` by sending `drain { reason: 'shutdown' }` which terminates held workers cleanly (leaving zero orphans).
   - **Container**: `ENTRYPOINT` / `CMD` runs `aio exec keep --slots-dir /data/slots --state /data/state --config /data/config.json --seed /app` on an RWO volume (`/data`). Image upgrades seed newer versions automatically (`seedSlot`, `TS-5`); between image upgrades, the host updates the executor in-place into `/data/slots/{a,b}`.
