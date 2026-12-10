@@ -34,6 +34,8 @@ export interface SkillProfilePlan {
   install: boolean;
   /** herdr's integration of the harness (`SkillDirSpec.herdr`) and the variable that names this dir to it. */
   herdr?: { target: string; env?: string };
+  /** agents-io's session hook of the harness (`SkillDirSpec.sessionHook`). */
+  sessionHook?: 'claude-code' | 'codex' | 'agy';
   state?: 'missing' | 'not_applicable';
   reasonCode?: string;
   reason?: string;
@@ -183,6 +185,7 @@ export function planSkillProfiles(opts: PlanSkillProfilesOptions): SkillProfileP
       for (const p of plans) {
         if (p.harness !== harness || p.via.includes('shared')) continue;
         if (spec.herdr) p.herdr = { target: spec.herdr, ...(spec.env?.[0] ? { env: spec.env[0] } : {}) };
+        if (spec.sessionHook) p.sessionHook = spec.sessionHook;
         if (exists(p.configDir)) {
           p.install = true;
           continue;

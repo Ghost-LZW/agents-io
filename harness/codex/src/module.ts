@@ -102,6 +102,7 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
         program: 'codex',
         programKey: 'executable',
         herdr: 'codex',
+        sessionHook: 'codex',
       },
     ],
   },

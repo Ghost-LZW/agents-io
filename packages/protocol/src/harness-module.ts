@@ -165,6 +165,13 @@ export interface SkillDirSpec {
    * every config dir it finds (with the dir in `env`'s first variable), when herdr is on the machine.
    */
   readonly herdr?: string;
+  /**
+   * agents-io's own session hook for this harness (`claude-code`: `settings.json` SessionStart;
+   * `codex`: `hooks.json` SessionStart, trusted in `config.toml`; `agy`: the `hooks.json` beside the
+   * home, PreInvocation): the harness tells the executor which session each of its processes runs,
+   * at start, `/new`, `/clear` and resume. An executor puts it in every config dir it finds.
+   */
+  readonly sessionHook?: 'claude-code' | 'codex' | 'agy';
 }
 
 /**

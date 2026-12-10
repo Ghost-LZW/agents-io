@@ -61,6 +61,24 @@ export const ExecHerdrHome = Type.Object(
 export type ExecHerdrHome = Static<typeof ExecHerdrHome>;
 
 /**
+ * agents-io's session hook in one harness home (`agentTools.sessionHooks.homes[]`): the harness, the
+ * home, the file the hook is in (`file`: `settings.json`, `hooks.json`), and `state`: `current` (it
+ * was there), `installed` (put there now, or brought up to date), `failed` (`note` says why), or
+ * `not_applicable` (`note`: not this user's home).
+ */
+export const ExecSessionHookHome = Type.Object(
+  {
+    harness: Type.String({ maxLength: 64 }),
+    configDir: Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars }),
+    file: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars })),
+    state: Type.String({ maxLength: 32 }),
+    note: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.textChars })),
+  },
+  { additionalProperties: true },
+);
+export type ExecSessionHookHome = Static<typeof ExecSessionHookHome>;
+
+/**
  * What the executor keeps for the agents on its machine, done at each start (so after each update):
  * the aio skill installed per target (`aio skill install`: `installed`, `updated`, `unchanged`,
  * `removed`, refused as `modified` / `unsafe`, or `failed`, with the reason in `note`; `error` when
@@ -74,6 +92,9 @@ export type ExecHerdrHome = Static<typeof ExecHerdrHome>;
  * and the providers' (`ExecHerdrHome`), each checked with `herdr integration status` and installed
  * when not current; `path` the herdr used, absent with `note` when there is none (not installed,
  * `observe.herdr` off); again whenever the machine's providers name a home not seen yet.
+ * `sessionHooks`: agents-io's own session hook (`script`, run by the harness at each session start,
+ * `/new`, `/clear` and resume, writing which session its process runs for the observer) in the same
+ * homes (`ExecSessionHookHome`).
  * Sent in `hello.agentTools`; a host shows it with the machine (`aio executor list`, `machines`).
  */
 export const ExecAgentTools = Type.Object(
@@ -113,6 +134,16 @@ export const ExecAgentTools = Type.Object(
           path: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars })),
           note: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.textChars })),
           homes: Type.Array(ExecHerdrHome, { maxItems: EXEC_AGENT_TOOLS_LIMITS.maxProfiles }),
+        },
+        { additionalProperties: true },
+      ),
+    ),
+    sessionHooks: Type.Optional(
+      Type.Object(
+        {
+          script: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars })),
+          note: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.textChars })),
+          homes: Type.Array(ExecSessionHookHome, { maxItems: EXEC_AGENT_TOOLS_LIMITS.maxProfiles }),
         },
         { additionalProperties: true },
       ),

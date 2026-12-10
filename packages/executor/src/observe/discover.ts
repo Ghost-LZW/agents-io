@@ -7,6 +7,7 @@ import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChi
 import { base32 } from '../ids.js';
 import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
+import { hookReporter, pruneHookRecords, readHookRecords, type HookRecord } from './hook-records.js';
 
 /*
  * Discovery of terminal agents a person started by hand (docs/design/observe-only §3.1, §3.2):
@@ -640,6 +641,12 @@ export interface DiscoverOptions {
    * read once before the first scan, written (0600) after a scan that changed it. Absent: memory only.
    */
   binderFile?: string;
+  /**
+   * Where the harnesses' session hooks write which session each harness process runs (the
+   * executor's `<stateDir>/session-hooks/records`, `session-hooks.ts`): the harness's own word,
+   * explicit (§3.3 rule 1), also after `/new`, `/clear` and resume. Absent: not read.
+   */
+  hookRecords?: string;
 }
 
 /**
@@ -814,6 +821,8 @@ export class Discovery {
   private latestList: LatestObservedEntry[] = [];
   /** Owners of Codex processes that have held at least one non-subagent open rollout FD while live. */
   private readonly codexSawOpenRollout = new Set<string>();
+  /** Parsed hook records by file name and mtime (`hookRecords`). */
+  private readonly hookCache = new Map<string, { mtimeMs: number; rec: HookRecord | undefined }>();
   private rev = 0;
 
   /** True when the process (`pid:<pid>:<startSec>`, ±1 s) was present in the last successful `ps` scan. */
@@ -896,6 +905,8 @@ export class Discovery {
     for (const owner of [...this.codexSawOpenRollout]) if (!this.hasLiveOwner(owner)) this.codexSawOpenRollout.delete(owner);
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
+    // What the harnesses' own session hooks said: per harness process (owner) and per Codex app-server, newest first.
+    const hooks = this.hookRecordsOf(byPid, now);
     const procs: BindProc[] = [];
     const branchBFallbacks = new Set<BindProc>();
     const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; openPath?: string; herdr?: HerdrMatch; herdrSilent?: boolean; herdrStale?: true }>();
@@ -987,6 +998,7 @@ export class Discovery {
     // they hold: the same rule as a TUI's own open rollout, applied to the process that holds it
     // (resolved after the loop, once every other process's explicit id is known).
     const serverRollouts = new Map<number, ServerRollout[]>();
+    const serverEntered = new Map<number, Map<string, number>>();
     const needy = codexRawOpen ? [...codexTreePids].filter(([outer]) => !codexOpenMap.get(outer)?.files.length) : [];
     const serverRows = needy.length ? rows.filter((row) => isCodexAppServer(row.command) && !ancestry(row, byPid).agentsIo) : [];
     if (serverRows.length) {
@@ -1022,9 +1034,27 @@ export class Discovery {
           const got: ServerRollout[] = [];
           for (const pid of tree) for (const sp of links.get(pid) ?? []) for (const r of bySrv.get(sp) ?? []) if (!got.some((x) => x.id === r.id)) got.push(r);
           if (got.length) serverRollouts.set(outer, got);
+          // When each conversation of those servers was last entered, by their session hooks (start, /new, resume).
+          const entered = new Map<string, number>();
+          for (const pid of tree) for (const sp of links.get(pid) ?? []) for (const r of hooks.byServer.get(sp) ?? []) if ((entered.get(r.session) ?? 0) < r.atMs) entered.set(r.session, r.atMs);
+          if (entered.size) serverEntered.set(outer, entered);
         }
       }
     }
+    // The working directory of a process its hook names a session for, where nothing else says it (no pane, no registry):
+    // the cwdRoots boundary holds for it as for every other.
+    const hookCwdPids = agents
+      .filter(({ row, anc }) => !anc.parentSame && !anc.agentsIo && harnessOf(row.command) !== 'codex' && hooks.byOwner.has(`pid:${row.pid}:${row.startSec}`) && !herdr?.byPid.get(row.pid)?.cwd)
+      .map(({ row }) => row.pid);
+    const hookCwd = hookCwdPids.length ? (await this.readCodexOpenFilesBatchWithStatus(hookCwdPids)).map : new Map<number, OpenProcessFiles>();
+    const applyHookCwd = (p: BindProc, pid: number) => {
+      const cwd = hookCwd.get(pid)?.cwd;
+      if (p.cwd || !cwd) return;
+      p.cwd = cwd;
+      try {
+        p.cwdReal = realpathSync(cwd);
+      } catch {}
+    };
     /** TUIs whose conversation the app-server they talk to holds: resolved after every other explicit id is known. */
     const serverHeld: ServerHeld[] = [];
     // Pre-scan live agy processes so we can detect when herdr reports a colliding workspace id across
@@ -1064,6 +1094,10 @@ export class Discovery {
       const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
       // herdr's integration saw the session in that pane: explicit, below a live registry file (§3.3 rules 1, 5).
       const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
+      // Its own session hook's latest word (agy: the latest that is not one of its in-process subagents).
+      const ownHooks = hooks.byOwner.get(owner) ?? [];
+      const hookId = (k: ObservedKind): string | undefined =>
+        ownHooks.find((r) => r.harness === k && (k !== 'agy' || !this.detectAgySubagent({ kind: 'id', value: r.session }, now)))?.session;
       const prevBound = this.binder.bound.get(owner);
       let openPath: string | undefined;
       if (kind === 'claude-code') {
@@ -1121,6 +1155,10 @@ export class Discovery {
             if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
               p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
             }
+          } else if (hookId('claude-code')) {
+            // Its own session hook named it (another CLAUDE_CONFIG_DIR, outside herdr; and again after /clear or a resume).
+            p.explicitId = hookId('claude-code');
+            applyHookCwd(p, row.pid);
           } else if (herdrId) {
             p.explicitId = herdrId;
           } else if (keepParentClaude && paneParentId) {
@@ -1163,10 +1201,12 @@ export class Discovery {
             ? this.resolveParentFromPaneSubagent('agy', agyPaneSub, prevBound)
             : undefined;
         const agyParentId = agyParentRes?.id;
-        if (agyHintSub || (agyPaneSub && !validHint && !agyParentId)) {
+        const agyHook = hookId('agy');
+        if (agyHintSub || (!agyHook && agyPaneSub && !validHint && !agyParentId)) {
           p.notOurs = 'subagent';
         } else {
           applyPaneCwd(p, pane);
+          applyHookCwd(p, row.pid);
           // Only honor argv `--conversation` when inside a herdr pane with a known cwd (never bypassing cwdRoots
           // for agy outside herdr). If herdr reports a non-colliding conversation that switched away from argv
           // (e.g. after `/clear` or `/new`), let herdrId supersede validHint so conversation switches are detected.
@@ -1182,7 +1222,12 @@ export class Discovery {
             !herdrCollides &&
             (prevBound?.nativeId === herdrId ||
               this.agyTranscriptBornAfter(herdrId, row.startSec - 15));
-          if (herdrSwitched) {
+          if (agyHook && (p.cwd !== undefined || this.roots.every((r) => r === sep))) {
+            // Its own hook named the conversation it runs now (before each model call): in a pane or not, after /clear or /new too.
+            p.explicitId = agyHook;
+          } else if (agyHook) {
+            p.blocked = "its working directory could not be read: can't tell whether it is inside cwdRoots";
+          } else if (herdrSwitched) {
             p.explicitId = herdrId;
           } else if (canUseHint) {
             p.explicitId = validHint;
@@ -1217,7 +1262,9 @@ export class Discovery {
             : undefined;
         const codexParentId = codexParentRes?.id;
         const keepParentCodex = codexParentId !== undefined;
-        if (codexSub && !keepParentCodex) {
+        // Its own SessionStart hook (a TUI that runs its conversation itself: on a shared app-server the server reports).
+        const codexHook = hookId('codex');
+        if (codexSub && !keepParentCodex && !codexHook) {
           p.notOurs = 'subagent';
           if (codexSub.parentId) {
             detectedChildren.push({
@@ -1306,7 +1353,19 @@ export class Discovery {
                     (r.birthSec >= row.startSec - WINDOW_SEC || r.mtimeSec > row.startSec),
                 )
               : [];
-          if (held.size === 1) {
+          if (codexHook && (held.size === 0 || held.has(codexHook))) {
+            p.explicitId = codexHook;
+            const info = held.get(codexHook);
+            if (info) {
+              openPath = info.path;
+              if (!p.cwd && info.cwd) {
+                p.cwd = info.cwd;
+                try {
+                  p.cwdReal = realpathSync(info.cwd);
+                } catch {}
+              }
+            }
+          } else if (held.size === 1) {
             const [id, info] = [...held.entries()][0]!;
             p.explicitId = id;
             openPath = info.path;
@@ -1336,6 +1395,7 @@ export class Discovery {
             serverHeld.push({
               p,
               cands: viaServer,
+              ...(serverEntered.has(row.pid) ? { entered: serverEntered.get(row.pid)! } : {}),
               ...(hint && !openClosedAll ? { hint } : {}),
               unavailable: Boolean(codexRawOpen?.unavailable || (anc.where.mux === 'herdr' && this.herdr !== undefined && (!herdr?.answered || herdr.incomplete))),
             });
@@ -1977,6 +2037,30 @@ export class Discovery {
   private isCodexRolloutPath(real: string): boolean {
     if (!real.endsWith('.jsonl') || !basename(real).startsWith('rollout-')) return false;
     return codexSessionRoots(this.getCodexDirs()).some((r) => real.startsWith(r));
+  }
+
+  /**
+   * The session hooks' records (`hookRecords`) by who reported them among the live processes: a
+   * harness process (`byOwner`, its records newest first) or a Codex app-server (`byServer`); records
+   * of processes that are all gone are deleted.
+   */
+  private hookRecordsOf(byPid: ReadonlyMap<number, PsRow>, now: number): { byOwner: Map<string, HookRecord[]>; byServer: Map<number, HookRecord[]> } {
+    const byOwner = new Map<string, HookRecord[]>();
+    const byServer = new Map<number, HookRecord[]>();
+    const dir = this.o.hookRecords;
+    if (!dir) return { byOwner, byServer };
+    const recs = readHookRecords(dir, this.hookCache);
+    const live = new Set<HookRecord>();
+    for (const r of recs) {
+      const who = hookReporter(r, byPid, harnessOf, isCodexAppServer);
+      if (!who) continue;
+      live.add(r);
+      const add = <K,>(m: Map<K, HookRecord[]>, k: K) => m.set(k, [...(m.get(k) ?? []), r]);
+      if ('server' in who) add(byServer, who.server);
+      else add(byOwner, who.owner);
+    }
+    pruneHookRecords(dir, recs, (r) => live.has(r), now);
+    return { byOwner, byServer };
   }
 
   /**
@@ -2849,6 +2933,8 @@ export interface ServerRollout {
 export interface ServerHeld {
   p: BindProc;
   cands: ServerRollout[];
+  /** When each conversation of the servers it talks to was last entered (start, `/new`, resume), by their session hooks: epoch ms. */
+  entered?: ReadonlyMap<string, number>;
   hint?: string;
   unavailable: boolean;
 }
@@ -2873,6 +2959,18 @@ export function resolveServerHeld(entries: readonly ServerHeld[], procs: readonl
   const wanted = new Map<string, number>();
   for (const list of sets.values()) for (const c of list) wanted.set(c.id, (wanted.get(c.id) ?? 0) + 1);
   for (const [h, list] of sets) if (list.length === 1 && wanted.get(list[0]!.id) === 1) out.set(h, list[0]!);
+  // Several left, and the server's session hook says which was entered last since the TUI started (its
+  // start, a /new, a resume): that one is its conversation now, when no other TUI could have it.
+  for (const [h, list] of sets) {
+    if (out.has(h) || list.length < 2 || !h.entered) continue;
+    let last: ServerRollout | undefined;
+    let lastAt = -1;
+    for (const c of list) {
+      const at = h.entered.get(c.id);
+      if (at !== undefined && at >= (h.p.startSec - WINDOW_SEC) * 1000 && at > lastAt) [last, lastAt] = [c, at];
+    }
+    if (last && wanted.get(last.id) === 1) out.set(h, last);
+  }
   return out;
 }
 

@@ -113,6 +113,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
         program: 'claude',
         programKey: 'executable',
         herdr: 'claude',
+        sessionHook: 'claude-code',
       },
     ],
   },

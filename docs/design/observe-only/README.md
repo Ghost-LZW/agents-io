@@ -292,7 +292,10 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
   `codex app-server --managed-daemon`, the one rollout that server holds in its cwd, born or
   written since the TUI started (the server keeps exited TUIs' conversations loaded), that no other
   live process holds and no other TUI on a server could claim; one born within 5 s after exactly
-  one live Codex there started is that one's); without one, the unclaimed
+  one live Codex there started is that one's; of several, the one the server's session hook says
+  was entered last since the TUI started, when no other TUI could have it; and for every harness
+  the latest session its own session hook named for its process, below a live Claude registry file,
+  above herdr's id: §3.3a); without one, the unclaimed
   candidate written last when no other live process of that kind there lacks an explicitly bound
   id (the rule sticky binding follows), else exactly one unclaimed candidate in its start window;
   claims are exclusive and a retired path is never claimed by a guess again. A refusal among
@@ -548,6 +551,38 @@ Why not rank: ranking among several candidates (newest, earliest born) is what p
 conversation in another's session. With registry files (current Claude Code) the explicit path
 covers the common case; Codex has an explicit id only when resumed by id, so the unique-candidate
 rule carries Codex (one agent per directory); everything else is honestly unbound.
+
+### 3.3a The harnesses' own word: agents-io's session hook
+
+What a terminal agent writes on its own (registry files, open rollouts) does not always tie a running
+process to its conversation: agy writes nothing that does, and a Codex TUI on a shared app-server
+leaves its old and new conversations both loaded there after `/new`. So, as Persona does with its
+node hooks, the executor installs a small hook of its own into every harness home it finds (beside
+the aio skill and herdr's integration, `session-hooks.ts`; reported in `hello.agentTools.sessionHooks`):
+
+- Claude Code: `settings.json` `hooks.SessionStart` (startup, resume, `/clear`, compact);
+- Codex: `hooks.json` `hooks.SessionStart` (startup, resume, `/new` and `/clear` as `clear`,
+  compact, fork), with its trust in `config.toml` (`[hooks.state."<hooks.json>:session_start:<g>:<h>"]
+  trusted_hash`, the hash Codex computes; Codex runs no user hook it has not been told to trust);
+- agy: a group `agents-io` in the `hooks.json` agy reads (`~/.gemini/config/hooks.json`, beside its
+  data directory), `PreInvocation`, before each model call, naming the conversation.
+
+The hook is one POSIX sh script in the executor's state directory; it keeps only the session id,
+`source` and event name of its input (never a prompt or a path) and writes
+`records/<harness>.<session>.json` with its process ancestry (`ps`), parent first. Discovery reads
+the records each scan (`observe/hook-records.ts`): the reporter is the first harness process of the
+chain (the outermost of the same harness right above it: a wrapper, the TUI above a helper), never
+one that started after the record (a reused pid); a `claude -p` run by a Bash tool reports for
+itself, a shell between. Its latest record is that process's explicit id (rule 1): below a live
+Claude registry file, above herdr's `agent_session` (which stays a second source) and argv; for agy
+the latest that is not one of its in-process subagents, in a pane or not (its cwd read as for Codex,
+so `cwdRoots` holds); for a Codex TUI when its own processes hold that rollout or none. A Codex TUI on
+a shared app-server is the exception: the server runs its hooks (with its own environment and
+ancestry), so a record whose chain reaches a `codex app-server` is the server's, and says when each
+conversation it holds was last entered; of the several the server holds in a TUI's cwd, the one
+entered last since the TUI started is the TUI's when no other TUI there could have it
+(`resolveServerHeld`); two TUIs on one server in one cwd stay unbound with their choices after a
+`/new` (never a guess between two). Records whose processes are all gone are deleted.
 
 ### 3.4 Re-binding
 
