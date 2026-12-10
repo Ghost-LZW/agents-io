@@ -577,4 +577,56 @@ describe('agents.list / aio agents (#RF-21)', () => {
     expect(youRows[0]!.session).toBe('s:zzz-caller');
     expect(youRows[0]!.can).toEqual([]);
   });
+  it('reads each session log once: a later call reads only what was written since, and still sees a non-owner write in #RF-21', async () => {
+    const dir = tmpDir();
+    const config = resolveConfig(
+      {
+        dataDir: dir,
+        socketPath: join(dir, 'aio.sock'),
+        harness: { use: 'claude-code' },
+        agents: { main: { harness: 'claude-code', mode: 'interactive' } },
+        policy: { owners: ['local:me'] },
+        local: { principal: 'me', session: 'main' },
+      },
+      { env: {}, baseDir: dir, cwd: dir, harnessRegistry: builtinHarnesses, moduleRegistry: builtinModules },
+    );
+    const gw = await Gateway.start({
+      config,
+      harness: new FakeHarness(async () => {}),
+      harnessRegistry: builtinHarnesses,
+      moduleRegistry: builtinModules,
+      logger: () => {},
+    });
+    cleanups.push(() => gw.stop());
+    for (let i = 0; i < 3; i++) await seedHostedSession(gw, 's:a');
+    const canOf = () => gw.agentsList().agents.find((a) => a.session === 's:a')?.can;
+    expect(canOf()).toEqual(['tell', 'ask']);
+
+    const read = vi.spyOn(gw.hub.log, 'read');
+    expect(canOf()).toEqual(['tell', 'ask']);
+    expect(read.mock.calls.filter(([key]) => key === 's:a')).toEqual([]);
+
+    gw.hub.append('s:a', {
+      ts: Date.now(),
+      level: 'summary',
+      audience: 'participants',
+      durability: 'durable',
+      body: {
+        t: 'input.admitted',
+        inputId: 'in_guest',
+        mode: 'queue',
+        input: {
+          inputId: 'in_guest',
+          origin: { kind: 'human', principal: { id: 'chat:guest', labels: [] }, evidence: 'daemon', via: 'local' },
+          content: [{ type: 'text', text: 'hello' }],
+          mode: 'queue',
+          channelContext: {},
+        },
+      },
+    });
+    expect(canOf()).toEqual([]);
+    const fromSeqs = read.mock.calls.filter(([key]) => key === 's:a').map(([, from]) => from);
+    expect(fromSeqs.length).toBeGreaterThan(0);
+    expect(Math.min(...fromSeqs)).toBeGreaterThan(0);
+  });
 });

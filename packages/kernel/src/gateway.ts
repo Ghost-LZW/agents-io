@@ -8380,6 +8380,8 @@ ${a.summary}` }],
   private readonly moduleSessionMcpTools = new Map<string, readonly string[]>();
   private readonly moduleSessionIsolated = new Map<string, boolean>();
   private readonly moduleSessionExempt = new Map<string, readonly string[]>();
+  /** `isSharedListenSession`'s read of each session's log: up to which seq, under which owners, and what it found. */
+  private readonly sharedRead = new Map<string, { owners: string; cursor: number; shared: boolean }>();
   private readonly moduleOwnedAdapters = new Map<string, HarnessAdapter[]>();
   private readonly laneModuleFingerprint = new Map<string, string>();
 
@@ -12632,26 +12634,35 @@ ${a.summary}` }],
    */
   private isSharedListenSession(target: string): boolean {
     if (target.includes(':group:') || target.includes(':channel:')) return true;
-    const owners = new Set(this.ownerPrincipals());
+    const ownerList = this.ownerPrincipals();
+    const owners = new Set(ownerList);
     const lane = this.lanes.get(target);
     if (lane) {
       const participants = lane.participants();
       if (participants.some((p) => !p.isBot && (p.principal === undefined || !owners.has(p.principal)))) return true;
     }
+    // The log is read once: what was read is kept per session, and a later call reads on from there. Seqs only grow
+    // (a compaction raises the floor, nothing is rewritten), so the kept answer holds until the owners change.
+    const ownersKey = [...owners].sort().join('\n');
     const log = this.hub.log;
     const head = log.head(target);
-    let cursor = log.floor(target);
-    while (cursor < head) {
-      const batch = log.read(target, cursor, 500);
+    let read = this.sharedRead.get(target);
+    if (!read || read.owners !== ownersKey || head < read.cursor) read = { owners: ownersKey, cursor: log.floor(target), shared: false };
+    while (!read.shared && read.cursor < head) {
+      const batch = log.read(target, read.cursor, 500);
       if (!batch.length) break;
       for (const e of batch) {
         if (e.body.t !== 'input.admitted') continue;
         const o = e.body.input?.origin;
-        if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) return true;
+        if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) {
+          read.shared = true;
+          break;
+        }
       }
-      cursor = batch[batch.length - 1]!.seq;
+      read.cursor = batch[batch.length - 1]!.seq;
     }
-    return false;
+    this.sharedRead.set(target, read);
+    return read.shared;
   }
 
   /** Metadata about `target` for `KernelListen` (observed pane vs hosted, pane identity, harness kind). */
@@ -14820,8 +14831,9 @@ ${a.summary}` }],
       const isSelf = caller !== undefined && key === caller.session;
       const row = this.index.get(key);
       const isEnded = s.state === 'ended' || s.endedAt !== undefined || row?.endedAt !== undefined || this.isSessionEnded(key);
-      const isShared = this.isSharedListenSession(key);
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
+      // Whether people other than the owners write in matters only to a session that can still be reached.
+      const isShared = !isRun && !isIsolated && !isEnded && this.isSharedListenSession(key);
       const isObserved = s.placement?.observed === true || this.isObservedSession(key, row);
       const listening = listeningOf(key);
 
