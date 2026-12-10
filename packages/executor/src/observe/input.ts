@@ -112,6 +112,9 @@ export interface InputPace {
 
 export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000, unknownRetries: 4, unknownRetryMs: 350, feedbackDismissMs: 250 };
 
+/** The media kinds typed input stages and types as a path (`ObserveDeclaration.attachments`). */
+export const STAGED_KINDS: readonly string[] = ['image', 'file', 'audio'];
+
 export type StageAttachmentFn = (block: MediaBlock) => Promise<{ path: string; mime: string; name?: string }>;
 
 /** What typed input needs of the executor's blob client (`ExecutorBlobClient`) to stage attachments. */

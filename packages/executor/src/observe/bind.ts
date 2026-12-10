@@ -8,13 +8,16 @@
  *      its owner before anything else; a missing file leaves it unbound ("starting"), never guessed;
  *      when two live processes hold one id, the one started first has it; a live registry file
  *      without a usable id is final too: unbound, never guessed;
- *   2. sticky: an owner without an explicit id keeps a bound path that still exists;
+ *   2. sticky: an owner without an explicit id keeps a bound path that still exists, until a newer
+ *      conversation there could be its next one (not one born with another agent of that kind there);
  *   3. a unique candidate, only without any explicit id: exactly one unclaimed transcript of that
  *      kind in the process's cwd fits, and exactly one process of that kind there started in
  *      [file birth - 5 s, file birth] without a bound file;
  *   4. otherwise unbound, with a one-line note.
  * Claims are exclusive; `claim` retires every other path its owner held, and a retired path (`""`)
- * is never claimed by a guess again (an explicit id may still take it).
+ * is never claimed by a guess again (an explicit id may still take it). The table outlives the
+ * executor (`state` / `restore`, saved by discovery): after a restart a live process keeps what it
+ * had, and a conversation another process had is not a candidate again.
  */
 
 export type ObservedKind = 'claude-code' | 'codex' | 'agy';
@@ -81,7 +84,27 @@ export type Binding =
   | { owner: string; listed: true; bound: true; kind: ObservedKind; nativeId: string; path: string }
   | { owner: string; listed: true; bound: false; kind: ObservedKind; nativeId?: string; note: string };
 
+/**
+ * What a binder keeps across executor restarts (`Binder.state` / `restore`): owners are
+ * `pid:<pid>:<start>`, the same process after a restart, so a live process keeps its binding and a
+ * path retired before (`""`) stays nobody's; the first round drops what belongs to gone processes.
+ */
+export interface BinderState {
+  v: 1;
+  claims: [string, string][];
+  bound: [string, { kind: ObservedKind; nativeId: string; path: string; explicit: boolean }][];
+  hadBound: string[];
+  hadExplicit: string[];
+  hadCleared: string[];
+}
+
+/** The most retired paths a saved state keeps (the latest ones); claims of live owners are always kept. */
+export const MAX_RETIRED = 4096;
+const KINDS = new Set<string>(['claude-code', 'codex', 'agy']);
+const strs = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined);
+
 const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
+const sameCwd = (q: BindProc, p: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
 /** The pid of an owner (`pid:<pid>:<start>`). */
 const pidOf = (owner: string) => Number(owner.split(':')[1]);
 const WINDOW_SEC = 5;
@@ -200,7 +223,9 @@ export class Binder {
             !this.explicit.has(key(p.kind, c.nativeId)) &&
             !excl.has(key(p.kind, c.nativeId)) &&
             c.birthSec >= p.startSec - WINDOW_SEC &&
-            c.mtimeSec > curMtime,
+            c.mtimeSec > curMtime &&
+            // One born with another agent there is that agent's start, not this one's next conversation.
+            !procs.some((q) => q !== p && q.kind === p.kind && !hidden.has(q.owner) && sameCwd(q, p) && q.startSec >= c.birthSec - WINDOW_SEC && q.startSec <= c.birthSec),
         );
         if (newerCompete) {
           keepSticky = false;
@@ -264,7 +289,7 @@ export class Binder {
     } else {
       c = fits[0]!;
     }
-    const same = (q: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
+    const same = (q: BindProc) => sameCwd(q, p);
     // Processes of that kind there that could have written it: started just before it was born, without a file of their own.
     const rivals = procs.filter(
       (q) =>
@@ -287,6 +312,44 @@ export class Binder {
     }
     this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path, explicit: false });
     return { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: c.nativeId, path: c.path };
+  }
+
+  /** What to keep across a restart: every live claim and binding, and the latest `maxRetired` retired paths. */
+  state(maxRetired = MAX_RETIRED): BinderState {
+    const owned: [string, string][] = [];
+    const retired: [string, string][] = [];
+    for (const [p, o] of this.claims) (o ? owned : retired).push([p, o]);
+    return {
+      v: 1,
+      claims: [...retired.slice(Math.max(0, retired.length - maxRetired)), ...owned],
+      bound: [...this.bound].map(([o, b]) => [o, { ...b }]),
+      hadBound: [...this.hadBound],
+      hadExplicit: [...this.hadExplicit],
+      hadCleared: [...this.hadCleared],
+    };
+  }
+
+  /** Take a saved `state` (before the first round); false, and nothing taken, when it is not one. */
+  restore(raw: unknown): boolean {
+    if (!raw || typeof raw !== 'object') return false;
+    const r = raw as Record<string, unknown>;
+    const hadBound = strs(r.hadBound);
+    const hadExplicit = strs(r.hadExplicit);
+    const hadCleared = strs(r.hadCleared);
+    if (r.v !== 1 || !Array.isArray(r.claims) || !Array.isArray(r.bound) || !hadBound || !hadExplicit || !hadCleared) return false;
+    const claims = r.claims.filter((c): c is [string, string] => Array.isArray(c) && c.length === 2 && typeof c[0] === 'string' && c[0] !== '' && typeof c[1] === 'string');
+    const bound = r.bound.filter((e): e is BinderState['bound'][number] => {
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string') return false;
+      const b = e[1] as Record<string, unknown> | null;
+      return !!b && typeof b === 'object' && typeof b.kind === 'string' && KINDS.has(b.kind) && typeof b.nativeId === 'string' && typeof b.path === 'string' && typeof b.explicit === 'boolean';
+    });
+    for (const [p, o] of claims) this.claims.set(p, o);
+    // A binding only where its path is still claimed for its owner.
+    for (const [o, b] of bound) if (this.claims.get(b.path) === o) this.bound.set(o, { kind: b.kind, nativeId: b.nativeId, path: b.path, explicit: b.explicit });
+    for (const o of hadBound) this.hadBound.add(o);
+    for (const o of hadExplicit) this.hadExplicit.add(o);
+    for (const o of hadCleared) this.hadCleared.add(o);
+    return true;
   }
 
   /** Take `path` for `owner`: every other path it held is retired; an owner that had `path` loses its binding. */

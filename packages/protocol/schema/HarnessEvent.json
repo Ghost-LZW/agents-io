@@ -2065,6 +2065,13 @@
                   "const": "subagent",
                   "type": "string"
                 },
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
                 "paneCaps": {
                   "additionalProperties": true,
                   "type": "object",

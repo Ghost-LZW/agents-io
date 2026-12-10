@@ -221,6 +221,12 @@ export const ObserveDeclaration = Type.Object(
     parent: Type.Optional(Type.String({ minLength: 1 })),
     /** General session classification reported by the observer (e.g. `'subagent'`). */
     sessionKind: Type.Optional(Type.Literal('subagent')),
+    /**
+     * The media kinds typed input takes (`image`, `file`, `audio`): each is staged into the session's
+     * attachments directory and typed as its path; `[]`: none (no blob store or session files, or no
+     * typed input). Absent: an older executor that does not say (`SessionCaps.attachments` is then left out).
+     */
+    attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
     /** Capabilities of a pane-hosted session (e.g. mid-session model/effort switch, compact, plan). */
     paneCaps: Type.Optional(
       Type.Object(

@@ -87,6 +87,20 @@ describe('session caps derivation', () => {
     expect(deriveSessionCaps({ probed: { ...probed, switchEffortMidSession: true }, takeover: true })).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none' });
   });
 
+  it('attachments as the executor declares them: its staged kinds where it types input, none where it stages nothing, none on a read-only session, left out where nothing declares them #CL-1', () => {
+    const typed = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', attachments: ['image', 'file', 'audio', 'video'] }) });
+    expect(typed.attachments).toEqual({ supported: true, kinds: ['image', 'file', 'audio'] });
+    expect(errors(SessionCaps, typed)).toEqual([]);
+    expect(capsLine(typed)).toContain('attachments (image, file, audio)');
+    expect(deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', attachments: [] }) }).attachments).toEqual({ supported: false });
+    const readOnly = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'none', attachments: ['image'] }) });
+    expect(readOnly.attachments).toEqual({ supported: false, reason: 'read_only' });
+    expect(errors(SessionCaps, readOnly)).toEqual([]);
+    // An older executor that does not say, and a session no executor speaks for: not declared.
+    expect(deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane' }) })).not.toHaveProperty('attachments');
+    expect(deriveSessionCaps({ probed })).not.toHaveProperty('attachments');
+  });
+
   it('a session whose machine is away says so: its inputs wait #CL-1', () => {
     const c = deriveSessionCaps({ probed: { ...probed, steer: 'none' }, available: 'away' });
     expect(capsColumn(c)).toBe('can stop,queue (away)');

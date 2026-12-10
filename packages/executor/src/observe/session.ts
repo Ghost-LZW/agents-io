@@ -15,7 +15,7 @@ import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
-import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, type AttachmentStore, type InputPace, type InputState, type InputStep } from './input.js';
+import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { ScreenWatch } from './watch.js';
@@ -337,7 +337,7 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
  * `answers: "screen"` and `interrupt: "keys"` too (increment 5: its menus as cards, Escape as stop),
  * else read only.
  */
-export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false): ObserveDeclaration {
+export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
@@ -348,6 +348,8 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
     interrupt: input && cards ? 'keys' : 'none',
     fidelity: 'transcript',
     where,
+    // What typed input stages (#214): none without typed input or without a store to stage from.
+    attachments: input && attachments ? [...STAGED_KINDS] : [],
     ...(pane ? { pane } : {}),
     ...(typeof meta?.parent === 'string' && meta.parent ? { parent: meta.parent } : {}),
     ...(meta?.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
@@ -964,7 +966,7 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && this.inputPane() !== undefined;
-    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards());
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true);
   }
 
   private bound(): HarnessEvent {

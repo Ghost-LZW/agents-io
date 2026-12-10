@@ -37,6 +37,7 @@ import {
   INPUT_PACE,
   PaneInput,
   renderInputWithAttachments,
+  STAGED_KINDS,
   slashOf,
   type InputPace,
   type InputState,
@@ -1392,6 +1393,8 @@ export class PaneSession implements HarnessSession {
       interrupt: input && keys ? 'keys' : 'none',
       fidelity: 'transcript',
       where: this.where,
+      // What typed input stages (as for an observed session): none without a store or session files.
+      attachments: input && this.o.deps.blobs?.available === true && this.o.deps.sessionFiles !== undefined ? [...STAGED_KINDS] : [],
       ...(pane ? { pane } : {}),
       // Started by agents-io in its tab; one another hand started says no origin (step 1c).
       ...(hand ? {} : { origin: 'pane' as const }),
