@@ -583,7 +583,7 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     await w4.stop();
   });
 
-  it('ACP flavor catalog models: session.create with harness + model resolves to an ACP instance of that flavor, refuses unknown flavor with flavors listed, and never matches unflavored ACP instances', async () => {
+  it('ACP flavor catalog models: session.create with harness + model resolves to an ACP instance of that flavor, refuses unknown flavor with flavors listed, and never matches unflavored ACP instances #PL-3', async () => {
     const asked: { machine: string; op: string; args: Record<string, unknown> }[] = [];
     const opened: { machine: string; target: string; namedModel: string | undefined }[] = [];
     const machines: PlacementMachine[] = [

@@ -45,7 +45,12 @@ export interface ModelResolution {
   settings: ModelProcessSettings;
   model?: string;
   effort?: string;
-  profile?: string;
+  /**
+   * The name of the settings the resolver says this model came from (its `profile` field, shown as
+   * `profile`, e.g. `gw/fast`): a display name, never the permission profile a turn runs with
+   * (`RunSpec.profile`), which stays the agent's (or the session's own).
+   */
+  settingsName?: string;
   /** Feature `session.context.limit` (SI-8): context window size in tokens reported by the resolver or its catalog list. */
   contextWindow?: number;
   warn: string[];
@@ -347,7 +352,7 @@ export class CommandModelSource {
         settings,
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
-        ...(r.value.profile !== undefined ? { profile: r.value.profile } : {}),
+        ...(r.value.profile !== undefined ? { settingsName: r.value.profile } : {}),
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         warn: [...(r.value.warn ?? [])],
         view: resolvedView(name, r.value, {

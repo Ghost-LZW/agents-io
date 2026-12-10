@@ -747,7 +747,7 @@ function runPlacement(o: RunOverride, presetGiven: boolean, presetProfile?: stri
   const named = o.named && !(o.named.source === 'preset' && preset === undefined) ? o.named : undefined;
   return {
     ...(named ? { modelName: named.name, modelSource: named.source } : o.model !== undefined ? { modelName: o.model, modelSource: 'id' } : preset !== undefined ? { modelName: preset, modelSource: 'preset' } : {}),
-    ...(named?.profile !== undefined ? { profile: named.profile } : preset !== undefined ? { profile: presetProfile ?? preset } : {}),
+    ...(named?.settingsName !== undefined ? { profile: named.settingsName } : preset !== undefined ? { profile: presetProfile ?? preset } : {}),
     ...(o.effort !== undefined ? { effort: o.effort } : {}),
     ...(o.mode !== undefined ? { mode: o.mode } : {}),
   };
@@ -7977,7 +7977,15 @@ ${a.summary}` }],
   /** Chat command overrides of one session's future turns. */
   private runOverride(sessionKey: string): RunOverride {
     const v = this.records.flag(`run:${sessionKey}`);
-    return v ? (JSON.parse(v) as RunOverride) : {};
+    if (!v) return {};
+    const o = JSON.parse(v) as RunOverride;
+    // Kept before the settings name had its own field (`named.profile`): read as `settingsName`, never as a permission profile.
+    const legacy = o.named as (KernelNamedModel & { profile?: string }) | undefined;
+    if (legacy?.profile !== undefined) {
+      const { profile, ...rest } = legacy;
+      o.named = { ...rest, ...(rest.settingsName === undefined ? { settingsName: profile } : {}) };
+    }
+    return o;
   }
 
   /** The preset a session override names, as its provider gives it, with its instance (one no longer given is ignored). */
@@ -8799,8 +8807,8 @@ ${a.summary}` }],
           }
         }
         const allowedModes = ckBounds?.permissionModes ?? DEFAULT_CLIENT_KEY_PERMISSION_MODES;
+        // The permission profile the next turn runs with: never a model's settings name (`named.settingsName`, e.g. `agy/neon`).
         const effectiveProfile =
-          merged.named?.profile ??
           nextRun.profile ??
           (nextRun.preset !== undefined ? this.namedRuns.get(nextRun.preset)?.profile : undefined) ??
           agent.profile ??
@@ -8882,7 +8890,7 @@ ${a.summary}` }],
       try {
         const v = await provider.query(machine, 'place.check', { namedModel: name, kind: matched.kind, target, sessionKey: key, instance: placedInstance(machine, target) });
         const resolved = v.model as { profile?: unknown; contextWindow?: unknown } | undefined;
-        const profile = resolved?.profile;
+        const settingsName = resolved?.profile;
         const contextWindow = typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1 ? resolved.contextWindow : undefined;
         // Another target is another binding anyway (the lane switches); on the same one, a name of other settings reopens it.
         const differs = v.process === 'differs' && target === place.target;
@@ -8890,7 +8898,7 @@ ${a.summary}` }],
           ok: true,
           named: {
             ...r.named,
-            ...(typeof profile === 'string' ? { profile } : {}),
+            ...(typeof settingsName === 'string' ? { settingsName } : {}),
             ...(contextWindow !== undefined ? { contextWindow } : {}),
           },
           reopen: differs,
@@ -8931,7 +8939,7 @@ ${a.summary}` }],
       ok: true,
       named: {
         ...r.named,
-        ...(x.value.profile !== undefined ? { profile: x.value.profile } : {}),
+        ...(x.value.settingsName !== undefined ? { settingsName: x.value.settingsName } : {}),
         ...(x.value.contextWindow !== undefined ? { contextWindow: x.value.contextWindow } : {}),
       },
       reopen,
@@ -15570,9 +15578,9 @@ ${a.summary}` }],
     let cwdShown: string | undefined;
     /** On this machine in a tab: the directory a lane would open in, which the local child checks and opens the tab in. */
     let paneCwd: string | undefined;
-    /** Feature `models`: the catalog name refused where it would run (said after the harness), and the profile it resolved to there. */
+    /** Feature `models`: the catalog name refused where it would run (said after the harness), and the settings name it resolved to there (shown only: not a permission profile). */
     let modelRefused: CreateRefusal | undefined;
-    let modelProfile: string | undefined;
+    let modelSettingsName: string | undefined;
     let modelContextWindow: number | undefined;
     const provider = this.modules.placementProvider();
     if (local) {
@@ -15660,7 +15668,7 @@ ${a.summary}` }],
           });
           if (typeof v.cwd === 'string') cwdShown = v.cwd;
           const resolved = v.model as { profile?: unknown; contextWindow?: unknown } | undefined;
-          if (typeof resolved?.profile === 'string') modelProfile = resolved.profile;
+          if (typeof resolved?.profile === 'string') modelSettingsName = resolved.profile;
           if (typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1) modelContextWindow = resolved.contextWindow;
         } catch (e) {
           const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
@@ -15689,7 +15697,7 @@ ${a.summary}` }],
     if (local && catalogName !== undefined) {
       const r = await this.localResolve(catalogName, harness.target);
       if (!r.ok) return refusal(r.error.code, r.error.message, { ...r.error.detail, model: args.model, machine });
-      if (r.value.profile !== undefined) modelProfile = r.value.profile;
+      if (r.value.settingsName !== undefined) modelSettingsName = r.value.settingsName;
       if (r.value.contextWindow !== undefined) modelContextWindow = r.value.contextWindow;
     }
     // Feature `session.pane` (docs/design/session-placement §5.3): last, once everything else passed.
@@ -15724,8 +15732,8 @@ ${a.summary}` }],
     const run: RunOverride = {};
     if (model?.ok) {
       run.named =
-        model.named.source === 'catalog' && (modelProfile !== undefined || modelContextWindow !== undefined)
-          ? { ...model.named, ...(modelProfile !== undefined ? { profile: modelProfile } : {}), ...(modelContextWindow !== undefined ? { contextWindow: modelContextWindow } : {}) }
+        model.named.source === 'catalog' && (modelSettingsName !== undefined || modelContextWindow !== undefined)
+          ? { ...model.named, ...(modelSettingsName !== undefined ? { settingsName: modelSettingsName } : {}), ...(modelContextWindow !== undefined ? { contextWindow: modelContextWindow } : {}) }
           : model.named;
       if (model.preset !== undefined) run.preset = model.preset;
       if (model.model !== undefined) run.model = model.model;
@@ -15736,7 +15744,8 @@ ${a.summary}` }],
         ? (localCwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd))
         : (remoteCwd ?? m.defaultCwd);
       const presetProf = model?.ok && model.preset !== undefined ? this.namedRuns.get(model.preset)?.profile : undefined;
-      const effectiveProfile = modelProfile ?? presetProf ?? agent.profile ?? agent.presetProfile ?? 'restricted';
+      // The permission profile its turns run with (the preset's, else the agent's): a catalog model's settings name is not one.
+      const effectiveProfile = presetProf ?? agent.profile ?? agent.presetProfile ?? 'restricted';
       const refused = checkClientKeyCreateBounds({
         clientId,
         ...(clientKeyBounds !== undefined ? { bounds: clientKeyBounds } : {}),

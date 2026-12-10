@@ -211,7 +211,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
     if (!e) return unknown(raw);
     return {
       ok: true,
-      named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { profile: e.profile } : {}) },
+      named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { settingsName: e.profile } : {}) },
       kind: e.harness,
       catalog: e.name,
       ready: e.ready !== false,
@@ -226,7 +226,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
   if (!hit) return /^(preset|instance):/.test(raw) ? unknown(raw, ['config']) : fromCatalog(raw);
   return {
     ok: true,
-    named: hit.source === 'preset' ? { name: hit.bare, source: 'preset', profile: hit.profile ?? hit.bare } : { name: hit.name, source: 'instance' },
+    named: hit.source === 'preset' ? { name: hit.bare, source: 'preset', settingsName: hit.profile ?? hit.bare } : { name: hit.name, source: 'instance' },
     kind: hit.kind,
     ...(hit.source === 'preset' ? { preset: hit.bare } : { instance: hit.bare }),
     ready: hit.ready,
