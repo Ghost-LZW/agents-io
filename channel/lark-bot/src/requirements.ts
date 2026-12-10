@@ -30,7 +30,7 @@ export const TENANT_SCOPES: readonly ScopeRequirement[] = [
   {
     name: 'contact:user.base:readonly',
     tier: 'optional',
-    why: 'sender display names (contact.v3.user.get) in the input preface; without it only ids are shown',
+    why: 'sender display names (contact.v3.user.get) in the input preface, and who a DM the bot opens by an open_id is with (their union_id and name, for the places clients show); without it only ids are shown',
   },
   {
     name: 'im:message.reactions:write_only',

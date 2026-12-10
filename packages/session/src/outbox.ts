@@ -55,6 +55,8 @@ export interface DeliveryRecord {
   providerThreadId?: string;
   /** Canonical platform conversation id when the adapter reports one (`SendResult.providerConversationId`). */
   providerConversationId?: string;
+  /** The person a user-handle target named, when the adapter reports them (`SendResult.providerPerson`). */
+  providerPerson?: { channelUserId: string; displayName?: string };
   error?: string;
   /** `held` (and a denied exit check): why, as the agent is told (never content). */
   reason?: string;
@@ -615,6 +617,7 @@ export class Outbox {
       ...(res && res.providerMessageIds?.length ? { providerMessageIds: [...res.providerMessageIds] } : {}),
       ...(res && res.providerThreadId !== undefined ? { providerThreadId: res.providerThreadId } : {}),
       ...(res && res.providerConversationId !== undefined ? { providerConversationId: res.providerConversationId } : {}),
+      ...(res && res.providerPerson !== undefined ? { providerPerson: { ...res.providerPerson } } : {}),
     });
   }
 
@@ -722,6 +725,7 @@ export class Outbox {
         ...(r && r.providerMessageIds?.length ? { providerMessageIds: [...r.providerMessageIds] } : {}),
         ...(r && r.providerThreadId !== undefined ? { providerThreadId: r.providerThreadId } : {}),
         ...(r && r.providerConversationId !== undefined ? { providerConversationId: r.providerConversationId } : {}),
+      ...(r && r.providerPerson !== undefined ? { providerPerson: { ...r.providerPerson } } : {}),
       });
     }
     return settle(rec);

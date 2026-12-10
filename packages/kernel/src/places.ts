@@ -3,14 +3,20 @@ import type { ChannelPlace, ChannelPlacePerson, IoItemRecord, IoRule, VerifiedIn
 /*
  * How channel places read to a person (`ChannelPlace`, the `places` of `rules.list` and `items.list`), put together
  * from what the deployment already holds: the inputs it received in a conversation (their kind, the person who wrote
- * in a direct one, the title a channel gave the conversation), the platform's own id of a conversation a delivery
- * learned, and the identity maps. Nothing is asked of a platform.
+ * in a direct one, the title a channel gave the conversation), what a delivery learned of a conversation it named by
+ * a person's id (the platform's own id of the conversation, the person as the channel's inputs name them), and the
+ * identity maps. Nothing is asked of a platform when places are read.
  */
 
 /** What the places are read from. */
 export interface PlaceSources {
   /** The platform's own id of a conversation a delivery named by another id, once a send learned it. */
   canonical(channel: string, account: string, conversationId: string): string | undefined;
+  /**
+   * The person a delivery named by their own id reached, as the channel reported them once a send learned it (by the
+   * id its inputs carry, which may differ from the one the delivery named: a Lark open_id and union_id).
+   */
+  person?(channel: string, account: string, conversationId: string): { channelUserId: string; displayName?: string } | undefined;
   /** The newest inputs received in a conversation, newest first. */
   inputs(channel: string, account: string, conversationId: string): VerifiedInput[];
   /** The conversation title a channel gave with an input, if any. */
@@ -79,11 +85,18 @@ export function describePlace(p: PlaceKey, src: PlaceSources): ChannelPlace | un
       if (title && (person || kind !== 'dm')) break;
     }
   }
-  // A conversation named by a person's own id is the direct conversation with them.
+  // A conversation named by a person's own id is the direct conversation with them: the person a send to it reached
+  // (by the id the identity maps know), else the id itself when the maps know it.
   if (!person) {
-    const who = src.identify(channel, account, conversationId);
-    if (who) {
-      person = { channelUserId: conversationId, principal: who.id, labels: [...who.labels] };
+    const reached = src.person?.(channel, account, conversationId);
+    const who = (reached && src.identify(channel, account, reached.channelUserId)) || src.identify(channel, account, conversationId);
+    if (reached || who) {
+      person = {
+        channelUserId: reached?.channelUserId ?? conversationId,
+        ...(reached?.displayName ? { displayName: reached.displayName } : {}),
+        ...(who ? { principal: who.id } : {}),
+        labels: who ? [...who.labels] : [],
+      };
       kind ??= 'dm';
     }
   } else if (!person.principal && person.channelUserId) {

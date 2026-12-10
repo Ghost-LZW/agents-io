@@ -6,7 +6,8 @@ import { ConversationKind } from './inbound.js';
  * already knows about a conversation a rule names or an item went to or came from, so a client shows "you" or a
  * group's title rather than `lark-bot · ops-bot · ou_…`. Nothing here is asked of the platform: it comes from the
  * inputs the deployment received (the conversation's kind, the person who wrote in a direct conversation, the title a
- * channel gave it), the platform's own id for a conversation a delivery learned, and the identity maps. A place is
+ * channel gave it), what a delivery to a person's id learned (the platform's own id for the conversation, the person
+ * as the channel's inputs name them: a Lark open_id target is the person of union_id …), and the identity maps. A place is
  * listed only when something is known; the ids stay the truth.
  */
 

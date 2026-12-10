@@ -11146,6 +11146,7 @@ ${a.summary}` }],
   private get placeSources(): PlaceSources {
     return {
       canonical: (channel, account, conversationId) => this.feedDeliverer.canonicalConversation(channel, account, conversationId),
+      person: (channel, account, conversationId) => this.feedDeliverer.conversationPerson(channel, account, conversationId),
       inputs: (channel, account, conversationId) => this.records.conversationInputs(channel, account, conversationId),
       inputTitle: (inputId) => this.router.explain(inputId)?.source?.channel?.name,
       identify: (channel, account, channelUserId) => this.router.identify({ channel, account, channelUserId, evidence: 'platform_signed' }).principal ?? undefined,

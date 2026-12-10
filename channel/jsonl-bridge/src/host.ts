@@ -305,6 +305,15 @@ class Bridge implements BridgedChannel {
       ...(v.providerMessageIds !== undefined ? { providerMessageIds: v.providerMessageIds } : {}),
       ...(v.providerThreadId !== undefined ? { providerThreadId: v.providerThreadId } : {}),
       ...(v.providerConversationId !== undefined ? { providerConversationId: v.providerConversationId } : {}),
+      // Who a user-handle target named: a hint, so a malformed one is left out rather than failing the send.
+      ...(isObject(v.providerPerson) && typeof v.providerPerson.channelUserId === 'string'
+        ? {
+            providerPerson: {
+              channelUserId: v.providerPerson.channelUserId,
+              ...(typeof v.providerPerson.displayName === 'string' ? { displayName: v.providerPerson.displayName } : {}),
+            },
+          }
+        : {}),
     };
   }
 

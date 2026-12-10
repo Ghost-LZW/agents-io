@@ -390,7 +390,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       return;
     }
     this.dedup.add(key);
-    this.learnIds(ev);
+    this.learnIds([ev.sender?.sender_id, ...(ev.message?.mentions ?? []).map((m) => m.id)]);
     const fromBot = ev.sender?.sender_type === 'app' || (!!this.botOpenId && ev.sender?.sender_id?.open_id === this.botOpenId);
     let declared: string | undefined;
     try {
@@ -466,9 +466,30 @@ export class LarkBotAdapter implements ChannelAdapter {
     return done;
   }
 
-  /** Remember open_ids behind the union/user ids we hand out, for outbound at tags (and the reverse, for history). */
-  private learnIds(ev: RawMessageEvent): void {
-    const ids = [ev.sender?.sender_id, ...(ev.message?.mentions ?? []).map((m) => m.id)];
+  /**
+   * The person a DM the bot opened by their id is with (`SendResult.providerPerson`), as inbound events name them
+   * (union_id first, `senderId`): an open_id's union_id from inbound events or contact, and their name from contact
+   * (cached). Undefined for a chat id, or when nothing is known beyond the id. Never rejects.
+   */
+  private async personOf(id: string): Promise<{ channelUserId: string; displayName?: string } | undefined> {
+    const type = receiveIdType(id);
+    if (type === 'chat_id') return undefined;
+    try {
+      const c = await this.enricher.contact(id);
+      const union = type === 'union_id' ? id : (this.unionIds.get(id) ?? c.unionId);
+      // Without a union_id, inbound events name the person by this open_id too.
+      if (!union && !c.name) return undefined;
+      return { channelUserId: union ?? id, ...(c.name ? { displayName: c.name } : {}) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Remember open_ids behind the union/user ids we hand out, for outbound at tags (and the reverse, for history and
+   * the person of a DM opened by an open_id): from a message's sender and mentions, or a card click's operator.
+   */
+  private learnIds(ids: ReadonlyArray<{ open_id?: string; union_id?: string; user_id?: string } | undefined>): void {
     for (const id of ids) {
       if (!id?.open_id) continue;
       if (id.union_id) {
@@ -548,6 +569,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       if (this.dedup.has(key)) return {};
       this.dedup.add(key);
     }
+    this.learnIds([ev?.operator]);
     const env = mapCardAction(ev, { account: ctx.account });
     if (env) {
       const result = await this.deliver(ctx, key, () => ctx.emit(env)) as EmitResult | undefined;
@@ -690,9 +712,11 @@ export class LarkBotAdapter implements ChannelAdapter {
           this.previews.has(this.previewKey(route, msg.progress.turnId))) {
         await this.previewProgress(route, msg.progress, true);
       }
-      return process
+      const res = await (process
         ? this.sendProcess(route, msg, op)
-        : this.doSend(route, plain ? { text: shown.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) } : shown, op);
+        : this.doSend(route, plain ? { text: shown.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) } : shown, op));
+      const person = await this.personOf(route.conversationId);
+      return person ? { ...res, providerPerson: person } : res;
     })();
     this.sends.set(op.operationId, run);
     if (this.sends.size > BOUND) {
