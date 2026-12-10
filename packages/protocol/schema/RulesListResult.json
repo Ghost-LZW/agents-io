@@ -414,6 +414,90 @@
           }
         }
       }
+    },
+    "places": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "channel",
+          "account"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "conversationId": {
+            "type": "string"
+          },
+          "canonicalId": {
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "dm",
+                "type": "string"
+              },
+              {
+                "const": "group",
+                "type": "string"
+              },
+              {
+                "const": "thread",
+                "type": "string"
+              },
+              {
+                "const": "meeting",
+                "type": "string"
+              },
+              {
+                "const": "call",
+                "type": "string"
+              },
+              {
+                "const": "mail",
+                "type": "string"
+              },
+              {
+                "const": "other",
+                "type": "string"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "person": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "labels"
+            ],
+            "properties": {
+              "channelUserId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
