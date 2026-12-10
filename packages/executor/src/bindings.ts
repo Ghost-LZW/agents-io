@@ -241,6 +241,8 @@ export interface HostRuntimeOptions {
   launchMaterial?: LaunchMaterialSource;
   /** Executor state dir for per-binding session token files (`session-tokens/<bid>`). */
   stateDir?: string;
+  /** The executor's environment, where its providers' homes are found (default: this process's). */
+  env?: NodeJS.ProcessEnv;
   /** Deterministic AF_UNIX path to inject as `AIO_SOCKET` for hosted sessions. */
   reachSocket?: string;
   /** Pull-based blob client wired into headless adapters and pane sessions. */
@@ -350,6 +352,7 @@ export class HostRuntime {
   /** A binding's harness on a process of its own for its resolved model (`modelLaunch: 'own-process'`), by its served name. */
   private readonly modelInstances = new Map<string, Instance>();
   private readonly stateDir: string | undefined;
+  private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly reachSocket: string | undefined;
   /** In-memory cache of session tokens per binding (`session-tokens/<bid>`). */
   private readonly sessionTokens = new Map<string, string>();
@@ -394,6 +397,7 @@ export class HostRuntime {
     const lm = o.config.launchMaterial;
     this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
     this.stateDir = o.stateDir;
+    this.env = o.env;
     this.reachSocket = o.reachSocket;
     this.getUpdateReport = o.getUpdateReport;
     this.getAgentTools = o.getAgentTools;
@@ -2450,12 +2454,12 @@ export class HostRuntime {
   private planOpen(body: Parameters<typeof planOpen>[0]): ReturnType<typeof planOpen> {
     const plan = planOpen(body, this.cfg);
     if (!plan.ok || plan.value.args.run.provider === undefined) return plan;
-    return withProvider(plan.value, providerLaunch(plan.value.args.run.provider, providerContextOf(this.cfg, this.stateDir)), body.pane !== undefined);
+    return withProvider(plan.value, providerLaunch(plan.value.args.run.provider, providerContextOf(this.cfg, this.stateDir, this.env)), body.pane !== undefined);
   }
 
   /** The service of this executor's providers (feature `providers`). */
   providers(): ProviderService {
-    return providerServiceFor(this.stateDir ?? this.cfg.path, () => providerContextOf(this.cfg, this.stateDir));
+    return providerServiceFor(this.stateDir ?? this.cfg.path, () => providerContextOf(this.cfg, this.stateDir, this.env));
   }
 
   /** `providers.list` `{ refresh?, id? }`, `providers.add` `{ path, kind? }`, `providers.remove` `{ id }`, `providers.candidates` `{ kind? }`. */

@@ -11,7 +11,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
+import { privateHomesEnv, spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
 import type { PlacementMachine } from '@agents-io/protocol';
 
 /*
@@ -199,7 +199,7 @@ function runProc(
   env: NodeJS.ProcessEnv = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...privateHomesEnv(),
     AIO_EXEC_PROBATION_MS: '350',
     AIO_KEEPER_HEALTH_INTERVAL_MS: '50',
     AIO_KEEPER_CHANNEL_GRACE_MS: '1000',
@@ -226,7 +226,7 @@ function startBg(entry: string, args: string[], env: NodeJS.ProcessEnv = {}): { 
   const logs: string[] = [];
   const bgHome = env.HOME ? undefined : makeTmpDir('aiotls-home-');
   const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...privateHomesEnv(),
     ...(bgHome
       ? {
           HOME: bgHome,

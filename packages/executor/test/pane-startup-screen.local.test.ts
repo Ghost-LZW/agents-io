@@ -3,11 +3,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, mergePaneStartupPolicy, type ExecEv, type PaneStartupPolicy } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import { textNamesDir } from '../src/observe/cards.js';
 import { readMenu } from '../src/observe/screen.js';
 import { isOwnAttachmentsDir, isTrustedDir, launchAutoPolicy } from '../src/pane/session.js';
-import { FakeHost, bid, input, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -117,7 +117,7 @@ async function startHarness(opts: {
   const f = fakeHerdr();
   f.state.stub = (st) => opts.stub(st, f.state, { claudeDir, codexHome, agyHome });
   const logs: string[] = [];
-  const exec: RunningExecutor = await runExecutor({
+  const exec: RunningExecutor = await startExecutor({
     stateDir: s.stateDir,
     configPath: s.configPath,
     log: quietLog(logs),

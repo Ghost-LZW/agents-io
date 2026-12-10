@@ -2,7 +2,7 @@ import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnTracked, tmpDir } from '@agents-io/testkit';
+import { privateHomesEnv, spawnTracked, tmpDir } from '@agents-io/testkit';
 import {
   ensurePrivateDir,
   execCid,
@@ -11,11 +11,10 @@ import {
   type StartupProgress,
 } from '@agents-io/protocol';
 import { writeSlotMeta, setCurrentSlot } from '@agents-io/keeper';
-import { runExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { acquireLock } from '../src/lock.js';
 import { hostDir, journalDir, tokenPath } from '../src/paths.js';
-import { FakeHost, HOST_ID, TOKEN, bid, root, setup } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, TOKEN, bid, root, setup } from './helpers.js';
 
 const BUNDLE_DIST_MAIN = join(root, 'packages', 'executor', 'dist', 'main.js');
 const PACKAGES_KEEP_TIMEOUT_MS = 30_000;
@@ -82,7 +81,7 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
     populateLargeJournal(jDir, 3_000, 6); // ~24,000 records (~5 MB)
 
     const progressUpdates: StartupProgress[] = [];
-    const exec = await runExecutor({
+    const exec = await startExecutor({
       stateDir: s.stateDir,
       configPath: s.configPath,
       log: () => undefined,
@@ -121,7 +120,7 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
     const child = spawnTracked(
       process.execPath,
       [BUNDLE_DIST_MAIN, 'run', '--state', s.stateDir, '--config', s.configPath],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['ignore', 'pipe', 'pipe'], env: privateHomesEnv() },
     );
 
     // Wait until the executor has actually connected and started replaying before sending SIGTERM.
@@ -174,7 +173,7 @@ describe('non-blocking executor start, pre-sync dial, and startup abort (#HX-5)'
       {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: {
-          ...process.env,
+          ...privateHomesEnv(),
           AIO_KEEPER_CONTROL: '1',
           AIO_KEEPER_GEN: '1',
           AIO_SLOTS_DIR: slotsDir,

@@ -578,6 +578,7 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
       stateDir: opts.stateDir,
       configPath: opts.configPath,
       log: opts.log,
+      env,
       signal: startupAbort.signal,
       onStartupProgress: (p) => {
         if (startupAbort.signal.aborted || draining) return;

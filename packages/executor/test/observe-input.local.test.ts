@@ -3,9 +3,9 @@ import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync 
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXEC_HOST_FEATURES, execCid, type ExecEv } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor, type RunOptions } from '../src/executor.js';
+import { type RunningExecutor, type RunOptions } from '../src/executor.js';
 import type { HerdrExec } from '../src/observe/herdr.js';
-import { FakeHost, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { claudeDir, psText } from './observe/helpers.js';
 import { fakeHerdr, writeTurn } from './pane/helpers.js';
 
@@ -67,7 +67,7 @@ async function machine(o: { features?: string[]; adapterDeadlineMs?: { open: num
     pane: { exec: async (p, a, t) => (slow.readMs && a.includes('read') ? new Promise((r) => setTimeout(r, slow.readMs)).then(() => f.exec(p, a, t)) : f.exec(p, a, t)) },
     ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
   });
-  const exec = await runExecutor(opts(s.stateDir));
+  const exec = await startExecutor(opts(s.stateDir));
   let current: RunningExecutor = exec;
   cleanup.push(() => current.stop());
   await host.hello();
@@ -94,7 +94,7 @@ async function machine(o: { features?: string[]; adapterDeadlineMs?: { open: num
       const copy = join(tmp('aio-obs-input-crash-'), 'state');
       cpSync(s.stateDir, copy, { recursive: true });
       await current.stop();
-      current = await runExecutor(opts(copy));
+      current = await startExecutor(opts(copy));
       return current;
     },
   };

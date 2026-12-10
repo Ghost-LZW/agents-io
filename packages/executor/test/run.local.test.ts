@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
-import { FakeHost, bid, calls, input, quietLog, run, setup } from './helpers.js';
+import { type RunningExecutor } from '../src/executor.js';
+import { FakeHost, startExecutor, bid, calls, input, quietLog, run, setup } from './helpers.js';
 
 /*
  * aio-exec run, in process, against a stand-in host over a real loopback WebSocket, driving the
@@ -21,7 +21,7 @@ async function start(extra: Record<string, unknown> = {}) {
   const url = await host.ready();
   const s = setup(url, extra);
   const logs: string[] = [];
-  const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers });
+  const exec: RunningExecutor = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers });
   cleanup.push(() => exec.stop());
   return { host, exec, logs, ...s };
 }
@@ -219,7 +219,7 @@ describe('aio-exec run (host-executor §4.4, §5, §6, §7.2)', () => {
     expect(await host.cmd(turnCmd(8, 'turn_orphan', 'approve req_orphan', { gen: 2 }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await host.waitFor(() => host.evs(B).find((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_orphan'));
     await exec.stop();
-    const exec2 = await runExecutor({ stateDir, configPath, log: quietLog([]), timers });
+    const exec2 = await startExecutor({ stateDir, configPath, log: quietLog([]), timers });
     cleanup.push(() => exec2.stop());
     const h2 = await host.hello(2);
     host.send(resume({ acks: { [B]: 0 }, racks: { [B]: 7 }, bindings: { [B]: 'keep' }, syncN: h2.syncN + 1 }));

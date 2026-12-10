@@ -3,9 +3,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid } from '@agents-io/protocol';
 import { readConfigFile, splitCommand } from '../src/config.js';
-import { runExecutor } from '../src/executor.js';
 import { main } from '../src/main.js';
-import { FakeHost, bid, calls, fakeHarness, loader, quietLog, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, bid, calls, fakeHarness, loader, quietLog, setup, tmp } from './helpers.js';
 
 /*
  * Feature paths of the model source on an executor (docs/design/session-placement §2.3): a harness
@@ -35,7 +34,7 @@ describe('model names on an executor', () => {
     const cfg = JSON.parse(readFileSync(s.configPath, 'utf8'));
     cfg.harnesses.fake = { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: s.record, DECLARES: JSON.stringify(declares) } };
     writeFileSync(s.configPath, JSON.stringify(cfg));
-    const exec = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    const exec = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
     cleanup.push(() => exec.stop());
     await host.hello();
     host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });

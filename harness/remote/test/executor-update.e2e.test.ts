@@ -12,7 +12,7 @@ import { createConnection, createServer, type AddressInfo, type Socket } from 'n
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
+import { privateHomesEnv, spawnTracked, stopTracked, tmpDir } from '@agents-io/testkit';
 import { WebSocket } from 'ws';
 import {
   check,
@@ -126,7 +126,7 @@ function runExecutorCli(
   return new Promise((resolveRun, rejectRun) => {
     const child = spawnTracked(process.execPath, [entry, ...args], {
       env: {
-        ...process.env,
+        ...privateHomesEnv(),
         AIO_CONFIG: '',
         AIO_SOCKET: '',
         AIO_EXEC_PROBATION_MS: '350',
@@ -159,7 +159,7 @@ function startBackgroundProc(
   const bgHome = env.HOME ? undefined : makeTmpDir('aioeu-home-');
   const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
-      ...process.env,
+      ...privateHomesEnv(),
       ...(bgHome
         ? {
             HOME: bgHome,

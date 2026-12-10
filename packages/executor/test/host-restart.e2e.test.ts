@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseExecSrc, type SessionEvent } from '@agents-io/protocol';
+import { privateHomesEnv } from '@agents-io/testkit';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { FaultProxy, freePort } from './fault-proxy.js';
 import { calls, fakeHarness, loader, root, tmp } from './helpers.js';
@@ -31,7 +32,7 @@ const procs: Proc[] = [];
 
 function start(args: string[], o: { cwd: string }): Proc {
   let out = '';
-  const child = spawn(process.execPath, [...loader, ...args], { cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '' } });
+  const child = spawn(process.execPath, [...loader, ...args], { cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '' } });
   child.stdout!.on('data', (d) => (out += String(d)));
   child.stderr!.on('data', (d) => (out += String(d)));
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -283,7 +284,7 @@ describe('the host queue across a host restart (host-executor §9.3, §9.4, §7.
       const child = spawn(process.execPath, [...loader, ...args], {
         cwd: o.cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
+        env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
       });
       child.stdout!.on('data', (d) => (out += String(d)));
       child.stderr!.on('data', (d) => (out += String(d)));

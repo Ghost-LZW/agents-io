@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pathToFileURL } from 'node:url';
 import { reachSocketPathFor } from '@agents-io/protocol';
-import { spawnTracked, stopTracked, trackPid } from '@agents-io/testkit';
+import { privateHomesEnv, spawnTracked, stopTracked, trackPid } from '@agents-io/testkit';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { freePort } from './fault-proxy.js';
 import { fakeHarness, loader, root, tmp } from './helpers.js';
@@ -49,7 +49,7 @@ interface Proc {
 const procs: Proc[] = [];
 
 function cleanEnv(over: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
-  const base: NodeJS.ProcessEnv = { ...process.env };
+  const base: NodeJS.ProcessEnv = privateHomesEnv();
   for (const key of Object.keys(base)) {
     if (
       key.startsWith('AIO_') ||

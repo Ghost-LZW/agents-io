@@ -6,9 +6,9 @@ import { applyModelArgs, checkModelEnv, checkResolved, execCid, redactLine, secr
 import { CLAUDE_CODE_DECLARATIONS } from '@agents-io/harness-claude-code';
 import { CODEX_DECLARATIONS } from '@agents-io/harness-codex';
 import { loadConfig } from '../src/config.js';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import { ModelSource, runModelCommand } from '../src/models.js';
-import { FakeHost, bid, calls, fakeHarness, input, loader, quietLog, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, bid, calls, fakeHarness, input, loader, quietLog, setup, tmp } from './helpers.js';
 
 /*
  * The model source on an executor (docs/design/session-placement §2.3, feature `models`): a
@@ -119,7 +119,7 @@ describe('a model resolver on an executor', () => {
     // The fake program records into this test's record file.
     rewriteHarness(s.configPath, s.record);
     const logs: string[] = [];
-    const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    const exec: RunningExecutor = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
     cleanup.push(() => exec.stop());
     const hello = await host.hello();
     expect(hello.exec?.features).toContain('models');
@@ -282,7 +282,7 @@ describe('a model resolver on an executor', () => {
     mkdirSync(join(s.stateDir, 'session-files'), { recursive: true });
     writeFileSync(join(s.stateDir, 'session-files', 'claude-code~b_old~0000.json'), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: key } }), { mode: 0o600 });
     const logs: string[] = [];
-    const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    const exec: RunningExecutor = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
     cleanup.push(() => exec.stop());
     expect(readdirSync(join(s.stateDir, 'session-files'))).toEqual([]);
     expect(statSync(join(s.stateDir, 'session-files')).mode & 0o777).toBe(0o700);
@@ -357,7 +357,7 @@ describe('a model resolver on an executor', () => {
     cfg.harnesses.fake!.env.RECORD = s.record;
     cfg.harnesses.fakeOwn!.env.RECORD = s.record;
     writeFileSync(s.configPath, JSON.stringify(cfg));
-    const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    const exec: RunningExecutor = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
     cleanup.push(() => exec.stop());
     await host.hello();
     host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });

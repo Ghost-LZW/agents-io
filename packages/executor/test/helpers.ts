@@ -19,6 +19,8 @@ import {
   type ExecRes,
   type InputRecord,
 } from '@agents-io/protocol';
+import { privateHomesEnv } from '@agents-io/testkit';
+import type { RunningExecutor, RunOptions } from '../src/executor.js';
 import { hostDir, tokenPath } from '../src/paths.js';
 
 export const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -32,6 +34,15 @@ export const TOKEN = execMachineToken(MACHINE_ID, 'S'.repeat(43));
 export const bid = (c: string) => `b_${c.repeat(26)}`;
 
 export const tmp = (name = 'aio-exec-') => realpathSync(mkdtempSync(join(tmpdir(), name)));
+
+/**
+ * `runExecutor` as a test starts it: in private homes (`privateHomesEnv`) unless the test gives its own
+ * `env`, so it never puts the skill, herdr's integration or session hooks in the homes the run names.
+ */
+export async function startExecutor(o: RunOptions): Promise<RunningExecutor> {
+  const { runExecutor } = await import('../src/executor.js');
+  return runExecutor({ ...o, env: o.env ?? privateHomesEnv() });
+}
 
 /** A state dir with the token stored, a work dir, and a config with one bridge instance (`fake`) running the bridge's fake harness. */
 export function setup(url: string, extra: Record<string, unknown> = {}) {

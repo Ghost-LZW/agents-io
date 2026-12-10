@@ -2,9 +2,9 @@ import { appendFileSync, cpSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor, type RunOptions } from '../src/executor.js';
+import { type RunningExecutor, type RunOptions } from '../src/executor.js';
 import type { HerdrExec } from '../src/observe/herdr.js';
-import { FakeHost, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
 import { claudeDir, psText } from './observe/helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, writeTurn } from './pane/helpers.js';
@@ -84,7 +84,7 @@ async function machine(o: { hostFeatures?: string[] } = {}) {
     },
     pane: { exec: f.exec },
   });
-  let current: RunningExecutor = await runExecutor(opts(s.stateDir));
+  let current: RunningExecutor = await startExecutor(opts(s.stateDir));
   cleanup.push(() => current.stop());
   await host.hello();
   host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
@@ -126,7 +126,7 @@ async function machine(o: { hostFeatures?: string[] } = {}) {
       cpSync(s.stateDir, copy, { recursive: true });
       await current.stop();
       if (edit) edit(lastSegment(copy));
-      current = await runExecutor(opts(copy));
+      current = await startExecutor(opts(copy));
       return current;
     },
   };
