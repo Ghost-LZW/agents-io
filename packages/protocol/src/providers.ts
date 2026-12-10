@@ -136,8 +136,8 @@ const MODEL_NAME = /^[A-Za-z0-9][\w.:/@[\]+-]{0,127}$/;
 /** A key that holds a model's name (`model`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `availableModels`), never a file or a prompt. */
 const MODEL_KEY = /model/i;
 const NOT_MODEL_KEY = /(file|path|instructions|prompt|key|token|secret|url)/i;
-/** A key that holds an address (`ANTHROPIC_BASE_URL`, `base_url`, `HTTPS_PROXY`, an MCP server's `url`). */
-const URL_KEY = /(url|uri|endpoint|proxy|host|origin|server|address)/i;
+/** A key that holds an address (`ANTHROPIC_BASE_URL`, `base_url`, `HTTPS_PROXY`, an MCP server's `url`, a file's `$schema`). */
+const URL_KEY = /(url|uri|endpoint|proxy|host|origin|server|address|^\$schema$)/i;
 
 /** A URL shown as it is: http(s) or ws(s), no user or password, no query or fragment, no part of its path that looks like a key. */
 function plainUrl(v: string): boolean {
