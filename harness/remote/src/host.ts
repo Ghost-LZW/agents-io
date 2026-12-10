@@ -42,6 +42,7 @@ import {
   type KernelAgentRpcResult,
   type KernelContext,
   type KernelDatabase,
+  type KernelStatement,
   type PlacementMachineUpdate,
   type ReplayProgress,
   type SessionEvent,
@@ -50,7 +51,7 @@ import {
 import { Enrollment, type WaitingJoin } from './enroll.js';
 import { LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
-import { ensureTables, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
+import { ensureTables, statements, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
 import { ExecutorBundleResolver, ExecutorChunkServer, type ResolvedExecutorBundle } from './update-bundle.js';
 
 /*
@@ -318,6 +319,8 @@ export class ExecutorHost {
    * a write or a link transition changes their inputs (see the `invalidate*` call sites).
    */
   private observedSnapshot: ObservedView[] | undefined;
+  /** The statements this host runs, each prepared once (`statements`). */
+  private readonly q: (sql: string) => KernelStatement;
   private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string } | undefined }>();
   private readonly chunkServer = new ExecutorChunkServer();
   private readonly bundleResolver = new ExecutorBundleResolver();
@@ -355,6 +358,7 @@ export class ExecutorHost {
     private readonly db: KernelDatabase,
     o: ExecutorHostOptions,
   ) {
+    this.q = statements(db);
     if (o.log) this.log = o.log;
     this.events = o.events;
     this.head = o.head;
@@ -1857,9 +1861,10 @@ export class ExecutorHost {
     const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
     // Preload forgotten native ids once per call (avoids per-entry SQLite/JSON scans).
     const forgottenByMachine = new Map<string, Set<string>>();
-    for (const r of this.db
-      .prepare('SELECT machine_id, native_ids FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NOT NULL')
-      .all(TENANT) as { machine_id: string; native_ids: string }[]) {
+    for (const r of this.q('SELECT machine_id, native_ids FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NOT NULL').all(TENANT) as {
+      machine_id: string;
+      native_ids: string;
+    }[]) {
       let set = forgottenByMachine.get(r.machine_id);
       if (!set) {
         set = new Set<string>();
@@ -1872,9 +1877,12 @@ export class ExecutorHost {
       }
     }
     // Copy per read: callers may keep/mutate the view, and live/trust/driven/forgotten state must not be cached.
+    // Whether a machine's list is trusted: once per machine, not once per entry (it reads the machine's row).
+    const trust = new Map<string, boolean>();
     const all = snapshot.map((e) => {
       const machineLive = this.isLive(e.machineId);
-      const trusted = this.isObserveTrusted(e.machineId);
+      let trusted = trust.get(e.machineId);
+      if (trusted === undefined) trust.set(e.machineId, (trusted = this.isObserveTrusted(e.machineId)));
       const forgotten = e.nativeId !== undefined ? forgottenByMachine.get(e.machineId)?.has(e.nativeId) === true : false;
       const driven = e.session === undefined && e.bound && e.nativeId !== undefined ? this.drivenSessionForNative(e.machineId, e.nativeId) : undefined;
       return {
@@ -1955,7 +1963,17 @@ export class ExecutorHost {
   }
 
   observeRow(sessionKey: string): ObserveRow | undefined {
-    return this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND session_key = ?').get(TENANT, sessionKey) as ObserveRow | undefined;
+    return this.q('SELECT * FROM module_executors_observe WHERE tenant = ? AND session_key = ?').get(TENANT, sessionKey) as ObserveRow | undefined;
+  }
+
+  /**
+   * The directory of an adopted session's terminal agent, as its machine's last list says (feature `session.placement`):
+   * from the cached scan, without the per-read live, trust and forgotten state `observedLists` adds, which a
+   * directory does not depend on. A listing asks it once per session.
+   */
+  observedCwd(sessionKey: string, machineName: string): string | undefined {
+    const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
+    return snapshot.find((e) => e.session === sessionKey && e.machine === machineName)?.cwd;
   }
 
   /** The adopted sessions to keep open (not ended, not forgotten). */

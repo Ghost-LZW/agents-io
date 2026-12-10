@@ -1,4 +1,4 @@
-import type { KernelDatabase } from '@agents-io/protocol';
+import type { KernelDatabase, KernelStatement } from '@agents-io/protocol';
 
 /*
  * The executors' tables in the session log's database (docs/design/host-executor §9.2), created
@@ -24,6 +24,22 @@ import type { KernelDatabase } from '@agents-io/protocol';
  */
 
 export const TENANT = '';
+
+/**
+ * A prepared statement per SQL text, prepared once: lookups that run once per listed session (where a session runs,
+ * its machine) do not compile their SQL again each time.
+ */
+export function statements(db: KernelDatabase): (sql: string) => KernelStatement {
+  const cache = new Map<string, KernelStatement>();
+  return (sql) => {
+    let s = cache.get(sql);
+    if (!s) cache.set(sql, (s = db.prepare(sql)));
+    return s;
+  };
+}
+
+/** A machine row without what its last `hello` said (`inventory_json`, `exec_json`: read and parsed once per hello, `ExecutorHost.machineRead`). */
+export const MACHINE_COLUMNS = 'tenant, machine_id, name, state, hostname, created_at, approved_at, approved_by, last_seen, revoked_at, sync_n, link_epoch';
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS module_executors_host (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -90,7 +106,8 @@ export interface MachineRow {
   last_seen: number | null;
   revoked_at: number | null;
   sync_n: number;
-  inventory_json: string | null;
+  /** Absent from the single-machine lookups (`MACHINE_COLUMNS`). */
+  inventory_json?: string | null;
   link_epoch: number;
   /** `{ defaultCwd?, features? }` from the machine's last `hello` (absent before its first one since). */
   exec_json?: string | null;

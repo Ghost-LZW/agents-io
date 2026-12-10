@@ -1243,6 +1243,7 @@ export class SessionIndex {
    * past this one must not hide it) and throws.
    */
   fold(e: SessionEvent): void {
+    this.memo?.clear();
     if (e.durability === 'ephemeral') return;
     try {
       this.foldOne(e);
@@ -1959,7 +1960,31 @@ export class SessionIndex {
     return (this.q.drivenCandidateKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
+  /**
+   * Run `f` with each session's row read once (`get`): a listing reads every session's row several times and writes
+   * none. A write in between (`fold`, `update`) forgets what was read.
+   */
+  within<T>(f: () => T): T {
+    if (this.memo) return f();
+    this.memo = new Map();
+    try {
+      return f();
+    } finally {
+      this.memo = undefined;
+    }
+  }
+
+  private memo: Map<string, IndexRow | undefined> | undefined;
+
   get(key: string): IndexRow | undefined {
+    if (!this.memo) return this.readRow(key);
+    if (this.memo.has(key)) return this.memo.get(key);
+    const row = this.readRow(key);
+    this.memo.set(key, row);
+    return row;
+  }
+
+  private readRow(key: string): IndexRow | undefined {
     const r = this.raw(key);
     if (!r) return undefined;
     const s = (c: string) => (typeof r[c] === 'string' && r[c] !== '' ? (r[c] as string) : undefined);
@@ -1999,6 +2024,7 @@ export class SessionIndex {
   }
 
   private update(key: string, sets: Record<string, string | number | null>): void {
+    this.memo?.clear();
     const cols = Object.keys(sets);
     if (!cols.length) return;
     const sql = `UPDATE session_index SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE session_key = ?`;

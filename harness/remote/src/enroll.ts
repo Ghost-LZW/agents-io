@@ -12,9 +12,10 @@ import {
   type ExecJoinRefused,
   type ExecJoinRequest,
   type KernelDatabase,
+  type KernelStatement,
 } from '@agents-io/protocol';
 import { newInviteCode, newMachineId, newSecret, sameHash, sha256 } from './ids.js';
-import { TENANT, type InviteRow, type MachineRow } from './tables.js';
+import { MACHINE_COLUMNS, TENANT, statements, type InviteRow, type MachineRow } from './tables.js';
 
 /*
  * Enrollment (docs/design/host-executor §4.1, §4.2): the owner invites a machine by name and gets
@@ -95,7 +96,10 @@ export class Enrollment {
     private readonly o: EnrollOptions,
   ) {
     this.now = o.now ?? Date.now;
+    this.q = statements(db);
   }
+
+  private readonly q: (sql: string) => KernelStatement;
 
   /** Drop the cached machine list after a write that changes machine rows or invites. */
   invalidateList(): void {
@@ -104,11 +108,11 @@ export class Enrollment {
   }
 
   machineByName(name: string): MachineRow | undefined {
-    return this.db.prepare('SELECT * FROM module_executors_machines WHERE tenant = ? AND name = ?').get(TENANT, name) as MachineRow | undefined;
+    return this.q(`SELECT ${MACHINE_COLUMNS} FROM module_executors_machines WHERE tenant = ? AND name = ?`).get(TENANT, name) as MachineRow | undefined;
   }
 
   machineById(machineId: string): MachineRow | undefined {
-    return this.db.prepare('SELECT * FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as MachineRow | undefined;
+    return this.q(`SELECT ${MACHINE_COLUMNS} FROM module_executors_machines WHERE tenant = ? AND machine_id = ?`).get(TENANT, machineId) as MachineRow | undefined;
   }
 
   /**
