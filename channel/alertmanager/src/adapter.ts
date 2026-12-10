@@ -1,13 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
-import type {
-  ChannelAdapter,
-  ChannelCaps,
-  ChannelContext,
-  ContentBlock,
-  SendResult,
-} from "@agents-io/protocol";
-import { PROTOCOL_VERSION } from "@agents-io/protocol";
+import type { ChannelAdapter, ChannelCaps, ChannelContext, SendResult } from "@agents-io/protocol";
+import { buildFeishuCard } from "./card.js";
 import { parseAlertmanager } from "./parse.js";
 import { renderAlertmanager } from "./render.js";
 import type { AlertmanagerPayload } from "./types.js";
@@ -18,16 +12,29 @@ export const DEFAULT_MAX_BODY_BYTES = 1_048_576; // 1 MiB
 
 export interface AlertmanagerConfig {
   account: string;
-  /** `host:port` / `:port` / `host`; default `:7470` so in-cluster callers can reach it. */
+  /** `host:port` / `:port` / `host`; default `0.0.0.0:7470`. */
   listen?: string;
   host?: string;
   port?: number;
-  /** URL path to accept, default `/alertmanager`. */
+  /** URL path accepting webhooks. Default `/alertmanager`. */
   path?: string;
-  /** Static bearer token (resolved from env:NAME). Empty disables auth (only safe on a trusted network). */
+  /** Static bearer token (resolved from env:NAME). Empty disables auth (trusted network only). */
   token?: string;
   maxBodyBytes?: number;
 }
+
+/** A rendered notification handed to the feature module for deterministic delivery. */
+export interface AlertNotification {
+  /** Deterministic outbox/operation id for dedup across Alertmanager retries. */
+  operationId: string;
+  /** Plain/markdown fallback text. */
+  text: string;
+  /** Feishu legacy interactive card (RenderedMessage.channelData). */
+  card: Record<string, unknown>;
+  payload: AlertmanagerPayload;
+}
+
+export type NotificationHandler = (n: AlertNotification) => Promise<void>;
 
 function parseListen(listen: string | undefined, host: string | undefined, port: number | undefined) {
   if (listen) {
@@ -45,36 +52,34 @@ function bearer(req: IncomingMessage): string | undefined {
   return undefined;
 }
 
-function stableId(account: string, p: AlertmanagerPayload): string {
+/** Stable id per group + status + alert set, so unchanged repeats collapse and recovery differs. */
+export function operationIdFor(account: string, p: AlertmanagerPayload): string {
   const alerts = [...p.alerts]
     .map((a) => `${a.fingerprint ?? ""}:${a.status}:${a.startsAt}`)
     .sort()
     .join("|");
   const basis = `${p.groupKey ?? ""}|${p.status}|${alerts}`;
   const hash = createHash("sha256").update(basis).digest("hex").slice(0, 24);
-  return `alertmanager:${account}:${hash}`;
-}
-
-function latestSentAt(p: AlertmanagerPayload): number {
-  let max = Date.now();
-  for (const a of p.alerts) {
-    const t = Date.parse(a.startsAt || a.endsAt || "");
-    if (!Number.isNaN(t)) max = Math.max(max, t);
-  }
-  return max;
+  return `am-${account}-${hash}`;
 }
 
 export class AlertmanagerChannel implements ChannelAdapter {
   readonly id = CHANNEL_ID;
   private server: Server | undefined;
+  private handler: NotificationHandler | undefined;
   /** Actual bound port after `start()` listens (useful for ephemeral test ports). */
   boundPort = 0;
 
   constructor(private readonly cfg: AlertmanagerConfig) {}
 
+  /** Install the deterministic deliverer (the feature module calls this after kernel is ready). */
+  setNotificationHandler(h: NotificationHandler): void {
+    this.handler = h;
+  }
+
   caps(_account: string): ChannelCaps {
     return {
-      text: { maxChars: 100_000, markdown: "none" },
+      text: { maxChars: 100_000, markdown: "basic" },
       edit: false,
       buttons: false,
       media: { in: [], out: [] },
@@ -169,49 +174,29 @@ export class AlertmanagerChannel implements ChannelAdapter {
       return;
     }
 
-    const text = renderAlertmanager(payload);
-    const content: ContentBlock[] = [{ type: "text", text }];
-    const env = {
-      v: PROTOCOL_VERSION,
-      id: stableId(this.cfg.account, payload),
-      channel: CHANNEL_ID,
-      account: this.cfg.account,
-      conversation: { id: "alertmanager", kind: "other" as const },
-      sender: { channelUserId: "alertmanager", evidence: "none" as const },
-      content,
-      context: {
-        source: "alertmanager",
-        status: payload.status,
-        receiver: payload.receiver ?? "",
-        groupKey: payload.groupKey ?? "",
-        alertCount: payload.alerts.length,
-      },
-      replyRoute: null,
-      sentAt: latestSentAt(payload),
-      source: { kind: "webhook" as const, webhook: "alertmanager", channel: { id: CHANNEL_ID, kind: "webhook" as const, name: "alertmanager" } },
-      raw: payload,
-    };
+    if (!this.handler) {
+      // Feature module starts immediately after channels; ask AM to retry during the gap.
+      send(503, { error: "deliverer not ready" });
+      return;
+    }
 
+    const notification: AlertNotification = {
+      operationId: operationIdFor(this.cfg.account, payload),
+      text: renderAlertmanager(payload),
+      card: buildFeishuCard(payload),
+      payload,
+    };
     try {
-      const r = await ctx.emit(env);
-      if (!r.accepted) {
-        if (r.permanent) {
-          ctx.log("error", `alertmanager host refused permanently: ${r.error ?? ""}`);
-          send(200, { ok: true, refused: true }); // don't make AM retry forever
-        } else {
-          send(503, { error: r.error ?? "not accepted" });
-        }
-        return;
-      }
+      await this.handler(notification);
       send(200, { ok: true });
     } catch (e) {
-      ctx.log("error", `alertmanager emit failed: ${e instanceof Error ? e.message : String(e)}`);
-      send(500, { error: "emit failed" });
+      ctx.log("error", `alertmanager deliver failed: ${e instanceof Error ? e.message : String(e)}`);
+      send(500, { error: "delivery failed" });
     }
   }
 
   async send(): Promise<SendResult> {
-    // Receive-only channel: alerts are inbound notifications.
+    // Receive-only channel: alerts are inbound notifications delivered by the feature module.
     throw new Error("alertmanager channel is receive-only");
   }
 }

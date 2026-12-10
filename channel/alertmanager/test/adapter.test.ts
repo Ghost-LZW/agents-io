@@ -1,7 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AlertmanagerChannel } from "../src/adapter.js";
-import type { InboundEnvelope } from "@agents-io/protocol";
+import { AlertmanagerChannel, type AlertNotification } from "../src/adapter.js";
 
 function post(port: number, path: string, body: string, headers: Record<string, string> = {}) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -44,48 +43,65 @@ describe("AlertmanagerChannel HTTP", () => {
   async function start(token?: string) {
     const ac = new AbortController();
     controllers.push(ac);
-    const emit = vi.fn(async (_env: InboundEnvelope) => ({ accepted: true }));
     const channel = new AlertmanagerChannel({
       account: "ops",
       listen: "127.0.0.1:0",
       path: "/alertmanager",
       ...(token ? { token } : {}),
     });
-    const ctx = { signal: ac.signal, emit, log: vi.fn(), blobs: undefined };
+    const ctx = { signal: ac.signal, log: vi.fn() };
     void channel.start(ctx as never);
     await vi.waitFor(() => expect(channel.boundPort).toBeGreaterThan(0));
-    return { channel, emit, port: channel.boundPort };
+    return { channel, port: channel.boundPort };
   }
 
-  it("accepts a webhook and emits a rendered envelope", async () => {
-    const { emit, port } = await start();
+  it("returns 503 before a deliverer is installed", async () => {
+    const { port } = await start();
+    const r = await post(port, "/alertmanager", amPayload);
+    expect(r.status).toBe(503);
+  });
+
+  it("accepts a webhook and hands a rendered notification to the handler", async () => {
+    const { channel, port } = await start();
+    const handler = vi.fn(async (_n: AlertNotification) => {});
+    channel.setNotificationHandler(handler);
     const r = await post(port, "/alertmanager", amPayload);
     expect(r.status).toBe(200);
-    expect(emit).toHaveBeenCalledTimes(1);
-    const env = emit.mock.calls[0]![0] as InboundEnvelope;
-    expect(env.channel).toBe("alertmanager");
-    expect(env.account).toBe("ops");
-    const text = env.content.find((c) => c.type === "text") as { text: string };
-    expect(text.text).toContain("BMC 无响应");
-    expect(text.text).toContain("18:49:16");
+    expect(handler).toHaveBeenCalledTimes(1);
+    const n = handler.mock.calls[0]![0];
+    expect(n.text).toContain("BMC 无响应");
+    expect(n.text).toContain("18:49:16");
+    expect(n.card.header.title.content).toContain("HomelabBMCUnresponsive");
+    expect(n.operationId).toMatch(/^am-ops-[0-9a-f]{24}$/);
   });
 
   it("rejects bad token with 401", async () => {
-    const { port } = await start("secret");
+    const { channel, port } = await start("secret");
+    channel.setNotificationHandler(async () => {});
     const r = await post(port, "/alertmanager", amPayload, { authorization: "Bearer wrong" });
     expect(r.status).toBe(401);
   });
 
   it("accepts correct bearer token", async () => {
-    const { port } = await start("secret");
+    const { channel, port } = await start("secret");
+    channel.setNotificationHandler(async () => {});
     const r = await post(port, "/alertmanager", amPayload, { authorization: "Bearer secret" });
     expect(r.status).toBe(200);
   });
 
   it("404s other paths and 400s invalid JSON", async () => {
-    const { port } = await start();
+    const { channel, port } = await start();
+    channel.setNotificationHandler(async () => {});
     expect((await post(port, "/nope", amPayload)).status).toBe(404);
-    const bad = await post(port, "/alertmanager", "{not json");
-    expect(bad.status).toBe(400);
+    expect((await post(port, "/alertmanager", "{not json")).status).toBe(400);
+  });
+
+  it("returns 500 when the deliverer throws", async () => {
+    const { channel, port } = await start();
+    channel.setNotificationHandler(async () => {
+      throw new Error("downstream");
+    });
+    const r = await post(port, "/alertmanager", amPayload);
+    expect(r.status).toBe(500);
   });
 });

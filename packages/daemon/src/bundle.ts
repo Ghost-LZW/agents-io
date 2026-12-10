@@ -1,4 +1,4 @@
-import { alertmanagerChannelModule, type AlertmanagerChannelEntry } from '@agents-io/channel-alertmanager';
+import { alertmanagerChannelModule, alertmanagerModule, type AlertmanagerChannelEntry } from '@agents-io/channel-alertmanager';
 import { httpWebhookChannelModule, type HttpWebhookChannelEntry, type HttpWebhookChannelSettings } from '@agents-io/channel-http-webhook';
 import { bridgeChannelModule, type BridgeChannelEntry } from '@agents-io/channel-jsonl-bridge';
 import { larkBotChannelModule, type LarkBotChannelEntry, type LarkBotChannelSettings } from '@agents-io/channel-lark-bot';
@@ -111,7 +111,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, timerToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([alertmanagerModule, topicTitleModule, watchToolsModule, scheduleToolsModule, timerToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
