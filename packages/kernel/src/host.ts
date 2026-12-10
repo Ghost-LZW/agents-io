@@ -1152,6 +1152,8 @@ export const FEATURES = [
   'session.create.aliases',
   'session.create.settings',
   'session.create.provider',
+  'session.create.preset',
+  'presets',
   'providers',
   'providers.candidates',
   'settings.usage',

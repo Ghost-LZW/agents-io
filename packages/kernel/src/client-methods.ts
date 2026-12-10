@@ -540,6 +540,16 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message };
     }
   }
+  if (f.type === 'presets' || f.type === 'presets.save' || f.type === 'presets.remove') {
+    const no = { ok: false as const, code: 'unsupported', message: `${f.type} is not supported by this server` };
+    try {
+      if (f.type === 'presets') return host.presets ? host.presets(origin('')) : no;
+      if (f.type === 'presets.save') return host.presetsSave ? host.presetsSave(origin(''), { preset: f.preset, ...(f.from !== undefined ? { from: f.from } : {}) }) : no;
+      return host.presetsRemove ? host.presetsRemove(origin(''), { name: f.name, ...(f.scope !== undefined ? { scope: f.scope } : {}) }) : no;
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
   if (f.type === 'rules.list') {
     if (!host.rulesList) return { ok: false, code: 'unsupported', message: 'rules.list is not supported by this server' };
     try {
