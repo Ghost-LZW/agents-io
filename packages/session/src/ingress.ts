@@ -888,7 +888,10 @@ export class Ingress {
     }
     if (d.on === 'dispatch') {
       await this.handHistory(lane, d, env, input);
-      const result = await lane.command({ type: 'input', sessionKey: d.sessionKey, input, mode: d.mode ?? env.modeHint ?? 'queue' });
+      // Manual reply mode: the turn runs and is recorded, but carries no reply route so the
+      // compositor does not auto-send its final answer; the agent sends explicitly via `aio send`.
+      const turnInput = d.reply === 'manual' ? { ...input, replyRoute: null } : input;
+      const result = await lane.command({ type: 'input', sessionKey: d.sessionKey, input: turnInput, mode: d.mode ?? env.modeHint ?? 'queue' });
       return { ...base, result };
     }
     // context (or a digest without the watch machinery: recorded, never batched)

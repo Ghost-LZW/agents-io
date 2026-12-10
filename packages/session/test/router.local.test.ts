@@ -19,6 +19,27 @@ describe('session launch in callout answers (decision 7)', () => {
   });
 });
 
+describe('binding reply mode (auto vs manual)', () => {
+  const dm = { id: 'c1', kind: 'dm' as const };
+  const env = () => fakeEnvelope({ conversation: dm });
+
+  it('marks a manual binding delivery and leaves auto bindings unmarked', async () => {
+    const manual = router({ config: table([{ id: 'm', match: {}, on: 'dispatch', reply: 'manual' }]) });
+    const auto = router({ config: table([{ id: 'a', match: {}, on: 'dispatch', reply: 'auto' }]) });
+    const plain = router({ config: table([{ id: 'p', match: {}, on: 'dispatch' }]) });
+    expect((await route(manual, env())).deliveries[0]).toMatchObject({ bindingId: 'm', reply: 'manual' });
+    expect((await route(auto, env())).deliveries[0]?.reply).toBeUndefined();
+    expect((await route(plain, env())).deliveries[0]?.reply).toBeUndefined();
+  });
+
+  it('honours the router defaultReply and lets a binding override it', async () => {
+    const def = router({ defaultReply: 'manual', config: table([{ id: 'd', match: {}, on: 'dispatch' }]) });
+    const over = router({ defaultReply: 'manual', config: table([{ id: 'o', match: {}, on: 'dispatch', reply: 'auto' }]) });
+    expect((await route(def, env())).deliveries[0]).toMatchObject({ reply: 'manual' });
+    expect((await route(over, env())).deliveries[0]?.reply).toBeUndefined();
+  });
+});
+
 describe('the default table (formerly defaultPolicy.admit)', () => {
   const agents: AgentSpec[] = [{ name: 'default', sessionPrefix: '' }];
   const dm = { id: 'c1', kind: 'dm' as const };

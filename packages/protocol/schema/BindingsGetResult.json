@@ -266,6 +266,18 @@
                       }
                     ]
                   },
+                  "reply": {
+                    "anyOf": [
+                      {
+                        "const": "auto",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual",
+                        "type": "string"
+                      }
+                    ]
+                  },
                   "agent": {
                     "type": "string"
                   },
@@ -755,6 +767,18 @@
                           },
                           {
                             "const": "drop",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "reply": {
+                        "anyOf": [
+                          {
+                            "const": "auto",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual",
                             "type": "string"
                           }
                         ]

@@ -1295,6 +1295,7 @@ export class Gateway {
     this.router = new Router({
       agents: Object.values(c.agents).map((a) => agentSpec(a, c)),
       ...(c.defaultAgent !== undefined ? { defaultAgent: c.defaultAgent } : {}),
+      ...(c.policy.defaultReply !== undefined ? { defaultReply: c.policy.defaultReply } : {}),
       ...(legacyAdmit ? { legacyAdmit: legacyAdmit.bind(o.policy) } : table ? { config: table } : {}),
       backends,
       watches: { list: () => this.watches.list() },

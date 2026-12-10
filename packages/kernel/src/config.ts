@@ -646,6 +646,8 @@ const KernelFile = Type.Object(
           ownerSessionKey: Type.Optional(Type.String()),
           /** Global fallback session key for `session: "front"` rules that set no `fallbackSession` (default: target agent's `main`). */
           defaultFrontSession: Type.Optional(Type.String({ minLength: 1 })),
+          /** Default reply mode for bindings that omit `reply` (default `"auto"`). `"manual"` makes every answer explicit. */
+          defaultReply: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('manual')])),
           /**
            * Messages from people the deployment does not know, addressed to it (a DM, an @ in a group;
            * not mail): `drop` (default) leaves them as routed; `ask` asks the owner, in the chat of
@@ -1052,6 +1054,8 @@ export interface Config {
     ownerSessionKey?: string;
     /** Global fallback session key for `session: "front"` rules without `fallbackSession`. */
     defaultFrontSession?: string;
+    /** Default reply mode for bindings omitting `reply` (default `auto`). */
+    defaultReply?: 'auto' | 'manual';
     /**
      * `policy.strangers` (default `drop`). Deprecated, kept for one release: whether the stranger
      * approval module is on (`ask`) or off (`drop`), as `modules` says (its section `strangers`
@@ -1798,6 +1802,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       agentAccounts: c.policy?.agentAccounts ?? [],
       ...(ownerSessionKey ? { ownerSessionKey } : {}),
       ...(c.policy?.defaultFrontSession ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
+      ...(c.policy?.defaultReply ? { defaultReply: c.policy.defaultReply } : {}),
       strangers: c.policy?.strangers ?? 'drop',
       routes: c.policy?.routes ?? [],
       watchAllowlist: c.policy?.watchAllowlist ?? [],

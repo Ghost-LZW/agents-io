@@ -107,6 +107,8 @@ export interface RouteDelivery {
   launch?: SessionLaunch;
   /** U21 (feature `callout.history`): the host said this dispatch hands no channel history (IN-9). */
   noHistory?: true;
+  /** Effective reply mode for this delivery: `manual` suppresses the automatic final send. */
+  reply?: 'auto' | 'manual';
 }
 
 /** The daemon's view of session launches (decision 7). */
@@ -185,6 +187,12 @@ export interface RouterOptions {
   agents: AgentSpec[];
   /** Agent of dispatch/context/digest rules that name none. */
   defaultAgent?: string;
+  /**
+   * Default reply mode for bindings that omit `reply` (default `"auto"`). A deployment that wants
+   * every channel answer sent explicitly by the agent sets `"manual"`; a rule can override with
+   * `reply: "auto"`.
+   */
+  defaultReply?: 'auto' | 'manual';
   /** The local config table (e.g. `ownersTable(...)`). */
   config?: BindingTable;
   /** Runtime rules: every live watch is one binding (`watchBinding`). */
@@ -763,6 +771,7 @@ export class Router {
         ...(r.front.reason !== undefined ? { reason: r.front.reason } : {}),
       };
     }
+    const replyMode = r.binding.reply ?? this.o.defaultReply ?? 'auto';
     const delivery: RouteDelivery = {
       bindingId: r.binding.id,
       source: r.source,
@@ -776,6 +785,7 @@ export class Router {
       ...(r.mode ? { mode: r.mode } : {}),
       ...(scope.topic ? { topic: { id: scope.topic.id, conversation: scope.topic.conversation, ...(scope.topic.title !== undefined ? { title: scope.topic.title } : {}) } } : {}),
       ...(r.noHistory ? { noHistory: true as const } : {}),
+      ...(replyMode === 'manual' ? { reply: 'manual' as const } : {}),
     };
     return { on, entry, delivery };
   }

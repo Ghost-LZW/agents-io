@@ -362,6 +362,18 @@
                       }
                     ]
                   },
+                  "reply": {
+                    "anyOf": [
+                      {
+                        "const": "auto",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual",
+                        "type": "string"
+                      }
+                    ]
+                  },
                   "agent": {
                     "type": "string"
                   },
