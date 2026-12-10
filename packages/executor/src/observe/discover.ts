@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -616,6 +616,11 @@ export interface DiscoverOptions {
   herdrExec?: HerdrExec;
   /** `observe.input`: `pane` lists a terminal agent in a herdr pane as taking typed input (increment 4). Default `none`. */
   input?: 'pane' | 'none';
+  /**
+   * Where the binder's table is kept across restarts (the executor's `<stateDir>/observe-binder.json`):
+   * read once before the first scan, written (0600) after a scan that changed it. Absent: memory only.
+   */
+  binderFile?: string;
 }
 
 /**
@@ -691,6 +696,33 @@ export class Discovery {
     if (o.agyHomes) this.resolvedAgyDirs = [...o.agyHomes];
     this.roots = (o.cwdRoots ?? ['/']).map((r) => resolve(r));
     this.herdr = o.herdr === 'off' ? undefined : new HerdrClient({ ...(o.herdrPath ? { path: o.herdrPath } : {}), ...(o.herdrExec ? { exec: o.herdrExec } : {}) });
+    if (o.binderFile) {
+      try {
+        const text = readFileSync(o.binderFile, 'utf8');
+        if (this.binder.restore(JSON.parse(text))) this.binderSaved = JSON.stringify(this.binder.state());
+      } catch {
+        // None yet, or unreadable: start from nothing, as before.
+      }
+    }
+  }
+
+  /** The binder's table as last written to `binderFile`. */
+  private binderSaved = '';
+
+  /** Write the binder's table when it changed (atomically, 0600); a failed write is tried again after the next scan. */
+  private saveBinder(): void {
+    const file = this.o.binderFile;
+    if (!file) return;
+    const text = JSON.stringify(this.binder.state());
+    if (text === this.binderSaved) return;
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text, { mode: 0o600 });
+      renameSync(tmp, file);
+      this.binderSaved = text;
+    } catch {
+      // The state directory is gone or full: kept in memory; the next scan tries again.
+    }
   }
 
   private getCodexDirs(): string[] {
@@ -1299,6 +1331,7 @@ export class Discovery {
     this.holders = holders;
     const launchedList = [...(this.o.launched?.() ?? [])];
     const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], launchedList);
+    this.saveBinder();
     const hiddenHosted = new Set<string>();
     for (const [owner, b] of bindings) {
       if (
@@ -1329,7 +1362,9 @@ export class Discovery {
       // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
       const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
       const silent = m.herdrSilent ? (herdr?.answered && !herdr.incomplete ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
-      const note = b.bound ? silent : [b.note, silent && !b.note.toLowerCase().includes('herdr') ? silent : undefined].filter(Boolean).join('; ');
+      // A Codex pane herdr reports no session id for, while a Codex home lacks herdr's hook: say how to get one (its own id ends the guess).
+      const hook = !b.bound && p.kind === 'codex' && m.herdr && !m.herdr.session && !m.herdrStale ? this.codexHookHint(now) : undefined;
+      const note = b.bound ? silent : [b.note, silent && !b.note.toLowerCase().includes('herdr') ? silent : undefined, hook].filter(Boolean).join('; ');
       const harnessKind = canonicalHarnessKind(p.kind) ?? p.kind;
       const conversationId = b.bound ? authoritativeConversationId(b.nativeId) : undefined;
       const entry: ObservedEntry = {
@@ -1862,6 +1897,32 @@ export class Discovery {
   private inRoots(cwd: string, real: string | undefined): boolean {
     const under = (p: string) => this.roots.some((r) => p === r || p.startsWith(r.endsWith(sep) ? r : r + sep));
     return under(resolve(cwd)) && (real === undefined || under(real));
+  }
+
+  private hookHint: { at: number; text: string | undefined } | undefined;
+
+  /**
+   * The Codex homes it reads that lack herdr's Codex hook (`hooks.json` or `config.toml` naming
+   * herdr), as one line with the command that installs it there; undefined when none do. A Codex
+   * started with such a home never tells herdr its session id, so its pane is only guessed. Read at
+   * most every 30 s.
+   */
+  private codexHookHint(now: number): string | undefined {
+    if (this.hookHint && now - this.hookHint.at < 30_000) return this.hookHint.text;
+    const hooked = (home: string): boolean =>
+      ['hooks.json', 'config.toml'].some((f) => {
+        try {
+          return readFileSync(join(home, f), 'utf8').includes('herdr');
+        } catch {
+          return false;
+        }
+      });
+    const missing = this.getCodexDirs().filter((h) => !hooked(h)).map((h) => this.short(h));
+    const text = missing.length
+      ? `herdr's codex hook is not installed in ${missing.join(', ')}, so herdr cannot report the session id of a codex started with ${missing.length > 1 ? 'one of them' : 'it'}: ${missing.map((h) => `\`CODEX_HOME=${h} herdr integration install codex\``).join(', ')}`
+      : undefined;
+    this.hookHint = { at: now, text };
+    return text;
   }
 
   private short(p: string): string {

@@ -110,6 +110,8 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
     const bound = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
     expect(bound.e.body).toMatchObject({ nativeId: SESSION, observe: { input: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' }, note: 'messages are typed into herdr default w1:p1 as you' } });
+    // A host that serves no blobs: nothing could be staged, so no media is declared.
+    expect((bound.e.body as { observe: { attachments?: string[] } }).observe.attachments).toEqual([]);
 
     // Typed into the pane: the paste, then Enter; the terminal's turn is the host's.
     expect(await m.host.cmd(turn(2, 'turn_1', 'what changed?'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
@@ -183,7 +185,9 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
       m.host.send({ t: 'blob.chunk', reqId: msg.reqId, ref, offset: 0, totalSize: png.length, mime: 'image/png', name: 'shot.png', dataBase64: png.toString('base64'), eof: true } as never);
     });
     expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
-    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    const bound = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    // What typed input stages is declared, so a client offers attachments here as for a pane-hosted session (CL-1).
+    expect(bound.e.body).toMatchObject({ observe: { input: 'pane', attachments: ['image', 'file', 'audio'] } });
 
     const withImage = { ...turn(2, 'turn_1', 'see this'), inputs: [{ ...input('in_2', 'see this'), content: [{ type: 'text' as const, text: 'see this' }, { type: 'image' as const, ref, mime: 'image/png', name: 'shot.png' }] }] };
     expect(await m.host.cmd(withImage)).toMatchObject({ ok: true, value: { state: 'accepted' } });

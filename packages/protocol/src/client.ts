@@ -986,6 +986,18 @@ export const SessionCaps = Type.Object({
   effortSwitch: Type.Optional(SwitchCap),
   /** The effort levels the harness takes, when it declares them (another is `effort_unknown`). */
   efforts: Type.Optional(Type.Array(Type.String())),
+  /**
+   * Media an input may carry, as the session's executor declares it (an observed or pane-hosted
+   * session: staged and typed as a path). `supported` false: none (`reason` `read_only` where the
+   * session takes no input). Absent: not declared (a session no executor speaks for, or an older one).
+   */
+  attachments: Type.Optional(
+    Type.Object({
+      supported: Type.Boolean(),
+      kinds: Type.Optional(Type.Array(Type.Union([Type.Literal('image'), Type.Literal('file'), Type.Literal('audio')]))),
+      reason: Type.Optional(Type.Literal('read_only')),
+    }),
+  ),
 });
 export type SessionCaps = Static<typeof SessionCaps>;
 

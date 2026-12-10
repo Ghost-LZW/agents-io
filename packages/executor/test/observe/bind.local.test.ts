@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
 import { ancestry, argvSessionId, Discovery, harnessOf, isAgentsIo, ownersMatch, parsePs, parseUtcStart, procStartMatches, readLinuxProcStartTicks, type PsRow } from '../../src/observe/discover.js';
 import { claudeDir, lstart, psText, tmp, type FakeProc } from './helpers.js';
+import type { HerdrExec } from '../../src/observe/herdr.js';
 
 const T = 1_796_000_000; // a process start, epoch seconds
 const CWD = '/home/dev/src/app';
@@ -189,6 +190,57 @@ describe('binding (observe-only §3.3, Claude cases)', () => {
     // Subsequent round without explicit id still refuses to guess L.
     const stillUnbound = b.round([p], files({}, [k, l]));
     expect(view(stillUnbound.get(p.owner))).toBe('unbound: its previous conversation ended or was cleared: waiting for the process to prove its new conversation');
+  });
+
+  it('the claim table outlives a restart: a live process keeps the conversation it had, and one another process had is not a candidate again', () => {
+    // p1 (Codex, no id of its own) took K by guess; p2 in the same folder had L, written later, then exited.
+    const p1 = proc(1, { kind: 'codex' });
+    const p2 = proc(50, { kind: 'codex' });
+    const k = cand('K', T + 3, { mtimeSec: T + 100 });
+    const l = cand('L', T + 52, { mtimeSec: T + 200 });
+    const before = new Binder();
+    expect(view(before.round([p1], files({}, [k])).get(p1.owner))).toBe('bound K');
+    // L was born with p2: p2's start, not p1's next conversation, so p1 keeps K.
+    const both = before.round([p1, p2], files({}, [k, l]));
+    expect(view(both.get(p1.owner))).toBe('bound K');
+    expect(view(both.get(p2.owner))).toBe('bound L');
+    before.round([p1], files({}, [k, l]));
+    const saved = JSON.parse(JSON.stringify(before.state()));
+
+    // Without the table (the executor restarted): K and L both fit p1, L was written last: nothing to go by.
+    expect(view(new Binder().round([p1], files({}, [k, l])).get(p1.owner))).toMatch(/^unbound: 2 conversations in .* could be its: can't tell them apart/);
+
+    // With it: p1 keeps K; L stays nobody's.
+    const after = new Binder();
+    expect(after.restore(saved)).toBe(true);
+    expect(view(after.round([p1], files({}, [k, l])).get(p1.owner))).toBe('bound K');
+    expect(after.claims.get(l.path)).toBe('');
+
+    // A process gone while it was down: its paths are retired at the first round.
+    const gone = new Binder();
+    gone.restore(saved);
+    gone.round([p2], files({}, [k, l]));
+    expect(gone.claims.get(k.path)).toBe('');
+    expect(gone.bound.has(p1.owner)).toBe(false);
+  });
+
+  it('a saved claim table keeps every live claim and only the latest retired paths; anything else is not taken', () => {
+    const b = new Binder();
+    const p = proc(1);
+    b.round([p], files({}, [cand('K', T + 3)]));
+    for (let i = 0; i < 5; i++) b.claims.set(`/t/old-${i}.jsonl`, '');
+    const st = b.state(2);
+    expect(st.claims).toEqual([['/t/old-3.jsonl', ''], ['/t/old-4.jsonl', ''], [cand('K', 0).path, p.owner]]);
+    expect(st.bound).toEqual([[p.owner, { kind: 'claude-code', nativeId: 'K', path: cand('K', 0).path, explicit: false }]]);
+    for (const bad of [undefined, null, 'x', { v: 2 }, { ...st, hadBound: [1] }, { ...st, claims: 'x' }]) {
+      const fresh = new Binder();
+      expect(fresh.restore(bad)).toBe(false);
+      expect(fresh.claims.size).toBe(0);
+    }
+    // A binding whose path is not claimed for its owner is not taken.
+    const odd = new Binder();
+    expect(odd.restore({ ...st, claims: [] })).toBe(true);
+    expect(odd.bound.size).toBe(0);
   });
 });
 
@@ -1203,6 +1255,52 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(byPid2.get(301)).toMatchObject({ bound: true, harnessKind: 'agy', nativeId: idC, conversationId: idC });
     expect(byPid2.get(305)).toMatchObject({ bound: false, harnessKind: 'agy', note: expect.stringContaining('agy outside herdr') });
     expect(byPid2.get(305)!.conversationId).toBeUndefined();
+  });
+
+  it('a Codex pane herdr reports no session id for says which Codex home lacks herdr\'s hook and how to install it; the binder\'s table is kept in its file across a restart', async () => {
+    const base = tmp();
+    const hooked = join(base, '.codex');
+    const bare = join(base, '.config', 'codex');
+    mkdirSync(hooked, { recursive: true });
+    mkdirSync(bare, { recursive: true });
+    writeFileSync(join(hooked, 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `bash '${hooked}/herdr-agent-state.sh' session` }] }] } }));
+    const proj = join(base, 'work', 'proj');
+    mkdirSync(proj, { recursive: true });
+    const T = Math.floor(Date.now() / 1000) - 600;
+    const fakes = [
+      { pid: 100, ppid: 1, startSec: T - 100, tty: null, command: 'herdr server' },
+      { pid: 201, ppid: 100, startSec: T - 50, tty: 'pts/1', command: '-zsh' },
+      { pid: 301, ppid: 201, startSec: T, tty: 'pts/1', command: 'codex --yolo' },
+    ];
+    const herdrExec: HerdrExec = async (_bin, args) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'pane' && args[1] === 'list') return JSON.stringify({ panes: [{ pane_id: 'w1:p1', terminal_id: 't_w1:p1' }] });
+      if (args[0] === 'agent' && args[1] === 'list') return JSON.stringify({ result: { agents: [{ pane_id: 'w1:p1', terminal_id: 't_w1:p1', revision: 1, agent: 'codex', agent_status: 'idle', cwd: proj }] } });
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 201 } } });
+      return undefined;
+    };
+    const binderFile = join(base, 'observe-binder.json');
+    const opts = { claudeConfigDirs: [], codexHomes: [hooked, bare], agyHomes: [], ps: () => psText(fakes), openFiles: () => ({ cwd: proj, files: [] }), home: base, cwdRoots: [join(base, 'work')], herdrExec, binderFile };
+    const [cx] = await new Discovery(opts).scan();
+    expect(cx!.entry).toMatchObject({ bound: false, harnessKind: 'codex', where: { mux: 'herdr', pane: 'w1:p1' } });
+    expect(cx!.entry.note).toContain("herdr's codex hook is not installed in ~/.config/codex, so herdr cannot report the session id of a codex started with it: `CODEX_HOME=~/.config/codex herdr integration install codex`");
+    expect(cx!.entry.note).not.toContain('~/.codex,');
+
+    // Installed there too: nothing to say.
+    writeFileSync(join(bare, 'hooks.json'), readFileSync(join(hooked, 'hooks.json')));
+    const [again] = await new Discovery(opts).scan();
+    expect(again!.entry.note ?? '').not.toContain('hook');
+
+    // The binder's table: written (0600) after a scan that changed it, read back before the first scan of the next executor.
+    const d = new Discovery(opts);
+    d.binder.claims.set('/t/K.jsonl', 'pid:301:' + T);
+    d.binder.bound.set('pid:301:' + T, { kind: 'codex', nativeId: 'K', path: '/t/K.jsonl', explicit: false });
+    d.binder.claims.set('/t/gone.jsonl', 'pid:999:1');
+    await d.scan();
+    expect(statSync(binderFile).mode & 0o777).toBe(0o600);
+    const next = new Discovery(opts);
+    expect(next.binder.claims.get('/t/gone.jsonl')).toBe('');
+    expect(next.binder.claims.has('/t/K.jsonl')).toBe(true);
   });
 
   it('tmux: binds Codex holding an open rollout FD in archived_sessions/, while leaving Codex without rollout and Claude without transcript cleanly unbound', async () => {

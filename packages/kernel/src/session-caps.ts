@@ -64,8 +64,23 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
     ...(s.tui !== undefined ? { tui: s.tui } : {}),
     ...(s.available !== undefined ? { available: s.available } : {}),
     ...runConfigCaps(s, frozen),
+    ...attachmentCaps(o, readOnly === true),
   };
   return caps;
+}
+
+const MEDIA_KINDS = new Set(['image', 'file', 'audio']);
+type MediaKind = 'image' | 'file' | 'audio';
+
+/**
+ * What media an input may carry, as an observed or pane-hosted session's executor declares it
+ * (`ObserveDeclaration.attachments`): left out where nothing declares it; none on a read-only session.
+ */
+function attachmentCaps(o: ObserveDeclaration | undefined, readOnly: boolean): Pick<SessionCaps, 'attachments'> {
+  if (!o || !Array.isArray(o.attachments)) return {};
+  if (readOnly) return { attachments: { supported: false, reason: 'read_only' } };
+  const kinds = [...new Set(o.attachments.filter((k): k is MediaKind => MEDIA_KINDS.has(k)))];
+  return { attachments: kinds.length ? { supported: true, kinds } : { supported: false } };
 }
 
 /**
@@ -129,6 +144,7 @@ export function capsLine(c: SessionCaps, note?: string): string {
   if (c.questions === true) can.push('questions');
   if (c.compact === true) can.push('compact');
   if (c.plan === true) can.push('plan mode');
+  if (c.attachments?.supported === true) can.push(`attachments (${(c.attachments.kinds ?? []).join(', ')})`);
   if (c.tui === 'join' || c.tui === 'takeover') can.push('terminal UI');
   const line = `can: ${can.length ? can.join(', ') : 'queue only'}${cannot.length ? `; cannot: ${cannot.join(', ')}` : ''}`;
   return c.available === 'away' ? `${line}; its machine is away (inputs wait)` : line;

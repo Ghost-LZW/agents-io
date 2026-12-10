@@ -85,6 +85,8 @@ export function addObserveInstances(
     herdrExec?: HerdrExec;
     /** The executor's session files directory: where typed input stages a binding's attachments. */
     sessionFiles?: string;
+    /** Where discovery keeps its binder's table across restarts (`DiscoverOptions.binderFile`). */
+    binderFile?: string;
   } = {},
 ): Observer | undefined {
   const s = cfg.observe;
@@ -104,6 +106,7 @@ export function addObserveInstances(
     ...(o.log ? { log: o.log } : {}),
     ...(herdr ? { input: 'pane' as const } : {}),
     ...(o.herdrExec ? { herdrExec: o.herdrExec } : {}),
+    ...(o.binderFile ? { binderFile: o.binderFile } : {}),
   });
   for (const kind of s.kinds)
     cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}), ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) }));

@@ -223,6 +223,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       log: o.log,
       herdr,
       sessionFiles,
+      binderFile: join(o.stateDir, 'observe-binder.json'),
       ...(o.observe?.ps ? { ps: o.observe.ps } : {}),
       ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}),
       ...(o.observe?.pace ? { pace: o.observe.pace } : {}),
