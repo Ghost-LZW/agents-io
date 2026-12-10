@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HarnessSettingsSchema, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import { useScore } from '@agents-io/protocol';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -221,15 +221,19 @@ local ends (as the local principal)
                                                                        kinds, default directory, herdr; 69 an older daemon)
   aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
-                [--provider <id>] [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
+                [--preset <name>] [--provider <id>] [--alias <role>=<model>]... [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
                 [--by <session>] [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
                                                                       (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
                                                                        --pane: in a new herdr tab on that machine, the first message as its
                                                                        prompt, read only from here (else headless, saying why); --pane-required:
                                                                        a tab or refused; none: that machine's pane.default (aio exec
-                                                                       pane default there; headless unless set); 65 a refused value (its code first: machine_unknown,
-                                                                       cwd_refused, harness_unavailable, model_unknown, herdr_unavailable, …),
+                                                                       pane default there; headless unless set); --preset: a saved preset
+                                                                       (aio presets) fills what is not given (model, harness, provider, effort,
+                                                                       aliases; its settings and env under --set/--env, key by key); without
+                                                                       --on, the one preset of that name another machine has takes its machine;
+                                                                       65 a refused value (its code first: machine_unknown, preset_unknown,
+                                                                       preset_other_machine, cwd_refused, harness_unavailable, model_unknown, herdr_unavailable, …),
                                                                        70 the tab did not start, 75 machine away, 69 no daemon or an older one,
                                                                        77 not allowed; a relative --cwd is this machine's)
   aio models    [--on <machine>] [--kind <k>] [--session <key>] [--json]
@@ -243,6 +247,20 @@ local ends (as the local principal)
                                                                        --set/--env over all; a key saved nowhere is the harness's own
                                                                        default; --variable: an environment variable, --secret: the value names a secret of that machine's
                                                                        store; 65 refused, 69 older daemon, 77 not the owner)
+  aio presets   list [--json] | rm <name> [--on <machine>] [--json]
+                | save <name> [--on <machine>] --kind <k> [--model <m>] [--harness <instance>] [--provider <id>] [--effort <e>]
+                  [--alias <role>=<model>]... [--set <key>=<value>]... [--env <NAME>=<value> | <NAME>=@<secret>]... [--default]
+                  [--from <old name> [--from-on <machine | all>]] [--json]
+                                                                      (named presets: what aio new chooses (kind, model, instance, provider,
+                                                                       effort, roles' models, settings, variables) saved under a name, for all
+                                                                       machines or one (--on); aio new --preset <name> fills everything from it,
+                                                                       what aio new gives itself winning; save replaces the preset of that name
+                                                                       there whole; --from renames or moves one (--from-on: where it was, all for
+                                                                       all machines); --default: its scope's default for a new session in New agent
+                                                                       (one per scope; a machine's over all machines'); a credential only as
+                                                                       NAME=@<secret> (that machine's secret store); a provider only with --on;
+                                                                       --json: { presets, unreadable? }; 65 refused (its code first: not_found,
+                                                                       preset_exists, machine_unknown, invalid_frame, limit), 69 older daemon, 77 not the owner)
   aio providers [--on <machine>] [--refresh] [--json] | add <path> [--on <machine>] [--kind claude-code|codex] | remove <id> [--on <machine>]
                 | candidates [--on <machine>] [--kind claude-code|codex] [--json]
                                                                       (a machine's providers as it reports them (decision 84): each config
@@ -428,6 +446,13 @@ const EXAMPLES: Record<string, string[]> = {
   model: ['aio model --session main --json', 'aio model preset:fast --session main'],
   effort: ['aio effort high --session main'],
   models: ['aio models --on box-a --json'],
+  presets: [
+    'aio presets save fast --kind claude-code --model sonnet --effort low --alias subagent=claude-haiku-4-5 --default',
+    'aio presets save gateway --on box-a --kind claude-code --provider endpoint:gw --env ANTHROPIC_API_KEY=@gw-key',
+    'aio presets save quick --from fast --kind claude-code --model sonnet --effort low   # renames fast; a save replaces it whole',
+    'aio presets list --json',
+    'aio new --preset fast --on box-a "fix the failing test"',
+  ],
   settings: ['aio settings schema claude-code --search permission', 'aio settings set permissions.defaultMode acceptEdits --kind claude-code --on box-a', 'aio settings set ANTHROPIC_API_KEY gateway-key --kind claude-code --on box-a --provider home:claude --variable --secret'],
   sessions: ['aio sessions --json', 'aio sessions --past --on box-a --limit 20 --json'],
   topic: ['aio topic list --session main --json', 'aio topic switch lark-bot:me:oc_123 --new --title "release notes"'],
@@ -721,6 +746,10 @@ export function parseCli(argv: string[]): CliArgs {
         secret: { type: 'boolean' },
         search: { type: 'string' },
         variable: { type: 'boolean' },
+        // `aio presets save`, `aio new --alias`.
+        alias: { type: 'string', multiple: true },
+        default: { type: 'boolean' },
+        'from-on': { type: 'string' },
       },
     });
   } catch (e) {
@@ -729,7 +758,7 @@ export function parseCli(argv: string[]): CliArgs {
   const { values, positionals } = parsed;
   const [cmd = 'help', ...rest] = positionals;
   if (values.tier !== undefined && !TIERS.includes(values.tier)) throw new ConfigError(`--tier must be one of ${TIERS.join(', ')}`);
-  if (values.from !== undefined && cmd !== 'tell' && cmd !== 'ask' && !/^\d+$/.test(values.from)) throw new ConfigError(cmd === 'tail' ? '--from must be a cursor number' : '--from must be a seq number');
+  if (values.from !== undefined && cmd !== 'tell' && cmd !== 'ask' && cmd !== 'presets' && !/^\d+$/.test(values.from)) throw new ConfigError(cmd === 'tail' ? '--from must be a cursor number' : '--from must be a seq number');
   if (values.mode !== undefined && !['queue', 'steer', 'interrupt'].includes(values.mode)) throw new ConfigError('--mode must be queue, steer or interrupt');
   if (values.limit !== undefined && !/^[1-9]\d*$/.test(values.limit)) throw new ConfigError('--limit must be a positive number');
   if (values.times !== undefined && !/^[1-9]\d*$/.test(values.times)) throw new ConfigError('--times must be a positive number');
@@ -771,8 +800,8 @@ let cliTenant: CliTenant | undefined;
 
 /** Where the config is and how to read it, from the common options (with `--tenant`, the tenant's). */
 function loadOptions(a: CliArgs): LoadOptions {
-  // `aio new --harness <h>` names the instance the new session runs on (maybe another machine's), not the config's default.
-  if (a.cmd === 'new') a = { ...a, values: { ...a.values, harness: undefined } };
+  // `aio new --harness <h>` (and `aio presets save --harness <h>`) names the instance the new session runs on (maybe another machine's), not the config's default.
+  if (a.cmd === 'new' || a.cmd === 'presets') a = { ...a, values: { ...a.values, harness: undefined } };
   if (cliTenant) return { path: cliTenant.path, tenant: { name: cliTenant.name, local: cliTenant.local }, ...(str(a, 'harness') ? { harness: str(a, 'harness') } : {}) };
   return {
     ...(str(a, 'config') ? { path: str(a, 'config') } : {}),
@@ -1529,7 +1558,7 @@ interface TurnOutcome {
 }
 
 /** The codes of a value `aio new` was refused for (exit 65, the code first on stderr). */
-const REFUSED_VALUE = new Set(['no_agent', 'machine_unknown', 'cwd_refused', 'harness_unavailable', 'model_unknown', 'model_unavailable', 'launch_not_allowed', 'machine_mismatch', 'herdr_unavailable', 'pane_unsupported']);
+const REFUSED_VALUE = new Set(['no_agent', 'machine_unknown', 'cwd_refused', 'harness_unavailable', 'model_unknown', 'model_unavailable', 'launch_not_allowed', 'machine_mismatch', 'herdr_unavailable', 'pane_unsupported', 'provider_unknown', 'provider_other_harness', 'preset_unknown', 'preset_other_machine', 'preset_other_harness', 'state_unreadable']);
 
 /**
  * A refusal of `aio new` / `aio models` as the CLI's exit codes say it: `invalid_frame` from a
@@ -1548,7 +1577,7 @@ async function placeRefusal(client: LocalClient, e: CommandError, cmd: string, f
     return 2;
   }
   console.error(REFUSED_VALUE.has(e.code) || e.code === 'machine_away' ? e.message : `aio ${cmd}: ${e.message}`);
-  if (e.code === 'unauthorized') return 77;
+  if (e.code === 'unauthorized' || e.code === 'forbidden') return 77;
   if (e.code === 'machine_away') return 75;
   return REFUSED_VALUE.has(e.code) ? 65 : 1;
 }
@@ -1641,8 +1670,10 @@ async function newSession(a: CliArgs): Promise<number> {
   // Feature `session.create.settings`: --set key=value (a settings key; the value as JSON when it reads as JSON), --env NAME=value,
   // --env-secret NAME=<secret> (a name in the secret store of the machine that runs it).
   let own: { settings?: Record<string, unknown>; env?: Record<string, string | { secret: string }> };
+  let aliases: Record<string, string> | undefined;
   try {
     own = ownSettingsOf(a);
+    aliases = aliasesOf(a);
   } catch (e) {
     console.error(`aio new: ${(e as Error).message}`);
     return 2;
@@ -1650,6 +1681,11 @@ async function newSession(a: CliArgs): Promise<number> {
   const client = await LocalClient.connect(await socketOf(a));
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // Feature `session.create.preset`: an older daemon would start the session without it, so it is asked first.
+    if (str(a, 'preset') !== undefined && !(await client.features().catch(() => [] as string[])).includes('session.create.preset')) {
+      console.error('aio new: this daemon is older: it has no session.create.preset (upgrade it)');
+      return 69;
+    }
     let r: SessionCreateAnswer;
     const callerWaits = !a.values.detach && Boolean(text);
     const dispatchedBy = str(a, 'by') ?? (process.env.AIO_SESSION_KEY?.trim() || undefined);
@@ -1661,8 +1697,10 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'harness') !== undefined ? { harness: str(a, 'harness')! } : {}),
         ...(str(a, 'model') !== undefined ? { model: str(a, 'model')! } : {}),
         ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
+        ...(aliases ? { aliases } : {}),
         ...own,
         ...(str(a, 'provider') !== undefined ? { provider: str(a, 'provider')! } : {}),
+        ...(str(a, 'preset') !== undefined ? { preset: str(a, 'preset')! } : {}),
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
         ...(dispatchedBy !== undefined ? { dispatchedBy } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
@@ -1757,8 +1795,8 @@ function settingValue(text: string): unknown {
   }
 }
 
-/** `aio new`'s own settings and variables: `--set key=value`, `--env NAME=value`, `--env-secret NAME=<secret>`. */
-function ownSettingsOf(a: CliArgs): { settings?: Record<string, unknown>; env?: Record<string, string | { secret: string }> } {
+/** `aio new`'s own settings and variables: `--set key=value`, `--env NAME=value`, `--env-secret NAME=<secret>` (`atSecret`: `--env NAME=@<secret>` too). */
+function ownSettingsOf(a: CliArgs, atSecret = false): { settings?: Record<string, unknown>; env?: Record<string, string | { secret: string }> } {
   const pair = (flag: string, v: string): [string, string] => {
     const at = v.indexOf('=');
     if (at <= 0) throw new Error(`--${flag} takes key=value, not ${JSON.stringify(v)}`);
@@ -1773,13 +1811,123 @@ function ownSettingsOf(a: CliArgs): { settings?: Record<string, unknown>; env?: 
   const env: Record<string, string | { secret: string }> = {};
   for (const v of list('env')) {
     const [k, val] = pair('env', v);
-    env[k] = val;
+    // `aio presets save --env NAME=@secret`: a name in the secret store of the machine that runs it.
+    env[k] = atSecret && val.startsWith('@') && val.length > 1 ? { secret: val.slice(1) } : val;
   }
   for (const v of list('env-secret')) {
     const [k, val] = pair('env-secret', v);
     env[k] = { secret: val };
   }
   return { ...(Object.keys(settings).length ? { settings } : {}), ...(Object.keys(env).length ? { env } : {}) };
+}
+
+/** `--alias role=model`… (feature `session.create.aliases`): the models of the harness's own roles; none given: undefined. */
+function aliasesOf(a: CliArgs): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const v of list(a, 'alias')) {
+    const at = v.indexOf('=');
+    if (at <= 0 || at === v.length - 1) throw new Error(`--alias takes role=model (subagent=claude-haiku-4-5, opus=…), not ${JSON.stringify(v)}`);
+    out[v.slice(0, at)] = v.slice(at + 1);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** A preset as one line: its name, where, the kind and what it sets (variables by name only, never a value). */
+export function presetLine(p: Preset): string {
+  const parts = [
+    p.kind,
+    ...(p.model !== undefined ? [`model ${p.model}`] : []),
+    ...(p.instance !== undefined ? [`harness ${p.instance}`] : []),
+    ...(p.provider !== undefined ? [`provider ${p.provider}`] : []),
+    ...(p.effort !== undefined ? [`effort ${p.effort}`] : []),
+    ...(p.aliases ? [`aliases ${Object.entries(p.aliases).map(([r, m]) => `${r}=${m}`).join(',')}`] : []),
+    ...(p.settings ? [`settings ${Object.keys(p.settings).join(',')}`] : []),
+    ...(p.env ? [`env ${Object.entries(p.env).map(([k, v]) => (typeof v === 'string' ? k : `${k}=@${v.secret}`)).join(',')}`] : []),
+  ];
+  return `${p.name}  ${p.scope.machine ?? 'all machines'}${p.default ? '  default' : ''}  ${parts.join(' · ')}`;
+}
+
+/**
+ * `aio presets` (feature `presets`): the presets saved (`list`), saving one under a name (`save`: for
+ * all machines, or one with `--on`; the same name there is replaced whole; `--from <old name>`
+ * [`--from-on <machine | all>`] renames or moves one), removing one (`rm`). `aio new --preset <name>`
+ * creates a session from one. Exit codes: 0, 2 usage, 65 refused (the code first), 69 older daemon,
+ * 77 not the owner.
+ */
+async function presetsCmd(a: CliArgs): Promise<number> {
+  const [sub = 'list', name] = a.rest;
+  const json = a.values.json === true;
+  const on = str(a, 'on');
+  const scope = on !== undefined && on !== 'all' ? { machine: on } : {};
+  const usage = 'aio presets list [--json] | save <name> [--on <machine>] --kind <k> [--model <m>] [--harness <instance>] [--provider <id>] [--effort <e>] [--alias role=model]… [--set key=value]… [--env NAME=value | NAME=@secret]… [--default] [--from <old name> [--from-on <machine | all>]] [--json] | rm <name> [--on <machine>] [--json]';
+  let frame: { type: string; fields: Record<string, unknown> };
+  if (sub === 'list' || sub === 'ls') frame = { type: 'presets', fields: {} };
+  else if (sub === 'save' || sub === 'set') {
+    const kind = str(a, 'kind');
+    if (!name || !kind) {
+      console.error(`aio presets save: ${!name ? 'name the preset' : '--kind is required (claude-code, codex, agy, …)'}\nusage: ${usage}`);
+      return 2;
+    }
+    let own: { settings?: Record<string, unknown>; env?: Record<string, string | { secret: string }> };
+    let aliases: Record<string, string> | undefined;
+    try {
+      own = ownSettingsOf(a, true);
+      aliases = aliasesOf(a);
+    } catch (e) {
+      console.error(`aio presets save: ${(e as Error).message}`);
+      return 2;
+    }
+    const from = str(a, 'from');
+    const fromOn = str(a, 'from-on');
+    frame = {
+      type: 'presets.save',
+      fields: {
+        preset: {
+          name,
+          scope,
+          kind,
+          ...(str(a, 'model') !== undefined ? { model: str(a, 'model')! } : {}),
+          ...(str(a, 'harness') !== undefined ? { instance: str(a, 'harness')! } : {}),
+          ...(str(a, 'provider') !== undefined ? { provider: str(a, 'provider')! } : {}),
+          ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
+          ...(aliases ? { aliases } : {}),
+          ...own,
+          ...(a.values.default === true ? { default: true } : {}),
+        },
+        ...(from !== undefined || fromOn !== undefined ? { from: { name: from ?? name, scope: fromOn !== undefined ? (fromOn === 'all' ? {} : { machine: fromOn }) : scope } } : {}),
+      },
+    };
+  } else if (sub === 'rm' || sub === 'remove') {
+    if (!name) {
+      console.error(`aio presets rm: name the preset\nusage: ${usage}`);
+      return 2;
+    }
+    frame = { type: 'presets.remove', fields: { name, scope } };
+  } else {
+    console.error(`usage: ${usage}`);
+    return 2;
+  }
+  const client = await LocalClient.connect(await socketOf(a));
+  try {
+    let value: PresetsAnswer;
+    try {
+      value = await client.call<PresetsAnswer>(frame.type, frame.fields);
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      const older = e.code === 'unsupported' || (e.code === 'invalid_frame' && !(await client.features().catch(() => [] as string[])).includes('presets'));
+      console.error(older ? 'aio presets: this daemon is older: it has no presets (upgrade it)' : e.message);
+      return e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : older ? 69 : 65;
+    }
+    if (typeof value.unreadable === 'string') console.error(`aio presets: the saved presets do not read (${value.unreadable}): none applies, and nothing is saved over them`);
+    if (json) console.log(JSON.stringify(value, null, 2));
+    else if (frame.type === 'presets') {
+      if (!value.presets.length) console.error('no presets saved (aio presets save <name> --kind <k> …)');
+      for (const p of value.presets) console.log(presetLine(p));
+    } else console.log(`${name} ${frame.type === 'presets.save' ? 'saved' : 'removed'} for ${on !== undefined && on !== 'all' ? on : 'all machines'}`);
+    return 0;
+  } finally {
+    client.close();
+  }
 }
 
 /**
@@ -7291,7 +7439,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

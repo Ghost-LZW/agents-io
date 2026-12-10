@@ -463,6 +463,9 @@ with these differences:
                                     //   secret's name only; `{secret}` may name any secret of that machine's store. A
                                     //   headless Codex (variables) or ACP agent (both) leaves out what it cannot take and
                                     //   says so (`notice`); `turn.started` shows settings by key, values `…` (`shownRun`)
+  "preset": "fast",                 // optional (feature `session.create.preset`, owner only; §2.2.1): a saved preset by its
+                                    //   name: it fills model, harness, provider, effort and aliases where the create gives
+                                    //   none, and its settings and env lie under the create's own, key by key
   "pane": true,                     // optional (feature `session.pane`, §5.3): true: in a new herdr tab there when it can,
                                     //   else headless (paneSkipped); "required": a tab or refused; false: headless;
                                     //   absent: the machine's default for a client that declared session.pane, else headless
@@ -591,6 +594,62 @@ replaced for this session only:
 (§5) and `resume?` (§4.2), so `session.prepare`, route callout answers and `inbound.redispatch` place sessions
 the same way and run the same checks (steps 1-6, including `native_in_use`); a host sees the feature
 `session.create` (and `session.launch` as today) in `host.hello`.
+
+### 2.2.1 Named presets (`presets`, `session.create.preset`)
+
+A preset is what New agent chooses, saved under a name with one action and picked to fill
+everything: a harness kind, and any of an instance, a provider, a model name, an effort, the models of
+the harness's own roles, its settings and its variables (a credential only by reference to the secret
+store, `{secret}`, as `session.create` and the saved defaults take it). It is not a saved default
+(`settings.defaults`, which lays keys under every session the owner creates): a preset applies only
+when a create names it.
+
+```jsonc
+// Preset (protocol `Preset`)
+{ "name": "快速",                        // 1-64 characters, any language, no control characters; unique in its scope
+  "scope": { "machine": "box-a" },       // absent machine: all machines
+  "kind": "claude-code",                 // the harness kind (an ACP flavor such as agy too)
+  "model": "fast",                       // optional: a models name (instance:…, catalog, id:…, preset:…)
+  "instance": "claude",                  // optional: session.create's harness
+  "provider": "claude-code:~/.claude",   // optional, only with scope.machine (decision 84)
+  "effort": "low",                       // optional
+  "aliases": { "subagent": "claude-haiku-4-5" },
+  "settings": { "permissions.defaultMode": "acceptEdits" },
+  "env": { "ANTHROPIC_API_KEY": { "secret": "gw-key" } },
+  "default": true,                       // optional: its scope's default (at most one per scope)
+  "at": 1765400000000 }                  // when it was saved
+```
+
+- `presets {}` → `{ presets: Preset[], unreadable? }`. `presets.save { preset, from? }` → the same:
+  the same name in the same scope is replaced whole, in its place; `from { name, scope? }` names the
+  one it replaces instead (a rename or a move, in one change; `not_found` when it is not there,
+  `preset_exists` when another already has the new name there); `default: true` clears `default` from
+  the other presets of its scope. `presets.remove { name, scope? }` → the same (`not_found`). All
+  three are the owner's and the host's (`forbidden` otherwise); in the method catalog with the owner
+  audience, so a display's plugin relays them for the owner.
+- Refused: a credential of the kind's schema in clear (`invalid_frame`, naming the key, never a
+  value), a provider without a machine, a machine `machines` does not list (`machine_unknown`), more
+  than 200 presets or 256 KiB (`limit`).
+- Kept in the daemon's state beside the saved defaults (the `presets` flag), written as one value;
+  what is kept and does not read is listed as none with `unreadable` (why, never a value), applied
+  as none, and nothing is saved over it (`state_unreadable`).
+- The default of a scope is what a new session in New agent uses when the person picks nothing: the
+  machine's default, else the all-machines default (`defaultPresetFor`). A create that names no
+  preset is never filled from a default: the display names the default it shows.
+- `session.create` `preset` (the owner's alone, as a session's own settings: `forbidden` for anyone
+  else and any client key): the preset of that name for the create's machine (that machine's first,
+  else the all-machines one; a create that names no machine and finds neither takes the machine of
+  the one preset of that name saved for another machine). It fills `model`, `harness` (not over an
+  `instance:` model the create names), `provider`, `effort` and `aliases` where the create gives
+  none; its `settings` and `env` lie under the create's own, key by key; everything then is checked
+  as if the create had given it. Its kind picks the instance when nothing else does. Refused:
+  `preset_unknown` (no preset of that name), `preset_other_machine` (only another machine's, the
+  create naming its machine, or several), `preset_other_harness` (the create runs an instance of
+  another kind), `state_unreadable`.
+- CLI: `aio presets list | save <name> [--on <machine>] --kind <k> [--model] [--harness] [--provider]
+  [--effort] [--alias role=model]… [--set key=value]… [--env NAME=value | NAME=@secret]… [--default]
+  [--from <old> [--from-on <machine | all>]] | rm <name> [--on <machine>]`, `--json` on each;
+  `aio new --preset <name>`.
 
 ### 2.3 The model source seam
 

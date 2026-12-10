@@ -12,6 +12,14 @@ import {
   type RunEnv,
   secretRefused,
   setDefault,
+  savePreset,
+  removePreset,
+  presetFor,
+  scopeText,
+  SavedPresets as SavedPresetsSchema,
+  type Preset,
+  type PresetsSaveArgs,
+  type PresetsRemoveArgs,
   SettingsDefaults as SettingsDefaultsSchema,
   type SettingsDefaults,
   type SettingsDefaultsSetArgs,
@@ -11433,6 +11441,79 @@ ${a.summary}` }],
     return { ok: true, value: { defaults: r.defaults } };
   }
 
+  /** The flag the presets are kept in, beside the saved defaults (`records` flags: this daemon's durable state). */
+  private static readonly PRESETS_FLAG = 'presets';
+
+  /**
+   * Feature `presets`: what is saved, none when nothing is. A kept value that no longer reads
+   * (`unreadable`: why, never a value) is listed and applied as none and said in the log; nothing is
+   * saved over it.
+   */
+  private savedPresets(): { presets: Preset[]; unreadable?: string } {
+    const raw = this.records.flag(Gateway.PRESETS_FLAG);
+    if (raw === undefined) return { presets: [] };
+    let why: string;
+    try {
+      const v = JSON.parse(raw) as unknown;
+      if (check(SavedPresetsSchema, v)) return { presets: v };
+      why = errors(SavedPresetsSchema, v)[0] ?? 'not saved presets';
+    } catch {
+      why = 'not JSON';
+    }
+    if (!this.presetsUnreadableSaid) {
+      this.presetsUnreadableSaid = true;
+      this.log('warn', `the saved presets do not read (${why}); none is applied, and nothing is saved over them`);
+    }
+    return { presets: [], unreadable: why };
+  }
+
+  /** The log said once that the saved presets do not read. */
+  private presetsUnreadableSaid = false;
+
+  private presetsAnswer(presets: Preset[], unreadable?: string): Outcome {
+    return { ok: true, value: { presets, ...(unreadable !== undefined ? { unreadable } : {}) } };
+  }
+
+  /** Feature `presets`: the presets saved (owner/host only); `unreadable` when what is kept does not read. */
+  presets(origin: Origin): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'presets');
+    if (denied) return denied;
+    const saved = this.savedPresets();
+    return this.presetsAnswer(saved.presets, saved.unreadable);
+  }
+
+  /** Feature `presets`: change what is saved, unless what is kept does not read (`state_unreadable`: nothing is saved over it). */
+  private changePresets(change: (presets: Preset[]) => ReturnType<typeof savePreset>): Outcome {
+    const saved = this.savedPresets();
+    if (saved.unreadable !== undefined)
+      return refusal('state_unreadable', `the saved presets do not read (${saved.unreadable}); nothing is saved over them, so none is lost`, { reason: saved.unreadable });
+    const r = change(saved.presets);
+    if (!r.ok) return refusal(r.code, r.message, r.fields ? { fields: r.fields } : undefined);
+    this.records.setFlag(Gateway.PRESETS_FLAG, r.presets.length ? JSON.stringify(r.presets) : undefined);
+    return this.presetsAnswer(r.presets);
+  }
+
+  /**
+   * Feature `presets`: save one preset (owner/host only); the same name in the same scope is replaced,
+   * `from` replaces another (a rename or a move); `default: true` clears its scope's other default. A
+   * machine is one `machines` lists; a credential of the kind's schema takes no plain value.
+   */
+  presetsSave(origin: Origin, args: PresetsSaveArgs): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'presets.save');
+    if (denied) return denied;
+    const machine = args.preset.scope.machine;
+    if (machine !== undefined && !this.machines().some((m) => m.name === machine))
+      return refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine, fields: ['preset.scope'] });
+    return this.changePresets((presets) => savePreset(presets, args, Date.now(), this.harnessRegistry.get(args.preset.kind)?.settings));
+  }
+
+  /** Feature `presets`: remove one preset (owner/host only); `not_found` when it is not there. */
+  presetsRemove(origin: Origin, args: PresetsRemoveArgs): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'presets.remove');
+    if (denied) return denied;
+    return this.changePresets((presets) => removePreset(presets, args));
+  }
+
   /**
    * Feature `providers` (decision 84): each machine's providers as it reported them last, kept in
    * memory (an away machine answers these, `stale`), with the run of its executor that answered
@@ -15833,7 +15914,7 @@ ${a.summary}` }],
    * the instance the create runs without naming one, or a granted `instance:<harness>`); else
    * `launch_not_allowed` (`detail.fields`, `.machine`).
    */
-  private async placePlan(args: SessionCreateArgs, origin: Origin, agent: AgentConfig): Promise<PlacePlan | CreateRefusal> {
+  private async placePlan(given: SessionCreateArgs, origin: Origin, agent: AgentConfig): Promise<PlacePlan | CreateRefusal> {
     const c = this.o.config;
     const owner = (origin.principal?.labels ?? []).includes(OWNER_LABEL);
     const agentInst = c.harnesses[agent.harness];
@@ -15841,15 +15922,19 @@ ${a.summary}` }],
     // Where the agent is configured to run: its instance's machine (a `remote` instance's), else here.
     const agentPlace = this.placeFor(`s:${agent.name}:`, agent.harness);
     const agentKind = agentPlace ? agentPlace.kind : agentLaunch ? (this.targetsOf(agentLaunch.machine).find((t) => t.target === agentLaunch.target)?.kind ?? agentInst?.kind) : agentInst?.kind;
-    const presetName =
-      args.model === undefined
-        ? undefined
-        : args.model.startsWith('preset:')
-          ? args.model.slice(7)
-          : /^(instance|id|catalog):/.test(args.model)
-            ? undefined
-            : args.model;
-    const modelPreset = presetName !== undefined ? this.namedRuns.get(presetName) : undefined;
+    // A model name's configured preset (`preset:<name>`, or a bare name that is one).
+    const modelPresetOf = (model: string | undefined) =>
+      model === undefined || /^(instance|id|catalog):/.test(model) ? undefined : this.namedRuns.get(model.startsWith('preset:') ? model.slice(7) : model);
+    // Feature `session.create.preset`: a saved preset fills what the create does not give (the owner's alone).
+    let args = given;
+    let preset: Preset | undefined;
+    if (given.preset !== undefined) {
+      const r = this.withPreset(given, origin, remoteLaunchOf(c.harnesses[modelPresetOf(given.model)?.harness ?? ''])?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE);
+      if (!r.ok) return r;
+      args = r.args;
+      preset = r.preset;
+    }
+    const modelPreset = modelPresetOf(args.model);
     const modelPresetInst = modelPreset ? c.harnesses[modelPreset.harness] : undefined;
     const modelPresetLaunch = remoteLaunchOf(modelPresetInst);
     const machine = args.machine ?? modelPresetLaunch?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE;
@@ -15941,7 +16026,7 @@ ${a.summary}` }],
           return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind, ...(acpInstanceFlavor(inst) ? { flavor: acpInstanceFlavor(inst)! } : {}) } : ((modelKind !== undefined ? findTargetOf(modelKind) : undefined) ?? noHarness(`no ${modelKind} instance`));
         }
       }
-      const want = modelKind ?? agentKind;
+      const want = modelKind ?? preset?.kind ?? agentKind;
       const own = local ? (agentPlace || agentLaunch ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : agentLaunch?.machine === machine ? agentLaunch.target : undefined;
       const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
       // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
@@ -15960,6 +16045,9 @@ ${a.summary}` }],
             ? noHarness(`${args.harness} is ${t.flavor ? `${t.kind} (flavor: ${t.flavor})` : t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness })
             : t;
     } else harness = usual();
+    // Feature `session.create.preset`: the preset's settings, variables and roles are its kind's.
+    if (preset && 'target' in harness && !harnessMatchesInstance(preset.kind, harness))
+      return refusal('preset_other_harness', `preset ${preset.name} is for ${preset.kind}; the session would run ${harness.target} (${harness.flavor ?? harness.kind}): leave out the harness or model that says so, or name a preset of that kind`, { fields: ['preset'], preset: preset.name, kind: preset.kind, harness: harness.target });
     // A granted list of names: a named harness only when it is the one this create runs without it (the agent's own, the granted
     // model's), or a granted `instance:<harness>`; never another instance's options, env and credentials. `"*"` lists every instance.
     if (!owner && args.harness !== undefined && Array.isArray(grant?.models) && 'target' in harness && !grant.models.includes(`instance:${args.harness}`)) {
@@ -16267,6 +16355,57 @@ ${a.summary}` }],
       if (refused) return refused;
     }
     return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}), ...(notes.length ? { notes } : {}) };
+  }
+
+  /**
+   * Feature `session.create.preset`: `given` filled from the saved preset it names, for the machine the
+   * create goes to (`given.machine`, else `machine`): that machine's preset of the name first, else the
+   * all-machines one; a create that names no machine takes the machine of the one preset of that name
+   * saved for another machine. It fills `model`, `harness` (not over an `instance:` model), `provider`,
+   * `effort` and `aliases` where the create gives none, and lays its `settings` and `env` under the
+   * create's own, key by key. The owner's alone (no client key), as a session's own settings are.
+   */
+  private withPreset(given: SessionCreateArgs, origin: Origin, machine: string): { ok: true; args: SessionCreateArgs; preset: Preset } | CreateRefusal {
+    const name = given.preset!;
+    if (!(origin.principal?.labels ?? []).includes(OWNER_LABEL) || clientKeyIdOfOrigin(origin) !== undefined)
+      return refusal('forbidden', `only the owner creates a session from a preset (${name}); name the model, harness and effort instead`, { fields: ['preset'], preset: name });
+    const saved = this.savedPresets();
+    if (saved.unreadable !== undefined) return refusal('state_unreadable', `the saved presets do not read (${saved.unreadable}); preset ${name} cannot be applied`, { fields: ['preset'], preset: name, reason: saved.unreadable });
+    const at = given.machine ?? machine;
+    let p = presetFor(saved.presets, name, at);
+    let moveTo: string | undefined;
+    if (!p) {
+      const elsewhere = saved.presets.filter((x) => x.name === name);
+      if (!elsewhere.length) return refusal('preset_unknown', `no preset ${name} (aio presets list)`, { fields: ['preset'], preset: name, presets: [...new Set(saved.presets.map((x) => x.name))].slice(0, 50) });
+      if (given.machine !== undefined || elsewhere.length > 1)
+        return refusal('preset_other_machine', `preset ${name} is saved for ${elsewhere.map((x) => scopeText(x.scope)).join(', ')}, not for machine ${at}: create the session there (machine), or save the preset for ${at} or all machines`, {
+          fields: ['preset', 'machine'],
+          preset: name,
+          machine: at,
+          machines: elsewhere.map((x) => x.scope.machine),
+        });
+      p = elsewhere[0]!;
+      moveTo = p.scope.machine;
+    }
+    const settings = { ...(p.settings ?? {}), ...(given.settings ?? {}) };
+    const env = { ...(p.env ?? {}), ...(given.env ?? {}) };
+    const harness = given.harness ?? (given.model?.startsWith('instance:') ? undefined : p.instance);
+    const model = given.model ?? p.model;
+    const provider = given.provider ?? p.provider;
+    const effort = given.effort ?? p.effort;
+    const aliases = given.aliases ?? p.aliases;
+    const args: SessionCreateArgs = {
+      ...given,
+      ...(moveTo !== undefined ? { machine: moveTo } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(harness !== undefined ? { harness } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(aliases !== undefined ? { aliases } : {}),
+      ...(Object.keys(settings).length ? { settings } : {}),
+      ...(Object.keys(env).length ? { env } : {}),
+    };
+    return { ok: true, args, preset: p };
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */

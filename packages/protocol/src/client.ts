@@ -15,6 +15,7 @@ import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { CatalogProvider, RunAliases } from './run.js';
 import { HarnessSettingsQueryFields, SettingsDefaultsSetFields } from './harness-settings.js';
+import { PresetsRemoveFields, PresetsSaveFields } from './presets.js';
 import { RunEnv, RunSettings } from './run.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import {
@@ -275,6 +276,13 @@ const SessionCreateFields = {
    * provider. The owner's alone; its saved defaults are the provider's (`settings.defaults` scope).
    */
   provider: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
+  /**
+   * Feature `session.create.preset`: a saved preset (`presets`) by its name, for the create's machine
+   * (that machine's first, else the all-machines one): it fills each of `model`, `harness`, `provider`,
+   * `effort`, `aliases` the create does not give, and its `settings` and `env` lie under the create's
+   * own, key by key. The owner's alone; an unknown name is refused (`preset_unknown`).
+   */
+  preset: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   /** Shown with the session (`session.placed.title`). */
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   /**
@@ -456,6 +464,16 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('settings.defaults'), id: Type.String() }, { additionalProperties: false }),
   /** Save one default, or remove it so the layer above applies (feature `settings.defaults`). Owner and host. Value: `SettingsDefaultsAnswer`. */
   Type.Object({ v: V, type: Type.Literal('settings.defaults.set'), id: Type.String(), ...SettingsDefaultsSetFields }, { additionalProperties: false }),
+  /** The presets the owner saved (feature `presets`). Owner and host. Value: `PresetsAnswer`. */
+  Type.Object({ v: V, type: Type.Literal('presets'), id: Type.String() }, { additionalProperties: false }),
+  /**
+   * Save one preset (feature `presets`): the same name in the same scope is replaced; `from` names the
+   * one it replaces (a rename or a move); `default: true` makes it its scope's only default. Owner and
+   * host. Value: `PresetsAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('presets.save'), id: Type.String(), ...PresetsSaveFields }, { additionalProperties: false }),
+  /** Remove one preset by its name and scope (feature `presets`). Owner and host. Value: `PresetsAnswer`. */
+  Type.Object({ v: V, type: Type.Literal('presets.remove'), id: Type.String(), ...PresetsRemoveFields }, { additionalProperties: false }),
   /**
    * What a session's next turn runs and what can be changed (feature `session.config`, docs/HOSTS.md
    * §4.22; INVARIANTS PL-4). Value: `SessionConfig`. Owner and host connections; a backend key

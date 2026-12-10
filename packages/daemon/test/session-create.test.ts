@@ -833,3 +833,107 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect(records.flag('settings.defaults')).toBe(bad);
   });
 });
+
+describe('presets (features presets, session.create.preset)', () => {
+  it('saved, renamed, made default and removed in the daemon\'s state; a credential never in clear; the owner\'s alone; what is kept and does not read is never saved over #presets', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    expect(await c.features()).toEqual(expect.arrayContaining(['presets', 'session.create.preset']));
+    expect((await frame(c, { type: 'presets' })).value).toEqual({ presets: [] });
+    const save = async (preset: Record<string, unknown>, from?: Record<string, unknown>) => {
+      const r = await frame(c, { type: 'presets.save', preset, ...(from ? { from } : {}) });
+      expect(r.error).toBeUndefined();
+      return (r.value as { presets: Record<string, unknown>[] }).presets;
+    };
+    await save({ name: 'fast', scope: {}, kind: 'claude-code', model: 'id:opus-x', effort: 'low', env: { ANTHROPIC_API_KEY: { secret: 'gw-key' } }, default: true });
+    await save({ name: 'fast', scope: { machine: 'box-a' }, kind: 'claude-code', default: true });
+    let ps = await save({ name: 'slow', scope: {}, kind: 'claude-code', effort: 'high', default: true });
+    expect(ps.map((p) => [p.name, (p.scope as { machine?: string }).machine ?? '*', p.default ?? false])).toEqual([['fast', '*', false], ['fast', 'box-a', true], ['slow', '*', true]]);
+    expect(ps[2]).toMatchObject({ at: expect.any(Number) });
+    ps = await save({ name: 'calm', scope: {}, kind: 'claude-code', effort: 'high' }, { name: 'slow' });
+    expect(ps.map((p) => p.name)).toEqual(['fast', 'fast', 'calm']);
+    // Kept across a restart: read from the daemon's state.
+    expect((await frame(c, { type: 'presets' })).value).toEqual({ presets: ps });
+    expect((await frame(c, { type: 'presets.remove', name: 'calm' })).value).toEqual({ presets: ps.slice(0, 2) });
+    expect((await frame(c, { type: 'presets.remove', name: 'calm' })).error).toMatchObject({ code: 'not_found' });
+    const plain = await frame(c, { type: 'presets.save', preset: { name: 'leak', scope: {}, kind: 'claude-code', env: { ANTHROPIC_API_KEY: 'sk-made-up' } } });
+    expect(plain.error).toMatchObject({ code: 'invalid_frame' });
+    expect(JSON.stringify(plain)).not.toContain('sk-made-up');
+    expect((await frame(c, { type: 'presets.save', preset: { name: 'x', scope: { machine: 'nowhere' }, kind: 'claude-code' } })).error).toMatchObject({ code: 'machine_unknown' });
+    expect((await frame(c, { type: 'presets.save', preset: { name: 'x', scope: {}, kind: 'claude-code', provider: 'endpoint:gw' } })).error).toMatchObject({ code: 'invalid_frame' });
+    // Not a display's plugin, not another agent.
+    expect(w.gw.presets(DISPLAY)).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(w.gw.presetsSave(DISPLAY, { preset: { name: 'x', scope: {}, kind: 'claude-code' } })).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(await box.kernel().call!('presets', {}, DISPLAY)).toMatchObject({ ok: false, code: 'forbidden' });
+    // What is kept does not read: said, none applied, never saved over.
+    const records = (w.gw as unknown as { records: { setFlag(k: string, v: string | undefined): void; flag(k: string): string | undefined } }).records;
+    const bad = JSON.stringify([{ name: 'fast', scope: {}, kind: 3 }]);
+    records.setFlag('presets', bad);
+    expect((await frame(c, { type: 'presets' })).value).toMatchObject({ presets: [], unreadable: expect.any(String) });
+    expect((await frame(c, { type: 'presets.save', preset: { name: 'y', scope: {}, kind: 'claude-code' } })).error).toMatchObject({ code: 'state_unreadable' });
+    expect((await frame(c, { type: 'session.create', opId: 'pu-1', preset: 'fast' })).error).toMatchObject({ code: 'state_unreadable' });
+    expect(records.flag('presets')).toBe(bad);
+  });
+
+  it('a create from a preset: the machine\'s preset over all machines\', filling what the create does not give, its own fields winning; unknown, another machine\'s or another kind\'s refused; the owner\'s alone #session.create.preset', async () => {
+    const box = boxA({ features: ['query', 'run.settings'] });
+    const w = await daemon({ raw: granted(['box-a'], '*'), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const save = async (preset: Record<string, unknown>) => expect((await frame(c, { type: 'presets.save', preset })).ok).toBe(true);
+    await save({ name: 'p', scope: {}, kind: 'claude-code', model: 'id:all-model', effort: 'low' });
+    await save({ name: 'p', scope: { machine: 'local' }, kind: 'claude-code', model: 'id:opus-x', effort: 'low', aliases: { subagent: 'haiku-x' }, settings: { 'permissions.defaultMode': 'plan', model: 'from-preset' }, env: { A: 'preset', B: { secret: 'b-key' } } });
+    await save({ name: 'cx', scope: {}, kind: 'codex' });
+    await save({ name: 'there', scope: { machine: 'box-a' }, kind: 'claude-code', effort: 'max' });
+    const run = async (opId: string, args: Record<string, unknown>) => {
+      const r = await frame(c, { type: 'session.create', opId, ...args, input: text('hi') });
+      expect(r.error).toBeUndefined();
+      const key = (r.value as SessionCreateAnswer).sessionKey;
+      await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+      return { answer: r.value as SessionCreateAnswer, run: w.harness.sessions.at(-1)!.args.run };
+    };
+    // This machine's preset, not the all-machines one; the create's own effort and keys win.
+    const made = await run('pp-1', { preset: 'p', effort: 'high', settings: { model: 'own' }, env: { A: 'own' } });
+    expect(made.answer.placement).toMatchObject({ machine: 'local', model: 'opus-x', effort: 'high' });
+    expect(made.run).toMatchObject({ model: 'opus-x', effort: 'high', aliases: { subagent: 'haiku-x' }, settings: { 'permissions.defaultMode': 'plan', model: 'own' }, env: { A: 'own', B: { secret: 'b-key' } } });
+    // The create's own model wins over the preset's.
+    expect((await run('pp-2', { preset: 'p', model: 'id:mine' })).run).toMatchObject({ model: 'mine', effort: 'low' });
+    // A preset of a kind alone picks an instance of that kind; an instance of another kind is refused.
+    expect((await run('pp-3', { preset: 'cx' })).answer.placement).toMatchObject({ harness: { kind: 'codex', instance: 'cx' } });
+    expect((await frame(c, { type: 'session.create', opId: 'pp-4', preset: 'cx', harness: 'cc' })).error).toMatchObject({ code: 'preset_other_harness', detail: { preset: 'cx' } });
+    // Unknown; another machine's (named elsewhere); without a machine, the one preset of that name takes its machine.
+    expect((await frame(c, { type: 'session.create', opId: 'pp-5', preset: 'nope' })).error).toMatchObject({ code: 'preset_unknown', message: expect.stringContaining('nope') });
+    expect((await frame(c, { type: 'session.create', opId: 'pp-6', preset: 'there', machine: 'local' })).error).toMatchObject({ code: 'preset_other_machine', detail: { preset: 'there', machines: ['box-a'] } });
+    const moved = await frame(c, { type: 'session.create', opId: 'pp-7', preset: 'there', input: text('there') });
+    expect(moved.error).toBeUndefined();
+    expect((moved.value as SessionCreateAnswer).placement).toMatchObject({ machine: 'box-a', effort: 'max' });
+    // Not the owner: refused, even where the agent grants models and machines.
+    expect(await box.kernel().sessions.create({ opId: 'pp-8', preset: 'p' }, DISPLAY)).toMatchObject({ ok: false, code: 'forbidden', detail: { fields: ['preset'] } });
+    expect(await w.gw.createSession({ opId: 'pp-9', preset: 'p' }, clientKeyOrigin('k1'))).toMatchObject({ ok: false, code: 'forbidden' });
+  });
+
+  it('aio presets saves, lists and removes one (a credential by @name); aio new --preset creates from it; refusals exit with their code first #presets #session.create.preset', async () => {
+    const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
+    const sock = ['--socket', w.config.socketPath];
+    const saved = await cli(['presets', 'save', '快速', ...sock, '--kind', 'claude-code', '--model', 'id:opus-x', '--effort', 'low', '--alias', 'subagent=haiku-x', '--set', 'permissions.defaultMode=plan', '--env', 'ANTHROPIC_API_KEY=@gw-key', '--env', 'A=1', '--default', '--json']);
+    expect(saved.code, saved.err).toBe(0);
+    expect(JSON.parse(saved.out)).toMatchObject({ presets: [{ name: '快速', scope: {}, kind: 'claude-code', model: 'id:opus-x', effort: 'low', aliases: { subagent: 'haiku-x' }, settings: { 'permissions.defaultMode': 'plan' }, env: { ANTHROPIC_API_KEY: { secret: 'gw-key' }, A: '1' }, default: true }] });
+    const listed = await cli(['presets', 'list', ...sock]);
+    expect(listed.out.trim()).toBe('快速  all machines  default  claude-code · model id:opus-x · effort low · aliases subagent=haiku-x · settings permissions.defaultMode · env ANTHROPIC_API_KEY=@gw-key,A');
+    const plain = await cli(['presets', 'save', 'leak', ...sock, '--kind', 'claude-code', '--env', 'ANTHROPIC_API_KEY=sk-made-up']);
+    expect(plain.code).toBe(65);
+    expect(plain.err).toMatch(/^invalid_frame: /);
+    expect(plain.err).not.toContain('sk-made-up');
+    expect((await cli(['presets', 'save', 'x', ...sock])).code).toBe(2);
+    const made = await cli(['new', ...sock, '--preset', '快速', '--effort', 'high', 'hi']);
+    expect(made.code, made.err).toBe(0);
+    expect(w.harness.sessions.at(-1)!.args.run).toMatchObject({ model: 'opus-x', effort: 'high', settings: { 'permissions.defaultMode': 'plan' } });
+    const unknown = await cli(['new', ...sock, '--preset', 'nope', 'hi']);
+    expect(unknown.code).toBe(65);
+    expect(unknown.err).toContain('nope');
+    const renamed = await cli(['presets', 'save', 'calm', ...sock, '--kind', 'claude-code', '--from', '快速', '--json']);
+    expect(JSON.parse(renamed.out).presets.map((p: { name: string }) => p.name)).toEqual(['calm']);
+    expect((await cli(['presets', 'rm', 'calm', ...sock])).out.trim()).toBe('calm removed for all machines');
+    expect((await cli(['presets', 'rm', 'calm', ...sock])).code).toBe(65);
+  });
+});
