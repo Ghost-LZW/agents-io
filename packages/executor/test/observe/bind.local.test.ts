@@ -54,10 +54,12 @@ describe('binding (observe-only §3.3, Claude cases)', () => {
     const r = b.round([proc(1), proc(2)], files({}, [cand('K', T + 3)]));
     expect(view(r.get(proc(1).owner))).toBe(`unbound: 2 agents in ${CWD} started within 5 s: can't tell them apart`);
     expect(view(r.get(proc(2).owner))).toBe(`unbound: 2 agents in ${CWD} started within 5 s: can't tell them apart`);
-    // Two candidates for one process: unbound too.
-    expect(view(new Binder().round([proc(1)], files({}, [cand('K', T + 3), cand('L', T + 4)])).get(proc(1).owner))).toBe(
-      `unbound: 2 conversations in ${CWD} could be its: can't tell them apart`,
-    );
+    // Two candidates for one process and no other process there: the one written last.
+    expect(view(new Binder().round([proc(1)], files({}, [cand('K', T + 3), cand('L', T + 4)])).get(proc(1).owner))).toBe('bound L');
+    // Written in the same second: can't tell them apart, and the choices are said (the last written first).
+    const tie = new Binder().round([proc(1)], files({}, [cand('K', T + 3, { mtimeSec: T + 90 }), cand('L', T + 9, { mtimeSec: T + 90 })])).get(proc(1).owner);
+    expect(view(tie)).toBe(`unbound: 2 conversations in ${CWD} could be its: can't tell them apart`);
+    expect(tie).toMatchObject({ candidates: [{ nativeId: 'L', lastAt: (T + 90) * 1000 }, { nativeId: 'K', lastAt: (T + 90) * 1000 }] });
   });
 
   it('a process with an explicit id but no file counts as a rival; one bound to its own file does not', () => {
@@ -76,8 +78,10 @@ describe('binding (observe-only §3.3, Claude cases)', () => {
       [cand('M', T + 3, { mtimeSec: T }), 'not written since'],
     ];
     for (const [c, why] of cases) expect(view(new Binder().round([proc(1)], files({}, [c])).get(proc(1).owner)), why).toBe('unbound: no conversation of its own yet');
-    // A conversation that started long after the process: whose it is can't be told.
-    expect(view(new Binder().round([proc(1)], files({}, [cand('L', T + 600)])).get(proc(1).owner))).toBe("unbound: its conversation did not start with it: can't tell whose it is");
+    // A conversation that started long after the process (a /new, a /resume, a startup prompt): its, when no other process there could have it.
+    expect(view(new Binder().round([proc(1)], files({}, [cand('L', T + 600)])).get(proc(1).owner))).toBe('bound L');
+    // With another one there: whose it is can't be told.
+    expect(view(new Binder().round([proc(1), proc(2, { cwd: CWD })], files({}, [cand('L', T + 600)])).get(proc(1).owner))).toBe("unbound: its conversation did not start with it: can't tell whose it is");
   });
 
   it('/clear re-binds in place: the new id is bound, the old path retired and never guessed again', () => {
@@ -207,8 +211,9 @@ describe('binding (observe-only §3.3, Claude cases)', () => {
     before.round([p1], files({}, [k, l]));
     const saved = JSON.parse(JSON.stringify(before.state()));
 
-    // Without the table (the executor restarted): K and L both fit p1, L was written last: nothing to go by.
-    expect(view(new Binder().round([p1], files({}, [k, l])).get(p1.owner))).toMatch(/^unbound: 2 conversations in .* could be its: can't tell them apart/);
+    // Without the table (the executor restarted): K and L both fit p1 and no other process is there, so the one
+    // written last (rule 3), L: the table is what keeps K.
+    expect(view(new Binder().round([p1], files({}, [k, l])).get(p1.owner))).toBe('bound L');
 
     // With it: p1 keeps K; L stays nobody's.
     const after = new Binder();
@@ -437,7 +442,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     ]);
   });
 
-  it('Codex disambiguation: binds by open rollout fd, resume argv, or sole startup-matched session_meta active after later rollouts; stays unbound with actionable note when ambiguous', async () => {
+  it('Codex disambiguation: binds by open rollout fd, resume argv, sole startup-matched session_meta active after later rollouts, or with no rival the rollout written last', async () => {
     const base = tmp();
     const codexHome = join(base, 'codex-home');
     const app = join(base, 'app');
@@ -469,7 +474,8 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     writeRollout(`rollout-a1-${idA1}.jsonl`, idA1, app, startA + 1.4, nowSec - 10);
     writeRollout(`rollout-a2-${idA2}.jsonl`, idA2, app, startA + 3600, nowSec - 600);
 
-    // In `app2`: idB1 started +1s after pid 302, but idB2 (started 1h later) was modified MORE recently -> ambiguous!
+    // In `app2`: idB1 started +1s after pid 302, but idB2 (started 1h later) was modified more recently; no other
+    // process there lacks an explicit id (303 holds its own), so 302 is in idB2 now (a /new), as sticky binding would follow.
     writeRollout(`rollout-b1-${idB1}.jsonl`, idB1, app2, startA + 1, nowSec - 1000);
     writeRollout(`rollout-b2-${idB2}.jsonl`, idB2, app2, startA + 3600, nowSec - 5);
 
@@ -520,7 +526,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
 
     const byPid = new Map(list.map((l) => [l.pid, l.entry]));
     expect(byPid.get(301)).toMatchObject({ bound: true, nativeId: idA1, input: 'pane' });
-    expect(byPid.get(302)).toMatchObject({ bound: false, input: 'pane', note: expect.stringMatching(/can't tell them apart.*codex resume <id>/) });
+    expect(byPid.get(302)).toMatchObject({ bound: true, nativeId: idB2, input: 'pane' });
     expect(byPid.get(303)).toMatchObject({ bound: true, nativeId: idOpen, input: 'pane' });
   });
 
@@ -1301,6 +1307,92 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     const next = new Discovery(opts);
     expect(next.binder.claims.get('/t/gone.jsonl')).toBe('');
     expect(next.binder.claims.has('/t/K.jsonl')).toBe(true);
+  });
+
+  it('Codex TUI as a client of a shared `codex app-server --managed-daemon`: the rollout the server it talks to holds in its cwd is its own; a server shared in one cwd falls back to the guess, which says the choices', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-home');
+    const app = join(base, 'app');
+    const app2 = join(base, 'app2');
+    const app3 = join(base, 'app3');
+    for (const d of [app, app2, app3]) mkdirSync(d, { recursive: true });
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '09');
+    mkdirSync(dayDir, { recursive: true });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const start = nowSec - 5 * 86400;
+    const writeRollout = (id: string, cwd: string, metaSec: number, mtimeSec: number, extra: Record<string, unknown> = {}) => {
+      const p = join(dayDir, `rollout-${id}.jsonl`);
+      const lines = [
+        { timestamp: new Date(metaSec * 1000).toISOString(), type: 'session_meta', payload: { id, cwd, timestamp: new Date(metaSec * 1000).toISOString(), originator: 'codex-tui', ...extra } },
+        { timestamp: new Date((metaSec + 1) * 1000).toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      ];
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      utimesSync(p, new Date(mtimeSec * 1000), new Date(mtimeSec * 1000));
+      return p;
+    };
+    const id = (n: number) => `01a20000-0000-7000-8000-0000000000${String(n).padStart(2, '0')}`;
+    // In `app`: the TUI's first conversation (born with it), two it started later, and one another (exited) process
+    // wrote last; the server holds the live one.
+    writeRollout(id(1), app, start + 1, nowSec - 4000);
+    writeRollout(id(2), app, start + 3600, nowSec - 3000);
+    const live = writeRollout(id(3), app, start + 7200, nowSec - 600);
+    writeRollout(id(4), app, start + 8000, nowSec - 30);
+    // The server also holds a sub-agent of it, and a conversation in another cwd for another TUI.
+    const sub = writeRollout(id(5), app, start + 7300, nowSec - 20, { source: { subagent: { thread_spawn: { parent_thread_id: id(3) } } } });
+    const other = writeRollout(id(6), app2, start + 100, nowSec - 50);
+    // In `app3`: two TUIs on the same server, which holds one conversation there.
+    const shared = writeRollout(id(7), app3, start + 200, nowSec - 40);
+    const fakes: FakeProc[] = [
+      { pid: 20, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 21, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 22, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 23, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 401, ppid: 20, startSec: start, command: 'codex --yolo' },
+      { pid: 402, ppid: 21, startSec: start + 50, command: 'codex' },
+      { pid: 404, ppid: 22, startSec: start + 150, command: 'codex' },
+      { pid: 405, ppid: 23, startSec: start + 160, command: 'codex' },
+      { pid: 499, ppid: 1, tty: null, startSec: start - 200, command: 'codex app-server --listen unix:// --managed-daemon' },
+      { pid: 500, ppid: 499, tty: null, startSec: start - 200, command: '/home/u/.codex/packages/app-server-daemon/releases/0.175.0/bin/codex app-server --listen unix:// --analytics-default-enabled --managed-daemon' },
+    ];
+    const asked: Array<[number[], number[]]> = [];
+    const d = new Discovery({
+      claudeConfigDirs: [],
+      codexHomes: [codexHome],
+      agyHomes: [],
+      herdr: 'off',
+      ps: () => psText(fakes),
+      home: base,
+      cwdRoots: [base],
+      now: () => nowSec * 1000,
+      openFiles: (pid) =>
+        pid === 500
+          ? { files: [live, sub, other, shared] }
+          : { cwd: pid === 401 ? app : pid === 402 ? app2 : app3, files: [] },
+      codexServerLinks: (clients, servers) => {
+        asked.push([[...clients], [...servers]]);
+        return new Map([401, 402, 404, 405].map((c) => [c, [500]]));
+      },
+    });
+    const list = await d.scan();
+    const byPid = new Map(list.map((l) => [l.pid, l.entry]));
+    expect(asked[0]![1]).toEqual([499, 500]);
+    expect(byPid.get(401)).toMatchObject({ bound: true, nativeId: id(3) });
+    expect(byPid.get(402)).toMatchObject({ bound: true, nativeId: id(6) });
+    // Neither of the two in `app3` can claim what the server holds there; each guesses with the other as a rival.
+    expect(byPid.get(404)).toMatchObject({ bound: false });
+    expect(byPid.get(405)).toMatchObject({ bound: false });
+    // The app-server itself is never listed.
+    expect(byPid.has(500)).toBe(false);
+    expect(byPid.has(499)).toBe(false);
+  });
+
+  it('a refusal among several conversations names them, the last written first, on the binding', () => {
+    const b = new Binder();
+    const p1 = proc(1, { kind: 'codex' });
+    const p2 = proc(3, { kind: 'codex' });
+    const r = b.round([p1, p2], files({}, [cand('K', T + 2, { mtimeSec: T + 100 }), cand('L', T + 60, { mtimeSec: T + 200 })]));
+    const one = r.get(p1.owner);
+    expect(one).toMatchObject({ bound: false, candidates: [{ nativeId: 'L', lastAt: (T + 200) * 1000 }, { nativeId: 'K', lastAt: (T + 100) * 1000 }] });
   });
 
   it('tmux: binds Codex holding an open rollout FD in archived_sessions/, while leaving Codex without rollout and Claude without transcript cleanly unbound', async () => {

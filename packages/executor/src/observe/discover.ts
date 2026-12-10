@@ -207,6 +207,18 @@ export function harnessOf(command: string): ObservedKind | undefined {
   return undefined;
 }
 
+/** A `codex app-server` process: the server a Codex TUI of 0.174+ talks to (`--managed-daemon`), which holds the rollouts. */
+export function isCodexAppServer(command: string): boolean {
+  const argv = command.split(/\s+/);
+  const prog = programOf(command);
+  if (prog === 'codex') return argv.includes('app-server');
+  if (WRAPPERS.test(prog)) {
+    const s = scriptOf(argv);
+    return !!s && CODEX_SCRIPT.test(s) && argv.includes('app-server');
+  }
+  return false;
+}
+
 const AGENTS_IO = /(^|\/)(aio|aio-exec)$|(^|\/)packages\/(daemon|executor)\/(dist|src)\/|@agents-io\/(daemon|executor)\//;
 const HOLD_DAEMON = /(^|\/)(aio-hold|hold-daemon(\.[cm]?[jt]s)?)$/;
 
@@ -597,6 +609,8 @@ export interface DiscoverOptions {
   psTimeout?: { minMs?: number; maxMs?: number };
   /** Open files and cwd of a Codex pid (tests); default: `/proc/<pid>` on Linux or `lsof` on macOS. */
   openFiles?: (pid: number) => OpenProcessFiles | undefined;
+  /** The `codex app-server` pids each Codex TUI pid is connected to (tests); default: `readCodexServerLinks`. */
+  codexServerLinks?: (clientPids: readonly number[], serverPids: readonly number[]) => Map<number, number[]> | Promise<Map<number, number[]>>;
   /** Linux `/proc/<pid>/stat` starttime ticks reader (tests); default: `readLinuxProcStartTicks`. */
   procStartTicks?: (pid: number) => string | undefined;
   uid?: number;
@@ -944,6 +958,46 @@ export class Discovery {
         if (foundAny) codexOpenMap.set(outer, { ...(cwd ? { cwd } : {}), files });
       }
     }
+    // A Codex TUI of 0.174+ runs as a client of a shared `codex app-server --managed-daemon`, and that
+    // server (not a descendant of the TUI) holds the rollout and its lock. For a TUI whose own tree
+    // holds no rollout, follow its unix sockets to the app-servers it talks to and take the rollouts
+    // they hold: the same rule as a TUI's own open rollout, applied to the process that holds it
+    // (resolved after the loop, once every other process's explicit id is known).
+    const serverRollouts = new Map<number, Array<{ id: string; path: string; cwd?: string }>>();
+    const needy = codexRawOpen ? [...codexTreePids].filter(([outer]) => !codexOpenMap.get(outer)?.files.length) : [];
+    const serverRows = needy.length ? rows.filter((row) => isCodexAppServer(row.command) && !ancestry(row, byPid).agentsIo) : [];
+    if (serverRows.length) {
+      let links = new Map<number, number[]>();
+      try {
+        links = await (this.o.codexServerLinks ?? readCodexServerLinks)(
+          needy.flatMap(([, tree]) => tree),
+          serverRows.map((r) => r.pid),
+        );
+      } catch {}
+      const linked = [...new Set([...links.values()].flat())];
+      if (linked.length) {
+        const opened = await this.readCodexOpenFilesBatchWithStatus(linked);
+        const bySrv = new Map<number, Array<{ id: string; path: string; cwd?: string }>>();
+        for (const sp of linked) {
+          const list: Array<{ id: string; path: string; cwd?: string }> = [];
+          for (const f of opened.map.get(sp)?.files ?? []) {
+            const real = realFile(f);
+            if (!real || !this.isCodexRolloutPath(real)) continue;
+            const m = codexRolloutMeta(real);
+            if (!m?.id || m.notOurs || m.subagent || !SESSION_ID.test(m.id) || list.some((x) => x.id === m.id)) continue;
+            list.push({ id: m.id, path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
+          }
+          bySrv.set(sp, list);
+        }
+        for (const [outer, tree] of needy) {
+          const got: Array<{ id: string; path: string; cwd?: string }> = [];
+          for (const pid of tree) for (const sp of links.get(pid) ?? []) for (const r of bySrv.get(sp) ?? []) if (!got.some((x) => x.id === r.id)) got.push(r);
+          if (got.length) serverRollouts.set(outer, got);
+        }
+      }
+    }
+    /** TUIs whose conversation the app-server they talk to holds: resolved after every other explicit id is known. */
+    const serverHeld: Array<{ p: BindProc; cands: Array<{ id: string; path: string }>; hint?: string; unavailable: boolean }> = [];
     // Pre-scan live agy processes so we can detect when herdr reports a colliding workspace id across
     // multiple agy panes, while still allowing a non-colliding herdr id to supersede argv after /clear.
     const agyHerdrCounts = new Map<string, number>();
@@ -1211,6 +1265,11 @@ export class Discovery {
           if (held.size > 0) this.codexSawOpenRollout.add(owner);
           const openClosedAll = this.codexSawOpenRollout.has(owner) && !codexRawOpen?.unavailable && open !== undefined && held.size === 0;
           const resolvedHerdrId = herdrId ?? codexParentId;
+          // Rollouts the app-server this TUI talks to holds, in the TUI's own cwd (a shared server serves several).
+          const viaServer =
+            held.size === 0 && !anc.agentsIo
+              ? (serverRollouts.get(row.pid) ?? []).filter((r) => r.cwd !== undefined && (r.cwd === p.cwd || (p.cwdReal !== undefined && realOrSelf(r.cwd) === p.cwdReal)))
+              : [];
           if (held.size === 1) {
             const [id, info] = [...held.entries()][0]!;
             p.explicitId = id;
@@ -1237,6 +1296,13 @@ export class Discovery {
             }
           } else if (!codexPaneSub && herdrId && (!openClosedAll || herdrId !== prevBound?.nativeId)) {
             p.explicitId = herdrId;
+          } else if (!codexParentId && openSubagents.length === 0 && viaServer.length > 0) {
+            serverHeld.push({
+              p,
+              cands: viaServer,
+              ...(hint && !openClosedAll ? { hint } : {}),
+              unavailable: Boolean(codexRawOpen?.unavailable || (anc.where.mux === 'herdr' && this.herdr !== undefined && (!herdr?.answered || herdr.incomplete))),
+            });
           } else if (codexParentId && !codexParentRes?.fromTranscript && !openClosedAll) {
             p.explicitId = codexParentId;
           } else if (openSubagents.length > 0) {
@@ -1310,6 +1376,20 @@ export class Discovery {
         delete p.cwdReal;
         p.notOurs = 'subagent';
       }
+    }
+    // A conversation an app-server holds is a TUI's when no other live process holds it explicitly and
+    // no other TUI talking to a server there could have it too; else the TUI falls through to its argv
+    // id, or to the guess (Binder rule 3).
+    const serverLeft = serverHeld.map((h) => ({ h, ids: h.cands.filter((c) => !directHolders.has(`codex:${c.id}`)) }));
+    const serverWanted = new Map<string, number>();
+    for (const { ids } of serverLeft) for (const c of ids) serverWanted.set(c.id, (serverWanted.get(c.id) ?? 0) + 1);
+    for (const { h, ids } of serverLeft) {
+      if (ids.length === 1 && serverWanted.get(ids[0]!.id) === 1) {
+        h.p.explicitId = ids[0]!.id;
+        const m = meta.get(h.p.owner);
+        if (m) m.openPath = ids[0]!.path;
+      } else if (h.hint) h.p.explicitId = h.hint;
+      else if (h.unavailable) h.p.evidenceUnavailable = true;
     }
     for (const p of procs) {
       // An unknown cwd (no live registry file) is listed: it can't bind or be followed, and its note says why.
@@ -2112,6 +2192,14 @@ function chainOf(pid: number, byPid: ReadonlyMap<number, PsRow>): number[] {
 }
 
 /** The realpath of `p` when it is a file (gone between the two calls: none). */
+function realOrSelf(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
 function realFile(p: string): string | undefined {
   try {
     return statSync(p).isFile() ? realpathSync(p) : undefined;
@@ -2710,6 +2798,101 @@ export async function readProcOpenCodexFilesBatchWithStatus(
     return { map: out, unavailable };
   }
   return { map: out, unavailable };
+}
+
+/**
+ * Which of `serverPids` (`codex app-server` processes) each of `clientPids` is connected to over a
+ * unix socket: a Codex TUI of 0.174+ is a client of a shared `codex app-server --managed-daemon`, and
+ * that server, not the TUI, holds its rollout. macOS: one `lsof -U -Fdn` over both sets (a client's
+ * socket names its peer's address, `->0x…`; the server's socket has that address as its device);
+ * Linux: the socket inodes in `/proc/<pid>/fd` joined through `ss -xn`'s local and peer inodes.
+ * Socket addresses only: never a payload, the environment or credentials (OV-1).
+ */
+export async function readCodexServerLinks(clientPids: readonly number[], serverPids: readonly number[]): Promise<Map<number, number[]>> {
+  const out = new Map<number, number[]>();
+  if (!clientPids.length || !serverPids.length) return out;
+  const run = (cmd: string, args: string[]): Promise<string | undefined> =>
+    new Promise((done) => {
+      try {
+        const child = execFile(cmd, args, { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/bin:/sbin' }, timeout: 1500, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 }, (err, stdout) =>
+          done(err && !stdout ? undefined : stdout),
+        );
+        child.stdin?.end();
+      } catch {
+        done(undefined);
+      }
+    });
+  const servers = new Set(serverPids);
+  const link = (client: number, server: number) => {
+    const l = out.get(client) ?? [];
+    if (!l.includes(server)) l.push(server);
+    out.set(client, l);
+  };
+  if (process.platform === 'darwin') {
+    const text = await run('lsof', ['-n', '-P', '-a', '-p', [...clientPids, ...serverPids].join(','), '-U', '-Fdn']);
+    if (!text) return out;
+    // Per pid: its own socket addresses (`d`) and its peers' (`n->0x…`).
+    const own = new Map<number, Set<string>>();
+    const peer = new Map<number, Set<string>>();
+    const add = (m: Map<number, Set<string>>, pid: number, v: string) => {
+      const set = m.get(pid) ?? new Set<string>();
+      set.add(v);
+      m.set(pid, set);
+    };
+    let pid: number | undefined;
+    for (const line of text.split('\n')) {
+      const tag = line[0];
+      const val = line.slice(1);
+      if (tag === 'p') pid = Number(val);
+      else if (pid === undefined || !Number.isInteger(pid)) continue;
+      else if (tag === 'd' && /^0x[0-9a-f]+$/i.test(val)) add(own, pid, val.toLowerCase());
+      else if (tag === 'n' && /^->0x[0-9a-f]+$/i.test(val)) add(peer, pid, val.slice(2).toLowerCase());
+    }
+    for (const c of clientPids) {
+      for (const sp of servers) {
+        const so = own.get(sp);
+        const sPeer = peer.get(sp);
+        const cPeer = peer.get(c);
+        const cOwn = own.get(c);
+        if ((cPeer && so && [...cPeer].some((a) => so.has(a))) || (sPeer && cOwn && [...sPeer].some((a) => cOwn.has(a)))) link(c, sp);
+      }
+    }
+    return out;
+  }
+  if (process.platform === 'linux') {
+    const inodes = (p: number): Set<string> => {
+      const set = new Set<string>();
+      try {
+        for (const fd of readdirSync(`/proc/${p}/fd`)) {
+          try {
+            const m = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/${p}/fd/${fd}`));
+            if (m) set.add(m[1]!);
+          } catch {}
+        }
+      } catch {}
+      return set;
+    };
+    const serverOf = new Map<string, number>();
+    for (const sp of servers) for (const i of inodes(sp)) serverOf.set(i, sp);
+    if (!serverOf.size) return out;
+    const text = await run('ss', ['-xn']);
+    if (!text) return out;
+    const peerOf = new Map<string, string>();
+    for (const line of text.split('\n')) {
+      const t = line.trim().split(/\s+/);
+      if (t.length < 4 || t[0] === 'Netid') continue;
+      const localIno = t[t.length - 3]!;
+      const peerIno = t[t.length - 1]!;
+      if (/^\d+$/.test(localIno) && /^\d+$/.test(peerIno) && peerIno !== '0') peerOf.set(localIno, peerIno);
+    }
+    for (const c of clientPids) {
+      for (const i of inodes(c)) {
+        const sp = serverOf.get(peerOf.get(i) ?? '');
+        if (sp !== undefined) link(c, sp);
+      }
+    }
+  }
+  return out;
 }
 
 export interface CodexRolloutMeta {

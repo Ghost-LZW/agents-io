@@ -288,8 +288,13 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
   `.credentials*`, or any process's environment; argv is parsed for the session flags of §3.1 only
   and never stored or sent. Account lines in transcripts (Claude `session-owner`) are never sent.
 - **OV-2 No cross-session guessing.** An explicit id held by a live process is final (missing file:
-  unbound, never a guess) and reserved by id; without one, a binding needs exactly one unclaimed
-  candidate; claims are exclusive and a retired path is never claimed by a guess again.
+  unbound, never a guess) and reserved by id (for a Codex TUI that is a client of a shared
+  `codex app-server --managed-daemon`, the one rollout that server holds in its cwd that no other
+  live process holds and no other TUI on a server could claim); without one, the unclaimed
+  candidate written last when no other live process of that kind there lacks an explicitly bound
+  id (the rule sticky binding follows), else exactly one unclaimed candidate in its start window;
+  claims are exclusive and a retired path is never claimed by a guess again. A refusal among
+  candidates carries them (native id, last write; no titles) for a person to choose.
 - **OV-3 Hands off the agent.** The observer never writes a harness file, never signals, starts or
   resumes the agent's process; only `aio observe takeover` (owner, explicit) does (§10.6).
 - **OV-4 Input only through a checked path, at most once.** No paste unless the screen shows the

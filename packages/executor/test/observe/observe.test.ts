@@ -253,17 +253,29 @@ describe('binding without cross-session guessing', () => {
     expect(view(b.round([guesser, again], files({ Y: '/w/Y.jsonl' }, [])), again)).toBe('bound Y');
   });
 
-  it('multiple rollouts in one cwd: binds only when one started with the process and stayed active after all later ones; stays unbound otherwise #OV-2', () => {
+  it('multiple rollouts in one cwd: with no other process of that kind there, the one written last; with one, only one that started with the process and stayed active after all later ones; unbound otherwise, with the choices #OV-2', () => {
     const p: BindProc = { owner: `pid:10:${T0}`, kind: 'codex', startSec: T0, cwd: '/w' };
+    const rival: BindProc = { owner: `pid:11:${T0 + 900}`, kind: 'codex', startSec: T0 + 900, cwd: '/w' };
     const own: BindCandidate = { path: '/w/own.jsonl', nativeId: 'own', birthSec: T0 + 1.5, mtimeSec: T0 + 5000 };
     const laterDone: BindCandidate = { path: '/w/later.jsonl', nativeId: 'later', birthSec: T0 + 2000, mtimeSec: T0 + 3000 };
     const laterNewer: BindCandidate = { path: '/w/newer.jsonl', nativeId: 'newer', birthSec: T0 + 2000, mtimeSec: T0 + 6000 };
     // Sole startup match still written after later rollout finished -> bound.
     const r1 = new Binder().round([p], files({}, [own, laterDone]));
     expect(view(r1, p)).toBe('bound own');
-    // Later rollout modified more recently -> ambiguous, stays unbound.
-    const r2 = new Binder().round([p], files({}, [own, laterNewer]));
+    // Later rollout modified more recently, nobody else there: it is the conversation now (a /new), as sticky binding follows.
+    expect(view(new Binder().round([p], files({}, [own, laterNewer])), p)).toBe('bound newer');
+    // With another process there that could have written it: stays unbound, and says the choices, the last written first.
+    const r2 = new Binder().round([p, rival], files({}, [own, laterNewer]));
     expect(view(r2, p)).toBe('unbound');
-    expect(r2.get(p.owner)).toMatchObject({ bound: false, note: expect.stringMatching(/can't tell them apart/) });
+    expect(r2.get(p.owner)).toMatchObject({
+      bound: false,
+      note: expect.stringMatching(/can't tell them apart/),
+      candidates: [
+        { nativeId: 'newer', lastAt: (T0 + 6000) * 1000 },
+        { nativeId: 'own', lastAt: (T0 + 5000) * 1000 },
+      ],
+    });
+    // With the rival bound by its own explicit id: nobody else there, the one written last.
+    expect(view(new Binder().round([p, { ...rival, explicitId: 'x' }], files({ x: '/w/x.jsonl' }, [own, laterNewer])), p)).toBe('bound newer');
   });
 });

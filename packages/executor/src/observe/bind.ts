@@ -10,10 +10,12 @@
  *      without a usable id is final too: unbound, never guessed;
  *   2. sticky: an owner without an explicit id keeps a bound path that still exists, until a newer
  *      conversation there could be its next one (not one born with another agent of that kind there);
- *   3. a unique candidate, only without any explicit id: exactly one unclaimed transcript of that
- *      kind in the process's cwd fits, and exactly one process of that kind there started in
+ *   3. a candidate, only without any explicit id, among the unclaimed transcripts of that kind in
+ *      the process's cwd born since it started and written since: when no other live process of that
+ *      kind there lacks an explicit id, the one written last (as rule 2 follows a newer one); else
+ *      exactly one fits, and exactly one process of that kind there started in
  *      [file birth - 5 s, file birth] without a bound file;
- *   4. otherwise unbound, with a one-line note.
+ *   4. otherwise unbound, with a one-line note (and, when several fit, the choices: id and last write).
  * Claims are exclusive; `claim` retires every other path its owner held, and a retired path (`""`)
  * is never claimed by a guess again (an explicit id may still take it). The table outlives the
  * executor (`state` / `restore`, saved by discovery): after a restart a live process keeps what it
@@ -82,7 +84,16 @@ export interface BindFiles {
 export type Binding =
   | { owner: string; listed: false; reason: string }
   | { owner: string; listed: true; bound: true; kind: ObservedKind; nativeId: string; path: string }
-  | { owner: string; listed: true; bound: false; kind: ObservedKind; nativeId?: string; note: string };
+  | { owner: string; listed: true; bound: false; kind: ObservedKind; nativeId?: string; note: string; candidates?: BindChoice[] };
+
+/** A conversation an unbound process could be in, for a person to choose (rule 4): its id and last write (epoch ms). */
+export interface BindChoice {
+  nativeId: string;
+  lastAt: number;
+}
+
+/** At most this many choices are offered. */
+export const CHOICES_MAX = 8;
 
 /**
  * What a binder keeps across executor restarts (`Binder.state` / `restore`): owners are
@@ -253,7 +264,7 @@ export class Binder {
   }
 
   private guess(p: BindProc, procs: readonly BindProc[], hidden: Set<string>, files: BindFiles, excl: Set<string>): Binding {
-    const unbound = (note: string): Binding => ({ owner: p.owner, listed: true, bound: false, kind: p.kind, note });
+    const unbound = (note: string, candidates?: BindChoice[]): Binding => ({ owner: p.owner, listed: true, bound: false, kind: p.kind, note, ...(candidates?.length ? { candidates } : {}) });
     if (p.cwd === undefined) return unbound(p.note ?? "its working directory is unknown: can't tell which conversation is its");
     const fits = files.candidates(p).filter(
       (c) =>
@@ -269,6 +280,26 @@ export class Binder {
     const where = p.cwd;
     const isCodex = p.kind === 'codex';
     if (fits.length === 0) return unbound(p.note ?? (isCodex ? 'no conversation of its own yet (Codex writes its rollout after the first message)' : 'no conversation of its own yet'));
+    const same = (q: BindProc) => sameCwd(q, p);
+    // No other live process of that kind here whose conversation is not bound by an explicit id
+    // (unbound, or bound by a guess that may still move): nobody else live could have written these, and the one written last
+    // is its conversation now, the rule sticky binding (2) already follows once it is bound.
+    const others = procs.some((q) => q !== p && q.kind === p.kind && !hidden.has(q.owner) && same(q) && this.bound.get(q.owner)?.explicit !== true);
+    if (!others) {
+      const byLast = [...fits].sort((a, b) => b.mtimeSec - a.mtimeSec || b.birthSec - a.birthSec);
+      const top = byLast[0]!;
+      const next = byLast[1];
+      if (!next || next.mtimeSec < top.mtimeSec) {
+        this.claim(p.owner, top.path, { kind: p.kind, nativeId: top.nativeId, path: top.path, explicit: false });
+        return { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: top.nativeId, path: top.path };
+      }
+    }
+    /** What a person could choose from when it can't be told: the last written first (`not_readable` detail). */
+    const choices = (list: readonly BindCandidate[]): BindChoice[] =>
+      [...list]
+        .sort((a, b) => b.mtimeSec - a.mtimeSec || b.birthSec - a.birthSec)
+        .slice(0, CHOICES_MAX)
+        .map((x) => ({ nativeId: x.nativeId, lastAt: Math.round(x.mtimeSec * 1000) }));
     let c: BindCandidate;
     if (fits.length > 1) {
       // Among multiple candidates written after `p` started, if exactly one was born in `p`'s startup
@@ -283,13 +314,12 @@ export class Binder {
             ? '; another conversation was active more recently — send a message in its terminal or reopen with `codex resume <id>`'
             : '; reopen with `codex resume <id>` or wait for herdr to report its session id'
           : '';
-        return unbound(`${fits.length} conversations in ${where} could be its: can't tell them apart${settle}`);
+        return unbound(`${fits.length} conversations in ${where} could be its: can't tell them apart${settle}`, choices(fits));
       }
       c = sole;
     } else {
       c = fits[0]!;
     }
-    const same = (q: BindProc) => sameCwd(q, p);
     // Processes of that kind there that could have written it: started just before it was born, without a file of their own.
     const rivals = procs.filter(
       (q) =>
@@ -302,12 +332,13 @@ export class Binder {
     );
     if (rivals.length !== 1 || rivals[0] !== p) {
       if (rivals.length > 1) {
-        return unbound(`${rivals.length} agents in ${where} started within ${WINDOW_SEC} s: can't tell them apart${isCodex ? '; reopen one with `codex resume <id>`' : ''}`);
+        return unbound(`${rivals.length} agents in ${where} started within ${WINDOW_SEC} s: can't tell them apart${isCodex ? '; reopen one with `codex resume <id>`' : ''}`, choices(fits));
       }
       return unbound(
         isCodex
           ? `its conversation did not start within ${WINDOW_SEC} s of the process (paused at a startup prompt, or switched with /new or /resume): can't tell whose it is; reopen with \`codex resume <id>\``
           : `its conversation did not start with it: can't tell whose it is`,
+        choices(fits),
       );
     }
     this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path, explicit: false });
