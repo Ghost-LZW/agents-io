@@ -633,9 +633,15 @@ when a create names it.
 - Kept in the daemon's state beside the saved defaults (the `presets` flag), written as one value;
   what is kept and does not read is listed as none with `unreadable` (why, never a value), applied
   as none, and nothing is saved over it (`state_unreadable`).
-- The default of a scope is what a new session in New agent uses when the person picks nothing: the
-  machine's default, else the all-machines default (`defaultPresetFor`). A create that names no
-  preset is never filled from a default: the display names the default it shows.
+- The default of a scope is what a new session uses when nothing is picked (feature
+  `session.create.preset.default`; decided in one place, so `aio new`, a workflow tool, a chat's
+  `/new` and New agent start alike): an owner's `session.create` (no client key) that names no
+  `preset`, `harness`, `provider` or `model` is filled from the default preset of its machine (`machine`, else
+  where the agent runs), else the all-machines one (`defaultPresetFor`), as if it had named it; what
+  it gives itself (`effort`, `aliases`, `settings`, `env`) wins as with a named one. Anyone else's
+  create, a client key's, and one naming any of the four, is never filled from a default; presets
+  that do not read apply none (the create goes on). The answer says it (`preset { name, machine?,
+  default: true }`); a display shows which default will apply and why, and sends nothing for it.
 - `session.create` `preset` (the owner's alone, as a session's own settings: `forbidden` for anyone
   else and any client key): the preset of that name for the create's machine (that machine's first,
   else the all-machines one; a create that names no machine and finds neither takes the machine of

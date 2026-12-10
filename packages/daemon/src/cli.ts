@@ -232,6 +232,8 @@ local ends (as the local principal)
                                                                        (aio presets) fills what is not given (model, harness, provider, effort,
                                                                        aliases; its settings and env under --set/--env, key by key); without
                                                                        --on, the one preset of that name another machine has takes its machine;
+                                                                       with none of --preset, --harness, --provider, --model: the default
+                                                                       preset (the machine's, else all machines'), when one is saved;
                                                                        65 a refused value (its code first: machine_unknown, preset_unknown,
                                                                        preset_other_machine, cwd_refused, harness_unavailable, model_unknown, herdr_unavailable, …),
                                                                        70 the tab did not start, 75 machine away, 69 no daemon or an older one,
@@ -256,7 +258,7 @@ local ends (as the local principal)
                                                                        machines or one (--on); aio new --preset <name> fills everything from it,
                                                                        what aio new gives itself winning; save replaces the preset of that name
                                                                        there whole; --from renames or moves one (--from-on: where it was, all for
-                                                                       all machines); --default: its scope's default for a new session in New agent
+                                                                       all machines); --default: its scope's default for a new session that names none
                                                                        (one per scope; a machine's over all machines'); a credential only as
                                                                        NAME=@<secret> (that machine's secret store); a provider only with --on;
                                                                        --json: { presets, unreadable? }; 65 refused (its code first: not_found,
@@ -1718,6 +1720,8 @@ async function newSession(a: CliArgs): Promise<number> {
     // --json: one object at the end (the create's answer, and the first turn's outcome when it was followed).
     const asJson = a.values.json === true;
     if (!asJson) console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(where)}` : ''}${paneColumn(r, pane === undefined)}`);
+    // Feature `session.create.preset.default`: nothing named, so the default preset chose; said, so a different run is never a surprise.
+    if (!asJson && r.preset?.default) console.error(`from the default preset ${r.preset.name} (${r.preset.machine !== undefined ? `machine ${r.preset.machine}` : 'all machines'}): --preset, --harness, --provider or --model chooses otherwise`);
     if (!r.checked) console.error(`not checked: ${r.placement?.machine ?? 'that machine'}'s executor is older; a refused directory ends the first turn instead`);
     if (pane !== undefined && r.hosting === undefined) console.error('this daemon is older: it has no session.pane, so the session runs headless');
     if (r.paneStart?.state === 'failed') {
