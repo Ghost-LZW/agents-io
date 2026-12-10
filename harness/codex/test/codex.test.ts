@@ -144,7 +144,7 @@ describe('handshake and probe', () => {
       const { fake, harness } = setup({ strictVersion: true });
       fake.userAgent = `agents_io/${v} (x)`;
       await expect(harness.probe()).rejects.toBeInstanceOf(UnsupportedCodexVersionError);
-      await expect(harness.probe()).rejects.toThrow(new RegExp(`${v.replace(/\./g, '\\.')} is not supported by @agents-io/harness-codex \\(supported: 0\\.160\\.x, 0\\.171\\.x; types generated from 0\\.171\\.0\\)`));
+      await expect(harness.probe()).rejects.toThrow(new RegExp(`${v.replace(/\./g, '\\.')} is not supported by @agents-io/harness-codex \\(supported: 0\\.160\\.x, 0\\.171\\.x, 0\\.174\\.x, 0\\.175\\.x; types generated from 0\\.175\\.0\\)`));
       expect(fake.sent('initialized')).toHaveLength(0);
     }
     const missing = setup({ strictVersion: true });
