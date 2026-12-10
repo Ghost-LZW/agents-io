@@ -118,7 +118,8 @@ const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
 const sameCwd = (q: BindProc, p: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
 /** The pid of an owner (`pid:<pid>:<start>`). */
 const pidOf = (owner: string) => Number(owner.split(':')[1]);
-const WINDOW_SEC = 5;
+/** How close a process start and the birth of the conversation it began must be (seconds). */
+export const WINDOW_SEC = 5;
 
 export class Binder {
   /** realpath → owner, or `""`: retired (taken once, owned by nobody now). */

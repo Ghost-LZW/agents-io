@@ -289,8 +289,10 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
   and never stored or sent. Account lines in transcripts (Claude `session-owner`) are never sent.
 - **OV-2 No cross-session guessing.** An explicit id held by a live process is final (missing file:
   unbound, never a guess) and reserved by id (for a Codex TUI that is a client of a shared
-  `codex app-server --managed-daemon`, the one rollout that server holds in its cwd that no other
-  live process holds and no other TUI on a server could claim); without one, the unclaimed
+  `codex app-server --managed-daemon`, the one rollout that server holds in its cwd, born or
+  written since the TUI started (the server keeps exited TUIs' conversations loaded), that no other
+  live process holds and no other TUI on a server could claim; one born within 5 s after exactly
+  one live Codex there started is that one's); without one, the unclaimed
   candidate written last when no other live process of that kind there lacks an explicitly bound
   id (the rule sticky binding follows), else exactly one unclaimed candidate in its start window;
   claims are exclusive and a retired path is never claimed by a guess again. A refusal among
