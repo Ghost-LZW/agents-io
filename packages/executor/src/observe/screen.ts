@@ -16,9 +16,14 @@ import path from 'node:path';
 
 export type ScreenKind = 'claude-code' | 'agy' | 'codex';
 
+/**
+ * `dialog.nav`: the harness's own navigation, opened by the person (a picker, an overlay, a side pane
+ * holding the keys): nothing may be typed into it, yet it asks the person nothing, so it opens no
+ * "waiting for an answer" request. A dialog without it may be a question.
+ */
 export type PaneScreen =
   | { kind: 'idle'; box: string; suggestion?: string }
-  | { kind: 'dialog' }
+  | { kind: 'dialog'; nav?: true }
   | { kind: 'working' }
   | { kind: 'unknown' };
 
@@ -75,6 +80,8 @@ const CODEX_DIALOG_FOOTER =
   /(?:Press enter to (?:confirm|continue|select|submit)|\b(?:enter|return)\s+(?:to\s+)?(?:continue|select|confirm|submit(?:\s+answer)?)\b|\btab to add notes\b|\besc\s+(?:to\s+)?(?:cancel|skip|back|go back|close|exit|dismiss)\b|\bq\s+to\s+(?:quit|close)\b|↑\/↓\s*(?:to\s+)?(?:navigate|scroll|move|select)|\bspace\s+to\s+toggle\b)/i;
 const CODEX_PICKER_TITLE = /^\s*(?:Select Model(?:\s+and\s+Effort)?|Resume a previous session|Select a session|Select Approval(?:\s+Mode)?|Select Permissions?|Select Personality|Select Reasoning Effort|Switch Account)\s*$/i;
 const CODEX_OVERLAY = /(?:\bT\s+R\s+A\s+N\s+S\s+C\s+R\s+I\s+P\s+T\b|^\s*(?:Select Model(?:\s+and\s+Effort)?|Resume a previous session|Select a session|Select Approval(?:\s+Mode)?|Select Permissions?|Select Personality|Select Reasoning Effort|Switch Account)\s*$|⇧←)/i;
+/** Of the overlays, the one that points at a question waiting elsewhere (`⇧← pending question`): the rest are Codex's own navigation. */
+const CODEX_PENDING = /⇧←/;
 const CODEX_PROMPT_TITLE = /^(?:Would you like to\b|Do you trust\b|Trust this folder\?|Update available\b|Question\s+\d+\/\d+)/i;
 const CODEX_HISTORY_STOP = /^\s*(?:[•✗■›]|└)/;
 const CODEX_BG = /\x1b\[(?:[0-9;]*;)?48;(?:2;\d+;\d+;\d+|5;\d+)/;
@@ -253,9 +260,16 @@ export function readAgyScreen(text: string): PaneScreen {
 export function readCodexScreen(text: string): PaneScreen {
   const { raw, lines } = tailLines(text);
   if (!lines.length) return { kind: 'unknown' };
+  // A side pane (Codex's agents pane) beside the main column: the main column is read alone; an idle
+  // composer beside it is not typed into (the pane may hold the keys) and asks nothing.
+  const main = sideMain(raw, lines);
+  if (main !== undefined) {
+    const sc = readCodexScreen(main);
+    return sc.kind === 'idle' ? { kind: 'dialog', nav: true } : sc;
+  }
   if (readCodexMenu(text) !== undefined) return { kind: 'dialog' };
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
-  if (tail.some((l) => CODEX_OVERLAY.test(l))) return { kind: 'dialog' };
+  if (tail.some((l) => CODEX_OVERLAY.test(l))) return tail.some((l) => CODEX_PENDING.test(l)) ? { kind: 'dialog' } : { kind: 'dialog', nav: true };
   if (tail.some((l) => CODEX_WORKING.test(l))) return { kind: 'working' };
   const box = findCodexBox(raw, lines);
   const footer = box ? lines.slice(box.end) : tail;
@@ -266,6 +280,64 @@ export function readCodexScreen(text: string): PaneScreen {
     return { kind: 'unknown' };
   }
   return idleVerdict(raw.slice(box.start, box.end), box.text, CODEX_PROMPT, '›', CODEX_PLACEHOLDER, false, codexBoxText);
+}
+
+/** Terminal cells a character takes: two for East Asian wide and fullwidth characters and wide emoji, none for combining marks. */
+const WIDE =
+  /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
+const ZERO_WIDTH = /[\u0300-\u036f\u200b-\u200f\ufe00-\ufe0f]/u;
+const cells = (ch: string): number => (ZERO_WIDTH.test(ch) ? 0 : WIDE.test(ch) ? 2 : 1);
+
+/** The string index of the character at terminal column `col` of a plain line, or -1. */
+function atColumn(line: string, col: number): number {
+  let w = 0;
+  let i = 0;
+  for (const ch of line) {
+    if (w === col) return i;
+    if (w > col) return -1;
+    w += cells(ch);
+    i += ch.length;
+  }
+  return -1;
+}
+
+/** A raw (`--ansi`) line cut before terminal column `col`, its escapes kept. */
+function cutColumns(raw: string, col: number): string {
+  const esc = new RegExp(ESCAPES.source, 'y');
+  let w = 0;
+  let i = 0;
+  while (i < raw.length) {
+    esc.lastIndex = i;
+    const m = esc.exec(raw);
+    if (m) {
+      i += m[0].length;
+      continue;
+    }
+    const ch = String.fromCodePoint(raw.codePointAt(i)!);
+    if (w + cells(ch) > col) break;
+    w += cells(ch);
+    i += ch.length;
+  }
+  return raw.slice(0, i);
+}
+
+/** How many bottom lines must show a side pane's separator in the same column. */
+const SIDE_ROWS = 4;
+
+/**
+ * The main column's text when a side pane is drawn right of it (a `│` after a space, in one column on
+ * each of the bottom lines), else undefined. Only an idle main column is changed by it (to navigation):
+ * a box's right border taken for one reads as the dialog it is.
+ */
+function sideMain(raw: string[], lines: string[]): string | undefined {
+  if (lines.length < SIDE_ROWS) return undefined;
+  const foot = lines[lines.length - 1]!;
+  const at = foot.search(/\s│(?:\s|$)/);
+  if (at < 0 || foot.slice(0, at).trim() === '') return undefined;
+  let col = 0;
+  for (const ch of foot.slice(0, at + 1)) col += cells(ch);
+  if (!lines.slice(-SIDE_ROWS).every((l) => l[atColumn(l, col)] === '│')) return undefined;
+  return raw.map((r) => cutColumns(r, col)).join('\n');
 }
 
 /** Codex's bottom-most `› ` (or `> `) input box with its status/shortcut footer below (`end` is the closing boundary). */

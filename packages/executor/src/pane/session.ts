@@ -655,8 +655,9 @@ export class PaneSession implements HarnessSession {
   private readonly cards: PaneCards;
   /** Shared screen-card polling and choiceless blocked-request state. */
   private readonly watch: ScreenWatch;
-  /** herdr's last word on the agent: `blocked` (a menu may show). */
+  /** herdr's last word on the agent: `blocked` (a menu may show); and when it was asked. */
   private herdrBlocked = false;
+  private herdrAt: number | undefined;
   /** Step 1c: the native id a start again resumes (`--resume`), until its `startTurn` launches it. */
   private again: string | undefined;
   /** Step 1c: followed again (no launch), and how. */
@@ -767,6 +768,7 @@ export class PaneSession implements HarnessSession {
       },
       emit: (events) => this.signal(events),
       ...(o.deps.cardsPace?.readEveryMs !== undefined ? { idleWatchMs: Math.max(o.deps.cardsPace.readEveryMs * 2, 20) } : {}),
+      statusAt: () => this.herdrAt,
     });
   }
 
@@ -1590,6 +1592,7 @@ export class PaneSession implements HarnessSession {
         if (dueHerdr) {
           lastHerdr = Date.now();
           this.herdrBlocked = (await deps.herdr.agentStatus(this.server, this.paneId)) === 'blocked';
+          this.herdrAt = lastHerdr;
         }
         lastScreen = await deps.herdr.read(this.server, this.paneId, SCREEN_LINES);
         if (this.closing || this.done) break;
@@ -1711,6 +1714,7 @@ export class PaneSession implements HarnessSession {
         lastHerdr = Date.now();
         const st = await deps.herdr.agentStatus(this.server, this.paneId);
         this.herdrBlocked = st === 'blocked';
+        this.herdrAt = lastHerdr;
         if (st === 'idle' || st === 'done') this.lastStatus = 'idle';
         else if (st === 'working') this.lastStatus = 'busy';
       }

@@ -468,13 +468,13 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     ].join('\n');
     expect(readCodexScreen(codexWorking)).toEqual({ kind: 'working' });
 
-    // 3. Overlays refused as `dialog` (never empty idle box): Ctrl+T pager, `/model`, `/resume`, `⇧←` async pane.
+    // 3. Overlays refused as `dialog` (never empty idle box): Ctrl+T pager, `/model`, `/resume` (Codex's own navigation: `nav`), `⇧←` async pane (a question).
     const transcriptOverlay = ['  T R A N S C R I P T', '  Turn 1 output...', '', '  ↑/↓ to scroll · esc to close'].join('\n');
-    expect(readCodexScreen(transcriptOverlay)).toEqual({ kind: 'dialog' });
+    expect(readCodexScreen(transcriptOverlay)).toEqual({ kind: 'dialog', nav: true });
     const modelPicker = ['  Select Model and Effort', '› 1. model-alpha (current)', '  2. model-beta', '  enter select · esc back'].join('\n');
-    expect(readCodexScreen(modelPicker)).toEqual({ kind: 'dialog' });
+    expect(readCodexScreen(modelPicker)).toEqual({ kind: 'dialog', nav: true });
     const resumeOverlay = ['  Resume a previous session', '  Search sessions...', '  enter select · esc back'].join('\n');
-    expect(readCodexScreen(resumeOverlay)).toEqual({ kind: 'dialog' });
+    expect(readCodexScreen(resumeOverlay)).toEqual({ kind: 'dialog', nav: true });
     const asyncPane = ['› Ask Codex to do anything', '  sample-model medium · ~/work/sample-app · ⇧← pending question'].join('\n');
     expect(readCodexScreen(asyncPane)).toEqual({ kind: 'dialog' });
 

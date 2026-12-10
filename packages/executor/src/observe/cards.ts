@@ -460,7 +460,9 @@ export class PaneCards {
           this.unrecognized = undefined;
           this.dialogUnrecognized = false;
         } else {
-          const isDialog = readScreen(this.kind, raw).kind === 'dialog';
+          // The harness's own navigation (a picker, a side pane) is no question: it opens no request.
+          const sc = readScreen(this.kind, raw);
+          const isDialog = sc.kind === 'dialog' && !sc.nav;
           this.dialogUnrecognized = isDialog;
           this.unrecognized = isDialog || watch ? extractUnrecognizedPrompt(this.kind, raw) : undefined;
         }

@@ -38,6 +38,7 @@ export class Observer {
   private scanned = false;
   /** When the last good scan ended (epoch ms; 0: none yet). */
   private at = 0;
+  private from = 0;
   /** When the last scan ended, good or failed (epoch ms; 0: none yet). */
   private attemptAt = 0;
   private wire = '';
@@ -118,6 +119,11 @@ export class Observer {
     return this.scanned;
   }
 
+  /** When the last good scan began (epoch ms): what its list says (herdr's status too) was read after this. */
+  get listedFrom(): number | undefined {
+    return this.scanned ? this.from : undefined;
+  }
+
   /** When the last good scan ended (epoch ms), if any. */
   get scannedAt(): number | undefined {
     return this.scanned ? this.at : undefined;
@@ -165,6 +171,7 @@ export class Observer {
 
   private async scanOnce(): Promise<ObservedLocal[]> {
     let list: ObservedLocal[];
+    const began = Date.now();
     try {
       list = await this.discovery.scan();
     } catch (e) {
@@ -186,6 +193,7 @@ export class Observer {
     }
     const now = Date.now();
     this.attemptAt = now;
+    this.from = began;
     const recovered = this.failed;
     const since = this.staleState?.since;
     this.failed = false;
