@@ -1002,7 +1002,7 @@ function fakeWorkspaceExecutor(opts: {
 }
 
 describe('remote placement and regression cwd resolution (#SI-10)', () => {
-  it('resolves the placement cwd (not the host lane default) for all workspace, git, files, and diff.file queries on a remote executor, for both scoped client keys and owners', async () => {
+  it('resolves the placement cwd (not the host lane default) for all workspace, git, files, and diff.file queries on a remote executor, for both scoped client keys and owners #SI-10 #PL-1 #CK-3', async () => {
     const dir = tmp('aio-remote-cwd-');
     const hostDir = join(dir, 'host-install');
     const agentHostDir = join(dir, 'agent-host-dir');
@@ -1184,7 +1184,7 @@ describe('remote placement and regression cwd resolution (#SI-10)', () => {
     }
   });
 
-  it('preserves cwd resolution for local hosted sessions, sessions without explicit cwd (local and remote), and observed terminal sessions', async () => {
+  it('preserves cwd resolution for local hosted sessions, sessions without explicit cwd (local and remote), and observed terminal sessions #SI-10 #PL-1', async () => {
     const dir = tmp('aio-cwd-regress-');
     const hostDefault = join(dir, 'host-default');
     const explicitLocal = join(dir, 'explicit-local');
