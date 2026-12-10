@@ -1,12 +1,24 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { Value } from '@sinclair/typebox/value';
 import {
+  badModelSource,
   collectSkillInputsFromModules,
+  CommandModelSource,
   defaultSkillStatePaths,
   EXEC_AGENT_TOOLS_LIMITS,
+  harnessMatchesInstance,
   installSkill,
+  ModelSourceSection,
+  planSkillProfiles,
+  recheckSkillProfiles,
+  skillProfileLabel,
+  skillProfilesReport,
+  tildePath,
   type ExecAgentTools,
   type SkillOpOptions,
+  type SkillProfilePlan,
   type SkillRecordInfo,
 } from '@agents-io/protocol';
 import { ensureKeeperAioLink } from './aio-link.js';
@@ -30,17 +42,51 @@ import { readLoginShellPath } from './shell-path.js';
 /** Where an executor with state directory `stateDir` keeps the install record of the aio skill. */
 export const skillRecordPath = (stateDir: string): string => join(stateDir, 'agent-tools', 'skills.json');
 
-function readOptionalExecutorHarnesses(configPath: string): unknown {
+/** The parts of the config the skill needs, read as they are (a missing or unreadable config never blocks `aio skill`). */
+function readOptionalExecutorConfig(configPath: string): { harnesses?: unknown; env?: Record<string, unknown>; models?: unknown } {
   try {
-    if (!existsSync(configPath)) return undefined;
+    if (!existsSync(configPath)) return {};
     const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return (parsed as { harnesses?: unknown }).harnesses;
+      const c = parsed as { harnesses?: unknown; env?: unknown; models?: unknown };
+      return { harnesses: c.harnesses, ...(c.env && typeof c.env === 'object' && !Array.isArray(c.env) ? { env: c.env as Record<string, unknown> } : {}), models: c.models };
     }
   } catch {
     // Missing or unreadable config never blocks `aio skill`.
   }
-  return undefined;
+  return {};
+}
+
+const readOptionalExecutorHarnesses = (configPath: string): unknown => readOptionalExecutorConfig(configPath).harnesses;
+
+/**
+ * Every harness + profile of this machine and its config dir (`planSkillProfiles`): the harness
+ * modules' own dirs, the config's instances (their key or `env`) and variables. `paths`: where to look
+ * for the harnesses' programs (the service's `PATH` and the login shell's).
+ */
+export async function planExecutorSkillProfiles(o: { configPath: string; env?: NodeJS.ProcessEnv; paths?: (string | undefined)[] }): Promise<SkillProfilePlan[]> {
+  const env = o.env ?? process.env;
+  const cfg = readOptionalExecutorConfig(o.configPath);
+  return planSkillProfiles({
+    modules: await loadExecutorHarnessModules(),
+    harnesses: cfg.harnesses,
+    ...(cfg.env ? { sharedEnv: cfg.env } : {}),
+    configBaseDir: dirname(o.configPath),
+    env,
+    paths: o.paths ?? [env.PATH],
+  });
+}
+
+/** How long the catalog's names (`models.list`) are waited for when the report is made. */
+const CATALOG_WAIT_MS = 3000;
+
+/** The catalog's names and harnesses, when the config has a model resolver and it answers in time; else none. */
+async function catalogNames(configPath: string, env: NodeJS.ProcessEnv): Promise<{ name: string; harness: string }[]> {
+  const raw = readOptionalExecutorConfig(configPath).models;
+  if (raw === undefined || !Value.Check(ModelSourceSection, raw) || badModelSource(raw)) return [];
+  const source = new CommandModelSource(() => raw, () => {}, env);
+  const l = await source.list(undefined, 0, CATALOG_WAIT_MS).catch(() => undefined);
+  return l?.ok ? l.value.map((e) => ({ name: e.name, harness: e.harness })) : [];
 }
 
 /**
@@ -97,8 +143,17 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
   const L = EXEC_AGENT_TOOLS_LIMITS;
   const report: ExecAgentTools = { at: Date.now(), skill: { targets: [] } };
 
+  // The agents run with the service's PATH (driven) and the login shell's (opened by hand).
+  const loginPath = await readLoginShellPath({ env, ...(o.readLoginPath ? { readLoginPath: o.readLoginPath } : {}) }).catch(() => undefined);
+  const catalog = catalogNames(o.configPath, env);
+  let plans: SkillProfilePlan[] = [];
+  let installed: ReturnType<typeof installSkill> | undefined;
   try {
-    const { targets, record } = installSkill(await collectExecutorSkillOptions({ configPath: o.configPath, env, stateDir: o.stateDir }));
+    plans = await planExecutorSkillProfiles({ configPath: o.configPath, env, paths: [env.PATH, loginPath] });
+    // Every harness + profile's dir that takes it (the shared one among them), and the ones `aio skill` by hand finds.
+    const byHand = await collectExecutorSkillOptions({ configPath: o.configPath, env, stateDir: o.stateDir });
+    installed = installSkill({ ...byHand, extraDirs: [...(byHand.extraDirs ?? []), ...plans.filter((p) => p.install).map((p) => p.skillDir)] });
+    const { targets, record } = installed;
     report.skill.targets = targets.slice(0, L.maxTargets).map((t) => ({
       path: cut(t.path, L.pathChars),
       state: t.state,
@@ -108,11 +163,18 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
   } catch (e) {
     report.skill.error = cut(messageOf(e), L.textChars);
   }
+  if (plans.length) {
+    report.skill.profiles = skillProfilesReport(plans, {
+      ...(installed ? { targets: installed.targets } : {}),
+      ...(report.skill.error !== undefined ? { error: report.skill.error } : {}),
+      catalog: await catalog,
+      matches: (harness, inst) => harnessMatchesInstance(harness, inst),
+    });
+    report.skill.home = cut(resolve(env.HOME?.trim() || homedir()), L.pathChars);
+  }
 
   if (o.slotsDir !== undefined) {
     try {
-      // The agents run with the service's PATH (driven) and the login shell's (opened by hand).
-      const loginPath = await readLoginShellPath({ env, ...(o.readLoginPath ? { readLoginPath: o.readLoginPath } : {}) }).catch(() => undefined);
       const r = ensureKeeperAioLink({
         slotsDir: o.slotsDir,
         stateDir: o.stateDir,
@@ -133,9 +195,16 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     if (report.skill.error) o.log('warn', `aio skill: could not install: ${report.skill.error}`);
     else o.log('info', `aio skill: ${done.join('; ') || 'no target'}`);
     for (const x of refused) o.log('warn', `aio skill: left ${x.path} (${x.state}${x.note ? `: ${x.note}` : ''})`);
+    for (const p of report.skill.profiles ?? [])
+      if (p.state === 'missing') o.log('info', `aio skill: ${skillProfileLabel(p)} (${tildePath(p.configDir, report.skill.home)}): ${p.state.replace('_', ' ')}${p.reason ? `, ${p.reason}` : ''}`);
     const rec = report.skill.record;
     if (rec) o.log(rec.path ? 'info' : 'warn', rec.path ? `aio skill: install record kept in ${rec.path}${rec.note ? ` (${rec.note})` : ''}` : `aio skill: install record not kept${rec.note ? ` (${rec.note})` : ''}`);
     if (report.aio) o.log(report.aio.action === 'failed' || report.aio.action === 'kept_existing' ? 'warn' : 'info', `aio: ${report.aio.message}`);
   }
   return report;
+}
+
+/** The report as a hello carries it: the profiles looked at again (`recheckSkillProfiles`), so one removed or edited since the start says so. */
+export function agentToolsNow(r: ExecAgentTools): ExecAgentTools {
+  return r.skill.profiles ? { ...r, skill: { ...r.skill, profiles: recheckSkillProfiles(r.skill.profiles) } } : r;
 }

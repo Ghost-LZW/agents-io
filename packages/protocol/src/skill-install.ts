@@ -1013,6 +1013,25 @@ export interface CollectSkillInputsOptions {
 }
 
 /**
+ * The config dir an instance's own `env` names through one of `spec.env` (`"env:NAME"` read from
+ * `env`); `null` (the variable removed) or none: undefined.
+ */
+export function instanceEnvDir(
+  rec: Readonly<Record<string, unknown>>,
+  spec: Pick<SkillDirSpec, 'env'>,
+  env?: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const own = rec.env && typeof rec.env === 'object' && !Array.isArray(rec.env) ? (rec.env as Record<string, unknown>) : {};
+  for (const name of spec.env ?? []) {
+    const v = own[name];
+    if (typeof v !== 'string' || !v.trim()) continue;
+    const value = v.startsWith('env:') ? (env ?? process.env)[v.slice(4)] : v;
+    if (value?.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+/**
  * Collect `defaults.skillDirs` specs from harness modules and resolve any matching instance
  * config directories from a raw `harnesses` config section without failing on unrelated keys.
  */
@@ -1043,7 +1062,9 @@ export function collectSkillInputsFromModules(opts: CollectSkillInputsOptions): 
         const rec = entry as Record<string, unknown>;
         const use = typeof rec.use === 'string' ? rec.use : defaultKind;
         if (use !== mod.kind) continue;
-        const rawDir = rec[spec.instanceDirKey];
+        if (spec.flavor !== undefined && rec.flavor !== spec.flavor) continue;
+        // The instance's key, else a variable of its own `env` naming the dir (`env.CLAUDE_CONFIG_DIR`).
+        const rawDir = typeof rec[spec.instanceDirKey] === 'string' ? (rec[spec.instanceDirKey] as string) : instanceEnvDir(rec, spec, opts.env);
         if (typeof rawDir !== 'string' || !rawDir.trim()) continue;
         const expanded = expandHome(rawDir.trim(), home);
         const resolved = isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);

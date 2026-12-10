@@ -52,6 +52,8 @@ export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
   kind: 'acp',
   schema: Instance,
   declares: ACP_DECLARATIONS,
+  // Antigravity reads user skills in `~/.gemini/config/skills` (and the shared `~/.agents/skills`).
+  defaults: { skillDirs: [{ flavor: 'agy', homeDir: '~/.gemini/config', defaultDirs: ['~/.gemini/config'], subdir: 'skills', program: 'agy', programKey: 'command' }] },
 
   resolve(entry, ctx) {
     const x = entry as Static<typeof Instance> & { cwd?: string; profiles?: Record<string, Record<string, unknown>> };

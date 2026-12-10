@@ -84,7 +84,23 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   kind: 'codex',
   schema: Instance,
   resumeCommand: (nativeId) => `codex resume ${nativeId}`,
-  defaults: { model: '', modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL', configDirEnv: ['CODEX_HOME'] },
+  defaults: {
+    model: '',
+    modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL',
+    configDirEnv: ['CODEX_HOME'],
+    // Codex reads user skills in `$CODEX_HOME/skills`; `~/.config/codex` is where a person keeps a second home, used when it exists.
+    skillDirs: [
+      {
+        env: ['CODEX_HOME'],
+        homeDir: '~/.codex',
+        defaultDirs: ['~/.codex', '~/.config/codex'],
+        instanceDirKey: 'home',
+        subdir: 'skills',
+        program: 'codex',
+        programKey: 'executable',
+      },
+    ],
+  },
   declares: CODEX_DECLARATIONS,
   launchMaterial: CODEX_LAUNCH_MATERIAL,
   listenExit: false,

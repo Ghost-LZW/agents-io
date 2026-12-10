@@ -645,7 +645,7 @@ export const ExecPaneInfo = Type.Object(
 export type ExecPaneInfo = Static<typeof ExecPaneInfo>;
 
 export { EXEC_AGENT_TOOLS_LIMITS, ExecAgentTools } from './agent-tools.js';
-export { formatAgentTools } from './agent-tools-format.js';
+export { formatAgentTools, skillProfileLabel, tildePath } from './agent-tools-format.js';
 
 /**
  * Configured concurrency limits reported by an executor (`hello.limits`; absent from older

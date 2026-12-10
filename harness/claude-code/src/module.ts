@@ -99,7 +99,18 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
     model: 'haiku',
     modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL',
     configDirEnv: ['CLAUDE_CONFIG_DIR'],
-    skillDirs: [{ env: ['CLAUDE_CONFIG_DIR'], defaultDirs: ['~/.claude'], instanceDirKey: 'configDir', subdir: 'skills' }],
+    // `~/.config/claude`: where a person keeps a second profile (`CLAUDE_CONFIG_DIR=~/.config/claude`), used when it exists.
+    skillDirs: [
+      {
+        env: ['CLAUDE_CONFIG_DIR'],
+        homeDir: '~/.claude',
+        defaultDirs: ['~/.claude', '~/.config/claude'],
+        instanceDirKey: 'configDir',
+        subdir: 'skills',
+        program: 'claude',
+        programKey: 'executable',
+      },
+    ],
   },
   declares: CLAUDE_CODE_DECLARATIONS,
   launchMaterial: CLAUDE_CODE_LAUNCH_MATERIAL,
