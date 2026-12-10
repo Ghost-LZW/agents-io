@@ -390,7 +390,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       return;
     }
     this.dedup.add(key);
-    this.learnIds(ev);
+    this.learnIds([ev.sender?.sender_id, ...(ev.message?.mentions ?? []).map((m) => m.id)]);
     const fromBot = ev.sender?.sender_type === 'app' || (!!this.botOpenId && ev.sender?.sender_id?.open_id === this.botOpenId);
     let declared: string | undefined;
     try {
@@ -485,9 +485,11 @@ export class LarkBotAdapter implements ChannelAdapter {
     }
   }
 
-  /** Remember open_ids behind the union/user ids we hand out, for outbound at tags (and the reverse, for history). */
-  private learnIds(ev: RawMessageEvent): void {
-    const ids = [ev.sender?.sender_id, ...(ev.message?.mentions ?? []).map((m) => m.id)];
+  /**
+   * Remember open_ids behind the union/user ids we hand out, for outbound at tags (and the reverse, for history and
+   * the person of a DM opened by an open_id): from a message's sender and mentions, or a card click's operator.
+   */
+  private learnIds(ids: ReadonlyArray<{ open_id?: string; union_id?: string; user_id?: string } | undefined>): void {
     for (const id of ids) {
       if (!id?.open_id) continue;
       if (id.union_id) {
@@ -567,6 +569,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       if (this.dedup.has(key)) return {};
       this.dedup.add(key);
     }
+    this.learnIds([ev?.operator]);
     const env = mapCardAction(ev, { account: ctx.account });
     if (env) {
       const result = await this.deliver(ctx, key, () => ctx.emit(env)) as EmitResult | undefined;

@@ -193,6 +193,17 @@ describe('providerConversationId and req: card toast', () => {
     expect(lark.lookups.filter((l) => l.startsWith('user:'))).toEqual(['user:ou_owner:open_id', 'user:on_sam:union_id', 'user:ou_stranger:open_id']);
   });
 
+  it('knows the union_id behind an open_id from a card click, without contact #FD-1', async () => {
+    const { lark, adapter } = make({ resolveSenderNames: false });
+    const run = startAdapter(adapter, { emit: async () => ({ accepted: true }) });
+    await tick();
+    await lark.fire('card.action.trigger', { event_id: 'ev_learn', operator: { open_id: 'ou_owner', union_id: 'on_owner' }, action: { value: { actionId: 'x' } }, context: { open_message_id: 'om_card', open_chat_id: 'oc_dm' } });
+    const dm = { channel: 'lark-bot', account: 'acct', conversationId: 'ou_owner' };
+    expect((await adapter.send(dm, { text: 'hi' }, { operationId: 'p-learn' })).providerPerson).toEqual({ channelUserId: 'on_owner' });
+    run.ctl.abort();
+    await run.done;
+  });
+
   it('returns toast feedback for req: approval card clicks #FD-4', async () => {
     const { lark, adapter } = make();
     const run = startAdapter(adapter, {
