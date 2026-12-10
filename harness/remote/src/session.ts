@@ -244,7 +244,7 @@ export class RemoteHarness implements HarnessAdapter {
     const m = host?.machine(launch.machine);
     const inv = m && host ? host.inventory(m.machine_id, launch.target) : undefined;
     let cwd: string | undefined;
-    if (this.o.observe) cwd = host?.observedLists(launch.machine).find((e) => e.session === sessionKey)?.cwd;
+    if (this.o.observe) cwd = host?.observedCwd(sessionKey, launch.machine);
     else cwd = this.cwdOf(sessionKey) ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined);
     return {
       machine: launch.machine,

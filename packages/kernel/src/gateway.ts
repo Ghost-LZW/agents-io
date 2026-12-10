@@ -13865,6 +13865,22 @@ ${a.summary}` }],
    * EX-9): default `false` omits harness-spawned subagents; parents carry `runningChildren` when > 0.
    */
   sessions(archived: ArchivedFilter = 'include', includeChildren = false): SessionInfo[] {
+    // One listing reads what every session asks of it once: the machines (each session's placement and running state
+    // asks them), each session's index row and where its adapter places it (several of its fields ask again). It
+    // writes nothing, so what it read at its start is what it answers.
+    if (this.listing) return this.listSessions(archived, includeChildren);
+    this.listing = { machines: this.machines(), places: new Map() };
+    try {
+      return this.index.within(() => this.listSessions(archived, includeChildren));
+    } finally {
+      this.listing = undefined;
+    }
+  }
+
+  /** What one listing (`sessions`) has read already; undefined outside one. */
+  private listing: { machines: PlacementMachine[]; places: Map<string, HarnessPlace | undefined> } | undefined;
+
+  private listSessions(archived: ArchivedFilter, includeChildren: boolean): SessionInfo[] {
     const ctx = this.childrenContext();
     // Prepared sessions (session.prepare) are listed before their first input; internal executor audit logs (`executors:*`) stay out of user listings.
     const keys = new Set(
@@ -14343,6 +14359,16 @@ ${a.summary}` }],
 
   /** Where the session's adapter on `instance` says it runs (`HarnessAdapter.placeOf`); undefined: on this machine. */
   private placeFor(sessionKey: string, instance: string, provided = this.providedOf(sessionKey)): HarnessPlace | undefined {
+    const places = this.listing?.places;
+    if (!places) return this.adapterPlace(sessionKey, instance, provided);
+    const k = `${provided ? 'provided' : 'instance'}\n${instance}\n${sessionKey}`;
+    if (places.has(k)) return places.get(k);
+    const place = this.adapterPlace(sessionKey, instance, provided);
+    places.set(k, place);
+    return place;
+  }
+
+  private adapterPlace(sessionKey: string, instance: string, provided: { agent: AgentConfig; adapter: HarnessAdapter } | undefined): HarnessPlace | undefined {
     const adapter = provided ? provided.adapter : this.adapterOf(sessionKey, instance);
     try {
       return adapter ? innerAdapter(adapter).placeOf?.(sessionKey) : undefined;
@@ -14411,6 +14437,7 @@ ${a.summary}` }],
    * (the local observe child) is merged into this one instead of listed twice.
    */
   machines(): PlacementMachine[] {
+    if (this.listing) return this.listing.machines;
     const c = this.o.config;
     const instances: { target: string; kind: string }[] = [];
     for (const inst of Object.values(c.harnesses)) {
