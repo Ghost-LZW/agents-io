@@ -695,6 +695,7 @@ export class SessionIndex {
     | 'firstLineSeq'
     | 'observedKeys'
     | 'paneKeys'
+    | 'unarchivedKeys'
     | 'drivenCandidateKeys'
     | 'upsertFileChange'
     | 'upsertFileRead'
@@ -814,6 +815,7 @@ export class SessionIndex {
       paneKeys: this.db.prepare(
         "SELECT session_key FROM session_index WHERE (pane_json IS NOT NULL OR json_extract(observe_json, '$.origin') = 'pane') AND archived_at IS NULL",
       ),
+      unarchivedKeys: this.db.prepare('SELECT session_key FROM session_index WHERE archived_at IS NULL'),
       drivenCandidateKeys: this.db.prepare(
         "SELECT session_key FROM session_index WHERE session_key NOT LIKE 'observe:%' AND (agent IS NOT NULL OR pane_json IS NOT NULL OR observe_json IS NOT NULL)",
       ),
@@ -1953,6 +1955,11 @@ export class SessionIndex {
   /** Non-archived session keys that ran in a pane (`pane_json` or `observe.origin === 'pane'`). */
   paneKeys(): string[] {
     return (this.q.paneKeys.all() as { session_key: string }[]).map((r) => r.session_key);
+  }
+
+  /** Keys of every session that is not archived (what a live session is to the blob store's retention). */
+  unarchivedKeys(): string[] {
+    return (this.q.unarchivedKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
   /** Non-`observe:` session keys that have a recorded agent, pane, or observe row (candidates for startup pin repair). */

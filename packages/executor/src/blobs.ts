@@ -31,6 +31,7 @@ import {
 
 const SHA256_REF_RE = /^sha256:([0-9a-f]{64})$/;
 const DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024;
+const DEFAULT_MAX_CACHE_AGE_MS = 14 * 86_400_000;
 const MAX_STAGE_SEQ_ATTEMPTS = 1024;
 
 export interface ExecutorBlobClientOptions {
@@ -42,6 +43,8 @@ export interface ExecutorBlobClientOptions {
   requestChunk: (req: ExecBlobChunkGet) => Promise<ExecBlobChunk>;
   /** LRU cache cap in bytes (default 128 MiB). */
   maxCacheBytes?: number;
+  /** A cached blob unused this long goes at the next eviction, and at start (default 14 days, as the host's store). */
+  maxCacheAgeMs?: number;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
 }
 
@@ -231,12 +234,15 @@ export function ensurePrivateDirectory(dir: string): void {
 export class ExecutorBlobClient implements BlobAccess {
   readonly blobsDir: string;
   private readonly maxCacheBytes: number;
+  private readonly maxCacheAgeMs: number;
   private readonly inflight = new Map<string, Promise<FetchResult>>();
   private readonly seqByDir = new Map<string, number>();
 
   constructor(private readonly o: ExecutorBlobClientOptions) {
     this.blobsDir = resolve(o.blobsDir);
     this.maxCacheBytes = o.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES;
+    this.maxCacheAgeMs = o.maxCacheAgeMs ?? DEFAULT_MAX_CACHE_AGE_MS;
+    this.evictLru('');
   }
 
   /** Whether the connected host supports blob chunk pulls. */
@@ -628,6 +634,7 @@ export class ExecutorBlobClient implements BlobAccess {
     }
     const items: Array<{ key: string; meta: CachedBlobMeta; dataPath: string }> = [];
     let total = 0;
+    const agedBefore = Date.now() - this.maxCacheAgeMs;
     for (const entry of entries) {
       if (!entry.endsWith('.json')) continue;
       const key = entry.slice(0, -'.json'.length);
@@ -639,6 +646,10 @@ export class ExecutorBlobClient implements BlobAccess {
         size = statSync(dataPath).size;
       } catch {
         this.deleteCacheEntry(key);
+        continue;
+      }
+      if (key !== keepKey && meta.lastUsedAt < agedBefore) {
+        this.deleteCacheEntry(key, dataPath);
         continue;
       }
       total += size;

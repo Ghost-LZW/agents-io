@@ -481,9 +481,22 @@ const KernelFile = Type.Object(
     /**
      * Content-addressed store for inbound media (`sha256:<hex>` refs): Lark images/files and
      * mail attachments are kept here and handed to the harnesses. Default dir <dataDir>/blobs,
-     * maxBytes 20 MiB per blob.
+     * maxBytes 20 MiB per blob. What stays (`blob-retention.ts`): a blob no session that is not
+     * archived references goes after `keepDays` unused (default 14), and the least recently used
+     * of those go while the store holds more than `keepBytes` (default 2 GiB); a session put away
+     * (archived, or its tab closed) takes its inputs' media with it.
      */
-    blobs: Type.Optional(Type.Object({ dir: Type.Optional(Type.String()), maxBytes: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
+    blobs: Type.Optional(
+      Type.Object(
+        {
+          dir: Type.Optional(Type.String()),
+          maxBytes: Type.Optional(Type.Number({ minimum: 1 })),
+          keepDays: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+          keepBytes: Type.Optional(Type.Number({ minimum: 0 })),
+        },
+        Closed,
+      ),
+    ),
     /** Working directory for harness sessions (default: the current directory). */
     cwd: Type.Optional(Type.String()),
     /** Named harness instances; `RunSpec.harness` is the name. Each entry is checked against its `use` (a registered kind, or `module`). */
@@ -1031,8 +1044,8 @@ export interface Config {
   dataDir: string;
   logPath: string;
   socketPath: string;
-  /** Blob store directory (0700) and per-blob limit. */
-  blobs: { dir: string; maxBytes: number };
+  /** Blob store directory (0700), per-blob limit, and what of it stays (`keepDays`, `keepBytes`; defaults in blob-retention.ts). */
+  blobs: { dir: string; maxBytes: number; keepDays?: number; keepBytes?: number };
   cwd: string;
   /** Named harness instances. */
   harnesses: Record<string, HarnessInstance>;
@@ -1772,7 +1785,12 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     dataDir,
     logPath: path(c.logPath ?? join(dataDir, 'log.sqlite')),
     socketPath: path(c.socketPath ?? join(dataDir, 'run', 'aio.sock')),
-    blobs: { dir: path(c.blobs?.dir ?? join(dataDir, 'blobs')), maxBytes: c.blobs?.maxBytes ?? DEFAULT_BLOB_MAX_BYTES },
+    blobs: {
+      dir: path(c.blobs?.dir ?? join(dataDir, 'blobs')),
+      maxBytes: c.blobs?.maxBytes ?? DEFAULT_BLOB_MAX_BYTES,
+      ...(c.blobs?.keepDays !== undefined ? { keepDays: c.blobs.keepDays } : {}),
+      ...(c.blobs?.keepBytes !== undefined ? { keepBytes: c.blobs.keepBytes } : {}),
+    },
     cwd: path(c.cwd ?? ctx.cwd ?? process.cwd()),
     harnesses,
     defaultHarness,

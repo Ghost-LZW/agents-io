@@ -1873,6 +1873,13 @@
 - **测试**：标签 `#MD-1`；例：`packages/daemon/test/media.test.ts` "Claude receives a real image block and a file path; Codex a localImage with the stored bytes #MD-1"、"refuses images over the inline limit with a reason instead of failing the turn #MD-1"；`harness/claude-code/test/claude-code.test.ts` "converts every content block kind #MD-1"、"skipped images surface as a notice event #MD-1"；`packages/daemon/test/harness-bridge.test.ts` "its program reads an inbound image from the daemon's blob store (blob.stat: the stored file; blob.get: the bytes); a platform ref the store lacks is not there #MD-1"；`harness/jsonl-bridge/test/bridge.test.ts` "the program reads the host's blob store, read-only, as an in-process harness does (blob.stat, blob.get): a stored image's path and bytes; nothing for a ref the store lacks; get refuses one over its limit #MD-1"。
 - **状态**：有测试（Codex 没有大小上限，交给 Codex 自己处理）。
 
+### MD-2 共用 blob 库不无限增长；活会话引用的媒体从不删除
+
+- **承诺**：没归档的会话日志里任何地方引用到的 blob（`sha256:<hex>`）永远不删。一个会话被归档或关掉标签页（`session.close`），延迟两分钟后它自己输入（`input.admitted`）里的媒体被删掉，别的没归档会话也引用的、在它被收起之后又被存取过的除外。每小时清一次：没有活会话引用、超过 `blobs.keepDays`（缺省 14）天没被存取的删掉；库里超过 `blobs.keepBytes`（缺省 2 GiB）时，再按最久没用先删这类没人引用的，一小时内用过的不删。“用过”是存（`put`，包括同样字节再存一次）或读（`get`、`stat`、`readChunk`，至多每分钟记一次）。执行器的本地缓存另有大小上限（128 MiB，最久没用先删）和同样的 14 天未用即删；面板会话的暂存目录随会话结束删掉（已有）。
+- **实现**：`packages/session/src/blobs.ts` `FsBlobStore`（`touch`、`list`、`remove(ref, { unusedSince })`、`sweep`）；`packages/kernel/src/blob-retention.ts` `BlobRetention`（`putAway`、`removeInputsOf`、`sweep`，同一时刻只跑一件）、`blobRefsOfInputs`；`packages/kernel/src/gateway.ts` `archiveSession`（归档时 `putAway`）、`closeSession`（关掉时 `putAway`）、`blobRefsOfLiveSessions`（`SessionIndex.unarchivedKeys` 的日志）；`packages/kernel/src/config.ts` `blobs.keepDays` / `blobs.keepBytes`；`packages/executor/src/blobs.ts` `ExecutorBlobClient.evictLru`（`maxCacheAgeMs`，启动时也清一次）。
+- **测试**：标签 `#MD-2`；`packages/session/test/blobs.test.ts` "lists what it holds with when each was last used, removes a blob whole, and sweeps what nothing keeps by age and by size, the least recently used first #MD-2"；`packages/daemon/test/blob-retention.test.ts` "a session put away takes the media of its inputs with it, but not bytes a live session also has; the rest stays #MD-2"、"the sweep ages out what no live session references, and trims by size the least recently used, never what a live session references #MD-2"；`packages/executor/test/blobs.local.test.ts` "drops cache entries unused for longer than maxCacheAgeMs, at the next eviction and when it starts #MD-2"。
+- **状态**：有测试。
+
 ---
 
 ## 14a. 定时任务（SC）

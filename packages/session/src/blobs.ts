@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, link, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readdir, readFile, rename, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BlobStore } from '@agents-io/protocol';
 
@@ -58,6 +58,33 @@ function extOf(mime: string): string {
   return known[m] ?? 'bin';
 }
 
+/** A read marks a blob used at most this often (a put always does). */
+const TOUCH_EVERY_MS = 60_000;
+const HEX_RE = /^[0-9a-f]{64}$/;
+const SHARD_RE = /^[0-9a-f]{2}$/;
+
+/** One stored blob as `FsBlobStore.list` sees it. */
+export interface StoredBlob {
+  ref: string;
+  /** Bytes on disk (its data file). */
+  size: number;
+  /** When it was last put or read (epoch ms; the mtime of its metadata file). */
+  usedAt: number;
+}
+
+/** What `FsBlobStore.sweep` keeps and removes. */
+export interface BlobSweepOptions {
+  /** Refs that are never removed (what live sessions reference). */
+  keep: ReadonlySet<string>;
+  /** A blob neither kept nor used for this long is removed. */
+  maxAgeMs: number;
+  /** While the store holds more than this, the least recently used blobs that are not kept go first. */
+  maxTotalBytes: number;
+  /** A blob used this recently is never removed for size (one being handed on right now). */
+  minAgeMs: number;
+  now?: number;
+}
+
 /** Parses `sha256:<hex>`; undefined for any other ref (e.g. a platform ref). */
 export function parseBlobRef(ref: string): string | undefined {
   return REF_RE.exec(ref)?.[1];
@@ -90,6 +117,18 @@ export class FsBlobStore implements BlobStore {
     return join(this.dir, hex.slice(0, 2));
   }
 
+  private readonly touched = new Map<string, number>();
+
+  /** Marks a blob used now (its metadata file's mtime): a put always, a read at most every TOUCH_EVERY_MS. */
+  private async touch(hex: string, always = false): Promise<void> {
+    const now = Date.now();
+    const last = this.touched.get(hex);
+    if (!always && last !== undefined && now - last < TOUCH_EVERY_MS) return;
+    this.touched.set(hex, now);
+    const at = new Date(now);
+    await utimes(join(this.shard(hex), `${hex}.json`), at, at).catch(() => {});
+  }
+
   /**
    * `o.provisional`: the writer vouches for the bytes only (PB-6: a backend attaching its upload).
    * Its mime and name are kept until a `put` of the same bytes that is not provisional, whose mime
@@ -99,11 +138,30 @@ export class FsBlobStore implements BlobStore {
     if (bytes.byteLength > this.maxBytes) throw new BlobTooLargeError(bytes.byteLength, this.maxBytes);
     await this.init();
     const hex = createHash('sha256').update(bytes).digest('hex');
+    return this.locked(hex, () => this.putLocked(hex, bytes, meta, o));
+  }
+
+  /** Puts and removals of the same bytes run one after another (a removal never takes a blob being put again). */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private locked<T>(hex: string, f: () => Promise<T>): Promise<T> {
+    const run = (this.locks.get(hex) ?? Promise.resolve()).then(f, f);
+    const tail = run.catch(() => undefined);
+    this.locks.set(hex, tail);
+    void tail.then(() => {
+      if (this.locks.get(hex) === tail) this.locks.delete(hex);
+    });
+    return run;
+  }
+
+  private async putLocked(hex: string, bytes: Uint8Array, meta: { mime: string; name?: string }, o: { provisional?: boolean }): Promise<string> {
     const ref = `sha256:${hex}`;
     const shard = this.shard(hex);
     await mkdir(shard, { recursive: true, mode: 0o700 });
     const had = await this.readMeta(hex);
-    if (had && (!had.provisional || o.provisional)) return ref;
+    if (had && (!had.provisional || o.provisional)) {
+      await this.touch(hex, true);
+      return ref;
+    }
     const file = `${hex}.${extOf(meta.mime)}`;
     const m: BlobMeta = { mime: meta.mime, ...(meta.name ? { name: meta.name } : {}), size: bytes.byteLength, file, ...(o.provisional ? { provisional: true as const } : {}) };
     // Data first, then metadata: a blob is visible only once both are complete (tmp + rename).
@@ -118,6 +176,7 @@ export class FsBlobStore implements BlobStore {
       }
     }
     await atomicWrite(join(shard, `${hex}.json`), Buffer.from(JSON.stringify(m)));
+    this.touched.set(hex, Date.now());
     return ref;
   }
 
@@ -128,6 +187,7 @@ export class FsBlobStore implements BlobStore {
     if (!m) throw new Error(`blob not found: ${ref}`);
     const bytes = await readFile(join(this.shard(hex), m.file));
     if (createHash('sha256').update(bytes).digest('hex') !== hex) throw new Error(`blob ${ref} is corrupt`);
+    await this.touch(hex);
     return { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), mime: m.mime, ...(m.name ? { name: m.name } : {}) };
   }
 
@@ -143,7 +203,112 @@ export class FsBlobStore implements BlobStore {
     } catch {
       return undefined;
     }
+    await this.touch(hex);
     return { path, mime: m.mime, ...(m.name ? { name: m.name } : {}), size: m.size };
+  }
+
+  /** Every stored blob, with its size and when it was last used. Never the staging directories beside the shards. */
+  async list(): Promise<StoredBlob[]> {
+    let shards: string[];
+    try {
+      shards = await readdir(this.dir);
+    } catch {
+      return [];
+    }
+    const out: StoredBlob[] = [];
+    for (const name of shards) {
+      if (!SHARD_RE.test(name)) continue;
+      let files: string[];
+      try {
+        files = await readdir(join(this.dir, name));
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.endsWith('.json')) continue;
+        const hex = f.slice(0, -5);
+        if (!HEX_RE.test(hex) || hex.slice(0, 2) !== name) continue;
+        try {
+          const meta = await stat(join(this.dir, name, f));
+          const m = await this.readMeta(hex);
+          const data = m ? await stat(join(this.dir, name, m.file)).catch(() => undefined) : undefined;
+          out.push({ ref: `sha256:${hex}`, size: data?.size ?? 0, usedAt: meta.mtimeMs });
+        } catch {
+          // Removed meanwhile.
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Removes a blob (its metadata first, so it is gone at once, then every file of it). `unusedSince`: only when it
+   * was not used after that time (a put or read that came after the decision to remove it wins). Answers the bytes
+   * freed, or undefined when nothing was removed.
+   */
+  async remove(ref: string, o: { unusedSince?: number } = {}): Promise<number | undefined> {
+    const hex = parseBlobRef(ref);
+    if (!hex) return undefined;
+    return this.locked(hex, () => this.removeLocked(hex, o));
+  }
+
+  private async removeLocked(hex: string, o: { unusedSince?: number }): Promise<number | undefined> {
+    const shard = this.shard(hex);
+    const metaPath = join(shard, `${hex}.json`);
+    try {
+      const st = await stat(metaPath);
+      if (o.unusedSince !== undefined && st.mtimeMs > o.unusedSince) return undefined;
+      await unlink(metaPath);
+    } catch {
+      return undefined;
+    }
+    this.touched.delete(hex);
+    let freed = 0;
+    for (const f of await readdir(shard).catch(() => [] as string[])) {
+      if (!f.startsWith(`${hex}.`)) continue;
+      const p = join(shard, f);
+      try {
+        freed += (await stat(p)).size;
+        await rm(p, { force: true });
+      } catch {
+        // Gone meanwhile.
+      }
+    }
+    return freed;
+  }
+
+  /**
+   * Retention: removes the blobs not in `keep` that were not used for `maxAgeMs`, then, while the store holds more
+   * than `maxTotalBytes`, the least recently used ones not in `keep` and not used for `minAgeMs`.
+   */
+  async sweep(o: BlobSweepOptions): Promise<{ removed: number; bytes: number; total: number }> {
+    const now = o.now ?? Date.now();
+    const all = await this.list();
+    let total = all.reduce((n, b) => n + b.size, 0);
+    let removed = 0;
+    let bytes = 0;
+    const drop = async (b: StoredBlob) => {
+      const freed = await this.remove(b.ref, { unusedSince: b.usedAt });
+      if (freed === undefined) return;
+      removed += 1;
+      bytes += freed;
+      total -= b.size;
+    };
+    const left: StoredBlob[] = [];
+    for (const b of all) {
+      if (o.keep.has(b.ref)) continue;
+      if (now - b.usedAt > o.maxAgeMs) await drop(b);
+      else left.push(b);
+    }
+    if (total > o.maxTotalBytes) {
+      left.sort((a, b) => a.usedAt - b.usedAt);
+      for (const b of left) {
+        if (total <= o.maxTotalBytes) break;
+        if (now - b.usedAt < o.minAgeMs) break;
+        await drop(b);
+      }
+    }
+    return { removed, bytes, total };
   }
 
   /** Bounded range-read of a stored blob (`fh.read(offset, length)` without reading the whole file into RAM). */

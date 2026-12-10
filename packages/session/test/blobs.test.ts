@@ -136,4 +136,50 @@ describe('FsBlobStore', () => {
     expect(await store.readChunk(truncRef, 0, 10)).toBeUndefined();
     expect(await store.readChunk(truncRef, 5, 4)).toBeUndefined();
   });
+
+  it('lists what it holds with when each was last used, removes a blob whole, and sweeps what nothing keeps by age and by size, the least recently used first #MD-2', async () => {
+    const dir = join(await tmp(), 'blobs');
+    const store = new FsBlobStore({ dir });
+    const [kept, old, recent, newer] = await Promise.all(['kept', 'old', 'recent', 'newer'].map((s) => store.put(bytes(`the bytes of ${s}`), { mime: 'image/jpeg', name: `${s}.jpg` })));
+    const hour = 3_600_000;
+    const now = Date.now();
+    const used = async (ref: string, at: number) => {
+      const hex = parseBlobRef(ref)!;
+      const { utimes } = await import('node:fs/promises');
+      await utimes(join(dir, hex.slice(0, 2), `${hex}.json`), new Date(at), new Date(at));
+    };
+    await used(kept, now - 100 * 24 * hour);
+    await used(old, now - 20 * 24 * hour);
+    await used(recent, now - 3 * hour);
+    await used(newer, now - 2 * hour);
+    // The staging directories beside the shards are not blobs.
+    await writeFile(join(dir, 'not-a-shard.json'), '{}');
+    const listed = await store.list();
+    expect(listed.map((b) => b.ref).sort()).toEqual([kept, old, recent, newer].sort());
+    expect(listed.find((b) => b.ref === old)).toMatchObject({ size: 'the bytes of old'.length, usedAt: expect.closeTo(now - 20 * 24 * hour, -3) });
+
+    // By age: what is kept stays however old; what is unused for longer than the age goes.
+    let r = await store.sweep({ keep: new Set([kept]), maxAgeMs: 14 * 24 * hour, maxTotalBytes: 1 << 30, minAgeMs: hour, now });
+    expect(r).toMatchObject({ removed: 1, bytes: 'the bytes of old'.length });
+    expect(await store.stat(old)).toBeUndefined();
+    await expect(store.get(old)).rejects.toThrow(/not found/);
+    expect(await store.stat(kept)).toBeDefined();
+    await used(kept, now - 100 * 24 * hour); // the stat above used it
+
+    // By size: the least recently used of what is not kept go first, never one used within minAgeMs.
+    r = await store.sweep({ keep: new Set([kept]), maxAgeMs: 14 * 24 * hour, maxTotalBytes: 'the bytes of kept'.length + 'the bytes of newer'.length, minAgeMs: hour, now });
+    expect(r.removed).toBe(1);
+    expect(await store.stat(recent)).toBeUndefined();
+    expect(await store.stat(newer)).toBeDefined();
+    r = await store.sweep({ keep: new Set([kept]), maxAgeMs: 14 * 24 * hour, maxTotalBytes: 0, minAgeMs: 3 * hour, now });
+    expect(r.removed).toBe(0); // newer was used too recently
+
+    // A use after the decision wins: a remove that is told when the blob was last seen unused leaves a blob used since.
+    expect(await store.remove(newer, { unusedSince: now - 10 * hour })).toBeUndefined();
+    expect(await store.remove(newer)).toBe('the bytes of newer'.length);
+    // Put again, it is back.
+    expect(await store.put(bytes('the bytes of newer'), { mime: 'image/jpeg' })).toBe(newer);
+    expect(await store.stat(newer)).toMatchObject({ size: 'the bytes of newer'.length });
+  });
 });
+
