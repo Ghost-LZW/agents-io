@@ -213,7 +213,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
     if (!e) return unknown(raw);
     return {
       ok: true,
-      named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { settingsName: e.profile } : {}) },
+      named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { settingsName: e.profile } : {}), provider: catalogProviderKey(e.provider) },
       kind: e.harness,
       catalog: e.name,
       provider: catalogProviderKey(e.provider),

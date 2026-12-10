@@ -1816,6 +1816,7 @@ async function settingsCmd(a: CliArgs): Promise<number> {
     if (sub === 'defaults' || sub === 'list' || sub === 'ls') {
       const r = await ask({ type: 'settings.defaults' });
       if (!r.ok) return failed(r);
+      if (typeof r.value.unreadable === 'string') console.error(`aio settings: the saved defaults do not read (${r.value.unreadable}): none applies, and nothing is saved over them`);
       console.log(JSON.stringify(r.value.defaults, null, 2));
       return 0;
     }

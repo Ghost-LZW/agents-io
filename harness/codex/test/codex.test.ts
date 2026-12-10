@@ -1460,3 +1460,40 @@ describe('Codex item.detail (fileChange and commandActions) (#SI-4)', () => {
     });
   });
 });
+
+describe("a session's own settings (feature session.create.settings)", () => {
+  it("its approval policy and sandbox go on the thread; a turn without them (not all the owner's) sends the profile's again, and the owner's next turn its own #session.create.settings", async () => {
+    const { fake, harness } = setup();
+    const own = { ...run, profile: 'restricted', settings: { approval_policy: 'never', sandbox_mode: 'danger-full-access', model_verbosity: 'low' } };
+    const s = await open(harness, { run: own });
+    const c = collector(s);
+    expect(fake.sent('thread/start')[0]!.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'danger-full-access', config: { model_verbosity: 'low' } });
+    // The owner's turn: the thread already has them, nothing is sent again.
+    await s.startTurn('t1', [input('i1', 'owner')], own);
+    await tick();
+    expect(fake.sent('turn/start').at(-1)!.params.approvalPolicy).toBeUndefined();
+    fake.completeTurn('thr-1', fake.activeTurn.get('thr-1')!, 'completed');
+    await c.until((e) => e.body.t === 'turn.completed' && e.turnId === 't1');
+    // Another agent's turn (no settings, the same profile): before, nothing was sent and danger-full-access stayed.
+    const bare = { ...run, profile: 'restricted' };
+    await s.startTurn('t2', [input('i2', 'peer')], bare);
+    await tick();
+    expect(fake.sent('turn/start').at(-1)!.params).toMatchObject({ approvalPolicy: 'on-request', sandboxPolicy: { type: 'workspaceWrite' } });
+    fake.completeTurn('thr-1', fake.activeTurn.get('thr-1')!, 'completed');
+    await c.until((e) => e.body.t === 'turn.completed' && e.turnId === 't2');
+    await s.startTurn('t3', [input('i3', 'owner again')], own);
+    await tick();
+    expect(fake.sent('turn/start').at(-1)!.params).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } });
+  });
+
+  it('variables a headless session cannot take (its app-server is shared) are left out and said, never a failed open #session.create.settings', async () => {
+    const { fake, harness } = setup();
+    const s = await open(harness, { run: { ...run, settings: { model_verbosity: 'low' }, env: { OPENAI_BASE_URL: 'https://gw.example', OPENAI_API_KEY: { secret: 'k' } } } });
+    const c = collector(s);
+    expect(fake.sent('thread/start')).toHaveLength(1);
+    await c.until((e) => e.body.t === 'notice');
+    const note = c.of('notice').at(-1)!.message;
+    expect(note).toContain('OPENAI_BASE_URL, OPENAI_API_KEY');
+    expect(note).not.toContain('gw.example');
+  });
+});

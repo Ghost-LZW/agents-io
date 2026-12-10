@@ -20,7 +20,7 @@ import { readClaudeTurns } from './read-turns.js';
 import { blobResolvers } from './media.js';
 import { settingsOverlay, settingsOverlayRefused } from './overlay.js';
 import { AsyncQueue } from './queue.js';
-import { ClaudeCodeSession, defaultProfile, isEffort, permissionModeFor } from './session.js';
+import { ClaudeCodeSession, defaultProfile, isEffort, ownPermissionMode, permissionModeFor } from './session.js';
 import { claudeTuiTakeover } from './takeover.js';
 import type { ClaudeCodeOptions, ClaudeProfile, Options, QueryFn, SDKUserMessage } from './types.js';
 import {
@@ -367,7 +367,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       : rawProfile;
     // Never omit: the CLI default may be 'auto'. With `bypassModels` it is the run model's (HC-5).
     // A session's own `permissions.defaultMode` (`run.settings`) is its mode: the SDK's option would otherwise win over the settings.
-    const ownMode = !isolated && typeof args.run.settings?.['permissions.defaultMode'] === 'string' ? (args.run.settings['permissions.defaultMode'] as NonNullable<Options['permissionMode']>) : undefined;
+    const ownMode = isolated ? undefined : ownPermissionMode(args.run);
     const permissionMode = isolated ? 'default' : (ownMode ?? permissionModeFor(profile, args.run.model));
     // HC-5: a profile whose mode follows the model may enter bypass later (setPermissionMode needs the
     // launch flag) and may leave it (prompts then need canUseTool).

@@ -31,7 +31,7 @@ import type { JsonValue } from './generated/serde_json/JsonValue.js';
 import { CODEX_CAPS, DEFAULT_OPT_OUT, LIVE_NOTIFICATIONS } from './caps.js';
 import { blobMediaResolver, resolveProfile, sandboxModeOf, type CodexProfile, type MediaResolver } from './map.js';
 import { RpcClient, spawnTransport, type Transport } from './rpc.js';
-import { CodexSession, type CodexOpenOptions, type SessionHost, type TurnSnapshot } from './session.js';
+import { CodexSession, ownPerms, type CodexOpenOptions, type SessionHost, type TurnSnapshot } from './session.js';
 import {
   assertPrivateSocket,
   canConnect,
@@ -721,12 +721,11 @@ export class CodexHarness implements HarnessAdapter {
     }
     const profile = resolveProfile(args.run.profile, opts.profiles);
     // Feature `session.create.settings`: the session's own config.toml keys go in the thread's config (dotted keys, as `-c`),
-    // over the instance's; its approval policy and sandbox over the profile's. Its own variables need a process of its own:
-    // this app-server is the instance's, shared, so they apply only in a terminal tab.
+    // over the instance's; its approval policy and sandbox over the profile's (and at every turn, `CodexSession.overrides`).
+    // Its own variables need a process of its own: this app-server is the instance's, shared, so they apply only in a terminal
+    // tab; here they are left out and said, never a failed open (a saved default may carry them to every session).
     const own = (args.run.settings ?? {}) as Record<string, JsonValue>;
-    if (Object.keys(args.run.env ?? {}).length) {
-      throw Object.assign(new Error("launch_unsupported: Codex runs one app-server for this instance, so a session's own variables (env) apply only when it runs in a terminal tab (pane)"), { code: 'launch_unsupported' });
-    }
+    const skippedEnv = Object.keys(args.run.env ?? {});
     const config: Record<string, JsonValue> = { ...(opts.config as Record<string, JsonValue> | undefined) };
     for (const [k, v] of Object.entries(own)) if (k !== 'approval_policy' && k !== 'sandbox_mode') config[k] = v;
     if (args.mcp) {
@@ -785,11 +784,13 @@ export class CodexHarness implements HarnessAdapter {
       res.thread.id,
       args,
       opts,
-      { model: res.model, effort: res.reasoningEffort ?? undefined, profile: args.run.profile },
+      { model: res.model, effort: res.reasoningEffort ?? undefined, profile: args.run.profile, perms: ownPerms(args.run) },
       adopt,
       started,
     );
     server.register(session);
+    if (skippedEnv.length)
+      session.notice(`this session's own variables (${skippedEnv.join(', ')}) are not applied: Codex runs one app-server for this instance, so they apply only when the session runs in a terminal tab (pane)`);
     // Decision 17: an unverified codex version is said once, in the first session's stream too.
     if (server.warning && !this.warnings.noticed.has(server.version)) {
       this.warnings.noticed.add(server.version);

@@ -231,3 +231,25 @@ describe('permission mode by model', () => {
     expect(modeCalls(ctx.q)).toEqual([]);
   });
 });
+
+describe("a session's own permissions.defaultMode (feature session.create.settings)", () => {
+  it('wins over the profile at the launch and at every turn that carries it; a turn without it (not all the owner\'s) runs in the profile\'s mode #session.create.settings', async () => {
+    const own = { ...run, profile: 'restricted', settings: { 'permissions.defaultMode': 'acceptEdits' } };
+    const ctx = await setup({ run: own }, { firstByteTimeoutMs: 0 });
+    expect(ctx.q.options.permissionMode).toBe('acceptEdits');
+    ctx.give('t1', 'a');
+    await ctx.s.startTurn('t1', [input('a', 'x')], own);
+    // Before: the first turn recomputed the mode from the profile and set `default` over the session's own.
+    expect(modeCalls(ctx.q)).toEqual([]);
+    await finishTurn(ctx, 0);
+    const bare = { ...run, profile: 'restricted' };
+    ctx.give('t2', 'b');
+    await ctx.s.startTurn('t2', [input('b', 'y')], bare);
+    expect(modeCalls(ctx.q)).toEqual(['default']);
+    await finishTurn(ctx, 1);
+    ctx.give('t3', 'c');
+    await ctx.s.startTurn('t3', [input('c', 'z')], { ...run, profile: 'restricted', settings: { permissions: { defaultMode: 'plan' } } });
+    expect(modeCalls(ctx.q)).toEqual(['default', 'plan']);
+    await finishTurn(ctx, 2);
+  });
+});

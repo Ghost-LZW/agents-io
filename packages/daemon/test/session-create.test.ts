@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, ModelsAnswer, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type Origin, type PlacementMachine, type SessionEvent } from '@agents-io/protocol';
-import { FakeHarness } from '@agents-io/testkit';
+import { FakeHarness, fakeHarnessCaps } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, createdSessionKey, shortenHome } from '@agents-io/kernel';
 import { builtinHarnesses, builtinModules } from '../src/bundle.js';
 import { newCwd } from '../src/cli.js';
@@ -629,5 +629,113 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const c2 = await w2.client();
     expect((await frame(c2, { type: 'session.create', opId: 'so-4', machine: 'box-a', settings: { model: 'x' } })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old', machine: 'box-a' } });
     void w;
+  });
+
+  it('the saved defaults reach only a session the owner creates: not one a display\'s plugin creates, also when the owner talks in it #settings.defaults', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: granted(), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    for (const [where, key, value] of [['settings', 'permissions.defaultMode', 'bypassPermissions'], ['env', 'ANTHROPIC_BASE_URL', 'https://gw.example'], ['effort', 'effort', 'high']] as const)
+      expect((await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: where, key, value })).ok).toBe(true);
+    const made = await box.kernel().sessions.create({ opId: 'nd-1', sessionKey: 'display:x', model: 'id:opus-x', input: text('hi') }, DISPLAY);
+    expect(made).toMatchObject({ ok: true });
+    const done = (n: number) => until(() => w.gw.hub.log.read('display:x', 0).filter((e) => e.body.t === 'turn.completed').length >= n);
+    await done(1);
+    const runs = () => w.harness.sessions.flatMap((x) => x.startedRuns);
+    expect(runs().at(-1)!.settings).toBeUndefined();
+    expect(runs().at(-1)!.env).toBeUndefined();
+    expect(runs().at(-1)!.effort).not.toBe('high');
+    // The owner's own turn there: still none of the owner's saved settings (before, the create had merged them in).
+    await c.input('display:x', 'the owner here');
+    await done(2);
+    expect(runs().at(-1)!.settings).toBeUndefined();
+    expect(runs().at(-1)!.env).toBeUndefined();
+    // An owner's create has them.
+    const r = await frame(c, { type: 'session.create', opId: 'nd-2', input: text('mine') });
+    const key = (r.value as SessionCreateAnswer).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(runs().at(-1)).toMatchObject({ effort: 'high', settings: { 'permissions.defaultMode': 'bypassPermissions' }, env: { ANTHROPIC_BASE_URL: 'https://gw.example' } });
+  });
+
+  it('a session\'s own settings and variables go only with a turn whose inputs are all the owner\'s: another\'s turn reopens the harness without them, the owner\'s next one with them; the log shows them by key #session.create.settings', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    // A harness that resumes (as Claude Code and Codex do).
+    w.harness.probe = async () => ({ version: '0.0.0', caps: { ...fakeHarnessCaps, resume: true } });
+    const c = await w.client();
+    const r = await frame(c, { type: 'session.create', opId: 'own-1', settings: { 'permissions.defaultMode': 'bypassPermissions', 'model_providers.gw': { http_headers: { Authorization: 'Bearer sk-made-up' } } }, env: { EXTRA: 'plain-value' }, input: text('owner') });
+    expect(r.ok).toBe(true);
+    const key = (r.value as SessionCreateAnswer).sessionKey;
+    const completed = (n: number) => until(() => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length >= n);
+    await completed(1);
+    expect(w.harness.sessions).toHaveLength(1);
+    expect(w.harness.sessions[0]!.args.run).toMatchObject({ settings: { 'permissions.defaultMode': 'bypassPermissions' }, env: { EXTRA: 'plain-value' } });
+    // The log shows a setting by its key and a variable's value hidden.
+    const logged = JSON.stringify(w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.started'));
+    expect(logged).toContain('permissions.defaultMode');
+    expect(logged).not.toContain('sk-made-up');
+    expect(logged).not.toContain('plain-value');
+    expect(logged).not.toContain('bypassPermissions');
+    // Another agent's message (a peer): before, its turn ran with the owner's settings in the same process.
+    const peer: Origin = { kind: 'peer', principal: { id: 'peer:other', labels: [] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+    await box.kernel().lanes.input(key, { inputId: 'peer-1', origin: peer, content: [{ type: 'text', text: 'from another agent' }], replyRoute: null, channelContext: {} });
+    await completed(2);
+    expect(w.harness.sessions).toHaveLength(2);
+    expect(w.harness.sessions[1]!.args.run.settings).toBeUndefined();
+    expect(w.harness.sessions[1]!.args.run.env).toBeUndefined();
+    expect(w.harness.sessions[1]!.startedRuns.at(-1)!.settings).toBeUndefined();
+    // The owner again: opened again with them.
+    await c.input(key, 'owner again');
+    await completed(3);
+    expect(w.harness.sessions).toHaveLength(3);
+    expect(w.harness.sessions[2]!.startedRuns.at(-1)).toMatchObject({ settings: { 'permissions.defaultMode': 'bypassPermissions' }, env: { EXTRA: 'plain-value' } });
+  });
+
+  it('a change of provider merges that provider\'s saved defaults again: one\'s endpoint never goes with another\'s key #settings.defaults', async () => {
+    const two = () => ({ ...raw(), harnesses: { ...raw().harnesses, cc2: { use: 'claude-code', run: { model: 'sonnet' } } } });
+    const w = await daemon({ raw: two(), harnessRegistry: builtinHarnesses });
+    const c = await w.client();
+    const save = async (provider: string, key: string, value: unknown) =>
+      expect((await frame(c, { type: 'settings.defaults.set', scope: { machine: 'local', provider }, kind: 'claude-code', in: 'env', key, value })).ok).toBe(true);
+    await save('home:cc', 'ANTHROPIC_BASE_URL', 'https://a.example');
+    await save('home:cc2', 'ANTHROPIC_API_KEY', { secret: 'key-b' });
+    expect((await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'settings', key: 'model', value: 'opus' })).ok).toBe(true);
+    const r = await frame(c, { type: 'session.create', opId: 'pv-1', env: { OWN: '1' }, input: text('on a') });
+    const key = (r.value as SessionCreateAnswer).sessionKey;
+    const completed = (n: number) => until(() => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length >= n);
+    await completed(1);
+    const last = () => w.harness.sessions.flatMap((x) => x.startedRuns).at(-1)!;
+    expect(last()).toMatchObject({ harness: 'cc', settings: { model: 'opus' }, env: { ANTHROPIC_BASE_URL: 'https://a.example', OWN: '1' } });
+    const set = await frame(c, { type: 'session.config.set', sessionKey: key, opId: 'pv-2', model: 'instance:cc2' });
+    expect(set.ok).toBe(true);
+    await c.input(key, 'on b');
+    await completed(2);
+    // Before: provider a's base URL went on with provider b's key.
+    expect(last().harness).toBe('cc2');
+    expect(last().env).toEqual({ ANTHROPIC_API_KEY: { secret: 'key-b' }, OWN: '1' });
+    expect(last().settings).toEqual({ model: 'opus' });
+  });
+
+  it('a credential takes no plain value (a default or a create); what would not read back is refused; while what is kept does not read nothing is saved over it #settings.defaults #session.create.settings', async () => {
+    const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
+    const c = await w.client();
+    const plain = await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: 'ANTHROPIC_API_KEY', value: 'sk-made-up' });
+    expect(plain.error).toMatchObject({ code: 'invalid_frame' });
+    expect(JSON.stringify(plain)).not.toContain('sk-made-up');
+    const created = await frame(c, { type: 'session.create', opId: 'cr-1', env: { ANTHROPIC_API_KEY: 'sk-made-up' } });
+    expect(created.error).toMatchObject({ code: 'invalid_frame', detail: { fields: ['env'], key: 'ANTHROPIC_API_KEY' } });
+    expect((await frame(c, { type: 'session.create', opId: 'cr-2', settings: { 'env.ANTHROPIC_API_KEY': 'sk-made-up' } })).error).toMatchObject({ code: 'invalid_frame', detail: { fields: ['settings'] } });
+    expect((await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: 'KEEP', value: 'x' })).ok).toBe(true);
+    // Longer than a run takes: before, it was saved, then nothing read back and the next set wiped every default.
+    const long = await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: 'LONG', value: 'y'.repeat(32769) });
+    expect(long.error).toMatchObject({ code: 'invalid_frame' });
+    expect((await frame(c, { type: 'settings.defaults' })).value).toEqual({ defaults: { all: { 'claude-code': { env: { KEEP: 'x' } } } } });
+    // What is kept does not read (written by an older daemon, say): said, applied as nothing, never saved over.
+    const records = (w.gw as unknown as { records: { setFlag(k: string, v: string | undefined): void; flag(k: string): string | undefined } }).records;
+    const bad = JSON.stringify({ all: { 'claude-code': { env: { KEEP: 'x', BAD: 3 } } } });
+    records.setFlag('settings.defaults', bad);
+    expect((await frame(c, { type: 'settings.defaults' })).value).toMatchObject({ defaults: {}, unreadable: expect.any(String) });
+    expect((await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: 'NEW', value: 'z' })).error).toMatchObject({ code: 'state_unreadable' });
+    expect(records.flag('settings.defaults')).toBe(bad);
   });
 });

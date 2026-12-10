@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
-import { EXEC_RUN_FIELDS, RunSpec, SessionCreateArgs, defaultLayers, execRefusedField, mergeLayers, nestSettings, runEnvValues, setDefault, type SettingsDefaults } from '../src/index.js';
+import { EXEC_RUN_FIELDS, RunSpec, SessionCreateArgs, SettingsDefaults as SettingsDefaultsSchema, defaultLayers, execRefusedField, mergeLayers, nestSettings, runEnvValues, secretRefused, setDefault, shownRun, type HarnessSettingsSchema, type SettingsDefaults } from '../src/index.js';
 
 /*
  * Features `harness.settings`, `settings.defaults` and `session.create.settings`: a harness's own
@@ -68,5 +68,46 @@ describe('harness settings', () => {
     expect(setDefault({}, { scope: {}, kind: 'codex', in: 'env', key: 'A', value: 3 })).toMatchObject({ ok: false });
     expect(setDefault({}, { scope: {}, kind: 'codex', in: 'env', key: 'A', value: { secret: 'a', x: 1 } })).toMatchObject({ ok: false });
     expect(setDefault({}, { scope: {}, kind: 'codex', in: 'effort', key: 'effort', value: '' })).toMatchObject({ ok: false });
+  });
+
+  it('what is shown or logged of a run: settings by key, a variable\'s value hidden, a secret by its name #session.create.settings', () => {
+    const run = { harness: 'cx', model: 'm', profile: 'p', settings: { 'model_providers.gw': { http_headers: { Authorization: 'Bearer sk-made-up' } }, 'env.ANTHROPIC_AUTH_TOKEN': 'sk-2' }, env: { A: 'plain', B: { secret: 'gw' } } };
+    const shown = shownRun(run);
+    expect(shown).toEqual({ harness: 'cx', model: 'm', profile: 'p', settings: { 'model_providers.gw': '…', 'env.ANTHROPIC_AUTH_TOKEN': '…' }, env: { A: '…', B: { secret: 'gw' } } });
+    expect(JSON.stringify(shown)).not.toContain('sk-');
+    const bare = { harness: 'cx', model: 'm', profile: 'p' };
+    expect(shownRun(bare)).toBe(bare);
+  });
+
+  it('a credential the schema marks takes no plain value: a variable only by its secret\'s name, a setting never (also inside an object, and env.<NAME> as the variable) #settings.defaults', () => {
+    const schema: HarnessSettingsSchema = {
+      kind: 'k',
+      settings: [
+        { key: 'ANTHROPIC_API_KEY', in: 'env', type: 'string', secret: true },
+        { key: 'auth.client_secret', in: 'settings', type: 'string', secret: true },
+        { key: 'model', in: 'settings', type: 'string' },
+      ],
+    };
+    expect(secretRefused(schema, 'env', 'ANTHROPIC_API_KEY', 'sk-made-up')).toMatch(/^ANTHROPIC_API_KEY is a credential/);
+    expect(secretRefused(schema, 'env', 'ANTHROPIC_API_KEY', { secret: 'gw' })).toBeUndefined();
+    expect(secretRefused(schema, 'settings', 'auth.client_secret', 'x')).toMatch(/^auth\.client_secret is a credential/);
+    expect(secretRefused(schema, 'settings', 'auth', { client_secret: 'x' })).toMatch(/^auth\.client_secret/);
+    expect(secretRefused(schema, 'settings', 'env.ANTHROPIC_API_KEY', 'x')).toMatch(/credential ANTHROPIC_API_KEY/);
+    expect(secretRefused(schema, 'settings', 'env', { ANTHROPIC_API_KEY: 'x' })).toMatch(/credential ANTHROPIC_API_KEY/);
+    expect(secretRefused(schema, 'settings', 'model', 'opus')).toBeUndefined();
+    expect(secretRefused(undefined, 'env', 'ANTHROPIC_API_KEY', 'x')).toBeUndefined();
+    const r = setDefault({}, { scope: {}, kind: 'k', in: 'env', key: 'ANTHROPIC_API_KEY', value: 'sk-made-up' }, schema);
+    expect(r).toMatchObject({ ok: false });
+    expect(JSON.stringify(r)).not.toContain('sk-made-up');
+    expect(setDefault({}, { scope: {}, kind: 'k', in: 'env', key: 'ANTHROPIC_API_KEY', value: { secret: 'gw' } }, schema)).toMatchObject({ ok: true });
+  });
+
+  it('what would not read back is never saved: a variable longer than a run takes is refused, and what was saved stays #settings.defaults', () => {
+    const kept = setDefault({}, { scope: {}, kind: 'codex', in: 'env', key: 'A', value: 'x' });
+    if (!kept.ok) throw new Error(kept.message);
+    const long = setDefault(kept.defaults, { scope: {}, kind: 'codex', in: 'env', key: 'B', value: 'y'.repeat(32769) });
+    expect(long).toMatchObject({ ok: false, message: expect.stringContaining('B cannot be saved so') });
+    expect(Value.Check(SettingsDefaultsSchema, kept.defaults)).toBe(true);
+    expect(kept.defaults).toEqual({ all: { codex: { env: { A: 'x' } } } });
   });
 });

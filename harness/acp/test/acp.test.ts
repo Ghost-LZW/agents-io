@@ -193,6 +193,22 @@ describe('the ACP harness: contract', () => {
   });
 });
 
+describe("the ACP harness: a session's own settings (feature session.create.settings)", () => {
+  it('a headless session leaves out the settings and variables its shared process cannot take and says so, never a failed open (a saved default may carry them to every session) #session.create.settings', async () => {
+    const { h } = fake();
+    const s = await h.open(openArgs({ run: { ...run, settings: { 'model.name': 'x' }, env: { GEMINI_API_KEY: { secret: 'k' }, PLAIN: 'value-not-shown' } } }));
+    const ev = events(s);
+    await ev.until((e) => e.body.t === 'notice');
+    const note = ev.of('notice').at(-1)!.message;
+    expect(note).toContain('model.name, GEMINI_API_KEY, PLAIN');
+    expect(note).not.toContain('value-not-shown');
+    await s.startTurn('t1', [input('in-1', 'hello')], run);
+    await ev.until(completed('t1'));
+    await s.close('done');
+    await ev.done;
+  });
+});
+
 describe('the ACP harness: permission requests', () => {
   const ask = async (decision: Parameters<import('@agents-io/protocol').HarnessSession['respond']>[1]) => {
     const f = fake();

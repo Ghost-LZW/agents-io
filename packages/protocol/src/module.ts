@@ -859,6 +859,8 @@ export interface KernelNamedModel {
   kind?: string;
   /** Feature `session.context.limit` (SI-8): context window size in tokens declared by the catalog or config. */
   contextWindow?: number;
+  /** `catalog`: the provider its requests go through, as saved settings defaults name it (`endpoint:<name>`, `login`, `catalog`; feature `settings.defaults`). */
+  provider?: string;
 }
 
 /**

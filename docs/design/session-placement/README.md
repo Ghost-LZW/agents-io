@@ -455,7 +455,14 @@ with these differences:
                                     //   `run.env`, laid over every layer the harness reads (Claude Code's private settings
                                     //   overlay and its process; Codex's `-c` and thread config; agy's `--settings`); a key
                                     //   set nowhere is not written (the harness's own default, `harness.settings` says it);
-                                    //   an executor that does not list `run.settings` refuses (`unsupported`)
+                                    //   an executor that does not list `run.settings` refuses (`unsupported`). The saved
+                                    //   defaults apply only to a session the owner creates (no client key); a change of
+                                    //   provider or harness merges that one's again. Only a turn whose inputs are all the
+                                    //   owner's carries them (as the profile): another turn reopens the harness without
+                                    //   them (not a terminal tab: launched once). A credential the schema marks takes a
+                                    //   secret's name only; `{secret}` may name any secret of that machine's store. A
+                                    //   headless Codex (variables) or ACP agent (both) leaves out what it cannot take and
+                                    //   says so (`notice`); `turn.started` shows settings by key, values `…` (`shownRun`)
   "pane": true,                     // optional (feature `session.pane`, §5.3): true: in a new herdr tab there when it can,
                                     //   else headless (paneSkipped); "required": a tab or refused; false: headless;
                                     //   absent: the machine's default for a client that declared session.pane, else headless

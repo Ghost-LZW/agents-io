@@ -830,9 +830,10 @@ export class ClaudeCodeSession implements HarnessSession {
       );
     }
     this.profile = want;
-    // HC-5: the mode of the model this turn really starts on (a fallback it stays on included).
+    // HC-5: the mode of the model this turn really starts on (a fallback it stays on included); the session's own
+    // `permissions.defaultMode` wins (feature `session.create.settings`), as at the launch.
     const model = this.cliModel ?? this.model;
-    const mode = permissionModeFor(want, model);
+    const mode = ownPermissionMode(r) ?? permissionModeFor(want, model);
     const previous = this.mode;
     if (mode !== previous) {
       await this.q.setPermissionMode(mode);
@@ -2308,6 +2309,19 @@ export function permissionModeFor(profile: ClaudeProfile, model: string | undefi
   if (isBypassModel(profile, model)) return 'bypassPermissions';
   const m = profile.permissionMode ?? 'default';
   return m === 'bypassPermissions' ? 'default' : m;
+}
+
+/**
+ * The permission mode a session's own settings set (`run.settings`, feature `session.create.settings`:
+ * `permissions.defaultMode`, by its dotted key or inside `permissions`): it wins over the profile's, at
+ * the launch and at every turn (the SDK's option would otherwise win over the settings file).
+ */
+export function ownPermissionMode(run: Pick<RunSpec, 'settings'>): PermissionMode | undefined {
+  const s = run.settings;
+  if (!s) return undefined;
+  const nested = s.permissions;
+  const v = s['permissions.defaultMode'] ?? (typeof nested === 'object' && nested !== null && !Array.isArray(nested) ? (nested as Record<string, unknown>).defaultMode : undefined);
+  return typeof v === 'string' && v !== '' ? (v as PermissionMode) : undefined;
 }
 
 function sameTools(a: ClaudeProfile, b: ClaudeProfile): boolean {
