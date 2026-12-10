@@ -830,6 +830,25 @@ the screen; working cues → journal the `key` step, then `keys(["Escape"])` onc
 Escape answers it "no", and its request is resolved `deny`. Codex native: `turn/interrupt`. The turn
 ends by its own events (`turn_aborted`, "Request interrupted by user").
 
+### 5.8 Typed while it works
+
+Added 2026-12-10 (INVARIANTS IN-11, HOSTS §4.52). Claude Code keeps its box under the spinner while
+it works; a message entered there is queued by the terminal (`queue-operation enqueue`) and handed to
+the model at its next step (`attachment queued_command` in the running turn), or run as the next
+prompt (`promptSource: "queued"`) when the turn ends first. So for a harness listed in
+`TYPES_WHILE_WORKING` (`screen.ts`: Claude Code only) the declaration says `typeAhead: true`, and:
+
+- step 2 accepts a working screen whose box shows, empty, with no menu, permission prompt or question
+  on it (`typeableBox`) and herdr not `blocked`; a command (`/x`) still needs the idle box;
+- steps 5 and 7 check the same box before each Enter;
+- step 6 also takes the `enqueue` line as the receipt for a message typed while it worked: the host
+  turn ends `completed` with the notice "queued in the terminal while it worked …";
+- the executor takes the turn although another is open on the binding (no `busy`); the host never
+  writes it as a turn of the log: the lane records it in the running turn (IN-11).
+
+The readiness watch after a refusal still waits for the idle box: the lane tries again when a request
+is answered or the turn ends.
+
 ---
 
 ## 6. Confirmation menus as cards

@@ -42,7 +42,7 @@ import {
   type InputPace,
   type InputState,
 } from '../observe/input.js';
-import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, SCREEN_LINES, type PaneMenu, type ScreenKind } from '../observe/screen.js';
+import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, SCREEN_LINES, TYPES_WHILE_WORKING, type PaneMenu, type ScreenKind } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { ScreenWatch } from '../observe/watch.js';
 import { claudeInputLine, onceKey } from '../observe/parse-claude.js';
@@ -1395,6 +1395,8 @@ export class PaneSession implements HarnessSession {
       where: this.where,
       // What typed input stages (as for an observed session): none without a store or session files.
       attachments: input && this.o.deps.blobs?.available === true && this.o.deps.sessionFiles !== undefined ? [...STAGED_KINDS] : [],
+      // Its terminal takes a message while the agent works (IN-11): the lane types at once instead of holding it.
+      ...(input && TYPES_WHILE_WORKING[this.kind] ? { typeAhead: true } : {}),
       ...(pane ? { pane } : {}),
       // Started by agents-io in its tab; one another hand started says no origin (step 1c).
       ...(hand ? {} : { origin: 'pane' as const }),

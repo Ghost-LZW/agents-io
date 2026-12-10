@@ -308,6 +308,8 @@ export class HostRuntime {
   private readonly paneTabbed = new Set<string>();
   /** Bindings whose last `session.bound` declared `observe.input: "pane"`: a turn is typed into a terminal pane (hosted or observed). */
   private readonly paneTyped = new Set<string>();
+  /** Bindings whose last `session.bound` declared `observe.typeAhead`: a turn may be typed while another runs (IN-11). */
+  private readonly typedAhead = new Set<string>();
   /** A followed pane binding's pane as its last `session.bound` declared it (a move, a renumber): what a `rebound` answer says. */
   private readonly panePlaced = new Map<string, { server?: string; id: string }>();
   /** `pane:<instance>` → its pane harness once made: a close (§5.7) asks a binding's live session. */
@@ -1927,6 +1929,7 @@ export class HostRuntime {
     this.paneShown.delete(bid);
     this.panePlaced.delete(bid);
     this.paneTyped.delete(bid);
+    this.typedAhead.delete(bid);
     this.itemDiffs.drop(bid);
     this.checkReplays();
   }
@@ -3202,9 +3205,10 @@ export class HostRuntime {
     if (refused) return this.result(b, c, { ok: false, error: refused });
     let run = c.run ? runFor(c.run, inst.value) : undefined;
 
-    // (3) One turn at a time: a turn still ending is waited for (bounded), a running one is `busy`.
+    // (3) One turn at a time: a turn still ending is waited for (bounded), a running one is `busy`. A terminal that
+    // takes a message while it works (IN-11) is the exception: the message is typed into it (its pane's checks decide).
     const running = [...b.turns.values()].find((t) => t.turnId !== c.turnId && isOpen(t));
-    if (running) {
+    if (running && !this.typedAhead.has(b.bid)) {
       const live = this.live.get(b.bid);
       if (!live?.interrupting.has(running.turnId) || !(await this.turnEnds(b.bid, running.turnId, this.busyHoldMs)))
         return this.result(b, c, { ok: false, error: execError('busy', `turn ${running.turnId} is still running on this binding`) });
@@ -3492,6 +3496,9 @@ export class HostRuntime {
       const input = (ev.body as { observe?: { input?: string } }).observe?.input;
       if (input === 'pane') this.paneTyped.add(bid);
       else if (input !== undefined) this.paneTyped.delete(bid);
+      const observe = (ev.body as { observe?: { typeAhead?: unknown } }).observe;
+      if (observe?.typeAhead === true) this.typedAhead.add(bid);
+      else if (observe !== undefined) this.typedAhead.delete(bid);
     }
     const held = this.opening.get(bid);
     if (held) return void held.push(ev);
