@@ -14,7 +14,10 @@ import { ScreenWatch } from '../../src/observe/watch.js';
 const WIDTH = 60;
 /** Terminal cells of a plain line (CJK wide, the rest narrow): the test pads the main column by them. */
 const cellsOf = (s: string) => [...s].reduce((n, ch) => n + (/[　-鿿＀-｠]/.test(ch) ? 2 : 1), 0);
-const pad = (s: string) => s + ' '.repeat(Math.max(0, WIDTH - cellsOf(s)));
+const pad = (s: string) => {
+  if (cellsOf(s) > WIDTH) throw new Error(`wider than the main column: ${s}`);
+  return s + ' '.repeat(WIDTH - cellsOf(s));
+};
 /** Codex with its agents pane open right of the main column (the separator drawn dim, as Codex does). */
 const withSide = (main: string[], side: string[]) => main.map((l, i) => `${pad(l)}\x1b[2m│\x1b[0m${side[i] ? ` ${side[i]}` : ''}`).join('\n');
 
@@ -26,7 +29,7 @@ const idleMain = [
   '› Ask Codex to do anything',
   '',
   '  sample-model high · ~/work/sample-app · 排查风扇',
-  '  ← for agents · ? for shortcuts            Goal stalled (/goal resume)',
+  '  ← for agents · ? for shortcuts    Goal stalled (/goal)',
 ];
 const agentsSide = ['· explorer', '  ~/work/sample-app', '· reviewer', '', '', '', '', 'enter open · esc back · ↑/↓ move · ⌃x - hide pane'];
 const agentsPane = withSide(idleMain, agentsSide);
