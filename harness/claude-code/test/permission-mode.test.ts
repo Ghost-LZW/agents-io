@@ -233,7 +233,7 @@ describe('permission mode by model', () => {
 });
 
 describe("a session's own permissions.defaultMode (feature session.create.settings)", () => {
-  it('wins over the profile at the launch and at every turn that carries it; a turn without it (not all the owner\'s) runs in the profile\'s mode #session.create.settings', async () => {
+  it('wins over the profile at the launch and at every turn that carries it; a turn without it (not all the owner\'s) runs in the profile\'s mode #session.create.settings #HS-1', async () => {
     const own = { ...run, profile: 'restricted', settings: { 'permissions.defaultMode': 'acceptEdits' } };
     const ctx = await setup({ run: own }, { firstByteTimeoutMs: 0 });
     expect(ctx.q.options.permissionMode).toBe('acceptEdits');

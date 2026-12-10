@@ -32,6 +32,9 @@ import {
   fallbackChain,
 } from './watchdog.js';
 
+/** The variable Claude Code reads for the model of one of its own roles (`HarnessModule.roleVariable`, feature `session.create.aliases`). */
+export const claudeRoleVariable = (role: string): string => (role === 'subagent' ? 'CLAUDE_CODE_SUBAGENT_MODEL' : `ANTHROPIC_DEFAULT_${role.toUpperCase()}_MODEL`);
+
 /** SDK 0.x: the minor is the breaking component. */
 export const SUPPORTED_SDK = /^0\.3\./;
 export const SUPPORTED_CLI = /^2\./;
@@ -400,7 +403,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     // A resolved model's unset list goes last, over every layer (feature `models`; the executor let only model variables through, PL-8).
     for (const k of args.unsetEnv ?? []) delete env[k];
     // The session's own roles' models (`run.aliases`, feature `session.create.aliases`): over every layer, the overlay's too.
-    const aliasEnv = runAliasEnv('claude-code', args.run.aliases);
+    const aliasEnv = runAliasEnv(claudeRoleVariable, args.run.aliases);
     Object.assign(env, aliasEnv);
     // The session's own variables and settings (`run.env`, `run.settings`, feature `session.create.settings`): over every
     // layer, the config directory's and the overlay's too; none in the isolated posture. A secret is read on this machine.

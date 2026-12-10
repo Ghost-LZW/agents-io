@@ -126,7 +126,7 @@ describe('pane: the Claude Code command line', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('the session\'s own roles\' models (run.aliases) go into its environment and over the settings layers in its private overlay, with or without a catalog file; none in the command line #session.create.aliases', () => {
+  it('the session\'s own roles\' models (run.aliases) go into its environment and over the settings layers in its private overlay, with or without a catalog file; none in the command line #session.create.aliases #HS-2', () => {
     const files = mkdtempSync(join(tmpdir(), 'aio-pane-roles-'));
     try {
       const aliases = { subagent: 'sub-made-up', opus: 'opus-made-up' };
@@ -146,7 +146,7 @@ describe('pane: the Claude Code command line', () => {
     }
   });
 
-  it('the session\'s own settings and variables (run.settings, run.env) go over every layer: the overlay holds them, a secret is read here and never on the command line, permissions.defaultMode is its mode; none in the isolated posture #session.create.settings', () => {
+  it('the session\'s own settings and variables (run.settings, run.env) go over every layer: the overlay holds them, a secret is read here and never on the command line, permissions.defaultMode is its mode; none in the isolated posture #session.create.settings #HS-1', () => {
     const files = mkdtempSync(join(tmpdir(), 'aio-pane-own-'));
     try {
       const withSettings = { ...inst, launch: { claudePath: '/opt/stub/claude', configDir: '/home/u/.claude', settings: { env: { ANTHROPIC_BASE_URL: 'https://own.example' }, permissions: { deny: ['WebFetch'] } } } } as unknown as Instance;
@@ -172,7 +172,7 @@ describe('pane: the Claude Code command line', () => {
     }
   });
 
-  it('Codex in a pane: the session\'s own config.toml keys as -c after the instance\'s, its approval policy and sandbox instead of the profile\'s flags, its variables over CODEX_HOME #session.create.settings', () => {
+  it('Codex in a pane: the session\'s own config.toml keys as -c after the instance\'s, its approval policy and sandbox instead of the profile\'s flags, its variables over CODEX_HOME #session.create.settings #HS-1', () => {
     const cx = { name: 'codex', kind: 'codex', env: {}, profiles: {}, options: {}, run: {}, launch: { bin: '/opt/stub/codex', codexHome: '/home/u/.codex', config: { model_verbosity: 'low' } } } as unknown as Instance;
     const c = codexPaneCommand(cx, { run: run({ settings: { model_verbosity: 'high', approval_policy: 'on-request', 'sandbox_workspace_write.network_access': true }, env: { CODEX_HOME: '/home/u/.codex-b', OPENAI_API_KEY: { secret: 'oa' } } }), secret: () => 'sk-x' }, { PATH: '/usr/bin' });
     const line = c.argv.join(' ');
@@ -186,7 +186,7 @@ describe('pane: the Claude Code command line', () => {
     expect(line).not.toContain('sk-x');
   });
 
-  it('agy in a pane: the session\'s own settings as --settings, its variables in the environment #session.create.settings', () => {
+  it('agy in a pane: the session\'s own settings as --settings, its variables in the environment #session.create.settings #HS-1', () => {
     const agy = { name: 'agy', kind: 'acp', env: {}, profiles: {}, options: {}, run: {}, launch: { command: '/opt/stub/agy', flavor: 'agy' } } as unknown as Instance;
     const c = acpPaneCommand(agy, { run: run({ settings: { 'permissions.allow': ['Bash(ls)'] }, env: { AGY_X: '1' } }) }, { PATH: '/usr/bin' });
     expect(JSON.parse(c.argv[c.argv.indexOf('--settings') + 1]!)).toEqual({ permissions: { allow: ['Bash(ls)'] } });

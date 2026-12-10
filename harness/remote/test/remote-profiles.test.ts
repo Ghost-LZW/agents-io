@@ -181,7 +181,7 @@ describe('remote harness profiles validation', () => {
     await session.close('test');
   });
 
-  it('an executor that lists run.aliases gets them on open and startTurn #session.create.aliases', async () => {
+  it('an executor that lists run.aliases gets them on open and startTurn #session.create.aliases #HS-2', async () => {
     const h = newHost();
     const { machineId } = await enrolled(h.host);
     const link = new FakeLink(h.host, machineId);

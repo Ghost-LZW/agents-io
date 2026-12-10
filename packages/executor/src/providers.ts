@@ -1264,7 +1264,8 @@ const SKIP_DIRS = new Set(['.Trash', '.cache', '.npm', '.pnpm-store', '.git', '.
 /** The variables that make a JSON document a Claude Code settings file even when the stricter check does not. */
 const CLAUDE_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL'];
 
-type CandidateKind = ProviderCandidate['kind'];
+/** The kinds a candidate is found for (`ProviderCandidate.kind`). */
+type CandidateKind = 'claude-code' | 'codex';
 interface Seen {
   kind: CandidateKind;
   /** Absolute, as found (not resolved through links). */

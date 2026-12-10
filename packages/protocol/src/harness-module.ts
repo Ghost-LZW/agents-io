@@ -169,9 +169,10 @@ export interface SkillDirSpec {
    * agents-io's own session hook for this harness (`claude-code`: `settings.json` SessionStart;
    * `codex`: `hooks.json` SessionStart, trusted in `config.toml`; `agy`: the `hooks.json` beside the
    * home, PreInvocation): the harness tells the executor which session each of its processes runs,
-   * at start, `/new`, `/clear` and resume. An executor puts it in every config dir it finds.
+   * at start, `/new`, `/clear` and resume. An executor puts it in every config dir it finds; one it
+   * does not know is left out.
    */
-  readonly sessionHook?: 'claude-code' | 'codex' | 'agy';
+  readonly sessionHook?: string;
 }
 
 /**
@@ -209,6 +210,13 @@ export interface HarnessModule<L = unknown> {
    * that offers none still takes any key by name in a session's `settings` and `env`.
    */
   readonly settings?: HarnessSettingsSchema;
+  /** Feature `session.create.settings`: it takes a session's own settings and variables (`RunSpec.settings`, `.env`). */
+  readonly runSettings?: boolean;
+  /**
+   * Feature `session.create.aliases`: the variable it reads for the model of each of its own roles
+   * (`RunAliases`, through `runAliasEnv`). A kind without it has no such roles and takes no aliases.
+   */
+  readonly roleVariable?: (role: string) => string;
   /**
    * The instance's launch settings from its entry (valid against `schema` and the common keys):
    * paths resolved with `ctx.path`, `"env:NAME"` values bound for argv routed through `ctx.secrets`,

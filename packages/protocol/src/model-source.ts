@@ -446,12 +446,11 @@ export function sameModelProcess(a: ModelProcessSettings | undefined, b: ModelPr
 export type ModelLaunch = 'open' | 'own-process';
 
 /**
- * Explicit ACP flavor of a harness instance (`inst.flavor`, or `inst.launch.flavor` when `inst.kind === 'acp'`).
- * Never inferred from the instance's name or command basename: an ACP instance with no configured
- * `flavor` has `undefined` and is never matched by a flavor name.
+ * Explicit flavor of a harness instance (`inst.flavor`, or `inst.launch.flavor`): a kind whose module
+ * takes one (ACP's agents) names it in the entry. Never inferred from the instance's name or command
+ * basename: an instance with no configured `flavor` has `undefined` and is never matched by a flavor name.
  */
 export function acpInstanceFlavor(inst: { kind: string; flavor?: unknown; launch?: unknown }): string | undefined {
-  if (inst.kind !== 'acp') return undefined;
   if (typeof inst.flavor === 'string' && inst.flavor !== '') return inst.flavor;
   const f = (inst.launch as { flavor?: unknown } | undefined)?.flavor;
   return typeof f === 'string' && f !== '' ? f : undefined;

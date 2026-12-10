@@ -50,6 +50,7 @@ const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.inclu
 
 export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
   kind: 'acp',
+  runSettings: true,
   schema: Instance,
   declares: ACP_DECLARATIONS,
   // Antigravity reads user skills in `~/.gemini/config/skills` (and the shared `~/.agents/skills`).

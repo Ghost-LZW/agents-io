@@ -14,7 +14,7 @@ const saved = (r: ReturnType<typeof savePreset>): Preset[] => {
 };
 
 describe('presets', () => {
-  it('saved and read back as saved; the same name in the same scope replaced in its place, in another scope kept apart #presets', () => {
+  it('saved and read back as saved; the same name in the same scope replaced in its place, in another scope kept apart #presets #HS-4', () => {
     let ps: Preset[] = [];
     ps = saved(savePreset(ps, { preset: { name: '快速 fast', scope: {}, kind: 'claude-code', model: 'sonnet', effort: 'low', aliases: { subagent: 'claude-haiku-4-5' }, settings: { 'permissions.defaultMode': 'plan' }, env: { A: 'x', ANTHROPIC_API_KEY: { secret: 'gw-key' } } } }, 10, schema));
     ps = saved(savePreset(ps, { preset: { name: '快速 fast', scope: { machine: 'box-a' }, kind: 'claude-code', provider: 'endpoint:gw' } }, 11, schema));
@@ -30,7 +30,7 @@ describe('presets', () => {
     expect(removePreset(ps, { name: 'deep', scope: { machine: 'box-a' } })).toMatchObject({ ok: false, code: 'not_found' });
   });
 
-  it('one default per scope: saving one clears the other of its scope only; a machine\'s default over all machines\' #presets', () => {
+  it('one default per scope: saving one clears the other of its scope only; a machine\'s default over all machines\' #presets #HS-4', () => {
     let ps: Preset[] = [];
     ps = saved(savePreset(ps, { preset: { name: 'a', scope: {}, kind: 'claude-code', default: true } }, 1));
     ps = saved(savePreset(ps, { preset: { name: 'm', scope: { machine: 'box-a' }, kind: 'claude-code', default: true } }, 2));
@@ -42,7 +42,7 @@ describe('presets', () => {
     expect(defaultPresetFor([], 'local')).toBeUndefined();
   });
 
-  it('from renames or moves one in one change; refused when it is not there or the new name is taken there #presets', () => {
+  it('from renames or moves one in one change; refused when it is not there or the new name is taken there #presets #HS-4', () => {
     let ps: Preset[] = [];
     ps = saved(savePreset(ps, { preset: { name: 'a', scope: {}, kind: 'claude-code' } }, 1));
     ps = saved(savePreset(ps, { preset: { name: 'b', scope: {}, kind: 'claude-code' } }, 2));
@@ -54,7 +54,7 @@ describe('presets', () => {
     expect(saved(savePreset(ps, { preset: { name: 'b', scope: {}, kind: 'codex' }, from: { name: 'b' } }, 6))).toHaveLength(2);
   });
 
-  it('a credential only by reference, never in clear (and never echoed); a provider only for one machine; names and limits #presets', () => {
+  it('a credential only by reference, never in clear (and never echoed); a provider only for one machine; names and limits #presets #HS-4', () => {
     const plain = savePreset([], { preset: { name: 'p', scope: {}, kind: 'claude-code', env: { ANTHROPIC_API_KEY: 'sk-made-up' } } }, 1, schema);
     expect(plain).toMatchObject({ ok: false, code: 'invalid_frame', fields: ['preset.env'] });
     expect(JSON.stringify(plain)).not.toContain('sk-made-up');
@@ -71,7 +71,7 @@ describe('presets', () => {
     expect(Value.Check(PresetsSaveArgs, { preset: { name: 'p', scope: {}, kind: 'claude-code', other: 1 } })).toBe(false);
   });
 
-  it('a create names one for its machine: that machine\'s first, else the all-machines one #session.create.preset', () => {
+  it('a create names one for its machine: that machine\'s first, else the all-machines one #session.create.preset #HS-4', () => {
     let ps: Preset[] = [];
     ps = saved(savePreset(ps, { preset: { name: 'p', scope: {}, kind: 'claude-code', effort: 'low' } }, 1));
     ps = saved(savePreset(ps, { preset: { name: 'p', scope: { machine: 'box-a' }, kind: 'claude-code', effort: 'high' } }, 2));

@@ -35,7 +35,7 @@ export interface SkillProfilePlan {
   /** herdr's integration of the harness (`SkillDirSpec.herdr`) and the variable that names this dir to it. */
   herdr?: { target: string; env?: string };
   /** agents-io's session hook of the harness (`SkillDirSpec.sessionHook`). */
-  sessionHook?: 'claude-code' | 'codex' | 'agy';
+  sessionHook?: string;
   state?: 'missing' | 'not_applicable';
   reasonCode?: string;
   reason?: string;

@@ -358,21 +358,46 @@ async function features(socketPath: string): Promise<string[]> {
  * `client.opId` (core-slimming G11, after the registry) and `attention` (G7), and later ones (`waits`).
  */
 const KERNEL_HELLO = [
-  'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras', 'callouts.outbound', 'callouts.contact',
-  'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
-  'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
-  'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+  'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras',
+  'callouts.outbound', 'callouts.contact', 'inbound.redispatch', 'host.takeover', 'explain.chain',
+  'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
+  'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history',
+  'item.tool', 'deliver.update', 'conversation.create', 'message.ack', 'schedules', 'history',
+  'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place',
+  'session.create.aliases', 'session.create.settings', 'session.create.provider', 'session.create.preset',
+  'session.create.preset.default', 'presets', 'providers', 'providers.candidates', 'settings.usage',
+  'harness.settings', 'settings.defaults', 'models', 'session.pane', 'session.config', 'sessions.past',
+  'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history',
+  'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit',
+  'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff',
+  'session.files', 'dispatches', 'session.item.diff', 'session.item.full', 'session.item.children',
+  'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed',
+  'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
+  'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
   it('the kernel\'s features, in order, as before the registry (external.mcp is the external MCP module\'s); hello lists them (filtered as before) with no module, and with the external MCP endpoint off', async () => {
     expect(FEATURES).toEqual([
-      'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras', 'callouts.outbound', 'callouts.contact', 'resolve.onBehalfOf',
-      'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
-      'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
-      'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+      'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras',
+      'callouts.outbound', 'callouts.contact', 'resolve.onBehalfOf', 'inbound.redispatch', 'host.takeover',
+      'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external',
+      'session.compact', 'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope',
+      'reply.check', 'callout.history', 'item.tool', 'deliver.update', 'conversation.create', 'message.ack',
+      'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs',
+      'session.front', 'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement',
+      'session.create.place', 'session.create.aliases', 'session.create.settings', 'session.create.provider',
+      'session.create.preset', 'session.create.preset.default', 'presets', 'providers', 'providers.candidates',
+      'settings.usage', 'harness.settings', 'settings.defaults', 'models', 'session.pane', 'session.config',
+      'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt',
+      'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context',
+      'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules',
+      'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.item.full',
+      'session.item.children', 'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting',
+      'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond',
+      'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
+      'turn.not_started', 'client.keys',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);

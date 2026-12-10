@@ -5,7 +5,7 @@ import { SETTINGS_SCHEMA } from '../src/settings-schema.gen.js';
 
 /* Feature `harness.settings`: the module's schema, generated from what the harness publishes (scripts/refresh-harness-settings.mjs). */
 describe('claude-code settings schema', () => {
-  it('reads as a HarnessSettingsSchema: each key once, the common ones first in their order #harness.settings', () => {
+  it('reads as a HarnessSettingsSchema: each key once, the common ones first in their order #harness.settings #HS-1', () => {
     expect(Value.Check(HarnessSettingsSchema, SETTINGS_SCHEMA)).toBe(true);
     expect(SETTINGS_SCHEMA.kind).toBe('claude-code');
     const ids = SETTINGS_SCHEMA.settings.map((s) => `${s.in}:${s.key}`);
@@ -18,7 +18,7 @@ describe('claude-code settings schema', () => {
 });
 
 describe('claude-code settings schema: what it holds', () => {
-  it('settings.json keys by dotted path and the documented variables, credentials marked', () => {
+  it('settings.json keys by dotted path and the documented variables, credentials marked #HS-1', () => {
     const by = (key: string, where = 'settings') => SETTINGS_SCHEMA.settings.find((s) => s.key === key && s.in === where);
     expect(by('permissions.defaultMode')).toMatchObject({ type: 'enum', common: 1 });
     expect(by('CLAUDE_CODE_SUBAGENT_MODEL', 'env')).toMatchObject({ common: 2 });

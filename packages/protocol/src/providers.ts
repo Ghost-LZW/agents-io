@@ -142,7 +142,8 @@ export interface ProvidersAnswer {
 export interface ProviderCandidate {
   /** What `providers.add` takes: the file or the home, `~/…` under the machine's home. */
   path: string;
-  kind: 'claude-code' | 'codex';
+  /** The harness kind it is a provider of, as `MachineProvider.kind`. */
+  kind: string;
   shape: 'settings-file' | 'config-home';
   /** The id it would have once added. */
   id: string;
@@ -331,21 +332,21 @@ export function valuesOf(doc: unknown, schema?: Pick<HarnessSettingsSchema, 'set
 }
 
 /**
- * A setting's category, from its key alone (the schemas publish none): a settings key by its
- * first segment when the schema has several under it (`permissions`, `sandbox`, `hooks`), a variable
- * by its family (`ANTHROPIC_*` model and endpoint, `OTEL_*` telemetry, cloud providers, proxy and
- * network, `MCP_*`), the rest `general`. Shown as group headings; never decides what applies.
+ * A setting's category, from its key alone, for one whose module names none (`HarnessSetting.category`:
+ * a harness's own variables are its module's to group): a settings key by its first segment when the
+ * schema has several under it (`permissions`, `sandbox`, `hooks`), a variable by its family
+ * (`ANTHROPIC_*` model and endpoint, `OTEL_*` telemetry, cloud providers, proxy and network, `MCP_*`),
+ * the rest `general`. Shown as group headings; never decides what applies.
  */
 export function settingCategory(s: Pick<HarnessSetting, 'key' | 'in'>, siblings?: ReadonlyMap<string, number>): string {
   const k = s.key;
   if (s.in === 'env') {
-    if (/^(ANTHROPIC_(BASE_URL|AUTH_TOKEN|API_KEY|MODEL|DEFAULT_|SMALL_FAST|CUSTOM_)|CLAUDE_CODE_SUBAGENT_MODEL|OPENAI_|CODEX_|MAX_THINKING|CLAUDE_CODE_MAX_OUTPUT|CLAUDE_CODE_EFFORT)/.test(k)) return 'model';
-    if (/^(OTEL_|CLAUDE_CODE_ENABLE_TELEMETRY|DISABLE_TELEMETRY|DISABLE_ERROR_REPORTING)/.test(k)) return 'telemetry';
+    if (/^(ANTHROPIC_(BASE_URL|AUTH_TOKEN|API_KEY|MODEL|DEFAULT_|SMALL_FAST|CUSTOM_)|OPENAI_|MAX_THINKING)/.test(k)) return 'model';
+    if (/^(OTEL_|DISABLE_TELEMETRY|DISABLE_ERROR_REPORTING)/.test(k)) return 'telemetry';
     if (/(BEDROCK|VERTEX|FOUNDRY|AWS_|GOOGLE_|CLOUD_ML|ANTHROPIC_FOUNDRY)/.test(k)) return 'cloud';
     if (/(PROXY|_CA_|CERT|NODE_EXTRA|MTLS|CLIENT_KEY)/.test(k)) return 'network';
     if (/^(MCP_|ENABLE_TOOL_SEARCH|MAX_MCP)/.test(k)) return 'mcp';
-    if (/^(BASH_|CLAUDE_BASH|CLAUDE_CODE_SHELL|SHELL)/.test(k)) return 'shell';
-    if (/^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_(TMPDIR|DATA|CONFIG))/.test(k)) return 'files';
+    if (/^(BASH_|SHELL)/.test(k)) return 'shell';
     return 'env';
   }
   const top = k.split('.')[0]!;

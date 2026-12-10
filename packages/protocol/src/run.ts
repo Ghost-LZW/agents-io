@@ -127,21 +127,13 @@ export function isRoleModelId(v: unknown): v is string {
   return true;
 }
 
-/** The variable a harness kind reads for each role of `RunAliases`: Claude Code's only (others have none). */
-const ALIAS_ENV: Readonly<Record<string, (role: string) => string>> = {
-  'claude-code': (role) => (role === 'subagent' ? 'CLAUDE_CODE_SUBAGENT_MODEL' : `ANTHROPIC_DEFAULT_${role.toUpperCase()}_MODEL`),
-};
-
-/** Whether a harness kind takes `RunAliases` (feature `session.create.aliases`). */
-export const takesRunAliases = (kind: string | undefined): boolean => kind !== undefined && Object.hasOwn(ALIAS_ENV, kind);
-
 /**
- * The environment `aliases` set for a harness of `kind`: each role's variable to its model id. A
- * role or a value of another shape is left out (the schema refused it already where it came in); a
- * kind that takes none gives none.
+ * The environment `aliases` set for a harness whose module reads `roleVariable` for each role
+ * (`HarnessModule.roleVariable`): each role's variable to its model id. A role or a value of another
+ * shape is left out (the schema refused it already where it came in); a kind without roles gives none.
  */
-export function runAliasEnv(kind: string | undefined, aliases: Readonly<Record<string, string>> | undefined): Record<string, string> {
-  const to = kind !== undefined && Object.hasOwn(ALIAS_ENV, kind) ? ALIAS_ENV[kind] : undefined;
+export function runAliasEnv(roleVariable: ((role: string) => string) | undefined, aliases: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  const to = roleVariable;
   const out: Record<string, string> = {};
   if (!to || !aliases) return out;
   const key = new RegExp(RUN_ALIAS_KEY);
