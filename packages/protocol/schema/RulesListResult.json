@@ -134,23 +134,31 @@
                 "items": {
                   "anyOf": [
                     {
-                      "const": "tool_approval",
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "const": "tool_approval",
+                          "type": "string"
+                        },
+                        {
+                          "const": "file_change",
+                          "type": "string"
+                        },
+                        {
+                          "const": "permissions",
+                          "type": "string"
+                        },
+                        {
+                          "const": "question",
+                          "type": "string"
+                        },
+                        {
+                          "const": "elicitation",
+                          "type": "string"
+                        }
+                      ]
                     },
                     {
-                      "const": "file_change",
-                      "type": "string"
-                    },
-                    {
-                      "const": "permissions",
-                      "type": "string"
-                    },
-                    {
-                      "const": "question",
-                      "type": "string"
-                    },
-                    {
-                      "const": "elicitation",
+                      "const": "problem",
                       "type": "string"
                     }
                   ]

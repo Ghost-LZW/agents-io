@@ -2094,23 +2094,31 @@
                   "items": {
                     "anyOf": [
                       {
-                        "const": "tool_approval",
-                        "type": "string"
+                        "anyOf": [
+                          {
+                            "const": "tool_approval",
+                            "type": "string"
+                          },
+                          {
+                            "const": "file_change",
+                            "type": "string"
+                          },
+                          {
+                            "const": "permissions",
+                            "type": "string"
+                          },
+                          {
+                            "const": "question",
+                            "type": "string"
+                          },
+                          {
+                            "const": "elicitation",
+                            "type": "string"
+                          }
+                        ]
                       },
                       {
-                        "const": "file_change",
-                        "type": "string"
-                      },
-                      {
-                        "const": "permissions",
-                        "type": "string"
-                      },
-                      {
-                        "const": "question",
-                        "type": "string"
-                      },
-                      {
-                        "const": "elicitation",
+                        "const": "problem",
                         "type": "string"
                       }
                     ]
@@ -2611,6 +2619,10 @@
                   "type": "string"
                 }
               ]
+            },
+            "letterKind": {
+              "const": "problem",
+              "type": "string"
             },
             "riskLevel": {
               "anyOf": [
@@ -3241,6 +3253,10 @@
         },
         "expect": {
           "const": "none",
+          "type": "string"
+        },
+        "kind": {
+          "const": "problem",
           "type": "string"
         }
       }
@@ -4559,6 +4575,10 @@
         },
         "nobody": {
           "type": "boolean"
+        },
+        "letterKind": {
+          "const": "problem",
+          "type": "string"
         },
         "limit": {
           "minimum": 1,

@@ -501,6 +501,10 @@
           }
         }
       ]
+    },
+    "letterKind": {
+      "const": "problem",
+      "type": "string"
     }
   }
 }

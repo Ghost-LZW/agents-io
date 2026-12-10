@@ -108,6 +108,10 @@
     "nobody": {
       "type": "boolean"
     },
+    "letterKind": {
+      "const": "problem",
+      "type": "string"
+    },
     "limit": {
       "minimum": 1,
       "maximum": 500,
