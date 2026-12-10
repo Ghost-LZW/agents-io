@@ -52,6 +52,9 @@ describe('aio skill specification #SK-1', () => {
     expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: rules for your own session.');
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a one-line letter to the owner');
     expect(AIO_SKILL_TEXT).toContain('`aio --help` lists everything else.');
+    // A problem is a letter of its own kind (`aio tell owner --kind problem`), and #207's read of another session.
+    expect(AIO_SKILL_TEXT).toContain('- `aio tell owner --kind problem <line>`: tell the owner what is wrong with your task or environment.');
+    expect(AIO_SKILL_TEXT).toContain('- `aio session read <session>`:');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {

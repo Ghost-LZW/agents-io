@@ -535,6 +535,72 @@ describe('agent session-scoped IO rules and letters to owner (decision 70)', () 
     ).rejects.toMatchObject({ code: 'forbidden' });
   });
 
+  it('a letter can carry a kind: a problem reaches the owner as a problem, rules match it by when.kinds, items.list filters by it', async () => {
+    const w = await daemon({
+      raw: {
+        rules: [
+          {
+            id: 'letters',
+            on: ['letter'],
+            steps: [
+              { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
+              { after: '0s', target: { kind: 'channel', channel: 'fake', account: 'default', conversationId: 'letters-dm' }, standing: 'observe' },
+            ],
+          },
+          {
+            id: 'problems',
+            on: ['letter'],
+            when: { kinds: ['problem'] },
+            steps: [{ after: '0s', target: { kind: 'channel', channel: 'fake', account: 'default', conversationId: 'problems-dm' }, standing: 'observe' }],
+          },
+        ],
+      },
+    });
+    const ownerClient = await w.client();
+    await ownerClient.createSession({ sessionKey: 's:writer' });
+    await ownerClient.createSession({ sessionKey: 's:other' });
+    const { client: writerClient } = await connectSession(w, 's:writer');
+
+    const plain = await writerClient.tell({ target: 'owner', line: 'Nightly build is green' });
+    expect(plain.delivery).toBe('delivered');
+    const problem = await writerClient.tell({ target: 'owner', line: 'The deploy key in ~/.ssh is refused by the mirror', kind: 'problem' });
+    expect(problem.delivery).toBe('delivered');
+
+    // The rule naming the kind takes only the problem; the rule naming none takes both letters. The channel says "Problem:".
+    await until(() => w.chat.sent.some((m) => m.route.conversationId === 'problems-dm'));
+    await until(() => w.chat.sent.filter((m) => m.route.conversationId === 'letters-dm').length === 2);
+    const toProblems = w.chat.sent.filter((m) => m.route.conversationId === 'problems-dm');
+    expect(toProblems).toHaveLength(1);
+    expect(toProblems[0]!.msg.text).toContain('Problem: The deploy key in ~/.ssh is refused by the mirror');
+    expect(w.chat.sent.some((m) => m.route.conversationId === 'letters-dm' && m.msg.text.includes('Problem: '))).toBe(true);
+    expect(w.chat.sent.some((m) => m.route.conversationId === 'letters-dm' && m.msg.text.includes('Nightly build is green') && !m.msg.text.includes('Problem'))).toBe(true);
+
+    // The owner's feed row carries the kind.
+    const feed = await ownerClient.noticesRead({});
+    const rows = feed.notices.filter((n) => n.block.event === 'notice' && n.block.code === 'tell');
+    expect(rows.find((n) => n.block.event === 'notice' && n.block.text.includes('deploy key'))?.block).toMatchObject({ letterKind: 'problem' });
+    expect(rows.find((n) => n.block.event === 'notice' && n.block.text.includes('Nightly'))?.block).not.toHaveProperty('letterKind');
+
+    // items.list: every item shows the kind; `letterKind` keeps only those letters.
+    const all = await ownerClient.itemsList({});
+    expect(all.items.find((i) => i.summary?.includes('deploy key'))).toMatchObject({ kind: 'tell', letterKind: 'problem' });
+    const problems = await ownerClient.itemsList({ letterKind: 'problem' });
+    expect(problems.items.map((i) => i.summary)).toEqual(['The deploy key in ~/.ssh is refused by the mirror']);
+    await expect(ownerClient.itemsList({ letterKind: 'nonsense' as 'problem' })).rejects.toMatchObject({ code: expect.stringMatching(/bad_request|invalid_frame/) });
+
+    // A kind belongs to a letter to the owner only; an unknown kind is refused.
+    await expect(writerClient.tell({ target: 's:other', line: 'not a letter', kind: 'problem' })).rejects.toMatchObject({ code: 'bad_request' });
+
+    // A letter kind in when.kinds needs `letter` in `on`; rules.test takes the kind.
+    await expect(
+      ownerClient.rulesAdd({ id: 'bad-kinds', on: ['request'], when: { kinds: ['problem'] }, steps: [{ target: { kind: 'inbox' } }] }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    const plainPlan = await ownerClient.rulesTest({ event: 'letter', sessionKey: 's:writer' });
+    expect(plainPlan.matched.map((m) => m.ruleId)).not.toContain('problems');
+    const problemPlan = await ownerClient.rulesTest({ event: 'letter', sessionKey: 's:writer', letterKind: 'problem' });
+    expect(problemPlan.matched.map((m) => m.ruleId)).toEqual(expect.arrayContaining(['letters', 'problems']));
+  });
+
   it('enforces tenant isolation (TN-1): a session in Tenant A sees only Tenant A owner channel destinations and its letters reach only Tenant A owner #IR-6 #IR-7 #TN-1', async () => {
     const tenantA = await daemon({
       raw: {

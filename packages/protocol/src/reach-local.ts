@@ -31,6 +31,9 @@ export const LISTEN_KINDS = ['tell', 'session', 'timer', 'ask', 'answer', 'mail'
 export const LISTEN_CHANNELS = ['queue', 'wait', 'exit', 'input', 'line'] as const;
 
 /** Bounds & defaults for listening, tell/ask, and timers. */
+/** The kinds a letter to the owner may carry (`LetterKind` in wait.ts, the same list): `aio tell owner --kind problem`. */
+export const LETTER_KINDS = ['problem'] as const;
+
 export const LISTEN_LIMITS = {
   /** Maximum active listeners per target session. */
   perTarget: 3,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   LISTEN_KINDS,
+  LETTER_KINDS,
   LISTEN_LIMITS,
   cleanOneLine,
   type CallerLimits,
@@ -324,6 +325,14 @@ export class KernelListen {
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
     const self = agentSessionOf(origin);
     const clientId = clientKeyIdOfOrigin(origin);
+    // A letter's kind (`problem`): only a letter to the owner has one.
+    if (f.kind !== undefined) {
+      if (f.target !== 'owner') return fail('bad_request', `kind ${JSON.stringify(f.kind)} is for a letter to the owner (target "owner"), not a tell to ${f.target}`);
+      if (!(LETTER_KINDS as readonly string[]).includes(f.kind)) {
+        return fail('bad_request', `unknown letter kind ${JSON.stringify(f.kind)} (valid: ${LETTER_KINDS.join(', ')})`);
+      }
+    }
+    const letterKind = f.kind !== undefined ? { letterKind: f.kind } : {};
     if (clientId !== undefined) {
       // CK-2 / IR-7: a scoped client key with `tell:owner` may only send a hardened one-line owner letter.
       if (f.target !== 'owner') {
@@ -363,7 +372,7 @@ export class KernelListen {
         ...(f.hop !== undefined ? { hop: f.hop } : {}),
       });
       if (!lim.ok) return this.refused(lim);
-      const seqs = this.d.waits.addOwnerNotice(id, { code: 'tell', text: cleaned, target: from.slice(0, 512) }, '');
+      const seqs = this.d.waits.addOwnerNotice(id, { code: 'tell', text: cleaned, target: from.slice(0, 512), ...letterKind }, '');
       if (!seqs.length && !this.d.waits.hasOwnerNotice(id)) {
         const res: SessionTellResult = { delivery: 'unknown_recipient', reason: 'no owner feed configured' };
         return ok(res);
@@ -423,7 +432,7 @@ export class KernelListen {
         if (!lim.ok) return this.refused(lim);
         const seqs = this.d.waits.addOwnerNotice(
           id,
-          { code: 'tell', text: cleaned, target: self.slice(0, 512) },
+          { code: 'tell', text: cleaned, target: self.slice(0, 512), ...letterKind },
           self.includes(':') ? self : '',
         );
         if (!seqs.length && !this.d.waits.hasOwnerNotice(id)) {
@@ -437,7 +446,7 @@ export class KernelListen {
       const text = f.body ? `${f.line}\n\n${f.body}` : f.line;
       const seqs = this.d.waits.addOwnerNotice(
         id,
-        { code: 'tell', text: text.slice(0, 2000), ...(from ? { target: from.slice(0, 512) } : {}) },
+        { code: 'tell', text: text.slice(0, 2000), ...(from ? { target: from.slice(0, 512) } : {}), ...letterKind },
         from && from.includes(':') ? from : '',
       );
       if (!seqs.length) {

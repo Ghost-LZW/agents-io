@@ -54,7 +54,7 @@ export function formatItemLines(r: ItemsListAnswer): string[] {
   if (r.items.length === 0) return ['(no items)'];
   const lines = r.items.map((item: IoItemRecord) => {
     const at = new Date(item.at).toISOString();
-    const kindCode = item.code ? `${item.kind}:${item.code}` : item.kind;
+    const kindCode = `${item.code ? `${item.kind}:${item.code}` : item.kind}${item.letterKind ? `:${item.letterKind}` : ''}`;
     const fromParts: string[] = [];
     if (item.from.channel) fromParts.push(`${item.from.channel}${item.from.account ? `/${item.from.account}` : ''}`);
     if (item.from.sender) fromParts.push(item.from.sender);

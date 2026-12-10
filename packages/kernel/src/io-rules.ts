@@ -21,6 +21,7 @@ import {
   type HumanResolver,
   type IoEventKind,
   type IoNoticeUpstream,
+  type LetterKind,
   type IoRule,
   type IoRuleCondition,
   type IoRuleDraft,
@@ -81,6 +82,7 @@ import {
   lowerLegacyRules,
   normalizeLegacySegment,
   planIoEvent,
+  requestKindsOf,
   sessionRuleIdPrefix,
   sortRules,
   validateRuleDraft,
@@ -1377,8 +1379,9 @@ function formatDecisionSummary(decision: Decision): string {
 }
 
 function effectiveKindsForRule(rule: IoRule): RequestKind[] {
-  if (rule.when?.kinds && rule.when.kinds.length > 0) {
-    return rule.when.kinds.filter((k) => ALLOWED_AGENT_KINDS.has(k));
+  const requestKinds = rule.when?.kinds ? requestKindsOf(rule.when.kinds) : [];
+  if (requestKinds.length > 0) {
+    return requestKinds.filter((k) => ALLOWED_AGENT_KINDS.has(k));
   }
   if (rule.on.includes('request')) return ['tool_approval', 'file_change', 'question', 'elicitation'];
   const out: RequestKind[] = [];
@@ -2111,6 +2114,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     category: FeedDeliveryCategory;
     sessionKey?: string;
     noticeCode?: string;
+    /** A letter's kind (`problem`), matched by `when.kinds`. */
+    letterKind?: LetterKind;
     critical?: boolean;
     durationMs?: number;
     fromWait?: boolean;
@@ -2155,6 +2160,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(callerWaiting ? { callerWaiting: true } : {}),
         upstream,
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+        ...(args.letterKind !== undefined ? { letterKind: args.letterKind } : {}),
         isOwner: ownerEligible,
       },
       {
@@ -2270,7 +2276,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
           if (w.origin !== undefined && (!origin || !w.origin.includes(origin))) continue;
           if (w.watched !== undefined && Boolean(watched) !== w.watched) continue;
           if (w.hasWaiter !== undefined && Boolean(hasWaiter) !== w.hasWaiter) continue;
-          if (w.kinds !== undefined && noticeReqKind !== undefined && !w.kinds.includes(noticeReqKind)) continue;
+          const reqKinds = w.kinds !== undefined ? requestKindsOf(w.kinds) : [];
+          if (reqKinds.length > 0 && noticeReqKind !== undefined && !reqKinds.includes(noticeReqKind)) continue;
         }
         const targets: Array<Extract<IoRuleTarget, { kind: 'channel' }>> = [];
         if (rule.legacyFeedChannelTarget) {
@@ -2295,10 +2302,12 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return out;
     }
 
+    const letterKind = args.notice.block.event === 'notice' ? args.notice.block.letterKind : undefined;
     const { channelSteps } = this.planNotice({
       category: args.category,
       sessionKey: args.sessionKey,
       ...(noticeCode !== undefined ? { noticeCode } : {}),
+      ...(letterKind !== undefined ? { letterKind } : {}),
       critical: args.critical,
       ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
       ...(args.notice.wait !== null ? { fromWait: true } : {}),
@@ -3183,6 +3192,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     category: FeedDeliveryCategory;
     sessionKey: string;
     noticeCode?: string;
+    letterKind?: LetterKind;
     text: string;
     durationMs?: number;
     fromWait?: boolean;
@@ -3211,6 +3221,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         category: args.category,
         sessionKey: args.sessionKey,
         ...(args.noticeCode !== undefined ? { noticeCode: args.noticeCode } : {}),
+        ...(args.letterKind !== undefined ? { letterKind: args.letterKind } : {}),
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
         ...(args.fromWait !== undefined ? { fromWait: args.fromWait } : {}),
         ...(args.upstream !== undefined ? { upstream: args.upstream } : {}),

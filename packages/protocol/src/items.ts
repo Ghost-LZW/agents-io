@@ -2,6 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { ITEMS_LIMIT_MAX } from './items-format.js';
 import { ChannelPlace } from './places.js';
 import { IoNoticeUpstream } from './rules.js';
+import { LetterKind } from './wait.js';
 
 export * from './items-format.js';
 
@@ -149,6 +150,8 @@ export const IoItemRecord = Type.Object(
     destinations: Type.Array(IoItemDestination),
     wentToNobody: Type.Boolean(),
     upstream: Type.Optional(IoNoticeUpstream),
+    /** A letter to the owner with a kind (`aio tell owner --kind problem`). */
+    letterKind: Type.Optional(LetterKind),
   },
   { additionalProperties: true },
 );
@@ -162,6 +165,8 @@ export const ItemsListQueryFields = {
   sessionKey: Type.Optional(Type.String({ minLength: 1 })),
   addressee: Type.Optional(Type.String({ minLength: 1 })),
   nobody: Type.Optional(Type.Boolean()),
+  /** Only letters of this kind (`problem`): what agents reported as wrong. */
+  letterKind: Type.Optional(LetterKind),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEMS_LIMIT_MAX })),
   cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
 };

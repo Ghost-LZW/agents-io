@@ -11,6 +11,7 @@ import {
   type IoRule,
   type IoRuleCondition,
   type IoRuleDraft,
+  type IoRuleKind,
   type IoRuleExecutionPlan,
   type IoRulePlannedStep,
   type IoRuleSkippedStep,
@@ -22,6 +23,7 @@ import {
   type IoRuleTestResult,
   type IoRuleTestSample,
   type IoSessionOrigin,
+  type LetterKind,
   type RequestKind,
   type RequestRiskLevel,
 } from '@agents-io/protocol';
@@ -71,6 +73,27 @@ const REQUEST_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question'])
 const APPROVAL_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions']);
 const QUESTION_REQUEST_KINDS = new Set<RequestKind>(['question', 'elicitation']);
 const ALL_REQUEST_KINDS = new Set<string>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
+const ALL_LETTER_KINDS = new Set<string>(['problem']);
+
+/** The request kinds `when.kinds` names (it may also name letter kinds). */
+export function requestKindsOf(kinds: readonly IoRuleKind[]): RequestKind[] {
+  return kinds.filter((k): k is RequestKind => ALL_REQUEST_KINDS.has(k));
+}
+
+/** The letter kinds `when.kinds` names. */
+export function letterKindsOf(kinds: readonly IoRuleKind[]): LetterKind[] {
+  return kinds.filter((k): k is LetterKind => ALL_LETTER_KINDS.has(k));
+}
+
+/**
+ * Whether `when.kinds` lets a letter of `letterKind` through: a rule naming no letter kind takes every letter
+ * (as before letters had kinds); one naming some takes only letters of those kinds.
+ */
+export function letterKindAllowed(kinds: readonly IoRuleKind[] | undefined, letterKind: LetterKind | undefined): boolean {
+  if (!kinds) return true;
+  const wanted = letterKindsOf(kinds);
+  return wanted.length === 0 || (letterKind !== undefined && wanted.includes(letterKind));
+}
 const AGENT_ANSWERABLE_KINDS: readonly RequestKind[] = ['tool_approval', 'file_change', 'question', 'elicitation'];
 const ALL_RISK_LEVELS = new Set<string>(['low', 'medium', 'high']);
 
@@ -365,12 +388,15 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       if (!Array.isArray(w.kinds) || w.kinds.length === 0) {
         return bad('when.kinds must be a non-empty array');
       }
-      const kinds: RequestKind[] = [];
+      const kinds: IoRuleKind[] = [];
       for (const k of w.kinds) {
-        if (typeof k !== 'string' || !ALL_REQUEST_KINDS.has(k)) {
-          return bad(`invalid request kind ${JSON.stringify(k)} in when.kinds`);
+        if (typeof k !== 'string' || (!ALL_REQUEST_KINDS.has(k) && !ALL_LETTER_KINDS.has(k))) {
+          return bad(`invalid kind ${JSON.stringify(k)} in when.kinds (a request kind, or a letter kind: problem)`);
         }
-        if (!kinds.includes(k as RequestKind)) kinds.push(k as RequestKind);
+        if (ALL_LETTER_KINDS.has(k) && !on.includes('letter')) {
+          return bad(`when.kinds ${JSON.stringify(k)} is a letter kind: rule.on must include "letter"`);
+        }
+        if (!kinds.includes(k as IoRuleKind)) kinds.push(k as IoRuleKind);
       }
       out.kinds = kinds;
     }
@@ -1241,8 +1267,9 @@ function eventMatchesRule(rule: IoRule, sample: IoRuleTestSample, noticeCode?: s
 }
 
 export function effectiveAgentKindsForRule(rule: IoRule): RequestKind[] {
-  if (rule.when?.kinds) {
-    return rule.when.kinds.filter((k) => k !== 'permissions');
+  const requestKinds = rule.when?.kinds ? requestKindsOf(rule.when.kinds) : [];
+  if (requestKinds.length > 0) {
+    return requestKinds.filter((k) => k !== 'permissions');
   }
   if (rule.on.includes('request')) return [...AGENT_ANSWERABLE_KINDS];
   const out: RequestKind[] = [];
@@ -1295,14 +1322,16 @@ function matchCondition(
   }
 
   const isRequest = REQUEST_EVENTS.has(sample.event);
+  if (sample.event === 'letter' && !letterKindAllowed(w.kinds, sample.letterKind)) return { matched: false };
+  const requestKinds = w.kinds !== undefined ? requestKindsOf(w.kinds) : [];
   if (isRequest) {
-    if (w.kinds !== undefined) {
+    if (requestKinds.length > 0) {
       if (sample.requestKind !== undefined) {
-        if (!w.kinds.includes(sample.requestKind)) return { matched: false };
+        if (!requestKinds.includes(sample.requestKind)) return { matched: false };
       } else if (sample.event === 'approval') {
-        if (!w.kinds.some((k) => APPROVAL_REQUEST_KINDS.has(k))) return { matched: false };
+        if (!requestKinds.some((k) => APPROVAL_REQUEST_KINDS.has(k))) return { matched: false };
       } else if (sample.event === 'question') {
-        if (!w.kinds.some((k) => QUESTION_REQUEST_KINDS.has(k))) return { matched: false };
+        if (!requestKinds.some((k) => QUESTION_REQUEST_KINDS.has(k))) return { matched: false };
       } else {
         // Generic `event: 'request'` without `requestKind` cannot satisfy a `when.kinds` filter.
         return { matched: false };

@@ -2771,7 +2771,9 @@ export class FeedDeliverer {
       const clean = redactLine(b.text).trim();
       if (b.code === 'tell') {
         const who = sessionKey ? `[${this.d.agentOf(sessionKey) ?? sessionKey}] ` : '';
-        return truncateUtf16(`${who}${clean}`, 2000);
+        // A letter with a kind says so first: the owner sees a problem as a problem wherever the letter goes.
+        const kind = b.letterKind === 'problem' ? 'Problem: ' : '';
+        return truncateUtf16(`${who}${kind}${clean}`, 2000);
       }
       if (
         b.code === 'turn.failed' ||
