@@ -128,6 +128,22 @@ export class Observer {
     return this.scanned ? this.staleState : undefined;
   }
 
+  /**
+   * `observe.choose`: a person chose `nativeId` for the unbound terminal agent `ref` among the
+   * conversations its entry offered; bound, then a scan lists it (and tells the host links).
+   */
+  async choose(ref: string, nativeId: string): Promise<{ ok: true; value: { ref: string; nativeId: string } } | { ok: false; error: { code: string; message: string; retryable: boolean } }> {
+    if (this.inflight) await this.inflight.catch(() => undefined);
+    const r = this.discovery.choose(ref, nativeId);
+    if (!r.ok) return { ok: false, error: { code: r.code, message: r.message, retryable: false } };
+    const list = await this.scan();
+    const now = list.find((l) => l.entry.ref === ref);
+    if (!now?.entry.bound || now.entry.nativeId !== nativeId) {
+      return { ok: false, error: { code: 'not_bound', message: `${ref} could not be bound to ${nativeId}${now?.entry.note ? `: ${now.entry.note}` : ''}`, retryable: true } };
+    }
+    return { ok: true, value: { ref, nativeId } };
+  }
+
   /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
   ownerAlive(owner: string): boolean {
     return this.discovery.hasLiveOwner(owner);

@@ -187,6 +187,7 @@ export function adoptabilityOf(
   }
   if (!e.bound || e.nativeId === undefined) {
     const reason = classifyUnboundReason(e.note);
+    const candidates = choicesOf(e);
     return {
       ok: false,
       status: 'not_readable',
@@ -194,7 +195,7 @@ export function adoptabilityOf(
       reason,
       message: `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`,
       displayMessage: e.note ?? 'not bound to a transcript',
-      detail: { machine: e.machine, ref: e.ref, reason },
+      detail: { machine: e.machine, ref: e.ref, reason, ...(candidates ? { candidates } : {}) },
     };
   }
   const driven =
@@ -231,11 +232,21 @@ export function adoptabilityOf(
   return { ok: true, status: 'adoptable', nativeId: e.nativeId };
 }
 
-/** Chat availability for one `ObservedView` entry (observe-only §15.5). */
+/**
+ * The conversations an unbound entry could be in, for a person to choose (`ExecObserved.candidates`,
+ * the last written first), when its executor takes a choice (feature `observe.choose`); else undefined.
+ */
+function choicesOf(e: ObservedView): Array<{ nativeId: string; lastAt: number }> | undefined {
+  if (e.bound || !Array.isArray(e.candidates) || !e.candidates.length || e.choose !== true) return undefined;
+  return e.candidates.map((c) => ({ nativeId: c.nativeId, lastAt: c.lastAt }));
+}
+
+/** Chat availability for one `ObservedView` entry (observe-only §15.5): unbound among several conversations, the choices. */
 export function chatAvailabilityOf(e: ObservedView): ChatAvailability {
   const v = adoptabilityOf(e);
   if (v.ok) return { status: v.status };
-  return { status: 'not_readable', reason: v.reason, message: v.displayMessage };
+  const candidates = !e.bound && v.code === 'unbound' ? choicesOf(e) : undefined;
+  return { status: 'not_readable', reason: v.reason, message: v.displayMessage, ...(candidates ? { candidates } : {}) };
 }
 
 /** Coalesced in-flight adoptions per kernel+sessionKey so concurrent opens share one `lanes.open`. */
@@ -528,10 +539,13 @@ export async function adoptObservedSession(
       }
     }
   }
+  // A terminal named by ref or pane together with a native id it is not bound to: a person's choice
+  // among the conversations its entry offers (`candidates`, OV-2), told to its executor first.
+  const offers = (e: ObservedView) => !e.bound && (hasRef || hasPane) && (choicesOf(e) ?? []).some((c) => c.nativeId === args.nativeId);
   const hits = list.filter((e) => {
     if (hasRef && e.ref !== args.ref && e.nativeId !== args.ref) return false;
     if (hasPane && !paneMatches(e, args.pane!)) return false;
-    if (hasNative && e.nativeId !== args.nativeId) return false;
+    if (hasNative && e.nativeId !== args.nativeId && !offers(e)) return false;
     return true;
   });
   if (hits.length > 1) {
@@ -542,9 +556,15 @@ export async function adoptObservedSession(
       detail: { matches: hits.map((h) => ({ machine: h.machine, ref: h.ref })) },
     };
   }
-  const e = hits[0];
+  let e = hits[0];
   if (!e) {
     return { ok: false, code: 'not_found', message: 'no matching terminal agent is listed now' };
+  }
+  if (hasNative && offers(e) && adoptabilityOf({ ...e, bound: true, nativeId: args.nativeId! }, { host, ignoreAdoptError: true, forAdopt: true }).ok) {
+    const r = await host.query(e.machineId, 'observe.choose', { ref: e.ref, nativeId: args.nativeId! });
+    if (!r.ok) return { ok: false, code: r.error?.code ?? 'refused', message: `${e.machine}: ${r.error?.message ?? 'the choice was refused'}`, detail: { machine: e.machine, ref: e.ref, nativeId: args.nativeId! } };
+    const { candidates: _c, note: _n, ...rest } = e;
+    e = { ...rest, bound: true, nativeId: args.nativeId! };
   }
   const verdict = adoptabilityOf(e, { host, ignoreAdoptError: true, forAdopt: true });
   if (!verdict.ok) {

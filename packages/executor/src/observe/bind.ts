@@ -299,7 +299,8 @@ export class Binder {
       [...list]
         .sort((a, b) => b.mtimeSec - a.mtimeSec || b.birthSec - a.birthSec)
         .slice(0, CHOICES_MAX)
-        .map((x) => ({ nativeId: x.nativeId, lastAt: Math.round(x.mtimeSec * 1000) }));
+        // To the minute: a conversation being written does not change the list every scan.
+        .map((x) => ({ nativeId: x.nativeId, lastAt: Math.floor(x.mtimeSec / 60) * 60_000 }));
     let c: BindCandidate;
     if (fits.length > 1) {
       // Among multiple candidates written after `p` started, if exactly one was born in `p`'s startup
@@ -380,6 +381,21 @@ export class Binder {
     for (const o of hadBound) this.hadBound.add(o);
     for (const o of hadExplicit) this.hadExplicit.add(o);
     for (const o of hadCleared) this.hadCleared.add(o);
+    return true;
+  }
+
+  /**
+   * A person chose `nativeId` (at `path`) for `owner`, an unbound process whose refusal offered it
+   * (rule 4, `observe.choose`): bound as a guess is (not explicit: it stays while its file does, and
+   * follows a newer conversation as rule 2 does), even on a retired path; refused (false) when a live
+   * process holds that id explicitly or another owner has the file.
+   */
+  choose(owner: string, kind: ObservedKind, nativeId: string, path: string): boolean {
+    const held = this.claims.get(path);
+    if (held && held !== owner) return false;
+    const explicitOwner = this.explicit.get(key(kind, nativeId));
+    if (explicitOwner !== undefined && explicitOwner !== owner) return false;
+    this.claim(owner, path, { kind, nativeId, path, explicit: false });
     return true;
   }
 

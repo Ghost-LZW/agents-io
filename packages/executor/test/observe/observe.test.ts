@@ -271,8 +271,8 @@ describe('binding without cross-session guessing', () => {
       bound: false,
       note: expect.stringMatching(/can't tell them apart/),
       candidates: [
-        { nativeId: 'newer', lastAt: (T0 + 6000) * 1000 },
-        { nativeId: 'own', lastAt: (T0 + 5000) * 1000 },
+        { nativeId: 'newer', lastAt: Math.floor((T0 + 6000) / 60) * 60_000 },
+        { nativeId: 'own', lastAt: Math.floor((T0 + 5000) / 60) * 60_000 },
       ],
     });
     // With the rival bound by its own explicit id: nobody else there, the one written last.

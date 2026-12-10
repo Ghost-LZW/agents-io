@@ -769,7 +769,9 @@ export const ClientFrame = Type.Union([
    * Adopt a hand-opened terminal agent on demand (feature `session.adopt`, docs/design/observe-only
    * §15.2): opens (idempotently) the host session that projects its transcript (history first page,
    * then live) so content crosses the executor link only when asked (OV-8). Targets by `ref`,
-   * `(machine, pane)`, or `(machine?, nativeId)`. Value: `SessionAdoptAnswer`.
+   * `(machine, pane)`, or `(machine?, nativeId)`; `ref` or `pane` with a `nativeId` among the
+   * entry's `chat.candidates` is a person's choice: that terminal is bound to it first. Value:
+   * `SessionAdoptAnswer`.
    */
   Type.Object({
     v: V,
@@ -1012,6 +1014,12 @@ export const ChatAvailability = Type.Object(
     status: Type.Union([Type.Literal('adopted'), Type.Literal('adoptable'), Type.Literal('not_readable')]),
     reason: Type.Optional(Type.String()),
     message: Type.Optional(Type.String()),
+    /**
+     * `not_readable` because several conversations could be this terminal's (OV-2): those a person
+     * can choose from, the last written first (`nativeId`, `lastAt` epoch ms to the minute; no
+     * titles, OV-8). `session.adopt` with its `ref` (or `pane`) and one `nativeId` binds it and opens it.
+     */
+    candidates: Type.Optional(Type.Array(Type.Object({ nativeId: Type.String({ minLength: 1, maxLength: 256 }), lastAt: Type.Integer({ minimum: 0 }) }, { additionalProperties: true }), { maxItems: 8 })),
   },
   { additionalProperties: true },
 );
