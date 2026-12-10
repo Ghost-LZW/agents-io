@@ -10,6 +10,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmdirSync,
@@ -23,8 +24,11 @@ import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { HarnessModule, SkillDirSpec } from './harness-module.js';
 import { AIO_SKILL_NAME, AIO_SKILL_OLD_NAMES, AIO_SKILL_SHA256, AIO_SKILL_TEXT } from './aio-skill.js';
 
-/** `removed`: only for a copy under an old name (`AIO_SKILL_OLD_NAMES`) that install replaced. */
-export type SkillInstallState = 'installed' | 'updated' | 'unchanged' | 'removed' | 'modified' | 'unsafe';
+/**
+ * `removed`: only for a copy under an old name (`AIO_SKILL_OLD_NAMES`) that install replaced.
+ * `failed`: writing there failed (the reason in `note`); the other targets are still done.
+ */
+export type SkillInstallState = 'installed' | 'updated' | 'unchanged' | 'removed' | 'modified' | 'unsafe' | 'failed';
 export type SkillStatusState = 'current' | 'outdated' | 'modified' | 'absent' | 'unsafe';
 export type SkillRemoveState = 'removed' | 'absent' | 'modified' | 'unsafe';
 
@@ -34,8 +38,19 @@ export interface SkillTargetResult<S extends string = string> {
   note?: string;
 }
 
+/**
+ * Where the install record (`skills.json`: the hash of each copy agents-io wrote) is kept, given only
+ * when it is not the first place asked for: `path` the place used (absent: none could be used, the
+ * copies are still installed), `unusable` the places before it, each with why.
+ */
+export interface SkillRecordInfo {
+  path?: string;
+  unusable: { path: string; problem: string }[];
+}
+
 export interface SkillOpResult<S extends string = string> {
   targets: SkillTargetResult<S>[];
+  record?: SkillRecordInfo;
 }
 
 export interface CollectedSkillDirSpec extends SkillDirSpec {
@@ -54,7 +69,14 @@ export interface ResolveSkillTargetsOptions {
 }
 
 export interface SkillOpOptions extends ResolveSkillTargetsOptions {
+  /** The one place of the install record (no other is tried). */
   stateFile?: string;
+  /**
+   * The places of the install record, in order of preference: records are read from each that can
+   * be read (the first wins for a path) and written to the first that can be written. Default
+   * `defaultSkillStatePaths` (or `[stateFile]`).
+   */
+  stateFiles?: readonly string[];
 }
 
 export class SkillStateError extends Error {
@@ -160,6 +182,22 @@ export function resolveSkillTargets(opts: ResolveSkillTargetsOptions = {}): stri
 }
 
 /**
+ * Where the install record goes by default: `$XDG_STATE_HOME/agents-io/skills.json` (default
+ * `~/.local/state/agents-io/skills.json`), else `~/.agents-io/skills.json` (a `~/.local/state` left
+ * owned by root by an old `sudo` install, for one).
+ */
+export function defaultSkillStatePaths(opts: { home?: string; env?: Readonly<Record<string, string | undefined>> } = {}): string[] {
+  const home = resolveHome(opts.home, opts.env ?? process.env);
+  return [resolveSkillStatePath({ ...opts, home }), join(home, '.agents-io', 'skills.json')];
+}
+
+/** The places of the install record, in order (`SkillOpOptions.stateFiles`). */
+export function resolveSkillStatePaths(opts: SkillOpOptions = {}): string[] {
+  const list = opts.stateFiles?.length ? opts.stateFiles : opts.stateFile ? [opts.stateFile] : defaultSkillStatePaths(opts);
+  return [...new Set(list.map((p) => resolve(p)))];
+}
+
+/**
  * Resolve `$XDG_STATE_HOME/agents-io/skills.json` (default `<home>/.local/state/agents-io/skills.json`).
  */
 export function resolveSkillStatePath(
@@ -173,10 +211,30 @@ export function resolveSkillStatePath(
   return join(stateBase, 'agents-io', 'skills.json');
 }
 
-function checkDirStat(dir: string, st: Stats, label: string): string | undefined {
-  if (st.isSymbolicLink()) return 'not ours';
-  if (!st.isDirectory()) return `unsafe dir (${label} is not a directory)`;
+/**
+ * A directory the skill or its record may be written under may be reached through a symlink (a
+ * `~/.claude` linked to `/data00/<user>/.claude`) when the link and every link and directory it
+ * leads to are ours; the skill folder, its file and the record's own folder never.
+ */
+const LINK_OK_LABELS = new Set(['base dir', 'parent dir', 'state parent']);
+const MAX_LINK_HOPS = 8;
+
+function checkDirStat(dir: string, st: Stats, label: string, hops = 0): string | undefined {
   const uid = process.getuid?.();
+  if (st.isSymbolicLink()) {
+    if (!LINK_OK_LABELS.has(label) || hops >= MAX_LINK_HOPS) return 'not ours';
+    if (uid !== undefined && st.uid !== uid) return 'not ours';
+    let next: string;
+    let nextStat: Stats;
+    try {
+      next = resolve(dirname(dir), readlinkSync(dir));
+      nextStat = lstatSync(next);
+    } catch {
+      return `unsafe dir (${label} is a link to nothing)`;
+    }
+    return checkDirStat(next, nextStat, label, hops + 1);
+  }
+  if (!st.isDirectory()) return `unsafe dir (${label} is not a directory)`;
   if (uid !== undefined && st.uid !== uid) return 'not ours';
   if ((st.mode & 0o022) !== 0) {
     return `unsafe dir (mode ${(st.mode & 0o777).toString(8)})`;
@@ -447,16 +505,17 @@ function writeSkillRecords(stateFile: string, records: Record<string, string>): 
   }
 }
 
-function pruneVanishedRecords(records: Record<string, string>): boolean {
-  let changed = false;
+/** Drop the record of a copy that is gone (one that cannot be looked at now is kept). */
+function pruneVanishedRecords(records: Record<string, string>): void {
   for (const path of Object.keys(records)) {
-    const res = lstatSafe(path);
-    if (res.kind === 'missing' || res.kind === 'notdir') {
-      delete records[path];
-      changed = true;
+    let kind: LstatResult['kind'];
+    try {
+      kind = lstatSafe(path).kind;
+    } catch {
+      continue;
     }
+    if (kind === 'missing' || kind === 'notdir') delete records[path];
   }
-  return changed;
 }
 
 interface TargetCheck {
@@ -696,20 +755,81 @@ function isRecordedCopy(info: TargetCheck, records: Record<string, string>): boo
   return info.file !== undefined && recorded !== undefined && info.file.sha256 === recorded;
 }
 
-/** Delete a copy found ours, its folder when left empty, and its record; true when the records changed. */
-function deleteCopy(info: TargetCheck, records: Record<string, string>): boolean {
+/** Delete a copy found ours, its folder when left empty, and its record. */
+function deleteCopy(info: TargetCheck, records: Record<string, string>): void {
   unlinkSync(info.skillFile);
   try {
     rmdirSync(info.skillDir);
   } catch {
     // Leave skill folder if non-empty or already removed.
   }
-  if (!(info.skillFile in records)) return false;
   delete records[info.skillFile];
-  return true;
 }
 
 const OLD_NAME_NOTE = `old name, now ${AIO_SKILL_NAME}`;
+
+/** The install record as read from its places (`SkillOpOptions.stateFiles`). */
+interface RecordStore {
+  files: string[];
+  /** What each readable place holds. */
+  read: Map<string, Record<string, string>>;
+  /** The places that could not be read, with why. */
+  unusable: Map<string, string>;
+  /** All of them together, the first place winning for a path; changed in place by an operation. */
+  records: Record<string, string>;
+}
+
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Read the record from every place that can be read; one that cannot is passed over, never fatal. */
+function openRecords(files: string[]): RecordStore {
+  const read = new Map<string, Record<string, string>>();
+  const unusable = new Map<string, string>();
+  for (const f of files) {
+    try {
+      read.set(f, readSkillRecords(f));
+    } catch (e) {
+      unusable.set(f, messageOf(e));
+    }
+  }
+  const records: Record<string, string> = {};
+  for (const f of [...files].reverse()) Object.assign(records, read.get(f) ?? {});
+  return { files, read, unusable, records };
+}
+
+function sameRecords(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => b[k] === a[k]);
+}
+
+/**
+ * Keep the record in the first place that takes it (`write`; nothing is written where it already
+ * holds the same), or just name the first readable one; `SkillRecordInfo` when that is not the
+ * first place, undefined when it is.
+ */
+function settleRecords(store: RecordStore, write: boolean): SkillRecordInfo | undefined {
+  const unusable: { path: string; problem: string }[] = [];
+  for (const f of store.files) {
+    const held = store.read.get(f);
+    if (held === undefined) {
+      unusable.push({ path: f, problem: store.unusable.get(f) ?? 'cannot be read' });
+      continue;
+    }
+    if (write && !sameRecords(held, store.records)) {
+      try {
+        writeSkillRecords(f, store.records);
+      } catch (e) {
+        unusable.push({ path: f, problem: messageOf(e) });
+        continue;
+      }
+    }
+    return unusable.length ? { path: f, unusable } : undefined;
+  }
+  return { unusable };
+}
+
+const withRecord = <S extends string>(targets: SkillTargetResult<S>[], record: SkillRecordInfo | undefined): SkillOpResult<S> =>
+  record ? { targets, record } : { targets };
 
 /**
  * Install or upgrade `aio/SKILL.md` across all resolved target directories, and remove a copy under
@@ -717,9 +837,9 @@ const OLD_NAME_NOTE = `old name, now ${AIO_SKILL_NAME}`;
  * Never overwrites or deletes user-edited, foreign, or unsafe files/directories.
  */
 export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInstallState> {
-  const stateFile = resolveSkillStatePath(opts);
-  const records = readSkillRecords(stateFile);
-  let recordsDirty = pruneVanishedRecords(records);
+  const store = openRecords(resolveSkillStatePaths(opts));
+  const records = store.records;
+  pruneVanishedRecords(records);
 
   const bases = resolveSkillTargets(opts);
   const targets: SkillTargetResult<SkillInstallState>[] = [];
@@ -731,15 +851,11 @@ export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInst
       const postProblem = writeSkillFileAtomic(info.base, info.skillDir, info.skillFile);
       if (postProblem) return { path: info.skillFile, state: 'unsafe', note: postProblem };
       records[info.skillFile] = AIO_SKILL_SHA256;
-      recordsDirty = true;
       return { path: info.skillFile, state: 'installed' };
     }
 
     if (info.file.sha256 === AIO_SKILL_SHA256) {
-      if (records[info.skillFile] !== AIO_SKILL_SHA256) {
-        records[info.skillFile] = AIO_SKILL_SHA256;
-        recordsDirty = true;
-      }
+      records[info.skillFile] = AIO_SKILL_SHA256;
       return { path: info.skillFile, state: 'unchanged' };
     }
 
@@ -747,35 +863,46 @@ export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInst
       const postProblem = writeSkillFileAtomic(info.base, info.skillDir, info.skillFile);
       if (postProblem) return { path: info.skillFile, state: 'unsafe', note: postProblem };
       records[info.skillFile] = AIO_SKILL_SHA256;
-      recordsDirty = true;
       return { path: info.skillFile, state: 'updated' };
     }
 
     return { path: info.skillFile, state: 'modified', note: 'left as is' };
   };
 
+  // A target that fails (a folder it may not write, a full disk) is that target's `failed`; the others are still done.
+  const attempt = (path: string, op: () => SkillTargetResult<SkillInstallState>): SkillTargetResult<SkillInstallState> => {
+    try {
+      return op();
+    } catch (e) {
+      return { path, state: 'failed', note: messageOf(e) };
+    }
+  };
+
   for (const base of bases) {
-    const current = installAt(inspectTarget(base));
+    const current = attempt(join(base, AIO_SKILL_NAME, 'SKILL.md'), () => installAt(inspectTarget(base)));
     targets.push(current);
     const inPlace = current.state === 'installed' || current.state === 'updated' || current.state === 'unchanged';
-    for (const old of oldCopies(base)) {
-      if (old.unsafeNote) {
-        targets.push({ path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` });
-      } else if (!isRecordedCopy(old, records)) {
-        targets.push({ path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` });
-      } else if (!inPlace) {
-        targets.push({ path: old.skillFile, state: 'unchanged', note: `${OLD_NAME_NOTE}; kept until ${AIO_SKILL_NAME} is in place here` });
-      } else {
-        if (deleteCopy(old, records)) recordsDirty = true;
-        targets.push({ path: old.skillFile, state: 'removed', note: OLD_NAME_NOTE });
-      }
+    let olds: TargetCheck[];
+    try {
+      olds = oldCopies(base);
+    } catch {
+      olds = [];
+    }
+    for (const old of olds) {
+      targets.push(
+        attempt(old.skillFile, () => {
+          if (old.unsafeNote) return { path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` };
+          if (!isRecordedCopy(old, records)) return { path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` };
+          if (!inPlace) return { path: old.skillFile, state: 'unchanged', note: `${OLD_NAME_NOTE}; kept until ${AIO_SKILL_NAME} is in place here` };
+          deleteCopy(old, records);
+          return { path: old.skillFile, state: 'removed', note: OLD_NAME_NOTE };
+        }),
+      );
     }
   }
 
-  if (recordsDirty) {
-    writeSkillRecords(stateFile, records);
-  }
-  return { targets };
+  // Where the record is kept never decides whether the skill is installed.
+  return withRecord(targets, settleRecords(store, true));
 }
 
 /**
@@ -783,8 +910,8 @@ export function installSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillInst
  * modifying files or state. An old copy agents-io wrote is `outdated` (install replaces it).
  */
 export function statusSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillStatusState> {
-  const stateFile = resolveSkillStatePath(opts);
-  const records = readSkillRecords(stateFile);
+  const store = openRecords(resolveSkillStatePaths(opts));
+  const records = store.records;
   const bases = resolveSkillTargets(opts);
   const targets: SkillTargetResult<SkillStatusState>[] = [];
 
@@ -812,7 +939,7 @@ export function statusSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillStatu
     }
   }
 
-  return { targets };
+  return withRecord(targets, settleRecords(store, false));
 }
 
 /**
@@ -820,9 +947,9 @@ export function statusSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillStatu
  * hash (or, for `aio`, the current text). Never deletes user-edited, foreign, or unsafe files/directories.
  */
 export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemoveState> {
-  const stateFile = resolveSkillStatePath(opts);
-  const records = readSkillRecords(stateFile);
-  let recordsDirty = pruneVanishedRecords(records);
+  const store = openRecords(resolveSkillStatePaths(opts));
+  const records = store.records;
+  pruneVanishedRecords(records);
 
   const bases = resolveSkillTargets(opts);
   const targets: SkillTargetResult<SkillRemoveState>[] = [];
@@ -832,13 +959,10 @@ export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemov
     if (info.unsafeNote) {
       targets.push({ path: info.skillFile, state: 'unsafe', note: info.unsafeNote });
     } else if (!info.file) {
-      if (info.skillFile in records) {
-        delete records[info.skillFile];
-        recordsDirty = true;
-      }
+      delete records[info.skillFile];
       targets.push({ path: info.skillFile, state: 'absent' });
     } else if (isRecordedCopy(info, records) || info.file.text === AIO_SKILL_TEXT) {
-      if (deleteCopy(info, records)) recordsDirty = true;
+      deleteCopy(info, records);
       targets.push({ path: info.skillFile, state: 'removed' });
     } else {
       targets.push({ path: info.skillFile, state: 'modified', note: 'left as is' });
@@ -847,7 +971,7 @@ export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemov
       if (old.unsafeNote) {
         targets.push({ path: old.skillFile, state: 'unsafe', note: `${OLD_NAME_NOTE}; ${old.unsafeNote}` });
       } else if (isRecordedCopy(old, records)) {
-        if (deleteCopy(old, records)) recordsDirty = true;
+        deleteCopy(old, records);
         targets.push({ path: old.skillFile, state: 'removed', note: OLD_NAME_NOTE });
       } else {
         targets.push({ path: old.skillFile, state: 'modified', note: `${OLD_NAME_NOTE}; left as is` });
@@ -855,10 +979,7 @@ export function removeSkill(opts: SkillOpOptions = {}): SkillOpResult<SkillRemov
     }
   }
 
-  if (recordsDirty) {
-    writeSkillRecords(stateFile, records);
-  }
-  return { targets };
+  return withRecord(targets, settleRecords(store, true));
 }
 
 /**
@@ -874,6 +995,14 @@ export function hasCurrentSkill(opts: SkillOpOptions = {}): boolean {
 }
 
 export type SkillCliAction = 'install' | 'status' | 'remove';
+
+/** `SkillRecordInfo` in one line: `install record kept in <path> (<path>: <why>)`, or `install record not kept (…)`. */
+export function formatSkillRecord(r: SkillRecordInfo): string {
+  const why = r.unusable.map((u) => `${u.path}: ${u.problem}`).join('; ');
+  return r.path
+    ? `install record kept in ${r.path}${why ? ` (${why})` : ''}`
+    : `install record not kept (${why || 'no place for it'}): the copies are in place, but a later version will take them for edited ones and leave them`;
+}
 
 export interface CollectSkillInputsOptions {
   modules: readonly Pick<HarnessModule, 'kind' | 'defaults'>[];
@@ -943,7 +1072,7 @@ export function runSkillAction(
   const out = io.out ?? ((s: string) => void process.stdout.write(s));
   const err = io.err ?? ((s: string) => void process.stderr.write(s));
   try {
-    const result = action === 'install' ? installSkill(opts) : action === 'status' ? statusSkill(opts) : removeSkill(opts);
+    const result: SkillOpResult = action === 'install' ? installSkill(opts) : action === 'status' ? statusSkill(opts) : removeSkill(opts);
     if (opts.json) {
       out(JSON.stringify(result, null, 2) + '\n');
     } else {
@@ -951,7 +1080,9 @@ export function runSkillAction(
         out(`${t.path}: ${t.state}${t.note ? `: ${t.note}` : ''}\n`);
       }
     }
-    return 0;
+    // Say where the install record went when it is not the first place (or nowhere).
+    if (result.record) err(`aio skill: ${formatSkillRecord(result.record)}\n`);
+    return result.targets.some((t) => t.state === 'failed') ? 1 : 0;
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     if (opts.json) {

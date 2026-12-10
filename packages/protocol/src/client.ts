@@ -1,6 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { SESSION_HISTORY_LIMIT_MAX } from './constants.js';
 import { Attention } from './attention.js';
+import { ExecAgentTools } from './agent-tools.js';
 import { SessionDiffFileAnswer, SessionItemDiffAnswer, WORKSPACE_LIMITS } from './workspace-files.js';
 import {
   GitDiffScope,
@@ -1342,6 +1343,8 @@ export const PlacementMachine = Type.Object(
     limits: Type.Optional(PlacementMachineLimits),
     /** Number of active headless harnesses currently running on this executor (absent when not reported or while away). */
     activeHarnesses: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** What its executor keeps for the agents there, as its last `hello` said: the aio skill per target (and why one was refused), and `aio`. */
+    agentTools: Type.Optional(ExecAgentTools),
   },
   { additionalProperties: true },
 );

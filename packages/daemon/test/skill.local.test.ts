@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -19,7 +20,6 @@ import {
   AIO_SKILL_OLD_NAMES,
   AIO_SKILL_SHA256,
   AIO_SKILL_TEXT,
-  SkillStateError,
   installSkill,
   removeSkill,
   resolveSkillStatePath,
@@ -178,13 +178,19 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
     const decoy = join(root, 'decoy');
     mkdirSync(decoy, { recursive: true });
 
-    // 1. Symlink base dir -> unsafe.
+    // 1. A base dir that is our link to our own directory is ours (the copy lands where it leads);
+    //    one that leads to a directory of someone else's (root's /usr) is not.
     mkdirSync(join(home, '.agents'), { recursive: true });
     symlinkSync(decoy, join(home, '.agents', 'skills'));
     const symBase = installSkill({ home, env });
-    expect(symBase.targets[0]?.state).toBe('unsafe');
-    expect(symBase.targets[0]?.note).toBe('not ours');
-    expect(existsSync(join(decoy, AIO_SKILL_NAME))).toBe(false);
+    expect(symBase.targets[0]).toEqual({ path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' });
+    expect(readFileSync(join(decoy, AIO_SKILL_NAME, 'SKILL.md'), 'utf8')).toBe(AIO_SKILL_TEXT);
+    rmSync(join(decoy, AIO_SKILL_NAME), { recursive: true });
+    if (process.getuid?.() !== 0) {
+      const toRoot = join(root, 'to-root');
+      symlinkSync('/usr', toRoot);
+      expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [toRoot] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    }
 
     // 2. Symlink skill folder -> unsafe.
     const customBase = join(root, 'custom-base');
@@ -218,15 +224,27 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
     expect(uidRes.targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
     vi.restoreAllMocks();
 
-    // 6. Unsafe state dir (0777) or symlinked skills.json throws SkillStateError.
+    // 6. An unsafe state dir (0777) or a symlinked skills.json is never used, and never stops the install:
+    //    the record goes to the next place (~/.agents-io/skills.json), and the result says where and why.
     const badStateDir = join(stateHome, 'agents-io');
+    const fallback = join(home, '.agents-io', 'skills.json');
     mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
     chmodSync(badStateDir, 0o777);
-    expect(() => installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] })).toThrow(SkillStateError);
+    const unsafeState = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] });
+    expect(unsafeState.targets[0]).toMatchObject({ state: 'installed' });
+    expect(unsafeState.record).toEqual({
+      path: fallback,
+      unusable: [{ path: join(badStateDir, 'skills.json'), problem: expect.stringContaining('unsafe dir (mode 777)') }],
+    });
+    expect(JSON.parse(readFileSync(fallback, 'utf8'))).toEqual({ [join(cleanBase, AIO_SKILL_NAME, 'SKILL.md')]: AIO_SKILL_SHA256 });
 
     chmodSync(badStateDir, 0o700);
+    rmSync(join(badStateDir, 'skills.json'), { force: true });
     symlinkSync(realFile, join(badStateDir, 'skills.json'));
-    expect(() => installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] })).toThrow(SkillStateError);
+    const linkedState = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [cleanBase] });
+    expect(linkedState.targets[0]).toMatchObject({ state: 'unchanged' });
+    expect(linkedState.record).toMatchObject({ path: fallback, unusable: [{ problem: expect.stringContaining('not ours') }] });
+    expect(readFileSync(realFile, 'utf8')).toBe('do not touch');
   });
 
   it('daemon CLI supports install/status/remove --dir --json without config, uses aio.config.json harness configDir, enforces non-local --tenant guard, and prints serve hint #SK-1', async () => {
@@ -410,16 +428,17 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
     expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableFileBase] }).targets[0]?.state).toBe('unsafe');
     expect(existsSync(writableFile)).toBe(true);
 
-    // 4. Symlinked and 0o022 writable parent dir when <base> exists!
+    // 4. A parent that is our link to our own directory is ours; a 0o022 writable parent is not.
     const symParentReal = join(root, 'sym-parent-real');
     mkdirSync(join(symParentReal, 'skills', AIO_SKILL_NAME), { recursive: true, mode: 0o755 });
     writeFileSync(join(symParentReal, 'skills', AIO_SKILL_NAME, 'SKILL.md'), AIO_SKILL_TEXT, 'utf8');
     const symParentLink = join(root, 'sym-parent-link');
     symlinkSync(symParentReal, symParentLink);
     const symParentBase = join(symParentLink, 'skills');
-    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
-    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
-    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'current' });
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'unchanged' });
+    expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [symParentBase] }).targets[0]).toMatchObject({ state: 'removed' });
+    expect(existsSync(join(symParentReal, 'skills', AIO_SKILL_NAME, 'SKILL.md'))).toBe(false);
 
     const writableParent = join(root, 'writable-parent');
     const writableParentBase = join(writableParent, 'skills');
@@ -430,14 +449,17 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
     expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableParentBase] }).targets[0]?.state).toBe('unsafe');
     expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [writableParentBase] }).targets[0]?.state).toBe('unsafe');
 
-    // 5. ENOTDIR parent file -> unsafe without throwing, and ENOTDIR state parent -> SkillStateError.
+    // 5. ENOTDIR parent file -> unsafe without throwing; an ENOTDIR state parent -> the record is not kept, said so.
     const parentFile = join(root, 'parent-is-file');
     writeFileSync(parentFile, 'not a dir', 'utf8');
     const enotdirBase = join(parentFile, 'skills', 'nested');
     expect(statusSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
     expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
     expect(removeSkill({ home, env, includeDefaultTargets: false, extraDirs: [enotdirBase] }).targets[0]?.state).toBe('unsafe');
-    expect(() => statusSkill({ home, env, stateFile: join(parentFile, 'agents-io', 'skills.json'), includeDefaultTargets: false, extraDirs: [nonEmptyBase] })).toThrow(SkillStateError);
+    const enotdirState = join(parentFile, 'agents-io', 'skills.json');
+    expect(statusSkill({ home, env, stateFile: enotdirState, includeDefaultTargets: false, extraDirs: [nonEmptyBase] }).record).toEqual({
+      unusable: [{ path: enotdirState, problem: expect.stringContaining('state directory') }],
+    });
 
     // 6. Vanished record pruning (missing + ENOTDIR) and stale-hash + current-text reconciliation.
     const stateFile = resolveSkillStatePath({ home, env });
@@ -464,20 +486,35 @@ describe('aio skill install / status / remove & hardening #SK-1', () => {
     });
   });
 
-  it('daemon CLI returns exit 1 on state/IO error with --json and exit 2 on invalid args or disallowed flags #SK-1', async () => {
-    const { stateHome, env } = makeHomeEnv('aio-skill-cli-err-');
+  it('daemon CLI says where the record went when the state dir is unusable, returns exit 1 when a target fails (the others done) and exit 2 on invalid args or disallowed flags #SK-1', async () => {
+    const { root, home, stateHome, env } = makeHomeEnv('aio-skill-cli-err-');
 
-    // Exit 1 on state/IO error with --json.
+    // An unusable state dir: installed all the same, exit 0, the record's place said.
     const badStateDir = join(stateHome, 'agents-io');
     mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
     chmodSync(badStateDir, 0o777);
-    const errRes = await cli(['skill', 'install', '--json'], env);
-    expect(errRes.code).toBe(1);
-    expect(JSON.parse(errRes.out)).toMatchObject({
-      ok: false,
-      error: { code: 'skill_io_failed' },
+    const fellBack = await cli(['skill', 'install', '--json'], env);
+    expect(fellBack.code).toBe(0);
+    expect(JSON.parse(fellBack.out)).toMatchObject({
+      targets: expect.arrayContaining([{ path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' }]),
+      record: { path: join(home, '.agents-io', 'skills.json'), unusable: [{ path: join(badStateDir, 'skills.json') }] },
     });
-    expect(errRes.err).toContain('aio skill:');
+    expect(fellBack.err).toContain(`aio skill: install record kept in ${join(home, '.agents-io', 'skills.json')} (${join(badStateDir, 'skills.json')}: `);
+
+    // A target it may not write into: that one `failed` with why, the others done, exit 1.
+    if (process.getuid?.() !== 0) {
+      const readOnly = join(root, 'read-only');
+      mkdirSync(readOnly, { mode: 0o755 });
+      chmodSync(readOnly, 0o555);
+      const errRes = await cli(['skill', 'install', '--json', '--dir', readOnly], env);
+      expect(errRes.code).toBe(1);
+      expect(JSON.parse(errRes.out).targets).toEqual(
+        expect.arrayContaining([
+          { path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'unchanged' },
+          { path: join(readOnly, AIO_SKILL_NAME, 'SKILL.md'), state: 'failed', note: expect.stringContaining('EACCES') },
+        ]),
+      );
+    }
 
     // Exit 2 cases.
     const exit2Cases: string[][] = [
@@ -597,5 +634,97 @@ describe('aio skill: a copy under the old name aio-reach #SK-1', () => {
     }
     expect(lstatSync(t.oldFile).isSymbolicLink()).toBe(true);
     expect(readFileSync(decoy, 'utf8')).toBe(oldText);
+  });
+});
+
+describe('aio skill on real machines #SK-1', () => {
+  const notRoot = process.getuid?.() !== 0;
+
+  it.runIf(notRoot)('a state home owned by root (an old sudo install) never stops the install: the record goes to ~/.agents-io/skills.json, said where and why, and is read there next time #SK-1', async () => {
+    const { home, env } = makeHomeEnv('aio-skill-root-state-');
+    // `/usr` stands for a `~/.local/state` that root owns: `state parent /usr: not ours`.
+    const rootEnv = { ...env, XDG_STATE_HOME: '/usr' };
+    const shared = join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md');
+    const fallback = join(home, '.agents-io', 'skills.json');
+
+    const first = installSkill({ home, env: rootEnv });
+    expect(first.targets).toEqual([{ path: shared, state: 'installed' }]);
+    expect(first.record).toEqual({ path: fallback, unusable: [{ path: '/usr/agents-io/skills.json', problem: 'state parent /usr: not ours' }] });
+    expect(JSON.parse(readFileSync(fallback, 'utf8'))).toEqual({ [shared]: AIO_SKILL_SHA256 });
+    expect(lstatSync(join(home, '.agents-io')).mode & 0o777).toBe(0o700);
+    expect(existsSync('/usr/agents-io')).toBe(false);
+
+    // The record there is what a later version goes by: a copy it wrote (an older text) is replaced.
+    writeFileSync(shared, 'an older aio skill\n');
+    writeFileSync(fallback, JSON.stringify({ [shared]: sha('an older aio skill\n') }), { mode: 0o600 });
+    expect(statusSkill({ home, env: rootEnv }).targets).toEqual([{ path: shared, state: 'outdated' }]);
+    expect(installSkill({ home, env: rootEnv }).targets).toEqual([{ path: shared, state: 'updated' }]);
+    expect(readFileSync(shared, 'utf8')).toBe(AIO_SKILL_TEXT);
+
+    // By hand: the targets on stdout, where the record went on stderr.
+    const res = await cli(['skill', 'install'], rootEnv);
+    expect(res.code).toBe(0);
+    expect(res.out).toContain(`${shared}: unchanged\n`);
+    expect(res.err).toContain(`aio skill: install record kept in ${fallback} (/usr/agents-io/skills.json: state parent /usr: not ours)\n`);
+  });
+
+  it('with no usable place for the record the copies are installed all the same, and the result says the record was not kept #SK-1', () => {
+    const { root, home, stateHome, env } = makeHomeEnv('aio-skill-no-record-');
+    mkdirSync(join(stateHome, 'agents-io'), { recursive: true });
+    chmodSync(join(stateHome, 'agents-io'), 0o777);
+    mkdirSync(join(home, '.agents-io'), { recursive: true });
+    chmodSync(join(home, '.agents-io'), 0o777);
+    const base = join(root, 'skills');
+    const res = installSkill({ home, env, includeDefaultTargets: false, extraDirs: [base] });
+    expect(res.targets).toEqual([{ path: join(base, AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' }]);
+    expect(res.record?.path).toBeUndefined();
+    expect(res.record?.unusable.map((u) => u.path)).toEqual([join(stateHome, 'agents-io', 'skills.json'), join(home, '.agents-io', 'skills.json')]);
+  });
+
+  it('a ~/.claude that is our link to our own directory elsewhere (/data00/<user>/.claude) gets the skill; a link inside the skill folder and a link to a directory of someone else are still refused #SK-1', () => {
+    const { root, home, env } = makeHomeEnv('aio-skill-linked-claude-');
+    const real = join(root, 'data00', 'someone', '.claude');
+    mkdirSync(real, { recursive: true, mode: 0o755 });
+    symlinkSync(real, join(home, '.claude'));
+    const specs = claudeCodeHarnessModule.defaults?.skillDirs ?? [];
+    const claudeSkill = join(home, '.claude', 'skills', AIO_SKILL_NAME, 'SKILL.md');
+
+    // ~/.claude/skills does not exist yet: created through the link.
+    expect(installSkill({ home, env, specs }).targets).toEqual(
+      expect.arrayContaining([{ path: claudeSkill, state: 'installed' }]),
+    );
+    expect(readFileSync(join(real, 'skills', AIO_SKILL_NAME, 'SKILL.md'), 'utf8')).toBe(AIO_SKILL_TEXT);
+    expect(statusSkill({ home, env, specs }).targets).toEqual(expect.arrayContaining([{ path: claudeSkill, state: 'current' }]));
+    expect(installSkill({ home, env, specs }).targets).toEqual(expect.arrayContaining([{ path: claudeSkill, state: 'unchanged' }]));
+
+    // The skills folder itself a link too (our own, to our own): still ours.
+    const otherReal = join(root, 'data00', 'someone', 'skills-elsewhere');
+    mkdirSync(otherReal, { mode: 0o755 });
+    rmSync(join(real, 'skills'), { recursive: true });
+    symlinkSync(otherReal, join(real, 'skills'));
+    expect(installSkill({ home, env, specs }).targets).toEqual(expect.arrayContaining([{ path: claudeSkill, state: 'installed' }]));
+    expect(existsSync(join(otherReal, AIO_SKILL_NAME, 'SKILL.md'))).toBe(true);
+
+    // A link inside the skill folder: never followed.
+    unlinkSync(join(otherReal, AIO_SKILL_NAME, 'SKILL.md'));
+    writeFileSync(join(root, 'elsewhere.md'), 'not the skill');
+    symlinkSync(join(root, 'elsewhere.md'), join(otherReal, AIO_SKILL_NAME, 'SKILL.md'));
+    expect(installSkill({ home, env, specs }).targets).toEqual(expect.arrayContaining([{ path: claudeSkill, state: 'unsafe', note: 'not ours' }]));
+    expect(readFileSync(join(root, 'elsewhere.md'), 'utf8')).toBe('not the skill');
+
+    // A link (ours) that leads to a directory of someone else's, or to nothing: refused.
+    if (process.getuid?.() !== 0) {
+      const toRoot = join(root, 'to-root');
+      symlinkSync('/usr', toRoot);
+      expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [join(toRoot, 'skills')] }).targets[0]).toMatchObject({ state: 'unsafe', note: 'not ours' });
+    }
+    const dangling = join(root, 'dangling');
+    symlinkSync(join(root, 'nowhere'), dangling);
+    expect(installSkill({ home, env, includeDefaultTargets: false, extraDirs: [join(dangling, 'skills')] }).targets[0]?.state).toBe('unsafe');
+
+    // A link that someone else owns: refused (here: every uid but ours is someone else's).
+    const realGetuid = process.getuid;
+    vi.spyOn(process, 'getuid').mockImplementation(() => (realGetuid ? realGetuid.call(process) + 1 : 99999));
+    expect(statusSkill({ home, env, specs }).targets).toEqual(expect.arrayContaining([{ path: claudeSkill, state: 'unsafe', note: 'not ours' }]));
   });
 });
