@@ -19,6 +19,10 @@ export const AlertmanagerConfigSchema = Type.Object({
   /** Static bearer token (`env:NAME`). Empty disables auth (trusted network only). */
   token: Type.Optional(Type.String({ "x-credential": true })),
   maxBodyBytes: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Deterministic delivery target (env-substituted). Defaults lark-bot/porygon + owner. */
+  targetChannel: Type.Optional(Type.String()),
+  targetAccount: Type.Optional(Type.String()),
+  targetConversation: Type.Optional(Type.String()),
 });
 
 export const alertmanagerChannelModule: ChannelModule<AlertmanagerChannelEntry> = {

@@ -37,17 +37,23 @@ function alertmanagerInstance(kernel: KernelContext) {
     start: async () => {
       if (installed) return;
       const channelAccount = env("ALERTMANAGER_CHANNEL_ACCOUNT", "ops")!;
-      const targetChannel = env("ALERTMANAGER_TARGET_CHANNEL", "lark-bot")!;
-      const targetAccount = env("ALERTMANAGER_TARGET_ACCOUNT", "porygon")!;
-      const conversationId = env("ALERTMANAGER_TARGET_CONVERSATION") || env("LARK_PORYGON_OWNER_OPEN_ID");
 
       const ch = kernel.channelFor({ channel: "alertmanager", account: channelAccount });
       if (!(ch instanceof AlertmanagerChannel)) {
         kernel.log("info", `alertmanager-delivery: no alertmanager channel account "${channelAccount}" here; not delivering`);
         return;
       }
+      // Prefer env-substituted channel config (the keeper loads .env.live for config
+      // substitution but does not necessarily export it into module process.env).
+      const targetChannel = ch.target.channel || env("ALERTMANAGER_TARGET_CHANNEL", "lark-bot")!;
+      const targetAccount = ch.target.account || env("ALERTMANAGER_TARGET_ACCOUNT", "porygon")!;
+      const conversationId =
+        ch.target.conversation ||
+        env("ALERTMANAGER_TARGET_CONVERSATION") ||
+        env("LARK_PORYGON_OWNER_OPEN_ID");
+
       if (!conversationId) {
-        kernel.log("warn", "alertmanager-delivery: no target conversation id (set ALERTMANAGER_TARGET_CONVERSATION or LARK_PORYGON_OWNER_OPEN_ID)");
+        kernel.log("warn", "alertmanager-delivery: no target conversation id (set targetConversation or ALERTMANAGER_TARGET_CONVERSATION)");
         return;
       }
 

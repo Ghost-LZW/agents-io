@@ -21,6 +21,10 @@ export interface AlertmanagerConfig {
   /** Static bearer token (resolved from env:NAME). Empty disables auth (trusted network only). */
   token?: string;
   maxBodyBytes?: number;
+  /** Deterministic delivery target (resolved via env: in module.resolve). */
+  targetChannel?: string;
+  targetAccount?: string;
+  targetConversation?: string;
 }
 
 /** A rendered notification handed to the feature module for deterministic delivery. */
@@ -71,6 +75,15 @@ export class AlertmanagerChannel implements ChannelAdapter {
   boundPort = 0;
 
   constructor(private readonly cfg: AlertmanagerConfig) {}
+
+  /** Resolved deterministic delivery target (env-substituted by module.resolve). */
+  get target(): { channel?: string; account?: string; conversation?: string } {
+    return {
+      channel: this.cfg.targetChannel,
+      account: this.cfg.targetAccount,
+      conversation: this.cfg.targetConversation,
+    };
+  }
 
   /** Install the deterministic deliverer (the feature module calls this after kernel is ready). */
   setNotificationHandler(h: NotificationHandler): void {
