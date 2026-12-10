@@ -1,7 +1,7 @@
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { NativePast, PastCursor, PastQuery } from '@agents-io/protocol';
+import { titleLine, type NativePast, type PastCursor, type PastQuery } from '@agents-io/protocol';
 
 /*
  * Codex's own earlier sessions on this machine (feature `sessions.past`,
@@ -23,7 +23,6 @@ export const CODEX_PAST_HEAD_BYTES = 64 * 1024;
 export const CODEX_PAST_SCAN_MAX = 2000;
 /** The session index is read whole up to this size (names only); past it, its last part. */
 const INDEX_MAX_BYTES = 8 * 1024 * 1024;
-const TITLE_MAX = 80;
 /** Bytes of a rollout's start read to learn its directory, when a listing asks for one. */
 export const CODEX_PAST_PROBE_BYTES = 4 * 1024;
 /** Files read between turns of the event loop (a listing is synchronous reads). */
@@ -66,16 +65,6 @@ function inDir(p: string, dir: string, under: boolean): boolean {
   const d = dir.length > 1 ? dir.replace(/\/+$/, '') : dir;
   const x = p.length > 1 ? p.replace(/\/+$/, '') : p;
   return x === d || (under && (d === '/' ? x.startsWith('/') : x.startsWith(`${d}/`)));
-}
-
-function titleLine(text: string): string | undefined {
-  const line = text
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!line) return undefined;
-  const t = line.replace(/\s+/g, ' ');
-  return t.length > TITLE_MAX ? `${t.slice(0, TITLE_MAX - 1)}…` : t;
 }
 
 /** `session_index.jsonl`: the latest name of each thread. */

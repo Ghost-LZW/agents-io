@@ -8,6 +8,7 @@ import {
   paginateDiffFiles,
   restoreEach,
   routeKey,
+  titleLine,
   type BodyOf,
   type CapturedItemDiff,
   type ContextUsage,
@@ -618,8 +619,6 @@ export interface IndexPosition {
   lastAt: number;
   sessionKey: string;
 }
-
-const FIRST_LINE_MAX = 80;
 
 type Raw = Record<string, string | number | null>;
 
@@ -2055,31 +2054,23 @@ export function archiveChange(e: SessionEvent): boolean | undefined {
   return undefined;
 }
 
-/** The first non-empty line of a text, collapsed and cut to 80 characters. */
-export function firstLine(text: string): string | undefined {
-  const line = text
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!line) return undefined;
-  const t = line.replace(/\s+/g, ' ');
-  return t.length > FIRST_LINE_MAX ? `${t.slice(0, FIRST_LINE_MAX - 1)}…` : t;
-}
-
 const SYNTHETIC_USER_TITLES = new Set(['a background task finished', 'a message from another agent', 'a system prompt']);
 
-/** First-line summary from either a host-admitted input or an observed transcript `user_message` item. */
+/**
+ * First-line summary from either a host-admitted input or an observed transcript `user_message` item
+ * (`titleLine`: without the harness's `[Image #N]`-like placeholders). An observed prompt whose full
+ * text is only placeholders falls back to its item title, as one without text does (`[1 image]`).
+ */
 function promptFirstLine(e: SessionEvent): string | undefined {
   const b = e.body;
   if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input) {
     const text = b.input.content.flatMap((c) => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : [])).join('\n');
-    return firstLine(text);
+    return titleLine(text);
   }
   if (b.t === 'item.completed' && b.item.type === 'user_message') {
     const hasFull = typeof b.item.inputSummary === 'string' && b.item.inputSummary.length > 0;
     if (!hasFull && SYNTHETIC_USER_TITLES.has(b.item.title)) return undefined;
-    const raw = hasFull ? b.item.inputSummary! : b.item.title;
-    const line = firstLine(raw);
+    const line = (hasFull ? titleLine(b.item.inputSummary!) : undefined) ?? titleLine(b.item.title);
     return line !== undefined && line !== '(empty)' ? line : undefined;
   }
   return undefined;

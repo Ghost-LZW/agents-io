@@ -1,4 +1,4 @@
-import type { HarnessAdapter, KernelContext, ModuleManifest, RunSpec, SessionEvent } from '@agents-io/protocol';
+import { withoutPlaceholders, type HarnessAdapter, type KernelContext, type ModuleManifest, type RunSpec, type SessionEvent } from '@agents-io/protocol';
 import { withholding } from '@agents-io/session';
 import { ephemeralTurn } from '@agents-io/kernel';
 
@@ -85,7 +85,8 @@ const MAX_CONTEXT = 4000;
 const MAX_TITLE = 36;
 
 /**
- * Only human messages and final answers enter the title prompt; no tool output or request answers.
+ * Only human messages (without the harness's `[Image #N]`-like placeholders) and final answers enter
+ * the title prompt; no tool output or request answers.
  * `skip` (U20, a session an `outbound.scoped` host checks): events left out, e.g. the answers of
  * checked turns not past the exit check (what `withholding` withholds: checking, held or denied).
  */
@@ -94,7 +95,7 @@ export function topicTitlePrompt(events: SessionEvent[], current?: string, skip?
   for (const e of events) {
     if (skip?.(e)) continue;
     if (e.body.t === 'input.admitted' && e.body.input?.origin.kind === 'human') {
-      const value = e.body.input.content.filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text').map((c) => c.text).join(' ').trim();
+      const value = e.body.input.content.filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text').map((c) => withoutPlaceholders(c.text)).join(' ').replace(/[ \t]+/g, ' ').trim();
       if (value) lines.push(`User: ${value}`);
     } else if (e.body.t === 'text.snapshot' && e.body.final && e.audience === 'answer' && e.parentItemId === undefined) {
       if (e.body.text.trim()) lines.push(`Assistant: ${e.body.text.trim()}`);

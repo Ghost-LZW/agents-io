@@ -1,7 +1,7 @@
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { NativePast, PastCursor, PastQuery } from '@agents-io/protocol';
+import { titleLine as lineOf, type NativePast, type PastCursor, type PastQuery } from '@agents-io/protocol';
 
 /*
  * Claude Code's own earlier sessions on this machine (feature `sessions.past`,
@@ -19,7 +19,6 @@ export const PAST_HEAD_BYTES = 64 * 1024;
 export const PAST_TAIL_BYTES = 64 * 1024;
 /** Without a directory, only the newest this many files by mtime are looked at. */
 export const PAST_SCAN_MAX = 2000;
-const TITLE_MAX = 80;
 /** Files read between turns of the event loop (a listing is synchronous reads). */
 const YIELD_EVERY = 64;
 /** How long, and how many, pages' continuations are remembered. */
@@ -69,16 +68,9 @@ export function pastInDir(p: string, dir: string, under: boolean): boolean {
   return x === d || (under && (d === '/' ? x.startsWith('/') : x.startsWith(`${d}/`)));
 }
 
-/** The first line of a text, collapsed and cut to 80 characters. */
+/** The first line of a text without Claude Code's paste tags and placeholders, collapsed and cut to 80 characters. */
 export function titleLine(text: string): string | undefined {
-  const line = text
-    .replace(PASTED, '')
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!line) return undefined;
-  const t = line.replace(/\s+/g, ' ');
-  return t.length > TITLE_MAX ? `${t.slice(0, TITLE_MAX - 1)}…` : t;
+  return lineOf(text.replace(PASTED, ''));
 }
 
 interface Candidate {
