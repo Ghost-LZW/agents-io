@@ -150,7 +150,8 @@ function allFilesContent(dir: string): string {
 }
 
 /** Fake remote machines placement module for testing machine/harness/cwd bounds. */
-function fakeRemoteBoxes(names: string[]) {
+/** `catalog`: the boxes' executors list these model names (feature `models`), each resolved there with its `profile` (a settings name). */
+function fakeRemoteBoxes(names: string[], o: { catalog?: { name: string; harness: string; profile?: string }[] } = {}) {
   const fake = new FakeHarness();
   const machines: PlacementMachine[] = names.map((name) => ({
     name,
@@ -163,7 +164,7 @@ function fakeRemoteBoxes(names: string[]) {
       { target: 'cc', kind: 'claude-code' },
       { target: 'cx', kind: 'codex' },
     ],
-    features: ['query'],
+    features: o.catalog ? ['query', 'models'] : ['query'],
     observed: [],
   }));
   const mod: ModuleManifest = {
@@ -185,9 +186,14 @@ function fakeRemoteBoxes(names: string[]) {
             ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}),
           }),
         }),
-        query: async (_m: string, _op: string, body: Record<string, unknown>) => ({
-          cwd: typeof body.cwd === 'string' ? body.cwd : '/remote/work',
-        }),
+        query: async (_m: string, op: string, body: Record<string, unknown>) => {
+          if (op === 'models.list') return { source: { state: 'ok' }, models: (o.catalog ?? []).map((e) => ({ ...e, ready: true })) };
+          const e = o.catalog?.find((x) => x.name === body.namedModel);
+          return {
+            cwd: typeof body.cwd === 'string' ? body.cwd : '/remote/work',
+            ...(e ? { model: { name: e.name, harness: e.harness, ready: true, envKeys: [], ...(e.profile !== undefined ? { profile: e.profile } : {}) } } : {}),
+          };
+        },
       },
     }),
   };
@@ -642,6 +648,42 @@ describe('scoped client keys (CK-1..CK-4)', () => {
     ).key!;
     const bypassWs = await connectWs(wsUrl, { token: bypassKey });
     expect(await bypassWs.ask({ type: 'session.create', opId: 'ok-perm', agent: 'priv', cwd: allowedDir })).toMatchObject({ ok: true });
+  });
+
+  it('a catalog model whose settings name looks like a profile (agy/neon) is not taken for the permission mode: the key gate checks the profile the session runs with #CK-3', async () => {
+    const boxes = fakeRemoteBoxes(['box-a'], { catalog: [{ name: 'neon', harness: 'claude-code', profile: 'agy/neon' }] });
+    const raw = {
+      harnesses: { cc: { use: 'claude-code' } },
+      agents: {
+        dev: { harness: 'cc', profile: 'bypass', sessionParams: { cwdRoots: [tmp('aio-ck-neon-')], envKeys: [], machines: ['box-a'], models: '*' } },
+      },
+      defaultAgent: 'dev',
+    };
+    const w = await daemon({ raw, console: true, moduleRegistry: new ModuleRegistry([...builtinModules.modules, boxes.mod]) });
+    const wsUrl = wsUrlOf(w.gw.console!.url);
+    const h = await w.host();
+    const issue = async (name: string, permissionModes: string[]) =>
+      connectWs(wsUrl, { token: (await h.clientsKey(name, 'issue', { scopes: [...CLIENT_KEY_SCOPES], bounds: { agents: ['dev'], permissionModes } })).key! });
+
+    // Allowed bypass: a session naming the catalog model is created, shows its settings name, and its turn runs bypass.
+    const allowed = await issue('neon-ok', ['bypass', 'restricted']);
+    const made = await allowed.ask({ type: 'session.create', opId: 'neon-1', agent: 'dev', machine: 'box-a', harness: 'cc', model: 'neon', input: { content: [{ type: 'text', text: 'hi' }] } });
+    expect(made).toMatchObject({ ok: true, value: { created: true, placement: { machine: 'box-a', model: 'neon', modelSource: 'catalog', profile: 'agy/neon' } } });
+    const sk = (made.value as { sessionKey: string }).sessionKey;
+    await until(() => w.gw.hub.log.read(sk, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.hub.log.read(sk, 0).find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ run: { profile: 'bypass' } });
+    // Setting the same name on a session later is checked the same way.
+    const plain = await allowed.ask({ type: 'session.create', opId: 'neon-2', agent: 'dev', machine: 'box-a', harness: 'cc' });
+    expect(plain).toMatchObject({ ok: true });
+    const set = await allowed.ask({ type: 'session.config.set', opId: 'neon-set', sessionKey: (plain.value as { sessionKey: string }).sessionKey, model: 'neon' });
+    expect(set).toMatchObject({ ok: true, value: { model: 'neon', modelSource: 'catalog', profile: 'agy/neon' } });
+
+    // A key not allowed the agent's profile is still refused, and the refusal names that profile, not the settings name.
+    const restricted = await issue('neon-no', ['restricted']);
+    expect(await restricted.ask({ type: 'session.create', opId: 'neon-3', agent: 'dev', machine: 'box-a', harness: 'cc', model: 'neon' })).toMatchObject({
+      ok: false,
+      error: { code: 'launch_not_allowed', detail: { fields: ['permissionMode'], permissionMode: 'bypass' } },
+    });
   });
 
   it('enforces attacker checklist: 403 on every admin HTTP route, refuses forbidden WS frames, bounds connections/frames/blobs per key and total, constant-time identical 401 on wrong/revoked/unknown keys, refuses URL query keys #CK-4', async () => {

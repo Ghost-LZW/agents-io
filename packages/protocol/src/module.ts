@@ -848,8 +848,12 @@ export interface KernelNamedModel {
   /** As the source names it (a catalog name bare, as its resolver lists it and `namedModel` carries it). */
   name: string;
   source: 'catalog' | 'preset' | 'instance' | 'id';
-  /** The named settings it came from (a preset's name; a catalog name's profile as its resolver said). */
-  profile?: string;
+  /**
+   * The named settings it came from, as placement shows it (`profile` on the wire): a preset's
+   * profile or name; a catalog name's settings name as its resolver said (e.g. `agy/neon`). Never
+   * a permission profile: what a turn runs with is `KernelRunOverrides.profile`, else the agent's.
+   */
+  settingsName?: string;
   /** `catalog`: the harness kind the machine's resolver listed it for (feature `models`); the session runs on an instance of that kind. */
   kind?: string;
   /** Feature `session.context.limit` (SI-8): context window size in tokens declared by the catalog or config. */
