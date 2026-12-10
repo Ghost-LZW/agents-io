@@ -1,7 +1,4 @@
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { watchOwnership } from '@agents-io/protocol';
+import { helperScriptCommand, watchOwnership } from '@agents-io/protocol';
 
 /*
  * The guard beside a `spawn: 'own'` app-server. The server is the codex binary, started detached so
@@ -97,19 +94,14 @@ export async function runOwnGuardCli(argv: readonly string[]): Promise<number> {
 }
 
 /**
- * How to start this guard as its own process: the built `own-guard.js` beside this module, or in
- * the source tree the `.ts` through the workspace's source loader. Undefined when neither is there
- * (a single-file build): the server then runs unguarded, as before.
+ * How to start this guard as its own process outside the executor: in the source tree the `.ts`
+ * through the workspace's source loader, else a built `own-guard.js` ({@link helperScriptCommand},
+ * found from the entry and the working directory, never beside this module). The executor's
+ * single-file build passes `aio-exec codex-own-guard` instead. Undefined when none is found: the
+ * server then runs unguarded, as before.
  */
 export function ownGuardCommand(): { command: string; args: string[] } | undefined {
-  const dir = dirname(fileURLToPath(import.meta.url));
-  const js = join(dir, 'own-guard.js');
-  if (existsSync(js)) return { command: process.execPath, args: [js] };
-  const ts = join(dir, 'own-guard.ts');
-  const loader = join(dir, '..', '..', '..', 'scripts', 'source-loader.mjs');
-  if (existsSync(ts) && existsSync(loader))
-    return { command: process.execPath, args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', loader, ts] };
-  return undefined;
+  return helperScriptCommand({ dir: 'harness/codex', name: '@agents-io/harness-codex' }, 'own-guard');
 }
 
 const directEntry = process.argv[1];

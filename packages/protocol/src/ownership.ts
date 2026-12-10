@@ -1,4 +1,5 @@
-import { statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 /*
  * One rule for every long-lived helper that outlives the process that started it (a socket
@@ -94,4 +95,58 @@ export function watchOwnership(opts: OwnershipWatchOptions): OwnershipWatch {
   }, Math.max(10, opts.everyMs ?? DEFAULT_OWNERSHIP_WATCH_MS));
   timer.unref?.();
   return { stop, check };
+}
+
+/**
+ * How to start a workspace package's helper script (`<script>.ts` / `<script>.js`) as its own
+ * process. It is looked for from the running entry (`argv[1]`) and the working directory, never
+ * beside the calling module: a single-file build has no files there, and its runtime passes its own
+ * command instead (`aio-exec hold-daemon`, `aio-exec codex-own-guard`). The source tree comes first
+ * (the `.ts` through the workspace's source loader), then a built `dist/<script>.js`. Undefined when
+ * neither is found.
+ */
+export function helperScriptCommand(pkg: { dir: string; name: string }, script: string): { command: string; args: string[] } | undefined {
+  const roots = helperRoots();
+  const viaLoader = (loader: string, ts: string) => ({
+    command: process.execPath,
+    args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', loader, ts],
+  });
+  for (const dir of roots) {
+    const monorepoTs = join(dir, pkg.dir, 'src', `${script}.ts`);
+    const monorepoLoader = join(dir, 'scripts', 'source-loader.mjs');
+    if (existsSync(monorepoTs) && existsSync(monorepoLoader)) return viaLoader(monorepoLoader, monorepoTs);
+    const pkgTs = join(dir, 'src', `${script}.ts`);
+    const pkgLoader = join(dir, '..', '..', 'scripts', 'source-loader.mjs');
+    if (existsSync(pkgTs) && existsSync(pkgLoader)) return viaLoader(pkgLoader, pkgTs);
+  }
+  for (const dir of roots) {
+    for (const js of [join(dir, 'dist', `${script}.js`), join(dir, pkg.dir, 'dist', `${script}.js`), join(dir, 'node_modules', pkg.name, 'dist', `${script}.js`)]) {
+      if (existsSync(js)) return { command: process.execPath, args: [js] };
+    }
+  }
+  return undefined;
+}
+
+/** Where a helper script may be: the entry's directory and six above it, the working directory and four above it. */
+function helperRoots(): string[] {
+  const roots: string[] = [];
+  const add = (start: string, depth: number) => {
+    let cur = start;
+    for (let i = 0; i <= depth; i++) {
+      if (!roots.includes(cur)) roots.push(cur);
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  };
+  const entry = process.argv[1];
+  if (entry) {
+    try {
+      if (statSync(entry).isFile()) add(dirname(realpathSync(entry)), 6);
+    } catch {
+      // A compiled single-file binary's entry is no file.
+    }
+  }
+  add(resolve(process.cwd()), 4);
+  return roots;
 }
