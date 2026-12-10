@@ -397,6 +397,7 @@ import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatche
 import { RequestWaitStore, parseGrantScope } from './request-wait.js';
 import { IoRuleEngine, IoRuleStore, type ExecutionInspection, type SessionResolveCmd } from './io-rules.js';
 import { IoItemStore } from './io-items.js';
+import { describePlaces, itemPlaces, rulePlaces, type PlaceSources } from './places.js';
 import {
   appointmentsAdd as compatAppointmentsAdd,
   appointmentsList as compatAppointmentsList,
@@ -11120,7 +11121,18 @@ ${a.summary}` }],
   rulesList(origin: Origin, opts?: RulesListArgs): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'rules.list');
     if (denied) return denied;
-    return { ok: true, value: { rules: this.ioRules.list(opts) } };
+    const rules = this.ioRules.list(opts);
+    return { ok: true, value: { rules, places: describePlaces(rulePlaces(rules), this.placeSources) } };
+  }
+
+  /** What `ChannelPlace`s are read from (`places.ts`): the inputs received, the conversations deliveries learned, the identity maps. */
+  private get placeSources(): PlaceSources {
+    return {
+      canonical: (channel, account, conversationId) => this.feedDeliverer.canonicalConversation(channel, account, conversationId),
+      inputs: (channel, account, conversationId) => this.records.conversationInputs(channel, account, conversationId),
+      inputTitle: (inputId) => this.router.explain(inputId)?.source?.channel?.name,
+      identify: (channel, account, channelUserId) => this.router.identify({ channel, account, channelUserId, evidence: 'platform_signed' }).principal ?? undefined,
+    };
   }
 
   /** Feature `io.rules`: add a runtime IO rule (owner/host only). */
@@ -12343,10 +12355,8 @@ ${a.summary}` }],
         if (!check(RulesListArgsSchema, raw)) return badSchema(RulesListArgsSchema, raw);
         const standing = this.checkSessionOwnerStanding(S);
         if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
-        return {
-          ok: true,
-          value: { rules: this.ioRules.listForSession(S, raw.includeAll === true ? { includeAll: true } : undefined) },
-        };
+        const rules = this.ioRules.listForSession(S, raw.includeAll === true ? { includeAll: true } : undefined);
+        return { ok: true, value: { rules, places: describePlaces(rulePlaces(rules), this.placeSources) } };
       }
       case 'rules.add': {
         if (!check(RulesAddArgs, raw)) return badSchema(RulesAddArgs, raw);
@@ -13722,7 +13732,9 @@ ${a.summary}` }],
 
   /** Unified IO item record (feature `io.items`) for owners and hosts; a session caller lists its own session's items through `serveSessionRpc` (RF-23). */
   itemsList(q: ItemsListQuery, origin: Origin): Outcome {
-    return this.ioItems.list(origin, q);
+    const r = this.ioItems.list(origin, q);
+    if (!r.ok) return r;
+    return { ok: true, value: { ...r.value, places: describePlaces(itemPlaces(r.value.items), this.placeSources) } };
   }
 
   /** Subscribe to live IO item record updates (owner/host only, feature `io.items`). */

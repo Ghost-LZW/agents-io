@@ -2827,6 +2827,11 @@ export class FeedDeliverer {
     return { adapter: ch.adapter, dest, target };
   }
 
+  /** The platform's own id of a conversation a delivery named by another id (a person's id for their direct chat), once a send learned it. */
+  canonicalConversation(channel: string, account: string, conversationId: string): string | undefined {
+    return this.knownCanonical(channel, account, conversationId);
+  }
+
   private knownCanonical(channel: string, account: string, conversationId: string): string | undefined {
     const row = this.q.canonicalOf.get(channel, account, conversationId) as { canonical_conversation_id: string } | undefined;
     return row?.canonical_conversation_id;

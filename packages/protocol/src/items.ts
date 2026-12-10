@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ITEMS_LIMIT_MAX } from './items-format.js';
+import { ChannelPlace } from './places.js';
 import { IoNoticeUpstream } from './rules.js';
 
 export * from './items-format.js';
@@ -173,6 +174,8 @@ export const ItemsListAnswer = Type.Object(
     items: Type.Array(IoItemRecord),
     nextCursor: Type.Optional(Type.String()),
     hasMore: Type.Boolean(),
+    /** How the channel places the items went to or came from read (`ChannelPlace`): only those something is known about. */
+    places: Type.Optional(Type.Array(ChannelPlace)),
   },
   { additionalProperties: true },
 );
