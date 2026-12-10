@@ -517,6 +517,16 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message };
     }
   }
+  if (f.type === 'harness.settings' || f.type === 'settings.defaults' || f.type === 'settings.defaults.set') {
+    try {
+      if (f.type === 'harness.settings') return host.harnessSettings ? host.harnessSettings(origin(''), f.kind) : { ok: false, code: 'unsupported', message: 'harness.settings is not supported by this server' };
+      if (f.type === 'settings.defaults') return host.settingsDefaults ? host.settingsDefaults(origin('')) : { ok: false, code: 'unsupported', message: 'settings.defaults is not supported by this server' };
+      const { v: _v, type: _t, id: _i, ...args } = f;
+      return host.settingsDefaultsSet ? host.settingsDefaultsSet(origin(''), args) : { ok: false, code: 'unsupported', message: 'settings.defaults.set is not supported by this server' };
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
   if (f.type === 'rules.list') {
     if (!host.rulesList) return { ok: false, code: 'unsupported', message: 'rules.list is not supported by this server' };
     try {

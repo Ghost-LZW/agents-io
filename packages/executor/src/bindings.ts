@@ -462,6 +462,20 @@ export class HostRuntime {
     | { ok: false; error: ExecError }
   > {
     if (baseInst.mode === 'observe') return { ok: true, instance: inst, args };
+    // Feature `run.settings`: a `{secret}` variable of the session's run is read from this machine's secret store (`aio exec secret set`).
+    if (args.run.env && Object.values(args.run.env).some((v) => typeof v !== 'string')) {
+      const dir = resolveSecretsDir({ fallbackDir: this.stateDir ? join(this.stateDir, 'secrets') : undefined });
+      args = {
+        ...args,
+        secret: (name) => {
+          try {
+            return new SecretStore(dir).get(name);
+          } catch {
+            return undefined;
+          }
+        },
+      };
+    }
     const creds = !o.skipCredProxy ? baseInst.credentials : undefined;
     const hasReach = Boolean(token && this.reachSocket);
     if (!creds && !hasReach) return { ok: true, instance: inst, args };
@@ -2568,6 +2582,8 @@ export class HostRuntime {
           ...(this.observer ? [EXEC_FEATURES.observeChoose] : []),
           // `run.aliases`: it takes `run.aliases` (a harness's own roles' models, `runAliasEnv`) on `open` and `startTurn`.
           EXEC_FEATURES.aliases,
+          // `run.settings`: it takes `run.settings` and `run.env` (a harness's own settings and variables, secrets from this machine's store).
+          EXEC_FEATURES.settings,
         ],
       },
       inventory: await this.inventory(),

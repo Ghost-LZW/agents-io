@@ -116,7 +116,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases', settings: 'run.settings' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace', 'observe.choose': 'observe.choose' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -300,7 +300,9 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(execRefusedField({ ...open, options: { sdk: {} } })).toBe('options.sdk');
     expect(execRefusedField({ ...open, options: { profiles: {} } })).toBe('options.profiles');
     expect(execRefusedField({ ...open, options: { mcpServers: {} } })).toBe('options.mcpServers');
-    expect(execRefusedField({ ...startTurn, run: { profile: 'x', env: {} } })).toBe('run.env');
+    // `run.settings` and `run.env` are the owner's own choice for a session (feature `run.settings`); anything else in run is refused.
+    expect(execRefusedField({ ...startTurn, run: { profile: 'x', options: {} } })).toBe('run.options');
+    expect(execRefusedField({ ...startTurn, run: { profile: 'x', settings: {}, env: {} } })).toBeUndefined();
     expect(execRefusedField({ ...startTurn, cwd: '/' })).toBe('cwd');
     // `run.mode` is a host field (§4.7).
     expect(execRefusedField({ ...open, run: { mode: 'plan' } })).toBeUndefined();

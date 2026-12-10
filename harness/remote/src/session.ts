@@ -391,7 +391,13 @@ export class RemoteHarness implements HarnessAdapter {
  */
 function runOf(run: RunSpec, features: readonly string[] = []): RunSpec {
   const out: Record<string, unknown> = {};
-  for (const k of EXEC_RUN_FIELDS) if (run[k] !== undefined && (k !== 'aliases' || features.includes(EXEC_FEATURES.aliases))) out[k] = run[k];
+  for (const k of EXEC_RUN_FIELDS) {
+    if (run[k] === undefined) continue;
+    if (k === 'aliases' && !features.includes(EXEC_FEATURES.aliases)) continue;
+    // `settings` and `env` (feature `session.create.settings`) only to an executor that lists `run.settings`.
+    if ((k === 'settings' || k === 'env') && !features.includes(EXEC_FEATURES.settings)) continue;
+    out[k] = run[k];
+  }
   return out as RunSpec;
 }
 

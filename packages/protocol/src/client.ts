@@ -14,6 +14,8 @@ import {
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { CatalogProvider, RunAliases } from './run.js';
+import { HarnessSettingsQueryFields, SettingsDefaultsSetFields } from './harness-settings.js';
+import { RunEnv, RunSettings } from './run.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import {
   AppointedDecisionsListQueryFields,
@@ -258,6 +260,15 @@ const SessionCreateFields = {
    * only what it could name as `id:<model id>`.
    */
   aliases: Type.Optional(RunAliases),
+  /**
+   * Feature `session.create.settings`: the harness's own settings for this session, by the dotted keys
+   * of its settings file (`harness.settings` lists them), over the defaults saved for it
+   * (`settings.defaults`: all machines, the machine, the provider on the machine). Only the owner
+   * sets them; any key, the config directory, hooks and permissions too.
+   */
+  settings: Type.Optional(RunSettings),
+  /** The same for environment variables: a value, or `{secret}`: a name in the secret store of the machine that runs it. */
+  env: Type.Optional(RunEnv),
   /** Shown with the session (`session.placed.title`). */
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   /**
@@ -407,6 +418,15 @@ export const ClientFrame = Type.Union([
    * machine with `sessionKey`. Value: `ModelsAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('models'), id: Type.String(), ...ModelsQueryFields }),
+  /**
+   * A harness kind's settings, all of them (feature `harness.settings`): generated from what the
+   * harness publishes, each module offering its own (`HarnessSettingsSchema`). Value: `HarnessSettingsAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('harness.settings'), id: Type.String(), ...HarnessSettingsQueryFields }, { additionalProperties: false }),
+  /** The defaults the owner saved for sessions' settings (feature `settings.defaults`). Owner and host. Value: `SettingsDefaultsAnswer`. */
+  Type.Object({ v: V, type: Type.Literal('settings.defaults'), id: Type.String() }, { additionalProperties: false }),
+  /** Save one default, or remove it so the layer above applies (feature `settings.defaults`). Owner and host. Value: `SettingsDefaultsAnswer`. */
+  Type.Object({ v: V, type: Type.Literal('settings.defaults.set'), id: Type.String(), ...SettingsDefaultsSetFields }, { additionalProperties: false }),
   /**
    * What a session's next turn runs and what can be changed (feature `session.config`, docs/HOSTS.md
    * §4.22; INVARIANTS PL-4). Value: `SessionConfig`. Owner and host connections; a backend key

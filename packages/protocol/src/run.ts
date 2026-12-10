@@ -12,6 +12,89 @@ export const RUN_ALIAS_KEY = '^[a-z][a-z0-9]{0,31}$';
 export const RunAliases = Type.Record(Type.String({ pattern: RUN_ALIAS_KEY }), Type.String({ minLength: 1, maxLength: 256, pattern: '^[^\\u0000-\\u001f\\u007f]+$' }), { maxProperties: 8, additionalProperties: false });
 export type RunAliases = Static<typeof RunAliases>;
 
+/** A setting's key in `RunSettings`: the dotted path of a key in the harness's settings file (`permissions.defaultMode`, `sandbox_workspace_write.network_access`). */
+export const RUN_SETTING_KEY = '^[A-Za-z0-9_$@][A-Za-z0-9_$@-]*(\\.[A-Za-z0-9_$@-]+)*$';
+/** A variable's name in `RunEnv`. */
+export const RUN_ENV_KEY = '^[A-Za-z_][A-Za-z0-9_]{0,127}$';
+/** A secret's name, as the secret store takes it (`SECRET_NAME_PATTERN`). */
+const SECRET_REF_NAME = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
+
+/** A harness's own settings for a session, by dotted key: any JSON value each, at most 256. */
+export const RunSettings = Type.Record(Type.String({ pattern: RUN_SETTING_KEY, maxLength: 200 }), Type.Unknown(), { maxProperties: 256, additionalProperties: false });
+export type RunSettings = Static<typeof RunSettings>;
+
+/** A variable's value: as it is, or by reference to a secret of the machine that runs the harness (`aio secret set`, `aio exec secret set` there). */
+export const RunEnvValue = Type.Union([Type.String({ maxLength: 32768 }), Type.Object({ secret: Type.String({ pattern: SECRET_REF_NAME }) }, { additionalProperties: false })]);
+export type RunEnvValue = Static<typeof RunEnvValue>;
+
+/** Environment variables for a session's harness, at most 256. */
+export const RunEnv = Type.Record(Type.String({ pattern: RUN_ENV_KEY }), RunEnvValue, { maxProperties: 256, additionalProperties: false });
+export type RunEnv = Static<typeof RunEnv>;
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * `RunSettings` as the settings file holds them: each dotted key opened into nested objects
+ * (`{"permissions.defaultMode": "plan"}` → `{permissions: {defaultMode: "plan"}}`), a key that is also
+ * the prefix of another merged with it.
+ */
+export function nestSettings(flat: Readonly<Record<string, unknown>> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(flat ?? {})) {
+    const path = key.split('.');
+    let at = out;
+    for (const p of path.slice(0, -1)) {
+      if (!isPlainObject(at[p])) at[p] = {};
+      at = at[p] as Record<string, unknown>;
+    }
+    const last = path[path.length - 1]!;
+    at[last] = isPlainObject(value) && isPlainObject(at[last]) ? deepMerge(at[last] as Record<string, unknown>, value) : value;
+  }
+  return out;
+}
+
+/** `over` laid on `base`: objects merged key by key, anything else (an array too) replaced. */
+export function deepMerge(base: Readonly<Record<string, unknown>>, over: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = isPlainObject(v) && isPlainObject(out[k]) ? deepMerge(out[k] as Record<string, unknown>, v) : v;
+  return out;
+}
+
+/**
+ * `RunEnv`'s values: each secret read by `secret` (the secret store of the machine that runs the
+ * harness), or the first one that cannot be read (`missing`: its name, never a value).
+ */
+export function runEnvValues(env: Readonly<Record<string, RunEnvValue>> | undefined, secret?: (name: string) => string | undefined): { ok: true; env: Record<string, string> } | { ok: false; missing: string; variable: string } {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (typeof v === 'string') out[k] = v;
+    else {
+      let got: string | undefined;
+      try {
+        got = secret?.(v.secret);
+      } catch {
+        got = undefined;
+      }
+      if (got === undefined) return { ok: false, missing: v.secret, variable: k };
+      out[k] = got;
+    }
+  }
+  return { ok: true, env: out };
+}
+
+/**
+ * A run as the session's log and its clients see it (`turn.started.run`): a variable's value given as
+ * it is shows as `…` (it may be a credential the owner typed); a secret shows by its name.
+ */
+export function shownRun<T extends { env?: Readonly<Record<string, RunEnvValue>> | undefined }>(run: T): T {
+  if (!run.env || !Object.keys(run.env).length) return run;
+  return { ...run, env: Object.fromEntries(Object.entries(run.env).map(([k, v]) => [k, typeof v === 'string' ? '…' : v])) };
+}
+
+/** Whether a run carries the harness's own settings or variables (`RunSpec.settings`, `RunSpec.env`). */
+export const hasRunSettings = (run: { settings?: Readonly<Record<string, unknown>> | undefined; env?: Readonly<Record<string, unknown>> | undefined } | undefined): boolean =>
+  !!run && (Object.keys(run.settings ?? {}).length > 0 || Object.keys(run.env ?? {}).length > 0);
+
 /**
  * Where a catalog name's requests go, as its resolver says it (`models.list`, shown only): an
  * endpoint (`kind: "endpoint"`, by the name its catalog gives it) or the machine's own sign-in of the
@@ -76,6 +159,15 @@ export const RunSpec = Type.Object({
   profile: Type.String(),
   /** Feature `session.create.aliases`: the models the harness uses for its own roles in this session (`runAliasEnv`). */
   aliases: Type.Optional(RunAliases),
+  /**
+   * Feature `session.create.settings` (executor feature `run.settings`): the harness's own settings for this
+   * session, by the dotted keys of its settings file (`HarnessSettingsSchema`), laid over every layer the
+   * harness reads (Claude Code: the private settings overlay; Codex: `-c` / the thread's config; agy:
+   * `--settings`). The saved defaults and the session's own choice, merged by the host.
+   */
+  settings: Type.Optional(RunSettings),
+  /** The same for environment variables: a value, or a name in the secret store of the machine that runs it. */
+  env: Type.Optional(RunEnv),
 });
 export type RunSpec = Static<typeof RunSpec>;
 

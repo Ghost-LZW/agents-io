@@ -1099,6 +1099,7 @@ export class PaneSession implements HarnessSession {
           ...(attachDir !== undefined ? { attachmentsDir: attachDir } : {}),
           ...(imagePaths.length > 0 ? { imagePaths } : {}),
           ...(args.env ? { modelEnv: args.env } : {}),
+          ...(args.secret ? { secret: args.secret } : {}),
           ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}),
           ...(args.launchArgs ? { modelLaunchArgs: args.launchArgs } : {}),
           sessionFiles: { dir: d.sessionFiles, session: args.sessionKey, ...(d.sessionFilesHost !== undefined ? { host: d.sessionFilesHost } : {}) },
@@ -1205,6 +1206,7 @@ export class PaneSession implements HarnessSession {
           run: args.run,
           ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}),
           ...(args.env ? { modelEnv: args.env } : {}),
+          ...(args.secret ? { secret: args.secret } : {}),
           ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}),
           ...(args.launchArgs ? { modelLaunchArgs: args.launchArgs } : {}),
           ...(args.launchArgs?.length

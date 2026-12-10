@@ -414,6 +414,9 @@ export class AcpHarness implements HarnessAdapter {
     // One process serves every session (sessionEnv 'own-process'): a session's own env needs its own (INVARIANTS HC-2).
     if (args.env && Object.keys(args.env).length)
       throw new Error('the ACP agent process serves every session of this instance: a session with its own env runs on a process of its own (ownProcess)');
+    // Feature `session.create.settings`: a session's own settings and variables reach an ACP agent only through its terminal UI (agy's `--settings`).
+    if (Object.keys(args.run.settings ?? {}).length || Object.keys(args.run.env ?? {}).length)
+      throw Object.assign(new Error("launch_unsupported: the ACP agent process serves every session of this instance, so a session's own settings and variables apply only when it runs in a terminal tab (pane)"), { code: 'launch_unsupported' });
     const p = await this.connect();
     const caps = p.init.agentCapabilities ?? {};
     const mcpServers = this.mcpServers(args, caps.mcpCapabilities ?? {});

@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { SETTINGS_SCHEMA } from './settings-schema.gen.js';
 import { join } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import type { HarnessChildSecrets, HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
@@ -82,6 +83,8 @@ export const CODEX_LAUNCH_MATERIAL: LaunchMaterialSupport = {
 
 export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   kind: 'codex',
+  // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs).
+  settings: SETTINGS_SCHEMA,
   schema: Instance,
   resumeCommand: (nativeId) => `codex resume ${nativeId}`,
   defaults: {

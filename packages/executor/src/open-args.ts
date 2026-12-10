@@ -100,6 +100,9 @@ export function runFor(sent: RunSpec, instance: Instance): RunSpec {
     profile: sent.profile,
     // Feature `run.aliases`: the session's own roles' models, which the adapter (or the pane's command) sets (`runAliasEnv`).
     ...(sent.aliases !== undefined && Object.keys(sent.aliases).length ? { aliases: sent.aliases } : {}),
+    // Feature `run.settings`: the harness's own settings and variables, which the adapter (or the pane's command) lays over every layer.
+    ...(sent.settings !== undefined && Object.keys(sent.settings).length ? { settings: sent.settings } : {}),
+    ...(sent.env !== undefined && Object.keys(sent.env).length ? { env: sent.env } : {}),
   };
 }
 

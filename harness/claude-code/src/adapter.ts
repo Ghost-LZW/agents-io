@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { removeSessionFile, runAliasEnv, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import { nestSettings, removeSessionFile, runAliasEnv, runEnvValues, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
 import {
   HoldConnection,
   HoldProcessClient,
@@ -366,7 +366,9 @@ export class ClaudeCodeHarness implements HarnessAdapter {
         }
       : rawProfile;
     // Never omit: the CLI default may be 'auto'. With `bypassModels` it is the run model's (HC-5).
-    const permissionMode = isolated ? 'default' : permissionModeFor(profile, args.run.model);
+    // A session's own `permissions.defaultMode` (`run.settings`) is its mode: the SDK's option would otherwise win over the settings.
+    const ownMode = !isolated && typeof args.run.settings?.['permissions.defaultMode'] === 'string' ? (args.run.settings['permissions.defaultMode'] as NonNullable<Options['permissionMode']>) : undefined;
+    const permissionMode = isolated ? 'default' : (ownMode ?? permissionModeFor(profile, args.run.model));
     // HC-5: a profile whose mode follows the model may enter bypass later (setPermissionMode needs the
     // launch flag) and may leave it (prompts then need canUseTool).
     const byModel = isolated ? false : (profile.bypassModels?.length ?? 0) > 0;
@@ -395,6 +397,13 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     // The session's own roles' models (`run.aliases`, feature `session.create.aliases`): over every layer, the overlay's too.
     const aliasEnv = runAliasEnv('claude-code', args.run.aliases);
     Object.assign(env, aliasEnv);
+    // The session's own variables and settings (`run.env`, `run.settings`, feature `session.create.settings`): over every
+    // layer, the config directory's and the overlay's too; none in the isolated posture. A secret is read on this machine.
+    const ownEnv = isolated ? { ok: true as const, env: {} } : runEnvValues(args.run.env, args.secret);
+    if (!ownEnv.ok) throw Object.assign(new Error(`secret_missing: ${ownEnv.variable} names the secret ${ownEnv.missing}, which this machine's secret store does not have (aio secret set ${ownEnv.missing})`), { code: 'secret_missing' });
+    Object.assign(env, ownEnv.env);
+    const ownSettingsFlat = isolated ? {} : (args.run.settings ?? {});
+    const mine = Object.keys(ownSettingsFlat).length || Object.keys(ownEnv.env).length ? { settings: nestSettings(ownSettingsFlat), env: ownEnv.env } : undefined;
     if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
 
     const mcpServers: Options['mcpServers'] = isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers };
@@ -526,7 +535,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
           settings: reattachState.snap.settingsFile ?? (isolated ? undefined : own),
           ...(reattachState.snap.settingsFile ? { file: reattachState.snap.settingsFile } : {}),
         }
-      : settingsOverlay(own, { launchArgs: args.launchArgs, unsetEnv: args.unsetEnv, env: aliasEnv }, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
+      : settingsOverlay(own, { launchArgs: args.launchArgs, unsetEnv: args.unsetEnv, env: aliasEnv, ...(mine ? { session: mine } : {}) }, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
     if (!layered.ok) {
       reattachState?.conn.destroy();
       freshHold?.conn.destroy();

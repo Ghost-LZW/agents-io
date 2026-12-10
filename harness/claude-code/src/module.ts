@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { SETTINGS_SCHEMA } from './settings-schema.gen.js';
 import type { HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
 import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
 import { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
@@ -93,6 +94,8 @@ export const CLAUDE_CODE_LAUNCH_MATERIAL: LaunchMaterialSupport = {
 
 export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   kind: 'claude-code',
+  // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs).
+  settings: SETTINGS_SCHEMA,
   schema: Instance,
   resumeCommand: (nativeId) => `claude --resume ${nativeId}`,
   defaults: {

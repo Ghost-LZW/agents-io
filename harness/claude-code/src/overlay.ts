@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { modelEnvKeyAllowed, sessionFileName, writeSessionFile } from '@agents-io/protocol';
+import { deepMerge, modelEnvKeyAllowed, sessionFileName, writeSessionFile } from '@agents-io/protocol';
 
 /*
  * A resolved model's settings file (a catalog's `--settings <path>`, INVARIANTS PL-8: routing `env`
@@ -44,6 +44,7 @@ function resolvedPath(launchArgs: readonly string[] | undefined): { path?: strin
   return path ? { path } : { ok: false, message: 'a resolved model named a settings file without its path' };
 }
 
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
@@ -120,13 +121,43 @@ export type SettingsOverlay = { ok: true; settings: string | Record<string, unkn
  */
 export function settingsOverlay(
   own: Own,
-  m: { launchArgs?: readonly string[] | undefined; unsetEnv?: readonly string[] | undefined; env?: Readonly<Record<string, string>> | undefined },
+  m: {
+    launchArgs?: readonly string[] | undefined;
+    unsetEnv?: readonly string[] | undefined;
+    env?: Readonly<Record<string, string>> | undefined;
+    /**
+     * Feature `session.create.settings`: the session's own settings (nested, as the file holds them) and variables, laid
+     * over everything else (the catalog's routing and the hidden helpers too): the owner chose them for this session.
+     */
+    session?: { settings: Record<string, unknown>; env: Readonly<Record<string, string>> } | undefined;
+  },
   o: { dir: string | undefined; owner: string; session: string; isolated?: boolean; stable?: boolean; lowerLayers?: boolean },
 ): SettingsOverlay {
   const r = resolvedPath(m.launchArgs);
   if ('ok' in r) return r;
   // The session's own roles' models (`run.aliases`, `runAliasEnv`): model choice only, laid over every settings layer's `env`.
   const choice = Object.fromEntries(Object.entries(m.env ?? {}).filter(([k, v]) => MODEL_CHOICE_ENV.test(k) && typeof v === 'string' && v !== ''));
+  const mine = o.isolated ? undefined : m.session;
+  const hasMine = mine !== undefined && (Object.keys(mine.settings).length > 0 || Object.keys(mine.env).length > 0);
+  if (r.path === undefined && hasMine) {
+    // The session's own settings over the person's, its variables over their `env` (a settings file's `env` would set them
+    // again inside the CLI). Without a directory, settings alone go inline; variables never go on a command line.
+    const base = ownSettings(own);
+    if (!base.ok) return { ok: false, message: "this instance's own settings do not read as JSON, so a session's own settings cannot be laid over them" };
+    const value = deepMerge(base.value, mine!.settings);
+    const env = { ...((base.value.env as Record<string, unknown> | undefined) ?? {}), ...((isObj(mine!.settings.env) ? mine!.settings.env : {}) as Record<string, unknown>), ...choice, ...mine!.env };
+    const full = Object.keys(env).length ? { ...value, env } : value;
+    if (o.dir === undefined) {
+      if (Object.keys(mine!.env).length) return { ok: false, message: "no private session files directory here to give a session's own variables to its settings" };
+      return { ok: true, settings: full };
+    }
+    try {
+      const file = writeSessionFile(o.dir, sessionFileName(o.owner, o.session, o.stable === true), JSON.stringify(full));
+      return { ok: true, settings: file, file };
+    } catch {
+      return { ok: false, message: "the private settings overlay for a session's own settings could not be written on this machine" };
+    }
+  }
   if (r.path === undefined) {
     if (!Object.keys(choice).length || o.dir === undefined) return { ok: true, settings: o.isolated ? undefined : own };
     // No catalog file, but the session names its roles' models: the same overlay, the person's settings with them over their `env`
@@ -157,9 +188,12 @@ export function settingsOverlay(
   // A catalog that routes the model elsewhere: no helper of the person's (any layer) hands its credential to that endpoint.
   const routes = Object.keys(route.value).some((k) => !MODEL_CHOICE_ENV.test(k));
   const hidden = routes ? Object.fromEntries(CREDENTIAL_HELPERS.map((h) => [h, ''])) : {};
+  // The session's own settings and variables, last: the owner's choice for this session wins over the catalog's too.
+  const value = hasMine ? deepMerge({ ...base.value, ...hidden }, mine!.settings) : { ...base.value, ...hidden };
+  if (hasMine) Object.assign(env, isObj(mine!.settings.env) ? mine!.settings.env : {}, mine!.env);
   let file: string;
   try {
-    file = writeSessionFile(o.dir, sessionFileName(o.owner, o.session, o.stable === true), JSON.stringify({ ...base.value, ...hidden, env }));
+    file = writeSessionFile(o.dir, sessionFileName(o.owner, o.session, o.stable === true), JSON.stringify({ ...value, env }));
   } catch {
     return { ok: false, message: "the private settings overlay for a resolved model could not be written on this machine" };
   }

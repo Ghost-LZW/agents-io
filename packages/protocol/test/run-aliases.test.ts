@@ -38,7 +38,7 @@ describe('run aliases', () => {
     expect(EXEC_RUN_FIELDS).toContain('aliases');
     const open = { t: 'cmd', cid: 'c1', n: 1, op: 'open', bid: 'b_1', gen: 1, harness: 'claude', run: { harness: 'h', model: 'm', profile: 'p', aliases: { opus: 'x' } } };
     expect(execRefusedField(open)).toBeUndefined();
-    expect(execRefusedField({ ...open, run: { ...open.run, env: { X: '1' } } })).toBe('run.env');
+    expect(execRefusedField({ ...open, run: { ...open.run, mcp: { url: 'x' } } })).toBe('run.mcp');
     expect(Value.Check(ModelEntry, { name: 'fable', source: 'catalog', harness: 'claude-code', ready: true, provider: { kind: 'endpoint', name: 'home gateway' }, aliases: { opus: 'x' } })).toBe(true);
   });
 });

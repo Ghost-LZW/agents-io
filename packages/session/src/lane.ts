@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  shownRun,
   checkCompactedBody,
   checkLaunchRecord,
   classifyRequestRisk,
@@ -3187,7 +3188,7 @@ export class Lane {
     const checked = this.checkedField(t, t.replyRoute);
     this.emit({
       turnId: t.turnId,
-      body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
+      body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run: shownRun(run), ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
     });
     this.refreshState();
     t.logged = true;
@@ -3207,7 +3208,7 @@ export class Lane {
     this.o.hub.batch(() => {
       this.emit({
         turnId: t.turnId,
-        body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
+        body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run: shownRun(run), ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
       });
       s.prepareTurn!(t.turnId, handed, run);
       this.refreshState();

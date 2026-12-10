@@ -1261,9 +1261,11 @@ export type ExecRes = Static<typeof ExecRes>;
  * answers `pane.tabs` (docs/design/session-placement §5.7: it closes only tabs it opened itself). A
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all. `run.aliases`: it takes `run.aliases` on `open` and `startTurn` (feature
- * `session.create.aliases`: a harness's own roles' models, `runAliasEnv`).
+ * `session.create.aliases`: a harness's own roles' models, `runAliasEnv`). `run.settings`: it takes
+ * `run.settings` and `run.env` (feature `session.create.settings`: the harness's own settings and
+ * variables, a variable's secret read from this machine's secret store).
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases', settings: 'run.settings' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1376,7 +1378,7 @@ export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] 
 /** The `open.pane` fields a host may send. */
 export const EXEC_PANE_FIELDS = ['server', 'label', 'start', 'startupPolicy'] as const;
 /** The `RunSpec` fields a host may send. */
-export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile', 'aliases'] as const;
+export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile', 'aliases', 'settings', 'env'] as const;
 
 /**
  * Fields a host is known to want that would widen what runs (env, its own MCP endpoint, adapter
