@@ -1,0 +1,1183 @@
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import {
+  deepMerge,
+  keysOf,
+  redactConfig,
+  tildePath,
+  valuesOf,
+  type HarnessSettingsSchema,
+  type MachineProvider,
+  type ProviderAccess,
+  type ProviderAccount,
+  type ProviderModel,
+  type ProviderModels,
+  type ProviderUsageWindow,
+  type ProvidersAnswer,
+} from '@agents-io/protocol';
+import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
+import { codexHarnessModule } from '@agents-io/harness-codex';
+import { resolveExecutableWithEnv } from './shell-path.js';
+import { parseToml } from './toml.js';
+
+/*
+ * This machine's providers (executor feature `providers`, decision 84): every way a harness is
+ * started here to reach models, found from the files themselves and from what starts harnesses here,
+ * and the models and usage of each, asked here.
+ *
+ *   - Claude Code: each config home (`~/.claude`, the executor's `CLAUDE_CONFIG_DIR`, `~/.config/claude`,
+ *     an instance's `configDir`), with its own `settings.json` and every other settings-shaped JSON file in
+ *     it (a file `--settings` takes: `~/.config/claude/setting.json`), and the files a launcher passes
+ *     with `--settings` (any launcher whose config in a folder of the home, `~/.<name>/config.json`, lists
+ *     `harnesses` with their command and arguments).
+ *   - Codex: each `CODEX_HOME` (`~/.codex`, the variable, `~/.config/codex`, an instance's `codexHome`) with
+ *     its `config.toml`'s default, each of its `model_providers` and each of its `profiles`.
+ *   - agy: its settings file.
+ *   - What the owner adds by path (`providers.add`), kept in the executor's state directory.
+ *
+ * A provider's models are asked as its harness asks them, with that config's own key, and its
+ * subscription's plan and usage as the harness reads them; every request runs in a child process with
+ * the harness's environment (`HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, the settings file's own
+ * `env`) and Node's proxy support on (`NODE_USE_ENV_PROXY`), never a socket around them. Keys stay in
+ * that child; the answer holds names and redacted contents only. Answers are kept a few minutes and
+ * asked again on demand (`refresh`).
+ */
+
+/** How long models and usage are kept before they are asked again. */
+export const PROVIDER_TTL_MS = 5 * 60_000;
+/** How long one request (or one `codex app-server` exchange) may take. */
+const REQUEST_MS = 12_000;
+/** How long a listing waits for what is not known yet before it answers with what it has. */
+const LIST_WAIT_MS = 4_000;
+const ANTHROPIC = 'https://api.anthropic.com';
+const OPENAI = 'https://api.openai.com/v1';
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+/** What a provider is found from (the executor's config and its environment). */
+export interface ProviderContext {
+  home?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Instances, by name: their kind, `launch` (`configDir`, `codexHome`, `settings`) and `env`. */
+  instances?: readonly { name: string; kind: string; launch?: unknown; env?: Readonly<Record<string, string | undefined>> }[];
+  /** Where the owner's added providers are kept (`<state>/providers.json`). */
+  stateFile?: string;
+  /** Launchers' configs to read (default: every `~/.<name>/config.json` that lists `harnesses`). */
+  launcherConfigs?: readonly string[];
+  /** The harness kinds' schemas: a settings file's keys are named as the schema names them. */
+  schemas?: Readonly<Record<string, HarnessSettingsSchema | undefined>>;
+}
+
+/** A provider as found here: its report and what this machine needs to ask and to start it (never sent). */
+export interface FoundProvider {
+  report: MachineProvider;
+  /** Absolute paths. */
+  homeAbs: string;
+  fileAbs?: string;
+  /** The harness's own home (`~/.claude`, `~/.codex`): started without the variable, as a person starts it. */
+  defaultHome: boolean;
+  /** The settings document as the harness reads it (the home's own under another file). */
+  doc: Record<string, unknown>;
+  /** The environment the harness gets (the executor's, the instance's, the file's own `env`). */
+  env: Record<string, string>;
+  /** Codex: the provider's table, and its auth file. */
+  codex?: { name: string; table: Record<string, unknown>; auth: Record<string, unknown> };
+}
+
+function realpathSafe(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function readJson(path: string): { ok: true; value: unknown; mtime: number } | { ok: false; why: string } {
+  try {
+    const text = readFileSync(path, 'utf8');
+    const mtime = statSync(path).mtimeMs;
+    return { ok: true, value: text.trim() ? JSON.parse(text) : {}, mtime };
+  } catch (e) {
+    return { ok: false, why: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : `it does not read as JSON (${(e as Error).message.slice(0, 120)})` };
+  }
+}
+
+const isDir = (p: string): boolean => {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** The top-level keys a Claude Code settings file takes (its schema's first segments, and `env`). */
+function claudeTopKeys(schema: HarnessSettingsSchema | undefined): Set<string> {
+  const s = new Set(['env', 'model', 'permissions', 'hooks', 'apiKeyHelper', 'statusLine', 'enabledPlugins']);
+  for (const x of schema?.settings ?? []) if (x.in === 'settings') s.add(x.key.split('.')[0]!);
+  return s;
+}
+
+/** Whether a JSON document is shaped like a Claude Code settings file: an object most of whose keys the schema has, `env` or `model` among them. */
+function settingsShaped(doc: unknown, top: Set<string>): boolean {
+  if (!isObject(doc)) return false;
+  const keys = Object.keys(doc).filter((k) => k !== '$schema');
+  if (!keys.length) return false;
+  const known = keys.filter((k) => top.has(k)).length;
+  return known >= Math.ceil(keys.length / 2) && (keys.includes('env') || keys.includes('model') || keys.includes('permissions') || keys.includes('apiKeyHelper'));
+}
+
+interface Added {
+  kind: string;
+  path: string;
+}
+
+function readAdded(stateFile: string | undefined): Added[] {
+  if (!stateFile) return [...memoryAdded];
+  const r = readJson(stateFile);
+  if (!r.ok || !isObject(r.value) || !Array.isArray(r.value.added)) return [];
+  return r.value.added.filter((a): a is Added => isObject(a) && typeof a.kind === 'string' && typeof a.path === 'string');
+}
+
+function writeAdded(stateFile: string | undefined, added: Added[]): void {
+  if (!stateFile) {
+    memoryAdded.splice(0, memoryAdded.length, ...added);
+    return;
+  }
+  mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
+  const tmp = `${stateFile}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ added }, null, 2), { mode: 0o600 });
+  renameSync(tmp, stateFile);
+}
+const memoryAdded: Added[] = [];
+
+/** The launchers' configs of a home: each `~/.<name>/config.json` (a dot-folder's own config) that lists `harnesses`. */
+function launcherConfigsOf(home: string): string[] {
+  let names: string[] = [];
+  try {
+    names = readdirSync(home).filter((n) => n.startsWith('.') && n.length > 1);
+  } catch {}
+  return names.sort().map((n) => join(home, n, 'config.json')).filter((f) => existsSync(f));
+}
+
+/**
+ * The files a launcher passes to a harness (`--settings <file>` in a harness's `args` or `cmd`), by harness name: read
+ * from a config that lists `harnesses` (`{harnesses: {<name>: {kind?, cmd?, args?}}}`); its launcher is named after its
+ * folder.
+ */
+function launcherSettings(path: string): { launcher: string; name: string; kind: string; file: string }[] {
+  const r = readJson(path);
+  if (!r.ok || !isObject(r.value) || !isObject(r.value.harnesses)) return [];
+  const launcher = basename(dirname(path)).replace(/^\./, '');
+  const out: { launcher: string; name: string; kind: string; file: string }[] = [];
+  for (const [name, h] of Object.entries(r.value.harnesses)) {
+    if (!isObject(h)) continue;
+    const words = [...(typeof h.cmd === 'string' ? h.cmd.split(/\s+/) : []), ...(Array.isArray(h.args) ? h.args.filter((a): a is string => typeof a === 'string') : [])];
+    const kind = /claude/.test(String(h.kind ?? h.cmd ?? name)) ? 'claude-code' : /codex/.test(String(h.kind ?? h.cmd ?? name)) ? 'codex' : /agy|antigravity/.test(String(h.kind ?? h.cmd ?? name)) ? 'agy' : undefined;
+    if (!kind) continue;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!;
+      const v = w === '--settings' ? words[i + 1] : w.startsWith('--settings=') ? w.slice(11) : undefined;
+      if (v && !v.trim().startsWith('{')) out.push({ launcher, name, kind, file: v.replace(/^["']|["']$/g, '') });
+    }
+  }
+  return out;
+}
+
+/**
+ * Every provider of this machine, from the files (read now; nothing asked over the network). A file
+ * that does not read is listed `broken` with why.
+ */
+export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
+  const env = ctx.env ?? process.env;
+  const home = resolve(ctx.home ?? (env.HOME?.trim() || homedir()));
+  const abs = (p: string) => {
+    const e = p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p;
+    return isAbsolute(e) ? resolve(e) : resolve(home, e);
+  };
+  const shown = (p: string) => tildePath(p, home);
+  const baseEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (typeof v === 'string') baseEnv[k] = v;
+  const out: FoundProvider[] = [];
+  const byId = new Map<string, FoundProvider>();
+  const added = readAdded(ctx.stateFile);
+  const launchers = (ctx.launcherConfigs ?? launcherConfigsOf(home)).flatMap(launcherSettings);
+  const insts = ctx.instances ?? [];
+  const push = (p: FoundProvider, via: string, usedBy?: string) => {
+    const had = byId.get(p.report.id);
+    const at = had ?? p;
+    if (!had) {
+      byId.set(p.report.id, p);
+      out.push(p);
+    }
+    if (!at.report.via.includes(via)) at.report.via.push(via);
+    if (usedBy && !(at.report.usedBy ??= []).includes(usedBy)) at.report.usedBy!.push(usedBy);
+  };
+
+  // ---- Claude Code ----
+  {
+    const schema = ctx.schemas?.['claude-code'];
+    const top = claudeTopKeys(schema);
+    const own = join(home, '.claude');
+    const homes: { dir: string; via: string; usedBy?: string; env?: Record<string, string | undefined> }[] = [{ dir: own, via: 'home' }];
+    if (env.CLAUDE_CONFIG_DIR?.trim()) homes.push({ dir: abs(env.CLAUDE_CONFIG_DIR), via: 'env' });
+    if (isDir(join(home, '.config', 'claude'))) homes.push({ dir: join(home, '.config', 'claude'), via: 'found' });
+    for (const i of insts.filter((x) => x.kind === 'claude-code')) {
+      const l = isObject(i.launch) ? i.launch : {};
+      const dir = str(l.configDir) ?? str(i.env?.CLAUDE_CONFIG_DIR);
+      homes.push({ dir: dir ? abs(dir) : own, via: 'instance', usedBy: `instance:${i.name}`, ...(i.env ? { env: i.env } : {}) });
+    }
+    const claude = (dir: string, file: string | undefined, via: string, usedBy?: string, instEnv?: Record<string, string | undefined>) => {
+      const homeAbs = realpathSafe(dir);
+      const defaultHome = homeAbs === realpathSafe(own);
+      const ownFile = join(homeAbs, 'settings.json');
+      const fileAbs = file ? realpathSafe(abs(file)) : existsSync(ownFile) ? ownFile : undefined;
+      const isOwn = fileAbs === undefined || fileAbs === realpathSafe(ownFile);
+      const id = `claude-code:${shown(homeAbs)}${isOwn ? '' : fileAbs!.startsWith(`${homeAbs}/`) ? fileAbs!.slice(homeAbs.length) : `+${shown(fileAbs!)}`}`;
+      if (byId.has(id)) return push(byId.get(id)!, via, usedBy);
+      const base = existsSync(ownFile) ? readJson(ownFile) : ({ ok: true, value: {}, mtime: undefined } as const);
+      const over = isOwn ? undefined : readJson(fileAbs!);
+      const broken = !base.ok ? `${shown(ownFile)}: ${base.why}` : over && !over.ok ? `${shown(fileAbs!)}: ${over.why}` : undefined;
+      const baseDoc = base.ok && isObject(base.value) ? base.value : {};
+      const overDoc = over?.ok && isObject(over.value) ? over.value : {};
+      const doc = isOwn ? baseDoc : deepMerge(baseDoc, overDoc);
+      const fileDoc = isOwn ? baseDoc : overDoc;
+      const docEnv = isObject(doc.env) ? Object.fromEntries(Object.entries(doc.env).filter(([, v]) => typeof v === 'string')) as Record<string, string> : {};
+      const runEnv: Record<string, string> = { ...baseEnv };
+      for (const [k, v] of Object.entries(instEnv ?? {})) {
+        if (v === undefined) delete runEnv[k];
+        else runEnv[k] = v;
+      }
+      Object.assign(runEnv, docEnv);
+      if (defaultHome) delete runEnv.CLAUDE_CONFIG_DIR;
+      else runEnv.CLAUDE_CONFIG_DIR = homeAbs;
+      const p: FoundProvider = {
+        report: {
+          id,
+          kind: 'claude-code',
+          home: shown(homeAbs),
+          ...(fileAbs ? { file: shown(fileAbs) } : {}),
+          ...(!isOwn && existsSync(ownFile) ? { also: [shown(ownFile)] } : {}),
+          via: [],
+          access: 'none',
+          ...(Object.keys(fileDoc).length ? { contents: redactConfig(fileDoc) } : {}),
+          ...valuesReport(doc, schema),
+          ...(over?.ok ? { mtime: over.mtime } : base.ok && base.mtime !== undefined ? { mtime: base.mtime } : {}),
+          ...(broken ? { broken } : {}),
+        },
+        homeAbs,
+        ...(fileAbs ? { fileAbs } : {}),
+        defaultHome,
+        doc,
+        env: runEnv,
+      };
+      describeClaude(p);
+      push(p, via, usedBy);
+    };
+    for (const h of homes) {
+      if (!isDir(h.dir) && h.via !== 'home') continue;
+      claude(h.dir, undefined, h.via, h.usedBy, h.env);
+      // Every other settings-shaped JSON file in the home: a file `--settings` takes.
+      if (!isDir(h.dir) || h.via === 'instance') continue;
+      let names: string[] = [];
+      try {
+        names = readdirSync(h.dir);
+      } catch {}
+      for (const name of names.sort()) {
+        if (!name.endsWith('.json') || name.startsWith('.') || name === 'settings.json' || name === 'settings.local.json') continue;
+        const r = readJson(join(h.dir, name));
+        if (r.ok && settingsShaped(r.value, top)) claude(h.dir, join(h.dir, name), 'found');
+      }
+    }
+    for (const i of insts.filter((x) => x.kind === 'claude-code')) {
+      const l = isObject(i.launch) ? i.launch : {};
+      const s = str(l.settings);
+      if (s) claude(str(l.configDir) ? abs(str(l.configDir)!) : own, s, 'instance', `instance:${i.name}`, i.env);
+    }
+    for (const m of launchers.filter((x) => x.kind === 'claude-code')) {
+      const f = abs(m.file);
+      const dir = homes.map((h) => realpathSafe(h.dir)).find((d) => realpathSafe(f).startsWith(`${d}/`)) ?? own;
+      claude(dir, f, 'launcher', `${m.launcher}:${m.name}`);
+    }
+    for (const a of added.filter((x) => x.kind === 'claude-code')) {
+      const p = abs(a.path);
+      if (isDir(p)) claude(p, undefined, 'added');
+      else {
+        const dir = homes.map((h) => realpathSafe(h.dir)).find((d) => realpathSafe(p).startsWith(`${d}/`)) ?? (existsSync(join(dirname(p), 'projects')) ? dirname(p) : own);
+        claude(dir, p, 'added');
+      }
+    }
+  }
+
+  // ---- Codex ----
+  {
+    const schema = ctx.schemas?.codex;
+    const own = join(home, '.codex');
+    const homes: { dir: string; via: string; usedBy?: string }[] = [{ dir: own, via: 'home' }];
+    if (env.CODEX_HOME?.trim()) homes.push({ dir: abs(env.CODEX_HOME), via: 'env' });
+    if (isDir(join(home, '.config', 'codex'))) homes.push({ dir: join(home, '.config', 'codex'), via: 'found' });
+    for (const i of insts.filter((x) => x.kind === 'codex')) {
+      const l = isObject(i.launch) ? i.launch : {};
+      const dir = str(l.codexHome) ?? str(i.env?.CODEX_HOME);
+      homes.push({ dir: dir ? abs(dir) : own, via: 'instance', usedBy: `instance:${i.name}` });
+    }
+    for (const a of added.filter((x) => x.kind === 'codex')) homes.push({ dir: abs(a.path).endsWith('config.toml') ? dirname(abs(a.path)) : abs(a.path), via: 'added' });
+    for (const h of homes) {
+      if (!isDir(h.dir)) continue;
+      const homeAbs = realpathSafe(h.dir);
+      const defaultHome = homeAbs === realpathSafe(own);
+      const fileAbs = join(homeAbs, 'config.toml');
+      let cfg: Record<string, unknown> = {};
+      let broken: string | undefined;
+      let mtime: number | undefined;
+      if (existsSync(fileAbs)) {
+        try {
+          cfg = parseToml(readFileSync(fileAbs, 'utf8'));
+          mtime = statSync(fileAbs).mtimeMs;
+        } catch (e) {
+          broken = `${shown(fileAbs)}: ${(e as Error).message}`;
+        }
+      }
+      const authR = readJson(join(homeAbs, 'auth.json'));
+      const auth = authR.ok && isObject(authR.value) ? authR.value : {};
+      const tables = isObject(cfg.model_providers) ? cfg.model_providers : {};
+      const profiles = isObject(cfg.profiles) ? cfg.profiles : {};
+      const runEnv: Record<string, string> = { ...baseEnv };
+      if (defaultHome) delete runEnv.CODEX_HOME;
+      else runEnv.CODEX_HOME = homeAbs;
+      const codex = (suffix: string, name: string, profile: string | undefined, model: unknown, effort: unknown) => {
+        const id = `codex:${shown(homeAbs)}${suffix}`;
+        if (byId.has(id)) return push(byId.get(id)!, h.via, h.usedBy);
+        const table = isObject(tables[name]) ? tables[name] : {};
+        const p: FoundProvider = {
+          report: {
+            id,
+            kind: 'codex',
+            home: shown(homeAbs),
+            ...(existsSync(fileAbs) ? { file: shown(fileAbs) } : {}),
+            ...(profile ? { profile } : {}),
+            modelProvider: name,
+            via: [],
+            access: 'none',
+            ...(str(model) ? { model: str(model) } : {}),
+            ...(str(effort) ? { effort: str(effort) } : {}),
+            ...(Object.keys(cfg).length ? { contents: redactConfig(cfg) } : {}),
+            ...valuesReport(cfg, schema, true),
+            ...(mtime !== undefined ? { mtime } : {}),
+            ...(broken ? { broken } : {}),
+          },
+          homeAbs,
+          ...(existsSync(fileAbs) ? { fileAbs } : {}),
+          defaultHome,
+          doc: cfg,
+          env: runEnv,
+          codex: { name, table, auth },
+        };
+        describeCodex(p);
+        push(p, h.via, h.usedBy);
+      };
+      const def = str(cfg.model_provider) ?? 'openai';
+      codex('', def, undefined, cfg.model, cfg.model_reasoning_effort);
+      for (const name of Object.keys(tables)) if (name !== def) codex(`#${name}`, name, undefined, cfg.model, cfg.model_reasoning_effort);
+      for (const [pn, pv] of Object.entries(profiles)) {
+        const t = isObject(pv) ? pv : {};
+        codex(`#profile:${pn}`, str(t.model_provider) ?? def, pn, t.model ?? cfg.model, t.model_reasoning_effort ?? cfg.model_reasoning_effort);
+      }
+    }
+  }
+
+  // ---- agy ----
+  {
+    const dir = join(home, '.gemini', 'antigravity-cli');
+    if (isDir(dir)) {
+      const fileAbs = join(dir, 'settings.json');
+      const r = existsSync(fileAbs) ? readJson(fileAbs) : ({ ok: true, value: {}, mtime: undefined } as const);
+      const doc = r.ok && isObject(r.value) ? r.value : {};
+      const model = isObject(doc.model) ? str(doc.model.name) : str(doc.model);
+      const signedIn = existsSync(join(dir, 'antigravity-oauth-token'));
+      const p: FoundProvider = {
+        report: {
+          id: `agy:${shown(dir)}`,
+          kind: 'agy',
+          home: shown(dir),
+          ...(existsSync(fileAbs) ? { file: shown(fileAbs) } : {}),
+          via: [],
+          access: signedIn ? 'subscription' : 'none',
+          api: 'google',
+          official: true,
+          ...(signedIn ? { keyFrom: 'oauth' } : {}),
+          ...(model ? { model } : {}),
+          ...(Object.keys(doc).length ? { contents: redactConfig(doc) } : {}),
+          ...valuesReport(doc, ctx.schemas?.agy),
+          ...(r.ok && r.mtime !== undefined ? { mtime: r.mtime } : {}),
+          ...(!r.ok ? { broken: `${shown(fileAbs)}: ${r.why}` } : {}),
+        },
+        homeAbs: dir,
+        ...(existsSync(fileAbs) ? { fileAbs } : {}),
+        defaultHome: true,
+        doc,
+        env: { ...baseEnv },
+      };
+      push(p, 'home');
+    }
+  }
+  for (const m of launchers) {
+    if (m.kind === 'claude-code') continue;
+    for (const p of out) if (p.report.kind === m.kind && p.defaultHome && !p.report.profile && p.report.id.indexOf('#') < 0) (p.report.usedBy ??= []).includes(`${m.launcher}:${m.name}`) || p.report.usedBy!.push(`${m.launcher}:${m.name}`);
+  }
+  return out;
+}
+
+function valuesReport(doc: Record<string, unknown>, schema: HarnessSettingsSchema | undefined, codex = false): Pick<MachineProvider, 'values'> {
+  // Codex's own tables of what it knows (projects trusted, its notices) are not settings a person chooses per session.
+  const d = codex ? Object.fromEntries(Object.entries(doc).filter(([k]) => k !== 'projects' && k !== 'notice' && k !== 'tui')) : doc;
+  const v = valuesOf(d, schema);
+  return v.settings || v.env ? { values: v } : {};
+}
+
+const officialAnthropic = (u: string | undefined) => !u || /^https:\/\/api\.anthropic\.com\/?$/.test(u);
+
+/** Claude Code: where its requests go and with which key, as it decides it (its settings' `env` over the process's). */
+function describeClaude(p: FoundProvider): void {
+  const e = p.env;
+  const r = p.report;
+  r.api = 'anthropic';
+  const base = str(e.ANTHROPIC_BASE_URL);
+  if (base) r.baseUrl = base;
+  r.official = officialAnthropic(base);
+  r.model = str(p.doc.model) ?? str(e.ANTHROPIC_MODEL);
+  if (r.model === undefined) delete r.model;
+  const ms = isObject(p.doc.modelSettings) && r.model && isObject(p.doc.modelSettings[r.model]) ? (p.doc.modelSettings[r.model] as Record<string, unknown>) : undefined;
+  const effort = str(p.doc.effortLevel) ?? str(ms?.effortLevel) ?? str(e.CLAUDE_CODE_EFFORT_LEVEL);
+  if (effort) r.effort = effort;
+  let access: ProviderAccess;
+  if (/^(1|true)$/i.test(e.CLAUDE_CODE_USE_BEDROCK ?? '') || /^(1|true)$/i.test(e.CLAUDE_CODE_USE_VERTEX ?? '') || /^(1|true)$/i.test(e.CLAUDE_CODE_USE_FOUNDRY ?? '')) {
+    access = 'cloud';
+    r.keyFrom = e.CLAUDE_CODE_USE_BEDROCK ? 'CLAUDE_CODE_USE_BEDROCK' : e.CLAUDE_CODE_USE_VERTEX ? 'CLAUDE_CODE_USE_VERTEX' : 'CLAUDE_CODE_USE_FOUNDRY';
+  } else if (str(e.ANTHROPIC_AUTH_TOKEN) || str(e.ANTHROPIC_API_KEY) || str(p.doc.apiKeyHelper)) {
+    r.keyFrom = str(e.ANTHROPIC_AUTH_TOKEN) ? 'ANTHROPIC_AUTH_TOKEN' : str(e.ANTHROPIC_API_KEY) ? 'ANTHROPIC_API_KEY' : 'apiKeyHelper';
+    access = r.official ? 'api-key' : 'gateway';
+  } else if (!r.official) {
+    access = 'gateway';
+  } else {
+    access = claudeOauthHere(p) ? 'subscription' : 'none';
+    if (access === 'subscription') r.keyFrom = 'oauth';
+  }
+  r.access = access;
+}
+
+/** The service Claude Code keeps a home's sign-in under in the macOS keychain (its own naming: a home given by `CLAUDE_CONFIG_DIR` gets a hash of the path). */
+export function claudeKeychainService(homeAbs: string, defaultHome: boolean): string {
+  return `Claude Code-credentials${defaultHome ? '' : `-${createHash('sha256').update(homeAbs.normalize('NFC')).digest('hex').slice(0, 8)}`}`;
+}
+
+function claudeOauthHere(p: FoundProvider): boolean {
+  if (existsSync(join(p.homeAbs, '.credentials.json'))) return true;
+  return process.platform === 'darwin' && keychainHas(claudeKeychainService(p.homeAbs, p.defaultHome));
+}
+
+const keychainSeen = new Map<string, boolean>();
+function keychainHas(service: string): boolean {
+  if (keychainSeen.has(service)) return keychainSeen.get(service)!;
+  // Whether the item exists, without reading it (`-w` reads it; this lists its attributes only), asked once per process.
+  let has = false;
+  try {
+    has = spawnSyncOk('security', ['find-generic-password', '-s', service]);
+  } catch {}
+  keychainSeen.set(service, has);
+  return has;
+}
+
+function spawnSyncOk(cmd: string, args: string[]): boolean {
+  const r = spawnSync(cmd, args, { stdio: 'ignore', timeout: 3000 });
+  return r.status === 0;
+}
+
+/** Codex: its model provider's endpoint and key, as it decides them. */
+function describeCodex(p: FoundProvider): void {
+  const r = p.report;
+  const c = p.codex!;
+  const t = c.table;
+  const builtinOpenai = c.name === 'openai' && !Object.keys(t).length;
+  r.api = 'openai';
+  if (builtinOpenai || t.requires_openai_auth === true) {
+    const tokens = isObject(c.auth.tokens) ? c.auth.tokens : undefined;
+    const apiKey = str(c.auth.OPENAI_API_KEY) ?? str(p.env.OPENAI_API_KEY);
+    const mode = str(c.auth.auth_mode);
+    if (tokens && mode !== 'apikey') {
+      r.access = 'subscription';
+      r.keyFrom = 'oauth';
+      r.baseUrl = 'https://chatgpt.com/backend-api/codex';
+    } else if (apiKey) {
+      r.access = 'api-key';
+      r.keyFrom = str(c.auth.OPENAI_API_KEY) ? 'auth.json OPENAI_API_KEY' : 'OPENAI_API_KEY';
+      r.baseUrl = str(t.base_url) ?? str(p.env.OPENAI_BASE_URL) ?? OPENAI;
+    } else r.access = 'none';
+    r.official = !str(t.base_url);
+    return;
+  }
+  const base = str(t.base_url);
+  if (base) r.baseUrl = base;
+  r.official = base === OPENAI;
+  const keyName = str(t.env_key);
+  if (keyName) r.keyFrom = keyName;
+  r.access = r.official ? 'api-key' : 'gateway';
+  if (/ollama|localhost|127\.0\.0\.1/.test(base ?? '')) r.api = 'openai';
+}
+
+// ---- asking (models, usage) ----------------------------------------------------------------------
+
+/** The script the child runs: requests from stdin (`[{url, headers}]`), answers on stdout (`[{status, body}]`). */
+const FETCH_SCRIPT = `
+let input = '';
+process.stdin.on('data', (d) => (input += d)).on('end', async () => {
+  const out = [];
+  for (const q of JSON.parse(input)) {
+    try {
+      const r = await fetch(q.url, { headers: q.headers, signal: AbortSignal.timeout(${REQUEST_MS - 1000}) });
+      out.push({ status: r.status, body: (await r.text()).slice(0, 2000000) });
+    } catch (e) {
+      out.push({ error: String(e && e.cause ? e.cause.code || e.cause.message || e.message : e && e.message) });
+    }
+  }
+  process.stdout.write(JSON.stringify(out));
+});
+`;
+
+interface FetchAnswer {
+  status?: number;
+  body?: string;
+  error?: string;
+}
+
+/**
+ * GET each URL in a child process with the harness's environment and Node's proxy support on: the
+ * machine's proxy settings apply as they apply to the harness; keys go to the child on its stdin only.
+ */
+export function fetchAsHarness(env: Readonly<Record<string, string>>, requests: { url: string; headers: Record<string, string> }[]): Promise<FetchAnswer[]> {
+  return new Promise((resolveP) => {
+    const childEnv: Record<string, string> = { ...env, NODE_USE_ENV_PROXY: '1' };
+    delete childEnv.NODE_OPTIONS;
+    const child = spawn(process.execPath, ['-e', FETCH_SCRIPT], { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), REQUEST_MS * Math.max(1, requests.length));
+    child.stdout.on('data', (d) => (out += d));
+    child.on('error', () => resolveP(requests.map(() => ({ error: 'the request could not start' }))));
+    child.on('close', () => {
+      clearTimeout(timer);
+      try {
+        resolveP(JSON.parse(out) as FetchAnswer[]);
+      } catch {
+        resolveP(requests.map(() => ({ error: 'no answer in time' })));
+      }
+    });
+    child.stdin.end(JSON.stringify(requests));
+  });
+}
+
+const failed = (message: string): ProviderModels => ({ state: 'failed', message, at: Date.now() });
+
+function httpWhy(a: FetchAnswer | undefined, what: string): string {
+  if (!a) return `${what}: no answer`;
+  if (a.error) return `${what}: ${a.error}`;
+  let msg = '';
+  try {
+    const j = JSON.parse(a.body ?? '') as { error?: { message?: string } | string; message?: string };
+    msg = typeof j.error === 'string' ? j.error : (j.error?.message ?? j.message ?? '');
+  } catch {}
+  return `${what}: HTTP ${a.status}${msg ? ` (${String(msg).slice(0, 160)})` : ''}`;
+}
+
+function modelsFromBody(body: string | undefined): ProviderModel[] | undefined {
+  try {
+    const j = JSON.parse(body ?? '') as { data?: unknown; models?: unknown };
+    const list = Array.isArray(j.data) ? j.data : Array.isArray(j.models) ? j.models : undefined;
+    if (!list) return undefined;
+    const out: ProviderModel[] = [];
+    for (const m of list) {
+      if (typeof m === 'string') out.push({ id: m });
+      else if (isObject(m)) {
+        const id = str(m.id) ?? str(m.name) ?? str(m.slug);
+        if (!id) continue;
+        const name = str(m.display_name) ?? str(m.displayName);
+        out.push({ id, ...(name && name !== id ? { name } : {}) });
+      }
+    }
+    return out.slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Claude Code's custom headers (`ANTHROPIC_CUSTOM_HEADERS`: `Name: value` lines). */
+function customHeaders(v: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of (v ?? '').split(/\r?\n/)) {
+    const i = line.indexOf(':');
+    if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function runHelper(cmd: string, env: Record<string, string>): Promise<string | undefined> {
+  return new Promise((r) => {
+    execFile('/bin/sh', ['-c', cmd], { env, timeout: 10_000, maxBuffer: 64 * 1024 }, (err, stdout) => r(err ? undefined : stdout.trim() || undefined));
+  });
+}
+
+/** Claude Code's sign-in of a home (its keychain item on macOS, else `.credentials.json`): never leaves this process but to Anthropic. */
+function claudeOauth(p: FoundProvider): Promise<Record<string, unknown> | undefined> {
+  const fromFile = (): Record<string, unknown> | undefined => {
+    const r = readJson(join(p.homeAbs, '.credentials.json'));
+    return r.ok && isObject(r.value) && isObject(r.value.claudeAiOauth) ? r.value.claudeAiOauth : undefined;
+  };
+  if (process.platform !== 'darwin') return Promise.resolve(fromFile());
+  return new Promise((r) => {
+    execFile('security', ['find-generic-password', '-a', process.env.USER ?? '', '-w', '-s', claudeKeychainService(p.homeAbs, p.defaultHome)], { timeout: 5000 }, (err, stdout) => {
+      if (err) return r(fromFile());
+      try {
+        const j = JSON.parse(stdout) as Record<string, unknown>;
+        r(isObject(j.claudeAiOauth) ? j.claudeAiOauth : fromFile());
+      } catch {
+        r(fromFile());
+      }
+    });
+  });
+}
+
+/** The aliases Claude Code takes when its endpoint lists nothing it can ask (a subscription without a model list). */
+const CLAUDE_ALIASES: ProviderModel[] = ['opus', 'sonnet', 'haiku', 'fable'].map((id) => ({ id }));
+
+/** What Claude Code itself says of a home: its `/model` menu, its sign-in's plan, and its usage windows. */
+export interface ClaudeSays {
+  models?: ProviderModel[];
+  plan?: string;
+  /** `rate_limits_available` of its `get_usage`: false for an API key or a signed-out home. */
+  available?: boolean;
+  usage?: ProviderUsageWindow[];
+  error?: string;
+}
+
+/** How Claude Code's usage answer names a window, and its length. */
+const CLAUDE_WINDOWS: readonly [string, number][] = [
+  ['five_hour', 300],
+  ['seven_day', 10080],
+  ['seven_day_opus', 10080],
+  ['seven_day_sonnet', 10080],
+];
+
+/** A `resets_at` as Claude Code says it (RFC 3339, or seconds, or milliseconds), as epoch ms. */
+function resetsAtOf(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Claude Code's `get_usage` answer read: the plan and every window it
+ * names, a model's own weekly window by the model's name; the server's `limits[]` rows when the named
+ * windows are absent (an Enterprise seat). `utilization` is a percentage.
+ */
+export function claudeUsageOf(raw: unknown): { available: boolean; plan?: string; usage: ProviderUsageWindow[] } | undefined {
+  if (!isObject(raw) || typeof raw.rate_limits_available !== 'boolean') return undefined;
+  const plan = str(raw.subscription_type);
+  const out: ProviderUsageWindow[] = [];
+  const add = (id: string, mins: number, pct: unknown, resets: unknown) => {
+    if (typeof pct !== 'number' || !Number.isFinite(pct) || out.some((w) => w.id === id)) return;
+    const at = resetsAtOf(resets);
+    out.push({ id, usedPercent: Math.min(100, Math.max(0, Math.round(pct * 10) / 10)), windowMins: mins, ...(at !== undefined ? { resetsAt: at } : {}) });
+  };
+  const rl = isObject(raw.rate_limits) ? raw.rate_limits : {};
+  for (const [id, mins] of CLAUDE_WINDOWS) {
+    const w = rl[id];
+    if (isObject(w)) add(id, mins, w.utilization, w.resets_at);
+  }
+  for (const m of Array.isArray(rl.model_scoped) ? rl.model_scoped : []) if (isObject(m) && str(m.display_name)) add(`seven_day:${str(m.display_name)}`, 10080, m.utilization, m.resets_at);
+  for (const row of Array.isArray(rl.limits) ? rl.limits : []) {
+    if (!isObject(row)) continue;
+    if (row.kind === 'session') add('five_hour', 300, row.percent, row.resets_at);
+    else if (row.kind === 'weekly_all') add('seven_day', 10080, row.percent, row.resets_at);
+    else if (row.kind === 'weekly_scoped' && isObject(row.scope) && isObject(row.scope.model) && str(row.scope.model.display_name)) add(`seven_day:${str(row.scope.model.display_name)}`, 10080, row.percent, row.resets_at);
+  }
+  return { available: raw.rate_limits_available, ...(plan && !/^(none|unknown)$/i.test(plan) ? { plan: plan.toLowerCase().replace(/^claude\s+/, '') } : {}), usage: out };
+}
+
+/** Claude Code's `initialize` answer's `models` (its `/model` menu), each once, its default first as it lists it. */
+export function claudeMenuOf(raw: unknown): ProviderModel[] | undefined {
+  if (!isObject(raw) || !Array.isArray(raw.models)) return undefined;
+  const out: ProviderModel[] = [];
+  for (const m of raw.models) {
+    if (!isObject(m)) continue;
+    const id = str(m.value);
+    if (!id || out.some((x) => x.id === id)) continue;
+    const name = str(m.displayName);
+    const description = str(m.description);
+    const resolved = str(m.resolvedModel);
+    out.push({ id, ...(name && name !== id ? { name } : {}), ...(description ? { description } : {}), ...(resolved && resolved !== id ? { resolved } : {}) });
+  }
+  return out;
+}
+
+/** How long one ask of Claude Code may take: its start in a login shell's PATH, its sign-in read (a token renewed), two answers. */
+const CLAUDE_ASK_MS = 30_000;
+
+/**
+ * Ask Claude Code itself, as its own clients do: the
+ * harness started headless in an empty directory with the home's environment (its config dir, the
+ * machine's proxy variables), no tools, no hooks, no setting sources and no session kept, answers the
+ * stream-json control requests `initialize` (its `/model` menu, the sign-in's plan) and `get_usage`
+ * (its usage windows, read by Claude Code with its own sign-in, which it renews itself). Nothing is sent
+ * to a model; no credential is read here.
+ */
+export async function askClaudeCode(env: Readonly<Record<string, string>>, bin?: string): Promise<ClaudeSays> {
+  const exe = bin ?? (await resolveExecutableWithEnv('claude', { env: { ...process.env, ...env } }));
+  const path = typeof exe === 'string' ? exe : exe?.path;
+  if (!path) return { error: 'claude is not on this machine' };
+  const cwd = mkdtempSync(join(tmpdir(), 'aio-claude-ask-'));
+  const childEnv: Record<string, string> = { ...env };
+  for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'NODE_OPTIONS']) delete childEnv[k];
+  if (typeof exe === 'object' && exe?.envPath) childEnv.PATH = exe.envPath;
+  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--settings', '{"disableAllHooks":true}', '--no-session-persistence'];
+  return new Promise<ClaudeSays>((done) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(path, args, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
+    } catch (e) {
+      rmSync(cwd, { recursive: true, force: true });
+      return done({ error: `claude did not start (${(e as Error).message})` });
+    }
+    const says: ClaudeSays = {};
+    let buf = '';
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      // The end of its input ends it (it removes its own session files then); killed only if it lingers.
+      try {
+        child.stdin?.end();
+      } catch {}
+      const kill = setTimeout(() => {
+        try {
+          if (child.pid !== undefined && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        } catch {}
+      }, 5000);
+      kill.unref?.();
+      child.once('close', () => {
+        clearTimeout(kill);
+        rmSync(cwd, { recursive: true, force: true });
+      });
+      done(says);
+    };
+    const timer = setTimeout(() => {
+      says.error ??= `claude did not answer in ${CLAUDE_ASK_MS / 1000} s`;
+      finish();
+    }, CLAUDE_ASK_MS);
+    const send = (id: string, request: Record<string, unknown>) => {
+      try {
+        child.stdin?.write(`${JSON.stringify({ type: 'control_request', request_id: id, request })}\n`);
+      } catch {}
+    };
+    child.on('error', (e) => {
+      says.error = `claude did not start (${e.message})`;
+      finish();
+    });
+    child.on('close', () => {
+      says.error ??= says.models || says.usage ? undefined : 'claude ended without answering';
+      if (says.error === undefined) delete says.error;
+      finish();
+    });
+    child.stdout?.on('data', (d: Buffer) => {
+      buf += d.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('{')) continue;
+        let m: { type?: string; response?: { subtype?: string; request_id?: string; response?: unknown; error?: string } };
+        try {
+          m = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (m.type !== 'control_response' || !m.response) continue;
+        const r = m.response;
+        if (r.request_id === 'init') {
+          if (r.subtype === 'success') {
+            const menu = claudeMenuOf(r.response);
+            if (menu) says.models = menu;
+            const acct = isObject(r.response) && isObject(r.response.account) ? str(r.response.account.subscriptionType) : undefined;
+            if (acct && !/^(none|unknown)$/i.test(acct)) says.plan = acct.toLowerCase().replace(/^claude\s+/, '');
+          } else says.error = r.error ?? 'initialize was refused';
+          send('usage', { subtype: 'get_usage', skip_behaviors: true });
+        } else if (r.request_id === 'usage') {
+          if (r.subtype === 'success') {
+            const u = claudeUsageOf(r.response);
+            if (u) {
+              says.available = u.available;
+              if (u.plan) says.plan = u.plan;
+              says.usage = u.usage;
+            }
+          } else if (!/unsupported|unknown|not supported/i.test(r.error ?? '')) says.error ??= r.error;
+          finish();
+        }
+      }
+    });
+    send('init', { subtype: 'initialize' });
+  });
+}
+
+/** One ask of Claude Code per home at a time (a listing asks each provider; a home's files share its sign-in). */
+const claudeAsked = new Map<string, Promise<ClaudeSays>>();
+function claudeSaysOf(p: FoundProvider): Promise<ClaudeSays> {
+  const key = `${p.homeAbs}\n${p.env.ANTHROPIC_BASE_URL ?? ''}`;
+  let q = claudeAsked.get(key);
+  if (!q) {
+    q = askClaudeCode(p.env);
+    claudeAsked.set(key, q);
+    void q.finally(() => setTimeout(() => claudeAsked.delete(key), 1000));
+  }
+  return q;
+}
+
+async function askClaude(p: FoundProvider): Promise<{ models: ProviderModels; account?: ProviderAccount }> {
+  const e = p.env;
+  const r = p.report;
+  if (r.access === 'cloud') return { models: { state: 'none', message: 'a cloud provider lists its models in its own console', at: Date.now() } };
+  if (r.access === 'subscription') {
+    // Claude Code's own answer first: its menu, its plan, its usage as its /usage reads it.
+    const says = await claudeSaysOf(p);
+    if (says.usage !== undefined || says.models) {
+      const account: ProviderAccount = says.available === false
+        ? { state: 'none', message: 'Claude Code says this home has no subscription usage (an API key, or signed out)', at: Date.now() }
+        : { state: says.usage !== undefined ? 'ok' : 'failed', ...(says.plan ? { plan: says.plan } : {}), ...(says.usage?.length ? { usage: says.usage } : {}), ...(says.usage === undefined && says.error ? { message: says.error } : {}), at: Date.now() };
+      return { models: says.models?.length ? { state: 'ok', ids: says.models, via: "Claude Code's /model menu", at: Date.now() } : { state: 'ok', ids: CLAUDE_ALIASES, via: "Claude Code's aliases", at: Date.now() }, account };
+    }
+    // An older Claude Code (no control requests), or none here: its sign-in read as it reads it.
+    const o = await claudeOauth(p);
+    const token = str(o?.accessToken);
+    const plan = str(o?.subscriptionType);
+    const tier = str(o?.rateLimitTier);
+    const account: ProviderAccount = { state: 'ok', ...(plan ? { plan } : {}), ...(tier ? { tier } : {}), at: Date.now() };
+    if (!token) return { models: { state: 'ok', ids: CLAUDE_ALIASES, via: "Claude Code's aliases", at: Date.now() }, account: { ...account, state: 'none', message: 'no sign-in to read here' } };
+    const h = { authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01' };
+    const [usage, models] = await fetchAsHarness(e, [
+      { url: `${ANTHROPIC}/api/oauth/usage`, headers: h },
+      { url: `${ANTHROPIC}/v1/models?limit=1000`, headers: h },
+    ]);
+    if (usage?.status === 200) {
+      try {
+        const j = JSON.parse(usage.body ?? '{}') as Record<string, unknown>;
+        const windows: ProviderUsageWindow[] = [];
+        for (const [id, w] of Object.entries(j)) {
+          if (!isObject(w) || typeof w.utilization !== 'number') continue;
+          const at = str(w.resets_at) ? Date.parse(str(w.resets_at)!) : undefined;
+          windows.push({ id, usedPercent: Math.round(w.utilization * 10) / 10, ...(at !== undefined && Number.isFinite(at) ? { resetsAt: at } : {}), ...(id === 'five_hour' ? { windowMins: 300 } : /^seven_day/.test(id) ? { windowMins: 10080 } : {}) });
+        }
+        account.usage = windows;
+        const extra = isObject(j.extra_usage) ? j.extra_usage : undefined;
+        if (extra && extra.is_enabled === true && typeof extra.used_credits === 'number') account.credits = `${extra.used_credits}${typeof extra.monthly_limit === 'number' ? ` / ${extra.monthly_limit}` : ''}`;
+      } catch {}
+    } else if (usage?.status === 401) {
+      account.state = 'expired';
+      account.message = "the sign-in has expired here; Claude Code renews it when it next runs";
+    } else {
+      account.state = 'failed';
+      account.message = httpWhy(usage, 'usage');
+    }
+    const ids = models?.status === 200 ? modelsFromBody(models.body) : undefined;
+    return { models: ids?.length ? { state: 'ok', ids, via: 'GET /v1/models (sign-in)', at: Date.now() } : { state: 'ok', ids: CLAUDE_ALIASES, via: "Claude Code's aliases", at: Date.now() }, account };
+  }
+  // A gateway or an API key: as Claude Code asks it (gateway model discovery), with that config's own key.
+  const base = (str(e.ANTHROPIC_BASE_URL) ?? ANTHROPIC).replace(/\/+$/, '');
+  const helper = str(p.doc.apiKeyHelper);
+  const key = str(e.ANTHROPIC_AUTH_TOKEN) ?? str(e.ANTHROPIC_API_KEY) ?? (helper ? await runHelper(helper, e) : undefined);
+  if (!key) return { models: { state: 'failed', message: 'no key in this config (ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or apiKeyHelper)', at: Date.now() } };
+  const headers: Record<string, string> = {
+    'anthropic-version': '2023-06-01',
+    ...customHeaders(e.ANTHROPIC_CUSTOM_HEADERS),
+    ...(str(e.ANTHROPIC_AUTH_TOKEN) || helper ? { authorization: `Bearer ${key}` } : {}),
+    ...(str(e.ANTHROPIC_API_KEY) || helper ? { 'x-api-key': key } : {}),
+  };
+  const [a] = await fetchAsHarness(e, [{ url: `${base}/v1/models?limit=1000`, headers }]);
+  if (a?.status !== 200) return { models: failed(httpWhy(a, `GET ${base}/v1/models`)) };
+  const ids = modelsFromBody(a.body);
+  return { models: ids ? { state: 'ok', ids, via: `GET ${base}/v1/models`, at: Date.now() } : failed(`GET ${base}/v1/models: an answer of another shape`) };
+}
+
+/** `codex app-server` asked once, as Codex's own clients ask it: the account, its rate limits, the models. */
+async function codexAppServer(p: FoundProvider): Promise<{ account?: Record<string, unknown>; limits?: Record<string, unknown>; models?: unknown[]; error?: string }> {
+  const exe = await resolveExecutableWithEnv('codex', { env: { ...process.env, ...p.env } });
+  if (!exe) return { error: 'codex is not on this machine' };
+  return new Promise((resolveP) => {
+    const childEnv: Record<string, string> = { ...p.env, ...(exe.envPath ? { PATH: exe.envPath } : {}) };
+    delete childEnv.NODE_OPTIONS;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(exe.path, ['app-server'], { env: childEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch {
+      return resolveP({ error: 'codex is not on this machine' });
+    }
+    const got: { account?: Record<string, unknown>; limits?: Record<string, unknown>; models?: unknown[]; error?: string } = {};
+    let buf = '';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {}
+      resolveP(got);
+    };
+    const timer = setTimeout(() => {
+      got.error ??= 'codex app-server did not answer in time';
+      finish();
+    }, REQUEST_MS);
+    child.on('error', () => {
+      got.error = 'codex is not on this machine';
+      finish();
+    });
+    child.on('close', finish);
+    child.stdout!.on('data', (d: Buffer) => {
+      buf += d.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let m: { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
+        try {
+          m = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (m.id === 2) got.account = m.result;
+        if (m.id === 3) got.limits = m.result;
+        if (m.id === 4) got.models = Array.isArray(m.result?.data) ? (m.result!.data as unknown[]) : [];
+        if (m.error && m.id !== undefined && m.id > 1) got.error ??= m.error.message;
+        if (got.account !== undefined && got.limits !== undefined && got.models !== undefined) finish();
+      }
+    });
+    const send = (o: unknown) => child.stdin!.write(`${JSON.stringify(o)}\n`);
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'aio-exec', version: '1' } } });
+    send({ jsonrpc: '2.0', method: 'initialized' });
+    send({ jsonrpc: '2.0', id: 2, method: 'account/read', params: {} });
+    send({ jsonrpc: '2.0', id: 3, method: 'account/rateLimits/read' });
+    send({ jsonrpc: '2.0', id: 4, method: 'model/list', params: {} });
+  });
+}
+
+const codexServed = new Map<string, Promise<Awaited<ReturnType<typeof codexAppServer>>>>();
+
+async function askCodex(p: FoundProvider): Promise<{ models: ProviderModels; account?: ProviderAccount }> {
+  const r = p.report;
+  const c = p.codex!;
+  if (r.access === 'subscription') {
+    // One app-server per home and listing (a home's profiles share its sign-in).
+    let q = codexServed.get(p.homeAbs);
+    if (!q) {
+      q = codexAppServer(p);
+      codexServed.set(p.homeAbs, q);
+      void q.finally(() => setTimeout(() => codexServed.delete(p.homeAbs), 1000));
+    }
+    const a = await q;
+    const acct = isObject(a.account?.account) ? (a.account!.account as Record<string, unknown>) : undefined;
+    const rl = isObject(a.limits?.rateLimits) ? (a.limits!.rateLimits as Record<string, unknown>) : undefined;
+    const usage: ProviderUsageWindow[] = [];
+    for (const id of ['primary', 'secondary']) {
+      const w = rl?.[id];
+      if (!isObject(w) || typeof w.usedPercent !== 'number') continue;
+      usage.push({ id, usedPercent: w.usedPercent, ...(typeof w.resetsAt === 'number' ? { resetsAt: w.resetsAt * 1000 } : {}), ...(typeof w.windowDurationMins === 'number' ? { windowMins: w.windowDurationMins } : {}) });
+    }
+    const credits = isObject(rl?.credits) && typeof (rl!.credits as Record<string, unknown>).balance === 'string' ? String((rl!.credits as Record<string, unknown>).balance).replace(/\.0+$/, '') : undefined;
+    const plan = str(acct?.planType) ?? str(rl?.planType);
+    const account: ProviderAccount = a.account || a.limits ? { state: 'ok', ...(plan ? { plan } : {}), ...(usage.length ? { usage } : {}), ...(credits ? { credits } : {}), at: Date.now() } : { state: 'failed', message: a.error ?? 'codex app-server said nothing', at: Date.now() };
+    const ids: ProviderModel[] = (a.models ?? []).flatMap((m) => {
+      if (!isObject(m) || m.hidden === true) return [];
+      const id = str(m.model) ?? str(m.id);
+      const name = str(m.displayName);
+      return id ? [{ id, ...(name && name !== id ? { name } : {}) }] : [];
+    });
+    return { models: a.models ? { state: 'ok', ids, via: 'codex app-server model/list', at: Date.now() } : failed(a.error ?? 'codex app-server listed no models'), account };
+  }
+  const base = (r.baseUrl ?? OPENAI).replace(/\/+$/, '');
+  const keyName = str(c.table.env_key);
+  const key = keyName ? str(p.env[keyName]) : r.access === 'api-key' ? (str(c.auth.OPENAI_API_KEY) ?? str(p.env.OPENAI_API_KEY)) : undefined;
+  const headers: Record<string, string> = {};
+  if (isObject(c.table.http_headers)) for (const [k, v] of Object.entries(c.table.http_headers)) if (typeof v === 'string') headers[k] = v;
+  if (isObject(c.table.env_http_headers)) for (const [k, v] of Object.entries(c.table.env_http_headers)) if (typeof v === 'string' && p.env[v]) headers[k] = p.env[v]!;
+  if (key) headers.authorization = `Bearer ${key}`;
+  else if (keyName) return { models: failed(`${keyName} is not set in this machine's environment (Codex reads the key from it)`) };
+  const [a] = await fetchAsHarness(p.env, [{ url: `${base}/models`, headers }]);
+  if (a?.status !== 200) return { models: failed(httpWhy(a, `GET ${base}/models`)) };
+  const ids = modelsFromBody(a.body);
+  return { models: ids ? { state: 'ok', ids, via: `GET ${base}/models`, at: Date.now() } : failed(`GET ${base}/models: an answer of another shape`) };
+}
+
+/** A provider's models and (a subscription's) plan and usage, asked here now. */
+export async function askProvider(p: FoundProvider): Promise<{ models: ProviderModels; account?: ProviderAccount }> {
+  try {
+    if (p.report.broken) return { models: failed(p.report.broken) };
+    if (p.report.kind === 'claude-code') return await askClaude(p);
+    if (p.report.kind === 'codex') return await askCodex(p);
+    return { models: { state: 'none', message: `${p.report.kind} lists its models only inside a session`, at: Date.now() } };
+  } catch (e) {
+    return { models: failed((e as Error).message) };
+  }
+}
+
+// ---- the service --------------------------------------------------------------------------------
+
+interface Asked {
+  at: number;
+  value?: { models: ProviderModels; account?: ProviderAccount };
+  running?: Promise<void>;
+}
+
+/**
+ * This machine's providers, with what was asked of each kept `PROVIDER_TTL_MS`. One per executor
+ * (its runtimes share it).
+ */
+export class ProviderService {
+  private readonly asked = new Map<string, Asked>();
+
+  constructor(private readonly ctx: () => ProviderContext) {}
+
+  find(): FoundProvider[] {
+    return findProviders(this.ctx());
+  }
+
+  /** `providers.list`: each provider with its models and usage; `refresh` asks every one again now. */
+  async list(o: { refresh?: boolean; id?: string } = {}): Promise<ProvidersAnswer> {
+    const found = this.find().filter((p) => o.id === undefined || p.report.id === o.id);
+    const now = Date.now();
+    const waits: Promise<void>[] = [];
+    for (const p of found) {
+      const key = this.keyOf(p);
+      const a = this.asked.get(key);
+      if (a?.running) {
+        waits.push(a.running);
+        continue;
+      }
+      if (!o.refresh && a && now - a.at < PROVIDER_TTL_MS) continue;
+      const entry: Asked = { at: a?.at ?? 0, ...(a?.value ? { value: a.value } : {}) };
+      entry.running = askProvider(p).then((v) => {
+        entry.value = v;
+        entry.at = Date.now();
+        delete entry.running;
+      });
+      this.asked.set(key, entry);
+      waits.push(entry.running);
+    }
+    if (waits.length) await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, o.refresh ? 8_500 : LIST_WAIT_MS))]);
+    return {
+      at: Date.now(),
+      providers: found.map((p) => {
+        const v = this.asked.get(this.keyOf(p))?.value;
+        return { ...p.report, ...(v?.models ? { models: v.models } : {}), ...(v?.account ? { account: v.account } : {}) };
+      }),
+    };
+  }
+
+  /** Asked again when the file changed: the id with its file's time. */
+  private keyOf(p: FoundProvider): string {
+    return `${p.report.id}@${p.report.mtime ?? 0}`;
+  }
+
+  /** `providers.add`: a settings file or a config home the owner names; it is listed from then on. */
+  add(path: string, kind?: string): { ok: true; value: ProvidersAnswer['providers'] } | { ok: false; message: string } {
+    const c = this.ctx();
+    const home = resolve(c.home ?? homedir());
+    const abs = path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : resolve(path);
+    if (!existsSync(abs)) return { ok: false, message: `${tildePath(abs, home)} does not exist on this machine` };
+    const k = kind ?? (/codex|config\.toml$/.test(abs) ? 'codex' : 'claude-code');
+    if (k !== 'claude-code' && k !== 'codex') return { ok: false, message: 'a provider is added for claude-code or codex' };
+    if (k === 'claude-code' && !isDir(abs)) {
+      const r = readJson(abs);
+      if (!r.ok || !isObject(r.value)) return { ok: false, message: `${tildePath(abs, home)} is not a settings file (${r.ok ? 'not a JSON object' : r.why})` };
+    }
+    const added = readAdded(c.stateFile);
+    if (!added.some((a) => a.kind === k && resolve(a.path) === abs)) added.push({ kind: k, path: abs });
+    writeAdded(c.stateFile, added);
+    const now = this.find().filter((p) => p.report.via.includes('added') && (p.fileAbs === realpathSafe(abs) || p.homeAbs === realpathSafe(abs) || p.fileAbs === abs || p.homeAbs === abs));
+    return { ok: true, value: now.map((p) => p.report) };
+  }
+
+  /** `providers.remove`: one the owner added goes from the list (a file found by itself stays). */
+  remove(id: string): { ok: true } | { ok: false; message: string } {
+    const c = this.ctx();
+    const p = this.find().find((x) => x.report.id === id);
+    if (!p) return { ok: false, message: `no provider ${id} here` };
+    const added = readAdded(c.stateFile);
+    const left = added.filter((a) => !(resolve(a.path) === p.fileAbs || resolve(a.path) === p.homeAbs || realpathSafe(a.path) === p.fileAbs || realpathSafe(a.path) === p.homeAbs));
+    if (left.length === added.length) return { ok: false, message: `${id} was not added by hand; it is found from the files here` };
+    writeAdded(c.stateFile, left);
+    return { ok: true };
+  }
+}
+
+// ---- starting a session with a provider -----------------------------------------------------------
+
+/** What starting a harness with a provider changes: its environment (`undefined` removes), its launch, the session's settings under its own. */
+export interface ProviderLaunch {
+  env: Record<string, string | undefined>;
+  launch: Record<string, unknown>;
+  /** Codex's `-c` keys (`model_provider`, `profile`). */
+  config?: Record<string, string>;
+  /** The settings file the harness takes besides its home's own (Claude Code `--settings`). */
+  settingsFile?: string;
+}
+
+/** The launch of provider `id` as found here now; undefined when there is none of that id. */
+export function providerLaunch(id: string, ctx: ProviderContext): { kind: string; launch: ProviderLaunch } | undefined {
+  const p = findProviders(ctx).find((x) => x.report.id === id);
+  if (!p) return undefined;
+  const k = p.report.kind;
+  if (k === 'claude-code') {
+    const own = p.fileAbs === undefined || basename(p.fileAbs) === 'settings.json' && dirname(p.fileAbs) === p.homeAbs;
+    return {
+      kind: k,
+      launch: {
+        env: { CLAUDE_CONFIG_DIR: p.defaultHome ? undefined : p.homeAbs },
+        launch: { configDir: p.defaultHome ? undefined : p.homeAbs, settings: own ? undefined : p.fileAbs },
+        ...(own ? {} : { settingsFile: p.fileAbs! }),
+      },
+    };
+  }
+  if (k === 'codex') {
+    const config: Record<string, string> = p.report.profile ? { profile: p.report.profile } : p.report.id.includes('#') ? { model_provider: p.codex!.name } : {};
+    return { kind: k, launch: { env: { CODEX_HOME: p.defaultHome ? undefined : p.homeAbs }, launch: { codexHome: p.defaultHome ? undefined : p.homeAbs }, ...(Object.keys(config).length ? { config } : {}) } };
+  }
+  return { kind: k, launch: { env: {}, launch: {} } };
+}
+
+/** What an executor's config says of its providers: its instances, its state directory, the kinds' schemas. */
+export function providerContextOf(cfg: { instances: ReadonlyMap<string, { name: string; kind: string; mode?: string; launch?: unknown; env: Record<string, string | undefined>; module: { settings?: HarnessSettingsSchema } }> }, stateDir: string | undefined): ProviderContext {
+  const instances = [...cfg.instances.values()].filter((i) => i.mode !== 'observe');
+  // The kinds' own schemas, whether or not an instance of them is configured here.
+  const schemas: Record<string, HarnessSettingsSchema | undefined> = { 'claude-code': claudeCodeHarnessModule.settings, codex: codexHarnessModule.settings };
+  for (const i of instances) if (i.module.settings) schemas[i.kind] = i.module.settings;
+  return {
+    instances: instances.map((i) => ({ name: i.name, kind: i.kind, ...(i.launch !== undefined ? { launch: i.launch } : {}), env: i.env })),
+    ...(stateDir ? { stateFile: join(stateDir, 'providers.json') } : {}),
+    schemas,
+  };
+}
+
+const services = new Map<string, ProviderService>();
+
+/** The one service of an executor (by its state directory): its runtimes share what was asked. */
+export function providerServiceFor(key: string, ctx: () => ProviderContext): ProviderService {
+  let s = services.get(key);
+  if (!s) services.set(key, (s = new ProviderService(ctx)));
+  return s;
+}

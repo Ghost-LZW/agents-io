@@ -65,7 +65,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
   private readonly ownsDb: boolean;
   private q: Record<
     | 'inPut' | 'inGet' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
-    | 'flagGet' | 'flagPut' | 'flagDel'
+    | 'flagGet' | 'flagPut' | 'flagDel' | 'flagRange'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut' | 'opDelPrincipal'
     | 'bkAll' | 'bkPut' | 'bkDel' | 'bkaPut' | 'bkaDel' | 'bkaDelAll'
@@ -161,6 +161,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       flagGet: p('SELECT value FROM daemon_flags WHERE name = ?'),
       flagPut: p('INSERT INTO daemon_flags (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value'),
       flagDel: p('DELETE FROM daemon_flags WHERE name = ?'),
+      flagRange: p('SELECT name, value FROM daemon_flags WHERE name >= ? AND name < ?'),
       // PB-3: a backend's key is kept as its SHA-256 only, one per backend and level. The read-write key is
       // the row of `daemon_backend_keys`; the read key (PB-7) a row of `daemon_backend_access_keys`. A level
       // this version does not know is not read: it verifies as nothing.
@@ -397,6 +398,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   /** A small named fact that must survive a restart (e.g. the host that declared `outbound`). */
   flag(name: string): string | undefined {
     return (this.q.flagGet.get(name) as { value: string } | undefined)?.value;
+  }
+
+  /** Every flag whose name starts with `prefix` (`run:` for the sessions' own runs). */
+  flagsWith(prefix: string): { name: string; value: string }[] {
+    return this.q.flagRange.all(prefix, `${prefix}\uffff`) as { name: string; value: string }[];
   }
 
   setFlag(name: string, value: string | undefined): void {

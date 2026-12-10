@@ -1,0 +1,282 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { keysOf, redactConfig, settingCategory, useScore, valuesOf, type RunSpec } from '@agents-io/protocol';
+import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
+import type { Instance } from '../src/config.js';
+import { withProvider } from '../src/open-args.js';
+import { claudePaneCommand, codexPaneCommand } from '../src/pane/command.js';
+import { askProvider, claudeKeychainService, claudeUsageOf, findProviders, providerLaunch, ProviderService } from '../src/providers.js';
+import { parseToml } from '../src/toml.js';
+
+/*
+ * A machine's providers (decision 84): found from the files of a fake home (a gateway settings.json,
+ * another settings file beside it, a subscription-like home, a Codex config with its model providers
+ * and a profile, another launcher's harness passing --settings), their secrets shown as "set", their models asked
+ * through the machine's proxy, and a session started with one getting exactly that home and file.
+ */
+
+const dirs: string[] = [];
+const servers: Server[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const s of servers.splice(0)) s.close();
+});
+
+const SECRET = 'sk-gw-0123456789abcdefABCDEF0123456789';
+
+function fakeHome(): string {
+  const home = mkdtempSync(join(tmpdir(), 'aio-prov-'));
+  dirs.push(home);
+  // ~/.claude: the subscription (a sign-in file, no endpoint).
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ model: 'opus', permissions: { defaultMode: 'acceptEdits' } }));
+  writeFileSync(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'oauth-token', subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x' } }));
+  // ~/.config/claude: a gateway, and another settings file beside its own.
+  mkdirSync(join(home, '.config', 'claude', 'projects'), { recursive: true });
+  const gw = { env: { ANTHROPIC_BASE_URL: 'http://gateway.invalid', ANTHROPIC_AUTH_TOKEN: SECRET, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1' }, model: 'gw-model-large[1m]', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'notify' }] }] } };
+  writeFileSync(join(home, '.config', 'claude', 'settings.json'), JSON.stringify(gw));
+  writeFileSync(join(home, '.config', 'claude', 'setting.json'), JSON.stringify({ ...gw, model: 'other-model' }));
+  writeFileSync(join(home, '.config', 'claude', 'history.json'), JSON.stringify({ entries: [] }));
+  // ~/.codex: ChatGPT sign-in, two gateways, a profile.
+  mkdirSync(join(home, '.codex'), { recursive: true });
+  writeFileSync(
+    join(home, '.codex', 'config.toml'),
+    ['model = "gpt-6.2-sol"', 'model_reasoning_effort = "medium"', '', '[model_providers.gateway]', 'name = "Gateway"', 'base_url = "http://gateway.invalid/v1"', 'env_key = "GATEWAY_KEY"', '', '[profiles.fast]', 'model = "gpt-fast"', 'model_provider = "gateway"', '', '[projects."/x"]', 'trust_level = "trusted"'].join('\n'),
+  );
+  writeFileSync(join(home, '.codex', 'auth.json'), JSON.stringify({ tokens: { id_token: 'x', access_token: 'y' } }));
+  // Another launcher passes another file with --settings.
+  mkdirSync(join(home, '.launch'), { recursive: true });
+  writeFileSync(join(home, '.launch', 'config.json'), JSON.stringify({ harnesses: { claude: { kind: 'claude', cmd: 'claude -p', args: ['--settings', join(home, '.config', 'claude', 'setting.json')] } } }));
+  return home;
+}
+
+const ctxOf = (home: string, env: Record<string, string> = {}) => ({ home, env: { HOME: home, PATH: process.env.PATH ?? '', ...env }, schemas: { 'claude-code': claudeCodeHarnessModule.settings } });
+
+describe('findProviders', () => {
+  it('finds each home with its settings files, the launchers that use them, and how each reaches models', () => {
+    const home = fakeHome();
+    const ps = findProviders(ctxOf(home));
+    const ids = ps.map((p) => p.report.id);
+    expect(ids).toEqual(expect.arrayContaining(['claude-code:~/.claude', 'claude-code:~/.config/claude', 'claude-code:~/.config/claude/setting.json', 'codex:~/.codex', 'codex:~/.codex#gateway', 'codex:~/.codex#profile:fast']));
+    // Not settings-shaped: not a provider.
+    expect(ids.some((i) => i.includes('history.json'))).toBe(false);
+    const sub = ps.find((p) => p.report.id === 'claude-code:~/.claude')!.report;
+    expect(sub).toMatchObject({ access: 'subscription', official: true, model: 'opus', keyFrom: 'oauth', file: '~/.claude/settings.json' });
+    const gw = ps.find((p) => p.report.id === 'claude-code:~/.config/claude')!.report;
+    expect(gw).toMatchObject({ access: 'gateway', baseUrl: 'http://gateway.invalid', model: 'gw-model-large[1m]', keyFrom: 'ANTHROPIC_AUTH_TOKEN' });
+    // Its secret is "set", in the contents and the values; never the key.
+    expect(JSON.stringify(gw)).not.toContain(SECRET);
+    expect((gw.contents as { env: Record<string, string> }).env.ANTHROPIC_AUTH_TOKEN).toBe('set');
+    expect(gw.values?.env?.ANTHROPIC_AUTH_TOKEN).toBe('set');
+    expect(gw.values?.env?.ANTHROPIC_BASE_URL).toBe('http://gateway.invalid');
+    expect(gw.values?.settings?.model).toBe('gw-model-large[1m]');
+    const other = ps.find((p) => p.report.id === 'claude-code:~/.config/claude/setting.json')!.report;
+    expect(other).toMatchObject({ file: '~/.config/claude/setting.json', also: ['~/.config/claude/settings.json'], model: 'other-model' });
+    expect(other.via).toEqual(expect.arrayContaining(['found', 'launcher']));
+    expect(other.usedBy).toContain('launch:claude');
+    const chatgpt = ps.find((p) => p.report.id === 'codex:~/.codex')!.report;
+    expect(chatgpt).toMatchObject({ access: 'subscription', modelProvider: 'openai', model: 'gpt-6.2-sol', effort: 'medium' });
+    expect(ps.find((p) => p.report.id === 'codex:~/.codex#gateway')!.report).toMatchObject({ access: 'gateway', baseUrl: 'http://gateway.invalid/v1', keyFrom: 'GATEWAY_KEY', modelProvider: 'gateway' });
+    expect(ps.find((p) => p.report.id === 'codex:~/.codex#profile:fast')!.report).toMatchObject({ profile: 'fast', modelProvider: 'gateway', model: 'gpt-fast' });
+  });
+
+  it('takes a settings file the owner adds by path, and lets it go again', () => {
+    const home = fakeHome();
+    mkdirSync(join(home, 'elsewhere'), { recursive: true });
+    writeFileSync(join(home, 'elsewhere', 'work.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://work.example', ANTHROPIC_API_KEY: SECRET } }));
+    const s = new ProviderService(() => ({ ...ctxOf(home), stateFile: join(home, 'state', 'providers.json') }));
+    const r = s.add(join(home, 'elsewhere', 'work.json'));
+    expect(r.ok).toBe(true);
+    const p = s.find().find((x) => x.report.via.includes('added'))!;
+    expect(p.report).toMatchObject({ id: 'claude-code:~/.claude+~/elsewhere/work.json', access: 'gateway', baseUrl: 'https://work.example' });
+    expect(s.remove(p.report.id)).toEqual({ ok: true });
+    expect(s.find().some((x) => x.report.via.includes('added'))).toBe(false);
+    expect(s.add(join(home, 'nope.json')).ok).toBe(false);
+  });
+
+  it('names the keychain item as Claude Code does: none for its own home, a hash of the path for another', () => {
+    expect(claudeKeychainService('/h/.claude', true)).toBe('Claude Code-credentials');
+    expect(claudeKeychainService('/h/.config/claude', false)).toMatch(/^Claude Code-credentials-[0-9a-f]{8}$/);
+  });
+});
+
+describe('asking a provider', () => {
+  /** A forward proxy: answers any absolute-URI GET itself, so a request that went around it fails (gateway.invalid resolves nowhere). */
+  async function proxy(answer: (url: string, headers: Record<string, string | string[] | undefined>) => unknown): Promise<{ url: string; seen: { url: string; auth?: string }[] }> {
+    const seen: { url: string; auth?: string }[] = [];
+    const s = createServer((req, res) => {
+      // An absolute-form request, or one inside a CONNECT tunnel (origin-form, its host in Host).
+      const url = (req.url ?? '').startsWith('http') ? (req.url ?? '') : `http://${req.headers.host}${req.url ?? ''}`;
+      seen.push({ url, ...(typeof req.headers.authorization === 'string' ? { auth: req.headers.authorization } : {}) });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(answer(url, req.headers)));
+    });
+    s.on('connect', (_req, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      s.emit('connection', socket);
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    const a = s.address() as { port: number };
+    return { url: `http://127.0.0.1:${a.port}`, seen };
+  }
+
+  it("asks a gateway's models with that config's own key, through the machine's proxy", async () => {
+    const home = fakeHome();
+    const px = await proxy(() => ({ data: [{ id: 'gw-model-large', display_name: 'GW Large' }, { id: 'claude-opus-5-5' }] }));
+    const p = findProviders(ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: '' })).find((x) => x.report.id === 'claude-code:~/.config/claude')!;
+    const r = await askProvider(p);
+    expect(r.models).toMatchObject({ state: 'ok', ids: [{ id: 'gw-model-large', name: 'GW Large' }, { id: 'claude-opus-5-5' }] });
+    expect(px.seen).toEqual([{ url: 'http://gateway.invalid/v1/models?limit=1000', auth: `Bearer ${SECRET}` }]);
+  });
+
+  it("asks a Codex gateway with the key its env_key names", async () => {
+    const home = fakeHome();
+    const px = await proxy(() => ({ object: 'list', data: [{ id: 'gemini-3.8-flash-high' }] }));
+    const p = findProviders(ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: 'localhost', GATEWAY_KEY: SECRET })).find((x) => x.report.id === 'codex:~/.codex#gateway')!;
+    const r = await askProvider(p);
+    expect(r.models.message).toBeUndefined();
+    expect(r.models).toMatchObject({ state: 'ok', ids: [{ id: 'gemini-3.8-flash-high' }] });
+    expect(px.seen[0]).toEqual({ url: 'http://gateway.invalid/v1/models', auth: `Bearer ${SECRET}` });
+  });
+
+  it("asks Claude Code itself for a subscription's menu, plan and usage (initialize, get_usage), with the home's environment", async () => {
+    const home = fakeHome();
+    // A claude that answers the two control requests as Claude Code does, and says which config dir and proxy it got.
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    const seen = join(home, 'seen.json');
+    writeFileSync(
+      join(bin, 'claude'),
+      `#!${process.execPath}
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ args: process.argv.slice(2), dir: process.env.CLAUDE_CONFIG_DIR ?? null, proxy: process.env.HTTPS_PROXY ?? null }));
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    const ok = (response) => process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } }) + '\\n');
+    if (m.request.subtype === 'initialize') ok({ models: [{ value: 'default', displayName: 'Default (recommended)', description: 'Opus 5.5 · most capable', resolvedModel: 'claude-opus-5-5' }, { value: 'sonnet', displayName: 'Sonnet' }, { value: 'default' }], account: { subscriptionType: 'max' } });
+    if (m.request.subtype === 'get_usage') ok({ subscription_type: 'max', rate_limits_available: true, rate_limits: { five_hour: { utilization: 37, resets_at: '2026-12-10T18:00:00Z' }, seven_day: { utilization: 12.34, resets_at: 1797000000 }, model_scoped: [{ display_name: 'Opus', utilization: 5, resets_at: null }] } });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+      { mode: 0o755 },
+    );
+    const p = findProviders(ctxOf(home, { PATH: `${bin}:${process.env.PATH ?? ''}`, HTTPS_PROXY: 'http://proxy.invalid:3128' })).find((x) => x.report.id === 'claude-code:~/.claude')!;
+    const r = await askProvider(p);
+    expect(r.models).toMatchObject({ state: 'ok', via: "Claude Code's /model menu", ids: [{ id: 'default', name: 'Default (recommended)', description: 'Opus 5.5 · most capable', resolved: 'claude-opus-5-5' }, { id: 'sonnet', name: 'Sonnet' }] });
+    expect(r.models.ids).toHaveLength(2);
+    expect(r.account).toMatchObject({ state: 'ok', plan: 'max' });
+    expect(r.account?.usage).toEqual([
+      { id: 'five_hour', usedPercent: 37, windowMins: 300, resetsAt: Date.parse('2026-12-10T18:00:00Z') },
+      { id: 'seven_day', usedPercent: 12.3, windowMins: 10080, resetsAt: 1797000000000 },
+      { id: 'seven_day:Opus', usedPercent: 5, windowMins: 10080 },
+    ]);
+    // Its own home: started without CLAUDE_CONFIG_DIR (Claude Code's keychain item for it has no suffix), with the machine's proxy.
+    const got = JSON.parse(readFileSync(seen, 'utf8')) as { args: string[]; dir: string | null; proxy: string | null };
+    expect(got.dir).toBeNull();
+    expect(got.proxy).toBe('http://proxy.invalid:3128');
+    expect(got.args).toEqual(expect.arrayContaining(['--input-format', 'stream-json', '--no-session-persistence', '--strict-mcp-config']));
+  });
+
+  it('reads an API key or signed-out home as no subscription usage', () => {
+    expect(claudeUsageOf({ rate_limits_available: false })).toEqual({ available: false, usage: [] });
+    expect(claudeUsageOf({ subscription_type: 'Claude Team', rate_limits_available: true, rate_limits: { limits: [{ kind: 'session', percent: 80, resets_at: 1797000000 }] } })).toEqual({ available: true, plan: 'team', usage: [{ id: 'five_hour', usedPercent: 80, windowMins: 300, resetsAt: 1797000000000 }] });
+    expect(claudeUsageOf({ nothing: 1 })).toBeUndefined();
+  });
+
+  it('says why when the gateway refuses', async () => {
+    const home = fakeHome();
+    const px = await proxy(() => ({ error: { message: 'bad key' } }));
+    const p = findProviders(ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: 'localhost', GATEWAY_KEY: SECRET })).find((x) => x.report.id === 'codex:~/.codex#gateway')!;
+    // The proxy answers 200 with an error body of no list: another shape.
+    const r = await askProvider(p);
+    expect(r.models.state).toBe('failed');
+    expect(r.models.message).not.toContain(SECRET);
+  });
+});
+
+describe('starting a session with a provider', () => {
+  const claude = { name: 'claude', kind: 'claude-code', env: {}, profiles: {}, options: {}, run: {}, launch: { claudePath: '/bin/true' } } as unknown as Instance;
+  const codex = { name: 'codex', kind: 'codex', env: {}, profiles: {}, options: {}, run: {}, launch: { bin: '/bin/true' } } as unknown as Instance;
+  const run = (o: Partial<RunSpec> = {}) => ({ harness: 'x', model: '', profile: 'restricted', ...o }) as RunSpec;
+
+  it('gives the terminal UI exactly that home and settings file', () => {
+    const home = fakeHome();
+    const ctx = ctxOf(home);
+    const plan = withProvider({ instance: claude, args: { cwd: '/', run: run({ provider: 'claude-code:~/.config/claude/setting.json' }) } }, providerLaunch('claude-code:~/.config/claude/setting.json', ctx), true);
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    const cmd = claudePaneCommand(plan.value.instance, { uuid: '00000000-0000-4000-8000-000000000000', run: plan.value.args.run }, { PATH: '/bin', CLAUDE_CONFIG_DIR: '/somewhere/else' });
+    expect(cmd.env.CLAUDE_CONFIG_DIR).toBe(join(home, '.config', 'claude'));
+    expect(cmd.argv.slice(cmd.argv.indexOf('--settings'), cmd.argv.indexOf('--settings') + 2)).toEqual(['--settings', join(home, '.config', 'claude', 'setting.json')]);
+    // The harness's own home: started without the variable, as a person starts it (its sign-in is kept under that).
+    const own = withProvider({ instance: claude, args: { cwd: '/', run: run({ provider: 'claude-code:~/.claude' }) } }, providerLaunch('claude-code:~/.claude', ctx), true);
+    if (!own.ok) throw new Error('refused');
+    const c2 = claudePaneCommand(own.value.instance, { uuid: '00000000-0000-4000-8000-000000000000', run: own.value.args.run }, { PATH: '/bin', CLAUDE_CONFIG_DIR: '/somewhere/else' });
+    expect(c2.env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(c2.argv).not.toContain('--settings');
+  });
+
+  it("gives Codex its model provider or profile, and refuses another kind's provider or an unknown one", () => {
+    const home = fakeHome();
+    const ctx = ctxOf(home);
+    const plan = withProvider({ instance: codex, args: { cwd: '/', run: run({ provider: 'codex:~/.codex#gateway' }) } }, providerLaunch('codex:~/.codex#gateway', ctx), true);
+    if (!plan.ok) throw new Error('refused');
+    const cmd = codexPaneCommand(plan.value.instance, { run: plan.value.args.run }, { PATH: '/bin' });
+    expect(cmd.argv.join(' ')).toContain('model_provider="gateway"');
+    const prof = withProvider({ instance: codex, args: { cwd: '/', run: run({ provider: 'codex:~/.codex#profile:fast' }) } }, providerLaunch('codex:~/.codex#profile:fast', ctx), true);
+    if (!prof.ok) throw new Error('refused');
+    expect(codexPaneCommand(prof.value.instance, { run: prof.value.args.run }, { PATH: '/bin' }).argv.join(' ')).toContain('profile="fast"');
+    const other = withProvider({ instance: codex, args: { cwd: '/', run: run({ provider: 'claude-code:~/.claude' }) } }, providerLaunch('claude-code:~/.claude', ctx), true);
+    expect(other.ok ? undefined : other.error.code).toBe('provider_other_harness');
+    const none = withProvider({ instance: codex, args: { cwd: '/', run: run({ provider: 'codex:~/nowhere' }) } }, providerLaunch('codex:~/nowhere', ctx), true);
+    expect(none.ok ? undefined : none.error.code).toBe('provider_unknown');
+  });
+
+  it('headless: the home as a variable and the file\'s keys under the session\'s own', () => {
+    const home = fakeHome();
+    const plan = withProvider({ instance: claude, args: { cwd: '/', run: run({ provider: 'claude-code:~/.config/claude/setting.json', settings: { model: 'mine' } }) } }, providerLaunch('claude-code:~/.config/claude/setting.json', ctxOf(home)), false);
+    if (!plan.ok) throw new Error('refused');
+    expect(plan.value.args.run.env).toMatchObject({ CLAUDE_CONFIG_DIR: join(home, '.config', 'claude') });
+    expect(plan.value.args.run.settings).toMatchObject({ model: 'mine', env: { ANTHROPIC_BASE_URL: 'http://gateway.invalid' } });
+  });
+});
+
+describe('helpers', () => {
+  it('redacts every credential and a password in a URL', () => {
+    const r = redactConfig({ env: { ANTHROPIC_AUTH_TOKEN: SECRET, ANTHROPIC_BASE_URL: 'https://u:p4ss@gw.example' }, apiKeyHelper: 'echo hi', http_headers: { 'X-Team': 'abc' }, model: 'x' }) as Record<string, Record<string, string>>;
+    expect(r.env!.ANTHROPIC_AUTH_TOKEN).toBe('set');
+    expect(r.env!.ANTHROPIC_BASE_URL).toBe('https://set@gw.example');
+    expect(r.http_headers!['X-Team']).toBe('set');
+    expect(r.model).toBe('x');
+  });
+
+  it('names the keys a file sets as the schema names them', () => {
+    const schema = claudeCodeHarnessModule.settings!;
+    const doc = { env: { ANTHROPIC_BASE_URL: 'u' }, permissions: { defaultMode: 'plan', allow: ['Bash'] }, hooks: { Stop: [] }, model: 'm' };
+    expect(keysOf(doc, schema)).toEqual(expect.arrayContaining(['env:ANTHROPIC_BASE_URL', 'settings:permissions.defaultMode', 'settings:permissions.allow', 'settings:model']));
+    expect(keysOf(doc, schema).some((k) => k.startsWith('settings:hooks'))).toBe(true);
+    expect(valuesOf(doc, schema).settings?.['permissions.defaultMode']).toBe('plan');
+  });
+
+  it('groups a setting by its key and weighs the owner\'s use', () => {
+    expect(settingCategory({ key: 'ANTHROPIC_BASE_URL', in: 'env' })).toBe('model');
+    expect(settingCategory({ key: 'HTTPS_PROXY', in: 'env' })).toBe('network');
+    expect(settingCategory({ key: 'permissions.allow', in: 'settings' }, new Map([['permissions', 8]]))).toBe('permissions');
+    expect(useScore({ machines: 3, homes: 4, defaults: 0, sessions: 0 })).toBeGreaterThan(useScore({ machines: 0, homes: 0, defaults: 0, sessions: 2 }));
+  });
+
+  it('reads a Codex config.toml', () => {
+    const t = parseToml('a = "x" # c\n[t."q.k"]\nb = [1, 2,\n 3]\nc = { d = true }\ns = \'\'\'raw\nline\'\'\'\n[[arr]]\nn = 1\n[[arr]]\nn = 2\n');
+    expect(t).toEqual({ a: 'x', t: { 'q.k': { b: [1, 2, 3], c: { d: true }, s: 'raw\nline' } }, arr: [{ n: 1 }, { n: 2 }] });
+  });
+});
