@@ -160,9 +160,11 @@ describe('session placement', () => {
     expect(alone).toEqual([{ name: 'local', self: true, hostname: hostname(), state: 'ready', version: expect.stringMatching(/^\d+\.\d+\.\d+/), versionRelation: 'current', kinds: ['claude-code'], defaultCwd: shortenHome(join(w.dir, 'work')), instances: [{ target: expect.any(String), kind: 'claude-code' }] }]);
 
     const agent = { ref: 'd_aaaaaaaaaa', kind: 'claude-code', startedAt: 1, where: { mux: 'herdr', pane: 'w1:p1' }, pane: { mux: 'herdr', id: 'w1:p1' }, state: 'idle', bound: false };
+    // What the local executor child keeps for the agents here: shown with this machine.
+    const agentTools = { at: 1, skill: { targets: [{ path: '/home/u/.claude/skills/aio/SKILL.md', state: 'unsafe', note: 'not ours' }] } };
     const others: PlacementMachine[] = [
       // An executor enrolled as `local` before the name was reserved: what it drives joins this machine's, never dropped.
-      { name: 'local', self: true, state: 'ready', kinds: ['codex'], instances: [{ target: 'cx-here', kind: 'codex' }], observed: [agent] },
+      { name: 'local', self: true, state: 'ready', kinds: ['codex'], instances: [{ target: 'cx-here', kind: 'codex' }], observed: [agent], agentTools },
       { name: 'box-a', self: false, hostname: 'box-a.example', state: 'away', lastSeen: 5, kinds: ['codex'], defaultCwd: '~', instances: [{ target: 'cx', kind: 'codex' }], observed: [] },
     ];
     let kernel: KernelContext | undefined;
@@ -177,7 +179,7 @@ describe('session placement', () => {
     const m = await daemon({ moduleRegistry: new ModuleRegistry([module]) });
     const list = await (await m.client()).machines();
     expect(list.map((x) => x.name)).toEqual(['local', 'box-a']);
-    expect(list[0]).toMatchObject({ name: 'local', self: true, hostname: hostname(), kinds: ['claude-code', 'codex'], observed: [agent] });
+    expect(list[0]).toMatchObject({ name: 'local', self: true, hostname: hostname(), kinds: ['claude-code', 'codex'], observed: [agent], agentTools });
     expect(list[0]!.instances).toEqual([{ target: expect.any(String), kind: 'claude-code' }, { target: 'cx-here', kind: 'codex' }]);
     expect(list[1]).toMatchObject({ name: 'box-a', state: 'away', lastSeen: 5 });
     expect(kernel!.placement.machines()).toEqual(list);

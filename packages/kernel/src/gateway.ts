@@ -14756,6 +14756,8 @@ ${a.summary}` }],
       // Feature `session.pane`: this machine opens herdr tabs through its local executor child (its pane-only instances).
       ...(own?.pane && own.state === 'ready' ? { pane: own.pane } : {}),
       ...(own?.observed ? { observed: own.observed } : {}),
+      // What the local executor child keeps for the agents here (the aio skill per target, `aio`).
+      ...(own?.agentTools ? { agentTools: own.agentTools } : {}),
     };
     return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
   }

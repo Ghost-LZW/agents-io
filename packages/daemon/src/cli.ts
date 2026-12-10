@@ -26,6 +26,7 @@ import {
   defaultExecStateDir,
   discoverRunningExecutors,
   flushAndExit,
+  formatAgentTools,
   formatAgentsListLines,
   formatAmbiguousExecutorsMessage,
   formatItemLines,
@@ -6779,6 +6780,8 @@ async function machinesCmd(a: CliArgs): Promise<number> {
         parts.push(`max ${m.limits.maxConcurrentHarnesses} harnesses`);
       }
       if (m.wsUrl) parts.push(m.wsUrl);
+      // What its executor keeps for the agents there: `aio skill: 3 in place, 1 refused (<path>: unsafe, <why>)`.
+      if (m.agentTools) parts.push(formatAgentTools(m.agentTools));
       console.log(parts.join('  '));
     }
     return 0;

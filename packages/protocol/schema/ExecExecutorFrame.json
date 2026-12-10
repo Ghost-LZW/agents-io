@@ -897,6 +897,20 @@
                 "error": {
                   "maxLength": 1024,
                   "type": "string"
+                },
+                "record": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "maxLength": 4096,
+                      "type": "string"
+                    },
+                    "note": {
+                      "maxLength": 1024,
+                      "type": "string"
+                    }
+                  }
                 }
               }
             },

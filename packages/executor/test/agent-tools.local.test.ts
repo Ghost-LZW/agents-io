@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
@@ -6,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AIO_SKILL_NAME, AIO_SKILL_TEXT, ExecAgentTools, formatAgentTools } from '@agents-io/protocol';
 import { keepAgentTools } from '../src/agent-tools.js';
 import { AIO_LAUNCHED_AS_ENV, ensureKeeperAioLink } from '../src/aio-link.js';
-import { AIO_LAUNCHER_HELP } from '../src/main.js';
+import { AIO_LAUNCHER_HELP, aioLauncher } from '../src/main.js';
 import { loader, root, tmp } from './helpers.js';
 
 const cleanups: Array<() => void> = [];
@@ -175,12 +176,64 @@ describe('the executor keeps the aio skill on its machine at each start and repo
     expect(bare.aio).toBeUndefined();
     expect(bare.skill.targets.length).toBeGreaterThan(0);
 
-    // What it could not do is in the report, never thrown: an unusable skills record.
+    // The record is the executor's own (its state directory), so an unusable user state directory changes nothing.
+    expect(JSON.parse(readFileSync(join(stateDir, 'agent-tools', 'skills.json'), 'utf8'))).toMatchObject({ [shared]: expect.any(String) });
     const stateHome = join(b, 'bad-state');
     mkdirSync(join(stateHome, 'agents-io'), { recursive: true });
     chmodSync(join(stateHome, 'agents-io'), 0o777);
-    const failed = await keepAgentTools({ stateDir, configPath, env: { ...env, XDG_STATE_HOME: stateHome } });
-    expect(failed.skill.error).toBeTruthy();
-    expect(Value.Check(ExecAgentTools, failed)).toBe(true);
+    const badUserState = await keepAgentTools({ stateDir, configPath, env: { ...env, XDG_STATE_HOME: stateHome } });
+    expect(badUserState.skill.error).toBeUndefined();
+    expect(badUserState.skill.record).toBeUndefined();
+    expect(badUserState.skill.targets).toEqual(expect.arrayContaining([{ path: shared, state: 'unchanged' }]));
+    expect(Value.Check(ExecAgentTools, badUserState)).toBe(true);
+  });
+
+  it.runIf(process.getuid?.() !== 0)('on a machine whose ~/.local/state root owns (an old sudo install) it installs everywhere, keeps the record in its own state directory, and a hand-run aio skill shares it #SK-1', async () => {
+    const b = base('aio-agent-tools-root-state-');
+    const home = join(b, 'home');
+    const stateDir = join(b, 'exec-state');
+    for (const d of [home, stateDir]) mkdirSync(d, { recursive: true });
+    chmodSync(stateDir, 0o700);
+    const configPath = join(b, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: {} }));
+    // `/usr` stands for the root-owned ~/.local/state: `state parent /usr: not ours`.
+    const env = { HOME: home, XDG_STATE_HOME: '/usr', XDG_CONFIG_HOME: join(b, 'xdg-config'), PATH: '/usr/bin:/bin' };
+    const shared = join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md');
+    const record = join(stateDir, 'agent-tools', 'skills.json');
+    const logs: string[] = [];
+
+    const r = await keepAgentTools({ stateDir, configPath, env, log: (level, msg) => void logs.push(`${level} ${msg}`) });
+    expect(r.skill.error).toBeUndefined();
+    expect(r.skill.targets).toEqual([{ path: shared, state: 'installed' }]);
+    expect(r.skill.record).toBeUndefined();
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ [shared]: expect.any(String) });
+    expect(lstatSync(join(stateDir, 'agent-tools')).mode & 0o777).toBe(0o700);
+    expect(formatAgentTools(r)).toBe('aio skill: 1 in place');
+    expect(logs).toEqual([`info aio skill: installed ${shared}`]);
+
+    // `aio skill` by hand, naming the executor's state directory: the same record (an older copy it wrote is replaced).
+    writeFileSync(shared, 'an older aio skill\n');
+    writeFileSync(record, JSON.stringify({ [shared]: createHash('sha256').update('an older aio skill\n').digest('hex') }));
+    let out = '';
+    let err = '';
+    const code = await aioLauncher(['skill', 'install', '--state', stateDir, '--config', configPath], env, { out: (s) => void (out += s), err: (s) => void (err += s) });
+    expect(code, err).toBe(0);
+    expect(out).toBe(`${shared}: updated\n`);
+    expect(err).toBe('');
+    expect(readFileSync(shared, 'utf8')).toBe(AIO_SKILL_TEXT);
+
+    // Not even its own state directory usable: installed all the same; the report says where the record went and why.
+    chmodSync(join(stateDir, 'agent-tools'), 0o777);
+    rmSync(shared);
+    const noRecord = await keepAgentTools({ stateDir, configPath, env });
+    expect(noRecord.skill.targets).toEqual([{ path: shared, state: 'installed' }]);
+    expect(noRecord.skill.record).toMatchObject({ note: expect.stringContaining('state parent /usr: not ours') });
+    expect(noRecord.skill.record?.path).toBe(join(home, '.agents-io', 'skills.json'));
+    expect(Value.Check(ExecAgentTools, noRecord)).toBe(true);
+
+    // For a person: a failed target is refused with why, a record kept nowhere is said.
+    expect(formatAgentTools({ at: 1, skill: { targets: [{ path: shared, state: 'unchanged' }, { path: '/ro/aio/SKILL.md', state: 'failed', note: 'EACCES' }], record: { note: 'x: not ours' } } })).toBe(
+      'aio skill: 1 in place, 1 refused (/ro/aio/SKILL.md: failed, EACCES); record not kept (x: not ours)',
+    );
   });
 });

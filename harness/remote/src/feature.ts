@@ -1141,6 +1141,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(!observeTrusted ? { observeTrusted: false, observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
         ...(limits ? { limits: { ...limits } } : {}),
         ...(activeHarnesses !== undefined ? { activeHarnesses } : {}),
+        ...(info?.agentTools ? { agentTools: info.agentTools } : {}),
       };
     });
 }

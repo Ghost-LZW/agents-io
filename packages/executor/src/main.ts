@@ -416,7 +416,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     // Where the aio skill is for the agents here (the executor installs it at each start; read only).
     let skill: SkillOpResult | { error: string };
     try {
-      skill = statusSkill(await collectExecutorSkillOptions({ configPath: effectiveConfigPath, env }));
+      skill = statusSkill(await collectExecutorSkillOptions({ configPath: effectiveConfigPath, env, stateDir: effectiveStateDir }));
     } catch (e) {
       skill = { error: e instanceof Error ? e.message : String(e) };
     }
@@ -934,26 +934,27 @@ async function runExecutorSkillCommand(
     return 2;
   }
   let resolvedConfigPath = values.config?.trim() || env.AIO_EXEC_CONFIG?.trim() || undefined;
-  if (!resolvedConfigPath) {
-    const explicitState = values.state?.trim() || env.AIO_EXEC_STATE?.trim() || undefined;
-    if (explicitState) {
-      resolvedConfigPath = findRunningExecutorForState(explicitState, env)?.configPath;
-    } else {
-      const discovered = discoverRunningExecutors(env);
-      if (discovered.kind === 'ambiguous') {
-        const message = formatAmbiguousExecutorsMessage(
-          discovered.entries,
-          'pass --state <dir> or --config <file>',
-        );
-        if (values.json) {
-          out(JSON.stringify({ ok: false, error: { code: 'ambiguous_executor', message } }, null, 2) + '\n');
-        }
-        err(`aio skill: ${message}\n`);
-        return 1;
+  // The executor's state directory, whose install record this shares (`skillRecordPath`): the one named, else the running executor's.
+  const explicitState = values.state?.trim() || env.AIO_EXEC_STATE?.trim() || undefined;
+  let stateDir = explicitState;
+  if (explicitState) {
+    resolvedConfigPath ??= findRunningExecutorForState(explicitState, env)?.configPath;
+  } else {
+    const discovered = discoverRunningExecutors(env);
+    if (discovered.kind === 'ambiguous' && !resolvedConfigPath) {
+      const message = formatAmbiguousExecutorsMessage(
+        discovered.entries,
+        'pass --state <dir> or --config <file>',
+      );
+      if (values.json) {
+        out(JSON.stringify({ ok: false, error: { code: 'ambiguous_executor', message } }, null, 2) + '\n');
       }
-      if (discovered.kind === 'single' && discovered.entry.configPath) {
-        resolvedConfigPath = discovered.entry.configPath;
-      }
+      err(`aio skill: ${message}\n`);
+      return 1;
+    }
+    if (discovered.kind === 'single' && (!resolvedConfigPath || discovered.entry.configPath === resolvedConfigPath)) {
+      stateDir = discovered.entry.stateDir;
+      resolvedConfigPath ??= discovered.entry.configPath;
     }
   }
   const { collectExecutorSkillOptions } = await import('./agent-tools.js');
@@ -962,6 +963,7 @@ async function runExecutorSkillCommand(
     ...(resolvedConfigPath !== undefined ? { configPath: resolvedConfigPath } : {}),
     env,
     ...(values.dir !== undefined ? { dir: values.dir } : {}),
+    ...(stateDir !== undefined ? { stateDir } : {}),
   });
   return runSkillAction(sub as SkillCliAction, { ...skillOpts, ...(values.json ? { json: true } : {}) }, { out, err });
 }

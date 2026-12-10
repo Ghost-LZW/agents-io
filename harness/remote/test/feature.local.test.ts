@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { check, EXEC_FEATURES, EXEC_SUBPROTOCOL, EXEC_VERSION, ExecHello, type ExecObserved, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
+import { check, EXEC_FEATURES, EXEC_SUBPROTOCOL, EXEC_VERSION, ExecHello, MachinesAnswer, type ExecObserved, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
 import type { ExecPaneTab } from '@agents-io/protocol';
 import { ExecutorHost, UNTRUSTED_OBSERVE_WARNING, type LinkHandle } from '../src/host.js';
 import { AUTO_ADOPT_MAX_CONCURRENT, reconcileAutoAdopt } from '../src/observe.js';
@@ -126,7 +126,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(out).toContain('box-a\tconnected\tbox-a.lan\twss://host.example:7443/executor');
   });
 
-  it('aio executor list shows what each executor keeps for its agents: the aio skill per target (refusals with why) and aio, as its last hello said', async () => {
+  it('aio executor list (and its --json, the machines frame) shows what each executor keeps for its agents: the aio skill per target (refusals with why) and aio, as its last hello said', async () => {
     const { host } = newHost();
     const { machineId } = await enrolled(host, 'box-tools', 't'.repeat(22));
     const link = new FakeLink(host, machineId);
@@ -146,6 +146,10 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(check(ExecHello, h)).toBe(true);
     expect(host.sync(link, h)?.t).toBe('resume');
     expect(listMachines(host).find((m) => m.name === 'box-tools')?.agentTools).toEqual(agentTools);
+    // The `machines` frame (`aio executor list --json`, `aio machines`, xm) carries it too.
+    const machines = placementMachines(host);
+    expect(machines.find((m) => m.name === 'box-tools')?.agentTools).toEqual(agentTools);
+    expect(check(MachinesAnswer, { machines })).toBe(true);
     // An older executor says nothing of it: nothing is shown.
     expect(check(ExecHello, hello())).toBe(true);
 

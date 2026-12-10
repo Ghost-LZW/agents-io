@@ -132,26 +132,31 @@ describe('executor aio skill launcher & join hint #SK-1', () => {
     expect(joinErrChunks.join('')).toContain('aio skill install');
   });
 
-  it('executor aioLauncher and aio exec skill return exit 1 on state/IO error with --json and exit 2 on invalid args or disallowed flags #SK-1', async () => {
-    const { root, stateHome, env } = makeHomeEnv('aio-exec-skill-err-');
+  it('executor aioLauncher and aio exec skill install despite an unusable state dir, return exit 1 when a target fails with --json and exit 2 on invalid args or disallowed flags #SK-1', async () => {
+    const { root, home, stateHome, env } = makeHomeEnv('aio-exec-skill-err-');
     const badStateDir = join(stateHome, 'agents-io');
     mkdirSync(badStateDir, { recursive: true, mode: 0o755 });
     chmodSync(badStateDir, 0o777);
+    const readOnly = join(root, 'read-only');
+    mkdirSync(readOnly, { mode: 0o755 });
+    chmodSync(readOnly, 0o555);
+    const asRoot = process.getuid?.() === 0;
 
-    // aioLauncher exit 1 with --json on state error.
+    // aioLauncher: the state dir passed over (said on stderr), and exit 1 with --json for the target it may not write.
     let out = '';
     let err = '';
     const errCode = await aioLauncher(
-      ['skill', 'install', '--json'],
+      ['skill', 'install', '--json', '--dir', readOnly],
       env,
       { out: (s) => void (out += s), err: (s) => void (err += s) },
     );
-    expect(errCode).toBe(1);
+    expect(errCode).toBe(asRoot ? 0 : 1);
     expect(JSON.parse(out)).toMatchObject({
-      ok: false,
-      error: { code: 'skill_io_failed' },
+      targets: expect.arrayContaining([{ path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'installed' }]),
+      record: { path: join(home, '.agents-io', 'skills.json') },
     });
-    expect(err).toContain('aio skill:');
+    if (!asRoot) expect(JSON.parse(out).targets).toContainEqual({ path: join(readOnly, AIO_SKILL_NAME, 'SKILL.md'), state: 'failed', note: expect.stringContaining('EACCES') });
+    expect(err).toContain(`aio skill: install record kept in ${join(home, '.agents-io', 'skills.json')}`);
 
     // aioLauncher exit 2 cases.
     const exit2Cases: string[][] = [
@@ -174,11 +179,10 @@ describe('executor aio skill launcher & join hint #SK-1', () => {
     const outSpy = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((stdoutChunks.push(String(s))), true));
     const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation((s) => ((stderrChunks.push(String(s))), true));
     try {
-      const execErrCode = await execMain(['skill', 'install', '--json'], env, 'aio exec');
-      expect(execErrCode).toBe(1);
+      const execErrCode = await execMain(['skill', 'install', '--json', '--dir', readOnly], env, 'aio exec');
+      expect(execErrCode).toBe(asRoot ? 0 : 1);
       expect(JSON.parse(stdoutChunks.join(''))).toMatchObject({
-        ok: false,
-        error: { code: 'skill_io_failed' },
+        targets: expect.arrayContaining([{ path: join(home, '.agents', 'skills', AIO_SKILL_NAME, 'SKILL.md'), state: 'unchanged' }]),
       });
 
       for (const argv of exit2Cases) {
