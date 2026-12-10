@@ -137,7 +137,7 @@ export function normalizeRemotePath(p: string): string | undefined {
   if (!trimmed) return undefined;
   if (trimmed === '~') return '~';
   if (trimmed.startsWith('~/')) {
-    const rel = posix.normalize(trimmed.slice(2));
+    const rel = posix.normalize(trimmed.slice(2).replace(/^\/+/, ''));
     if (rel === '..' || rel.startsWith('../')) return undefined;
     return rel === '.' || rel === '' ? '~' : `~/${rel}`;
   }

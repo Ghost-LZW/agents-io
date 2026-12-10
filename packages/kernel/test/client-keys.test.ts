@@ -413,6 +413,7 @@ describe('ClientKeyLimiter and ClientBlobs bounds', () => {
   it('rejects ~/ dot-dot escapes in remotePathUnderRoots, expands ~ in localPathUnderRoots, and advances generation across revoke/re-issue #CK-3 #CK-4', () => {
     // Remote path traversal checks (Finding 1).
     expect(normalizeRemotePath('~/../../etc')).toBeUndefined();
+    expect(normalizeRemotePath('~//../../etc')).toBeUndefined();
     expect(normalizeRemotePath('~/../work')).toBeUndefined();
     expect(normalizeRemotePath('~/sub/../../etc')).toBeUndefined();
     expect(normalizeRemotePath('relative/path')).toBeUndefined();

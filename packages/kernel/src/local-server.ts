@@ -652,22 +652,24 @@ export class FrameConn implements Peer {
           const mine = all.filter((s) => owns(s.sessionKey) || (f.includeChildren === true && s.parent !== undefined && owns(s.parent)));
           return this.result(f.id, { ok: true, value: mine });
         }
-        case 'models':
+        case 'models': {
           if (f.sessionKey !== undefined && !owns(f.sessionKey)) return notOwner(f.sessionKey);
+          const effectiveMachine = f.machine ?? (f.sessionKey === undefined ? LOCAL_MACHINE : undefined);
           if (
-            f.machine !== undefined &&
+            effectiveMachine !== undefined &&
             ckCurrent?.bounds?.machines !== undefined &&
             ckCurrent.bounds.machines !== '*' &&
-            !ckCurrent.bounds.machines.includes(f.machine)
+            !ckCurrent.bounds.machines.includes(effectiveMachine)
           ) {
             return this.result(f.id, {
               ok: false,
               code: 'launch_not_allowed',
-              message: `client key "${ck.id}" is not allowed to query machine ${f.machine}`,
-              detail: { fields: ['machine'], machine: f.machine },
+              message: `client key "${ck.id}" is not allowed to query machine ${effectiveMachine}`,
+              detail: { fields: ['machine'], machine: effectiveMachine },
             });
           }
           break;
+        }
         case 'session.info':
           if ('sessionKey' in f && typeof (f as { sessionKey?: unknown }).sessionKey === 'string') {
             const sk = (f as { sessionKey: string }).sessionKey;

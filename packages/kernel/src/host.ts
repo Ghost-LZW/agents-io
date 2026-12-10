@@ -1041,9 +1041,8 @@ export class HostService implements HostFrames {
   features(): string[] {
     const backends = this.backendIds().length > 0;
     return [
-      ...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)),
+      ...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined) && (x !== CLIENT_KEYS_FEATURE || this.d.clientsAdmin !== undefined)),
       ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []),
-      ...(this.d.clientsAdmin ? [CLIENT_KEYS_FEATURE] : []),
       ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []),
       ...(this.d.slotsStatus ? [SLOTS_FEATURE] : []),
       ...(this.d.moduleFeatures?.() ?? []),
@@ -1191,6 +1190,7 @@ export const FEATURES = [
   'sessions.filtered',
   'turn.end',
   'turn.not_started',
+  'client.keys',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */
