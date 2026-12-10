@@ -55,7 +55,7 @@ async function start(channels: unknown[], o: { registry?: ChannelRegistry; owner
 const signed = (id: string) => ({ id, sender: { channelUserId: 'alice', evidence: 'platform_signed' as const }, conversation: { id: 'dm1', kind: 'dm' as const }, text: 'hi' });
 
 describe('the default evidence grant is the composition root\'s (channel-stamping E3)', () => {
-  it('built-in: lark-bot, mail and http-webhook are registered with their caps; provider, persona, bridge and module without; a lark-bot entry gives its caps #ID-3 #ID-4', async () => {
+  it('built-in: lark-bot, mail and http-webhook are registered with their caps; provider, persona, bridge, module and alertmanager (receive-only) without; a lark-bot entry gives its caps #ID-3 #ID-4', async () => {
     expect(builtinChannels.types.map((t) => [t, builtinChannels.defaultEvidence(t)])).toEqual([
       ['lark-bot', 'caps'],
       ['mail', 'caps'],
@@ -65,6 +65,7 @@ describe('the default evidence grant is the composition root\'s (channel-stampin
       ['bridge', 'ungranted'],
       ['module', 'ungranted'],
       ['mailbox', 'caps'],
+      ['alertmanager', 'ungranted'],
     ]);
     const lark = new FakeChannel('lark-bot');
     const gw = await start([{ type: 'lark-bot' }], {

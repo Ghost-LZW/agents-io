@@ -30,6 +30,7 @@
     "harness/jsonl-bridge": { "role": "module", "may": ["packages/protocol"] },
     "harness/persona": { "role": "module", "may": ["packages/protocol"] },
     "harness/remote": { "role": "module", "may": ["packages/protocol"] },
+    "channel/alertmanager": { "role": "module", "may": ["packages/protocol"] },
     "channel/http-webhook": { "role": "module", "may": ["packages/protocol"] },
     "channel/lark-bot": { "role": "module", "may": ["packages/protocol"] },
     "channel/mail": { "role": "module", "may": ["packages/protocol"] },

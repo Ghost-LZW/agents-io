@@ -13,6 +13,7 @@ const dirs = {
   executor: 'packages/executor',
   'native-dispatch': 'packages/native-dispatch',
   'persona-runtime': 'packages/persona-runtime',
+  'channel-alertmanager': 'channel/alertmanager',
   'channel-http-webhook': 'channel/http-webhook',
   'channel-jsonl-bridge': 'channel/jsonl-bridge',
   'channel-lark-bot': 'channel/lark-bot',

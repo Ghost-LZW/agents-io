@@ -50,6 +50,7 @@ Optional integrations. None of them is needed to run the daemon:
 
 | Package | Purpose |
 | --- | --- |
+| `channel/alertmanager` | Inbound Alertmanager webhooks rendered as deterministic Chinese text and a Feishu card, delivered to a configured channel through the outbox without an LLM. |
 | `channel/http-webhook` | Inbound HTTP webhooks with HMAC-SHA256 verification, replay protection and SQLite durability. |
 | `channel/provider` | A runtime for custom event-source providers (daemon and poll modes) with a durable cursor and dedup; `examples/providers` has one. |
 | `packages/native-dispatch` | Message dispatch between Codex and Claude Code sessions that were opened by hand. |
