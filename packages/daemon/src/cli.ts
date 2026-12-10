@@ -7,7 +7,8 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { HarnessSettingsSchema } from '@agents-io/protocol';
+import type { HarnessSettingsSchema, MachineProvider, SettingUse } from '@agents-io/protocol';
+import { useScore } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
@@ -220,7 +221,7 @@ local ends (as the local principal)
                                                                        kinds, default directory, herdr; 69 an older daemon)
   aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
-                [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
+                [--provider <id>] [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
                 [--by <session>] [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
                                                                       (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
@@ -242,6 +243,14 @@ local ends (as the local principal)
                                                                        --set/--env over all; a key saved nowhere is the harness's own
                                                                        default; --variable: an environment variable, --secret: the value names a secret of that machine's
                                                                        store; 65 refused, 69 older daemon, 77 not the owner)
+  aio providers [--on <machine>] [--refresh] [--json] | add <path> [--on <machine>] [--kind claude-code|codex] | remove <id> [--on <machine>]
+                                                                      (a machine's providers as it reports them (decision 84): each config
+                                                                       home and settings file, its base URL, gateway or subscription, the
+                                                                       models its endpoint lists and a subscription's plan and usage, asked
+                                                                       on that machine through its proxy; secrets shown as "set"; --refresh
+                                                                       asks again now; add/remove a settings file or home by path (owner);
+                                                                       aio new --provider <id> starts with one; aio settings usage <kind>:
+                                                                       how often you set each key; 65 refused, 69 older daemon or executor)
   aio model     [<name> | default] [--new-context] [--session <key>] [--json]
   aio effort    [<level> | default] [--session <key>] [--json]
                                                                       (without a value: what the session's next turn runs and the names
@@ -703,6 +712,7 @@ export function parseCli(argv: string[]): CliArgs {
         set: { type: 'string', multiple: true },
         'env-secret': { type: 'string', multiple: true },
         provider: { type: 'string' },
+        refresh: { type: 'boolean' },
         secret: { type: 'boolean' },
         search: { type: 'string' },
         variable: { type: 'boolean' },
@@ -1647,6 +1657,7 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'model') !== undefined ? { model: str(a, 'model')! } : {}),
         ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
         ...own,
+        ...(str(a, 'provider') !== undefined ? { provider: str(a, 'provider')! } : {}),
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
         ...(dispatchedBy !== undefined ? { dispatchedBy } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
@@ -1841,8 +1852,69 @@ async function settingsCmd(a: CliArgs): Promise<number> {
       console.log(json ? JSON.stringify(r.value, null, 2) : `${key} ${sub === 'set' ? 'saved' : 'removed'} for ${str(a, 'provider') ? `${str(a, 'provider')} on ` : ''}${str(a, 'on') ?? 'all machines'}`);
       return 0;
     }
-    console.error('aio settings [schema <kind> | defaults | set <key> <value> | reset <key>]');
+    if (sub === 'usage') {
+      const kind = key ?? str(a, 'kind');
+      if (!kind) {
+        console.error('aio settings usage <kind>');
+        return 2;
+      }
+      const r = await ask({ type: 'settings.usage', kind });
+      if (!r.ok) return failed(r);
+      if (json) {
+        console.log(JSON.stringify(r.value, null, 2));
+        return 0;
+      }
+      const keys = Object.entries((r.value.keys ?? {}) as Record<string, SettingUse>).sort((x, y) => useScore(y[1]) - useScore(x[1]));
+      for (const [k, u] of keys) console.log(`${k}  machines ${u.machines} · homes ${u.homes} · defaults ${u.defaults} · sessions ${u.sessions}`);
+      return 0;
+    }
+    console.error('aio settings [schema <kind> | defaults | set <key> <value> | reset <key> | usage <kind>]');
     return 2;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio providers` (feature `providers`, decision 84): a machine's providers as it reports them; `add <path>`
+ * and `remove <id>` (owner). One provider a line: its id, gateway or subscription, its base URL, its
+ * default model, how many models its endpoint lists, a subscription's plan and usage.
+ */
+async function providersCmd(a: CliArgs): Promise<number> {
+  const [sub, arg] = a.rest;
+  const json = a.values.json === true;
+  const client = await LocalClient.connect(await socketOf(a));
+  const on = str(a, 'on');
+  try {
+    let value: Record<string, unknown>;
+    try {
+      if (sub === 'add' || sub === 'remove') {
+        if (!arg) {
+          console.error(`aio providers ${sub} <${sub === 'add' ? 'path' : 'id'}> [--on <machine>]`);
+          return 2;
+        }
+        value = await client.call<Record<string, unknown>>(sub === 'add' ? 'providers.add' : 'providers.remove', { ...(on ? { machine: on } : {}), ...(sub === 'add' ? { path: arg, ...(str(a, 'kind') ? { kind: str(a, 'kind') } : {}) } : { provider: arg }) });
+      } else if (sub === undefined || sub === 'list' || sub === 'ls') {
+        value = await client.call<Record<string, unknown>>('providers', { ...(on ? { machine: on } : {}), ...(a.values.refresh === true ? { refresh: true } : {}) });
+      } else {
+        console.error('aio providers [--on <machine>] [--refresh] | add <path> | remove <id>');
+        return 2;
+      }
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      console.error(`aio providers: ${e.message}`);
+      return e.code === 'forbidden' ? 77 : e.code === 'unsupported' || /not a method/.test(e.message) ? 69 : e.code === 'away' ? 75 : 65;
+    }
+    if (json || sub === 'add' || sub === 'remove') {
+      console.log(JSON.stringify(value, null, 2));
+      return 0;
+    }
+    for (const p of (value.providers ?? []) as MachineProvider[]) {
+      const models = p.models ? (p.models.state === 'ok' ? `${p.models.ids?.length ?? 0} models` : `models ${p.models.state}${p.models.message ? `: ${p.models.message}` : ''}`) : 'models not asked yet';
+      const usage = p.account?.usage?.map((w) => `${w.id} ${w.usedPercent}%`).join(', ');
+      console.log(`${p.id}\n  ${p.access}${p.baseUrl ? ` · ${p.baseUrl}` : ''}${p.model ? ` · model ${p.model}` : ''}${p.effort ? ` · effort ${p.effort}` : ''} · ${models}${p.account?.plan ? ` · plan ${p.account.plan}` : ''}${usage ? ` · ${usage}` : ''}${p.account && p.account.state !== 'ok' && p.account.message ? ` · ${p.account.message}` : ''}${p.broken ? ` · broken: ${p.broken}` : ''}\n  ${[p.file ?? p.home, ...(p.usedBy ?? [])].join(' · ')}`);
+    }
+    return 0;
   } finally {
     client.close();
   }
@@ -7205,7 +7277,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, settings: settingsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

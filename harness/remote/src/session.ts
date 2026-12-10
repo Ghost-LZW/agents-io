@@ -396,6 +396,8 @@ function runOf(run: RunSpec, features: readonly string[] = []): RunSpec {
     if (k === 'aliases' && !features.includes(EXEC_FEATURES.aliases)) continue;
     // `settings` and `env` (feature `session.create.settings`) only to an executor that lists `run.settings`.
     if ((k === 'settings' || k === 'env') && !features.includes(EXEC_FEATURES.settings)) continue;
+    // `provider` (feature `session.create.provider`) only to an executor that lists `run.provider`.
+    if (k === 'provider' && !features.includes(EXEC_FEATURES.provider)) continue;
     out[k] = run[k];
   }
   return out as RunSpec;

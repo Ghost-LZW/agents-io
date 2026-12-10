@@ -893,6 +893,10 @@ export const EXEC_ERRORS = {
    * Nothing was started.
    */
   launch_material_failed: { retryable: false },
+  /** Feature `run.provider` (decision 84): no provider of that id on this machine now (`detail.provider`); nothing was started. */
+  provider_unknown: { retryable: false },
+  /** Feature `run.provider`: the provider is of another harness kind than the instance (`detail.kind`). */
+  provider_other_harness: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -1263,9 +1267,12 @@ export type ExecRes = Static<typeof ExecRes>;
  * never sends it at all. `run.aliases`: it takes `run.aliases` on `open` and `startTurn` (feature
  * `session.create.aliases`: a harness's own roles' models, `runAliasEnv`). `run.settings`: it takes
  * `run.settings` and `run.env` (feature `session.create.settings`: the harness's own settings and
- * variables, a variable's secret read from this machine's secret store).
+ * variables, a variable's secret read from this machine's secret store). `providers`: it answers
+ * `providers.list` `{ refresh? }` (decision 84: this machine's providers, their models and their
+ * subscriptions' usage, asked here), `providers.add` `{ path, kind? }` and `providers.remove` `{ id }`
+ * (a settings file the owner names). `run.provider`: it takes `run.provider` (a provider's id) on `open`.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases', settings: 'run.settings' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', provider: 'run.provider' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1289,7 +1296,7 @@ export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
  * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace, 'observe.choose': EXEC_FEATURES.observeChoose } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace, 'observe.choose': EXEC_FEATURES.observeChoose, 'providers.list': EXEC_FEATURES.providers, 'providers.add': EXEC_FEATURES.providers, 'providers.remove': EXEC_FEATURES.providers } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**
@@ -1378,7 +1385,7 @@ export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] 
 /** The `open.pane` fields a host may send. */
 export const EXEC_PANE_FIELDS = ['server', 'label', 'start', 'startupPolicy'] as const;
 /** The `RunSpec` fields a host may send. */
-export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile', 'aliases', 'settings', 'env'] as const;
+export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile', 'aliases', 'settings', 'env', 'provider'] as const;
 
 /**
  * Fields a host is known to want that would widen what runs (env, its own MCP endpoint, adapter

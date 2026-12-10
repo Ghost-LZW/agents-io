@@ -269,6 +269,12 @@ const SessionCreateFields = {
   settings: Type.Optional(RunSettings),
   /** The same for environment variables: a value, or `{secret}`: a name in the secret store of the machine that runs it. */
   env: Type.Optional(RunEnv),
+  /**
+   * Feature `session.create.provider` (decision 84): the provider the harness starts with, by the id its
+   * machine reports (`providers`): exactly that config home and its settings file, Codex profile or model
+   * provider. The owner's alone; its saved defaults are the provider's (`settings.defaults` scope).
+   */
+  provider: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
   /** Shown with the session (`session.placed.title`). */
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   /**
@@ -423,6 +429,23 @@ export const ClientFrame = Type.Union([
    * harness publishes, each module offering its own (`HarnessSettingsSchema`). Value: `HarnessSettingsAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('harness.settings'), id: Type.String(), ...HarnessSettingsQueryFields }, { additionalProperties: false }),
+  /**
+   * A machine's providers (feature `providers`, decision 84), as that machine reports them: each config
+   * home with its settings file (contents with secrets as `set`), base URL, gateway or subscription, the
+   * models its endpoint lists and a subscription's plan and usage, asked on the machine. `refresh`: ask
+   * again now. Value: `ProvidersAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('providers'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), refresh: Type.Optional(Type.Boolean()), provider: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })) }, { additionalProperties: false }),
+  /** Add a provider by path: a settings file or a config home on that machine (feature `providers`). Owner. Value: `{providers}`. */
+  Type.Object({ v: V, type: Type.Literal('providers.add'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), path: Type.String({ minLength: 1, maxLength: 4096 }), kind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }),
+  /** Remove a provider the owner added (feature `providers`). Owner. Value: `{removed}`. */
+  Type.Object({ v: V, type: Type.Literal('providers.remove'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), provider: Type.String({ minLength: 1, maxLength: 1024 }) }, { additionalProperties: false }),
+  /**
+   * How often the owner sets each key of a harness kind (feature `settings.usage`, decision 84): the
+   * config homes on every machine whose files set it, the saved defaults, the sessions' own. Value:
+   * `SettingsUsageAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('settings.usage'), id: Type.String(), kind: Type.String({ minLength: 1, maxLength: 64 }) }, { additionalProperties: false }),
   /** The defaults the owner saved for sessions' settings (feature `settings.defaults`). Owner and host. Value: `SettingsDefaultsAnswer`. */
   Type.Object({ v: V, type: Type.Literal('settings.defaults'), id: Type.String() }, { additionalProperties: false }),
   /** Save one default, or remove it so the layer above applies (feature `settings.defaults`). Owner and host. Value: `SettingsDefaultsAnswer`. */
@@ -1464,6 +1487,8 @@ export const ModelsAnswer = Type.Object({
   stale: Type.Boolean(),
   sources: Type.Array(Type.Object({ source: Type.String(), state: Type.String(), message: Type.Optional(Type.String()) })),
   models: Type.Array(ModelEntry),
+  /** Feature `providers` (decision 84): the machine's providers as it reported them last (`ProvidersAnswer.providers`), each with its models. */
+  providers: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
 });
 export type ModelsAnswer = Static<typeof ModelsAnswer>;
 

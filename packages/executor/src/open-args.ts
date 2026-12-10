@@ -1,4 +1,4 @@
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { execError, execRefusedField, type ExecError, type ExecOpenCmd, type HarnessOpenArgs, type RunSpec } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance } from './config.js';
@@ -100,6 +100,8 @@ export function runFor(sent: RunSpec, instance: Instance): RunSpec {
     profile: sent.profile,
     // Feature `run.aliases`: the session's own roles' models, which the adapter (or the pane's command) sets (`runAliasEnv`).
     ...(sent.aliases !== undefined && Object.keys(sent.aliases).length ? { aliases: sent.aliases } : {}),
+    // Feature `run.provider`: the provider it starts with, applied where the open is planned (`withProvider`).
+    ...(sent.provider !== undefined ? { provider: sent.provider } : {}),
     // Feature `run.settings`: the harness's own settings and variables, which the adapter (or the pane's command) lays over every layer.
     ...(sent.settings !== undefined && Object.keys(sent.settings).length ? { settings: sent.settings } : {}),
     ...(sent.env !== undefined && Object.keys(sent.env).length ? { env: sent.env } : {}),
@@ -143,6 +145,58 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
         ...(cmd.isolatedPosture !== undefined ? { isolatedPosture: cmd.isolatedPosture } : {}),
         ...(options ? { options } : {}),
       },
+    },
+  };
+}
+
+/**
+ * Feature `run.provider` (decision 84): an open's plan with the provider its run names, as this machine
+ * found it (`providerLaunch`): in a pane the instance itself starts with that home and settings file
+ * (Claude Code `CLAUDE_CONFIG_DIR` and `--settings`, Codex `CODEX_HOME` and its `-c`), so the terminal
+ * UI and the files the executor follows it by are that home's; headless, whose adapter is built once,
+ * through the run (its home as a variable, Codex's `-c` keys and a settings file's keys as settings,
+ * under the session's own). A provider of another harness kind is refused.
+ */
+export function withProvider(
+  plan: { instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> },
+  found: { kind: string; launch: { env: Record<string, string | undefined>; launch: Record<string, unknown>; config?: Record<string, string>; settingsFile?: string } } | undefined,
+  pane: boolean,
+): Planned<{ instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> }> {
+  const id = plan.args.run.provider;
+  if (id === undefined) return { ok: true, value: plan };
+  const inst = plan.instance;
+  if (!found) return refuse(execError('provider_unknown', `no provider ${id} on this machine: aio providers lists them`, { provider: id }));
+  const kind = inst.kind === 'acp' ? 'agy' : inst.kind;
+  if (found.kind !== kind) return refuse(execError('provider_other_harness', `${id} is a provider of ${found.kind}; ${inst.name} runs ${kind}`, { provider: id, kind: found.kind }));
+  const l = found.launch;
+  if (pane) {
+    const launch = (inst.launch ?? {}) as Record<string, unknown>;
+    const config = { ...((launch.config as Record<string, unknown> | undefined) ?? {}), ...(l.config ?? {}) };
+    const instance: Instance = {
+      ...inst,
+      env: { ...inst.env, ...l.env },
+      launch: { ...launch, ...l.launch, ...(Object.keys(config).length ? { config } : {}) },
+    };
+    return { ok: true, value: { instance, args: plan.args } };
+  }
+  const env = Object.fromEntries(Object.entries(l.env).filter((e): e is [string, string] => e[1] !== undefined));
+  let fileSettings: Record<string, unknown> = {};
+  if (l.settingsFile) {
+    try {
+      const v = JSON.parse(readFileSync(l.settingsFile, 'utf8')) as unknown;
+      if (v && typeof v === 'object' && !Array.isArray(v)) fileSettings = v as Record<string, unknown>;
+    } catch {
+      return refuse(execError('provider_unknown', `${id}: its settings file does not read now`, { provider: id }));
+    }
+  }
+  const run = plan.args.run;
+  const settings = { ...fileSettings, ...(l.config ?? {}), ...(run.settings ?? {}) };
+  const runEnv = { ...env, ...(run.env ?? {}) };
+  return {
+    ok: true,
+    value: {
+      instance: inst,
+      args: { ...plan.args, run: { ...run, ...(Object.keys(settings).length ? { settings } : {}), ...(Object.keys(runEnv).length ? { env: runEnv } : {}) } },
     },
   };
 }

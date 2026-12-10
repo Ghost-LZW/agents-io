@@ -403,7 +403,7 @@ import type { ImportConfigModules } from './config-modules.js';
 import { NamedRuns, type NamedRun } from './run-defaults.js';
 import { parseClientFrame, type ClientCommand, type SessionInfo } from './frames.js';
 import { answerMethod, type MethodAnswer } from './client-methods.js';
-import { methodEntry } from '@agents-io/protocol';
+import { methodEntry, addUses, categorySiblings, defaultsKeys, settingCategory, type MachineProvider, type SettingUse } from '@agents-io/protocol';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { BLOB_REF_RE, blobRefsOfInputs, BlobRetention, type BlobRetentionLimits } from './blob-retention.js';
@@ -720,6 +720,8 @@ interface RunOverride {
   /** Feature `session.create.settings`: the harness's own settings and variables (`RunSpec.settings`, `.env`) as the create set them, the session's own. */
   settings?: Record<string, unknown>;
   env?: RunEnv;
+  /** Feature `session.create.provider` (decision 84): the provider the harness starts with, by its machine's id (`RunSpec.provider`). */
+  provider?: string;
   /**
    * Feature `settings.defaults`: present only for a session the owner created (no client key): the saved
    * defaults merged for its harness kind, machine and provider (`at`), under the session's own. Merged
@@ -746,7 +748,7 @@ function ownRunSettings(o: RunOverride): { settings?: Record<string, unknown>; e
 }
 
 /** What a run's settings and variables are, as one string: a turn carrying others reopens the harness (`Gateway.openLane`'s `harnessFor`). */
-const settingsPrint = (run: RunSpec | undefined): string => (run && hasRunSettings(run) ? JSON.stringify([run.settings ?? {}, run.env ?? {}]) : '');
+const settingsPrint = (run: RunSpec | undefined): string => (run && (hasRunSettings(run) || run.provider !== undefined) ? JSON.stringify([run.settings ?? {}, run.env ?? {}, ...(run.provider !== undefined ? [run.provider] : [])]) : '');
 
 /** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
 interface PlacePlan {
@@ -8185,6 +8187,8 @@ ${a.summary}` }],
           ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
           // Feature `session.create.aliases`: the models the harness uses for its own roles, as the create set them.
           ...(o.aliases !== undefined && Object.keys(o.aliases).length ? { aliases: o.aliases } : {}),
+          // Feature `session.create.provider`: the config home and settings file the owner chose at the create, for every turn (as an instance is).
+          ...(o.provider !== undefined ? { provider: o.provider } : {}),
           // Feature `session.create.settings`: the harness's own settings and variables (the saved defaults under the session's
           // own), on a turn whose inputs are all the owner's, as the profile: any other turn runs without them (the harness
           // is opened again without them, `harnessFor`), never with the owner's credentials, sandbox or permissions.
@@ -8715,7 +8719,7 @@ ${a.summary}` }],
     const target = parsePlacedInstance(run.harness)?.target ?? run.harness;
     const there = this.machines().find((m) => m.name === machine)?.instances?.find((t) => t.target === target);
     const kind = acpInstanceFlavor(there ?? this.o.config.harnesses[target] ?? { kind: run.kind }) ?? run.kind;
-    const provider = o.named?.source === 'catalog' ? (o.named.provider ?? 'catalog') : `home:${target}`;
+    const provider = o.provider ?? (o.named?.source === 'catalog' ? (o.named.provider ?? 'catalog') : `home:${target}`);
     const at = defaultsAt(kind, machine, provider);
     if (at === o.defaults.at) return o;
     const saved = this.mergedDefaults(kind, run.kind, machine, provider, o.aliases);
@@ -11348,7 +11352,11 @@ ${a.summary}` }],
    */
   harnessSettings(_origin: Origin, kind: string): Outcome {
     const schema = this.harnessRegistry.get(kind)?.settings;
-    if (schema) return { ok: true, value: { kind, schema } };
+    if (schema) {
+      // Each key with its category (`settingCategory`: from the key alone; the schemas publish none), for a list grouped by them.
+      const siblings = categorySiblings(schema.settings);
+      return { ok: true, value: { kind, schema: { ...schema, settings: schema.settings.map((x) => ({ ...x, category: settingCategory(x, siblings) })) } } };
+    }
     const known = this.harnessRegistry.get(kind) !== undefined || kind === 'agy' || kind === 'gemini';
     return {
       ok: true,
@@ -11423,6 +11431,131 @@ ${a.summary}` }],
     if (!r.ok) return refusal('invalid_frame', r.message, { fields: [args.in === 'effort' ? 'value' : 'key'] });
     this.records.setFlag(Gateway.SETTINGS_DEFAULTS_FLAG, Object.keys(r.defaults).length ? JSON.stringify(r.defaults) : undefined);
     return { ok: true, value: { defaults: r.defaults } };
+  }
+
+  /** Feature `providers` (decision 84): each machine's providers as it reported them last, kept in memory (an away machine answers these, `stale`). */
+  private readonly providersSeen = new Map<string, { at: number; providers: MachineProvider[] }>();
+
+  /** The executor features of a machine (the local one's: its local executor child's). */
+  private execFeaturesOf(machine: string): readonly string[] | undefined {
+    return this.modules.placementMachines().find((x) => x.name === machine)?.features;
+  }
+
+  /** Ask a machine's executor one providers question; a refusal as an `Outcome`. */
+  private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine }) };
+    const provider = this.modules.placementProvider();
+    if (!provider?.query || !(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers))
+      return { ok: false, outcome: refusal('unsupported', `${machine === LOCAL_MACHINE ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it reports no providers (update it there)`, { machine, reason: 'executor_too_old' }) };
+    try {
+      return { ok: true, value: (await provider.query(machine, op, args)) as Record<string, unknown> };
+    } catch (e) {
+      const err = e as { code?: string; message?: string; detail?: Record<string, unknown> };
+      if (err.code === 'machine_away') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+      return { ok: false, outcome: refusal(err.code ?? 'failed', err.message ?? `${op} failed on ${machine}`, { machine, ...(err.detail ?? {}) }) };
+    }
+  }
+
+  /**
+   * Feature `providers` (decision 84): a machine's providers, as it found and asked them itself (its
+   * settings files with secrets as `set`, base URLs, gateway or subscription, the models each lists, a
+   * subscription's plan and usage). Nothing in it is a key. An away machine answers what it said last
+   * (`stale`). Anyone who may list models may read it.
+   */
+  providersList(_origin: Origin, q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
+    return this.readProviders(q);
+  }
+
+  private async readProviders(q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
+    const machine = q.machine ?? LOCAL_MACHINE;
+    const m = this.machines().find((x) => x.name === machine);
+    const seen = this.providersSeen.get(machine);
+    if (m?.state === 'away' && seen) return { ok: true, value: { machine, at: seen.at, stale: true, providers: seen.providers } };
+    const r = await this.askProviders(machine, 'providers.list', { ...(q.refresh ? { refresh: true } : {}), ...(q.provider !== undefined ? { id: q.provider } : {}) });
+    if (!r.ok) {
+      if (seen && (r.outcome as { code?: string }).code === 'away') return { ok: true, value: { machine, at: seen.at, stale: true, providers: seen.providers } };
+      return r.outcome;
+    }
+    const providers = Array.isArray(r.value.providers) ? (r.value.providers as MachineProvider[]) : [];
+    const at = typeof r.value.at === 'number' ? r.value.at : Date.now();
+    if (q.provider === undefined) this.providersSeen.set(machine, { at, providers });
+    else if (seen) this.providersSeen.set(machine, { at: seen.at, providers: seen.providers.map((p) => providers.find((x) => x.id === p.id) ?? p) });
+    return { ok: true, value: { machine, at, stale: false, providers } };
+  }
+
+  /** Feature `providers`: add a provider by path on a machine (a settings file or a config home there; owner/host only). */
+  async providersAdd(origin: Origin, q: { machine?: string; path: string; kind?: string }): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'providers.add');
+    if (denied) return denied;
+    const machine = q.machine ?? LOCAL_MACHINE;
+    const r = await this.askProviders(machine, 'providers.add', { path: q.path, ...(q.kind !== undefined ? { kind: q.kind } : {}) });
+    if (!r.ok) return r.outcome;
+    this.providersSeen.delete(machine);
+    return { ok: true, value: { machine, ...r.value } };
+  }
+
+  /** Feature `providers`: remove a provider the owner added (owner/host only). */
+  async providersRemove(origin: Origin, q: { machine?: string; provider: string }): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'providers.remove');
+    if (denied) return denied;
+    const machine = q.machine ?? LOCAL_MACHINE;
+    const r = await this.askProviders(machine, 'providers.remove', { id: q.provider });
+    if (!r.ok) return r.outcome;
+    this.providersSeen.delete(machine);
+    return { ok: true, value: { machine, ...r.value } };
+  }
+
+  /** The providers a machine reported, asked now when none were (within `ms`, else none). */
+  private async providersOf(machine: string, ms: number): Promise<MachineProvider[] | undefined> {
+    const seen = this.providersSeen.get(machine);
+    if (seen && Date.now() - seen.at < 10 * 60_000) return seen.providers;
+    if (!(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers)) return seen?.providers;
+    const asked = this.readProviders({ machine }).then((r) => (r.ok ? ((r.value as { providers: MachineProvider[] }).providers) : undefined));
+    return Promise.race([asked, new Promise<undefined>((res) => setTimeout(() => res(undefined), ms).unref?.())]).then((v) => v ?? seen?.providers);
+  }
+
+  /**
+   * Feature `settings.usage` (decision 84): how often the owner sets each key of a harness kind, from
+   * what agents-io sees: the config homes of every machine whose files set it (the providers they
+   * reported), the saved defaults at every scope, the sessions' own runs. A ranking's data, nothing
+   * more: the order is the client's.
+   */
+  async settingsUsage(_origin: Origin, kind: string): Promise<Outcome> {
+    const keys: Record<string, SettingUse> = {};
+    const use = (k: string) => (keys[k] ??= { machines: 0, homes: 0, defaults: 0, sessions: 0 });
+    const machines = this.machines().filter((m) => m.state !== 'away' || this.providersSeen.has(m.name));
+    const counted: string[] = [];
+    await Promise.all(
+      machines.map(async (m) => {
+        const ps = (await this.providersOf(m.name, 3000))?.filter((p) => p.kind === kind);
+        if (!ps?.length) return;
+        counted.push(m.name);
+        const onMachine = new Set<string>();
+        for (const p of ps) {
+          const set = [...Object.keys(p.values?.settings ?? {}).map((k) => `settings:${k}`), ...Object.keys(p.values?.env ?? {}).map((k) => `env:${k}`), ...(p.effort !== undefined ? ['effort'] : [])];
+          for (const k of set) {
+            const u = use(k);
+            u.homes++;
+            if (p.mtime !== undefined && (u.lastAt === undefined || p.mtime > u.lastAt)) u.lastAt = p.mtime;
+            onMachine.add(k);
+          }
+        }
+        for (const k of onMachine) use(k).machines++;
+      }),
+    );
+    for (const k of defaultsKeys(this.savedDefaults().defaults, kind)) use(k).defaults++;
+    for (const { value } of this.records.flagsWith('run:')) {
+      let o: RunOverride;
+      try {
+        o = JSON.parse(value) as RunOverride;
+      } catch {
+        continue;
+      }
+      for (const k of Object.keys(o.settings ?? {})) use(`settings:${k}`).sessions++;
+      for (const k of Object.keys(o.env ?? {})) use(`env:${k}`).sessions++;
+    }
+    return { ok: true, value: { kind, keys: addUses({}, keys), machines: counted.sort(), at: Date.now() } };
   }
 
   /** Feature `io.rules`: list IO rules (owner/host only). */
@@ -16035,9 +16168,21 @@ ${a.summary}` }],
         if (own.settings) run.settings = own.settings;
         if (own.env) run.env = own.env;
       }
+      // Feature `session.create.provider` (decision 84): the owner's choice of config home and settings file, checked by the machine at the open.
+      if (args.provider !== undefined) {
+        if (!owner || clientId !== undefined) return refusal('launch_not_allowed', "only the owner chooses a new session's provider", { fields: ['provider'] });
+        const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
+        if (!execFeatures.includes(EXEC_FEATURES.provider)) return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it starts no provider (update it there)`, { fields: ['provider'], reason: 'executor_too_old', machine });
+        const known = this.providersSeen.get(machine)?.providers;
+        const p = known?.find((x) => x.id === args.provider);
+        const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
+        if (known && !p) return refusal('provider_unknown', `no provider ${args.provider} on ${machine} (aio providers --on ${machine})`, { fields: ['provider'], provider: args.provider, machine });
+        if (p && p.kind !== kindKey) return refusal('provider_other_harness', `${args.provider} is a provider of ${p.kind}; the session runs ${kindKey}`, { fields: ['provider'], provider: args.provider, kind: p.kind });
+        run.provider = args.provider;
+      }
       if (owner && clientId === undefined) {
         const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
-        const provider = model?.ok && model.provider !== undefined ? model.provider : `home:${harness.target}`;
+        const provider = run.provider ?? (model?.ok && model.provider !== undefined ? model.provider : `home:${harness.target}`);
         const saved = this.mergedDefaults(kindKey, harness.kind, machine, provider, run.aliases);
         if (args.effort === undefined && saved.effort !== undefined) run.effort = saved.effort;
         run.defaults = { at: defaultsAt(kindKey, machine, provider) };
@@ -16526,7 +16671,11 @@ ${a.summary}` }],
       if (cat.state === 'ok') models.push(...catalogEntries(cat.entries, kinds, configBare(names)));
       sources.push({ source: 'catalog', state: cat.state, ...(cat.state === 'failed' ? { message: cat.error.message } : {}) });
     }
-    return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources, models } satisfies ModelsAnswer };
+    // Feature `providers` (decision 84): the machine's providers as it reported them last; asked in the background when not yet (a listing never waits on them).
+    const seen = this.providersSeen.get(machine);
+    if ((!seen || Date.now() - seen.at > 5 * 60_000) && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
+    const providers = seen?.providers.filter((p) => q.kind === undefined || p.kind === q.kind || (q.kind === 'acp' && p.kind === 'agy'));
+    return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources, models, ...(providers ? { providers: providers as unknown as Record<string, unknown>[] } : {}) } satisfies ModelsAnswer };
   }
 
   /**

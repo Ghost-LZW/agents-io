@@ -34,7 +34,7 @@ const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const placedEvents = (events: SessionEvent[]) => events.filter((e) => e.body.t === 'session.placed');
 
 /** A module that provides another machine, `box-a` (as the executors module does), with a fake harness there and the queries a create asks. */
-function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean } = {}) {
+function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: boolean; providers?: Record<string, unknown>[] } = {}) {
   const asked: Record<string, unknown>[] = [];
   const opened: HarnessOpenArgs[] = [];
   // Binds a native session (as a real harness does), then echoes.
@@ -77,7 +77,8 @@ function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: bo
               placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target, kind: 'claude-code', ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
             };
           },
-          query: async (_m: string, _op: 'place.check', args: Record<string, unknown>) => {
+          query: async (_m: string, op: string, args: Record<string, unknown>) => {
+            if (op === 'providers.list') return { at: 1, providers: o.providers ?? [] };
             asked.push(args);
             if (o.refuseCwd) throw Object.assign(new Error(`cwd "${String(args.cwd)}" is outside this machine's cwdRoots (/srv)`), { code: 'cwd_refused', detail: { reason: 'outside_roots', path: args.cwd } });
             if (args.target !== undefined && args.target !== 'claude') throw Object.assign(new Error(`no driven harness "${String(args.target)}"`), { code: 'harness_unknown', detail: { kinds: ['claude-code'] } });
@@ -629,6 +630,37 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const c2 = await w2.client();
     expect((await frame(c2, { type: 'session.create', opId: 'so-4', machine: 'box-a', settings: { model: 'x' } })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old', machine: 'box-a' } });
     void w;
+  });
+
+  it('a machine\'s providers as it reports them; a session started with one carries its id to that machine; the owner\'s use of each key counted #session.create.provider #providers #settings.usage', async () => {
+    const providers = [
+      { id: 'claude-code:~/.config/claude', kind: 'claude-code', home: '~/.config/claude', file: '~/.config/claude/settings.json', via: ['found'], access: 'gateway', baseUrl: 'https://gw.example', model: 'gw-model', values: { settings: { model: 'gw-model', 'permissions.defaultMode': 'plan' }, env: { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_AUTH_TOKEN: 'set' } }, models: { state: 'ok', ids: [{ id: 'gw-model' }] } },
+      { id: 'claude-code:~/.claude', kind: 'claude-code', home: '~/.claude', via: ['home'], access: 'subscription', values: { settings: { 'permissions.defaultMode': 'acceptEdits' } }, account: { state: 'ok', plan: 'max', usage: [{ id: 'five_hour', usedPercent: 12 }] } },
+      { id: 'codex:~/.codex', kind: 'codex', home: '~/.codex', via: ['home'], access: 'subscription' },
+    ];
+    const g = boxA({ features: ['query', 'run.settings', 'run.provider', 'providers'], providers });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const c = await w.client();
+    const listed = await frame(c, { type: 'providers', machine: 'box-a' });
+    expect(listed.value).toMatchObject({ machine: 'box-a', stale: false, providers: [{ id: 'claude-code:~/.config/claude', access: 'gateway' }, { id: 'claude-code:~/.claude', account: { plan: 'max' } }, { id: 'codex:~/.codex' }] });
+    // models lists them too, by kind.
+    const models = await frame(c, { type: 'models', machine: 'box-a', kind: 'claude-code' });
+    expect((models.value as { providers: { id: string }[] }).providers.map((p) => p.id)).toEqual(['claude-code:~/.config/claude', 'claude-code:~/.claude']);
+    expect((await frame(c, { type: 'session.create', opId: 'pv-0', machine: 'box-a', provider: 'claude-code:~/nowhere' })).error).toMatchObject({ code: 'provider_unknown' });
+    expect((await frame(c, { type: 'session.create', opId: 'pv-1', machine: 'box-a', provider: 'codex:~/.codex' })).error).toMatchObject({ code: 'provider_other_harness' });
+    expect(await g.kernel().sessions.create({ opId: 'pv-2', machine: 'box-a', provider: 'claude-code:~/.claude' }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['provider'] } });
+    const placed = await frame(c, { type: 'session.create', opId: 'pv-3', machine: 'box-a', provider: 'claude-code:~/.config/claude', input: text('hi') });
+    expect(placed.ok).toBe(true);
+    await until(() => g.opened.length > 0);
+    expect(g.opened[0]!.run).toMatchObject({ provider: 'claude-code:~/.config/claude' });
+    const usage = await frame(c, { type: 'settings.usage', kind: 'claude-code' });
+    expect(usage.value).toMatchObject({ kind: 'claude-code', machines: ['box-a'], keys: { 'settings:permissions.defaultMode': { machines: 1, homes: 2 }, 'env:ANTHROPIC_BASE_URL': { machines: 1, homes: 1 } } });
+    // An executor that reports none.
+    const old = boxA();
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, old.module]) });
+    const c2 = await w2.client();
+    expect((await frame(c2, { type: 'providers', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
+    expect((await frame(c2, { type: 'session.create', opId: 'pv-4', machine: 'box-a', provider: 'claude-code:~/.claude' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
   });
 
   it('the saved defaults reach only a session the owner creates: not one a display\'s plugin creates, also when the owner talks in it #settings.defaults', async () => {

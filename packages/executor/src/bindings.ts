@@ -75,10 +75,11 @@ import type { ExecutorBlobClient } from './blobs.js';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type HandPaneRecord, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
-import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
+import { instanceOf, openBodyOf, planOpen, refusedField, runFor, withProvider, type OpenBody } from './open-args.js';
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
+import { providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
@@ -1056,7 +1057,7 @@ export class HostRuntime {
     let resolution = o.resolution;
     if (!inst || !args) {
       const { resume: _r, ...rest } = body;
-      const plan = planOpen(rest, this.cfg);
+      const plan = this.planOpen(rest);
       if (!plan.ok) return plan;
       inst = plan.value.instance;
       args = plan.value.args;
@@ -2004,7 +2005,7 @@ export class HostRuntime {
       if (!hasOpenTurn && b.openRequests.size === 0) continue;
 
       const body: OpenBody = { ...b.open, resume: b.nativeId };
-      const plan = planOpen(body, this.cfg);
+      const plan = this.planOpen(body);
       if (!plan.ok) continue;
       const baseInst = plan.value.instance;
       if (baseInst.mode === 'observe') continue;
@@ -2378,6 +2379,16 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
+    if (q.op === 'providers.list' || q.op === 'providers.add' || q.op === 'providers.remove') {
+      // Feature `providers` (decision 84): this machine's providers, found and asked here; read and kept by the owner only.
+      const send = (a: ExecQueryResult) => {
+        try {
+          port.send(a);
+        } catch {}
+      };
+      void this.answerProviders(q).then(send, (err: unknown) => send({ t: 'qr', qid: q.qid, ok: false, error: { code: 'internal', message: shortenMessage(err), retryable: true } }));
+      return;
+    }
     if (q.op === 'pane.tabs') {
       // Feature `pane.close` (§5.7): read only, never journaled.
       const send = (a: ExecQueryResult) => {
@@ -2423,6 +2434,33 @@ export class HostRuntime {
           // the link dropped meanwhile: the host fails the question itself
         }
       });
+  }
+
+  /** `planOpen` with the run's provider applied (feature `run.provider`): found again in this machine's files now. */
+  private planOpen(body: Parameters<typeof planOpen>[0]): ReturnType<typeof planOpen> {
+    const plan = planOpen(body, this.cfg);
+    if (!plan.ok || plan.value.args.run.provider === undefined) return plan;
+    return withProvider(plan.value, providerLaunch(plan.value.args.run.provider, providerContextOf(this.cfg, this.stateDir)), body.pane !== undefined);
+  }
+
+  /** The service of this executor's providers (feature `providers`). */
+  providers(): ProviderService {
+    return providerServiceFor(this.stateDir ?? this.cfg.path, () => providerContextOf(this.cfg, this.stateDir));
+  }
+
+  /** `providers.list` `{ refresh?, id? }`, `providers.add` `{ path, kind? }`, `providers.remove` `{ id }`. */
+  private async answerProviders(q: ExecQuery): Promise<ExecQueryResult> {
+    const bad = (message: string): ExecQueryResult => ({ t: 'qr', qid: q.qid, ok: false, error: { code: 'invalid_args', message, retryable: false } });
+    const a = q.args;
+    if (q.op === 'providers.list') return { t: 'qr', qid: q.qid, ok: true, value: await this.providers().list({ ...(a.refresh === true ? { refresh: true } : {}), ...(typeof a.id === 'string' ? { id: a.id } : {}) }) };
+    if (q.op === 'providers.add') {
+      if (typeof a.path !== 'string' || !a.path.trim() || a.path.length > 4096) return bad('providers.add needs path: a settings file or a config home on this machine');
+      const r = this.providers().add(a.path.trim(), typeof a.kind === 'string' ? a.kind : undefined);
+      return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: { providers: r.value } } : bad(r.message);
+    }
+    if (typeof a.id !== 'string' || !a.id) return bad('providers.remove needs id');
+    const r = this.providers().remove(a.id);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: { removed: a.id } } : bad(r.message);
   }
 
   /** A command that failed its schema: answered, never journaled. */
@@ -2584,6 +2622,9 @@ export class HostRuntime {
           EXEC_FEATURES.aliases,
           // `run.settings`: it takes `run.settings` and `run.env` (a harness's own settings and variables, secrets from this machine's store).
           EXEC_FEATURES.settings,
+          // `providers`: it reports its providers, their models and usage (`providers.list`, decision 84); `run.provider`: it starts one by its id.
+          EXEC_FEATURES.providers,
+          EXEC_FEATURES.provider,
         ],
       },
       inventory: await this.inventory(),
@@ -2856,7 +2897,7 @@ export class HostRuntime {
   private async open(c: ExecOpenCmd, b: BindingState | undefined): Promise<ExecRes> {
     const fail = (error: ExecError) => (b ? this.result(b, c, { ok: false, error }) : ({ t: 'res', cid: c.cid, ok: false, error } as ExecRes));
     if (b && c.gen < b.gen) return fail(execError('stale_gen', `generation ${c.gen} is older than ${b.gen}`));
-    const plan = planOpen(c, this.cfg);
+    const plan = this.planOpen(c);
     if (!plan.ok) return fail(plan.error);
     const live = b && this.live.get(b.bid);
     // The live compute binding, named by its esid: rebind it to the new generation (§5.3).
@@ -3354,7 +3395,7 @@ export class HostRuntime {
   /** Reopen a binding's harness from what its last `open` asked for, resuming its native session. */
   private async rebuild(b: BindingState, he: number): Promise<{ ok: true } | { ok: false; error: ExecError }> {
     const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
-    const plan = planOpen(body, this.cfg);
+    const plan = this.planOpen(body);
     if (!plan.ok) return plan;
     const isObs = plan.value.instance.mode === 'observe';
     const needsSlot = !isObs && b.ended === true;

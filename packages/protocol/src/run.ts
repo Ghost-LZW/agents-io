@@ -176,6 +176,13 @@ export const RunSpec = Type.Object({
   settings: Type.Optional(RunSettings),
   /** The same for environment variables: a value, or a name in the secret store of the machine that runs it. */
   env: Type.Optional(RunEnv),
+  /**
+   * Feature `session.create.provider` (executor feature `run.provider`, decision 84): the provider the
+   * harness starts with, by the id its machine reports (`providers.list`): exactly that config home and
+   * its settings file (Claude Code `CLAUDE_CONFIG_DIR` and `--settings`), Codex profile or model provider,
+   * agy settings file. The executor finds it again in its own files at the launch; nothing of it travels.
+   */
+  provider: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
 });
 export type RunSpec = Static<typeof RunSpec>;
 

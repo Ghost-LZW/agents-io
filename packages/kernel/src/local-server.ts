@@ -110,6 +110,14 @@ export interface LocalHost {
   requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Outcome;
   /** Feature `requests.appointed` (RQ-8): overturn an appointed-agent decision (owner/host only). */
   requestsOverturn?(origin: Origin, args: RequestOverturnArgs): Promise<Outcome>;
+  /** Feature `providers` (decision 84): a machine's providers as it reports them. */
+  providersList?(origin: Origin, q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome>;
+  /** Feature `providers`: add a provider by path on a machine (owner/host only). */
+  providersAdd?(origin: Origin, q: { machine?: string; path: string; kind?: string }): Promise<Outcome>;
+  /** Feature `providers`: remove a provider the owner added (owner/host only). */
+  providersRemove?(origin: Origin, q: { machine?: string; provider: string }): Promise<Outcome>;
+  /** Feature `settings.usage`: how often the owner sets each key of a kind. */
+  settingsUsage?(origin: Origin, kind: string): Promise<Outcome>;
   /** Feature `harness.settings`: a harness kind's settings, all of them, as its module offers them. */
   harnessSettings?(origin: Origin, kind: string): Outcome;
   /** Feature `settings.defaults`: the defaults saved for sessions' settings (owner/host only). */
