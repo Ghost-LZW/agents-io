@@ -4,7 +4,7 @@ import { ConversationKind } from './inbound.js';
 /*
  * How a channel place reads to a person (`rules.list` and `items.list` answer `places`): what the deployment
  * already knows about a conversation a rule names or an item went to or came from, so a client shows "you" or a
- * group's title rather than `lark-bot · porygon · ou_…`. Nothing here is asked of the platform: it comes from the
+ * group's title rather than `lark-bot · ops-bot · ou_…`. Nothing here is asked of the platform: it comes from the
  * inputs the deployment received (the conversation's kind, the person who wrote in a direct conversation, the title a
  * channel gave it), the platform's own id for a conversation a delivery learned, and the identity maps. A place is
  * listed only when something is known; the ids stay the truth.
