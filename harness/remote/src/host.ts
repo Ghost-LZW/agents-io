@@ -116,6 +116,8 @@ export interface ObservedView extends ExecObserved {
   drivenLive?: boolean;
   /** Warning when this machine's executor is behind and lacks `observe.reliable` (omitted when trusted). */
   observeWarning?: string;
+  /** Its executor takes a person's choice among `candidates` (feature `observe.choose`). */
+  choose?: boolean;
 }
 
 /** The host session key of an observed terminal agent (waited-on §3.2's key). */
@@ -1882,10 +1884,13 @@ export class ExecutorHost {
     // Copy per read: callers may keep/mutate the view, and live/trust/driven/forgotten state must not be cached.
     // Whether a machine's list is trusted: once per machine, not once per entry (it reads the machine's row).
     const trust = new Map<string, boolean>();
+    const chooses = new Map<string, boolean>();
     const all = snapshot.map((e) => {
       const machineLive = this.isLive(e.machineId);
       let trusted = trust.get(e.machineId);
       if (trusted === undefined) trust.set(e.machineId, (trusted = this.isObserveTrusted(e.machineId)));
+      let choose = chooses.get(e.machineId);
+      if (choose === undefined) chooses.set(e.machineId, (choose = (this.execInfo(e.machineId)?.features ?? []).includes(EXEC_FEATURES.observeChoose)));
       const forgotten = e.nativeId !== undefined ? forgottenByMachine.get(e.machineId)?.has(e.nativeId) === true : false;
       const driven = e.session === undefined && e.bound && e.nativeId !== undefined ? this.drivenSessionForNative(e.machineId, e.nativeId) : undefined;
       return {
@@ -1895,6 +1900,7 @@ export class ExecutorHost {
         forgotten,
         ...(driven ? { drivenSession: driven.sessionKey, drivenLive: driven.live } : {}),
         ...(!trusted ? { observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
+        ...(choose && !e.bound && e.candidates?.length ? { choose: true } : {}),
       };
     });
     return machineName === undefined ? all : all.filter((e) => e.machine === machineName);

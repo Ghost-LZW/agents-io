@@ -94,6 +94,7 @@
 > 2026-12-09: Why a turn ended (feature `turn.end`, docs/HOSTS.md §4.49): HC-11 added.
 >
 > 2026-12-10: OV-2 amended for Codex TUIs that run as clients of a shared `codex app-server --managed-daemon` (0.174+): the rollout the app-server a TUI talks to holds in its cwd, held by no other live process and claimable by no other TUI on a server, is its explicit id. Without an explicit id, when no other live process of that kind in the cwd lacks an explicitly bound id, the candidate written last binds (the rule sticky binding already followed); a refusal among candidates carries them (native id and last write, no titles).
+> 2026-12-10: A person's choice among an unbound terminal's conversations (executor feature and query op `observe.choose`, docs/HOSTS.md §4.30): `ExecObserved.candidates` and `chat.candidates` carry native ids and minute-rounded last writes, never titles (OV-8 unchanged); `session.adopt` with the terminal's `ref` or `pane` and one of them binds it there as a guess is bound (OV-2) and opens it.
 > 2026-12-10: The lane holds its queue for every turn it did not start, and a refusal before typing is no turn (feature `turn.not_started`, docs/HOSTS.md §4.50): IN-10 added; IN-2 no longer counts such a refusal as an attempt.
 >
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。

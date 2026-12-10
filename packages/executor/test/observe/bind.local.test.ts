@@ -59,7 +59,7 @@ describe('binding (observe-only §3.3, Claude cases)', () => {
     // Written in the same second: can't tell them apart, and the choices are said (the last written first).
     const tie = new Binder().round([proc(1)], files({}, [cand('K', T + 3, { mtimeSec: T + 90 }), cand('L', T + 9, { mtimeSec: T + 90 })])).get(proc(1).owner);
     expect(view(tie)).toBe(`unbound: 2 conversations in ${CWD} could be its: can't tell them apart`);
-    expect(tie).toMatchObject({ candidates: [{ nativeId: 'L', lastAt: (T + 90) * 1000 }, { nativeId: 'K', lastAt: (T + 90) * 1000 }] });
+    expect(tie).toMatchObject({ candidates: [{ nativeId: 'L', lastAt: Math.floor((T + 90) / 60) * 60_000 }, { nativeId: 'K', lastAt: Math.floor((T + 90) / 60) * 60_000 }] });
   });
 
   it('a process with an explicit id but no file counts as a rival; one bound to its own file does not', () => {
@@ -1379,8 +1379,24 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(byPid.get(401)).toMatchObject({ bound: true, nativeId: id(3) });
     expect(byPid.get(402)).toMatchObject({ bound: true, nativeId: id(6) });
     // Neither of the two in `app3` can claim what the server holds there; each guesses with the other as a rival.
-    expect(byPid.get(404)).toMatchObject({ bound: false });
-    expect(byPid.get(405)).toMatchObject({ bound: false });
+    const lastAt = Math.floor((nowSec - 40) / 60) * 60_000;
+    expect(byPid.get(404)).toMatchObject({ bound: false, candidates: [{ nativeId: id(7), lastAt }] });
+    expect(byPid.get(405)).toMatchObject({ bound: false, candidates: [{ nativeId: id(7), lastAt }] });
+    // A person chooses it for 404: bound there (and kept), offered no more to 405, refused for it.
+    const ref404 = byPid.get(404)!.ref;
+    const ref405 = byPid.get(405)!.ref;
+    expect(d.choose(ref404, id(1))).toMatchObject({ ok: false, code: 'not_a_choice' });
+    expect(d.choose(ref404, id(7))).toEqual({ ok: true });
+    for (let i = 0; i < 2; i++) {
+      const again = new Map((await d.scan()).map((l) => [l.pid, l.entry]));
+      expect(again.get(404)).toMatchObject({ bound: true, nativeId: id(7) });
+      expect(again.get(405)).toMatchObject({ bound: false });
+      expect(again.get(405)!.candidates).toBeUndefined();
+      expect(again.get(401)).toMatchObject({ bound: true, nativeId: id(3) });
+    }
+    expect(d.choose(ref404, id(7))).toEqual({ ok: true, already: true });
+    expect(d.choose(ref405, id(7))).toMatchObject({ ok: false, code: 'not_a_choice' });
+    expect(d.choose('d_nobody', id(7))).toMatchObject({ ok: false, code: 'not_found' });
     // The app-server itself is never listed.
     expect(byPid.has(500)).toBe(false);
     expect(byPid.has(499)).toBe(false);
@@ -1392,7 +1408,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     const p2 = proc(3, { kind: 'codex' });
     const r = b.round([p1, p2], files({}, [cand('K', T + 2, { mtimeSec: T + 100 }), cand('L', T + 60, { mtimeSec: T + 200 })]));
     const one = r.get(p1.owner);
-    expect(one).toMatchObject({ bound: false, candidates: [{ nativeId: 'L', lastAt: (T + 200) * 1000 }, { nativeId: 'K', lastAt: (T + 100) * 1000 }] });
+    expect(one).toMatchObject({ bound: false, candidates: [{ nativeId: 'L', lastAt: Math.floor((T + 200) / 60) * 60_000 }, { nativeId: 'K', lastAt: Math.floor((T + 100) / 60) * 60_000 }] });
   });
 
   it('tmux: binds Codex holding an open rollout FD in archived_sessions/, while leaving Codex without rollout and Claude without transcript cleanly unbound', async () => {

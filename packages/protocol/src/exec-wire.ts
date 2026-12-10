@@ -540,6 +540,10 @@ export const ExecObservedChild = Type.Object(
 );
 export type ExecObservedChild = Static<typeof ExecObservedChild>;
 
+/** A conversation an unbound terminal agent could be in (`ExecObserved.candidates`): its native id and last write (epoch ms). */
+export const ExecObservedChoice = Type.Object({ nativeId: Type.String({ minLength: 1, maxLength: 256 }), lastAt: Count }, { additionalProperties: true });
+export type ExecObservedChoice = Static<typeof ExecObservedChoice>;
+
 /**
  * One terminal agent the executor sees (`hello.observed`, the `observed` frame): metadata only, never
  * a title or anything else from the conversation (OV-8). `ref` is stable while the process lives;
@@ -577,6 +581,12 @@ export const ExecObserved = Type.Object(
     runningChildren: Type.Optional(Count),
     /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
     children: Type.Optional(Type.Array(ExecObservedChild, { maxItems: 64 })),
+    /**
+     * Unbound because several conversations could be its (OV-2): those a person could choose from
+     * with the query `observe.choose` (feature `observe.choose`), the last written first; native ids
+     * and minute-rounded last writes (epoch ms) only, never titles (OV-8).
+     */
+    candidates: Type.Optional(Type.Array(ExecObservedChoice, { maxItems: 8 })),
   },
   { additionalProperties: true },
 );
@@ -1275,7 +1285,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', observeReliable: 'observe.reliable', observeChoose: 'observe.choose' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1299,7 +1309,7 @@ export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
  * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace, 'observe.choose': EXEC_FEATURES.observeChoose } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**

@@ -308,6 +308,29 @@
               },
               "message": {
                 "type": "string"
+              },
+              "candidates": {
+                "maxItems": 8,
+                "type": "array",
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "required": [
+                    "nativeId",
+                    "lastAt"
+                  ],
+                  "properties": {
+                    "nativeId": {
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "type": "string"
+                    },
+                    "lastAt": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  }
+                }
               }
             }
           },

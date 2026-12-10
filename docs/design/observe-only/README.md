@@ -1651,7 +1651,11 @@ Every observed list entry (`PlacementObserved` in `machines[].observed[]`), ever
     `message`:
     - `machine_away` — the machine's executor is disconnected,
     - `starting` — explicit session id known, transcript file not written yet,
-    - `ambiguous` — multiple processes in the same directory cannot be told apart (OV-2),
+    - `ambiguous` — multiple processes or conversations in the same directory cannot be told apart
+      (OV-2); with `candidates` (native id, last write to the minute, the last written first; no
+      titles) when its executor takes a choice (feature `observe.choose`): `session.adopt` with its
+      `ref` or `pane` and one of their `nativeId`s binds that terminal to it (query `observe.choose`)
+      and opens it,
     - `duplicate_session` — another terminal already holds the same conversation id,
     - `no_transcript` — no registry file or matching transcript found,
     - `unsupported_harness` — harness has no transcript reader on this executor,

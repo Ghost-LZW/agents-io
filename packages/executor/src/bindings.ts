@@ -2379,6 +2379,16 @@ export class HostRuntime {
       {
         itemDiff: (args) => this.queryItemDiff(args),
         diffFile: (args) => this.queryDiffFile(args),
+        ...(this.observer
+          ? {
+              observeChoose: async (args) => {
+                const ref = typeof args.ref === 'string' ? args.ref : '';
+                const nativeId = typeof args.nativeId === 'string' ? args.nativeId : '';
+                if (!ref || !nativeId) return { ok: false as const, error: { code: 'bad_request', message: 'observe.choose needs ref and nativeId', retryable: false } };
+                return this.observer!.choose(ref, nativeId);
+              },
+            }
+          : {}),
       },
     )
       // The message may name a file: this machine's home shown as `~` (PL-1).
@@ -2537,6 +2547,7 @@ export class HostRuntime {
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
           EXEC_FEATURES.observeReliable,
+          ...(this.observer ? [EXEC_FEATURES.observeChoose] : []),
         ],
       },
       inventory: await this.inventory(),

@@ -1224,7 +1224,8 @@ $ aio exec models clear      # 去掉
 
 - **幂等与合并**：已被收编且 lane 活跃的条目直接答 `alreadyAdopted: true`；并发收编同一个终端共享一次打开。首次收编时从原生记录导入第一页历史（最多 20 轮、窗口上限 2 MiB，至少 1 轮），再无缝接实时。
 - **自动收编策略（`executors.observe.adopt`）**：默认 `"ask"`（独立仓库保持按需）；可设为 `"mux"`（自动收编复用器 `herdr` / `tmux` / `zellij` / `wezterm` / `kitty` 即 `where.mux !== "none"` 里的每个已绑定 agent）、`"all"`，或按机器映射 `{ "local": "mux", "box-a": "all" }`。被 `aio observe forget` 忘掉的原生会话不会自动再收编。`aio observe [--machine <m>] --json` 以 `{ entries, warnings }` 输出完整列表及可收编谓词各字段。
-- **列表字段**：每条 `PlacementObserved` 带 `hosting: "terminal"` 与 `chat: { status: "adopted" | "adoptable" | "not_readable", reason?, message? }`；每条 `Placement` 与 `PastSession` 同样带 `chat`（往期未运行原生会话为 `not_readable` / `not_running`）。
+- **几段对话里挑一段（执行端 feature `observe.choose`）**：终端 agent 因同目录有几段对话分不清而不绑定时（OV-2），它的条目带 `candidates`（原生 id 与按分钟取整的最后写入时间，最后写入的在前，至多 8 个，不带标题，OV-8），`chat` 也带同样的 `candidates`（只在它的执行端列出 `observe.choose` 时）；`session.adopt` 以它的 `ref`（或 `pane`）加其中一个 `nativeId` 调用，宿主先向那台执行端发查询 `observe.choose` `{ ref, nativeId }`，执行端把这个终端绑到它（像猜出来的绑定一样：文件在就留着，跟随更新的对话），再照常收编打开。不是它的候选的 `nativeId` 答 `not_found`；执行端拒绝（`held`：别的终端正拿着；`not_a_choice`；`not_bound`）照原码返回，什么都不打开。标题由调用者另用 `sessions.past` 取（PL-10）。
+- **列表字段**：每条 `PlacementObserved` 带 `hosting: "terminal"` 与 `chat: { status: "adopted" | "adoptable" | "not_readable", reason?, message?, candidates? }`；每条 `Placement` 与 `PastSession` 同样带 `chat`（往期未运行原生会话为 `not_readable` / `not_running`）。
 - **原生事件投影**：`ItemSummary.media` 按引用列出图片（`{ kind: "image", mime?, path?, source, bytes? }`，从不传原始字节）；较长或多行终端用户输入在 `user_message` 的 `inputSummary` 保留全文。
 - **主人权限（ID-10 修订）**：经配置了原始 `ownerBy` 的北向模块、且 `origin.by` 命中该规则且不经 `link:` 到达的主人请求，经 `KernelContext.sessions.adopt` / `lanes.input` / `lanes.command` / `lanes.withdraw` 拥有完整主人权限（含手开终端输入、回答屏幕卡片与打断），终端读屏与防陈旧保护（OV-4、OV-5）照旧执行。
 

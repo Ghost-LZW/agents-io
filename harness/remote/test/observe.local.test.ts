@@ -205,6 +205,65 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(chatAvailabilityOf(h.host.observedLists()[0]!)).toEqual({ status: 'adopted' });
   });
 
+  it('an unbound terminal among several conversations offers them in chat availability; session.adopt with its ref and one of them tells its executor the choice, then opens it', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    const torn: ExecObserved = {
+      ref: 'd_torn1',
+      harness: 'observe-codex',
+      kind: 'codex',
+      bound: false,
+      note: "3 conversations in ~/app could be its: can't tell them apart",
+      live: true,
+      startedAt: 1,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p4' },
+      state: 'idle',
+      input: 'pane',
+      candidates: [
+        { nativeId: B, lastAt: 1_796_000_120_000 },
+        { nativeId: A, lastAt: 1_796_000_060_000 },
+      ],
+    };
+    // An executor that does not take a choice: no choices offered, and a native id it is not in is not found.
+    link.connect(hello({ observed: [torn], observedRev: 1 }));
+    expect(chatAvailabilityOf(h.host.observedLists()[0]!)).toEqual({ status: 'not_readable', reason: 'ambiguous', message: torn.note });
+    const kernel = { lanes: { has: () => false, open: async () => undefined }, placement: { of: () => undefined }, events: () => [], head: () => 0 } as unknown as KernelContext;
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_torn1', nativeId: A, waitForBound: false })).toMatchObject({ ok: false, code: 'not_found' });
+
+    const link2 = new FakeLink(h.host, machineId);
+    link2.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeChoose] }, observed: [torn], observedRev: 2 }));
+    const avail = chatAvailabilityOf(h.host.observedLists()[0]!);
+    expect(avail).toEqual({ status: 'not_readable', reason: 'ambiguous', message: torn.note, candidates: torn.candidates });
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_torn1', waitForBound: false })).toMatchObject({ ok: false, code: 'unbound', detail: { reason: 'ambiguous', candidates: torn.candidates } });
+    // Not one of its choices: never asked.
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_torn1', nativeId: 'elsewhere', waitForBound: false })).toMatchObject({ ok: false, code: 'not_found' });
+    expect(link2.frames('q')).toHaveLength(0);
+
+    const opened: Array<{ key: string; resume?: string }> = [];
+    const kernel2 = {
+      lanes: { has: () => false, open: async (key: string, _a: string, o: { resume?: string }) => void opened.push({ key, ...(o.resume ? { resume: o.resume } : {}) }) },
+      placement: { of: () => undefined },
+      events: () => [],
+      head: () => 0,
+    } as unknown as KernelContext;
+    const pending = adoptObservedSession(kernel2, h.host, { machine: 'box-a', pane: { id: 'w1:p4' }, nativeId: A, waitForBound: false });
+    await new Promise((r) => setTimeout(r, 5));
+    const [q] = link2.frames('q');
+    expect(q).toMatchObject({ op: 'observe.choose', args: { ref: 'd_torn1', nativeId: A } });
+    h.host.queryAnswer(link2, { t: 'qr', qid: q!.qid, ok: true, value: { ref: 'd_torn1', nativeId: A } });
+    expect(await pending).toMatchObject({ ok: true, value: { sessionKey: observeSessionKey(machineId, A), machine: 'box-a', nativeId: A } });
+    expect(opened).toEqual([{ key: observeSessionKey(machineId, A), resume: `${machineId}/${A}` }]);
+
+    // A refused choice says why, and opens nothing.
+    const refused = adoptObservedSession(kernel2, h.host, { ref: 'd_torn1', nativeId: B, waitForBound: false });
+    await new Promise((r) => setTimeout(r, 5));
+    const q2 = link2.frames('q')[1]!;
+    h.host.queryAnswer(link2, { t: 'qr', qid: q2.qid, ok: false, error: { code: 'held', message: `${B} is held by another terminal agent now`, retryable: false } });
+    expect(await refused).toMatchObject({ ok: false, code: 'held', detail: { ref: 'd_torn1', nativeId: B } });
+    expect(opened).toHaveLength(1);
+  });
+
   it('executorsModule config defaults observe.adopt to ask and parses scalar and per-machine maps', () => {
     const resolve = (c: Record<string, unknown>) => executorsModule.config!.resolve(c, { fail: (m: string) => { throw new Error(m); } } as never);
     expect(resolve({}).observeAdopt).toEqual({ default: 'ask', perMachine: {} });

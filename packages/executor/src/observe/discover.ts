@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChild } from '@agents-io/protocol';
 import { base32 } from '../ids.js';
-import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
+import { Binder, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 
 /*
@@ -563,6 +563,11 @@ export interface ObservedEntry {
   parent?: string;
   /** Optional generic session kind when this entry is itself a subagent/side-chain. */
   sessionKind?: 'subagent';
+  /**
+   * Unbound because several conversations could be its (OV-2): those a person could choose from
+   * (`observe.choose`), the last written first; ids and minute-rounded last writes only, never titles (OV-8).
+   */
+  candidates?: BindChoice[];
 }
 
 /** What `--follow` needs beside the entry; never sent anywhere. */
@@ -773,6 +778,24 @@ export class Discovery {
       if (f) return f;
     }
     return undefined;
+  }
+
+  /**
+   * A person's choice for an unbound terminal agent (`observe.choose`): `nativeId` must be one of the
+   * candidates the last scan offered for `ref`. Binds it as the binder's rule 4 says (`Binder.choose`);
+   * the next scan lists it bound.
+   */
+  choose(ref: string, nativeId: string): { ok: true; already?: true } | { ok: false; code: string; message: string } {
+    const l = this.last?.list.find((x) => x.entry.ref === ref);
+    if (!l) return { ok: false, code: 'not_found', message: `no terminal agent ${ref} is listed now` };
+    if (l.entry.bound) {
+      return l.entry.nativeId === nativeId ? { ok: true, already: true } : { ok: false, code: 'bound', message: `${ref} is already in conversation ${l.entry.nativeId}` };
+    }
+    if (!l.entry.candidates?.some((c) => c.nativeId === nativeId)) return { ok: false, code: 'not_a_choice', message: `${nativeId} is not one of the conversations ${ref} could be in` };
+    const path = this.findTranscript(nativeId, l.entry.kind);
+    if (!path) return { ok: false, code: 'not_found', message: `no transcript of ${nativeId} on this machine` };
+    if (!this.binder.choose(l.owner, l.entry.kind, nativeId, path)) return { ok: false, code: 'held', message: `${nativeId} is held by another terminal agent now` };
+    return { ok: true };
   }
 
   /** The last list if it is younger than `maxAgeMs`, else a new scan. */
@@ -1465,6 +1488,7 @@ export class Discovery {
         ...(m.herdrStale ? { herdrStale: true as const } : {}),
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
+        ...(!b.bound && b.candidates?.length ? { candidates: b.candidates.map((c) => ({ ...c })) } : {}),
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(p.blocked !== undefined ? { blocked: true } : {}), ...(p.evidenceUnavailable === true ? { evidenceUnavailable: true } : {}), ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
