@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, ModelsAnswer, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type Origin, type PlacementMachine, type SessionEvent } from '@agents-io/protocol';
 import { FakeHarness, fakeHarnessCaps } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry, createdSessionKey, shortenHome } from '@agents-io/kernel';
+import { FEATURES, ModuleRegistry, clientKeyOrigin, createdSessionKey, shortenHome } from '@agents-io/kernel';
 import { builtinHarnesses, builtinModules } from '../src/bundle.js';
 import { newCwd } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
@@ -646,6 +646,22 @@ describe('session.create settings (features harness.settings, settings.defaults,
     // models lists them too, by kind.
     const models = await frame(c, { type: 'models', machine: 'box-a', kind: 'claude-code' });
     expect((models.value as { providers: { id: string }[] }).providers.map((p) => p.id)).toEqual(['claude-code:~/.config/claude', 'claude-code:~/.claude']);
+    // Their details (each file's values, the home, a subscription's usage) are the owner's alone: not a module's request on
+    // another's behalf or with no origin, not a client key's.
+    const detailed = (v: unknown) => ((v as { providers: Record<string, unknown>[] }).providers ?? []).filter((p) => ['values', 'contents', 'home', 'usedBy', 'account'].some((k) => k in p)).length;
+    expect(detailed(models.value)).toBe(2);
+    // A module's owner origin counts only as its ownerBy vouches for it (this one has none).
+    for (const asked of [await g.kernel().models.list({ machine: 'box-a' }), await g.kernel().models.list({ machine: 'box-a' }, DISPLAY), await g.kernel().models.list({ machine: 'box-a' }, OWNER), (await w.gw.modelsAnswer({ machine: 'box-a' }, clientKeyOrigin('k1'))) as { value: unknown }]) {
+      const v = 'value' in asked ? asked.value : asked;
+      expect((v as { providers: unknown[] }).providers).toHaveLength(3);
+      expect(detailed(v)).toBe(0);
+      expect((v as { providers: Record<string, unknown>[] }).providers[0]).toMatchObject({ id: 'claude-code:~/.config/claude', access: 'gateway', baseUrl: 'https://gw.example', model: 'gw-model', models: { state: 'ok' } });
+    }
+    for (const origin of [DISPLAY, clientKeyOrigin('k1')]) {
+      const other = await w.gw.providersList(origin, { machine: 'box-a' });
+      expect(other.ok && (other.value as { providers: unknown[] }).providers).toHaveLength(3);
+      expect(other.ok && detailed(other.value)).toBe(0);
+    }
     expect((await frame(c, { type: 'session.create', opId: 'pv-0', machine: 'box-a', provider: 'claude-code:~/nowhere' })).error).toMatchObject({ code: 'provider_unknown' });
     expect((await frame(c, { type: 'session.create', opId: 'pv-1', machine: 'box-a', provider: 'codex:~/.codex' })).error).toMatchObject({ code: 'provider_other_harness' });
     expect(await g.kernel().sessions.create({ opId: 'pv-2', machine: 'box-a', provider: 'claude-code:~/.claude' }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['provider'] } });

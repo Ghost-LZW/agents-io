@@ -1209,8 +1209,8 @@ export interface KernelBackend {
   call(name: string, params: Record<string, unknown>, origin: Origin, signal?: AbortSignal): Promise<KernelMethodOutcome>;
   /** `KernelContext.sessions.create`: the `session.create` frame, as `origin`. */
   createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
-  /** `KernelContext.models.list`: the `models` frame's answer. */
-  models(q: ModelsQuery): Promise<ModelsAnswer>;
+  /** `KernelContext.models.list`: the `models` frame's answer, as `origin` (a provider's details for the owner alone). */
+  models(q: ModelsQuery, origin?: Origin): Promise<ModelsAnswer>;
   /** `KernelContext.sessions.past`: the `sessions.past` frame, as `origin`. */
   sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.archive`: the `session.archive` frame, as `origin`. */
@@ -1642,7 +1642,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     models: {
-      list: (q) => live().models(isObject(q) ? q : {}),
+      // A provider's details only as an owner's origin this module may give (`moduleOriginRefusal`); any other: without them.
+      list: (q, origin) => live().models(isObject(q) ? q : {}, isObject(origin) && (builtin || !moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.())) ? origin : undefined),
     },
     placement: {
       of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),

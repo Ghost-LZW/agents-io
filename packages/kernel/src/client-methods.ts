@@ -79,7 +79,7 @@ export async function answerMethod(
     if (!host.modelsAnswer) return { ok: false, code: 'unsupported', message: 'models is not supported by this server' };
     const { v: _v, type: _t, id: _i, ...q } = f;
     try {
-      return await host.modelsAnswer(q);
+      return await host.modelsAnswer(q, origin(''));
     } catch (e) {
       return { ok: false, code: 'internal', message: (e as Error).message };
     }

@@ -403,7 +403,7 @@ import type { ImportConfigModules } from './config-modules.js';
 import { NamedRuns, type NamedRun } from './run-defaults.js';
 import { parseClientFrame, type ClientCommand, type SessionInfo } from './frames.js';
 import { answerMethod, type MethodAnswer } from './client-methods.js';
-import { methodEntry, addUses, categorySiblings, defaultsKeys, settingCategory, type MachineProvider, type SettingUse } from '@agents-io/protocol';
+import { methodEntry, addUses, categorySiblings, defaultsKeys, settingCategory, providerForOthers, type MachineProvider, type SettingUse } from '@agents-io/protocol';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { BLOB_REF_RE, blobRefsOfInputs, BlobRetention, type BlobRetentionLimits } from './blob-retention.js';
@@ -2708,8 +2708,8 @@ export class Gateway {
       },
       waitsRemove: async (origin, id) => gw().waits.remove(origin, id) as Awaited<ReturnType<KernelBackend['waitsRemove']>>,
       waitsList: async (origin, filter) => gw().waits.list(origin, filter ?? {}) as Awaited<ReturnType<KernelBackend['waitsList']>>,
-      models: async (q) => {
-        const r = await gw().modelsAnswer(q);
+      models: async (q, origin) => {
+        const r = await gw().modelsAnswer(q, origin);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
         return r.value as ModelsAnswer;
       },
@@ -11461,10 +11461,24 @@ ${a.summary}` }],
    * Feature `providers` (decision 84): a machine's providers, as it found and asked them itself (its
    * settings files with secrets as `set`, base URLs, gateway or subscription, the models each lists, a
    * subscription's plan and usage). Nothing in it is a key. An away machine answers what it said last
-   * (`stale`). Anyone who may list models may read it.
+   * (`stale`). Anyone who may list models may read it; each file's contents and values, its config
+   * home, what starts it and a subscription's usage only the owner (`providerDetail`).
    */
-  providersList(_origin: Origin, q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
-    return this.readProviders(q);
+  async providersList(origin: Origin, q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
+    const r = await this.readProviders(q);
+    if (!r.ok || this.providerDetail(origin)) return r;
+    const v = r.value as { providers?: MachineProvider[] };
+    return { ok: true, value: { ...v, providers: (v.providers ?? []).map(providerForOthers) } };
+  }
+
+  /**
+   * Whether `origin` reads a provider's details (its file's contents and values, its config home,
+   * what starts it, a subscription's plan and usage): the owner's own request or the host's; never a
+   * client key's, an agent's, a peer's, a module's on another's behalf, or one through a link.
+   */
+  private providerDetail(origin: Origin | undefined): boolean {
+    if (!origin || origin.kind === 'agent' || origin.kind === 'peer' || origin.principal?.id.startsWith('backend:') || origin.by?.via?.startsWith('link:')) return false;
+    return this.ownerOrHost(origin, this.ownerPrincipals());
   }
 
   private async readProviders(q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
@@ -16638,8 +16652,9 @@ ${a.summary}` }],
    * machine's executor's `models.list` for another; a name a config name has too is listed as
    * `catalog:<name>`). `sources` says how each answered (a failed resolver: `failed` with its
    * message, the config names still listed); without a resolver there, only `config`, as before.
+   * `origin`: who asks; a provider's details only for the owner (`providerDetail`), none without one.
    */
-  async modelsAnswer(q: ModelsQuery): Promise<Outcome> {
+  async modelsAnswer(q: ModelsQuery, origin?: Origin): Promise<Outcome> {
     let machine = q.machine;
     let sessionKind: string | undefined;
     let sessionTarget: string | undefined;
@@ -16674,7 +16689,9 @@ ${a.summary}` }],
     // Feature `providers` (decision 84): the machine's providers as it reported them last; asked in the background when not yet (a listing never waits on them).
     const seen = this.providersSeen.get(machine);
     if ((!seen || Date.now() - seen.at > 5 * 60_000) && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
-    const providers = seen?.providers.filter((p) => q.kind === undefined || p.kind === q.kind || (q.kind === 'acp' && p.kind === 'agy'));
+    // Their details (contents, values, home, usedBy, account) for the owner alone (`providerDetail`).
+    const detail = this.providerDetail(origin);
+    const providers = seen?.providers.filter((p) => q.kind === undefined || p.kind === q.kind || (q.kind === 'acp' && p.kind === 'agy')).map((p) => (detail ? p : providerForOthers(p)));
     return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources, models, ...(providers ? { providers: providers as unknown as Record<string, unknown>[] } : {}) } satisfies ModelsAnswer };
   }
 

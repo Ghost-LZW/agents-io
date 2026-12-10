@@ -1213,7 +1213,12 @@ export interface KernelContext {
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {
-    list(q?: ModelsQuery): Promise<ModelsAnswer>;
+    /**
+     * `origin`: who the module asks for. A machine's `providers` carry their details (each file's
+     * contents and values, its config home, what starts it, a subscription's usage) only for the
+     * owner's origin (checked as every module origin is); without one, or for anyone else, without them.
+     */
+    list(q?: ModelsQuery, origin?: Origin): Promise<ModelsAnswer>;
   };
   /**
    * Where sessions run (feature `session.placement`): `of` is a session's `SessionInfo.placement`

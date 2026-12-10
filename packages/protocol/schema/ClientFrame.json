@@ -694,6 +694,60 @@
           "maxLength": 64,
           "type": "string"
         },
+        "aliases": {
+          "maxProperties": 8,
+          "additionalProperties": false,
+          "type": "object",
+          "patternProperties": {
+            "^[a-z][a-z0-9]{0,31}$": {
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+              "type": "string"
+            }
+          }
+        },
+        "settings": {
+          "maxProperties": 256,
+          "additionalProperties": false,
+          "type": "object",
+          "patternProperties": {
+            "^[A-Za-z0-9_$@][A-Za-z0-9_$@-]*(\\.[A-Za-z0-9_$@-]+)*$": {}
+          }
+        },
+        "env": {
+          "maxProperties": 256,
+          "additionalProperties": false,
+          "type": "object",
+          "patternProperties": {
+            "^[A-Za-z_][A-Za-z0-9_]{0,127}$": {
+              "anyOf": [
+                {
+                  "maxLength": 32768,
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "secret"
+                  ],
+                  "properties": {
+                    "secret": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "provider": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
         "title": {
           "minLength": 1,
           "maxLength": 200,
@@ -927,6 +981,256 @@
           "minLength": 1,
           "type": "string"
         }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "harness.settings",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "providers",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "refresh": {
+          "type": "boolean"
+        },
+        "provider": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "path"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "providers.add",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "provider"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "providers.remove",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "provider": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "settings.usage",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "settings.defaults",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "scope",
+        "kind",
+        "in",
+        "key"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "settings.defaults.set",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "scope": {
+          "additionalProperties": false,
+          "type": "object",
+          "properties": {
+            "machine": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "provider": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "in": {
+          "anyOf": [
+            {
+              "const": "settings",
+              "type": "string"
+            },
+            {
+              "const": "env",
+              "type": "string"
+            },
+            {
+              "const": "effort",
+              "type": "string"
+            }
+          ]
+        },
+        "key": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
+        "value": {}
       }
     },
     {

@@ -2,7 +2,7 @@
  * Enough of TOML to read a harness's own config file (Codex's `config.toml`) for what this machine
  * reports of it (decision 84): tables and arrays of tables (`[a.b."c"]`, `[[x]]`), dotted and quoted
  * keys, basic and literal strings (multi-line too), numbers, booleans, dates as strings, arrays and
- * inline tables. Nothing is written back. A line it cannot read throws with its number.
+ * inline tables. Nothing is written back. A line it cannot read throws with its line and column, never its text.
  */
 
 type Table = Record<string, unknown>;
@@ -15,8 +15,9 @@ export function parseToml(text: string): Table {
   let i = 0;
   let line = 1;
   const n = text.length;
+  // Where, never what: the file may hold keys, and the message is reported (`broken`).
   const fail = (why: string): never => {
-    throw new Error(`config.toml line ${line}: ${why}`);
+    throw new Error(`config.toml line ${line}, column ${i - text.lastIndexOf('\n', i - 1)}: ${why}`);
   };
   const skipWs = () => {
     while (i < n && (text[i] === ' ' || text[i] === '\t')) i++;
@@ -200,7 +201,8 @@ export function parseToml(text: string): Table {
       }
       return w;
     }
-    return fail(`a value it cannot read (${w.slice(0, 20)})`);
+    i -= w.length;
+    return fail('a value it cannot read');
   };
   const setPath = (t: Table, path: string[], v: unknown) => {
     let at = t;
