@@ -655,6 +655,100 @@
               "maxLength": 1024,
               "type": "string"
             },
+            "profiles": {
+              "maxItems": 32,
+              "type": "array",
+              "items": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "harness",
+                  "via",
+                  "configDir",
+                  "path",
+                  "state"
+                ],
+                "properties": {
+                  "harness": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "via": {
+                    "maxItems": 8,
+                    "type": "array",
+                    "items": {
+                      "maxLength": 16,
+                      "type": "string"
+                    }
+                  },
+                  "configDir": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "state": {
+                    "maxLength": 32,
+                    "type": "string"
+                  },
+                  "reasonCode": {
+                    "maxLength": 32,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "maxLength": 1024,
+                    "type": "string"
+                  },
+                  "env": {
+                    "maxItems": 8,
+                    "type": "array",
+                    "items": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "instances": {
+                    "maxItems": 32,
+                    "type": "array",
+                    "items": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "name"
+                      ],
+                      "properties": {
+                        "name": {
+                          "maxLength": 128,
+                          "type": "string"
+                        },
+                        "profiles": {
+                          "maxItems": 32,
+                          "type": "array",
+                          "items": {
+                            "maxLength": 128,
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "models": {
+                    "maxItems": 32,
+                    "type": "array",
+                    "items": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "home": {
+              "maxLength": 4096,
+              "type": "string"
+            },
             "record": {
               "additionalProperties": true,
               "type": "object",
