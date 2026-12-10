@@ -44,9 +44,9 @@ describe('handshake and probe', () => {
     }
   });
 
-  it('accepts every supported line silently: 0.160 (still deployed) and 0.171 (types generated from it) #HC-1', async () => {
-    expect(SUPPORTED_CODEX_LINES).toEqual(['0.160', '0.171']);
-    for (const v of ['0.160.1', '0.171.0', '0.171.4']) {
+  it('accepts every supported line silently: 0.160 (still deployed), 0.171, 0.174 and 0.175 (types generated from it) #HC-1', async () => {
+    expect(SUPPORTED_CODEX_LINES).toEqual(['0.160', '0.171', '0.174', '0.175']);
+    for (const v of ['0.160.1', '0.171.0', '0.171.4', '0.174.0', '0.175.0']) {
       const logs: string[] = [];
       const { fake, harness } = setup({ log: (_l, m) => logs.push(m) });
       fake.userAgent = `agents_io/${v} (Mac OS 26.5.0; arm64) test`;
@@ -68,7 +68,7 @@ describe('handshake and probe', () => {
       expect(fake.sent('initialized')).toHaveLength(1);
       expect(logs).toHaveLength(1);
       expect(logs[0]![0]).toBe('warn');
-      expect(logs[0]![1]).toContain(`codex app-server ${v} has not been verified with @agents-io/harness-codex (verified: 0.160.x, 0.171.x; types generated from 0.171.0); running it anyway`);
+      expect(logs[0]![1]).toContain(`codex app-server ${v} has not been verified with @agents-io/harness-codex (verified: 0.160.x, 0.171.x, 0.174.x, 0.175.x; types generated from 0.175.0); running it anyway`);
       expect(logs[0]![1]).toContain('scripts/gen-types.sh');
 
       const s = await open(harness);
