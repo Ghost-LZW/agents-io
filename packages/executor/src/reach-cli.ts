@@ -157,9 +157,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   request: `usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
   reply to a delegated review with its single-use token (the review's prompt gives the token and its deadline)`,
   rules: `usage: aio rules list [--all] [--json]
-       aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--json]
+       aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
        aio rules remove <ruleId> [--json]
-       aio rules test [--event <kind>] [--req-kind <kind>] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
+       aio rules test [--event <kind>] [--req-kind <kind>] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
   manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
@@ -696,6 +696,8 @@ export const REACH_CLI_OPTIONS = {
   origin: { type: 'string', multiple: true },
   watched: { type: 'boolean' },
   unwatched: { type: 'boolean' },
+  'has-waiter': { type: 'boolean' },
+  'no-waiter': { type: 'boolean' },
   'caller-waiting': { type: 'boolean' },
   'no-caller-waiting': { type: 'boolean' },
   'req-kind': { type: 'string' },
@@ -753,6 +755,7 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
     if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
     if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
+    if (rule.when?.hasWaiter !== undefined) whenParts.push(`hasWaiter=${rule.when.hasWaiter}`);
     if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
     if (rule.when?.minRisk) whenParts.push(`minRisk=${rule.when.minRisk}`);
     if (rule.when?.maxRisk) whenParts.push(`maxRisk=${rule.when.maxRisk}`);
@@ -1471,7 +1474,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           '  aio rules [list] [--all] [--json]\n' +
           '  aio rules add (--file <json|-> | --on <events> (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>]) [--after <dur>] [--standing observe|answer] [--for <dur>]) [--json]\n' +
           '  aio rules remove <id> [--json]\n' +
-          '  aio rules test --event <kind> [--origin hosted|observed] [--watched | --unwatched] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--json]';
+          '  aio rules test --event <kind> [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--json]';
         const requireNonEmpty = (raw: string, flag: string): string => {
           const trimmed = raw.trim();
           if (!trimmed) throw new ReachCliError('usage', `aio rules: ${flag} must be non-empty`, 2);
@@ -1575,6 +1578,11 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               }
               if (values.watched === true) when.watched = true;
               else if (values.unwatched === true) when.watched = false;
+              if (values['has-waiter'] === true && values['no-waiter'] === true) {
+                throw new ReachCliError('usage', 'aio rules add: specify either --has-waiter or --no-waiter, not both', 2);
+              }
+              if (values['has-waiter'] === true) when.hasWaiter = true;
+              else if (values['no-waiter'] === true) when.hasWaiter = false;
               const kindsRaw = splitMulti(values.kinds, '--kinds');
               if (kindsRaw.length > 0) {
                 const kinds: RequestKind[] = [];
@@ -1745,6 +1753,9 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             }
             const principals = splitMulti(values.principal, '--principal');
             const chain = splitMulti(values.chain, '--chain');
+            if (values['has-waiter'] === true && values['no-waiter'] === true) {
+              throw new ReachCliError('usage', 'aio rules test: specify either --has-waiter or --no-waiter, not both', 2);
+            }
             const sample: IoRuleTestSample = {
               event: evRaw as IoEventKind,
               ...(typeof values.session === 'string' && values.session.trim() ? { sessionKey: values.session.trim() } : {}),
@@ -1753,6 +1764,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               ...(origin !== undefined ? { origin } : {}),
               ...(values.watched === true ? { watched: true } : {}),
               ...(values.unwatched === true ? { watched: false } : {}),
+              ...(values['has-waiter'] === true ? { hasWaiter: true } : {}),
+              ...(values['no-waiter'] === true ? { hasWaiter: false } : {}),
               ...(values['caller-waiting'] === true ? { callerWaiting: true } : {}),
               ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
               ...(requestKind !== undefined ? { requestKind } : {}),

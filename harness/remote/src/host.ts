@@ -15,10 +15,12 @@ import {
   type ContentBlock,
   type ExecBlobChunk,
   type ExecBlobChunkGet,
+  type ExecCapacity,
   type ExecEv,
   type ExecHello,
   type ExecHostFrame,
   type ExecInventoryEntry,
+  type ExecLimitsInfo,
   type ExecObserved,
   type ExecObservedFrame,
   type ExecObservedStale,
@@ -324,7 +326,8 @@ export class ExecutorHost {
   private observedSnapshot: ObservedView[] | undefined;
   /** The statements this host runs, each prepared once (`statements`). */
   private readonly q: (sql: string) => KernelStatement;
-  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools } | undefined }>();
+  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined }>();
+  private readonly activeHarnessesByMachine = new Map<string, number>();
   private readonly chunkServer = new ExecutorChunkServer();
   private readonly bundleResolver = new ExecutorBundleResolver();
   private updatePolicy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> } = { default: 'offered', perMachine: {} };
@@ -659,23 +662,34 @@ export class ExecutorHost {
     return this.machineRead(machineId).inventory;
   }
 
-  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, version, impl, and whether it opens herdr tabs (`pane`). */
-  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools } | undefined {
+  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, version, impl, agent tools, limits, and whether it opens herdr tabs (`pane`). */
+  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined {
     return this.machineRead(machineId).exec;
   }
 
+  /** Live active headless harness count reported by a connected executor (absent when unreported or away). */
+  activeHarnessesOf(machineId: string): number | undefined {
+    return this.isLive(machineId) ? this.activeHarnessesByMachine.get(machineId) : undefined;
+  }
+
+  /** An executor's `capacity` frame: live update of its active headless harness count. */
+  capacity(link: LinkHandle, f: ExecCapacity): void {
+    if (this.links.get(link.machineId) !== link) return;
+    this.activeHarnessesByMachine.set(link.machineId, f.activeHarnesses);
+  }
+
   /** The inventory/exec row of one machine, parsed once per hello and cached until that hello is replaced. */
-  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools } | undefined } {
+  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined } {
     const cached = this.machineReadCache.get(machineId);
     if (cached) return cached;
     const r = this.db
       .prepare('SELECT inventory_json, exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?')
       .get(TENANT, machineId) as { inventory_json: string | null; exec_json: string | null } | undefined;
     const inventory = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
-    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools } | undefined;
+    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined;
     if (r?.exec_json) {
       try {
-        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools };
+        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo };
       } catch {
         exec = undefined;
       }
@@ -1329,6 +1343,7 @@ export class ExecutorHost {
     if (this.links.get(link.machineId) !== link) return;
     this.links.delete(link.machineId);
     this.startingByMachine.delete(link.machineId);
+    this.activeHarnessesByMachine.delete(link.machineId);
     this.machineUnackedBytes.delete(link.machineId);
     this.awayAt.set(link.machineId, Date.now());
     this.tell(link.machineId, 'away');
@@ -1407,7 +1422,14 @@ export class ExecutorHost {
       verdicts[b.bid] = 'keep';
       listed.set(b.bid, b);
     }
-    // With what the executor said of itself (session placement: its default directory, its features, version, impl; whether it opens herdr tabs, feature `pane`; its agent tools).
+    // With what the executor said of itself (session placement: its default directory, its features, version, impl, limits; whether it opens herdr tabs, feature `pane`; its agent tools).
+    const limits: ExecLimitsInfo | undefined =
+      hello.limits && (hello.limits.maxConcurrentHarnesses !== undefined || hello.limits.maxBindings !== undefined)
+        ? {
+            ...(hello.limits.maxConcurrentHarnesses !== undefined ? { maxConcurrentHarnesses: hello.limits.maxConcurrentHarnesses } : {}),
+            ...(hello.limits.maxBindings !== undefined ? { maxBindings: hello.limits.maxBindings } : {}),
+          }
+        : undefined;
     const exec = {
       ...(hello.defaults.cwd !== undefined ? { defaultCwd: hello.defaults.cwd } : {}),
       features: hello.exec.features,
@@ -1416,7 +1438,13 @@ export class ExecutorHost {
       ...(hello.pane && hello.exec.features.includes(EXEC_FEATURES.pane) ? { pane: hello.pane } : {}),
       // What it keeps for the agents there (the aio skill per target, `aio`), at its start: `aio executor list` shows it.
       ...(hello.agentTools ? { agentTools: hello.agentTools } : {}),
+      ...(limits ? { limits } : {}),
     };
+    if (hello.activeHarnesses !== undefined) {
+      this.activeHarnessesByMachine.set(machineId, hello.activeHarnesses);
+    } else {
+      this.activeHarnessesByMachine.delete(machineId);
+    }
     this.db
       .prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ?, exec_json = ? WHERE tenant = ? AND machine_id = ?')
       .run(JSON.stringify(hello.inventory), Date.now(), Date.now(), JSON.stringify(exec), TENANT, machineId);

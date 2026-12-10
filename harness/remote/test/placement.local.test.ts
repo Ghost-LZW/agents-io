@@ -187,6 +187,59 @@ describe('session placement on the executors side', () => {
     expect(mb.observed![0]!.nativeId).toBeUndefined();
   });
 
+  it('machines: projects executor limits and activeHarnesses from hello and live capacity updates, omits them when unreported, and drops activeHarnesses when away #PL-1', async () => {
+    const h = newHost();
+    const capped = await enrolled(h.host, 'box-capped', 'c'.repeat(22));
+    const uncapped = await enrolled(h.host, 'box-uncapped', 'u'.repeat(22));
+    const legacy = await enrolled(h.host, 'box-legacy', 'l'.repeat(22));
+
+    const cappedLink = new FakeLink(h.host, capped.machineId);
+    cappedLink.connect(
+      hello({
+        inventory: [inv('claude', 'claude-code')],
+        limits: { maxConcurrentHarnesses: 4, maxBindings: 16 },
+        activeHarnesses: 2,
+      }),
+    );
+    new FakeLink(h.host, uncapped.machineId).connect(
+      hello({
+        inventory: [inv('codex', 'codex')],
+        activeHarnesses: 1,
+      }),
+    );
+    // Older executor whose hello omits both `limits` and `activeHarnesses`.
+    new FakeLink(h.host, legacy.machineId).connect(
+      hello({
+        inventory: [inv('claude', 'claude-code')],
+      }),
+    );
+
+    const before = placementMachines(h.host);
+    const mCapped = before.find((m) => m.name === 'box-capped')!;
+    const mUncapped = before.find((m) => m.name === 'box-uncapped')!;
+    const mLegacy = before.find((m) => m.name === 'box-legacy')!;
+
+    expect(mCapped.limits).toEqual({ maxConcurrentHarnesses: 4, maxBindings: 16 });
+    expect(mCapped.activeHarnesses).toBe(2);
+
+    expect(mUncapped).not.toHaveProperty('limits');
+    expect(mUncapped.activeHarnesses).toBe(1);
+
+    expect(mLegacy).not.toHaveProperty('limits');
+    expect(mLegacy).not.toHaveProperty('activeHarnesses');
+
+    // Live capacity frame updates activeHarnesses without a reconnect.
+    h.host.capacity(cappedLink, { t: 'capacity', activeHarnesses: 3 });
+    expect(placementMachines(h.host).find((m) => m.name === 'box-capped')!.activeHarnesses).toBe(3);
+
+    // When the executor disconnects (`away`), activeHarnesses is omitted while configured limits remain from last hello.
+    h.host.unregister(cappedLink);
+    const awayCapped = placementMachines(h.host).find((m) => m.name === 'box-capped')!;
+    expect(awayCapped.state).toBe('away');
+    expect(awayCapped.limits).toEqual({ maxConcurrentHarnesses: 4, maxBindings: 16 });
+    expect(awayCapped).not.toHaveProperty('activeHarnesses');
+  });
+
   it('the module provides them while it runs; aio executor invite local is refused: it is this host\'s own machine', async () => {
     const db = new DatabaseSync(':memory:');
     const log = new FakeLog();

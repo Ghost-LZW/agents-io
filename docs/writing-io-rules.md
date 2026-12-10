@@ -14,7 +14,7 @@ Each rule in `rules[]` has:
 - **`on`**: one or more event kinds:
   - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
   - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
-- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
 - **`steps`**: ordered list of 1–16 timed steps:
   - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
   - `target`:
@@ -49,9 +49,9 @@ This setup keeps every request quiet in the owner's inbox at `0s`, pushes to `ch
     },
     {
       "id": "owner-notices",
-      "label": "Hosted failed turns, letters, and long finished turns",
+      "label": "Hosted failed turns (unhandled), letters, and long finished turns",
       "on": ["failed", "letter", "finished"],
-      "when": { "origin": ["hosted"], "minDurationMs": 300000 },
+      "when": { "origin": ["hosted"], "hasWaiter": false, "minDurationMs": 300000 },
       "steps": [
         { "after": "0s", "target": { "kind": "inbox" }, "standing": "observe" },
         {
@@ -118,6 +118,8 @@ aio rules test --event approval --agent worker-agent --req-kind tool_approval --
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk high --json
 aio rules test --event failed --origin observed --json
 aio rules test --event failed --origin hosted --watched --json
+aio rules test --event failed --origin hosted --has-waiter --json
+aio rules test --event failed --origin hosted --no-waiter --json
 
 # Add a runtime rule from a JSON file or flags
 aio rules add --file ./rule.json --json
@@ -175,6 +177,6 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
 - **Direct-upstream addressing & quiet defaults for merely-followed (`observed`) sessions & notice burst folding**:
-  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. Merely-followed (`observed`) sessions with no active wait and no explicit rule targeting `inbox` go to nobody (recorded in `aio items --nobody`). Non-critical `failed` notices from `origin: "observed"` sessions also suppress channel pushes unless a rule explicitly opts in with `"when": { "origin": ["observed"] }`. Use `when.origin` (`["hosted"]` / `["observed"]`) and `when.watched` (`true` / `false`) to scope rules.
+  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. Merely-followed (`observed`) sessions with no active wait and no explicit rule targeting `inbox` go to nobody (recorded in `aio items --nobody`). Non-critical `failed` notices from `origin: "observed"` sessions also suppress channel pushes unless a rule explicitly opts in with `"when": { "origin": ["observed"] }`. Use `when.origin` (`["hosted"]` / `["observed"]`), `when.watched` (`true` / `false`), and `when.hasWaiter` (`false` to skip paging the owner while another agent or non-owner caller is actively waiting and will handle retries; the owner's own waiting does not count as `hasWaiter: true`) to scope rules.
   - Non-critical notice bursts sent to any channel are automatically folded per `(destination, category)` window (default `3` individual messages per `5m`, configurable per channel step via `burst: { maxPerWindow, window }`). Excess notices remain durable in the owner's inbox and emit one `"+N more"` summary message when the window closes; critical recovery notices and requests are never folded.
 - **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.

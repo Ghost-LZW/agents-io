@@ -115,6 +115,12 @@ export const IoRuleCondition = Type.Object(
     origin: Type.Optional(Type.Array(IoSessionOrigin, { minItems: 1 })),
     /** Whether the session has an active wait/watch (`true`) or is unwatched (`false`). */
     watched: Type.Optional(Type.Boolean()),
+    /**
+     * Whether a live non-owner waiter (another agent session, a non-owner person/client `Wait`,
+     * or a live non-owner blocking caller) is waiting on the session. The owner's own waiting does
+     * not count as `true`. Set `false` to fire only when nobody else is waiting for the session.
+     */
+    hasWaiter: Type.Optional(Type.Boolean()),
     /** Specific request kinds (only meaningful when `on` includes request/approval/question). */
     kinds: Type.Optional(Type.Array(RequestKind, { minItems: 1 })),
     /** Inclusive risk bounds evaluated against `classifyRequestRisk(req)` (`RQ-6`). */
@@ -296,6 +302,7 @@ export const IoRuleTestSample = Type.Object(
     bindingId: Type.Optional(Type.String({ minLength: 1 })),
     origin: Type.Optional(IoSessionOrigin),
     watched: Type.Optional(Type.Boolean()),
+    hasWaiter: Type.Optional(Type.Boolean()),
     callerWaiting: Type.Optional(Type.Boolean()),
     upstream: Type.Optional(IoNoticeUpstream),
     requestKind: Type.Optional(RequestKind),

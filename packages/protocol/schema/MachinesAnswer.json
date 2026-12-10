@@ -592,6 +592,24 @@
           },
           "observeWarning": {
             "type": "string"
+          },
+          "limits": {
+            "additionalProperties": true,
+            "type": "object",
+            "properties": {
+              "maxConcurrentHarnesses": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "maxBindings": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            }
+          },
+          "activeHarnesses": {
+            "minimum": 0,
+            "type": "integer"
           }
         }
       }

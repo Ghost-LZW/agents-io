@@ -131,7 +131,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
@@ -2764,6 +2764,7 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
     if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
     if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
+    if (rule.when?.hasWaiter !== undefined) whenParts.push(`hasWaiter=${rule.when.hasWaiter}`);
     if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
     if (rule.when?.minRisk) whenParts.push(`minRisk=${rule.when.minRisk}`);
     if (rule.when?.maxRisk) whenParts.push(`maxRisk=${rule.when.maxRisk}`);
@@ -2862,6 +2863,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         origin: { type: 'string', multiple: true },
         watched: { type: 'boolean' },
         unwatched: { type: 'boolean' },
+        'has-waiter': { type: 'boolean' },
+        'no-waiter': { type: 'boolean' },
         'caller-waiting': { type: 'boolean' },
         'no-caller-waiting': { type: 'boolean' },
         'req-kind': { type: 'string' },
@@ -2885,9 +2888,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     'usage:\n' +
     '  aio rules [list] [--all] [--json]\n' +
     '  aio rules add --file <json|-> [--json]\n' +
-    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
+    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3048,6 +3051,11 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         }
         if (values.watched === true) when.watched = true;
         else if (values.unwatched === true) when.watched = false;
+        if (values['has-waiter'] === true && values['no-waiter'] === true) {
+          throw new ConfigError('aio rules add: specify either --has-waiter or --no-waiter, not both');
+        }
+        if (values['has-waiter'] === true) when.hasWaiter = true;
+        else if (values['no-waiter'] === true) when.hasWaiter = false;
         const kindsRaw = splitMulti(values.kinds, '--kinds');
         if (kindsRaw.length > 0) {
           const kinds: RequestKind[] = [];
@@ -3212,6 +3220,9 @@ async function runRulesCommand(argv: string[]): Promise<number> {
       if (values.watched === true && values.unwatched === true) {
         throw new ConfigError('aio rules test: specify either --watched or --unwatched, not both');
       }
+      if (values['has-waiter'] === true && values['no-waiter'] === true) {
+        throw new ConfigError('aio rules test: specify either --has-waiter or --no-waiter, not both');
+      }
       if (values['caller-waiting'] === true && values['no-caller-waiting'] === true) {
         throw new ConfigError('aio rules test: specify either --caller-waiting or --no-caller-waiting, not both');
       }
@@ -3233,6 +3244,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(origin !== undefined ? { origin } : {}),
           ...(values.watched === true ? { watched: true } : {}),
           ...(values.unwatched === true ? { watched: false } : {}),
+          ...(values['has-waiter'] === true ? { hasWaiter: true } : {}),
+          ...(values['no-waiter'] === true ? { hasWaiter: false } : {}),
           ...(values['caller-waiting'] === true ? { callerWaiting: true } : {}),
           ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
           ...(requestKind !== undefined ? { requestKind } : {}),
@@ -6714,6 +6727,13 @@ async function machinesCmd(a: CliArgs): Promise<number> {
     for (const m of ms) {
       const pane = m.pane ? `herdr ${m.pane.state ?? 'yes'} (default ${m.pane.default})` : 'no herdr';
       const parts = [m.name, m.state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane];
+      if (m.activeHarnesses !== undefined && m.limits?.maxConcurrentHarnesses !== undefined) {
+        parts.push(`harnesses ${m.activeHarnesses}/${m.limits.maxConcurrentHarnesses}`);
+      } else if (m.activeHarnesses !== undefined) {
+        parts.push(`harnesses ${m.activeHarnesses}`);
+      } else if (m.limits?.maxConcurrentHarnesses !== undefined) {
+        parts.push(`max ${m.limits.maxConcurrentHarnesses} harnesses`);
+      }
       if (m.wsUrl) parts.push(m.wsUrl);
       console.log(parts.join('  '));
     }

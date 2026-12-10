@@ -35,6 +35,7 @@ import {
   type Origin,
   type PaneStartupPolicy,
   type PlacementMachine,
+  type PlacementMachineLimits,
   type PlacementMachineUpdate,
   type PlacementObserved,
   type ReplayProgress,
@@ -260,6 +261,8 @@ export type MachineListEntry = MachineView & {
   update?: PlacementMachineUpdate;
   /** What its executor keeps for the agents there, as its last `hello` said: the aio skill per target, and `aio`. */
   agentTools?: ExecAgentTools;
+  limits?: PlacementMachineLimits;
+  activeHarnesses?: number;
 };
 
 /** One per-machine result item from `aio executor update` / `POST /api/executors/[:machine]/update`. */
@@ -1066,6 +1069,8 @@ export function listMachines(host: ExecutorHost): MachineListEntry[] {
     const startup = live ? undefined : host.startingOf(m.machineId);
     const connectionState: 'connected' | 'starting' | 'away' = live ? 'connected' : startup ? 'starting' : 'away';
     const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
+    const limits = info?.limits;
+    const activeHarnesses = host.activeHarnessesOf(m.machineId);
     return {
       ...m,
       live,
@@ -1079,6 +1084,8 @@ export function listMachines(host: ExecutorHost): MachineListEntry[] {
       ...(versionRelation !== undefined ? { versionRelation } : {}),
       ...(update ? { update } : {}),
       ...(info?.agentTools ? { agentTools: info.agentTools } : {}),
+      ...(limits ? { limits: { ...limits } } : {}),
+      ...(activeHarnesses !== undefined ? { activeHarnesses } : {}),
     };
   });
 }
@@ -1109,6 +1116,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         : (version || host.hostReleaseVersion() ? host.versionRelationOf(version) : undefined);
       const update = isLocal ? undefined : host.machineUpdateView(m.machineId, m.name);
       const observeTrusted = isLocal || host.isObserveTrusted(m.machineId);
+      const limits = info?.limits;
+      const activeHarnesses = host.activeHarnessesOf(m.machineId);
       return {
         name: m.name,
         machineId: m.machineId,
@@ -1130,6 +1139,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(update ? { update } : {}),
         ...(!isLocal && wsUrl ? { wsUrl } : {}),
         ...(!observeTrusted ? { observeTrusted: false, observeWarning: UNTRUSTED_OBSERVE_WARNING } : {}),
+        ...(limits ? { limits: { ...limits } } : {}),
+        ...(activeHarnesses !== undefined ? { activeHarnesses } : {}),
       };
     });
 }
@@ -1795,10 +1806,18 @@ function render(cmd: ExecutorCommand, v: unknown): string {
             }
             ver = `\tv${m.version} (${rel}${status ? `, ${status}` : ''})`;
           }
+          const cap =
+            m.activeHarnesses !== undefined && m.limits?.maxConcurrentHarnesses !== undefined
+              ? `\tharnesses ${m.activeHarnesses}/${m.limits.maxConcurrentHarnesses}`
+              : m.activeHarnesses !== undefined
+                ? `\tharnesses ${m.activeHarnesses}`
+                : m.limits?.maxConcurrentHarnesses !== undefined
+                  ? `\tmax ${m.limits.maxConcurrentHarnesses} harnesses`
+                  : '';
           const endpoint = m.wsUrl ? `\t${m.wsUrl}` : '';
           // What its executor keeps for the agents there: `aio skill: 3 in place, 1 refused (<path>: unsafe, <why>); aio: unchanged (symlink)`.
           const tools = m.agentTools ? `\t${formatAgentTools(m.agentTools)}` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${endpoint}${tools}${waits}`;
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${cap}${ver}${endpoint}${tools}${waits}`;
         })
         .join('\n')
         .concat('\n');

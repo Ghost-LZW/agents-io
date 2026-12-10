@@ -123,6 +123,9 @@
             "watched": {
               "type": "boolean"
             },
+            "hasWaiter": {
+              "type": "boolean"
+            },
             "kinds": {
               "minItems": 1,
               "type": "array",
