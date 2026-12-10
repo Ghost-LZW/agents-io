@@ -1808,4 +1808,124 @@ describe('io-rules-plan', () => {
     expect(noOwnerRes.plan.skipped.some((sk) => sk.ruleId === sessionRule.id && sk.code === 'channel_not_owner_allowed')).toBe(true);
     expect(noOwnerRes.plan.allowsHeadlessUpgrade).toBe(false);
   });
+
+  it('when.hasWaiter filters on live non-owner waiter presence while built-in default rules and rules omitting hasWaiter behave identically #IR-1', () => {
+    // Validation accepts boolean hasWaiter and rejects non-boolean values.
+    const validFalse = validateRuleDraft(
+      {
+        id: 'owner-hosted-failed',
+        on: ['failed'],
+        when: { origin: ['hosted'], hasWaiter: false },
+        steps: [
+          { after: '0s', target: { kind: 'inbox' }, standing: 'observe' },
+          { after: '0s', target: { kind: 'channel', channel: 'chat-a' }, standing: 'observe' },
+        ],
+      },
+      { requireId: true },
+    );
+    expect(validFalse.ok).toBe(true);
+    if (validFalse.ok) expect(validFalse.value.when).toEqual({ origin: ['hosted'], hasWaiter: false });
+
+    const validTrue = validateRuleDraft(
+      {
+        id: 'waited-only',
+        on: ['failed'],
+        when: { hasWaiter: true },
+        steps: [{ after: '0s', target: { kind: 'inbox' }, standing: 'observe' }],
+      },
+      { requireId: true },
+    );
+    expect(validTrue.ok).toBe(true);
+    if (validTrue.ok) expect(validTrue.value.when).toEqual({ hasWaiter: true });
+
+    const invalid = validateRuleDraft(
+      {
+        id: 'bad-waiter',
+        on: ['failed'],
+        when: { hasWaiter: 'no' as unknown as boolean },
+        steps: [{ after: '0s', target: { kind: 'inbox' }, standing: 'observe' }],
+      },
+      { requireId: true },
+    );
+    expect(invalid).toMatchObject({ ok: false, code: 'bad_request' });
+
+    const ruleNoWaiter: LegacyLoweredIoRule = {
+      id: 'owner-hosted-failed',
+      enabled: true,
+      priority: 0,
+      on: ['failed'],
+      when: { origin: ['hosted'], hasWaiter: false },
+      steps: [
+        { after: 0, target: { kind: 'inbox' }, standing: 'observe' },
+        { after: 0, target: { kind: 'channel', channel: 'chat-a' }, standing: 'observe' },
+      ],
+      source: 'config',
+      createdBy: 'config',
+      createdAt: 1,
+    };
+    const ruleAnyWaiter: LegacyLoweredIoRule = {
+      id: 'existing-failed-rule',
+      enabled: true,
+      priority: 0,
+      on: ['failed'],
+      when: { origin: ['hosted'] },
+      steps: [{ after: 0, target: { kind: 'channel', channel: 'chat-b' }, standing: 'observe' }],
+      source: 'config',
+      createdBy: 'config',
+      createdAt: 2,
+    };
+    const rules = [ruleNoWaiter, ruleAnyWaiter, ...buildDefaultRules()];
+
+    // Without a non-owner waiter (`hasWaiter` omitted or false): both rules match.
+    for (const hasWaiter of [undefined, false] as const) {
+      const res = planIoEvent(rules, {
+        event: 'failed',
+        origin: 'hosted',
+        ...(hasWaiter !== undefined ? { hasWaiter } : {}),
+        upstream: { kind: 'owner', basis: 'starter' },
+        isOwner: true,
+      });
+      expect(res.matched.map((m) => m.ruleId)).toContain('owner-hosted-failed');
+      expect(res.matched.map((m) => m.ruleId)).toContain('existing-failed-rule');
+      expect(res.plan.inbox).toBe(true);
+      expect(res.plan.channelSteps.map((s) => s.ruleId)).toEqual(['owner-hosted-failed', 'existing-failed-rule']);
+    }
+
+    // With a live non-owner waiter (`hasWaiter: true`): `hasWaiter: false` rule does NOT match;
+    // existing rule omitting `hasWaiter` still matches identically.
+    const withWaiter = planIoEvent(rules, {
+      event: 'failed',
+      origin: 'hosted',
+      hasWaiter: true,
+      upstream: { kind: 'agent', sessionKey: 'coord:1', basis: 'wait' },
+      isOwner: true,
+    });
+    expect(withWaiter.matched.map((m) => m.ruleId)).not.toContain('owner-hosted-failed');
+    expect(withWaiter.matched.map((m) => m.ruleId)).toContain('existing-failed-rule');
+    expect(withWaiter.plan.inbox).toBe(false);
+    expect(withWaiter.plan.channelSteps.map((s) => s.ruleId)).toEqual(['existing-failed-rule']);
+
+    // Default table parity: every built-in default rule (`default:request-lifecycle` and
+    // `default:notice-upstream`) produces identical matched rules and plan whether `hasWaiter`
+    // is omitted, false, or true across every event kind.
+    const defaults = buildDefaultRules({ turnNoticeAfterMs: 60_000 });
+    const samples: IoRuleTestSample[] = [
+      { event: 'request', requestKind: 'tool_approval', riskLevel: 'medium', isOwner: true },
+      { event: 'approval', requestKind: 'file_change', riskLevel: 'low', isOwner: true },
+      { event: 'question', requestKind: 'question', riskLevel: 'low', hasDeclaredDefaults: true, isOwner: true },
+      { event: 'failed', origin: 'hosted', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'failed', origin: 'observed', upstream: { kind: 'none', reason: 'no_upstream' }, isOwner: true },
+      { event: 'finished', origin: 'hosted', durationMs: 120_000, upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'letter', origin: 'hosted', upstream: { kind: 'owner', basis: 'letter' }, isOwner: true },
+      { event: 'stalled', origin: 'hosted', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'notice', origin: 'hosted', upstream: { kind: 'owner', basis: 'system' }, isOwner: true },
+    ];
+    for (const base of samples) {
+      const rOmitted = planIoEvent(defaults, base);
+      const rFalse = planIoEvent(defaults, { ...base, hasWaiter: false });
+      const rTrue = planIoEvent(defaults, { ...base, hasWaiter: true });
+      expect(rFalse).toEqual(rOmitted);
+      expect(rTrue).toEqual(rOmitted);
+    }
+  });
 });

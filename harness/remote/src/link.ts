@@ -7,6 +7,7 @@ import {
   EXEC_UPDATE_LIMITS,
   ExecBlobChunkGet,
   ExecBye,
+  ExecCapacity,
   ExecEv,
   ExecHello,
   ExecObservedFrame,
@@ -159,6 +160,9 @@ export class HostLink implements LinkHandle {
       case 'ev':
         if (!this.live || !check(ExecEv, f)) return this.close(EXEC_CLOSE.protocol, 'bad ev');
         return this.host.event(this, f);
+      case 'capacity':
+        if (this.live && check(ExecCapacity, f)) this.host.capacity(this, f);
+        return;
       case 'res':
         if (!this.live || !check(ExecRes, f)) return this.close(EXEC_CLOSE.protocol, 'bad res');
         return this.host.answer(this, f);

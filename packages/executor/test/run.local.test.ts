@@ -250,4 +250,20 @@ describe('aio-exec run (host-executor §4.4, §5, §6, §7.2)', () => {
     });
     expect(calls(record).filter((c) => c.call === 'respond' && c.requestId === 'req_ri')).toHaveLength(0);
   });
+
+  it('reports configured limits and activeHarnesses in hello and emits live capacity updates on open and close #PL-1', async () => {
+    const { host } = await start({ limits: { maxConcurrentHarnesses: 3, maxBindings: 8 } });
+    const h = await host.hello();
+    expect(h.limits).toEqual({ maxConcurrentHarnesses: 3, maxBindings: 8 });
+    expect(h.activeHarnesses).toBe(0);
+    host.send(resume());
+
+    expect(await host.cmd(openCmd(1))).toMatchObject({ ok: true });
+    const up = await host.waitFor(() => host.link.frames.find((f) => f.t === 'capacity' && f.activeHarnesses === 1));
+    expect(up).toEqual({ t: 'capacity', activeHarnesses: 1 });
+
+    expect(await host.cmd({ cid: 'c:1', n: 2, op: 'close', bid: B, gen: 1, he: 1, reason: 'done' })).toMatchObject({ ok: true });
+    const down = await host.waitFor(() => host.link.frames.find((f) => f.t === 'capacity' && f.activeHarnesses === 0));
+    expect(down).toEqual({ t: 'capacity', activeHarnesses: 0 });
+  });
 });

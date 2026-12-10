@@ -21,6 +21,7 @@ import {
   ExecResume,
   ExecStartTurnCmd,
   ExecWelcome,
+  PlacementMachine,
   check,
   errors,
   execCid,
@@ -105,7 +106,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
     expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'capacity', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
     expect(errors(ExecExecutorFrame, { t: 'starting', stage: 'replaying', bytesDone: 1024, bytesTotal: 4096, records: 42, segmentsDone: 1, segmentsTotal: 2 })).toEqual([]);
     expect(check(ExecExecutorFrame, { t: 'starting', stage: 'bogus' })).toBe(false);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
@@ -482,5 +483,19 @@ describe('enrollment: invite link, join, machine token (docs/design/host-executo
       },
     };
     expect(errors(ExecExecutorFrame, boundPaneCaps)).toEqual([]);
+  });
+
+  it('executor limits and activeHarnesses in hello, capacity frame, and PlacementMachine validate cleanly and omit absent fields #PR-1 #PL-1', () => {
+    expect(errors(ExecHello, { ...hello, limits: { maxConcurrentHarnesses: 4, maxBindings: 12 }, activeHarnesses: 2 })).toEqual([]);
+    expect(errors(ExecHello, { ...hello, limits: { maxConcurrentHarnesses: 4 }, activeHarnesses: 0 })).toEqual([]);
+    expect(check(ExecHello, { ...hello, limits: { maxConcurrentHarnesses: 0 } })).toBe(false);
+    expect(check(ExecHello, { ...hello, activeHarnesses: -1 })).toBe(false);
+    expect(errors(ExecExecutorFrame, { t: 'capacity', activeHarnesses: 3 })).toEqual([]);
+    expect(check(ExecExecutorFrame, { t: 'capacity', activeHarnesses: -1 })).toBe(false);
+    expect(check(ExecHostFrame, { t: 'capacity', activeHarnesses: 1 })).toBe(false);
+    expect(errors(PlacementMachine, { name: 'box-a', self: false, state: 'ready', kinds: ['codex'], limits: { maxConcurrentHarnesses: 6 }, activeHarnesses: 1 })).toEqual([]);
+    expect(errors(PlacementMachine, { name: 'box-old', self: false, state: 'ready', kinds: ['codex'] })).toEqual([]);
+    expect(check(PlacementMachine, { name: 'box-bad', self: false, state: 'ready', kinds: ['codex'], limits: { maxConcurrentHarnesses: 0 } })).toBe(false);
+    expect(check(PlacementMachine, { name: 'box-bad', self: false, state: 'ready', kinds: ['codex'], activeHarnesses: -1 })).toBe(false);
   });
 });

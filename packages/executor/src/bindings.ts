@@ -33,6 +33,7 @@ import {
   type ExecHello,
   type ExecHelloBinding,
   type ExecInventoryEntry,
+  type ExecLimitsInfo,
   type ExecObservedFrame,
   type ExecOpenCmd,
   type ExecPaneCloseCmd,
@@ -347,6 +348,7 @@ export class HostRuntime {
   private reopenInFlight: Promise<void> | undefined;
   private reopenAgain = false;
   private observeReopenPending = false;
+  private lastSentActiveHarnesses: number | undefined;
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -2050,6 +2052,7 @@ export class HostRuntime {
         this.endedWhileOpening.delete(b.bid);
         const live = this.live.get(b.bid);
         this.live.delete(b.bid);
+        this.emitCapacityIfChanged();
         if (live) {
           await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: b.bid, reason: 'not_adopted' }), this.deadlines.other).catch(() => undefined);
           if (this.modelInstances.has(live.instance)) {
@@ -2275,6 +2278,7 @@ export class HostRuntime {
     if (this.link !== link) return;
     this.link = undefined;
     this.synced = false;
+    this.lastSentActiveHarnesses = undefined;
     this.outQ.length = 0;
     // Commands waiting for a replay on this link run when the next link's replay catches up.
   }
@@ -2306,6 +2310,7 @@ export class HostRuntime {
     this.synced = true;
     this.pump();
     this.sendObserved();
+    this.emitCapacityIfChanged();
     void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   }
 
@@ -2505,6 +2510,15 @@ export class HostRuntime {
         ...(drivenLive || openReqs.length > 0 ? { openRequests: openReqs } : {}),
       };
     });
+    const limits: ExecLimitsInfo | undefined =
+      this.cfg.maxConcurrentHarnesses !== undefined || this.cfg.maxBindings !== undefined
+        ? {
+            ...(this.cfg.maxConcurrentHarnesses !== undefined ? { maxConcurrentHarnesses: this.cfg.maxConcurrentHarnesses } : {}),
+            ...(this.cfg.maxBindings !== undefined ? { maxBindings: this.cfg.maxBindings } : {}),
+          }
+        : undefined;
+    const activeHarnesses = this.harnessCount();
+    this.lastSentActiveHarnesses = activeHarnesses;
     return {
       t: 'hello',
       jid: this.journal.jid,
@@ -2547,6 +2561,8 @@ export class HostRuntime {
       ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
       update: this.getUpdateReport ? await this.getUpdateReport() : { managed: false, state: 'unmanaged' },
       ...(this.getAgentTools ? { agentTools: await this.getAgentTools() } : {}),
+      ...(limits ? { limits } : {}),
+      activeHarnesses,
     };
   }
 
@@ -3143,11 +3159,13 @@ export class HostRuntime {
       await old.credProxy.close().catch(() => undefined);
     }
     this.live.delete(bid);
+    this.emitCapacityIfChanged();
     const request = { type: 'open', sessionKey: bid, generation: gen, ...args } as HarnessServerRequest;
     this.opening.set(bid, []);
     try {
       const value = (await bounded(this.dispatch(instance.name, request, instance), deadlineMs)) as { nativeId?: string; started?: Record<string, unknown> };
       this.live.set(bid, { instance: instance.name, interrupting: new Set(), openRequests: new Map(), answeredRequests: new Set(), ...(credProxy ? { credProxy } : {}) });
+      this.emitCapacityIfChanged();
       return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}), ...(value?.started ? { started: value.started } : {}) };
     } catch (err) {
       await credProxy?.close().catch(() => undefined);
@@ -3289,6 +3307,15 @@ export class HostRuntime {
     return n;
   }
 
+  /** Notify the connected host whenever the active headless harness count changes after `hello`. */
+  private emitCapacityIfChanged(): void {
+    const count = this.harnessCount();
+    if (this.lastSentActiveHarnesses === count) return;
+    if (!this.link || !this.synced) return;
+    this.lastSentActiveHarnesses = count;
+    this.link.send({ t: 'capacity', activeHarnesses: count });
+  }
+
   /** Reopen a binding's harness from what its last `open` asked for, resuming its native session. */
   private async rebuild(b: BindingState, he: number): Promise<{ ok: true } | { ok: false; error: ExecError }> {
     const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
@@ -3385,6 +3412,7 @@ export class HostRuntime {
     if (!live) return;
     await live.credProxy?.close().catch(() => undefined);
     this.live.delete(bid);
+    this.emitCapacityIfChanged();
     try {
       await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: bid, reason }), this.deadlines.other);
     } catch (err) {
@@ -3540,6 +3568,7 @@ export class HostRuntime {
       void live.credProxy.close().catch(() => undefined);
     }
     this.live.delete(bid);
+    this.emitCapacityIfChanged();
     this.checkedModels.delete(bid);
     if (this.modelInstances.has(instance)) {
       void this.dropModelInstance(instance);

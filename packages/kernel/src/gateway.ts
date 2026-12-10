@@ -1917,6 +1917,7 @@ export class Gateway {
       bindingOfSession: (key) => this.latestBindingOfSession(key),
       isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
@@ -1948,6 +1949,7 @@ export class Gateway {
       isOwnerScreenSession: (key) => (this.hasObservedTerminal(key) || key.startsWith('observe:') || this.isPaneSession(key)) && !this.isSharedListenSession(key) && this.moduleSessionIsolated.get(key) !== true,
       isObservedSession: (key) => this.hasObservedTerminal(key) || key.startsWith('observe:'),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
+      hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
       isSessionOwnerEligible: (key) => {
@@ -10141,7 +10143,12 @@ ${a.summary}` }],
   }
 
   /** Connection-scoped live blocking callers currently waiting on a session (e.g. `aio new`, `aio input --wait`). */
-  private readonly callerWaiters = new Map<string, Set<symbol>>();
+  private readonly callerWaiters = new Map<string, Map<symbol, { isOwner: boolean }>>();
+
+  private isOwnerPersonOrigin(origin: Origin | undefined, owners: readonly string[]): boolean {
+    if (!origin || origin.kind !== 'human' || !origin.principal) return false;
+    return owners.includes(origin.principal.id) || origin.principal.labels.includes('owner');
+  }
 
   canCallerWait(sessionKey: string, origin: Origin): boolean {
     if (origin.kind === 'peer') return false;
@@ -10157,27 +10164,53 @@ ${a.summary}` }],
   }
 
   isCallerWaiting(sessionKey: string): boolean {
-    const set = this.callerWaiters.get(sessionKey);
-    return set !== undefined && set.size > 0;
+    const map = this.callerWaiters.get(sessionKey);
+    return map !== undefined && map.size > 0;
   }
 
-  addCallerWaiter(sessionKey: string, token: symbol): void {
-    let set = this.callerWaiters.get(sessionKey);
-    const wasEmpty = !set || set.size === 0;
-    if (!set) {
-      set = new Set();
-      this.callerWaiters.set(sessionKey, set);
+  /**
+   * Whether a live non-owner waiter is waiting on `sessionKey`:
+   * - a live non-owner blocking caller (`callerWaits: true` from a non-owner principal or system/client/host caller), or
+   * - an active durable `Wait` whose waiter is another session (`{ session }` != `sessionKey`) or a non-owner person/client.
+   * The owner's own waiting (whether a durable owner `Wait` or a blocking owner CLI/console call) does not count.
+   */
+  hasNonOwnerWaiter(sessionKey: string): boolean {
+    const liveCallers = this.callerWaiters.get(sessionKey);
+    if (liveCallers) {
+      for (const entry of liveCallers.values()) {
+        if (!entry.isOwner) return true;
+      }
     }
-    set.add(token);
+    const owners = new Set(this.ownerPrincipals());
+    const activeWaits = this.waits.dispatcher.registry.list({ child: sessionKey, state: 'active' });
+    for (const w of activeWaits) {
+      if ('session' in w.waiter) {
+        if (w.waiter.session !== sessionKey) return true;
+      } else if (!owners.has(w.waiter.person)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  addCallerWaiter(sessionKey: string, token: symbol, origin?: Origin): void {
+    let map = this.callerWaiters.get(sessionKey);
+    const wasEmpty = !map || map.size === 0;
+    if (!map) {
+      map = new Map();
+      this.callerWaiters.set(sessionKey, map);
+    }
+    const isOwner = this.isOwnerPersonOrigin(origin, this.ownerPrincipals());
+    map.set(token, { isOwner });
     if (wasEmpty) {
       void this.lanes.get(sessionKey)?.rearmPendingRequests().catch(() => undefined);
     }
   }
 
   removeCallerWaiter(sessionKey: string, token: symbol): void {
-    const set = this.callerWaiters.get(sessionKey);
-    if (!set || !set.delete(token)) return;
-    if (set.size === 0) {
+    const map = this.callerWaiters.get(sessionKey);
+    if (!map || !map.delete(token)) return;
+    if (map.size === 0) {
       this.callerWaiters.delete(sessionKey);
       void this.lanes.get(sessionKey)?.rearmPendingRequests().catch(() => undefined);
     }

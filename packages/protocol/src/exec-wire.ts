@@ -689,6 +689,31 @@ export function formatAgentTools(r: ExecAgentTools): string {
   return `aio skill: ${skill}${r.aio ? `; aio: ${r.aio.action}${r.aio.form ? ` (${r.aio.form})` : ''}` : ''}`;
 }
 
+/**
+ * Configured concurrency limits reported by an executor (`hello.limits`; absent from older
+ * executors or when no limits are configured).
+ */
+export const ExecLimitsInfo = Type.Object(
+  {
+    /** Configured cap on concurrent headless harnesses (`limits.maxConcurrentHarnesses`; absent when unlimited). */
+    maxConcurrentHarnesses: Type.Optional(Pos),
+    /** Configured cap on live non-observe bindings per host (`limits.maxBindings`; absent when unlimited). */
+    maxBindings: Type.Optional(Pos),
+  },
+  { additionalProperties: true },
+);
+export type ExecLimitsInfo = Static<typeof ExecLimitsInfo>;
+
+/**
+ * Executor → host, sent whenever the executor's active headless harness count changes after `hello`.
+ * Older hosts ignore unknown frame types.
+ */
+export const ExecCapacity = Type.Object({
+  t: Type.Literal('capacity'),
+  activeHarnesses: Count,
+});
+export type ExecCapacity = Static<typeof ExecCapacity>;
+
 /** Executor → host, first frame after `welcome`. */
 export const ExecHello = Type.Object({
   t: Type.Literal('hello'),
@@ -718,6 +743,10 @@ export const ExecHello = Type.Object({
   update: Type.Optional(ExecUpdateReport),
   /** What it keeps for the agents on its machine (`ExecAgentTools`); absent from an older executor. */
   agentTools: Type.Optional(ExecAgentTools),
+  /** Configured concurrency limits (`limits.maxConcurrentHarnesses`, `limits.maxBindings`); absent from older executors or when unconfigured. */
+  limits: Type.Optional(ExecLimitsInfo),
+  /** Number of active headless harnesses running on this executor at connect time; absent from older executors. */
+  activeHarnesses: Type.Optional(Count),
 });
 export type ExecHello = Static<typeof ExecHello>;
 
@@ -1628,12 +1657,12 @@ export type ExecBlobChunk = Static<typeof ExecBlobChunk>;
 /** Every frame type the host sends; the executor ignores others. */
 export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
 export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

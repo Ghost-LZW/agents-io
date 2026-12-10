@@ -77,7 +77,7 @@ export interface LocalHost {
   ): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Connection-scoped live waiting caller tracking: suppresses owner inbox/channel IO rules while the caller is connected. */
   canCallerWait?(sessionKey: string, origin: Origin): boolean;
-  addCallerWaiter?(sessionKey: string, token: symbol): void;
+  addCallerWaiter?(sessionKey: string, token: symbol, origin?: Origin): void;
   removeCallerWaiter?(sessionKey: string, token: symbol): void;
   /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
   modelsAnswer?(q: ModelsQuery): Outcome | Promise<Outcome>;
@@ -1389,10 +1389,11 @@ export class FrameConn implements Peer {
 
   private registerCallerWait(sessionKey: string): void {
     if (this.closed || this.callerWaitTokens.has(sessionKey)) return;
-    if (this.host.canCallerWait && !this.host.canCallerWait(sessionKey, this.origin(sessionKey))) return;
+    const origin = this.origin(sessionKey);
+    if (this.host.canCallerWait && !this.host.canCallerWait(sessionKey, origin)) return;
     const token = Symbol(`callerWait:${this.id}:${sessionKey}`);
     this.callerWaitTokens.set(sessionKey, token);
-    this.host.addCallerWaiter?.(sessionKey, token);
+    this.host.addCallerWaiter?.(sessionKey, token, origin);
   }
 
   private releaseCallerWait(sessionKey: string): void {

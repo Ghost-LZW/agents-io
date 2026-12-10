@@ -1281,6 +1281,21 @@ export const PlacementMachineUpdate = Type.Object(
 export type PlacementMachineUpdate = Static<typeof PlacementMachineUpdate>;
 
 /**
+ * Configured concurrency limits reported by an executor (`PlacementMachine.limits`; absent when
+ * the executor does not report limits or configures none).
+ */
+export const PlacementMachineLimits = Type.Object(
+  {
+    /** Configured cap on concurrent headless harness sessions (`limits.maxConcurrentHarnesses`; absent when unlimited). */
+    maxConcurrentHarnesses: Type.Optional(Type.Integer({ minimum: 1 })),
+    /** Configured cap on live non-observe bindings per host (`limits.maxBindings`; absent when unlimited). */
+    maxBindings: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  { additionalProperties: true },
+);
+export type PlacementMachineLimits = Static<typeof PlacementMachineLimits>;
+
+/**
  * One machine a session can run on (the `machines` answer): `local` (the daemon's own, always
  * first) and each approved executor machine. `kinds`: the harness kinds it can drive; `instances`:
  * its driven instances (`target`: the name a create names); `lastSeen` while it is away;
@@ -1315,6 +1330,10 @@ export const PlacementMachine = Type.Object(
     observeTrusted: Type.Optional(Type.Boolean()),
     /** Honest warning when `observeTrusted` is `false` (omitted when trusted). */
     observeWarning: Type.Optional(Type.String()),
+    /** Configured concurrency limits reported by this executor (absent when unconfigured or not reported). */
+    limits: Type.Optional(PlacementMachineLimits),
+    /** Number of active headless harnesses currently running on this executor (absent when not reported or while away). */
+    activeHarnesses: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: true },
 );

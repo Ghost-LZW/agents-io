@@ -354,6 +354,13 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       out.watched = w.watched;
     }
 
+    if (w.hasWaiter !== undefined) {
+      if (typeof w.hasWaiter !== 'boolean') {
+        return bad('when.hasWaiter must be a boolean');
+      }
+      out.hasWaiter = w.hasWaiter;
+    }
+
     if (w.kinds !== undefined) {
       if (!Array.isArray(w.kinds) || w.kinds.length === 0) {
         return bad('when.kinds must be a non-empty array');
@@ -1281,6 +1288,9 @@ function matchCondition(
     return { matched: false };
   }
   if (w.watched !== undefined && Boolean(sample.watched) !== w.watched) {
+    return { matched: false };
+  }
+  if (w.hasWaiter !== undefined && Boolean(sample.hasWaiter) !== w.hasWaiter) {
     return { matched: false };
   }
 
