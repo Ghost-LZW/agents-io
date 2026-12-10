@@ -1,6 +1,7 @@
 import { isInternalStreamKey } from './stream-keys.js';
-import { WaitAddRequest, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import { METHODS, WaitAddRequest, methodEntry, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
+  KernelMethodOutcome,
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
   AppointedDecisionsListAnswer,
@@ -1204,6 +1205,8 @@ export interface KernelBackend {
   machines(): PlacementMachine[];
   /** `KernelContext.features`: what `host.hello` would list now. */
   features(): string[];
+  /** `KernelContext.call`: one method of the catalog as `origin`, as the client wire answers it (`answerMethod`). */
+  call(name: string, params: Record<string, unknown>, origin: Origin, signal?: AbortSignal): Promise<KernelMethodOutcome>;
   /** `KernelContext.sessions.create`: the `session.create` frame, as `origin`. */
   createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.models.list`: the `models` frame's answer. */
@@ -1989,6 +1992,20 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     features: () => live().features(),
+    methods: () => METHODS.map((m) => ({ ...m })),
+    call: async (name, params, origin, opts) => {
+      if (typeof name !== 'string' || !name) throw new Error(`module ${id}: call takes (name, params, origin)`);
+      if (!isObject(params)) throw new Error(`module ${id}: call ${name} takes its params as an object`);
+      if (!isObject(origin)) throw new Error(`module ${id}: call ${name} takes the caller's origin`);
+      const entry = methodEntry(name);
+      if (!entry) return { ok: false, code: 'unknown_method', message: `${name} is not a method of this daemon` };
+      if (!builtin) {
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+        if (refused) return { ok: false, code: 'forbidden', message: `module ${id}: ${name} refused origin (${refused})` };
+        if (entry.audience === 'owner' && origin.kind !== 'human') return { ok: false, code: 'forbidden', message: `${name} is for the owner only` };
+      }
+      return live().call(name, params, origin, opts?.signal);
+    },
     status: () => live().status(),
     stopping: () => live().stopping(),
     // Asked, never set (a module cannot change what the lanes decide with): a frozen view, the same while the policy object is.

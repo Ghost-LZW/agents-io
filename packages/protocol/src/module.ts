@@ -13,6 +13,7 @@ import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './
 import type { IoItemRecord, ItemsListAnswer, ItemsListQuery } from './items.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { RestoreFailure } from './restore.js';
+import type { MethodEntry } from './methods.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope, TimerChangeEvent } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
@@ -1011,6 +1012,14 @@ export interface KernelRules {
   ): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
 }
 
+/**
+ * `KernelContext.call`'s answer: the client wire's result (`ClientResultFrame` without its frame):
+ * `opId`, `seq` and `replayed` when the call's `opId` was honoured (client.opId).
+ */
+export type KernelMethodOutcome =
+  | { ok: true; value: unknown; opId?: string; seq?: number; replayed?: true }
+  | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown>; opId?: string; replayed?: true };
+
 /** Read-only host release metadata exposed on `KernelContext.release`. */
 export interface KernelReleaseInfo {
   readonly version: string;
@@ -1290,6 +1299,23 @@ export interface KernelContext {
    * only when it is here. Absent from a daemon before it (a plugin then treats it as none).
    */
   features(): string[];
+  /**
+   * The kernel's methods (`METHODS`), as `client.features` lists them: each request a
+   * client may send, `read` or `write`, for the `owner` only or for any `client` (the kernel limits
+   * the answer by the caller's origin). A plugin that relays the kernel to its own clients publishes
+   * these and relays them with `call`, instead of a handler per method. Absent from a daemon before it.
+   */
+  methods?(): MethodEntry[];
+  /**
+   * Answer one method of the catalog (`methods()`) as `origin`, through what answers the client
+   * wire: the frame's schema (`invalid_frame`), then the method's own decision by origin. `params` are
+   * the frame's fields (without `v`, `type`, `id`). The origin is checked as for every other view
+   * (a peer's, or an owner's matching the module's `ownerBy`; `forbidden` otherwise), and an `owner`
+   * method needs an owner's. A name that is no method answers `unknown_method`. Never throws for a
+   * refusal: the answer says it. `signal` ends a long wait (`listen.next`, `notices.read`).
+   * Absent from a daemon before it.
+   */
+  call?(name: string, params: Record<string, unknown>, origin: Origin, opts?: { signal?: AbortSignal }): Promise<KernelMethodOutcome>;
   /** The daemon's status, as `GET /api/status` shows it. */
   status(): AdminStatus;
   /** The daemon is stopping: start no new work (the module's `stop` comes next). */

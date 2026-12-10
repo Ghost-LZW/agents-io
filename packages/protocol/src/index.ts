@@ -25,6 +25,7 @@ export * from './workspace-fs.js';
 export * from './refs.js';
 export * from './reach.js';
 export * from './client.js';
+export * from './methods.js';
 export * from './host.js';
 export * from './watch.js';
 export * from './wait.js';

@@ -1,15 +1,17 @@
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, posix, relative } from 'node:path';
-import type { ClientKeyBounds, ClientKeyScope } from '@agents-io/protocol';
+import { methodEntry, type ClientKeyBounds, type ClientKeyScope } from '@agents-io/protocol';
 import { refusal, type CreateRefusal } from './session-create.js';
 
 /*
  * Strict default-deny frame scope table and bounds helpers for scoped client keys (CK-2, CK-3, CK-4).
  *
  * Every frame received on a `/ws` connection authenticated with a scoped client key (`aioc_`) passes
- * through `classifyClientKeyFrame` BEFORE any host or client frame handler runs. Anything not
- * explicitly listed here is refused (`forbidden`), regardless of what scopes the key holds.
+ * through `classifyClientKeyFrame` BEFORE any host or client frame handler runs. A method needs the
+ * `scope` its catalog entry (`METHODS`) names; the parameter rules (`session.tell` only to the owner,
+ * the subtypes of `command`) and `blob.put` are here. Anything else is refused (`forbidden`),
+ * regardless of what scopes the key holds.
  */
 
 export type ClientKeyFrameClassification =
@@ -27,43 +29,9 @@ export function classifyClientKeyFrame(raw: unknown): ClientKeyFrameClassificati
   const f = raw as { type?: unknown; command?: { type?: unknown }; target?: unknown };
   const type = typeof f.type === 'string' ? f.type : '';
   switch (type) {
-    case 'machines':
-      return { kind: 'scoped', scope: 'machines:read', label: 'machines' };
-    case 'models':
-      return { kind: 'scoped', scope: 'models:read', label: 'models' };
-    case 'session.create':
-      return { kind: 'scoped', scope: 'sessions:create', label: 'session.create' };
-    case 'sessions':
-    case 'sessions.past':
-    case 'session.info':
-    case 'session.history':
-    case 'session.read':
-    case 'session.config':
-    case 'requests.list':
-      return { kind: 'scoped', scope: 'sessions:read', label: type };
-    case 'session.config.set':
-    case 'session.archive':
-    case 'session.close':
-    case 'session.rename':
-      return { kind: 'scoped', scope: 'sessions:control', label: type };
-    case 'session.files':
-    case 'session.item.diff':
-    case 'session.diff.file':
-    case 'session.git.status':
-    case 'session.git.diff':
-    case 'session.fs.list':
-    case 'session.fs.read':
-    case 'session.fs.find':
-      return { kind: 'scoped', scope: 'sessions:files', label: type };
+    // Not a client frame: a scoped key's upload, answered by the gate itself.
     case 'blob.put':
       return { kind: 'scoped', scope: 'blobs:put', label: 'blob.put' };
-    case 'wait.add':
-    case 'wait.remove':
-    case 'wait.resume':
-    case 'wait.list':
-    case 'notices.read':
-    case 'notices.ack':
-      return { kind: 'scoped', scope: 'waits', label: type };
     case 'session.tell':
       if (f.target === 'owner') {
         return { kind: 'scoped', scope: 'tell:owner', label: 'session.tell(owner)' };
@@ -94,12 +62,15 @@ export function classifyClientKeyFrame(raw: unknown): ClientKeyFrameClassificati
         reason: `command ${cmdType || '(unknown)'} is not permitted for a scoped client key`,
       };
     }
-    default:
+    default: {
+      const scope = methodEntry(type)?.scope;
+      if (scope !== undefined) return { kind: 'scoped', scope, label: type };
       return {
         kind: 'forbidden',
         label: type || '(unknown)',
         reason: `${type || 'this frame'} is not permitted for a scoped client key`,
       };
+    }
   }
 }
 

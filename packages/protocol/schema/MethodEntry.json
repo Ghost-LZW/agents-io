@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/MethodEntry",
+  "type": "object",
+  "required": [
+    "name",
+    "access",
+    "audience"
+  ],
+  "properties": {
+    "name": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "access": {
+      "anyOf": [
+        {
+          "const": "read",
+          "type": "string"
+        },
+        {
+          "const": "write",
+          "type": "string"
+        }
+      ]
+    },
+    "audience": {
+      "anyOf": [
+        {
+          "const": "owner",
+          "type": "string"
+        },
+        {
+          "const": "client",
+          "type": "string"
+        }
+      ]
+    },
+    "stream": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "scope": {
+      "minLength": 1,
+      "type": "string"
+    }
+  }
+}

@@ -385,7 +385,9 @@ import { tenantChannelModuleMeta, type ChannelRegistry, type DefaultEvidence } f
 import type { HarnessRegistry } from './harness-registry.js';
 import type { ImportConfigModules } from './config-modules.js';
 import { NamedRuns, type NamedRun } from './run-defaults.js';
-import type { ClientCommand, SessionInfo } from './frames.js';
+import { parseClientFrame, type ClientCommand, type SessionInfo } from './frames.js';
+import { answerMethod, type MethodAnswer } from './client-methods.js';
+import { methodEntry } from '@agents-io/protocol';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
@@ -2576,6 +2578,7 @@ export class Gateway {
       placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
       machines: () => gw().machines(),
       features: () => gw().clientFeatures(),
+      call: (name, params, origin, signal) => gw().callMethod(name, params, origin, signal),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
       archiveSession: async (key, archived, origin, opts) => {
@@ -3895,6 +3898,23 @@ export class Gateway {
   /** `client.features` on the local socket and the console's `/ws` (LocalHost): what `host.hello` would list. */
   clientFeatures(): string[] {
     return this.host.features();
+  }
+
+  /**
+   * `KernelContext.call`: one method of the catalog (`METHODS`) as `origin`, answered by
+   * what answers it on the client wire (`answerMethod`): the frame's schema first (`invalid_frame`),
+   * then the method's handler, which decides by `origin`. The module's origin is checked before
+   * (`kernelContext`). No connection holds it: `session.create`'s `callerWaits` is the wire's alone.
+   */
+  async callMethod(name: string, params: Record<string, unknown>, origin: Origin, signal?: AbortSignal): Promise<MethodAnswer> {
+    if (!methodEntry(name)) return fail('unknown_method', `${name} is not a method of this daemon`);
+    const p = parseClientFrame({ ...params, v: PROTOCOL_VERSION, type: name, id: 'call' });
+    if (!p.ok) return fail('invalid_frame', p.error);
+    try {
+      return await answerMethod(this, p.frame, () => origin, signal ?? new AbortController().signal);
+    } catch (e) {
+      return fail('internal', (e as Error).message);
+    }
   }
 
   /**
