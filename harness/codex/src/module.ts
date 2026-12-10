@@ -101,6 +101,7 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
         subdir: 'skills',
         program: 'codex',
         programKey: 'executable',
+        herdr: 'codex',
       },
     ],
   },

@@ -43,6 +43,24 @@ export const ExecSkillProfile = Type.Object(
 export type ExecSkillProfile = Static<typeof ExecSkillProfile>;
 
 /**
+ * herdr's integration in one harness home (`agentTools.herdr.homes[]`): the harness, herdr's name
+ * for it (`target`: `claude`, `codex`, `antigravity-cli`), the home, and `state`: `current` (it was
+ * there), `installed` (put there now, or brought up to date), `failed` (`note` says why), or
+ * `not_applicable` (`note`: not this user's home, or herdr keeps that harness's hook elsewhere).
+ */
+export const ExecHerdrHome = Type.Object(
+  {
+    harness: Type.String({ maxLength: 64 }),
+    target: Type.String({ maxLength: 64 }),
+    configDir: Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars }),
+    state: Type.String({ maxLength: 32 }),
+    note: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.textChars })),
+  },
+  { additionalProperties: true },
+);
+export type ExecHerdrHome = Static<typeof ExecHerdrHome>;
+
+/**
  * What the executor keeps for the agents on its machine, done at each start (so after each update):
  * the aio skill installed per target (`aio skill install`: `installed`, `updated`, `unchanged`,
  * `removed`, refused as `modified` / `unsafe`, or `failed`, with the reason in `note`; `error` when
@@ -51,7 +69,11 @@ export type ExecSkillProfile = Static<typeof ExecSkillProfile>;
  * `aio` command (`ensureKeeperAioLink`: `created`, `updated`, `unchanged`, `shadowed`,
  * `kept_existing`, or `failed`; `form` `symlink` or `launcher`). `at`: when. `skill.profiles`: the
  * same per harness + profile (`ExecSkillProfile`), checked again at each hello; `skill.home`: the
- * home directory, so a reader can write those paths as `~/…`.
+ * home directory, so a reader can write those paths as `~/…`. `herdr`: herdr's integration (the hook
+ * through which herdr learns which session runs in a pane) in every harness home found, the skill's
+ * and the providers' (`ExecHerdrHome`), each checked with `herdr integration status` and installed
+ * when not current; `path` the herdr used, absent with `note` when there is none (not installed,
+ * `observe.herdr` off); again whenever the machine's providers name a home not seen yet.
  * Sent in `hello.agentTools`; a host shows it with the machine (`aio executor list`, `machines`).
  */
 export const ExecAgentTools = Type.Object(
@@ -84,6 +106,16 @@ export const ExecAgentTools = Type.Object(
         ),
       },
       { additionalProperties: true },
+    ),
+    herdr: Type.Optional(
+      Type.Object(
+        {
+          path: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.pathChars })),
+          note: Type.Optional(Type.String({ maxLength: EXEC_AGENT_TOOLS_LIMITS.textChars })),
+          homes: Type.Array(ExecHerdrHome, { maxItems: EXEC_AGENT_TOOLS_LIMITS.maxProfiles }),
+        },
+        { additionalProperties: true },
+      ),
     ),
     aio: Type.Optional(
       Type.Object(

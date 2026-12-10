@@ -32,6 +32,8 @@ export interface SkillProfilePlan {
   instances: { name: string; kind: string; flavor?: string; profiles: string[] }[];
   /** The aio skill goes here (else `state` and `reason` say why not). */
   install: boolean;
+  /** herdr's integration of the harness (`SkillDirSpec.herdr`) and the variable that names this dir to it. */
+  herdr?: { target: string; env?: string };
   state?: 'missing' | 'not_applicable';
   reasonCode?: string;
   reason?: string;
@@ -180,6 +182,7 @@ export function planSkillProfiles(opts: PlanSkillProfilesOptions): SkillProfileP
 
       for (const p of plans) {
         if (p.harness !== harness || p.via.includes('shared')) continue;
+        if (spec.herdr) p.herdr = { target: spec.herdr, ...(spec.env?.[0] ? { env: spec.env[0] } : {}) };
         if (exists(p.configDir)) {
           p.install = true;
           continue;

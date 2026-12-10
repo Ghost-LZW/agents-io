@@ -159,6 +159,12 @@ export interface SkillDirSpec {
   readonly program?: string;
   /** The instance key holding the program's path or name (`executable`, `command`). */
   readonly programKey?: string;
+  /**
+   * herdr's integration of this harness (`herdr integration install <name>`: `claude`, `codex`,
+   * `antigravity-cli`), the hook through which herdr learns a pane's session: an executor puts it in
+   * every config dir it finds (with the dir in `env`'s first variable), when herdr is on the machine.
+   */
+  readonly herdr?: string;
 }
 
 /**

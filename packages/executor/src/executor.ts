@@ -3,7 +3,7 @@ import { basename, join } from 'node:path';
 import { ensurePrivateDir, EXEC_HOST_FEATURES, sessionFilesDir, type StartupProgress } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { ensurePrivateDirectory, ExecutorBlobClient } from './blobs.js';
-import { loadConfig } from './config.js';
+import { loadConfig, loadExecutorHarnessModules } from './config.js';
 import { readToken } from './join.js';
 import { Journal } from './journal.js';
 import { Dialer, type DialerOptions } from './link.js';
@@ -23,7 +23,8 @@ import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
-import { agentToolsNow, keepAgentTools } from './agent-tools.js';
+import { agentToolsNow, executorHerdrIntegrations, keepAgentTools, logHerdrHomes } from './agent-tools.js';
+import { herdrHomesOfProviders } from './herdr-integration.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
 /*
@@ -137,12 +138,14 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     dialers,
   });
   updateClient.pruneStale();
-  // The aio skill and `aio` for the agents here, at each start (so after each update): reported in `hello.agentTools`.
+  // The aio skill, herdr's integration and `aio` for the agents here, at each start (so after each update): reported in `hello.agentTools`.
+  const herdrIntegrations = executorHerdrIntegrations({ configPath: o.configPath, env: process.env });
   const agentTools = keepAgentTools({
     stateDir: o.stateDir,
     configPath: o.configPath,
     env: process.env,
     log: o.log,
+    herdr: herdrIntegrations,
     ...(o.keeper ? { slotsDir: o.keeper.slotsDir } : {}),
   });
   const witnessHosts = new Map<string, ReachServerWitnessHost>();
@@ -454,7 +457,12 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         totalOpenTabs,
         evictOldestIdleTab,
         getUpdateReport: () => updateClient.buildReport(),
-        getAgentTools: () => agentTools.then(agentToolsNow),
+        // herdr's integration as it is now: the providers' homes found since the start are in it.
+        getAgentTools: async () => {
+          const r = await agentTools;
+          const herdr = await herdrIntegrations.report();
+          return agentToolsNow(herdr ? { ...r, herdr } : r);
+        },
         waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
         ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
@@ -481,6 +489,15 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     runtimeLiveAt = Date.now();
     // Feature `providers` (decision 84): this run asks its providers at once, so a host's first listing is this version's answer.
     const first = runtimes.values().next().value;
+    // herdr's integration also in every home the providers name (a launcher's, one added by path), whenever they name another set.
+    if (first) {
+      const modules = await loadExecutorHarnessModules();
+      first.providers().onHomes((found) => {
+        void agentTools
+          .then(() => herdrIntegrations.ensure(herdrHomesOfProviders(found.map((p) => ({ kind: p.report.kind, homeAbs: p.homeAbs })), modules)))
+          .then((decided) => logHerdrHomes(o.log, decided));
+      });
+    }
     if (first) void first.providers().list().catch((e: unknown) => o.log('warn', `asking this machine's providers: ${e instanceof Error ? e.message : String(e)}`));
     for (const [hostId, dialer] of dialers.entries()) {
       dialer.attachRuntime(runtimes.get(hostId)!);

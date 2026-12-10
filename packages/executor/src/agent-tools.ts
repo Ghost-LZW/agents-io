@@ -24,6 +24,7 @@ import {
 import { ensureKeeperAioLink } from './aio-link.js';
 import type { ExecLog } from './bindings.js';
 import { loadExecutorHarnessModules } from './config.js';
+import { herdrHomesOfPlans, HerdrIntegrations, locateHerdr, type HerdrRun } from './herdr-integration.js';
 import { defaultConfigPath } from './paths.js';
 import { readLoginShellPath } from './shell-path.js';
 
@@ -32,7 +33,8 @@ import { readLoginShellPath } from './shell-path.js';
  * has to: at each start (an update starts the new version, a config change hands over to a new
  * process) it installs the aio skill where the agents of its harnesses read skills (`aio skill
  * install`, never over an edited or foreign file, refusing unsafe directories), and under `aio exec
- * keep` makes sure `aio` runs the current slot (`ensureKeeperAioLink`). The outcome goes to the host
+ * keep` makes sure `aio` runs the current slot (`ensureKeeperAioLink`), and puts herdr's integration in
+ * the same harness homes (`HerdrIntegrations`, when herdr is here). The outcome goes to the host
  * in `hello.agentTools` and to the log. The install record (`skills.json`) is kept in the executor's
  * own state directory (`skillRecordPath`), so where the user's state directory stands (one owned by
  * root, say) never decides whether the agents get the skill; `aio skill` by hand on this machine
@@ -43,13 +45,14 @@ import { readLoginShellPath } from './shell-path.js';
 export const skillRecordPath = (stateDir: string): string => join(stateDir, 'agent-tools', 'skills.json');
 
 /** The parts of the config the skill needs, read as they are (a missing or unreadable config never blocks `aio skill`). */
-function readOptionalExecutorConfig(configPath: string): { harnesses?: unknown; env?: Record<string, unknown>; models?: unknown } {
+function readOptionalExecutorConfig(configPath: string): { harnesses?: unknown; env?: Record<string, unknown>; models?: unknown; observe?: Record<string, unknown> } {
   try {
     if (!existsSync(configPath)) return {};
     const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const c = parsed as { harnesses?: unknown; env?: unknown; models?: unknown };
-      return { harnesses: c.harnesses, ...(c.env && typeof c.env === 'object' && !Array.isArray(c.env) ? { env: c.env as Record<string, unknown> } : {}), models: c.models };
+      const c = parsed as { harnesses?: unknown; env?: unknown; models?: unknown; observe?: unknown };
+      const obj = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+      return { harnesses: c.harnesses, ...(obj(c.env) ? { env: obj(c.env) } : {}), models: c.models, ...(obj(c.observe) ? { observe: obj(c.observe) } : {}) };
     }
   } catch {
     // Missing or unreadable config never blocks `aio skill`.
@@ -116,6 +119,24 @@ export async function collectExecutorSkillOptions(
   };
 }
 
+/**
+ * The executor's herdr integrations: herdr located as the executor uses it (`observe.herdr`,
+ * `observe.herdrPath`, else on the service's PATH or the login shell's).
+ */
+export function executorHerdrIntegrations(o: { configPath: string; env?: NodeJS.ProcessEnv; readLoginPath?: () => Promise<string | undefined>; run?: HerdrRun; uid?: number }): HerdrIntegrations {
+  const env = o.env ?? process.env;
+  return new HerdrIntegrations({
+    env,
+    ...(o.run ? { run: o.run } : {}),
+    ...(o.uid !== undefined ? { uid: o.uid } : {}),
+    locate: async () => {
+      const obs = readOptionalExecutorConfig(o.configPath).observe ?? {};
+      const loginPath = await readLoginShellPath({ env, ...(o.readLoginPath ? { readLoginPath: o.readLoginPath } : {}) }).catch(() => undefined);
+      return locateHerdr({ herdr: obs.herdr, herdrPath: obs.herdrPath, paths: [env.PATH, loginPath], home: resolve(env.HOME?.trim() || homedir()) });
+    },
+  });
+}
+
 export interface KeepAgentToolsOptions {
   stateDir: string;
   configPath: string;
@@ -125,6 +146,8 @@ export interface KeepAgentToolsOptions {
   log?: ExecLog;
   /** Tests: the login shell's PATH (default: read from the login shell, `readLoginShellPath`). */
   readLoginPath?: () => Promise<string | undefined>;
+  /** herdr's integration, put in the same homes as the skill (absent: left alone). */
+  herdr?: HerdrIntegrations;
 }
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -173,6 +196,12 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     report.skill.home = cut(resolve(env.HOME?.trim() || homedir()), L.pathChars);
   }
 
+  if (o.herdr) {
+    await o.herdr.ensure(herdrHomesOfPlans(plans));
+    const h = await o.herdr.report();
+    if (h) report.herdr = h;
+  }
+
   if (o.slotsDir !== undefined) {
     try {
       const r = ensureKeeperAioLink({
@@ -199,9 +228,17 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
       if (p.state === 'missing') o.log('info', `aio skill: ${skillProfileLabel(p)} (${tildePath(p.configDir, report.skill.home)}): ${p.state.replace('_', ' ')}${p.reason ? `, ${p.reason}` : ''}`);
     const rec = report.skill.record;
     if (rec) o.log(rec.path ? 'info' : 'warn', rec.path ? `aio skill: install record kept in ${rec.path}${rec.note ? ` (${rec.note})` : ''}` : `aio skill: install record not kept${rec.note ? ` (${rec.note})` : ''}`);
+    if (report.herdr) logHerdrHomes(o.log, report.herdr.homes);
     if (report.aio) o.log(report.aio.action === 'failed' || report.aio.action === 'kept_existing' ? 'warn' : 'info', `aio: ${report.aio.message}`);
   }
   return report;
+}
+
+/** What became of herdr's integration in each home, for the log: a failure as a warning, the rest in one line. */
+export function logHerdrHomes(log: ExecLog, homes: NonNullable<ExecAgentTools['herdr']>['homes']): void {
+  const ok = homes.filter((h) => h.state === 'current' || h.state === 'installed').map((h) => `${h.state} ${h.configDir}`);
+  if (ok.length) log('info', `herdr integration: ${ok.join('; ')}`);
+  for (const h of homes) if (h.state === 'failed') log('warn', `herdr integration: ${h.target} in ${h.configDir} failed: ${h.note ?? 'unknown'}`);
 }
 
 /** The report as a hello carries it: the profiles looked at again (`recheckSkillProfiles`), so one removed or edited since the start says so. */
