@@ -111,13 +111,13 @@ const thrown = (f: () => unknown): string => {
 
 describe('the module registry', () => {
   it('the built-in ones are the topic titles and the watch, live and topic tools, on by default, the stranger approval, off by default, the presets and the owner\'s run-config commands, on, the north projections (ACP server, AG-UI endpoint), off, and the external MCP endpoint, off: their sections are in ConfigFile where externalMcp always was (presets where it was before it was a module\'s); an empty registry has no modules', () => {
-    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.timers', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin']]);
+    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.timers', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin'], ['alertmanager-delivery', 'builtin']]);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
     expect(Object.keys(ConfigFile.properties).slice(-17)).toEqual(['host', 'tenants', 'topicTitles', 'watchTools', 'scheduleTools', 'timerTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'executors', 'externalMcp', 'local']);
     // The presets' section is where it was in the file before it was a module's: after harness, before agents.
     const keys = Object.keys(ConfigFile.properties);
     expect(keys.slice(keys.indexOf('harness'), keys.indexOf('harness') + 3)).toEqual(['harness', 'presets', 'agents']);
-    expect(resolve({}).modules).toEqual([{ id: 'topic-title', enabled: true, config: {} }, ...TOOL_MODULES_RESOLVED, STRANGERS_RESOLVED, PRESETS_RESOLVED, OWNER_COMMANDS_RESOLVED, ...NORTH_RESOLVED, MAILBOX_RESOLVED, { id: 'external-mcp', enabled: false }]);
+    expect(resolve({}).modules).toEqual([{ id: 'topic-title', enabled: true, config: {} }, ...TOOL_MODULES_RESOLVED, STRANGERS_RESOLVED, PRESETS_RESOLVED, OWNER_COMMANDS_RESOLVED, ...NORTH_RESOLVED, MAILBOX_RESOLVED, { id: 'external-mcp', enabled: false }, { id: 'alertmanager-delivery', enabled: true }]);
     expect(resolve({}).externalMcp).toBeUndefined();
     // On: its settings are the module's, and (deprecated) Config.externalMcp is the same object.
     const on = resolve({ externalMcp: { clients: {} } });
@@ -130,6 +130,7 @@ describe('the module registry', () => {
       ...NORTH_RESOLVED,
       MAILBOX_RESOLVED,
       { id: 'external-mcp', enabled: true, config: { host: '127.0.0.1', port: 7465, clients: [], limits: { maxBodyBytes: 262144, maxTextChars: 16000, requestsPerMinute: 120, writesPerMinute: 20 } } },
+      { id: 'alertmanager-delivery', enabled: true },
     ]);
     expect(on.externalMcp).toBe(on.modules!.find((m) => m.id === 'external-mcp')!.config);
     // Without the module, the section is an unknown key (as any other); an empty registry gives no modules.

@@ -16,6 +16,7 @@
   "dependencies": {
     "@ag-ui/core": "^1.0.5",
     "@agentclientprotocol/sdk": "^2.9.1",
+    "@agents-io/channel-alertmanager": "workspace:*",
     "@agents-io/channel-http-webhook": "workspace:*",
     "@agents-io/channel-jsonl-bridge": "workspace:*",
     "@agents-io/channel-lark-bot": "workspace:*",

@@ -1,0 +1,15 @@
+{
+  "name": "@agents-io/channel-alertmanager",
+  "version": "0.1.0",
+  "description": "Inbound Alertmanager webhook channel: bearer-authenticated receiver that renders deterministic Chinese notifications",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0"
+  },
+  "devDependencies": {
+    "@agents-io/testkit": "workspace:*"
+  }
+}

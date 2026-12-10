@@ -31,6 +31,7 @@ const alias = [
   { find: /^@agents-io\/kernel$/, replacement: src('packages/kernel') },
   { find: /^@agents-io\/console$/, replacement: src('packages/console') },
   { find: /^@agents-io\/daemon$/, replacement: src('packages/daemon') },
+  { find: /^@agents-io\/channel-alertmanager$/, replacement: src('channel/alertmanager') },
   { find: /^@agents-io\/channel-http-webhook$/, replacement: src('channel/http-webhook') },
   { find: /^@agents-io\/channel-jsonl-bridge$/, replacement: src('channel/jsonl-bridge') },
   { find: /^@agents-io\/channel-lark-bot$/, replacement: src('channel/lark-bot') },

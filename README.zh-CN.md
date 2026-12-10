@@ -48,6 +48,7 @@ agents-io 提供底层机制。信任、审批、模型选择、任务和记忆�
 
 | 包 | 用途 |
 | --- | --- |
+| `channel/alertmanager` | 入站 Alertmanager webhook，渲染成确定的中文文本和飞书卡片，经 outbox 发到配置的通道，不经 LLM。 |
 | `channel/http-webhook` | 入站 HTTP webhook，带 HMAC-SHA256 校验、防重放和 SQLite 持久化。 |
 | `channel/provider` | 自定义事件源 provider 的运行时（daemon 与 poll 两种模式），带持久游标和去重；`examples/providers` 里有一个例子。 |
 | `packages/native-dispatch` | 在手动打开的 Codex 与 Claude Code 会话之间投递消息。 |

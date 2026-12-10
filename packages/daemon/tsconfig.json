@@ -17,6 +17,7 @@
     { "path": "../../harness/jsonl-bridge" },
     { "path": "../../harness/persona" },
     { "path": "../../harness/remote" },
+    { "path": "../../channel/alertmanager" },
     { "path": "../../channel/http-webhook" },
     { "path": "../../channel/lark-bot" },
     { "path": "../../channel/mail" },
