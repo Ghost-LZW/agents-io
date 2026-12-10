@@ -31,6 +31,7 @@ export * from './wait.js';
 export * from './dispatch.js';
 export * from './deliveries.js';
 export * from './items.js';
+export * from './places.js';
 export * from './schedule.js';
 export * from './slots.js';
 export * from './topic.js';

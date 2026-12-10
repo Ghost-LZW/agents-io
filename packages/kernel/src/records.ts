@@ -64,7 +64,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private q: Record<
-    | 'inPut' | 'inGet' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
+    | 'inPut' | 'inGet' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
     | 'flagGet' | 'flagPut' | 'flagDel'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut' | 'opDelPrincipal'
@@ -127,6 +127,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS daemon_causes (input_id TEXT NOT NULL, session_key TEXT NOT NULL, chain TEXT, hop INTEGER, at INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (input_id, session_key)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS idx_daemon_inputs_at ON daemon_inputs(at);
+      CREATE INDEX IF NOT EXISTS idx_daemon_inputs_conversation ON daemon_inputs(json_extract(json, '$.channel'), account, json_extract(json, '$.conversation.id'), at);
       CREATE INDEX IF NOT EXISTS idx_daemon_outbox_live_at ON daemon_outbox(at) WHERE at > 0;
       CREATE INDEX IF NOT EXISTS idx_daemon_outbound_prune ON daemon_outbound(at) WHERE backend IS NULL;
       CREATE INDEX IF NOT EXISTS idx_daemon_outbound_backend ON daemon_outbound(operation_id) WHERE backend IS NOT NULL;
@@ -138,6 +139,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       // First copy wins: a redelivered message keeps the record of its first arrival.
       inPut: p('INSERT INTO daemon_inputs (account, channel_ref, at, json) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
       inGet: p('SELECT json FROM daemon_inputs WHERE channel_ref = ? ORDER BY account'),
+      inConv: p("SELECT json FROM daemon_inputs WHERE json_extract(json, '$.channel') = ? AND account = ? AND json_extract(json, '$.conversation.id') = ? ORDER BY at DESC LIMIT ?"),
       inPrune: p('DELETE FROM daemon_inputs WHERE at < ?'),
       outGet: p('SELECT json FROM daemon_outbox WHERE operation_id = ?'),
       outPut: p('INSERT INTO daemon_outbox (operation_id, at, json) VALUES (?, ?, ?) ON CONFLICT(operation_id) DO UPDATE SET json = excluded.json'),
@@ -298,6 +300,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
       ...(env.sentAt !== undefined ? { sentAt: env.sentAt } : {}),
     };
     this.q.inPut.run(env.account, channelRef, at, JSON.stringify(rec));
+  }
+
+  /** The newest inputs received in one conversation of one account (at most `limit`), newest first. */
+  conversationInputs(channel: string, account: string, conversationId: string, limit = 20): VerifiedInput[] {
+    return (this.q.inConv.all(channel, account, conversationId, limit) as { json: string }[]).map((r) => JSON.parse(r.json) as VerifiedInput);
   }
 
   verify(channelRef: string): VerifyResult {

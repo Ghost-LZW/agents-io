@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { ChannelPlace } from './places.js';
 import { RequestKind, RequestRiskLevel } from './requests.js';
 
 export * from './rule-duration.js';
@@ -399,6 +400,8 @@ export type RulesListArgs = Static<typeof RulesListArgs>;
 export const RulesListResult = Type.Object(
   {
     rules: Type.Array(IoRule),
+    /** How the channel places the rules' steps name read (`ChannelPlace`): only those something is known about. */
+    places: Type.Optional(Type.Array(ChannelPlace)),
   },
   { additionalProperties: true },
 );
