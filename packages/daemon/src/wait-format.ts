@@ -1,5 +1,5 @@
 import type { Wait, WaitEvent, WaitNotice } from '@agents-io/protocol';
-import { waitNoticeLine } from '@agents-io/session';
+import { waitNoticeLine } from '@agents-io/session/lite';
 
 /*
  * How the terminal shows waits and notices (`aio wait`, `aio notify`, `aio wait list`, `/waits` in

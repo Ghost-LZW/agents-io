@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { checkPrivateDir, ensurePrivateDir, KeyfileError, readPrivateFile, writePrivateFile } from '@agents-io/protocol';
+import { checkPrivateDir, ensurePrivateDir, KeyfileError, readPrivateFile, writePrivateFile } from '@agents-io/protocol/lite';
 
 /*
  * The host token: a fresh secret per daemon start, or the operator's from

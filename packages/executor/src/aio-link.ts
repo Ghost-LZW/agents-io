@@ -24,7 +24,7 @@ import {
   formatAmbiguousExecutorsMessage,
   reachSocketPathFor,
   type RunningExecutorRecord,
-} from '@agents-io/protocol';
+} from '@agents-io/protocol/lite';
 import { expandHome } from './paths.js';
 
 export type AioExecutableKind = 'executor' | 'daemon' | 'other' | 'none';

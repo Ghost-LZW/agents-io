@@ -759,21 +759,7 @@ export type BackendsKey = Static<typeof BackendsKey>;
 export const BackendsForget = Type.Object({ ...Req('backends.forget'), backend: Type.String() });
 export type BackendsForget = Static<typeof BackendsForget>;
 
-/**
- * Explicit allowlist of capabilities a scoped client key (`aioc_<id>_<secret>`, feature `client.keys`,
- * INVARIANTS CK-1..CK-4) may exercise over `/ws`. A key with an empty scope list can do nothing.
- */
-export const CLIENT_KEY_SCOPES = [
-  'machines:read',
-  'models:read',
-  'sessions:create',
-  'sessions:read',
-  'sessions:control',
-  'sessions:files',
-  'blobs:put',
-  'waits',
-  'tell:owner',
-] as const;
+export { CLIENT_KEY_SCOPES } from './constants.js';
 
 export const ClientKeyScope = Type.Union([
   Type.Literal('machines:read'),

@@ -20,6 +20,8 @@ const hermeticProjectTest = {
 // Workspace packages resolve to their sources, so no tier depends on a prior `pnpm build`.
 const src = (dir: string) => fileURLToPath(new URL(`./${dir}/src/index.ts`, import.meta.url));
 const alias = [
+  // The light entries (`…/lite`) resolve to their sources too: the same modules as the full entries', so a class is one class.
+  { find: /^@agents-io\/(protocol|kernel|session)\/lite$/, replacement: fileURLToPath(new URL('./packages/$1/src/lite.ts', import.meta.url)) },
   { find: /^@agents-io\/protocol$/, replacement: src('packages/protocol') },
   { find: /^@agents-io\/persona-runtime$/, replacement: src('packages/persona-runtime') },
   { find: /^@agents-io\/testkit$/, replacement: src('packages/testkit') },

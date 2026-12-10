@@ -34,8 +34,9 @@ export function initialize(data) {
 }
 
 export async function resolve(specifier, context, next) {
-  const pkg = /^@agents-io\/([^/]+)$/.exec(specifier)?.[1];
-  if (pkg && dirs[pkg] && root) return next(new URL(`${dirs[pkg]}/src/index.ts`, pathToFileURL(root.endsWith('/') ? root : `${root}/`)).href, context);
+  // `@agents-io/<pkg>` is its src/index.ts; a light entry, `@agents-io/<pkg>/lite`, its src/lite.ts.
+  const [, pkg, sub] = /^@agents-io\/([^/]+)(?:\/(lite))?$/.exec(specifier) ?? [];
+  if (pkg && dirs[pkg] && root) return next(new URL(`${dirs[pkg]}/src/${sub ?? 'index'}.ts`, pathToFileURL(root.endsWith('/') ? root : `${root}/`)).href, context);
   if (specifier.endsWith('.js') && (specifier.startsWith('.') || specifier.startsWith('file:')) && context.parentURL) {
     const url = new URL(specifier, context.parentURL);
     if (url.protocol === 'file:' && !existsSync(fileURLToPath(url))) {

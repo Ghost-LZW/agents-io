@@ -33,10 +33,9 @@ import {
   type TurnIndexInfo,
 } from './log.js';
 
-/** Current `log.sqlite` schema version written by this binary (TS-7). */
-export const SCHEMA_VERSION = 4;
-/** Oldest `SCHEMA_VERSION` binary guaranteed to safely read and write this DB (TS-7). */
-export const MIN_READER_VERSION = 1;
+import { MIN_READER_VERSION, SCHEMA_VERSION } from './schema-version.js';
+
+export { MIN_READER_VERSION, SCHEMA_VERSION };
 
 /** Row stored in `aio_schema_meta` (singleton row `id = 1`). */
 export interface SchemaMeta {

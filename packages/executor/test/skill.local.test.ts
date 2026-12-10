@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AIO_SKILL_NAME, removeSkill, statusSkill } from '@agents-io/protocol';
-import { aioLauncher, collectExecutorSkillOptions, main as execMain } from '../src/main.js';
+import { collectExecutorSkillOptions } from '../src/agent-tools.js';
+import { aioLauncher, main as execMain } from '../src/main.js';
 import { tmp } from './helpers.js';
 
 const CLEANUP: Array<() => Promise<void> | void> = [];

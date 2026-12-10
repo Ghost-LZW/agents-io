@@ -2,7 +2,6 @@ import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
-import { computeOwnKeeperFingerprint, computeSlotKeeperFingerprint } from '@agents-io/keeper';
 import {
   ConfigError,
   TokenError,
@@ -16,15 +15,14 @@ import {
 } from '@agents-io/kernel';
 import {
   KEEPER_PROTOCOL_VERSION,
-  PROTOCOL_VERSION,
   type DaemonToKeeperMsg,
   type HostSlotsStatus,
   type KeeperDrainReason,
   type KeeperToDaemonMsg,
   type ReplayProgress,
 } from '@agents-io/protocol';
-import { MIN_READER_VERSION, SCHEMA_VERSION } from '@agents-io/session';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
+import { getDaemonBuildInfo } from './host-info.js';
 import { DAEMON_REPO_ROOT, readReleaseVersion, resolveReleaseRoot } from './release.js';
 import { serveSkillHint } from './skill-cmd.js';
 import { Tenants, type TenantsHealthProbe } from './tenants.js';
@@ -46,16 +44,6 @@ export { readReleaseVersion, resolveReleaseRoot };
  *   on IPC `disconnect` if the keeper dies (`TS-8`).
  */
 
-export interface DaemonBuildInfo {
-  version: string;
-  protocolVersion: number;
-  schemaVersion: number;
-  minReaderVersion: number;
-  keeperProtocol: number;
-  keeperFingerprint?: string;
-  schemaOverridden: boolean;
-}
-
 export interface ServeOverrides {
   dataDir?: string;
   socket?: string;
@@ -69,70 +57,7 @@ export interface ServeKeeperOptions {
   overrides?: ServeOverrides;
 }
 
-let cachedPkgVersion: string | undefined;
-
-function readPackageVersion(): string {
-  if (cachedPkgVersion !== undefined) return cachedPkgVersion;
-  try {
-    const raw = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
-    cachedPkgVersion = typeof raw.version === 'string' && raw.version.length > 0 ? raw.version : '0.1.0';
-  } catch {
-    cachedPkgVersion = '0.1.0';
-  }
-  return cachedPkgVersion;
-}
-
-function parsePositiveIntEnv(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= 1 ? n : undefined;
-}
-
-/**
- * Resolve binary version & schema metadata.
- * Reads `<releaseRoot>/release.json` `"version"` when present, otherwise `package.json` version,
- * alongside `SCHEMA_VERSION` / `MIN_READER_VERSION`.
- * Test overrides (`AIO_TEST_SLOT_VERSION`, `AIO_TEST_SCHEMA_VERSION`, `AIO_TEST_MIN_READER_VERSION`)
- * are honored ONLY when `AIO_TEST_HOOKS=1` (matching SE-6).
- */
-export function getDaemonBuildInfo(env: NodeJS.ProcessEnv = process.env): DaemonBuildInfo {
-  const testHooks = testHooksFromEnv(env);
-  const vOverride = testHooks ? env.AIO_TEST_SLOT_VERSION?.trim() : undefined;
-  let version = vOverride || readReleaseVersion(env) || readPackageVersion();
-  let schemaVersion: number = SCHEMA_VERSION;
-  let minReaderVersion: number = MIN_READER_VERSION;
-  let schemaOverridden = false;
-
-  if (testHooks) {
-    const sOverride = parsePositiveIntEnv(env.AIO_TEST_SCHEMA_VERSION);
-    const mOverride = parsePositiveIntEnv(env.AIO_TEST_MIN_READER_VERSION);
-    if (sOverride !== undefined) {
-      schemaVersion = sOverride;
-      schemaOverridden = true;
-    }
-    if (mOverride !== undefined) {
-      minReaderVersion = mOverride;
-      schemaOverridden = true;
-    }
-  }
-
-  const fpOverride = testHooks ? env.AIO_TEST_KEEPER_FINGERPRINT?.trim() : undefined;
-  const releaseRoot = resolveReleaseRoot(env);
-  const keeperFingerprint =
-    fpOverride ||
-    (releaseRoot ? computeSlotKeeperFingerprint(releaseRoot) : undefined) ||
-    computeOwnKeeperFingerprint({ ownRoot: DAEMON_REPO_ROOT });
-
-  return {
-    version,
-    protocolVersion: PROTOCOL_VERSION,
-    schemaVersion,
-    minReaderVersion,
-    keeperProtocol: KEEPER_PROTOCOL_VERSION,
-    ...(keeperFingerprint ? { keeperFingerprint } : {}),
-    schemaOverridden,
-  };
-}
+export { getDaemonBuildInfo, type DaemonBuildInfo } from './host-info.js';
 
 /** Parse a `host:port` listen string for `--listen`. */
 function parseHostPort(spec: string): { host: string; port: number } {

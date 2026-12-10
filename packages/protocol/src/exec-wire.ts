@@ -1460,17 +1460,7 @@ export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowed
 
 // ---- Agent RPC over the executor link (feature `agent.rpc`) ---------------
 
-/** Bounded sizes, concurrency, and deadlines for `rpc` / `rpc.cancel` / `rpc.res`. */
-export const EXEC_RPC_LIMITS = {
-  maxRequestBytes: 256 * 1024,
-  maxResponseBytes: 512 * 1024,
-  maxInFlightPerLink: 64,
-  defaultDeadlineMs: 15_000,
-  maxPollWaitMs: 30_000,
-  pollWireMarginMs: 5_000,
-  clientConnectTimeoutMs: 5_000,
-  clientRpcMarginMs: 5_000,
-} as const;
+export { EXEC_RPC_LIMITS } from './constants.js';
 
 export const EXEC_RPC_ERROR_CODES = [
   'host_unreachable',

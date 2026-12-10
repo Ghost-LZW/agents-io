@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { DELIVERIES_LIMIT_MAX } from './constants.js';
 import { RequestNextAction, RequestWaitState, ResolvedBy } from './requests.js';
 
 /*
@@ -70,8 +71,7 @@ export const FeedDelivery = Type.Object(
 );
 export type FeedDelivery = Static<typeof FeedDelivery>;
 
-export const DELIVERIES_LIMIT_DEFAULT = 100;
-export const DELIVERIES_LIMIT_MAX = 500;
+export { DELIVERIES_LIMIT_DEFAULT, DELIVERIES_LIMIT_MAX } from './constants.js';
 
 export const DeliveriesListQueryFields = {
   itemKey: Type.Optional(Type.String({ minLength: 1 })),

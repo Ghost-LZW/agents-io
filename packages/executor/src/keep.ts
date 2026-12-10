@@ -10,15 +10,10 @@ import {
   resolveReleaseRoot,
   StageError,
 } from '@agents-io/keeper';
-import {
-  reachSocketPathFor,
-  registerRunningExecutor,
-  sessionFilesDir,
-  type HostSlotsStatus,
-} from '@agents-io/protocol';
-import { loadConfig } from './config.js';
+import type { HostSlotsStatus } from '@agents-io/protocol';
+import { reachSocketPathFor, registerRunningExecutor, sessionFilesDir } from '@agents-io/protocol/lite';
 import { defaultSlotsDir } from './paths.js';
-import { EXECUTOR_SLOT_PROFILE, getExecutorBuildInfo } from './serve-keeper.js';
+import { EXECUTOR_SLOT_PROFILE, getExecutorBuildInfo } from './slot-profile.js';
 
 export const DEFAULT_EXECUTOR_PROBATION_MS = 60_000;
 
@@ -244,6 +239,7 @@ export async function runCheckCommand(opts: {
 
   try {
     info = getExecutorBuildInfo(env);
+    const { loadConfig } = await import('./config.js');
     const cfg = await loadConfig(opts.configPath, env, {
       sessionFiles: sessionFilesDir(opts.stateDir),
       stateDir: opts.stateDir,

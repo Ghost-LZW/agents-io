@@ -1,5 +1,5 @@
 import type { Watch, WatchDraft } from '@agents-io/protocol';
-import { ConfigError } from '@agents-io/kernel';
+import { ConfigError } from '@agents-io/kernel/lite';
 
 /*
  * `key=value` watch specs shared by `aio-dev watch add` and the attach `/watch add`:

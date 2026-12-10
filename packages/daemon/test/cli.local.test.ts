@@ -62,9 +62,9 @@ describe('cli arguments', () => {
     expect(() => parseCli(['tail', '--from', 'x'])).toThrow(/cursor number/);
   });
 
-  it('--socket / $AIO_SOCKET pick the daemon without loading a config', () => {
-    expect(socketOf(parseCli(['tail', '--socket', '/x/aio.sock']))).toBe('/x/aio.sock');
-    expect(socketOf(parseCli(['tail']), { AIO_SOCKET: '/y/aio.sock' })).toBe('/y/aio.sock');
+  it('--socket / $AIO_SOCKET pick the daemon without loading a config', async () => {
+    expect(await socketOf(parseCli(['tail', '--socket', '/x/aio.sock']))).toBe('/x/aio.sock');
+    expect(await socketOf(parseCli(['tail']), { AIO_SOCKET: '/y/aio.sock' })).toBe('/y/aio.sock');
   });
 
   it('`aio tui-bridge` runs the bridge the Claude Code kind adds (`HarnessModule.cli`), which its terminal UI starts: outside one it says so and exits 2', async () => {

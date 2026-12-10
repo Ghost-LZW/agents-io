@@ -1,7 +1,8 @@
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import { watchOwnership, type HostSlotsStatus, type OwnershipWatch, type SlotId, type SlotState } from '@agents-io/protocol';
+import type { HostSlotsStatus, OwnershipWatch, SlotId, SlotState } from '@agents-io/protocol';
+import { watchOwnership } from '@agents-io/protocol/lite';
 import {
   ensurePrivateSocketDir,
   MAX_UNIX_SOCKET_PATH_BYTES,

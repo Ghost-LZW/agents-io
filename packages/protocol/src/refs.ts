@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { READ_PAGE_LIMIT_MAX } from './constants.js';
 
 /*
  * References between sessions (docs/design/session-references; docs/HOSTS.md §4.28; INVARIANTS RF).
@@ -54,9 +55,7 @@ export type RefReason = Static<typeof RefReason>;
 /** A handle: `rf_` and 10 base32 characters (Crockford's alphabet, lower case). */
 export const REF_HANDLE = /^rf_[0-9a-hjkmnp-tv-z]{10}$/;
 
-/** At most this many turns in one page (`limit`), and the default. */
-export const READ_PAGE_LIMIT_MAX = 20;
-export const READ_PAGE_LIMIT_DEFAULT = 10;
+export { READ_PAGE_LIMIT_MAX, READ_PAGE_LIMIT_DEFAULT } from './constants.js';
 
 /**
  * What `session.read` asks: a handle (`ref`) or a `target`, and which part: the brief (neither

@@ -33,7 +33,8 @@ import {
   parseByteSize,
   runLocalPreflight,
 } from './preflight.js';
-import { getDaemonBuildInfo, resolveDefaultSlotsDir } from './serve-keeper.js';
+import { HOST_USAGE, getDaemonBuildInfo, printHostVersion } from './host-info.js';
+import { resolveDefaultSlotsDir } from './serve-keeper.js';
 import { Tenants } from './tenants.js';
 import { parseDuration } from './watch-spec.js';
 
@@ -44,38 +45,7 @@ import { parseDuration } from './watch-spec.js';
  * `--wait-probation` are both clean booleans and `$AIO_TENANT` never hijacks host operations.
  */
 
-export const HOST_USAGE = `aio host — manage a two-slot agents-io host (keeper supervisor, updates, rollback)
-
-usage
-  aio host keep           [--slots-dir <dir>] [--config <path>] [--env-file <path>] [--token-file <path>]
-                          [--probation <dur>] [--seed <dir>] [--link]
-                          [--data-dir <dir>] [--socket <path>] [--console] [--listen <host:port>]
-  aio host status         [--slots-dir <dir>] [--socket <path>] [--config <path>] [--json]
-  aio host check          [<source>] [--config <path>] [--env-file <path>] [--against-schema <n>] [--json]
-  aio host preflight      [<source|a|b>] [--config <path>] [--env-file <path>] [--data-dir <dir>]
-                          [--slots-dir <dir>] [--against-schema <n>] [--max-snapshot-bytes <size>]
-                          [--timeout <dur>] [--sha256 <hex>] [--keep-snapshot] [--json]
-  aio host update <src>   [--wait] [--wait-probation] [--timeout <dur>] [--retry] [--force]
-                          [--probation <dur>] [--allow-irreversible-migration]
-                          [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
-                          [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]
-  aio host reload         [--wait] [--wait-probation] [--timeout <dur>] [--probation <dur>]
-                          [--skip-preflight] [--preflight-timeout <dur>] [--max-snapshot-bytes <size>]
-                          [--slots-dir <dir>] [--config <path>] [--data-dir <dir>] [--json]
-  aio host rollback       [--wait] [--wait-probation] [--timeout <dur>] [--slots-dir <dir>] [--json]
-  aio host restore-backup <dir> --to-slot <a|b> [--yes] [--slots-dir <dir>] [--json]
-  aio host version        [--json]
-  aio host keeper-reload  [--timeout <dur>] [--slots-dir <dir>] [--json]
-
-exit codes
-  0    success
-  1    operation failed / stepped back / check failed
-  2    usage, config, or source error
-  65   refused: version_failed, incompatible_rollback_schema, same_version, no_standby_slot, unsupported
-  69   no keeper listening and daemon unavailable or lacks host.slots
-  75   handover or keeper operation already in progress / keeper already running
-  124  timed out waiting for operation or reload
-  130  interrupted by SIGINT`;
+export { HOST_USAGE, printHostVersion } from './host-info.js';
 
 export const HOST_UPDATE_USAGE = `aio host update <source> — stage, preflight on a live-state snapshot, and hand over to the spare slot
 
@@ -125,32 +95,6 @@ function extractHostSubcommand(argv: readonly string[]): { sub?: string; subArgs
   const sub = after[subIdx]!;
   const subArgs = [...before, ...after.slice(0, subIdx), ...after.slice(subIdx + 1)];
   return { sub, subArgs };
-}
-
-/** Print `aio host version` / `aio --version` output. */
-export function printHostVersion(asJson: boolean, env: NodeJS.ProcessEnv = process.env): number {
-  const info = getDaemonBuildInfo(env);
-  if (asJson) {
-    console.log(
-      JSON.stringify(
-        {
-          version: info.version,
-          protocolVersion: info.protocolVersion,
-          schemaVersion: info.schemaVersion,
-          minReaderVersion: info.minReaderVersion,
-          keeperProtocol: info.keeperProtocol,
-          ...(info.keeperFingerprint ? { keeperFingerprint: info.keeperFingerprint } : {}),
-        },
-        null,
-        2,
-      ),
-    );
-  } else {
-    console.log(
-      `aio ${info.version} (protocol ${info.protocolVersion}, schema ${info.schemaVersion}, min-reader ${info.minReaderVersion}, keeper-protocol ${info.keeperProtocol})`,
-    );
-  }
-  return 0;
 }
 
 function parseDurOpt(raw: string | undefined, flag: string): number | undefined {
