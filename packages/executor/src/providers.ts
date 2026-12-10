@@ -543,8 +543,11 @@ function describeCodex(p: FoundProvider): void {
   const base = str(t.base_url);
   if (base) r.baseUrl = base;
   r.official = base === OPENAI;
+  const auth = codexAuthOf(t);
   const keyName = str(t.env_key);
-  if (keyName) r.keyFrom = keyName;
+  if (auth) r.keyFrom = 'auth command';
+  else if (str(t.experimental_bearer_token)) r.keyFrom = 'experimental_bearer_token';
+  else if (keyName) r.keyFrom = keyName;
   r.access = r.official ? 'api-key' : 'gateway';
   if (/ollama|localhost|127\.0\.0\.1/.test(base ?? '')) r.api = 'openai';
 }
@@ -1031,17 +1034,142 @@ async function askCodex(p: FoundProvider): Promise<{ models: ProviderModels; acc
     return { models: a.models ? { state: 'ok', ids, via: 'codex app-server model/list', at: Date.now() } : failed(a.error ?? 'codex app-server listed no models'), account };
   }
   const base = (r.baseUrl ?? OPENAI).replace(/\/+$/, '');
-  const keyName = str(c.table.env_key);
-  const key = keyName ? str(p.env[keyName]) : r.access === 'api-key' ? (str(c.auth.OPENAI_API_KEY) ?? str(p.env.OPENAI_API_KEY)) : undefined;
+  const url = codexUrl(`${base}/models`, c.table);
   const headers: Record<string, string> = {};
   if (isObject(c.table.http_headers)) for (const [k, v] of Object.entries(c.table.http_headers)) if (typeof v === 'string') headers[k] = v;
-  if (isObject(c.table.env_http_headers)) for (const [k, v] of Object.entries(c.table.env_http_headers)) if (typeof v === 'string' && p.env[v]) headers[k] = p.env[v]!;
-  if (key) headers.authorization = `Bearer ${key}`;
-  else if (keyName) return { models: failed(`${keyName} is not set in this machine's environment (Codex reads the key from it)`) };
-  const [a] = await fetchAsHarness(p.env, [{ url: `${base}/models`, headers }]);
-  if (a?.status !== 200) return { models: failed(httpWhy(a, `GET ${base}/models`)) };
+  if (isObject(c.table.env_http_headers)) for (const [k, v] of Object.entries(c.table.env_http_headers)) if (typeof v === 'string' && str(p.env[v])) headers[k] = p.env[v]!;
+  const k = await codexKey(p);
+  if ('error' in k) return { models: failed(k.error) };
+  const ask = (key: string | undefined) => fetchAsHarness(p.env, [{ url, headers: key ? { ...headers, authorization: `Bearer ${key}` } : headers }]);
+  let [a] = await ask(k.key);
+  // Codex's own retry: a 401 runs the auth command again, once, and asks with the new token.
+  if (a?.status === 401 && codexAuthOf(c.table)) {
+    const again = await codexKey(p, true);
+    if ('error' in again) return { models: failed(again.error) };
+    [a] = await ask(again.key);
+  }
+  const shownUrl = `${base}/models`;
+  if (a?.status !== 200) return { models: failed(httpWhy(a, `GET ${shownUrl}`)) };
   const ids = modelsFromBody(a.body);
-  return { models: ids ? { state: 'ok', ids, via: `GET ${base}/models`, at: Date.now() } : failed(`GET ${base}/models: an answer of another shape`) };
+  return { models: ids ? { state: 'ok', ids, via: `GET ${shownUrl}`, at: Date.now() } : failed(`GET ${shownUrl}: an answer of another shape`) };
+}
+
+/** A Codex provider's `query_params` on a URL (an Azure `api-version`), as Codex adds them to every request. */
+function codexUrl(url: string, table: Record<string, unknown>): string {
+  if (!isObject(table.query_params)) return url;
+  const u = new URL(url);
+  for (const [k, v] of Object.entries(table.query_params)) if (typeof v === 'string') u.searchParams.set(k, v);
+  return u.toString();
+}
+
+/** A Codex provider's `[model_providers.<id>.auth]`: the command that prints its bearer token, with Codex's defaults. */
+interface CodexAuthCommand {
+  command: string;
+  args: string[];
+  timeoutMs: number;
+  /** 0: the token is kept until a 401 asks for another. */
+  refreshMs: number;
+  cwd?: string;
+}
+
+/** Codex's defaults for an auth command (`timeout_ms`, `refresh_interval_ms`). */
+const CODEX_AUTH_TIMEOUT_MS = 5_000;
+const CODEX_AUTH_REFRESH_MS = 300_000;
+
+function codexAuthOf(table: Record<string, unknown>): CodexAuthCommand | undefined {
+  const a = table.auth;
+  if (!isObject(a)) return undefined;
+  const command = str(a.command);
+  if (!command) return undefined;
+  const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  const timeoutMs = num(a.timeout_ms, CODEX_AUTH_TIMEOUT_MS);
+  return {
+    command,
+    args: Array.isArray(a.args) ? a.args.filter((x): x is string => typeof x === 'string') : [],
+    timeoutMs: timeoutMs > 0 ? timeoutMs : CODEX_AUTH_TIMEOUT_MS,
+    refreshMs: num(a.refresh_interval_ms, CODEX_AUTH_REFRESH_MS),
+    ...(str(a.cwd) ? { cwd: str(a.cwd) } : {}),
+  };
+}
+
+/** Tokens an auth command printed, kept as Codex keeps them (by home, provider and command): never logged, never reported. */
+const codexTokens = new Map<string, { token: string; at: number }>();
+const codexTokenRuns = new Map<string, Promise<{ key: string } | { error: string }>>();
+
+/**
+ * A Codex provider's key, obtained as Codex obtains it: the auth command's output (kept
+ * `refresh_interval_ms`, run again on a 401 when `fresh`), else `experimental_bearer_token`, else the
+ * variable `env_key` names, else (OpenAI's own, with an API key) the key in `auth.json` or `OPENAI_API_KEY`.
+ */
+async function codexKey(p: FoundProvider, fresh = false): Promise<{ key?: string } | { error: string }> {
+  const c = p.codex!;
+  const t = c.table;
+  const auth = codexAuthOf(t);
+  if (auth) {
+    const id = `${p.homeAbs}\n${c.name}\n${JSON.stringify(auth)}`;
+    const had = codexTokens.get(id);
+    if (!fresh && had && (auth.refreshMs === 0 || Date.now() - had.at < auth.refreshMs)) return { key: had.token };
+    let run = codexTokenRuns.get(id);
+    if (!run) {
+      run = runCodexAuth(auth, p).then((r) => {
+        if ('key' in r) codexTokens.set(id, { token: r.key, at: Date.now() });
+        return r;
+      });
+      codexTokenRuns.set(id, run);
+      void run.finally(() => codexTokenRuns.delete(id));
+    }
+    return run;
+  }
+  const bearer = str(t.experimental_bearer_token);
+  if (bearer) return { key: bearer };
+  const keyName = str(t.env_key);
+  if (keyName) {
+    const v = str(p.env[keyName]);
+    return v ? { key: v } : { error: `${keyName} is not set in this machine's environment (Codex reads the key from it)` };
+  }
+  if (p.report.access === 'api-key') {
+    const v = str(c.auth.OPENAI_API_KEY) ?? str(p.env.OPENAI_API_KEY);
+    if (v) return { key: v };
+  }
+  return {};
+}
+
+/**
+ * Run an auth command as Codex runs it: a bare name found on the harness's PATH (the login shell's when
+ * the executor's lacks it), a relative path from `cwd` (the config home by default), the harness's
+ * environment, no input, `timeout_ms`; its trimmed output is the token. A failure says the command and
+ * how it failed, never what it printed.
+ */
+async function runCodexAuth(a: CodexAuthCommand, p: FoundProvider): Promise<{ key: string } | { error: string }> {
+  const cwd = a.cwd ? (isAbsolute(a.cwd) ? a.cwd : resolve(p.homeAbs, a.cwd)) : p.homeAbs;
+  const env: Record<string, string> = { ...p.env };
+  delete env.NODE_OPTIONS;
+  let program = a.command;
+  if (isAbsolute(program)) {
+    // as written
+  } else if (program.includes('/')) program = resolve(cwd, program);
+  else {
+    const exe = await resolveExecutableWithEnv(program, { env: { ...process.env, ...p.env } });
+    if (!exe) return { error: `the auth command \`${a.command}\` is not on this machine's PATH` };
+    program = exe.path;
+    if (exe.envPath) env.PATH = exe.envPath;
+  }
+  return new Promise((done) => {
+    execFile(program, a.args, { cwd, env, timeout: a.timeoutMs, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+      const what = `the auth command \`${a.command}\``;
+      if (err) {
+        const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null; code?: number | string };
+        if (e.killed || e.signal === 'SIGKILL') return done({ error: `${what} did not finish in ${a.timeoutMs} ms` });
+        if (typeof e.code === 'string') return done({ error: `${what} did not start (${e.code})` });
+        const out = String(stdout ?? '').trim();
+        const last = String(stderr ?? '').trim().split(/\r?\n/).pop()?.slice(0, 200);
+        const why = last && !(out && last.includes(out)) ? last : undefined;
+        return done({ error: `${what} exited with status ${e.code ?? '?'}${why ? `: ${why}` : ''}` });
+      }
+      const token = String(stdout).trim();
+      done(token ? { key: token } : { error: `${what} printed no token` });
+    });
+  });
 }
 
 /** A provider's models and (a subscription's) plan and usage, asked here now. */
