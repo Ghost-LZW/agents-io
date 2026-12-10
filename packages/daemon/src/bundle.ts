@@ -1,3 +1,4 @@
+import { alertmanagerChannelModule, type AlertmanagerChannelEntry } from '@agents-io/channel-alertmanager';
 import { httpWebhookChannelModule, type HttpWebhookChannelEntry, type HttpWebhookChannelSettings } from '@agents-io/channel-http-webhook';
 import { bridgeChannelModule, type BridgeChannelEntry } from '@agents-io/channel-jsonl-bridge';
 import { larkBotChannelModule, type LarkBotChannelEntry, type LarkBotChannelSettings } from '@agents-io/channel-lark-bot';
@@ -61,9 +62,10 @@ export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, co
  * open, until the owner's first `aio mail invite` or `aio mail join` turns it on.
  */
 export const builtinChannels = new ChannelRegistry(
-  [larkBotChannelModule, mailChannelModule, httpWebhookChannelModule, providerChannelModule, personaChannelModule, bridgeChannelModule, moduleChannelModule, mailboxChannelModule],
+  [alertmanagerChannelModule, larkBotChannelModule, mailChannelModule, httpWebhookChannelModule, providerChannelModule, personaChannelModule, bridgeChannelModule, moduleChannelModule, mailboxChannelModule],
   {
     defaultEvidence: {
+      [alertmanagerChannelModule.type]: 'caps',
       [larkBotChannelModule.type]: 'caps',
       [mailChannelModule.type]: 'caps',
       [httpWebhookChannelModule.type]: 'caps',
@@ -175,6 +177,7 @@ export { DEFAULT_EXTERNAL_MCP_PORT, type ExternalMcpClient, type ExternalMcpConf
 
 /** A built-in channel type's own keys, as written (`ChannelEntry` adds the keys every entry has). */
 export type BuiltinChannelEntry =
+  | AlertmanagerChannelEntry
   | LarkBotChannelEntry
   | MailChannelEntry
   | HttpWebhookChannelEntry
@@ -186,6 +189,7 @@ export type BuiltinChannelEntry =
 
 /** A built-in channel type's own keys, resolved (`ResolvedChannel` adds the keys every entry has and `account`). */
 export type BuiltinChannelSettings =
+  | AlertmanagerChannelEntry
   | LarkBotChannelSettings
   | MailChannelEntry
   | HttpWebhookChannelSettings
