@@ -8,6 +8,7 @@
     { "path": "packages/session" },
     { "path": "packages/keeper" },
     { "path": "packages/host-mcp" },
+    { "path": "channel/alertmanager" },
     { "path": "channel/http-webhook" },
     { "path": "channel/jsonl-bridge" },
     { "path": "channel/lark-bot" },
