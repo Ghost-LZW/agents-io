@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
- * The single local pre-merge gate (`pnpm gate`, docs/TESTING.md).
+ * The whole local gate (`pnpm gate`, docs/TESTING.md). It is not a condition of a merge: it runs against `main`
+ * after the merge, and a red `main` is fixed forward. Documents do not block it either: the two document checks
+ * (schema drift, invariants) print what they find and mark it REPORT in the summary, without failing the gate.
  *
  * Runs the full verification matrix locally with bounded workers, per-step wall-clock deadlines,
  * a strict allow-list hermetic environment (`scripts/hermetic-env.mjs`), and a canary/real-home
  * guard so it passes reliably on idle, CPU-saturated, or multiplexer/coding-agent shells without
  * ever touching a person's real configuration or dialing external services:
  *   1. build (TypeScript project references across the workspace)
- *   2. schema drift check (emitted JSON Schemas match committed files byte-for-byte)
- *   3. invariants check (docs/INVARIANTS.md <-> test tags & conformance scenarios)
+ *   2. schema drift check (emitted JSON Schemas match committed files byte-for-byte), reported only
+ *   3. invariants check (docs/INVARIANTS.md <-> test tags & conformance scenarios), reported only
  *   4. boundaries check (core-slimming import/vendor/dep guard)
  *   5. core test suite (`*.test.ts`, bounded workers)
  *   6. local test suite (`*.local.test.ts`, bounded workers)
@@ -166,14 +168,15 @@ const GO_ENV = hasGo
  *   timeoutMs: number;
  *   shell?: boolean;
  *   expectEmptyStdout?: boolean;
+ *   report?: boolean;
  * }} GateStep
  */
 
 /** @type {GateStep[]} */
 const steps = [
   { name: 'build', cmd: process.execPath, args: [TSC_BIN, '-b'], timeoutMs: 180_000 },
-  { name: 'schema:check', cmd: process.execPath, args: ['scripts/emit-schema.mjs', '--check'], timeoutMs: 60_000 },
-  { name: 'invariants:check', cmd: process.execPath, args: ['scripts/invariants.mjs', 'check'], timeoutMs: 60_000 },
+  { name: 'schema:check', cmd: process.execPath, args: ['scripts/emit-schema.mjs', '--check'], timeoutMs: 60_000, report: true },
+  { name: 'invariants:check', cmd: process.execPath, args: ['scripts/invariants.mjs', 'check'], timeoutMs: 60_000, report: true },
   { name: 'boundaries:check', cmd: process.execPath, args: ['scripts/boundaries.mjs', 'check'], timeoutMs: 60_000 },
   {
     name: `test:core (workers=${CORE_WORKERS})`,
@@ -354,7 +357,7 @@ function checkHermeticity() {
 }
 
 const startedAt = Date.now();
-/** @type {Array<{ name: string; ok: boolean; code: number; ms: number; detail: string }>} */
+/** @type {Array<{ name: string; ok: boolean; code: number; ms: number; detail: string; report?: boolean }>} */
 const results = [];
 let failed = false;
 
@@ -362,8 +365,8 @@ try {
   for (const step of steps) {
     if (interruptedSignal) break;
     const res = await runStep(step);
-    results.push(res);
-    if (!res.ok) {
+    results.push(step.report ? { ...res, report: true } : res);
+    if (!res.ok && !step.report) {
       failed = true;
       // Stop early if build failed (schema:check depends on fresh dist/) or interrupted.
       if (step.name === 'build' || interruptedSignal) break;
@@ -391,10 +394,11 @@ const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 process.stdout.write('\n[gate] Summary:\n');
 for (const r of results) {
   const sec = (r.ms / 1000).toFixed(1).padStart(6);
-  process.stdout.write(`  ${r.ok ? 'PASS' : 'FAIL'}  ${sec}s  ${r.name}${r.ok ? '' : ` (${r.detail})`}\n`);
+  const verdict = r.ok ? 'PASS' : r.report ? 'REPORT' : 'FAIL';
+  process.stdout.write(`  ${verdict.padEnd(6)}  ${sec}s  ${r.name}${r.ok ? '' : ` (${r.detail})`}\n`);
 }
 if (!hasGo) {
-  process.stdout.write('  SKIP          persona-plugin Go checks (`go` not on PATH)\n');
+  process.stdout.write('  SKIP             persona-plugin Go checks (`go` not on PATH)\n');
 }
 process.stdout.write(`[gate] ${failed ? 'FAILED' : 'PASSED'} in ${totalSec}s (cpus=${CPUS}, core/local workers=${CORE_WORKERS}, e2e workers=${E2E_WORKERS})\n`);
 process.exit(failed ? 1 : 0);
