@@ -1402,6 +1402,77 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(byPid.has(499)).toBe(false);
   });
 
+  it('Codex TUI on a managed app-server that still holds an exited TUI\'s conversation in the same cwd: never that one, its own once it is written, and two TUIs on one server each keep the one born with it', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-home');
+    const app = join(base, 'app');
+    const app2 = join(base, 'app2');
+    for (const d of [app, app2]) mkdirSync(d, { recursive: true });
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '11');
+    mkdirSync(dayDir, { recursive: true });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const start = nowSec - 1000;
+    const writeRollout = (id: string, cwd: string, metaSec: number, mtimeSec: number) => {
+      const p = join(dayDir, `rollout-${id}.jsonl`);
+      const lines = [
+        { timestamp: new Date(metaSec * 1000).toISOString(), type: 'session_meta', payload: { id, cwd, timestamp: new Date(metaSec * 1000).toISOString(), originator: 'codex-tui' } },
+        { timestamp: new Date((metaSec + 1) * 1000).toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      ];
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      utimesSync(p, new Date(mtimeSec * 1000), new Date(mtimeSec * 1000));
+      return p;
+    };
+    const id = (n: number) => `01a26000-0000-7000-8000-0000000000${String(n).padStart(2, '0')}`;
+    // The server loaded this one two days ago for a TUI that has exited, and keeps it.
+    const stale = writeRollout(id(1), app, start - 2 * 86400, start - 36000);
+    const fakes: FakeProc[] = [
+      { pid: 20, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 21, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 22, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 401, ppid: 20, startSec: start, command: 'codex --yolo' },
+      { pid: 500, ppid: 1, tty: null, startSec: start - 3 * 86400, command: '/home/u/.codex/packages/app-server-daemon/releases/0.175.0/bin/codex app-server --listen unix:// --managed-daemon' },
+    ];
+    let held = [stale];
+    const opts: ConstructorParameters<typeof Discovery>[0] = {
+      claudeConfigDirs: [],
+      codexHomes: [codexHome],
+      agyHomes: [],
+      herdr: 'off',
+      ps: () => psText(fakes),
+      home: base,
+      cwdRoots: [base],
+      now: () => nowSec * 1000,
+      openFiles: (pid) => (pid === 500 ? { files: held } : { cwd: pid === 403 ? app2 : app, files: [] }),
+      codexServerLinks: (clients) => new Map(clients.map((c) => [c, [500]])),
+    };
+    const d = new Discovery(opts);
+    const byPid = async () => new Map((await d.scan()).map((l) => [l.pid, l.entry]));
+    // Started, nothing sent yet: the server holds only the old conversation, which is not its.
+    expect((await byPid()).get(401)).toMatchObject({ bound: false });
+    // Its first message: its rollout, born with it, is held too; it is its own, and stays.
+    const live = writeRollout(id(2), app, start + 1, nowSec - 5);
+    held = [stale, live];
+    for (let i = 0; i < 2; i++) expect((await byPid()).get(401)).toMatchObject({ bound: true, nativeId: id(2) });
+
+    // A second TUI on the same server in the same cwd, and one in another cwd: each keeps the one born with it,
+    // whichever was written last.
+    fakes.push({ pid: 402, ppid: 21, startSec: start + 600, command: 'codex' }, { pid: 403, ppid: 22, startSec: start + 700, command: 'codex' });
+    const second = writeRollout(id(3), app, start + 601, nowSec - 2);
+    const third = writeRollout(id(4), app2, start + 702, nowSec - 1);
+    held = [stale, live, second, third];
+    for (let i = 0; i < 2; i++) {
+      const m = await byPid();
+      expect(m.get(401)).toMatchObject({ bound: true, nativeId: id(2) });
+      expect(m.get(402)).toMatchObject({ bound: true, nativeId: id(3) });
+      expect(m.get(403)).toMatchObject({ bound: true, nativeId: id(4) });
+    }
+    // A fresh executor (no table) tells the same from the same processes.
+    const fresh = new Discovery(opts);
+    const m = new Map((await fresh.scan()).map((l) => [l.pid, l.entry]));
+    expect(m.get(401)).toMatchObject({ bound: true, nativeId: id(2) });
+    expect(m.get(402)).toMatchObject({ bound: true, nativeId: id(3) });
+  });
+
   it('a refusal among several conversations names them, the last written first, on the binding', () => {
     const b = new Binder();
     const p1 = proc(1, { kind: 'codex' });

@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { authoritativeConversationId, canonicalHarnessKind, type ExecObservedChild } from '@agents-io/protocol';
 import { base32 } from '../ids.js';
-import { Binder, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
+import { Binder, WINDOW_SEC, type BindCandidate, type BindChoice, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 
 /*
@@ -986,7 +986,7 @@ export class Discovery {
     // holds no rollout, follow its unix sockets to the app-servers it talks to and take the rollouts
     // they hold: the same rule as a TUI's own open rollout, applied to the process that holds it
     // (resolved after the loop, once every other process's explicit id is known).
-    const serverRollouts = new Map<number, Array<{ id: string; path: string; cwd?: string }>>();
+    const serverRollouts = new Map<number, ServerRollout[]>();
     const needy = codexRawOpen ? [...codexTreePids].filter(([outer]) => !codexOpenMap.get(outer)?.files.length) : [];
     const serverRows = needy.length ? rows.filter((row) => isCodexAppServer(row.command) && !ancestry(row, byPid).agentsIo) : [];
     if (serverRows.length) {
@@ -1000,27 +1000,33 @@ export class Discovery {
       const linked = [...new Set([...links.values()].flat())];
       if (linked.length) {
         const opened = await this.readCodexOpenFilesBatchWithStatus(linked);
-        const bySrv = new Map<number, Array<{ id: string; path: string; cwd?: string }>>();
+        const bySrv = new Map<number, ServerRollout[]>();
         for (const sp of linked) {
-          const list: Array<{ id: string; path: string; cwd?: string }> = [];
+          const list: ServerRollout[] = [];
           for (const f of opened.map.get(sp)?.files ?? []) {
             const real = realFile(f);
             if (!real || !this.isCodexRolloutPath(real)) continue;
             const m = codexRolloutMeta(real);
             if (!m?.id || m.notOurs || m.subagent || !SESSION_ID.test(m.id) || list.some((x) => x.id === m.id)) continue;
-            list.push({ id: m.id, path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
+            let st: { birthtimeMs: number; mtimeMs: number };
+            try {
+              st = statSync(real);
+            } catch {
+              continue;
+            }
+            list.push({ id: m.id, path: real, ...(m.cwd ? { cwd: m.cwd } : {}), birthSec: m.metaSec ?? (st.birthtimeMs || st.mtimeMs) / 1000, mtimeSec: st.mtimeMs / 1000 });
           }
           bySrv.set(sp, list);
         }
         for (const [outer, tree] of needy) {
-          const got: Array<{ id: string; path: string; cwd?: string }> = [];
+          const got: ServerRollout[] = [];
           for (const pid of tree) for (const sp of links.get(pid) ?? []) for (const r of bySrv.get(sp) ?? []) if (!got.some((x) => x.id === r.id)) got.push(r);
           if (got.length) serverRollouts.set(outer, got);
         }
       }
     }
     /** TUIs whose conversation the app-server they talk to holds: resolved after every other explicit id is known. */
-    const serverHeld: Array<{ p: BindProc; cands: Array<{ id: string; path: string }>; hint?: string; unavailable: boolean }> = [];
+    const serverHeld: ServerHeld[] = [];
     // Pre-scan live agy processes so we can detect when herdr reports a colliding workspace id across
     // multiple agy panes, while still allowing a non-colliding herdr id to supersede argv after /clear.
     const agyHerdrCounts = new Map<string, number>();
@@ -1288,10 +1294,17 @@ export class Discovery {
           if (held.size > 0) this.codexSawOpenRollout.add(owner);
           const openClosedAll = this.codexSawOpenRollout.has(owner) && !codexRawOpen?.unavailable && open !== undefined && held.size === 0;
           const resolvedHerdrId = herdrId ?? codexParentId;
-          // Rollouts the app-server this TUI talks to holds, in the TUI's own cwd (a shared server serves several).
+          // Rollouts the app-server this TUI talks to holds, in the TUI's own cwd (a shared server serves several),
+          // born since the TUI started or written since: a managed server keeps the conversations of TUIs that
+          // have exited loaded, and one neither born nor written since this TUI started is not its (§3.3).
           const viaServer =
             held.size === 0 && !anc.agentsIo
-              ? (serverRollouts.get(row.pid) ?? []).filter((r) => r.cwd !== undefined && (r.cwd === p.cwd || (p.cwdReal !== undefined && realOrSelf(r.cwd) === p.cwdReal)))
+              ? (serverRollouts.get(row.pid) ?? []).filter(
+                  (r) =>
+                    r.cwd !== undefined &&
+                    (r.cwd === p.cwd || (p.cwdReal !== undefined && realOrSelf(r.cwd) === p.cwdReal)) &&
+                    (r.birthSec >= row.startSec - WINDOW_SEC || r.mtimeSec > row.startSec),
+                )
               : [];
           if (held.size === 1) {
             const [id, info] = [...held.entries()][0]!;
@@ -1401,16 +1414,15 @@ export class Discovery {
       }
     }
     // A conversation an app-server holds is a TUI's when no other live process holds it explicitly and
-    // no other TUI talking to a server there could have it too; else the TUI falls through to its argv
-    // id, or to the guess (Binder rule 3).
-    const serverLeft = serverHeld.map((h) => ({ h, ids: h.cands.filter((c) => !directHolders.has(`codex:${c.id}`)) }));
-    const serverWanted = new Map<string, number>();
-    for (const { ids } of serverLeft) for (const c of ids) serverWanted.set(c.id, (serverWanted.get(c.id) ?? 0) + 1);
-    for (const { h, ids } of serverLeft) {
-      if (ids.length === 1 && serverWanted.get(ids[0]!.id) === 1) {
-        h.p.explicitId = ids[0]!.id;
+    // no other TUI talking to a server there could have it too (`resolveServerHeld`); else the TUI falls
+    // through to its argv id, or to the guess (Binder rule 3).
+    const resolved = resolveServerHeld(serverHeld, procs, directHolders);
+    for (const h of serverHeld) {
+      const c = resolved.get(h);
+      if (c) {
+        h.p.explicitId = c.id;
         const m = meta.get(h.p.owner);
-        if (m) m.openPath = ids[0]!.path;
+        if (m) m.openPath = c.path;
       } else if (h.hint) h.p.explicitId = h.hint;
       else if (h.unavailable) h.p.evidenceUnavailable = true;
     }
@@ -2822,6 +2834,46 @@ export async function readProcOpenCodexFilesBatchWithStatus(
     return { map: out, unavailable };
   }
   return { map: out, unavailable };
+}
+
+/** A rollout a `codex app-server` holds open: its id, path, `session_meta` cwd, birth and last write (epoch s). */
+export interface ServerRollout {
+  id: string;
+  path: string;
+  cwd?: string;
+  birthSec: number;
+  mtimeSec: number;
+}
+
+/** A Codex TUI whose own processes hold no rollout, and the rollouts the app-servers it talks to hold in its cwd. */
+export interface ServerHeld {
+  p: BindProc;
+  cands: ServerRollout[];
+  hint?: string;
+  unavailable: boolean;
+}
+
+/**
+ * Which server-held rollout is each TUI's (§3.3, OV-2: never a guess between two). Not one another
+ * live process holds explicitly (`directHolders`, `codex:<id>`). One born within `WINDOW_SEC` after
+ * exactly one live Codex there started is that one's: it began it, so no other TUI has it. Then a TUI
+ * left with exactly one, which no other TUI could have, has that one. Every other TUI gets none here.
+ */
+export function resolveServerHeld(entries: readonly ServerHeld[], procs: readonly BindProc[], directHolders: ReadonlySet<string>): Map<ServerHeld, ServerRollout> {
+  const out = new Map<ServerHeld, ServerRollout>();
+  const sets = new Map(entries.map((h) => [h, h.cands.filter((c) => !directHolders.has(`codex:${c.id}`))]));
+  const sameCwd = (a: BindProc, b: BindProc) => a.cwd === b.cwd || (a.cwdReal !== undefined && a.cwdReal === b.cwdReal);
+  const born = new Map<string, { c: ServerRollout; p: BindProc }>();
+  for (const [h, list] of sets) for (const c of list) if (!born.has(c.id)) born.set(c.id, { c, p: h.p });
+  for (const { c, p } of born.values()) {
+    const starters = procs.filter((q) => q.kind === 'codex' && !q.notOurs && !q.agentsIo && sameCwd(q, p) && q.startSec >= c.birthSec - WINDOW_SEC && q.startSec <= c.birthSec);
+    if (starters.length !== 1) continue;
+    for (const [h, list] of sets) if (h.p.owner !== starters[0]!.owner) sets.set(h, list.filter((x) => x.id !== c.id));
+  }
+  const wanted = new Map<string, number>();
+  for (const list of sets.values()) for (const c of list) wanted.set(c.id, (wanted.get(c.id) ?? 0) + 1);
+  for (const [h, list] of sets) if (list.length === 1 && wanted.get(list[0]!.id) === 1) out.set(h, list[0]!);
+  return out;
 }
 
 /**
