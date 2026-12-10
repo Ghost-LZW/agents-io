@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -10,6 +11,7 @@ import {
   openSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   symlinkSync,
@@ -606,6 +608,7 @@ export interface SlotsLockOptions {
 export interface SlotsLockHandle {
   readonly path: string;
   readonly ino: number;
+  readonly token: string;
   release(): void;
 }
 
@@ -633,21 +636,202 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function tryUnlinkIfSameInode(filePath: string, expectedIno: number): boolean {
+interface LockFileSnapshot {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  raw: string;
+  pid?: number;
+  startedAt?: number;
+  token?: string;
+  fingerprint: string;
+}
+
+const MAX_LOCK_FILE_BYTES = 16 * 1024;
+
+function computeLockFingerprint(dev: number, ino: number, raw: string): string {
+  return createHash('sha256').update(`${dev}:${ino}:${raw}`).digest('hex').slice(0, 24);
+}
+
+/**
+ * Atomically read a lock file's `(dev, ino, mtimeMs)` and content from the same open file
+ * descriptor (`O_NOFOLLOW`), avoiding path-based `lstatSync` + `readFileSync` TOCTOU races.
+ */
+function readLockFileSnapshot(filePath: string): LockFileSnapshot | null {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
   try {
-    const st = lstatSync(filePath);
-    if (st.ino !== expectedIno) return false;
-    unlinkSync(filePath);
-    return true;
+    fd = openSync(filePath, flags);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP') {
+      try {
+        const st = lstatSync(filePath);
+        return {
+          dev: st.dev,
+          ino: st.ino,
+          mtimeMs: st.mtimeMs,
+          raw: '',
+          fingerprint: computeLockFingerprint(st.dev, st.ino, ''),
+        };
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  let st: ReturnType<typeof fstatSync>;
+  let raw = '';
+  try {
+    st = fstatSync(fd);
+    const buf = Buffer.allocUnsafe(MAX_LOCK_FILE_BYTES);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    raw = buf.subarray(0, offset).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
+  }
+
+  let pid: number | undefined;
+  let startedAt: number | undefined;
+  let token: string | undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length > 0) {
+    try {
+      const obj: unknown = JSON.parse(trimmed);
+      if (isPlainObject(obj)) {
+        if (isPositiveInt(obj.pid)) pid = obj.pid;
+        if (typeof obj.startedAt === 'number' && Number.isFinite(obj.startedAt)) startedAt = obj.startedAt;
+        if (typeof obj.token === 'string' && obj.token.length > 0) token = obj.token;
+      }
+    } catch {
+      // Corrupt or partially written lock file; handled by caller via grace window.
+    }
+  }
+
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    mtimeMs: st.mtimeMs,
+    raw,
+    pid,
+    startedAt,
+    token,
+    fingerprint: computeLockFingerprint(st.dev, st.ino, raw),
+  };
+}
+
+function lockSnapshotsMatch(actual: LockFileSnapshot, expected: Pick<LockFileSnapshot, 'dev' | 'ino' | 'raw' | 'token'>): boolean {
+  if (actual.dev !== expected.dev || actual.ino !== expected.ino) return false;
+  if (expected.token !== undefined) {
+    return actual.token === expected.token;
+  }
+  return actual.raw === expected.raw;
+}
+
+function lockReapPath(slotsDir: string, fingerprint: string): string {
+  return join(slotsDir, `.lock.reap.${fingerprint}`);
+}
+
+/**
+ * Unlink `lockFile` ONLY if it still represents the exact lock instance `expected`
+ * (matching `(dev, ino)` AND unique `token` / exact content — immune to immediate inode reuse
+ * on ext4), serialized via a per-instance `O_EXCL` claim file so concurrent stale recoverers
+ * and a waking stale holder's `release()` cannot race to unlink a newly acquired live lock.
+ */
+function tryUnlinkLockIfMatching(
+  slotsDir: string,
+  lockFile: string,
+  expected: Pick<LockFileSnapshot, 'dev' | 'ino' | 'raw' | 'token' | 'fingerprint'>,
+  opts: {
+    mode: 'release' | 'recover';
+    nowFn: () => number;
+    aliveFn?: (pid: number) => boolean;
+    staleAfterMs?: number;
+  },
+): boolean {
+  const before = readLockFileSnapshot(lockFile);
+  if (!before) return opts.mode === 'recover';
+  if (!lockSnapshotsMatch(before, expected)) return false;
+
+  const reapFile = lockReapPath(slotsDir, expected.fingerprint);
+  let reapAcquired = false;
+  try {
+    const reapFd = openSync(reapFile, 'wx', 0o600);
+    reapAcquired = true;
+    try {
+      const claim = JSON.stringify({ pid: process.pid, startedAt: opts.nowFn() }) + '\n';
+      writeSync(reapFd, claim, undefined, 'utf8');
+    } finally {
+      closeSync(reapFd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' && opts.mode === 'recover') {
+      // Clean up a crashed reaper's claim file if its PID is dead or it has expired.
+      const reapSnap = readLockFileSnapshot(reapFile);
+      if (reapSnap) {
+        const now = opts.nowFn();
+        const reapStaleMs = Math.min(5_000, Math.max(500, opts.staleAfterMs ?? DEFAULT_LOCK_STALE_MS));
+        const reapDead =
+          (reapSnap.pid !== undefined && opts.aliveFn !== undefined && !opts.aliveFn(reapSnap.pid)) ||
+          (reapSnap.startedAt !== undefined && now - reapSnap.startedAt > reapStaleMs) ||
+          (reapSnap.pid === undefined && now - reapSnap.mtimeMs > 500);
+        if (reapDead) {
+          const checkAgain = readLockFileSnapshot(reapFile);
+          if (checkAgain && lockSnapshotsMatch(checkAgain, reapSnap)) {
+            try {
+              unlinkSync(reapFile);
+            } catch {
+              // Another process already removed it.
+            }
+          }
+        }
+      }
+    }
     return false;
+  }
+
+  try {
+    const fresh = readLockFileSnapshot(lockFile);
+    if (!fresh) return opts.mode === 'recover';
+    if (!lockSnapshotsMatch(fresh, expected)) return false;
+    try {
+      unlinkSync(lockFile);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return opts.mode === 'recover';
+      return false;
+    }
+  } finally {
+    if (reapAcquired) {
+      try {
+        unlinkSync(reapFile);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
   }
 }
 
 /**
  * Acquire the `O_EXCL` staging/promotion `.lock` in `<slotsDir>` (`0600`), recovering stale
- * locks (dead PID `ESRCH` or age > `staleAfterMs`) via inode-checked unlink.
+ * locks (dead PID `ESRCH` or age > `staleAfterMs`) via identity-verified (`dev`, `ino`, unique
+ * `token`/content) and claim-serialized unlink so inode reuse (e.g. on ext4) cannot delete a
+ * live holder's lock.
  */
 export async function acquireSlotsLock(slotsDir: string, opts: SlotsLockOptions = {}): Promise<SlotsLockHandle> {
   ensureSlotsDir(slotsDir);
@@ -664,72 +848,95 @@ export async function acquireSlotsLock(slotsDir: string, opts: SlotsLockOptions 
 
   for (;;) {
     try {
-      let ino: number;
       const fd = openSync(lockFile, 'wx', 0o600);
+      let dev: number;
+      let ino: number;
+      const token = randomBytes(16).toString('hex');
+      const body = JSON.stringify({ pid: process.pid, startedAt: nowFn(), token }) + '\n';
       try {
-        const body = JSON.stringify({ pid: process.pid, startedAt: nowFn() }) + '\n';
         writeSync(fd, body, undefined, 'utf8');
-        ino = fstatSync(fd).ino;
-      } finally {
-        closeSync(fd);
+        const st = fstatSync(fd);
+        dev = st.dev;
+        ino = st.ino;
+      } catch (writeErr) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+        throw writeErr;
       }
       try {
         chmodSync(lockFile, 0o600);
       } catch {
         // Ignore on unsupported filesystems.
       }
+      const expected = {
+        dev,
+        ino,
+        raw: body,
+        token,
+        fingerprint: computeLockFingerprint(dev, ino, body),
+      };
       let released = false;
       return {
         path: lockFile,
         ino,
+        token,
         release() {
           if (released) return;
           released = true;
-          tryUnlinkIfSameInode(lockFile, ino);
+          try {
+            tryUnlinkLockIfMatching(slotsDir, lockFile, expected, {
+              mode: 'release',
+              nowFn,
+            });
+          } finally {
+            // Keep the open fd until after release finishes so the kernel cannot reuse `ino`
+            // while this handle is still live.
+            try {
+              closeSync(fd);
+            } catch {
+              // Ignore close error.
+            }
+          }
         },
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
 
-    // Lock exists: inspect metadata and inode to check for staleness.
-    let statIno: number | undefined;
-    let statMtimeMs = 0;
-    let parsed: { pid?: unknown; startedAt?: unknown } | null = null;
-    try {
-      const st = lstatSync(lockFile);
-      statIno = st.ino;
-      statMtimeMs = st.mtimeMs;
-      const raw = readFileSync(lockFile, 'utf8').trim();
-      if (raw.length > 0) {
-        const obj: unknown = JSON.parse(raw);
-        if (isPlainObject(obj)) parsed = obj;
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      // Corrupt or partially written lock file; treat as corrupt below.
-    }
+    // Lock exists: atomically inspect metadata, token, and `(dev, ino)` from a single open fd.
+    const snap = readLockFileSnapshot(lockFile);
+    if (!snap) continue;
 
     const currentNow = nowFn();
     let stale = false;
 
-    if (parsed && isPositiveInt(parsed.pid) && typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)) {
-      lastHolderPid = parsed.pid;
-      lastStartedAt = parsed.startedAt;
-      const age = currentNow - parsed.startedAt;
-      if (!aliveFn(parsed.pid) || age > staleAfterMs) {
+    if (snap.pid !== undefined && snap.startedAt !== undefined) {
+      lastHolderPid = snap.pid;
+      lastStartedAt = snap.startedAt;
+      const age = currentNow - snap.startedAt;
+      if (!aliveFn(snap.pid) || age > staleAfterMs) {
         stale = true;
       }
-    } else if (statIno !== undefined) {
+    } else {
       // Unparseable/empty lock file: allow a short write window (500 ms) before treating as stale.
-      const fileAge = currentNow - statMtimeMs;
+      const fileAge = currentNow - snap.mtimeMs;
       if (fileAge > Math.min(500, staleAfterMs)) {
         stale = true;
       }
     }
 
-    if (stale && statIno !== undefined) {
-      if (tryUnlinkIfSameInode(lockFile, statIno)) {
+    if (stale) {
+      if (
+        tryUnlinkLockIfMatching(slotsDir, lockFile, snap, {
+          mode: 'recover',
+          nowFn,
+          aliveFn,
+          staleAfterMs,
+        })
+      ) {
         continue;
       }
     }

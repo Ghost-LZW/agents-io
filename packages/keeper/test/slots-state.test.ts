@@ -198,14 +198,95 @@ describe('slots state, locking, and crash settlement', () => {
     const acquiredIno = recoveredAge.ino;
     expect(lstatSync(lockFile).ino).toBe(acquiredIno);
 
-    // Replace lock file with a different inode; calling release() on old handle must NOT unlink the new file!
+    // Replace lock file externally; calling release() on old handle must NOT unlink the new file,
+    // regardless of whether the filesystem reuses inode numbers (ext4 vs APFS).
     rmSync(lockFile);
-    writeFileSync(lockFile, JSON.stringify({ pid: 12345, startedAt: Date.now() }), { mode: 0o600 });
-    const newIno = lstatSync(lockFile).ino;
-    expect(newIno).not.toBe(acquiredIno);
+    writeFileSync(lockFile, JSON.stringify({ pid: 12345, startedAt: Date.now(), token: 'external-holder' }), {
+      mode: 0o600,
+    });
     recoveredAge.release();
     expect(existsSync(lockFile)).toBe(true);
-    expect(lstatSync(lockFile).ino).toBe(newIno);
+    expect(JSON.parse(readFileSync(lockFile, 'utf8')).token).toBe('external-holder');
+    rmSync(lockFile);
+
+    // Scenario A: Stale lock holder wakes up and calls release() AFTER another holder recovered
+    // the expired lock (even on filesystems like ext4 that immediately reuse freed inodes).
+    let clockOffset = 0;
+    const movingClock = () => Date.now() + clockOffset;
+    const staleHolderA = await acquireSlotsLock(slotsDir, {
+      now: movingClock,
+      staleAfterMs: 1_000,
+      waitTimeoutMs: 50,
+    });
+    clockOffset = 5_000;
+    const liveHolderB = await acquireSlotsLock(slotsDir, {
+      now: movingClock,
+      staleAfterMs: 1_000,
+      waitTimeoutMs: 200,
+      isPidAlive: () => true,
+    });
+    expect(liveHolderB.token).not.toBe(staleHolderA.token);
+    // Old holder A releases -> must NOT delete live holder B's lock!
+    staleHolderA.release();
+    expect(existsSync(lockFile)).toBe(true);
+    expect(JSON.parse(readFileSync(lockFile, 'utf8')).token).toBe(liveHolderB.token);
+    // Third caller C must still be blocked while B holds the lock.
+    await expect(
+      acquireSlotsLock(slotsDir, {
+        now: movingClock,
+        staleAfterMs: 1_000,
+        waitTimeoutMs: 60,
+        pollMs: 10,
+        isPidAlive: () => true,
+      }),
+    ).rejects.toBeInstanceOf(SlotsLockError);
+    liveHolderB.release();
+    expect(existsSync(lockFile)).toBe(false);
+
+    // Scenario B: Concurrent stale dead-PID recovery race with immediate inode reuse — Recoverer C
+    // reads a dead lock, and before C unlinks it, Recoverer B unlinks the dead lock and creates its
+    // own live lock (which reuses the exact same inode on Linux ext4). C must NOT unlink B's live
+    // lock as stale!
+    writeFileSync(lockFile, JSON.stringify({ pid: 999_999_999, startedAt: Date.now() }) + '\n', { mode: 0o600 });
+    let injected = false;
+    await expect(
+      acquireSlotsLock(slotsDir, {
+        waitTimeoutMs: 60,
+        pollMs: 10,
+        isPidAlive: (pid) => {
+          if (pid === 999_999_999 && !injected) {
+            injected = true;
+            rmSync(lockFile);
+            writeFileSync(
+              lockFile,
+              JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'live-holder-b' }) + '\n',
+              { mode: 0o600 },
+            );
+          }
+          return pid === process.pid;
+        },
+      }),
+    ).rejects.toBeInstanceOf(SlotsLockError);
+    expect(existsSync(lockFile)).toBe(true);
+    expect(JSON.parse(readFileSync(lockFile, 'utf8')).token).toBe('live-holder-b');
+    rmSync(lockFile);
+
+    // Concurrent contention on a stale dead-PID lock: strictly one recoverer wins mutual exclusion.
+    writeFileSync(lockFile, JSON.stringify({ pid: 999_999_998, startedAt: Date.now() }) + '\n', { mode: 0o600 });
+    const raceResults = await Promise.allSettled([
+      acquireSlotsLock(slotsDir, { waitTimeoutMs: 80, pollMs: 10, isPidAlive: (p) => p === process.pid }),
+      acquireSlotsLock(slotsDir, { waitTimeoutMs: 80, pollMs: 10, isPidAlive: (p) => p === process.pid }),
+      acquireSlotsLock(slotsDir, { waitTimeoutMs: 80, pollMs: 10, isPidAlive: (p) => p === process.pid }),
+      acquireSlotsLock(slotsDir, { waitTimeoutMs: 80, pollMs: 10, isPidAlive: (p) => p === process.pid }),
+    ]);
+    const winners = raceResults.filter((r) => r.status === 'fulfilled');
+    const losers = raceResults.filter((r) => r.status === 'rejected');
+    expect(winners.length).toBe(1);
+    expect(losers.length).toBe(3);
+    for (const w of winners) {
+      if (w.status === 'fulfilled') w.value.release();
+    }
+    expect(existsSync(lockFile)).toBe(false);
   });
 
   it('settle() marks reversible pending failed and resumes irreversible pending on keeper crash #TS-8 #TS-7', async () => {

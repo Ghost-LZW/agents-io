@@ -565,18 +565,83 @@ function parsePaxHeaders(payload: Buffer): Record<string, string> {
   let offset = 0;
   while (offset < payload.length) {
     const space = payload.indexOf(0x20, offset);
-    if (space < 0) break;
+    if (space <= offset) {
+      throw new StageError('unsafe_archive', 'archive contains malformed PAX extended header', 2);
+    }
     const lenStr = payload.subarray(offset, space).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) {
+      throw new StageError('unsafe_archive', 'archive contains malformed PAX record length', 2);
+    }
     const recLen = Number.parseInt(lenStr, 10);
-    if (!Number.isFinite(recLen) || recLen <= 0 || offset + recLen > payload.length) break;
+    if (!Number.isSafeInteger(recLen) || recLen <= space - offset + 1 || offset + recLen > payload.length) {
+      throw new StageError('unsafe_archive', 'archive contains truncated or invalid PAX record', 2);
+    }
+    if (payload[offset + recLen - 1] !== 0x0a) {
+      throw new StageError('unsafe_archive', 'archive contains unterminated PAX record', 2);
+    }
     const record = payload.subarray(space + 1, offset + recLen - 1).toString('utf8');
     const eq = record.indexOf('=');
-    if (eq > 0) {
-      result[record.slice(0, eq)] = record.slice(eq + 1);
+    if (eq <= 0) {
+      throw new StageError('unsafe_archive', 'archive contains malformed PAX key/value record', 2);
     }
+    result[record.slice(0, eq)] = record.slice(eq + 1);
     offset += recLen;
   }
   return result;
+}
+
+function assertTarSymlinkChainWithinRoot(
+  symlinks: ReadonlyMap<string, string>,
+  linkPath: string,
+  rawTarget: string,
+  maxHops = 40,
+): void {
+  let hops = 0;
+  const curParts = linkPath.includes('/') ? linkPath.split('/').slice(0, -1) : [];
+  const queue = rawTarget
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((s) => s.length > 0 && s !== '.');
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === '..') {
+      if (curParts.length === 0) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains chained symlink escaping archive root: ${linkPath} -> ${rawTarget}`,
+          2,
+        );
+      }
+      curParts.pop();
+      continue;
+    }
+    curParts.push(seg);
+    const curPath = curParts.join('/');
+    const chainedTarget = symlinks.get(curPath);
+    if (chainedTarget !== undefined) {
+      if (++hops > maxHops) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains symlink loop (> ${maxHops} hops): ${linkPath}`,
+          2,
+        );
+      }
+      if (chainedTarget.startsWith('/') || chainedTarget.startsWith('\\') || /^[A-Za-z]:/.test(chainedTarget)) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains chained absolute symlink target: ${linkPath} -> ${chainedTarget}`,
+          2,
+        );
+      }
+      curParts.pop();
+      const nextSegs = chainedTarget
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter((s) => s.length > 0 && s !== '.');
+      queue.unshift(...nextSegs);
+    }
+  }
 }
 
 function isZeroBlock(buf: Buffer, offset: number): boolean {
@@ -618,7 +683,7 @@ export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> 
   let nextPax: Record<string, string> | null = null;
   let nextLongName: string | null = null;
   let nextLongLink: string | null = null;
-  const seenSymlinks = new Set<string>();
+  const seenSymlinks = new Map<string, string>();
 
   const applyMeta = () => {
     if (metaType === 'x') {
@@ -691,15 +756,68 @@ export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> 
     const dataBlocks = Math.ceil(effectiveSize / 512) * 512;
 
     const rawName = readTarString(headerBuf, 0, 100);
-    const prefix = readTarString(headerBuf, 345, 155);
+    // Only POSIX USTAR headers (`magic === "ustar\0"`) define the 155-byte path `prefix` at
+    // offset 345; V7 and old-GNU headers leave those bytes unset or use them for other fields,
+    // so reading `prefix` unconditionally would hide a leading `/` in `rawName`.
+    const isPosixUstar =
+      headerBuf[257] === 0x75 &&
+      headerBuf[258] === 0x73 &&
+      headerBuf[259] === 0x74 &&
+      headerBuf[260] === 0x61 &&
+      headerBuf[261] === 0x72 &&
+      headerBuf[262] === 0x00;
+    const prefix = isPosixUstar ? readTarString(headerBuf, 345, 155) : '';
     const rawLink = readTarString(headerBuf, 157, 100);
+    const ustarPath = prefix ? `${prefix}/${rawName}` : rawName;
 
-    const entryPath = pax.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    if (pax.path !== undefined && nextLongName !== null && pax.path !== nextLongName) {
+      throw new StageError(
+        'unsafe_archive',
+        `archive contains conflicting PAX and GNU long path headers: ${pax.path} vs ${nextLongName}`,
+        2,
+      );
+    }
+    if (pax.linkpath !== undefined && nextLongLink !== null && pax.linkpath !== nextLongLink) {
+      throw new StageError(
+        'unsafe_archive',
+        `archive contains conflicting PAX and GNU long link headers: ${pax.linkpath} vs ${nextLongLink}`,
+        2,
+      );
+    }
+
+    const entryPath = pax.path ?? nextLongName ?? ustarPath;
     const linkTarget = pax.linkpath ?? nextLongLink ?? rawLink;
 
     nextPax = null;
     nextLongName = null;
     nextLongLink = null;
+
+    // Also validate raw ustar path/link fields when they differ from (and are not a truncated
+    // prefix of) the effective metadata override, closing GNU tar vs bsdtar precedence differentials.
+    if (ustarPath && ustarPath !== entryPath && !entryPath.startsWith(ustarPath)) {
+      assertTarEntrySafe(ustarPath);
+    }
+    if (rawName && rawName !== entryPath && !entryPath.startsWith(rawName)) {
+      assertTarEntrySafe(rawName);
+    }
+    if (typeflag === '2' && rawLink && rawLink !== linkTarget && !linkTarget.startsWith(rawLink)) {
+      const parentDir = (assertTarEntrySafe(entryPath).includes('/') ? posix.dirname(assertTarEntrySafe(entryPath)) : '.');
+      const rawRelCheck = posix.relative('/__archive_root__', posix.resolve('/__archive_root__', parentDir, rawLink));
+      if (
+        rawLink.includes('\0') ||
+        rawLink.startsWith('/') ||
+        rawLink.startsWith('\\') ||
+        /^[A-Za-z]:/.test(rawLink) ||
+        rawRelCheck.startsWith('..') ||
+        rawRelCheck.startsWith('/')
+      ) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains unsafe raw symlink target header: ${entryPath} -> ${rawLink}`,
+          2,
+        );
+      }
+    }
 
     // Only allow regular files ('0'), directories ('5'), and symlinks ('2').
     if (typeflag !== '0' && typeflag !== '5' && typeflag !== '2') {
@@ -765,7 +883,7 @@ export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> 
           2,
         );
       }
-      if (normPath) seenSymlinks.add(normPath);
+      if (normPath) seenSymlinks.set(normPath, linkTarget);
     }
 
     if (dataBlocks > 0) {
@@ -904,6 +1022,12 @@ export async function inspectGzipTarHeaders(tarballPath: string): Promise<void> 
   if (entryCount === 0) {
     throw new StageError('invalid_source', `tarball ${tarballPath} is empty`, 2);
   }
+
+  // Resolve multi-hop symlink chains in memory BEFORE any tar extraction begins, catching
+  // chained escapes and loops regardless of entry order or tar implementation.
+  for (const [linkPath, target] of seenSymlinks) {
+    assertTarSymlinkChainWithinRoot(seenSymlinks, linkPath, target);
+  }
 }
 
 /**
@@ -1029,6 +1153,9 @@ async function extractTarballSafely(
       2,
     );
   }
+
+  // 3. Verify extracted tree BEFORE any unwrapping or entrypoint probing touches extracted files.
+  verifyExtractedTree(destDir);
 }
 
 /**
@@ -1045,7 +1172,7 @@ function maybeUnwrapSingleTopDir(extractDir: string, entryCandidates?: readonly 
   const items = readdirSync(extractDir).filter((n) => n !== '.' && n !== '..' && n !== '__MACOSX');
   if (items.length === 1) {
     const inner = join(extractDir, items[0]!);
-    if (statSync(inner).isDirectory()) {
+    if (lstatSync(inner).isDirectory()) {
       resolveSlotEntry(inner, entryCandidates);
       return inner;
     }

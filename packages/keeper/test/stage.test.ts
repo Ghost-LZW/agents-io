@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGzip } from 'node:zlib';
+import { createGzip, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   compareSemver,
@@ -36,6 +36,47 @@ function makeTempDir(prefix = 'aio-keeper-stage-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   temps.push(dir);
   return dir;
+}
+
+function makeUstarHeader(name: string, size: number, typeflag = '0', linkname = '', mode = '0000644'): Buffer {
+  const h = Buffer.alloc(512, 0);
+  h.write(name, 0, 100, 'utf8');
+  h.write(`${mode}\0`, 100, 8, 'ascii');
+  h.write('0000000\0', 108, 8, 'ascii');
+  h.write('0000000\0', 116, 8, 'ascii');
+  h.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+  h.write('00000000000\0', 136, 12, 'ascii');
+  h.fill(0x20, 148, 156);
+  h.write(typeflag, 156, 1, 'ascii');
+  if (linkname) h.write(linkname, 157, 100, 'utf8');
+  h.write('ustar\0', 257, 6, 'ascii');
+  h.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += h[i]!;
+  h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+  return h;
+}
+
+function padTarBlock(buf: Buffer): Buffer {
+  const rem = buf.length % 512;
+  return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)]);
+}
+
+function writeCraftedTarGz(
+  outPath: string,
+  entries: Array<{ name: string; typeflag?: string; linkname?: string; mode?: string; data?: Buffer | string }>,
+): void {
+  const chunks: Buffer[] = [];
+  for (const e of entries) {
+    const dataBuf = e.data === undefined ? Buffer.alloc(0) : typeof e.data === 'string' ? Buffer.from(e.data, 'utf8') : e.data;
+    const mode = e.mode ?? (e.typeflag === '5' ? '0000755' : '0000644');
+    chunks.push(makeUstarHeader(e.name, dataBuf.length, e.typeflag ?? '0', e.linkname ?? '', mode));
+    if (dataBuf.length > 0) {
+      chunks.push(padTarBlock(dataBuf));
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  writeFileSync(outPath, gzipSync(Buffer.concat(chunks)));
 }
 
 /** Create a runnable fake release directory with `packages/daemon/dist/cli.js`. */
@@ -170,16 +211,106 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
     expect(meta.sha256).toBe(goodSha);
     expect(meta.entry).toBe('packages/daemon/dist/cli.js');
 
-    // Path traversal `..` archive rejected before extraction.
+    // Path traversal `..` archive (crafted directly in tar headers so the archive actually contains
+    // `../escape.txt` regardless of whether host `tar` strips leading `../` on creation) rejected
+    // BEFORE extraction, writing nothing outside the slot.
     const traversalTar = join(work, 'bad-traversal.tar.gz');
-    const inner = join(work, 'nested', 'sub');
-    mkdirSync(inner, { recursive: true });
-    writeFileSync(join(work, 'nested', 'escape.txt'), 'evil');
-    execFileSync('tar', ['-czf', traversalTar, '-C', inner, '../escape.txt']);
+    writeCraftedTarGz(traversalTar, [{ name: '../escape.txt', data: 'evil' }]);
+    await expect(inspectGzipTarHeaders(traversalTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
     await expect(stageSlot(slotsDir, 'a', traversalTar)).rejects.toMatchObject({
       code: 'unsafe_archive',
       exitCode: 2,
     });
+    expect(existsSync(join(slotsDir, 'escape.txt'))).toBe(false);
+    expect(existsSync(slotDir(slotsDir, 'a'))).toBe(false);
+
+    // Mid-path `..` traversal and absolute path member rejected before extraction.
+    const midTraversalTar = join(work, 'bad-mid-traversal.tar.gz');
+    writeCraftedTarGz(midTraversalTar, [{ name: 'sub/../../escape.txt', data: 'evil' }]);
+    await expect(stageSlot(slotsDir, 'a', midTraversalTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+
+    const absTarget = join(work, 'abs-escaped.txt');
+    const absTar = join(work, 'bad-abs.tar.gz');
+    writeCraftedTarGz(absTar, [{ name: absTarget, data: 'evil' }]);
+    await expect(stageSlot(slotsDir, 'a', absTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+    expect(existsSync(absTarget)).toBe(false);
+
+    // Conflicting GNU LongName (`L`) + PAX (`x`) metadata and unsafe raw ustar name behind PAX
+    // override are rejected before extraction (closing GNU tar vs bsdtar precedence differentials).
+    const conflictTar = join(work, 'bad-pax-gnu-conflict.tar.gz');
+    writeCraftedTarGz(conflictTar, [
+      { name: '././@LongLink', typeflag: 'L', data: '../evil.txt\0' },
+      { name: 'PaxHeaders/f', typeflag: 'x', data: '17 path=safe.txt\n' },
+      { name: 'fallback.txt', data: 'evil' },
+    ]);
+    await expect(inspectGzipTarHeaders(conflictTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+    await expect(stageSlot(slotsDir, 'a', conflictTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+
+    const rawBehindPaxTar = join(work, 'bad-raw-behind-pax.tar.gz');
+    writeCraftedTarGz(rawBehindPaxTar, [
+      { name: 'PaxHeaders/f', typeflag: 'x', data: '17 path=safe.txt\n' },
+      { name: '../evil.txt', data: 'evil' },
+    ]);
+    await expect(inspectGzipTarHeaders(rawBehindPaxTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+
+    // Non-USTAR (V7) header with non-empty bytes at the USTAR prefix offset cannot hide an
+    // absolute `rawName`.
+    const v7AbsTar = join(work, 'bad-v7-abs.tar.gz');
+    const v7Hdr = Buffer.alloc(512, 0);
+    v7Hdr.write('/tmp/v7-abs-escape.txt', 0, 100, 'utf8');
+    v7Hdr.write('0000644\0', 100, 8, 'ascii');
+    v7Hdr.write('0000000\0', 108, 8, 'ascii');
+    v7Hdr.write('0000000\0', 116, 8, 'ascii');
+    v7Hdr.write('00000000004\0', 124, 12, 'ascii');
+    v7Hdr.write('00000000000\0', 136, 12, 'ascii');
+    v7Hdr.fill(0x20, 148, 156);
+    v7Hdr.write('0', 156, 1, 'ascii');
+    v7Hdr.write('safe', 345, 155, 'utf8');
+    let v7Sum = 0;
+    for (let i = 0; i < 512; i++) v7Sum += v7Hdr[i]!;
+    v7Hdr.write(v7Sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+    writeFileSync(v7AbsTar, gzipSync(Buffer.concat([v7Hdr, padTarBlock(Buffer.from('evil')), Buffer.alloc(1024, 0)])));
+    await expect(inspectGzipTarHeaders(v7AbsTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+
+    // Chained symlink escape without any valid entrypoint (and reversed order: `sub/b` before
+    // `sub/a`) is rejected BEFORE extraction in `inspectGzipTarHeaders`, never reaching `tar` or
+    // `resolveSlotEntry`.
+    const chainedNoEntryTar = join(work, 'bad-chain-no-entry.tar.gz');
+    writeCraftedTarGz(chainedNoEntryTar, [
+      { name: 'sub/', typeflag: '5' },
+      { name: 'sub/b', typeflag: '2', linkname: 'a/..' },
+      { name: 'sub/a', typeflag: '2', linkname: '..' },
+    ]);
+    await expect(inspectGzipTarHeaders(chainedNoEntryTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+    await expect(stageSlot(slotsDir, 'a', chainedNoEntryTar)).rejects.toMatchObject({
+      code: 'unsafe_archive',
+      exitCode: 2,
+    });
+    expect(existsSync(slotDir(slotsDir, 'a'))).toBe(false);
 
     // Escaping symlink inside archive rejected before swap into slot.
     const symlinkSrc = join(work, 'sym-pkg');
@@ -405,25 +536,6 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
   });
 
   it('streams large tarball inspection with bounded memory without holding the decompressed archive in RAM #TS-5', async () => {
-    const makeUstarHeader = (name: string, size: number, typeflag = '0', linkname = ''): Buffer => {
-      const h = Buffer.alloc(512, 0);
-      h.write(name, 0, 100, 'utf8');
-      h.write('0000644\0', 100, 8, 'ascii');
-      h.write('0000000\0', 108, 8, 'ascii');
-      h.write('0000000\0', 116, 8, 'ascii');
-      h.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
-      h.write('00000000000\0', 136, 12, 'ascii');
-      h.fill(0x20, 148, 156);
-      h.write(typeflag, 156, 1, 'ascii');
-      if (linkname) h.write(linkname, 157, 100, 'utf8');
-      h.write('ustar\0', 257, 6, 'ascii');
-      h.write('00', 263, 2, 'ascii');
-      let sum = 0;
-      for (let i = 0; i < 512; i++) sum += h[i]!;
-      h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
-      return h;
-    };
-
     const writeChunk = (stream: NodeJS.WritableStream, buf: Buffer): Promise<void> =>
       new Promise((res, rej) => {
         const ok = stream.write(buf, (err) => (err ? rej(err) : undefined));
