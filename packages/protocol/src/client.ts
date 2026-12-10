@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { SESSION_HISTORY_LIMIT_MAX } from './constants.js';
 import { Attention } from './attention.js';
 import { SessionDiffFileAnswer, SessionItemDiffAnswer, WORKSPACE_LIMITS } from './workspace-files.js';
 import {
@@ -184,8 +185,7 @@ export const TopicSwitchFrame = Type.Union([
 ]);
 export type TopicSwitchFrame = Static<typeof TopicSwitchFrame>;
 
-export const SESSION_HISTORY_LIMIT_DEFAULT = 200;
-export const SESSION_HISTORY_LIMIT_MAX = 500;
+export { SESSION_HISTORY_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from './constants.js';
 
 /**
  * Page backwards through a session's durable event log (feature `session.history`, docs/HOSTS.md

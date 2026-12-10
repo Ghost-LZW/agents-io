@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import * as nodeModule from 'node:module';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, homedir } from 'node:os';
@@ -7,11 +8,36 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { CLIENT_KEY_SCOPES, DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, formatItemLines, itemsFrameLine, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, discoverRunningExecutors, flushAndExit, formatAgentsListLines, formatAmbiguousExecutorsMessage, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
-import { runAttach } from './attach.js';
-import { handOver } from './exec.js';
+// A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
+// schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
+// built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
+// and the like start on these alone (test/cli-start.local.test.ts).
 import {
-  CLI_COMMON_OPTIONS,
+  CLIENT_KEY_SCOPES,
+  DELIVERIES_LIMIT_MAX,
+  DISPATCH_LIMIT_MAX,
+  EXEC_RPC_LIMITS,
+  IO_ITEM_KINDS,
+  ITEMS_LIMIT_MAX,
+  LISTEN_CHANNELS,
+  LISTEN_KINDS,
+  READ_PAGE_LIMIT_DEFAULT,
+  SESSION_HISTORY_LIMIT_MAX,
+  defaultExecStateDir,
+  discoverRunningExecutors,
+  flushAndExit,
+  formatAgentsListLines,
+  formatAmbiguousExecutorsMessage,
+  formatItemLines,
+  formatRuleDuration,
+  formatWhoamiLine,
+  installStdioEpipeGuard,
+  itemsFrameLine,
+  parseRuleDuration,
+  reachSocketPathFor,
+  runSecretCli,
+} from '@agents-io/protocol/lite';
+import {
   CommandError,
   ConfigError,
   DaemonUnavailable,
@@ -19,38 +45,26 @@ import {
   TokenError,
   canonical,
   capsColumn,
+  consoleUrlPath,
+  formatContextUsage,
   isInternalStreamKey,
   modelLines,
   pastPartialLine,
   pastState,
   pastWhen,
   placementColumn,
-  tabPlaceText,
-  formatContextUsage,
-  consoleUrlPath,
-  harnessModuleCommands,
-  loadTenantChannelModules,
-  readConfigFile,
   readTokenFile,
   sessionTokenFromEnv,
-  tenantEnv,
-  tenantsSettings,
+  tabPlaceText,
   testHooksFromEnv,
   tokenPath,
-  type ChannelRegistry,
-  type LoadOptions,
-  type ModuleLaunch,
-  type TenantChannelModuleEntry,
-} from '@agents-io/kernel';
-import { consoleProof } from '@agents-io/console';
-import { builtinChannels, builtinHarnesses, builtinModules } from './bundle.js';
-import { Gateway, loadConfig, loadConfigModules } from './defaults.js';
+} from '@agents-io/kernel/lite';
+import type { ChannelRegistry, LoadOptions, ModuleLaunch, TenantChannelModuleEntry } from '@agents-io/kernel';
+import type { Gateway } from './defaults.js';
+import { handOver } from './exec.js';
+import { HOST_USAGE, printHostVersion } from './host-info.js';
 import { formatNotice, formatWait, noticeExitCode, parseWaitEvents } from './wait-format.js';
-import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } from './tenants.js';
 import { WATCH_SPEC_HELP, WatchSpecError, formatWatch, parseDuration, parseWatchSpec } from './watch-spec.js';
-import { HOST_USAGE, printHostVersion, runHostCommand } from './host-cmd.js';
-import { applyServeOverrides, serveUnderKeeper } from './serve-keeper.js';
-import { runDaemonSkill, serveSkillHint } from './skill-cmd.js';
 
 /**
  * The CLI's exit codes, one table for every command (a command uses the ones its usage line names).
@@ -74,6 +88,9 @@ export const EXIT_CODES = `exit codes (every command; its usage line says which 
 const COMMON_HELP = `common: --config <aio.config.json> (or $AIO_CONFIG)  --env-file <.env.live>  --tenant <name> (or $AIO_TENANT)
         --socket <path> (or $AIO_SOCKET; default from the config)  --name <host name> (default aio-<command>)
         host commands read the host token next to the socket (<socket>.token)`;
+
+/** Where the commands of the built-in feature modules go in `USAGE` (`fullUsage`: they are loaded with the modules). */
+const MODULE_USAGE_MARK = '{{module commands}}';
 
 const USAGE = `aio: the agents-io daemon and its CLI
 
@@ -362,7 +379,7 @@ tenants (one host serving several people, each a home of their own; docs/design/
 executor (this machine runs harnesses for a host elsewhere; docs/HOSTS.md §4.14)
   aio exec      join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
                                                                       (aio exec --help: all of them; hands over to the executor program)
-${moduleUsage()}
+${MODULE_USAGE_MARK}
 
 watch keys: ${WATCH_SPEC_HELP}
 
@@ -453,14 +470,14 @@ const HELP_ALIASES: Record<string, string> = { topics: 'topic', console: 'consol
  * written side by side (`archive` and `unarchive`, `model` and `effort`) share one description, so
  * either name prints the whole entry. A header after description lines starts a new entry.
  */
-export function commandHelp(name: string): string | undefined {
+export function commandHelp(name: string, usage: string = USAGE): string | undefined {
   if (name === 'host') return HOST_USAGE;
   const want = HELP_ALIASES[name] ?? name;
   /** Its line says everything: it opened a parenthesis and closed it again. */
   const saysItAll = (line: string) => line.includes('(') && [...line].reduce((d, c) => d + (c === '(' ? 1 : c === ')' ? -1 : 0), 0) === 0;
   const entries: { names: Set<string>; lines: string[]; described: boolean }[] = [];
   let open: (typeof entries)[number] | undefined;
-  for (const line of USAGE.split('\n')) {
+  for (const line of usage.split('\n')) {
     const cmd = /^ {2}aio (\S+)/.exec(line)?.[1];
     if (cmd !== undefined) {
       if (saysItAll(line)) {
@@ -492,8 +509,14 @@ export function commandHelp(name: string): string | undefined {
   ].join('\n\n');
 }
 
+/** The whole usage: `USAGE` with the commands the built-in feature modules add (`ModuleManifest.cli`), which loads them. */
+async function fullUsage(): Promise<string> {
+  return USAGE.replace(MODULE_USAGE_MARK, await moduleUsage());
+}
+
 /** The commands the built-in feature modules add (`ModuleManifest.cli`), for the help. */
-function moduleUsage(): string {
+async function moduleUsage(): Promise<string> {
+  const { builtinModules } = await import('./bundle.js');
   const lines = builtinModules.cliCommands().map(({ name, module, command }) => `  aio ${name.padEnd(12)} ${command.usage}   [module ${module}]`);
   return lines.length ? `\nfeature modules (their section on in the daemon's config)\n${lines.join('\n')}` : '';
 }
@@ -725,6 +748,8 @@ async function ensureCliTenantChannelRegistry(t: CliTenant): Promise<ChannelRegi
   if (t.local) return undefined;
   if (t.channelRegistry) return t.channelRegistry;
   if (!t.hostChannelModules?.length) return undefined;
+  const { loadTenantChannelModules } = await import('@agents-io/kernel');
+  const { builtinChannels } = await import('./bundle.js');
   const loaded = await loadTenantChannelModules(t.hostChannelModules, {
     baseDir: t.hostBaseDir,
     ...(t.slotDir ? { slotDir: t.slotDir } : {}),
@@ -744,8 +769,9 @@ async function ensureCliTenantChannelRegistry(t: CliTenant): Promise<ChannelRegi
 let cliBaseEnv: NodeJS.ProcessEnv = process.env;
 
 /** The environment a command a module or a kind adds gets: for a tenant not in `tenants.local`, its own env file only (TN-3). */
-function cliEnv(): NodeJS.ProcessEnv {
+async function cliEnv(): Promise<NodeJS.ProcessEnv> {
   if (!cliTenant || cliTenant.local) return cliBaseEnv;
+  const { tenantEnv } = await import('@agents-io/kernel');
   return tenantEnv(join(dirname(cliTenant.path), '.env.live'));
 }
 
@@ -775,8 +801,10 @@ export function takeTenant(argv: readonly string[]): { argv: string[]; tenant?: 
  * A tenant's home, found through the host's own config (`--config`, `$AIO_CONFIG`,
  * `./aio.config.json`): `<tenants.dir>/<name>/aio.config.json`. `default` is the host's own.
  */
-export function findTenant(name: string, argv: readonly string[], env: NodeJS.ProcessEnv = process.env): CliTenant | undefined {
+export async function findTenant(name: string, argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<CliTenant | undefined> {
   if (name === '' || name === 'default') return undefined;
+  const { checkTenantName, tenantConfigPath } = await import('./tenants.js');
+  const { readConfigFile, tenantsSettings } = await import('@agents-io/kernel');
   checkTenantName(name);
   const { values } = parseArgs({ args: [...argv], allowPositionals: true, strict: false, options: { config: { type: 'string' }, 'env-file': { type: 'string' }, socket: { type: 'string' } } });
   if (typeof values['env-file'] === 'string') throw new ConfigError(`--tenant ${name}: a tenant reads its own env file only (.env.live in its directory); drop --env-file`);
@@ -798,11 +826,8 @@ export function findTenant(name: string, argv: readonly string[], env: NodeJS.Pr
   };
 }
 
-function config(a: CliArgs, extra: Partial<LoadOptions> = {}) {
-  return loadConfig({ ...loadOptions(a), ...extra });
-}
-
 async function configAsync(a: CliArgs, extra: Partial<LoadOptions> = {}) {
+  const { loadConfig } = await import('./defaults.js');
   if (cliTenant && !extra.channelRegistry) {
     const channelRegistry = await ensureCliTenantChannelRegistry(cliTenant);
     if (channelRegistry) return loadConfig({ ...loadOptions(a), channelRegistry, ...extra });
@@ -810,12 +835,22 @@ async function configAsync(a: CliArgs, extra: Partial<LoadOptions> = {}) {
   return loadConfig({ ...loadOptions(a), ...extra });
 }
 
-/** The daemon's socket: --socket, $AIO_SOCKET, else the config's `socketPath`. */
-export function socketOf(a: CliArgs, env: NodeJS.ProcessEnv = process.env): string {
+/** The daemon's socket: --socket, $AIO_SOCKET, else the config's `socketPath` (which loads the config and its modules). */
+export async function socketOf(a: CliArgs, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  return socketWithout(a, env) ?? socketFrom((await import('./defaults.js')).loadConfig, a, env);
+}
+
+/** The socket when the command or the environment names it (or a tenant's place does), else undefined. */
+function socketWithout(a: CliArgs, env: NodeJS.ProcessEnv): string | undefined {
   // A tenant's socket is its config's: $AIO_SOCKET is the host's.
   const s = str(a, 'socket')?.trim() || (cliTenant ? undefined : env.AIO_SOCKET?.trim()) || undefined;
   if (s) return resolve(s);
   if (cliTenant && !cliTenant.local) return join(dirname(cliTenant.path), 'run', 'aio.sock');
+  return undefined;
+}
+
+/** The config's `socketPath`. */
+function socketFrom(loadConfig: (typeof import('./defaults.js'))['loadConfig'], a: CliArgs, env: NodeJS.ProcessEnv): string {
   return loadConfig({ ...loadOptions(a), ...(env !== process.env ? { env } : {}), ...(cliTenant?.channelRegistry ? { channelRegistry: cliTenant.channelRegistry } : {}), channels: false }).socketPath;
 }
 
@@ -886,7 +921,7 @@ export async function connectReach(a: CliArgs, opts: ConnectReachOptions = {}): 
   const token = sessionTokenFromEnv(env);
 
   if (explicitSocket || token) {
-    return await LocalClient.connect(socketOf(a, env), {
+    return await LocalClient.connect(await socketOf(a, env), {
       token,
       ...(opts.retryTimeoutMs !== undefined ? { retryTimeoutMs: opts.retryTimeoutMs } : {}),
     });
@@ -1004,7 +1039,7 @@ async function hostClient(a: CliArgs): Promise<LocalClient> {
 
 /** `hostClient`, with what the daemon answered to the hello (its features). */
 async function hostClientHello(a: CliArgs): Promise<{ client: LocalClient; hello: Awaited<ReturnType<LocalClient['hello']>> }> {
-  const socket = socketOf(a);
+  const socket = await socketOf(a);
   const token = readTokenFile(tokenPath(socket));
   const client = await LocalClient.connect(socket);
   try {
@@ -1047,6 +1082,7 @@ async function serve(a: CliArgs): Promise<number> {
     ...(a.values.console === true ? { console: true } : {}),
     ...(str(a, 'listen') ? { listen: str(a, 'listen') } : {}),
   };
+  const { applyServeOverrides, serveUnderKeeper } = await import('./serve-keeper.js');
   if (process.env.AIO_KEEPER_CONTROL === '1') {
     return serveUnderKeeper({
       loadOpts: loadOptions(a),
@@ -1055,8 +1091,11 @@ async function serve(a: CliArgs): Promise<number> {
     });
   }
   // The modules the config names (`modules`, module channel files) first: what they say about the config is read as it resolves.
+  const { Gateway, loadConfig, loadConfigModules } = await import('./defaults.js');
+  const { Tenants } = await import('./tenants.js');
+  const { serveSkillHint } = await import('./skill-cmd.js');
   const registries = await loadConfigModules(loadOptions(a));
-  const c = applyServeOverrides(config(a, registries), overrides);
+  const c = applyServeOverrides(loadConfig({ ...loadOptions(a), ...registries }), overrides);
   const tokenFile = str(a, 'token-file');
   // The tenants of this host (docs/design/tenants): none without a `tenants` section, and then nothing changes (TN-5).
   const tenants = new Tenants({ configPath: c.source!.path, registries, ...(testHooksFromEnv(process.env) ? { testHooks: true } : {}) });
@@ -1100,7 +1139,7 @@ async function serve(a: CliArgs): Promise<number> {
   if (presets.length) console.error(`[aio] presets: ${presets.join(', ')} (/preset <name> in a chat switches its session)`);
   console.error(`[aio] channels: ${c.channels.map((ch) => ch.type).join(', ') || 'none'}; owners: ${c.policy.owners.length}`);
   if (gw.console) console.error(`[aio] console API on ${gw.console.url} (login link: aio console-link)`);
-  const skillHint = serveSkillHint({ configPath: c.source?.path, env: cliEnv() });
+  const skillHint = serveSkillHint({ configPath: c.source?.path, env: await cliEnv() });
   if (skillHint) console.error(skillHint);
   const stopped = new Promise<void>((done) => {
     let stopping = false;
@@ -1122,7 +1161,8 @@ async function serve(a: CliArgs): Promise<number> {
 }
 
 /** The host's own config file for `aio tenant` (`--config`, `$AIO_CONFIG`, `./aio.config.json`): it must exist. */
-function hostConfigFile(a: CliArgs): { path: string; raw: Record<string, unknown> } {
+async function hostConfigFile(a: CliArgs): Promise<{ path: string; raw: Record<string, unknown> }> {
+  const { readConfigFile } = await import('@agents-io/kernel');
   const { path, raw } = readConfigFile(str(a, 'config') ? { path: str(a, 'config')! } : {});
   if (!existsSync(path)) throw new ConfigError(`no config file at ${path}: aio tenant needs the host's own config (--config or $AIO_CONFIG)`);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ConfigError(`${path}: not a JSON object`);
@@ -1142,7 +1182,7 @@ async function tenantClient(a: CliArgs): Promise<LocalClient | undefined> {
     if (!(e instanceof TokenError)) throw e;
     let probe: LocalClient;
     try {
-      probe = await LocalClient.connect(socketOf(a), { retryTimeoutMs: 0 });
+      probe = await LocalClient.connect(await socketOf(a), { retryTimeoutMs: 0 });
     } catch (c) {
       if (c instanceof DaemonUnavailable) return undefined;
       throw c;
@@ -1191,6 +1231,8 @@ function tenantLine(t: TenantView): string {
 
 /** `aio tenant add|list|stop|start|remove` (docs/design/tenants §3.1). */
 async function tenantCmd(a: CliArgs): Promise<number> {
+  const { tenantsSettings } = await import('@agents-io/kernel');
+  const { ACCOUNTS_FILE, AccountRegistry, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } = await import('./tenants.js');
   const [op, name, ...extra] = a.rest;
   if (extra.length) throw new ConfigError(`tenant ${op}: unexpected ${extra.join(' ')}`);
   const need = () => {
@@ -1201,7 +1243,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
   switch (op) {
     case 'add': {
       const n = need();
-      const host = hostConfigFile(a);
+      const host = await hostConfigFile(a);
       if (host.raw.tenants === undefined) {
         // The first tenant: the host gets its `tenants` section (empty: the defaults). Written where a
         // symlinked config points, with its mode and its formatting kept.
@@ -1230,7 +1272,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       if (r) tenants = r.tenants;
       else {
         // The daemon does not run: what the files say.
-        const host = hostConfigFile(a);
+        const host = await hostConfigFile(a);
         const s = tenantsSettings(host.raw, dirname(host.path));
         tenants = [{ name: '', state: 'stopped', local: true, ...fileView(host.path) }];
         for (const n of s ? tenantNames(s) : []) {
@@ -1253,7 +1295,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
         return r.tenant.state === 'failed' ? 1 : 0;
       }
       // The daemon does not run: only the mark it starts by.
-      const host = hostConfigFile(a);
+      const host = await hostConfigFile(a);
       const s = tenantsSettings(host.raw, dirname(host.path));
       if (!s || !existsSync(tenantConfigPath(s, n))) throw new ConfigError(`no tenant ${n}`);
       const dir = tenantDir(s, n);
@@ -1270,7 +1312,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       let r = client ? await tenantFrame(client, () => client.tenantRemove(n, purge)) : undefined;
       if (!r) {
         if (client) throw new CommandError('unsupported', 'the running daemon predates tenants: stop it, or restart it, before removing a tenant');
-        const host = hostConfigFile(a);
+        const host = await hostConfigFile(a);
         const s = tenantsSettings(host.raw, dirname(host.path));
         if (!s) throw new ConfigError(`no tenant ${n}: ${host.path} has no \`tenants\` section`);
         const registry = new AccountRegistry(join(s.dir, ACCOUNTS_FILE));
@@ -1290,6 +1332,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
 }
 
 async function attach(a: CliArgs): Promise<number> {
+  const { runAttach } = await import('./attach.js');
   const c = await configAsync(a, { channels: false });
   const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
   await runAttach({
@@ -1492,7 +1535,7 @@ function appliesLine(applies: string | undefined, kind: string): string {
  */
 async function runConfigCmd(a: CliArgs, what: 'model' | 'effort'): Promise<number> {
   const value = a.rest.join(' ').trim();
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     const sessionKey = str(a, 'session') ?? (await configAsync(a, { channels: false })).local.session;
     try {
@@ -1557,7 +1600,7 @@ async function newSession(a: CliArgs): Promise<number> {
   const pane = a.values.pane ? true : a.values['pane-required'] ? ('required' as const) : a.values.headless ? false : undefined;
   const limit = str(a, 'timeout');
   const timeoutMs = limit !== undefined ? parseDuration(limit) : undefined;
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     let r: SessionCreateAnswer;
@@ -1658,7 +1701,7 @@ export function paneColumn(r: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' 
 
 /** `aio models` (feature `models`): the model names a machine knows, one line each (`--json`: the answer as is). */
 async function models(a: CliArgs): Promise<number> {
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     let r: ModelsAnswer;
     try {
@@ -1686,7 +1729,7 @@ async function models(a: CliArgs): Promise<number> {
  * show up in it and what is typed there is in the session's log.
  */
 async function tui(a: CliArgs): Promise<number> {
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   let t: TuiAttach;
   try {
     t = await client.tuiAttach(str(a, 'session'));
@@ -1706,7 +1749,7 @@ async function tui(a: CliArgs): Promise<number> {
 async function sessions(a: CliArgs): Promise<number> {
   if (a.values.past) return pastSessions(a);
   if (a.values.archived && a.values.all) throw new ConfigError('aio sessions: --archived or --all, not both');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   // Feature `session.archive`: the archived sessions are left out unless asked for (--archived: only them, --all: every one).
   const archived = a.values.archived ? ('only' as const) : a.values.all ? ('include' as const) : undefined;
   // An older daemon ignores the filter and lists every session: --archived there would print them all as if put away.
@@ -1757,7 +1800,7 @@ async function renameCmd(a: CliArgs): Promise<number> {
   if (!clear && words.length === 0) throw new ConfigError('usage: aio rename <session key> (<title…> | --clear) [--op-id <id>] [--json]');
   const title = clear ? null : words.join(' ');
   const opId = str(a, 'op-id');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.renameSession(key, title, opId);
@@ -1905,7 +1948,7 @@ async function infoCmd(a: CliArgs): Promise<number> {
     if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio info (<session key> | --native <machine> <kind> <native id>) [--json]');
     query = { sessionKey: a.rest[0]! };
   }
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.sessionInfo(query);
@@ -2184,7 +2227,7 @@ async function deliveriesCmd(a: CliArgs): Promise<number> {
     ...(str(a, 'item') !== undefined ? { itemKey: str(a, 'item')! } : {}),
     ...(limit !== undefined ? { limit } : {}),
   };
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.deliveriesList(q);
@@ -3426,7 +3469,7 @@ async function filesCmd(a: CliArgs): Promise<number> {
   if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--turn <turnId>] [--json]');
   const sessionKey = a.rest[0]!;
   const turnId = str(a, 'turn');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.sessionFiles(sessionKey, turnId ? { turnId } : undefined);
@@ -3503,7 +3546,7 @@ async function diffCmd(a: CliArgs): Promise<number> {
   if (posPath && optPath) {
     throw new ConfigError('aio diff: pass a file path positionally, not with --path');
   }
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       if (itemId) {
@@ -3633,7 +3676,7 @@ export function formatFsReadLines(r: SessionFsReadAnswer): string[] {
 async function runGitStatus(a: CliArgs, sessionKey: string): Promise<number> {
   const limit = posIntOpt(a, 'limit');
   const cursor = str(a, 'cursor');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.sessionGitStatus({
@@ -3668,7 +3711,7 @@ async function runGitDiff(a: CliArgs, sessionKey: string, path: string): Promise
   const cursor = str(a, 'cursor');
   const maxLines = posIntOpt(a, 'max-lines');
   const maxBytes = posIntOpt(a, 'max-bytes');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       const r = await client.sessionGitDiff({
@@ -3747,7 +3790,7 @@ async function fsCmd(a: CliArgs): Promise<number> {
   const maxBytes = posIntOpt(a, 'max-bytes');
   const maxDepth = posIntOpt(a, 'max-depth');
 
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
       if (sub === 'ls' || sub === 'list') {
@@ -3819,7 +3862,7 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
   const name = archived ? 'archive' : 'unarchive';
   const keys = a.rest.filter((k) => k.trim() !== '');
   if (!keys.length) throw new ConfigError(`aio ${name} <session key>… (aio sessions${archived ? '' : ' --archived'} lists them)`);
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     if (a.values['dry-run']) return await dryRunKeys(a, client, keys, name);
     let code = 0;
@@ -3899,7 +3942,7 @@ function archiveCloseLine(r: SessionArchiveAnswer): string {
 async function closeCmd(a: CliArgs): Promise<number> {
   const keys = a.rest.filter((k) => k.trim() !== '');
   if (!keys.length) throw new ConfigError('aio close <session key>… [--force] (aio sessions lists them)');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     if (a.values['dry-run']) return await dryRunKeys(a, client, keys, 'close');
     let code = 0;
@@ -3974,7 +4017,7 @@ async function sessionCmd(a: CliArgs): Promise<number> {
     const before = beforeStr !== undefined ? Number(beforeStr) : undefined;
     if (before !== undefined && (!Number.isInteger(before) || before < 0)) throw new ConfigError('--before: a whole number (0 or more)');
     const limit = wholeOption(a, 'limit', SESSION_HISTORY_LIMIT_MAX);
-    const client = await LocalClient.connect(socketOf(a));
+    const client = await LocalClient.connect(await socketOf(a));
     try {
       let r: SessionHistoryAnswer;
       try {
@@ -4076,7 +4119,7 @@ async function pastSessions(a: CliArgs): Promise<number> {
     // Feature `session.rename`: this client handles `titleSource: "explicit"`.
     declares: ['session.rename'],
   };
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     // An older daemon ignores the filter: --archived there would list every session.
     if (a.values.archived && !(await archiveSupported(client, 'sessions --past --archived'))) return 69;
@@ -4207,7 +4250,7 @@ async function whoAmI(c: LocalClient): Promise<string> {
 
 /** The local person (the principal of a plain connection to the socket). */
 async function localPerson(a: CliArgs): Promise<string> {
-  const c = await LocalClient.connect(socketOf(a));
+  const c = await LocalClient.connect(await socketOf(a));
   try {
     return await whoAmI(c);
   } finally {
@@ -4242,7 +4285,7 @@ const lostConnection = (e: unknown) => e instanceof CommandError && e.code === '
 async function ackWaitNotices(a: CliArgs, wait: string): Promise<void> {
   let c: LocalClient | undefined;
   try {
-    c = await LocalClient.connect(socketOf(a));
+    c = await LocalClient.connect(await socketOf(a));
     const r = await c.noticesRead({ wait, all: true });
     if (!r.notices.some((n) => n.final)) await c.noticesRead({ wait, waitMs: 3000 });
     await c.noticesAck({ wait });
@@ -4284,7 +4327,7 @@ async function waitCmd(a: CliArgs): Promise<number> {
   } catch (e) {
     throw new ConfigError((e as WatchSpecError).message);
   }
-  const socket = socketOf(a);
+  const socket = await socketOf(a);
   let client: LocalClient;
   try {
     client = await LocalClient.connect(socket);
@@ -5477,7 +5520,7 @@ async function dispatchedCmd(a: CliArgs): Promise<number> {
     ...(a.values.active === true ? { active: true } : {}),
     ...(limit !== undefined ? { limit } : {}),
   };
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     let ans;
     try {
@@ -5831,7 +5874,7 @@ function typed(req: BodyOf<'request.opened'>, text: string): Record<string, stri
 
 /** `aio notify [--all] [--follow]`: your feed, oldest first; what it prints is marked read. */
 async function notifyCmd(a: CliArgs): Promise<number> {
-  const socket = socketOf(a);
+  const socket = await socketOf(a);
   let client: LocalClient;
   try {
     client = await LocalClient.connect(socket);
@@ -5962,7 +6005,7 @@ export function progressLine(e: SessionEvent): string | undefined {
 
 /** An active wait of `person` on `child`, made (on a plain local connection, as that person) when there is none. */
 async function ensureMyWait(a: CliArgs, child: string, person: string): Promise<void> {
-  const c = await LocalClient.connect(socketOf(a));
+  const c = await LocalClient.connect(await socketOf(a));
   try {
     if ((await c.waitList({ child, waiter: person })).some((w) => w.state === 'active')) return;
     // As `--detach` registers it: on the deployment's default route (`waits.person.route`), not feed only.
@@ -6080,7 +6123,7 @@ async function schedule(a: CliArgs): Promise<number> {
   const sessionTokenMode = Boolean(sessionTokenFromEnv());
   let client: LocalClient;
   try {
-    client = sessionTokenMode ? await LocalClient.connect(socketOf(a)) : await hostClient(a);
+    client = sessionTokenMode ? await LocalClient.connect(await socketOf(a)) : await hostClient(a);
   } catch (e) {
     if (e instanceof CommandError) return emitCliError(a, e);
     throw e;
@@ -6476,7 +6519,8 @@ async function fault(a: CliArgs): Promise<number> {
  * so the token is never sent to another listener on that port.
  */
 async function consoleLink(a: CliArgs): Promise<number> {
-  const socket = socketOf(a);
+  const { consoleProof } = await import('@agents-io/console');
+  const socket = await socketOf(a);
   const token = readTokenFile(tokenPath(socket));
   let url: string;
   try {
@@ -6529,7 +6573,7 @@ function refused(e: CommandError, code: number, hint?: string): number {
  */
 async function stopCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError(`aio stop: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     const sessionKey = await sessionOf(a);
     const clear = a.values.clear === true;
@@ -6570,7 +6614,7 @@ async function chooseCmd(a: CliArgs): Promise<number> {
   const usage = 'usage: aio choose [--session <key>] <choice id> <n>[,<n>…]   (the options as numbered, from 1)';
   const selected = (nums ?? '').split(',').map((x) => Number(x.trim()));
   if (!choiceId || !nums || more.length || selected.some((n) => !Number.isInteger(n) || n < 1)) throw new ConfigError(usage);
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     const r = await client.command<{ inputId: string; disposition: string }>({ type: 'input', sessionKey: await sessionOf(a), mode: 'queue', input: { content: [{ type: 'event', name: 'choice', data: { choiceId, selected } }] } });
     if (a.values.json) print(r);
@@ -6585,7 +6629,7 @@ async function chooseCmd(a: CliArgs): Promise<number> {
 async function planCmd(a: CliArgs): Promise<number> {
   const value = a.rest.join(' ').trim();
   if (value && !['on', 'off', 'default'].includes(value)) throw new ConfigError('usage: aio plan [on | off | default] [--session <key>] [--json]');
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     const sessionKey = await sessionOf(a);
     try {
@@ -6644,7 +6688,7 @@ async function topicCmd(a: CliArgs): Promise<number> {
       else console.log(`${r.created ? 'new topic' : 'switched to'} ${topicLine(r.topic)}${r.previous ? `\n(was ${r.previous.id})` : ''}`);
     };
   } else throw new ConfigError(`unknown topic command ${op} (list, switch)`);
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     await ask(client);
     return 0;
@@ -6666,7 +6710,7 @@ async function topicCmd(a: CliArgs): Promise<number> {
  */
 async function eventsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError(`aio events: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   const follow = a.values.follow === true;
   const from = str(a, 'from') !== undefined ? Number(str(a, 'from')) : undefined;
   let stop = false;
@@ -6711,7 +6755,7 @@ async function eventsCmd(a: CliArgs): Promise<number> {
 
 /** `aio machines [--json]` (`machines`, feature `session.placement`): where a session can run. */
 async function machinesCmd(a: CliArgs): Promise<number> {
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     let ms: PlacementMachine[];
     try {
@@ -6745,7 +6789,7 @@ async function machinesCmd(a: CliArgs): Promise<number> {
 
 /** `aio features [--json]` (`client.features`): what this daemon speaks, one per line. */
 async function featuresCmd(a: CliArgs): Promise<number> {
-  const client = await LocalClient.connect(socketOf(a));
+  const client = await LocalClient.connect(await socketOf(a));
   try {
     const features = await client.features();
     if (a.values.json) print({ features });
@@ -6977,25 +7021,31 @@ async function conversationCmd(a: CliArgs): Promise<number> {
 }
 
 const skillCmd = async (a: CliArgs): Promise<number> =>
-  runDaemonSkill({
+  (await import('./skill-cmd.js')).runDaemonSkill({
     rest: a.rest,
     values: a.values,
     ...(typeof a.values.dir === 'string' ? { dir: a.values.dir } : {}),
     ...(a.values.json === true ? { json: true } : {}),
     configPath: cliTenant ? cliTenant.path : str(a, 'config'),
-    env: cliEnv(),
+    env: await cliEnv(),
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
 const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
+/** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
+export function isOwnCommand(name: string): boolean {
+  return Object.hasOwn(COMMANDS, name) || name === 'help' || name === 'e2e' || name === 'exec';
+}
+
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
  * terminal UI starts), with the positional arguments after its name. The CLI's own commands come first.
  */
-function kindCommand(a: CliArgs): ((a: CliArgs) => Promise<number>) | undefined {
+async function kindCommand(a: CliArgs): Promise<((a: CliArgs) => Promise<number>) | undefined> {
+  const { builtinHarnesses } = await import('./bundle.js');
   const run = builtinHarnesses.cliCommand(a.cmd);
-  return run ? () => run({ argv: a.rest, env: cliEnv() }) : undefined;
+  return run ? async () => run({ argv: a.rest, env: await cliEnv() }) : undefined;
 }
 
 /**
@@ -7006,6 +7056,7 @@ function kindCommand(a: CliArgs): ((a: CliArgs) => Promise<number>) | undefined 
  * name differently is a config error. A config that does not load adds none (`reason` says why).
  */
 async function moduleKindCommand(a: CliArgs): Promise<{ run?: (a: CliArgs) => Promise<number>; reason?: string }> {
+  const { harnessModuleCommands } = await import('@agents-io/kernel');
   let c;
   try {
     c = await configAsync(a, { channels: false });
@@ -7025,7 +7076,7 @@ async function moduleKindCommand(a: CliArgs): Promise<{ run?: (a: CliArgs) => Pr
     found = { instance: inst.name, run };
   }
   const run = found?.run;
-  return run ? { run: () => run({ argv: a.rest, env: cliEnv() }) } : {};
+  return run ? { run: async () => run({ argv: a.rest, env: await cliEnv() }) } : {};
 }
 
 /** `argv` as CLI args for finding the config only (`--config`, `--env-file`), its other options left alone. */
@@ -7061,12 +7112,14 @@ async function runModuleCommand(name: string, c: ModuleCliCommand, argv: string[
   }
   const values = parsed.values as Record<string, string | boolean | undefined>;
   if (values.help) {
+    const { CLI_COMMON_OPTIONS } = await import('@agents-io/kernel');
     console.log(`aio ${name} ${c.usage}\n\ncommon: ${CLI_COMMON_OPTIONS.filter((o) => o !== 'help').map((o) => `--${o}`).join(' ')}`);
     return 0;
   }
   const positionals = parsed.positionals.slice(1);
   const a: CliArgs = { cmd: name, values, rest: positionals };
-  return c.run({ options: values, positionals, env: cliEnv(), socket: () => socketOf(a) });
+  const { loadConfig } = await import('./defaults.js');
+  return c.run({ options: values, positionals, env: await cliEnv(), socket: () => socketWithout(a, process.env) ?? socketFrom(loadConfig, a, process.env) });
 }
 
 /**
@@ -7075,6 +7128,7 @@ async function runModuleCommand(name: string, c: ModuleCliCommand, argv: string[
  * A config that does not load adds none.
  */
 async function configModuleCommand(name: string, argv: string[]): Promise<ModuleCliCommand | undefined> {
+  const { loadConfigModules } = await import('./defaults.js');
   let opts: LoadOptions = {};
   // TN-3: a tenant not in tenants.local has no module files of its own, so no commands of theirs.
   if (cliTenant && !cliTenant.local) return undefined;
@@ -7237,6 +7291,9 @@ async function runClientCommand(argv: string[]): Promise<number> {
 }
 
 async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const { readConfigFile } = await import('@agents-io/kernel');
+  const { StartupPolicyCliError, applyStartupPolicyUpdate, formatStartupPolicy, normalizeStartupPolicy } = await import('@agents-io/protocol');
+  const { writeFileAtomic } = await import('./tenants.js');
   const paneUsage =
     'usage: aio pane startup-policy [--local | --agent <name>] [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--config <path>] [--json]';
   let parsed;
@@ -7481,6 +7538,7 @@ async function runSecretCommand(argv: string[], env: NodeJS.ProcessEnv = process
   }
   let dataDir: string | undefined;
   if (!hasDir && !env.AIO_SECRETS_DIR?.trim()) {
+    const { readConfigFile } = await import('@agents-io/kernel');
     const resolveCfgPath = (baseDir: string, p: string): string => {
       const home = p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p;
       return isAbsolute(home) ? home : resolve(baseDir, home);
@@ -7534,22 +7592,26 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
           : 'aio tenant acts on the host\'s tenants; drop --tenant',
     );
   // `aio host ...` parses its own options (keeping `--wait` and `--wait-probation` as booleans) and never uses `$AIO_TENANT`.
-  if (first === 'host') return runHostCommand(argv, env);
+  if (first === 'host') return (await import('./host-cmd.js')).runHostCommand(argv, env);
   // The help needs no tenant.
   const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
-  if (wanted !== undefined) cliTenant = findTenant(wanted, argv, env);
+  if (wanted !== undefined) cliTenant = await findTenant(wanted, argv, env);
   // `aio appoint ...` and `aio rules ...` parse repeatable options without changing global single-string flags.
   if (first === 'appoint') return runAppointCommand(argv);
   if (first === 'rules') return runRulesCommand(argv);
   if (first === 'secret') return runSecretCommand(argv, env);
   if (first === 'pane') return runPaneCommand(argv, env);
   if (first === 'client') return runClientCommand(argv);
-  const directKindCli = first !== undefined && first === argv[0] ? builtinHarnesses.cliCommand(first) : undefined;
-  if (directKindCli) return directKindCli({ argv: argv.slice(1), env: cliEnv() });
+  // The CLI's own commands are known without loading anything: the built-in modules are loaded for a
+  // name that is none of them (no built-in kind or module may add one of their names: cli-start.local.test.ts).
+  const own = first !== undefined && isOwnCommand(first);
+  const { builtinHarnesses, builtinModules } = own ? { builtinHarnesses: undefined, builtinModules: undefined } : await import('./bundle.js');
+  const directKindCli = first !== undefined && first === argv[0] ? builtinHarnesses?.cliCommand(first) : undefined;
+  if (directKindCli) return directKindCli({ argv: argv.slice(1), env: await cliEnv() });
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');
-  if (name !== undefined && !(name in COMMANDS) && name !== 'help' && name !== 'e2e' && !builtinHarnesses.cliCommand(name)) {
+  if (name !== undefined && builtinModules && !(name in COMMANDS) && name !== 'help' && name !== 'e2e' && !builtinHarnesses.cliCommand(name)) {
     const c = builtinModules.cliCommand(name)?.command ?? (await configModuleCommand(name, argv));
     if (c) {
       // A harness module's command of the same name is a clash (the daemon refuses it at start too): never shadow it.
@@ -7568,7 +7630,13 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
   if (a.cmd === 'help') {
     // `aio help <command>` / `aio <command> --help`: that command's help; else (or a name it does not know) all of it.
     const name = a.rest[0] === 'help' ? a.rest[1] : a.rest[0];
-    console.log((name !== undefined ? commandHelp(name) : undefined) ?? USAGE);
+    // A command of the CLI's own is in `USAGE`; the whole usage (and a feature module's command) loads the built-in modules.
+    const own = name !== undefined ? commandHelp(name) : undefined;
+    if (own !== undefined) console.log(own);
+    else {
+      const usage = await fullUsage();
+      console.log((name !== undefined ? commandHelp(name, usage) : undefined) ?? usage);
+    }
     return 0;
   }
   if (a.cmd === 'e2e') {
@@ -7576,11 +7644,11 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
     console.error('aio e2e moved: run `pnpm e2e` from the repo root, or `aio-e2e` (packages/daemon-e2e), with the same options');
     return 2;
   }
-  let f = COMMANDS[a.cmd] ?? kindCommand(a);
+  let f = COMMANDS[a.cmd] ?? (await kindCommand(a));
   let reason: string | undefined;
   if (!f) ({ run: f, reason } = await moduleKindCommand(a));
   if (!f) {
-    console.error(`unknown command ${a.cmd}${reason !== undefined ? ` (no harness module's either: the config does not load: ${reason})` : ''}\n\n${USAGE}`);
+    console.error(`unknown command ${a.cmd}${reason !== undefined ? ` (no harness module's either: the config does not load: ${reason})` : ''}\n\n${await fullUsage()}`);
     return 2;
   }
   return f(a);
@@ -7655,6 +7723,8 @@ export function errorHint(code: number, argv: readonly string[]): string | undef
 
 /** Run the CLI and exit the process with its code (the `aio` bin). */
 export function run(argv: string[]): void {
+  // What a command imports from here on is compiled once and cached on disk (os.tmpdir()/node-compile-cache; off with NODE_DISABLE_COMPILE_CACHE=1).
+  nodeModule.enableCompileCache?.();
   installStdioEpipeGuard();
   // `aio exec`: this process becomes the executor where it can (exec.ts, `execve`); `main` runs it as a child.
   const execve = process.platform === 'win32' || typeof process.execve !== 'function' ? undefined : (file: string, args: string[], env: NodeJS.ProcessEnv) => process.execve!(file, args, env);

@@ -8,7 +8,7 @@ import {
   readReleaseVersion,
   resolvePackageRoot,
 } from '@agents-io/keeper';
-import { defaultExecStateDir, ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol';
+import { defaultExecStateDir, ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol/lite';
 
 /*
  * Where aio-exec keeps things (docs/design/host-executor §4.2, §4.7, §6.5):

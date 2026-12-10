@@ -1,38 +1,24 @@
 #!/usr/bin/env node
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { basename, delimiter, dirname, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+// What every start needs, and no more: a command loads the rest when it runs (`await import`), so a
+// small one (`aio whoami`, `aio tell`, `version`) starts without the harnesses, the config's schemas
+// or the protocol's (`@agents-io/protocol/lite`).
 import {
-  applyStartupPolicyUpdate,
   discoverRunningExecutors,
   findRunningExecutorForState,
   flushAndExit,
   formatAmbiguousExecutorsMessage,
-  formatStartupPolicy,
-  hasCurrentSkill,
   installStdioEpipeGuard,
   runSecretCli,
-  runSkillAction,
-  StartupPolicyCliError,
-  statusSkill,
-  type SkillOpResult,
-  type SkillCliAction,
-} from '@agents-io/protocol';
-import { AIO_LAUNCHED_AS_ENV, inspectAioOnPath } from './aio-link.js';
-import { collectExecutorSkillOptions } from './agent-tools.js';
-
-export { collectExecutorSkillOptions };
+} from '@agents-io/protocol/lite';
+import type { SkillOpResult, SkillCliAction } from '@agents-io/protocol';
+import { AIO_LAUNCHED_AS_ENV } from './aio-link.js';
 import type { ExecLog } from './bindings.js';
-import {
-  readConfigFile,
-  splitCommand,
-  writeModelsSource,
-  writePaneDefault,
-  writePaneStartupPolicy,
-} from './config.js';
-import { runExecutor, type RunningExecutor } from './executor.js';
-import { join, JoinError } from './join.js';
+import type { RunningExecutor } from './executor.js';
 import { LockError } from './lock.js';
 import { defaultConfigPath, defaultSlotsDir, defaultStateDir, tokenPath } from './paths.js';
 import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
@@ -361,6 +347,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if (cmd === 'join') {
     const link = rest[0];
     if (!link) return (process.stderr.write(USAGE + '\n'), 2);
+    const { join, JoinError } = await import('./join.js');
     let joined;
     try {
       joined = await join(link, { stateDir, configPath, log });
@@ -369,6 +356,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       throw e;
     }
     try {
+      const { collectExecutorSkillOptions } = await import('./agent-tools.js');
+      const { hasCurrentSkill } = await import('@agents-io/protocol');
       const skillOpts = await collectExecutorSkillOptions({ configPath, env });
       if (!hasCurrentSkill(skillOpts)) {
         log('info', 'tip: run `aio skill install` so hand-opened agents know how to reach other sessions');
@@ -419,6 +408,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       return keeperRes.err.exitCode;
     }
 
+    const { inspectAioOnPath } = await import('./aio-link.js');
+    const { collectExecutorSkillOptions } = await import('./agent-tools.js');
+    const { readConfigFile } = await import('./config.js');
+    const { statusSkill } = await import('@agents-io/protocol');
     const aio = inspectAioOnPath({ stateDir: effectiveStateDir, env });
     // Where the aio skill is for the agents here (the executor installs it at each start; read only).
     let skill: SkillOpResult | { error: string };
@@ -524,7 +517,7 @@ async function panesCommand(prog: string, stateDir: string, configPath: string, 
  * executor config (0600). `pane.default` is sent to hosts at the next connection; `pane.startupPolicy`
  * is loaded when the executor starts (`restart` to apply it).
  */
-function paneCommand(
+async function paneCommand(
   prog: string,
   configPath: string,
   rest: string[],
@@ -537,7 +530,9 @@ function paneCommand(
     'trust-root'?: string[];
     'clear-trust-roots'?: boolean;
   },
-): number {
+): Promise<number> {
+  const { readConfigFile, writePaneDefault, writePaneStartupPolicy } = await import('./config.js');
+  const { applyStartupPolicyUpdate, formatStartupPolicy, StartupPolicyCliError } = await import('@agents-io/protocol');
   const [sub, second, ...more] = rest;
   const json = v.json === true;
   // Reached through the daemon's `aio exec`: the daemon is installed here, and if `aio serve` runs here, its own
@@ -660,7 +655,8 @@ function paneCommand(
  * shell runs either). Without a subcommand it shows the commands. Written into this machine's
  * executor config (0600); the running executor takes it at its next start.
  */
-function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string; json?: boolean }): number {
+async function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string; json?: boolean }): Promise<number> {
+  const { readConfigFile, splitCommand, writeModelsSource } = await import('./config.js');
   const [sub, ...more] = rest;
   const json = v.json === true;
   const use = `usage: ${prog} models [set --list "<cmd>" --resolve "<cmd> {name}" [--timeout <ms>] | clear] [--json]`;
@@ -777,6 +773,7 @@ async function serve(stateDir: string, configPath: string, log: ExecLog, env: No
     process.stdin.resume();
   }
   try {
+    const { runExecutor } = await import('./executor.js');
     exec = await runExecutor({
       stateDir,
       configPath,
@@ -959,6 +956,8 @@ async function runExecutorSkillCommand(
       }
     }
   }
+  const { collectExecutorSkillOptions } = await import('./agent-tools.js');
+  const { runSkillAction } = await import('@agents-io/protocol');
   const skillOpts = await collectExecutorSkillOptions({
     ...(resolvedConfigPath !== undefined ? { configPath: resolvedConfigPath } : {}),
     env,
@@ -994,6 +993,9 @@ const realOr = (p: string) => {
 };
 const invoked = process.argv[1] ? pathToFileURL(realOr(process.argv[1])).href : undefined;
 if ((import.meta as { main?: boolean }).main ?? invoked === import.meta.url) {
+  // What a command imports from here on is compiled once and cached on disk (os.tmpdir()/node-compile-cache; off with
+  // NODE_DISABLE_COMPILE_CACHE=1). A compiled single-file binary may not have it.
+  nodeModule.enableCompileCache?.();
   installStdioEpipeGuard();
   // Reached through `aio exec` of the daemon: only the usage lines use the name; harnesses never see it.
   const prog = process.env[EXEC_PROG_ENV] || 'aio-exec';

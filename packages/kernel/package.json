@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "description": "The agents-io daemon kernel with no module in it: gateway, config resolution, module host and registries, local socket and host protocol, records, the console's seam (the console is @agents-io/console); registries default to empty (@agents-io/daemon registers the built-in modules)",
   "type": "module",
-  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./lite": { "types": "./dist/lite.d.ts", "default": "./dist/lite.js" }
+  },
   "files": ["dist"],
   "dependencies": {
     "@agents-io/host-mcp": "workspace:*",

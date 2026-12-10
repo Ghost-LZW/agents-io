@@ -9,8 +9,7 @@ import { V } from './common.js';
  * versions remain wire-compatible across handovers.
  */
 
-/** Keeper <-> daemon IPC protocol version. */
-export const KEEPER_PROTOCOL_VERSION = 1 as const;
+export { KEEPER_PROTOCOL_VERSION } from './keeper-version.js';
 
 /** Identifier of a host installation slot (`slots/a` or `slots/b`). */
 export const SlotId = Type.Union([Type.Literal('a'), Type.Literal('b')]);

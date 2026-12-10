@@ -15,12 +15,16 @@ export interface FingerprintCompanions {
 export const DEFAULT_HOST_FINGERPRINT_COMPANIONS: FingerprintCompanions = {
   dist: [
     'packages/protocol/dist/slots.js',
+    'packages/protocol/dist/keeper-version.js',
     'packages/daemon/dist/host-cmd.js',
+    'packages/daemon/dist/host-info.js',
     'packages/daemon/dist/release.js',
   ],
   src: [
     'packages/protocol/src/slots.ts',
+    'packages/protocol/src/keeper-version.ts',
     'packages/daemon/src/host-cmd.ts',
+    'packages/daemon/src/host-info.ts',
     'packages/daemon/src/release.ts',
   ],
 };
@@ -91,7 +95,8 @@ function companionPathInScopedDir(scopeDir: string, relKey: string): string | un
  * Compute a deterministic SHA-256 fingerprint of the code executed by the keeper process itself:
  * - `packages/keeper/package.json` and `packages/keeper/dist/**\/*.js` (or `src/**\/*.ts` if unbuilt)
  * - `companions` relative paths under the release root (defaults to host keeper companions:
- *   `packages/protocol/dist/slots.js`, `packages/daemon/dist/host-cmd.js`, `packages/daemon/dist/release.js`)
+ *   `packages/protocol/dist/slots.js` and `keeper-version.js`, `packages/daemon/dist/host-cmd.js` and
+ *   `host-info.js`, `packages/daemon/dist/release.js`)
  *
  * Files outside the keeper (release.json version stamp, plugins, kernel, session, channels,
  * harnesses, and non-keeper CLI commands) are excluded so releases that do not change keeper code

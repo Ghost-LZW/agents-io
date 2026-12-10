@@ -1,8 +1,9 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { PROTOCOL_VERSION } from './constants.js';
 
-/** Wire protocol major version. Frames and envelopes carry it as `v`. */
-export const PROTOCOL_VERSION = 1 as const;
+export { PROTOCOL_VERSION };
 
+/** Wire protocol major version (`PROTOCOL_VERSION`): frames and envelopes carry it as `v`. */
 export const V = Type.Literal(PROTOCOL_VERSION);
 
 /** Where a reply goes. Opaque to the core except for routing and equality. */

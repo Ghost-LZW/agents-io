@@ -27,7 +27,8 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { createGunzip } from 'node:zlib';
-import { describeTlsError, type HostPreflightResult, type SlotId } from '@agents-io/protocol';
+import type { HostPreflightResult, SlotId } from '@agents-io/protocol';
+import { describeTlsError } from '@agents-io/protocol/lite';
 import { computeSlotKeeperFingerprint } from './fingerprint.js';
 import { HOST_SLOT_PROFILE, type SlotProgramProfile } from './profile.js';
 import {

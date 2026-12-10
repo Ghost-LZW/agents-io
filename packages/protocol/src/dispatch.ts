@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { DISPATCH_LIMIT_MAX } from './constants.js';
 
 /*
  * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.37, INVARIANTS EX-9):
@@ -61,8 +62,7 @@ export const DispatchRecord = Type.Object({
 });
 export type DispatchRecord = Static<typeof DispatchRecord>;
 
-export const DISPATCH_LIMIT_DEFAULT = 100;
-export const DISPATCH_LIMIT_MAX = 500;
+export { DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX } from './constants.js';
 
 export const DispatchedQueryFields = {
   by: Type.Optional(Type.String()),
