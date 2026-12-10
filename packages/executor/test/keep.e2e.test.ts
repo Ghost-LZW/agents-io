@@ -12,7 +12,14 @@ import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { signalGroup, spawnTracked, tmpDir } from '@agents-io/testkit';
 import { inspectGzipTarHeaders, readCurrentSlot } from '@agents-io/keeper';
-import { ensurePrivateDir, AIO_SKILL_NAME, reachSocketPathFor, writePrivateFile, type HostSlotsStatus } from '@agents-io/protocol';
+import {
+  ensurePrivateDir,
+  AIO_SKILL_NAME,
+  discoverRunningExecutors,
+  reachSocketPathFor,
+  writePrivateFile,
+  type HostSlotsStatus,
+} from '@agents-io/protocol';
 // @ts-expect-error ESM build script without .d.ts
 import { buildExecBundle } from '../../../scripts/build-exec-bundle.mjs';
 import { hostDir, tokenPath } from '../src/paths.js';
@@ -797,7 +804,9 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
       ['keep', '--state', stateDir2, '--slots-dir', slotsDir2, '--config', cfgPath, '--probation', '350ms'],
       sharedEnv,
     );
-    await until(() => existsSync(reachSocketPathFor(stateDir2)), 20_000).catch((e) => {
+    // The keeper registers only once its executor serves and passes the first health probe, a while after the
+    // executor binds its reach socket: wait for the registration, not the socket.
+    await until(() => discoverRunningExecutors(sharedEnv).kind === 'ambiguous', 20_000).catch((e) => {
       throw new Error(`${(e as Error).message}\n${logs2.join('')}`);
     });
 
