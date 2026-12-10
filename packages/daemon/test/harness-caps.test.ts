@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { HarnessAdapter } from '@agents-io/protocol';
+import { AcpHarness } from '@agents-io/harness-acp';
 import { ClaudeCodeHarness, claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { CodexHarness, codexHarnessModule } from '@agents-io/harness-codex';
 import { PersonaHarness } from '@agents-io/harness-persona';
@@ -36,6 +37,7 @@ describe('harness capabilities', () => {
     const adapters: Record<string, HarnessAdapter> = {
       'claude-code': new ClaudeCodeHarness({ claudePath: '/nonexistent' }),
       codex: new CodexHarness({ bin: '/nonexistent', transport: { kind: 'stdio' } }),
+      acp: new AcpHarness({ command: '/nonexistent' }),
       persona: new PersonaHarness({ baseUrl: 'http://127.0.0.1:1', token: 'test' }),
       remote: new RemoteHarness({ name: 'remote-a', launch: { machine: 'box-a', target: 'claude' }, log: () => {} }),
     };

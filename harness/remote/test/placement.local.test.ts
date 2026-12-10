@@ -85,6 +85,7 @@ describe('session placement on the executors side', () => {
       kinds: ['claude-code', 'codex'],
       defaultCwd: '~',
       features: ['observe'],
+      helloAt: expect.any(Number),
       version: '0.1.0',
       versionRelation: 'unknown',
       update: {

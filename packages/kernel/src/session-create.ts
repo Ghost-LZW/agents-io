@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { isRoleModelId, RUN_ALIAS_KEY, type CatalogEntry, type CatalogProvider, type KernelNamedModel, type ModelEntry } from '@agents-io/protocol';
+import type { CatalogEntry, CatalogProvider, KernelNamedModel, ModelEntry } from '@agents-io/protocol';
+import { isRoleModelId, RUN_ALIAS_KEY } from '@agents-io/protocol/lite';
 
 /*
  * Feature `session.create.place` and `models` (docs/design/session-placement §2.2, §2.3; HOSTS
