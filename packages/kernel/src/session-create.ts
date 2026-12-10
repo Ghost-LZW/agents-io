@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { CatalogEntry, KernelNamedModel, ModelEntry } from '@agents-io/protocol';
+import { isRoleModelId, RUN_ALIAS_KEY, type CatalogEntry, type CatalogProvider, type KernelNamedModel, type ModelEntry } from '@agents-io/protocol';
 
 /*
  * Feature `session.create.place` and `models` (docs/design/session-placement §2.2, §2.3; HOSTS
@@ -237,6 +237,24 @@ export function resolveName(raw: string, machine: string, names: readonly Config
 /** Whether a name may be a catalog name (the gateway asks the machine's resolver only for those): bare, or `catalog:`. */
 export const mayBeCatalog = (raw: string): boolean => !/^(preset|instance|id):/.test(raw);
 
+/** A catalog entry's `provider` as `models` passes it on (`CatalogProvider`), when it has that shape: a kind and a name, nothing else. */
+function providerOf(v: unknown): { provider?: CatalogProvider } {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const { kind, name } = v as { kind?: unknown; name?: unknown };
+  if (typeof kind !== 'string' || !kind || kind.length > 32) return {};
+  return { provider: { kind, ...(typeof name === 'string' && name && name.length <= 200 ? { name } : {}) } };
+}
+
+/** A catalog entry's own roles' models (`RunAliases`) as `models` passes them on: only roles and ids of that shape. */
+function aliasesOf(v: unknown): { aliases?: Record<string, string> } {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const key = new RegExp(RUN_ALIAS_KEY);
+  const out: Record<string, string> = {};
+  for (const [role, id] of Object.entries(v as Record<string, unknown>).slice(0, 8))
+    if (key.test(role) && isRoleModelId(id)) out[role] = id;
+  return Object.keys(out).length ? { aliases: out } : {};
+}
+
 /** `models`' catalog entries (`source: "catalog"`), as listed and taken (`catalogListed`); `otherHarness` against `sessionKind` (and explicit ACP `sessionFlavor`). */
 export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: string; sessionKind?: string; sessionFlavor?: string }, bare: ReadonlySet<string>): ModelEntry[] {
   return entries
@@ -250,6 +268,8 @@ export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: str
       ...(e.profile !== undefined ? { profile: e.profile } : {}),
       ...(e.description !== undefined ? { description: e.description } : {}),
       ...(e.contextWindow !== undefined ? { contextWindow: e.contextWindow } : {}),
+      ...providerOf(e.provider),
+      ...aliasesOf(e.aliases),
       ready: e.ready !== false,
       ...(e.ready === false ? { why: e.why ?? 'not ready' } : {}),
       ...(q.sessionKind !== undefined && e.harness !== q.sessionKind && (q.sessionFlavor === undefined || e.harness !== q.sessionFlavor) ? { otherHarness: true } : {}),

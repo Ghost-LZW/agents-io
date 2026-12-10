@@ -87,7 +87,7 @@ export function resolveCwd(sent: string | undefined, cfg: ExecutorConfig): Plann
  * A host's `run` on this instance: the instance's own name for `harness` (the host's name for it
  * means nothing here), model and effort from the host or else the instance's defaults; `profile`
  * stays a name, which the adapter looks up in the instance's profiles and else maps to its own
- * default for that name, exactly as in-process.
+ * default for that name, exactly as in-process; `aliases` as sent.
  */
 export function runFor(sent: RunSpec, instance: Instance): RunSpec {
   const model = sent.model || instance.run.model || instance.module.defaults?.model || '';
@@ -98,6 +98,8 @@ export function runFor(sent: RunSpec, instance: Instance): RunSpec {
     ...(effort !== undefined ? { effort } : {}),
     ...(sent.mode !== undefined ? { mode: sent.mode } : {}),
     profile: sent.profile,
+    // Feature `run.aliases`: the session's own roles' models, which the adapter (or the pane's command) sets (`runAliasEnv`).
+    ...(sent.aliases !== undefined && Object.keys(sent.aliases).length ? { aliases: sent.aliases } : {}),
   };
 }
 

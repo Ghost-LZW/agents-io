@@ -427,8 +427,8 @@ export function writePaneStartupPolicy(path: string, policy: PaneStartupPolicy |
 /**
  * `aio exec models set --list "<cmd>" --resolve "<cmd>"` / `aio exec models clear` (session-placement
  * §2.3): writes (or removes) the `models` section, every other key kept, through a temporary file
- * renamed over it (0600); the file must pass the schema afterwards. The running executor reads it
- * at its next start (`aio exec run`).
+ * renamed over it (0600); the file must pass the schema afterwards. A running executor reads it
+ * again within a second (`liveModels`).
  */
 export function writeModelsSource(path: string, value: ModelSourceSection | undefined): void {
   const file = readConfigFile(path);

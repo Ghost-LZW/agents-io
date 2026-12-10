@@ -151,7 +151,8 @@ describe('remote harness profiles validation', () => {
       sessionKey: 's1',
       generation: 1,
       cwd: '/host/only',
-      run: { harness: 'cc-remote', model: 'haiku-x', effort: 'low', mode: 'plan', profile: 'exec-fast' },
+      // An executor that does not list run.aliases is never sent them (it would refuse the field).
+      run: { harness: 'cc-remote', model: 'haiku-x', effort: 'low', mode: 'plan', profile: 'exec-fast', aliases: { opus: 'opus-x' } },
       options: { profiles: { secret: { env: { SECRET: 'x' } } } },
     });
     for (let i = 0; i < 50 && !link.frames('cmd').some((c) => c.op === 'open'); i++) await new Promise((res) => setTimeout(res, 5));
@@ -162,6 +163,7 @@ describe('remote harness profiles validation', () => {
       cwd: '~/repo',
       run: { harness: 'cc-remote', model: 'haiku-x', effort: 'low', mode: 'plan', profile: 'exec-fast' },
     });
+    expect(openCmd.run).not.toHaveProperty('aliases');
     expect(openCmd).not.toHaveProperty('options');
     expect(openCmd).not.toHaveProperty('profiles');
     h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { esid: `e_${'a'.repeat(26)}`, mode: 'opened' } });
@@ -172,9 +174,30 @@ describe('remote harness profiles validation', () => {
       effort: 'low',
       mode: 'plan',
       profile: 'exec-fast',
+      aliases: { opus: 'opus-x' },
     });
     const turnCmd = link.frames('cmd').find((c) => c.op === 'startTurn')!;
     expect(turnCmd.run).toEqual({ harness: 'cc-remote', model: 'haiku-x', effort: 'low', mode: 'plan', profile: 'exec-fast' });
     await session.close('test');
   });
+
+  it('an executor that lists run.aliases gets them on open and startTurn #session.create.aliases', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host);
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: ['run.aliases'] }, inventory: [{ name: 'cc', kind: 'claude-code', version: '1.0.0', mode: 'drive', caps: { steer: 'none', interrupt: true, approvals: true, questions: true, tokenDeltas: false, cancelQueued: false, injectWithoutTurn: false, resume: true, switchModelMidSession: true, switchProfileMidSession: true }, declares: {}, methods: [] }] }));
+    const r = resolve({ use: 'remote', machine: 'box-a', target: 'cc', remoteCwd: '~/repo' });
+    const harness = new RemoteHarness({ name: 'cc-remote', launch: r.launch, kernel: { db: h.db, events: h.log.events }, log: () => {} });
+    const aliases = { subagent: 'sub-x', opus: 'opus-x' };
+    const opening = harness.open({ sessionKey: 's2', generation: 1, cwd: '/host/only', run: { harness: 'cc-remote', model: 'm', profile: 'default', aliases } });
+    for (let i = 0; i < 50 && !link.frames('cmd').some((c) => c.op === 'open'); i++) await new Promise((res) => setTimeout(res, 5));
+    const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
+    expect(openCmd.run).toMatchObject({ aliases });
+    h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { esid: `e_${'b'.repeat(26)}`, mode: 'opened' } });
+    const session = await opening;
+    await session.startTurn('t2', [{ inputId: 'in_2', origin: { kind: 'human', principal: null, evidence: 'none', via: 'test', adapter: 'test' }, content: [{ type: 'text', text: 'hi' }], replyRoute: null, channelContext: {} }], { harness: 'cc-remote', model: 'm', profile: 'default', aliases });
+    expect(link.frames('cmd').find((c) => c.op === 'startTurn')!.run).toMatchObject({ aliases });
+    await session.close('test');
+  });
 });
+

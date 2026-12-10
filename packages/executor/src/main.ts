@@ -653,7 +653,8 @@ async function paneCommand(
  * §2.3): this machine's model resolver, a command the owner configures that lists model names and
  * turns one into the harness settings here (`{name}` in `--resolve` is the name, one argument; no
  * shell runs either). Without a subcommand it shows the commands. Written into this machine's
- * executor config (0600); the running executor takes it at its next start.
+ * executor config (0600); a running executor takes it within a second (it reads the section again when the file
+ * changes), with no restart.
  */
 async function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string; json?: boolean }): Promise<number> {
   const { readConfigFile, splitCommand, writeModelsSource } = await import('./config.js');
@@ -688,7 +689,7 @@ async function modelsCommand(prog: string, configPath: string, rest: string[], v
     if (sub === 'clear') {
       writeModelsSource(configPath, undefined);
       if (json) process.stdout.write(`${JSON.stringify({ configured: false, cleared: true, configPath })}\n`);
-      else process.stdout.write(`the model resolver is removed; restart ${prog} run to apply it\n`);
+      else process.stdout.write(`the model resolver is removed; a running ${prog} stops using it within a second\n`);
       return 0;
     }
     if (v.list === undefined || v.resolve === undefined) return emitError(use, 2);
@@ -701,7 +702,7 @@ async function modelsCommand(prog: string, configPath: string, rest: string[], v
     if (json) {
       process.stdout.write(`${JSON.stringify({ configured: true, list, resolve, timeoutMs: timeout ?? 5000, configPath })}\n`);
     } else {
-      process.stdout.write(`the model resolver is set; restart ${prog} run to apply it (its names then show in aio models --on <this machine>)\n`);
+      process.stdout.write(`the model resolver is set; a running ${prog} uses it within a second (its names then show in aio models --on <this machine>)\n`);
     }
     return 0;
   } catch (e) {

@@ -334,7 +334,7 @@ export class RemoteHarness implements HarnessAdapter {
       harness: target,
       ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}),
       ...(resume !== undefined ? { resume } : {}),
-      run: runOf(args.run),
+      run: runOf(args.run, host.execInfo(m.machine_id)?.features),
       ...(args.instructions !== undefined ? { instructions: args.instructions } : {}),
       ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),
       ...(args.isolatedPosture ? { isolatedPosture: true } : {}),
@@ -384,10 +384,14 @@ export class RemoteHarness implements HarnessAdapter {
   }
 }
 
-/** Only `RunSpec` fields the executor takes (`EXEC_RUN_FIELDS`); `harness` is its own, it maps the name. */
-function runOf(run: RunSpec): RunSpec {
+/**
+ * Only `RunSpec` fields the executor takes (`EXEC_RUN_FIELDS`); `harness` is its own, it maps the name.
+ * `aliases` only to an executor that lists `run.aliases` (an older one refuses the field): a create
+ * refuses them there first, so this is only an executor rolled back since.
+ */
+function runOf(run: RunSpec, features: readonly string[] = []): RunSpec {
   const out: Record<string, unknown> = {};
-  for (const k of EXEC_RUN_FIELDS) if (run[k] !== undefined) out[k] = run[k];
+  for (const k of EXEC_RUN_FIELDS) if (run[k] !== undefined && (k !== 'aliases' || features.includes(EXEC_FEATURES.aliases))) out[k] = run[k];
   return out as RunSpec;
 }
 
@@ -511,7 +515,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
     // An ended session throws here, inside the transaction: no row, no `turn.started`, the inputs are rejected.
     this.alive();
     const named = this.namedOf?.();
-    this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run) } : {}), ...(named !== undefined ? { namedModel: named } : {}) }, turnId);
+    this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run, this.host.execInfo(this.machine.machine_id)?.features) } : {}), ...(named !== undefined ? { namedModel: named } : {}) }, turnId);
   }
 
   /** Wakes the sender; never waits on the network. A refusal ends the turn `failed` through the stream (§5.3.1). */

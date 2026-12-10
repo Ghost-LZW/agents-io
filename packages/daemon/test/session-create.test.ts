@@ -522,3 +522,48 @@ describe('session.create', () => {
     expect(newCwd('~/x', undefined, '/base')).toBe('~/x');
   });
 });
+
+describe('session.create aliases (feature session.create.aliases)', () => {
+  it('the models a harness uses for its own roles: kept with the session and in every turn\'s run; refused for a harness that has none, an executor that takes none, a caller not granted them as id: names, and a malformed role #session.create.aliases', async () => {
+    const w = await daemon({ raw: raw() });
+    const c = await w.client();
+    expect(await c.features()).toEqual(expect.arrayContaining(['session.create.aliases']));
+    const aliases = { subagent: 'claude-haiku-x', opus: 'claude-opus-x' };
+    const r = await frame(c, { type: 'session.create', opId: 'al-1', model: 'id:opus-x', aliases, input: text('hello') });
+    expect(r.ok).toBe(true);
+    const key = (r.value as SessionCreateAnswer).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.hub.log.read(key, 0).find((e) => e.body.t === 'turn.started')!.body).toMatchObject({ run: { harness: 'cc', model: 'opus-x', aliases } });
+    expect(w.harness.sessions.at(-1)!.args.run.aliases).toEqual(aliases);
+    // Codex has no such roles.
+    expect((await frame(c, { type: 'session.create', opId: 'al-2', model: 'preset:deep', aliases })).error).toMatchObject({ code: 'unsupported', detail: { fields: ['aliases'], kind: 'codex' } });
+    // A role or a model id of another shape.
+    expect((await frame(c, { type: 'session.create', opId: 'al-3', aliases: { 'Bad Role': 'x' } })).ok).toBe(false);
+    expect((await frame(c, { type: 'session.create', opId: 'al-4', aliases: { opus: 'a\nb' } })).ok).toBe(false);
+
+    // Another machine: only an executor that lists run.aliases gets them.
+    const old = boxA();
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, old.module]) });
+    const c2 = await w2.client();
+    expect((await frame(c2, { type: 'session.create', opId: 'al-5', machine: 'box-a', aliases })).error).toMatchObject({ code: 'unsupported', detail: { fields: ['aliases'], reason: 'executor_too_old', machine: 'box-a' } });
+    const now = boxA({ features: ['query', 'run.aliases'] });
+    const w3 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, now.module]) });
+    const c3 = await w3.client();
+    const placed = await frame(c3, { type: 'session.create', opId: 'al-6', machine: 'box-a', aliases, input: text('there') });
+    expect(placed.ok).toBe(true);
+    await until(() => now.opened.length > 0);
+    expect(now.opened[0]!.run.aliases).toEqual(aliases);
+
+    // A caller that is not the owner: as a free id: name.
+    const g = boxA({ features: ['query', 'run.aliases'] });
+    const w4 = await daemon({ raw: granted(['box-a'], ['id:opus-x', 'id:claude-opus-x']), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const k = g.kernel();
+    expect(await k.sessions.create({ opId: 'al-7', machine: 'box-a', aliases: { opus: 'claude-opus-x' } }, DISPLAY)).toMatchObject({ ok: true });
+    expect(await k.sessions.create({ opId: 'al-8', machine: 'box-a', aliases: { haiku: 'not-granted' } }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['aliases'] } });
+    const g2 = boxA({ features: ['query', 'run.aliases'] });
+    await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g2.module]) });
+    expect(await g2.kernel().sessions.create({ opId: 'al-9', machine: 'box-a', aliases: { opus: 'claude-opus-x' } }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['aliases'] } });
+    void w4;
+  });
+});
+

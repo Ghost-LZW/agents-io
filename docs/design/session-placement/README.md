@@ -440,6 +440,12 @@ with these differences:
   "harness": "claude",              // optional: the machine's driven instance (executor target) to use
   "model": "fast",                  // optional: a model name (§2.3); "preset:deep", "instance:claude", "id:<model id>" also
   "effort": "high",                 // optional
+  "aliases": { "subagent": "claude-haiku-4-5", "opus": "claude-opus-4-5" },
+                                    // optional (feature `session.create.aliases`): the models the harness uses inside
+                                    //   the session for its own roles; Claude Code's subagent and alias variables
+                                    //   (`runAliasEnv`), over the catalog's and the person's settings; another harness
+                                    //   refuses them (`unsupported`), as does an executor that does not list `run.aliases`;
+                                    //   a caller that is not the owner names only ids granted as `id:<model id>`
   "pane": true,                     // optional (feature `session.pane`, §5.3): true: in a new herdr tab there when it can,
                                     //   else headless (paneSkipped); "required": a tab or refused; false: headless;
                                     //   absent: the machine's default for a client that declared session.pane, else headless
