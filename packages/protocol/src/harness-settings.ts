@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { RUN_ENV_KEY, RUN_SETTING_KEY, RunEnv, RunSettings, type RunEnvValue } from './run.js';
+import { errors } from './validate.js';
 
 /*
  * A harness's settings, all of them (feature `harness.settings`, decision: "advanced offers all of a
@@ -129,7 +130,14 @@ export const SettingsDefaultsSetArgs = Type.Object(SettingsDefaultsSetFields);
 export type SettingsDefaultsSetArgs = Static<typeof SettingsDefaultsSetArgs>;
 
 /** `settings.defaults` and `settings.defaults.set`'s answer: every default saved now. */
-export const SettingsDefaultsAnswer = Type.Object({ defaults: SettingsDefaults }, { additionalProperties: true });
+export const SettingsDefaultsAnswer = Type.Object(
+  {
+    defaults: SettingsDefaults,
+    /** What is kept does not read (why, never a value): none applies, and `settings.defaults.set` saves nothing over it (`state_unreadable`). */
+    unreadable: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
 export type SettingsDefaultsAnswer = Static<typeof SettingsDefaultsAnswer>;
 
 /** The most saved: keys of one layer of one kind, and kinds, machines and providers in all. */
@@ -158,10 +166,40 @@ export function mergeLayers(layers: readonly (SettingsLayer | undefined)[]): Set
 }
 
 /**
- * `defaults` with one key set (`value` given) or removed at one scope: a new object, empty layers,
- * kinds, providers and machines pruned. A refusal names what is wrong, never a value.
+ * Why a value may not be given for a key the harness's schema marks a credential (`secret`), or
+ * undefined when it may: a variable's only by reference to the secret store (`{secret}`); a
+ * setting's never (a settings file holds it in clear: set it through a variable, or in the harness's
+ * own config). A setting is checked at every key it reaches inside an object value too, and a
+ * settings key `env.<NAME>` (the settings file's `env` block) as the variable `NAME`. Names the key,
+ * never a value.
  */
-export function setDefault(defaults: SettingsDefaults | undefined, a: SettingsDefaultsSetArgs): { ok: true; defaults: SettingsDefaults } | { ok: false; message: string } {
+export function secretRefused(schema: HarnessSettingsSchema | undefined, part: 'settings' | 'env', key: string, value: unknown): string | undefined {
+  if (!schema || value === undefined) return undefined;
+  const secretEnv = (name: string) => schema.settings.some((s) => s.in === 'env' && s.secret === true && s.key === name);
+  if (part === 'env') return secretEnv(key) && typeof value === 'string' ? `${key} is a credential: give it by its name in the secret store ({"secret": "<name>"}), never as a value` : undefined;
+  const secretSettings = schema.settings.filter((s) => s.in === 'settings' && s.secret === true).map((s) => s.key);
+  const leaves: [string, unknown][] = [];
+  const walk = (path: string, v: unknown, depth: number): void => {
+    leaves.push([path, v]);
+    if (isObject(v) && depth < 16) for (const [k, x] of Object.entries(v)) walk(`${path}.${k}`, x, depth + 1);
+  };
+  walk(key, value, 0);
+  for (const [path, v] of leaves) {
+    if (v === undefined || v === null) continue;
+    if (secretSettings.includes(path)) return `${path} is a credential: a setting is written in clear, so it is not taken; give it through a variable from the secret store, or in the harness's own config`;
+    const env = /^env\.([A-Za-z_][A-Za-z0-9_]*)$/.exec(path);
+    if (env && secretEnv(env[1]!)) return `${path} is the credential ${env[1]}: a setting is written in clear, so give it as the variable ${env[1]} by its name in the secret store`;
+  }
+  return undefined;
+}
+
+/**
+ * `defaults` with one key set (`value` given) or removed at one scope: a new object, empty layers,
+ * kinds, providers and machines pruned, the result checked against `SettingsDefaults` (what does not
+ * read back is never saved). `schema`: the kind's (`HarnessModule.settings`), whose credentials take
+ * no plain value (`secretRefused`). A refusal names what is wrong, never a value.
+ */
+export function setDefault(defaults: SettingsDefaults | undefined, a: SettingsDefaultsSetArgs, schema?: HarnessSettingsSchema): { ok: true; defaults: SettingsDefaults } | { ok: false; message: string } {
   if (a.scope.provider !== undefined && a.scope.machine === undefined) return { ok: false, message: 'a provider default is saved for one machine: name the machine too' };
   if (a.in === 'settings' && !new RegExp(RUN_SETTING_KEY).test(a.key)) return { ok: false, message: `${a.key} is not a settings key (dotted names of letters, digits, _ $ @ -)` };
   if (a.in === 'env' && !new RegExp(RUN_ENV_KEY).test(a.key)) return { ok: false, message: `${a.key} is not a variable's name` };
@@ -170,6 +208,10 @@ export function setDefault(defaults: SettingsDefaults | undefined, a: SettingsDe
     if (a.in === 'env' && !(typeof a.value === 'string' || (isObject(a.value) && typeof a.value.secret === 'string' && Object.keys(a.value).length === 1 && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(a.value.secret))))
       return { ok: false, message: `${a.key}'s value is a string or {"secret": "<name in the secret store>"}` };
     if (a.in === 'effort' && (typeof a.value !== 'string' || !a.value || a.value.length > 64)) return { ok: false, message: 'an effort is a word' };
+    if (a.in !== 'effort') {
+      const refused = secretRefused(schema, a.in, a.key, a.value);
+      if (refused) return { ok: false, message: refused };
+    }
   }
   const d: SettingsDefaults = structuredClone(defaults ?? {});
   let kinds: Record<string, SettingsLayer>;
@@ -190,6 +232,9 @@ export function setDefault(defaults: SettingsDefaults | undefined, a: SettingsDe
   }
   const pruned = prune(d);
   if (JSON.stringify(pruned).length > SETTINGS_DEFAULTS_LIMITS.bytes) return { ok: false, message: 'the saved defaults would be larger than 256 KiB' };
+  // What is saved must read back as saved defaults (a variable's value at most 32768 characters, a key's shape, …).
+  const bad = errors(SettingsDefaults, pruned);
+  if (bad.length) return { ok: false, message: `${a.key} cannot be saved so: ${bad[0]}` };
   return { ok: true, defaults: pruned };
 }
 

@@ -10,6 +10,7 @@ import {
   hasRunSettings,
   mergeLayers,
   type RunEnv,
+  secretRefused,
   setDefault,
   SettingsDefaults as SettingsDefaultsSchema,
   type SettingsDefaults,
@@ -716,10 +717,36 @@ interface RunOverride {
   named?: KernelNamedModel;
   /** Feature `session.create.aliases`: the models the harness uses for its own roles (`RunSpec.aliases`), set at the create. */
   aliases?: Record<string, string>;
-  /** Feature `session.create.settings`: the harness's own settings and variables (`RunSpec.settings`, `.env`), the saved defaults and the create's, merged. */
+  /** Feature `session.create.settings`: the harness's own settings and variables (`RunSpec.settings`, `.env`) as the create set them, the session's own. */
   settings?: Record<string, unknown>;
   env?: RunEnv;
+  /**
+   * Feature `settings.defaults`: present only for a session the owner created (no client key): the saved
+   * defaults merged for its harness kind, machine and provider (`at`), under the session's own. Merged
+   * again for the new ones at every run-config change that moves it to others (`changeRun`), so one
+   * provider's endpoint or credential never goes with another's.
+   */
+  defaults?: { at: string; settings?: Record<string, unknown>; env?: RunEnv };
 }
+
+/** Feature `settings.defaults`: where saved defaults were merged for (`RunOverride.defaults.at`). */
+const defaultsAt = (kind: string, machine: string, provider: string): string => JSON.stringify([kind, machine, provider]);
+
+/** The harness kinds that take a session's own settings and variables (feature `session.create.settings`). */
+const SETTINGS_KINDS: ReadonlySet<string> = new Set(['claude-code', 'codex', 'acp']);
+
+/**
+ * Feature `session.create.settings`: what a turn of the owner's carries (`RunSpec.settings`, `.env`): the
+ * saved defaults (`RunOverride.defaults`) under the session's own, key by key; empty parts left out.
+ */
+function ownRunSettings(o: RunOverride): { settings?: Record<string, unknown>; env?: RunEnv } {
+  const settings = { ...o.defaults?.settings, ...o.settings };
+  const env = { ...o.defaults?.env, ...o.env };
+  return { ...(Object.keys(settings).length ? { settings } : {}), ...(Object.keys(env).length ? { env } : {}) };
+}
+
+/** What a run's settings and variables are, as one string: a turn carrying others reopens the harness (`Gateway.openLane`'s `harnessFor`). */
+const settingsPrint = (run: RunSpec | undefined): string => (run && hasRunSettings(run) ? JSON.stringify([run.settings ?? {}, run.env ?? {}]) : '');
 
 /** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
 interface PlacePlan {
@@ -738,6 +765,8 @@ interface PlacePlan {
    * (`defaulted`): `pane` it runs in a new herdr tab; `skipped` it runs headless, and why.
    */
   hosting?: ({ pane: true } | { pane: false; skipped?: { reason: string; message: string } }) & { defaulted?: true };
+  /** What the create leaves out and says in the session's log (`notice`): saved defaults that cannot apply there. */
+  notes?: string[];
 }
 
 /**
@@ -4714,6 +4743,27 @@ export class Gateway {
       opened.set(name, { model, effort, adapter: next });
       return next;
     };
+    // Feature `session.create.settings`: a session's own settings and variables are fixed where its harness starts (Claude
+    // Code's settings overlay and process environment, Codex's thread config). A turn that carries others (one not all the
+    // owner's carries none, `withRunOverride`) runs on another adapter object of the same id, so the lane closes the binding
+    // and opens it again with them, resuming the same native session (PL-4). Not in a terminal tab (its process is the
+    // person's, launched once, as its profile), nor on a harness that cannot resume (that would lose the conversation).
+    const settingsOpened = new Map<string, { base: HarnessAdapter; print: string; adapter: HarnessAdapter }>();
+    const withRunSettings = (name: string, run: RunSpec | undefined, base: HarnessAdapter): HarnessAdapter => {
+      const cur = settingsOpened.get(name);
+      if (cur && cur.base !== base) settingsOpened.delete(name);
+      const same = cur?.base === base ? cur : undefined;
+      if (!run || this.placeRecord(sessionKey)?.pane) return same?.adapter ?? base;
+      const print = settingsPrint(run);
+      if (!same) {
+        settingsOpened.set(name, { base, print, adapter: base });
+        return base;
+      }
+      if (same.print === print) return same.adapter;
+      same.print = print;
+      if (this.capsKnown(sessionKey, name)?.resume === true) same.adapter = sameAdapter(base);
+      return same.adapter;
+    };
     const effectiveMcpTools = (() => {
       if (!sessionMcpTools) return agent.toolNames;
       if (!agent.toolNames) return [...sessionMcpTools];
@@ -4731,12 +4781,12 @@ export class Gateway {
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
       harnessFor: (name: string, run?: RunSpec) => {
         if (this.takeovers.get(sessionKey)?.instance === name) return this.takeovers.get(sessionKey)!.takeover.harness;
-        if (provided) return wrapAdapter(name);
+        if (provided) return withRunSettings(name, run, wrapAdapter(name));
         // Feature `models`: a catalog name resolved here with process settings; a placed session's name on its machine.
         const m = this.localModels.get(sessionKey);
-        if (m && m.instance === name && hasProcessSettings(m.settings)) return modelAdapter(name, m.settings);
-        if (parsePlacedInstance(name)) return placedAdapter(name);
-        return !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run);
+        if (m && m.instance === name && hasProcessSettings(m.settings)) return withRunSettings(name, run, modelAdapter(name, m.settings));
+        if (parsePlacedInstance(name)) return withRunSettings(name, run, placedAdapter(name));
+        return withRunSettings(name, run, !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run));
       },
       // For observed sessions, an explicit `lanes.open(..., { resume })` from `adoptObservedSession` / `reopenAdopted`
       // is authoritative over any stale `session.bound` recorded during a prior ended life of that session.
@@ -6420,8 +6470,8 @@ ${a.summary}` }],
       const started = this.hub.log.read(sessionKey, 0).find((e) => e.body.t === 'turn.started' && e.body.turnId === turnId);
       if (started?.body.t !== 'turn.started') return undefined;
       const name = started.body.run?.harness ?? agent.harness;
-      // The log shows a session's own variables without their values (`shownRun`): an ephemeral turn runs without them.
-      const { env: _env, ...run } = started.body.run ?? ({} as NonNullable<typeof started.body.run>);
+      // The log shows a session's own settings and variables without their values (`shownRun`): an ephemeral turn runs without them.
+      const { env: _env, settings: _settings, ...run } = started.body.run ?? ({} as NonNullable<typeof started.body.run>);
       return { name, run: started.body.run ? run : undefined, adapter: this.launched.get(sessionKey)?.adapter(name) ?? this.agentHarness(agent, name) };
     };
     return {
@@ -8135,9 +8185,10 @@ ${a.summary}` }],
           ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
           // Feature `session.create.aliases`: the models the harness uses for its own roles, as the create set them.
           ...(o.aliases !== undefined && Object.keys(o.aliases).length ? { aliases: o.aliases } : {}),
-          // Feature `session.create.settings`: the harness's own settings and variables, as the create merged them.
-          ...(o.settings !== undefined && Object.keys(o.settings).length ? { settings: o.settings } : {}),
-          ...(o.env !== undefined && Object.keys(o.env).length ? { env: o.env } : {}),
+          // Feature `session.create.settings`: the harness's own settings and variables (the saved defaults under the session's
+          // own), on a turn whose inputs are all the owner's, as the profile: any other turn runs without them (the harness
+          // is opened again without them, `harnessFor`), never with the owner's credentials, sandbox or permissions.
+          ...(allOwner && !forcedIsolated ? ownRunSettings(o) : {}),
         };
       },
     };
@@ -8568,7 +8619,7 @@ ${a.summary}` }],
     if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) no('model_unknown', `no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`, { model: `preset:${o.preset}` });
     this.checkStaysPlaced(key, o);
     const cur = this.runOverride(key);
-    const next = mergeRunOverride(cur, o);
+    const next = this.withDefaultsFor(key, mergeRunOverride(cur, o));
     // A session whose run cannot be said (its agent is gone): stored as before, nothing more to check.
     const runOf = (x: RunOverride): KernelSessionRun | undefined => {
       try {
@@ -8644,6 +8695,36 @@ ${a.summary}` }],
     // Feature `models`: a catalog name whose process settings differ from what the binding runs reopens it (`resume`).
     else if (hasContext && a.reopen) applies = 'next_turn_reopen';
     return this.writeRun(key, next, applies, a);
+  }
+
+  /**
+   * Feature `settings.defaults`: `o` with the saved defaults merged again when its run moved to another
+   * harness kind, machine or provider than they were merged for (`RunOverride.defaults.at`), so one
+   * provider's endpoint or credential never goes with another's (a saved effort applies when none is
+   * set). `o` as it is for a session the owner did not create, or one whose run cannot be said.
+   */
+  private withDefaultsFor(key: string, o: RunOverride): RunOverride {
+    if (o.defaults === undefined) return o;
+    let run: KernelSessionRun;
+    try {
+      run = this.sessionRun(key, o);
+    } catch {
+      return o;
+    }
+    const machine = this.placeRecord(key)?.machine ?? LOCAL_MACHINE;
+    const target = parsePlacedInstance(run.harness)?.target ?? run.harness;
+    const there = this.machines().find((m) => m.name === machine)?.instances?.find((t) => t.target === target);
+    const kind = acpInstanceFlavor(there ?? this.o.config.harnesses[target] ?? { kind: run.kind }) ?? run.kind;
+    const provider = o.named?.source === 'catalog' ? (o.named.provider ?? 'catalog') : `home:${target}`;
+    const at = defaultsAt(kind, machine, provider);
+    if (at === o.defaults.at) return o;
+    const saved = this.mergedDefaults(kind, run.kind, machine, provider, o.aliases);
+    const usable = SETTINGS_KINDS.has(run.kind);
+    return {
+      ...o,
+      ...(o.effort === undefined && saved.effort !== undefined ? { effort: saved.effort } : {}),
+      defaults: { at, ...(usable && saved.settings ? { settings: saved.settings } : {}), ...(usable && saved.env ? { env: saved.env } : {}) },
+    };
   }
 
   /** The run-config caps (`SessionCaps`) the session would have on `instance`, from what is known of it; undefined while not probed. */
@@ -11278,34 +11359,67 @@ ${a.summary}` }],
   /** The flag the saved defaults are kept in (`records` flags: this daemon's durable state, beside its sessions). */
   private static readonly SETTINGS_DEFAULTS_FLAG = 'settings.defaults';
 
-  /** Feature `settings.defaults`: what is saved, `{}` when nothing is (a kept value that no longer reads is said in the log and read as nothing). */
-  private savedDefaults(): SettingsDefaults {
+  /**
+   * Feature `settings.defaults`: what is saved, `{}` when nothing is. A kept value that no longer reads
+   * (`unreadable`: why, never a value) is applied as nothing and said in the log; nothing is saved over it.
+   */
+  private savedDefaults(): { defaults: SettingsDefaults; unreadable?: string } {
     const raw = this.records.flag(Gateway.SETTINGS_DEFAULTS_FLAG);
-    if (raw === undefined) return {};
+    if (raw === undefined) return { defaults: {} };
+    let why: string;
     try {
       const v = JSON.parse(raw) as unknown;
-      if (check(SettingsDefaultsSchema, v)) return v;
+      if (check(SettingsDefaultsSchema, v)) return { defaults: v };
+      why = errors(SettingsDefaultsSchema, v)[0] ?? 'not saved defaults';
     } catch {
-      // said below
+      why = 'not JSON';
     }
-    this.log('warn', 'the saved settings defaults do not read; they are not applied until saved again (aio settings defaults)');
-    return {};
+    if (!this.defaultsUnreadableSaid) {
+      this.defaultsUnreadableSaid = true;
+      this.log('warn', `the saved settings defaults do not read (${why}); they are not applied, and nothing is saved over them`);
+    }
+    return { defaults: {}, unreadable: why };
   }
 
-  /** Feature `settings.defaults`: the defaults saved for sessions' settings (owner/host only). */
+  /** The log said once that the saved defaults do not read. */
+  private defaultsUnreadableSaid = false;
+
+  /**
+   * Feature `settings.defaults`: the saved defaults for a session of `kind` (an ACP instance by its
+   * flavor) on `machine` through `provider`, merged, least specific first; a role's variable left out
+   * when the session names that role's model itself (`aliases`, of the harness kind `harnessKind`).
+   */
+  private mergedDefaults(kind: string, harnessKind: string, machine: string, provider: string, aliases: Record<string, string> | undefined): SettingsLayer {
+    const merged = mergeLayers(defaultLayers(this.savedDefaults().defaults, kind, machine, provider));
+    if (merged.env && aliases) {
+      for (const k of Object.keys(runAliasEnv(harnessKind, aliases))) delete merged.env[k];
+      if (!Object.keys(merged.env).length) delete merged.env;
+    }
+    return merged;
+  }
+
+  /** Feature `settings.defaults`: the defaults saved for sessions' settings (owner/host only); `unreadable` when what is kept does not read. */
   settingsDefaults(origin: Origin): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'settings.defaults');
     if (denied) return denied;
-    return { ok: true, value: { defaults: this.savedDefaults() } };
+    const saved = this.savedDefaults();
+    return { ok: true, value: { defaults: saved.defaults, ...(saved.unreadable !== undefined ? { unreadable: saved.unreadable } : {}) } };
   }
 
-  /** Feature `settings.defaults`: save one default at one scope, or remove it so the layer above applies (owner/host only). */
+  /**
+   * Feature `settings.defaults`: save one default at one scope, or remove it so the layer above applies
+   * (owner/host only). A credential of the kind's schema takes no plain value; what would not read back
+   * is refused; while what is kept does not read, nothing is saved over it (`state_unreadable`).
+   */
   settingsDefaultsSet(origin: Origin, args: SettingsDefaultsSetArgs): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'settings.defaults.set');
     if (denied) return denied;
     if (args.scope.machine !== undefined && !this.machines().some((m) => m.name === args.scope.machine))
       return refusal('machine_unknown', `no machine ${args.scope.machine} here (aio executor list)`, { machine: args.scope.machine });
-    const r = setDefault(this.savedDefaults(), args);
+    const saved = this.savedDefaults();
+    if (saved.unreadable !== undefined)
+      return refusal('state_unreadable', `the saved settings defaults do not read (${saved.unreadable}); nothing is saved over them, so none is lost`, { reason: saved.unreadable });
+    const r = setDefault(saved.defaults, args, this.harnessRegistry.get(args.kind)?.settings);
     if (!r.ok) return refusal('invalid_frame', r.message, { fields: [args.in === 'effort' ? 'value' : 'key'] });
     this.records.setFlag(Gateway.SETTINGS_DEFAULTS_FLAG, Object.keys(r.defaults).length ? JSON.stringify(r.defaults) : undefined);
     return { ok: true, value: { defaults: r.defaults } };
@@ -15896,26 +16010,41 @@ ${a.summary}` }],
       if (local && place.instance !== harness.target && !(child?.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', "this machine's local executor is older: it takes no aliases (update it)", { fields: ['aliases'], reason: 'executor_too_old', machine });
       run.aliases = { ...args.aliases };
     }
-    // Feature `session.create.settings` / `settings.defaults`: the saved defaults (all machines, this machine, its provider here)
-    // under the session's own; a key set nowhere is not written, so the harness's own default applies.
+    // Feature `session.create.settings` / `settings.defaults`: the session's own settings and variables (the owner's alone, checked
+    // above), and for a session the owner creates (no client key) the saved defaults (all machines, this machine, its provider
+    // there) under them, kept apart so a later change of provider merges that one's (`changeRun`). A key set nowhere is not
+    // written, so the harness's own default applies. A default that cannot apply here is left out and said, never a refusal.
+    const notes: string[] = [];
     {
-      const kindKey = harness.flavor ?? harness.kind;
-      const provider = model?.ok && model.provider !== undefined ? model.provider : `home:${harness.target}`;
-      const merged = mergeLayers([...defaultLayers(this.savedDefaults(), kindKey, machine, provider), { ...(args.settings ? { settings: args.settings } : {}), ...(args.env ? { env: args.env } : {}) }]);
-      if (args.effort === undefined && merged.effort !== undefined) run.effort = merged.effort;
-      // The session's own roles' models (`aliases`) win over a role's variable saved as a default.
-      if (merged.env && run.aliases) {
-        for (const k of Object.keys(runAliasEnv(harness.kind, run.aliases))) if (!Object.hasOwn(args.env ?? {}, k)) delete merged.env[k];
-        if (!Object.keys(merged.env).length) delete merged.env;
+      const own = { ...(args.settings && Object.keys(args.settings).length ? { settings: { ...args.settings } } : {}), ...(args.env && Object.keys(args.env).length ? { env: { ...args.env } } : {}) };
+      const runsOnExecutor = !local || place.instance !== harness.target;
+      const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
+      const cannot = !SETTINGS_KINDS.has(harness.kind)
+        ? `${harness.kind} takes no settings or variables of a session`
+        : runsOnExecutor && !execFeatures.includes(EXEC_FEATURES.settings)
+          ? `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it takes no settings or variables of a session (update it there)`
+          : undefined;
+      if (hasRunSettings(own)) {
+        if (cannot) return refusal('unsupported', `${cannot}; leave them out`, { fields: ['settings', 'env'], ...(SETTINGS_KINDS.has(harness.kind) ? { reason: 'executor_too_old', machine } : { kind: harness.kind }) });
+        const schema = this.harnessRegistry.get(harness.kind)?.settings;
+        for (const part of ['settings', 'env'] as const)
+          for (const [k, v] of Object.entries(own[part] ?? {})) {
+            const refused = secretRefused(schema, part, k, v);
+            if (refused) return refusal('invalid_frame', refused, { fields: [part], key: k });
+          }
+        if (own.settings) run.settings = own.settings;
+        if (own.env) run.env = own.env;
       }
-      if (hasRunSettings(merged)) {
-        if (!['claude-code', 'codex', 'acp'].includes(harness.kind)) return refusal('unsupported', `${harness.kind} takes no settings or variables of a session; leave them out`, { fields: ['settings', 'env'], kind: harness.kind });
-        const runsOnExecutor = !local || place.instance !== harness.target;
-        const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
-        if (runsOnExecutor && !execFeatures.includes(EXEC_FEATURES.settings))
-          return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it takes no settings or variables of a session (update it there)`, { fields: ['settings', 'env'], reason: 'executor_too_old', machine });
-        if (merged.settings) run.settings = merged.settings;
-        if (merged.env) run.env = merged.env;
+      if (owner && clientId === undefined) {
+        const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
+        const provider = model?.ok && model.provider !== undefined ? model.provider : `home:${harness.target}`;
+        const saved = this.mergedDefaults(kindKey, harness.kind, machine, provider, run.aliases);
+        if (args.effort === undefined && saved.effort !== undefined) run.effort = saved.effort;
+        run.defaults = { at: defaultsAt(kindKey, machine, provider) };
+        if (hasRunSettings(saved)) {
+          if (cannot) notes.push(`the saved defaults of ${kindKey} (${[...Object.keys(saved.settings ?? {}), ...Object.keys(saved.env ?? {})].join(', ')}) are not applied: ${cannot}`);
+          else run.defaults = { ...run.defaults, ...(saved.settings ? { settings: saved.settings } : {}), ...(saved.env ? { env: saved.env } : {}) };
+        }
       }
     }
     if (clientId !== undefined) {
@@ -15940,7 +16069,7 @@ ${a.summary}` }],
       });
       if (refused) return refused;
     }
-    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}) };
+    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}), ...(notes.length ? { notes } : {}) };
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
@@ -15971,6 +16100,7 @@ ${a.summary}` }],
           ...(title !== undefined ? { title } : {}),
         },
       });
+      for (const message of plan.notes ?? []) this.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: message.slice(0, 2000) } });
       // What was chosen for its turns (a model name, an effort): `config.changed`, as every path that sets it writes (feature `session.config`).
       let v: SessionConfig | undefined;
       try {

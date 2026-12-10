@@ -23,6 +23,7 @@ import type { CollaborationMode } from './generated/CollaborationMode.js';
 import type { ThreadStatus } from './generated/v2/ThreadStatus.js';
 import type { TurnError } from './generated/v2/TurnError.js';
 import type { TurnStartParams } from './generated/v2/TurnStartParams.js';
+import type { SandboxMode } from './generated/v2/SandboxMode.js';
 import type { TurnStartResponse } from './generated/v2/TurnStartResponse.js';
 import type { TurnSteerParams } from './generated/v2/TurnSteerParams.js';
 import type { TurnInterruptParams } from './generated/v2/TurnInterruptParams.js';
@@ -157,6 +158,21 @@ interface Applied {
   model?: string;
   effort?: string;
   profile: string;
+  /** The session's own approval policy and sandbox the thread has now (`ownPerms`): `''` (or absent) when it has the profile's. */
+  perms?: string;
+}
+
+/**
+ * Feature `session.create.settings`: the approval policy and sandbox a run's own settings set
+ * (`approval_policy`, `sandbox_mode`), as one string (`''`: none, the profile's apply). A turn whose
+ * run carries others than the thread has sends them all, so a turn without the owner's (another
+ * agent's, a channel's) never runs under the owner's sandbox or approval policy.
+ */
+export function ownPerms(run: RunSpec | undefined): string {
+  const s = run?.settings;
+  const approval = typeof s?.approval_policy === 'string' ? s.approval_policy : undefined;
+  const sandbox = typeof s?.sandbox_mode === 'string' ? s.sandbox_mode : undefined;
+  return approval === undefined && sandbox === undefined ? '' : JSON.stringify([approval ?? null, sandbox ?? null]);
 }
 
 /** Hooks into the shared app-server connection, implemented by CodexHarness. */
@@ -293,7 +309,7 @@ export class CodexSession implements HarnessSession {
         } } : {}),
       };
       const res = await this.host.rpc.request<TurnStartResponse>('turn/start', params);
-      this.applied = { model: effective.model || this.applied.model, effort: effective.effort ?? this.applied.effort, profile: effective.profile };
+      this.applied = { model: effective.model || this.applied.model, effort: effective.effort ?? this.applied.effort, profile: effective.profile, perms: ownPerms(effective) };
       if (!t.codexTurnId) t.bind(res.turn.id);
       this.saveTurn(t);
     } catch (e) {
@@ -993,7 +1009,7 @@ export class CodexSession implements HarnessSession {
           approvalsReviewer: p.approvalsReviewer ?? 'user',
           sandboxPolicy: sandboxPolicyOf(p) ?? sandboxPolicyOf(FALLBACK_PROFILE)!,
         });
-        this.applied = { ...this.applied, profile: d.profile };
+        this.applied = { ...this.applied, profile: d.profile, perms: '' };
       } catch (e) {
         this.emit({ t: 'notice', code: 'other', message: `could not set the thread's settings for delegated turns (${d.profile}): ${(e as Error).message}` }, { level: 'detail' });
       }
@@ -1110,18 +1126,21 @@ export class CodexSession implements HarnessSession {
 
   /**
    * turn/start overrides persist for later turns, so only send what changed. A
-   * profile switch sends every permission field (defaults for what the profile
-   * leaves unset), so nothing the previous profile set carries over.
+   * profile switch, or a change of the session's own approval policy and sandbox
+   * (`ownPerms`: a turn with the owner's settings, then one without them), sends
+   * every permission field (the run's own over the profile's, defaults for what
+   * neither sets), so nothing the previous turn set carries over.
    */
   private overrides(run: RunSpec): Partial<TurnStartParams> {
     const o: Partial<TurnStartParams> = {};
     if (run.model && run.model !== this.applied.model) o.model = run.model;
     if (run.effort && run.effort !== this.applied.effort) o.effort = run.effort;
-    if (run.profile !== this.applied.profile) {
+    if (run.profile !== this.applied.profile || ownPerms(run) !== (this.applied.perms ?? '')) {
       const p = resolveProfile(run.profile, this.opts.profiles);
-      o.approvalPolicy = p.approvalPolicy ?? FALLBACK_PROFILE.approvalPolicy!;
+      const own = run.settings ?? {};
+      o.approvalPolicy = (typeof own.approval_policy === 'string' ? (own.approval_policy as TurnStartParams['approvalPolicy']) : undefined) ?? p.approvalPolicy ?? FALLBACK_PROFILE.approvalPolicy!;
       o.approvalsReviewer = p.approvalsReviewer ?? 'user';
-      o.sandboxPolicy = sandboxPolicyOf(p) ?? sandboxPolicyOf(FALLBACK_PROFILE)!;
+      o.sandboxPolicy = (typeof own.sandbox_mode === 'string' ? sandboxPolicyOf({ sandbox: own.sandbox_mode as SandboxMode }) : undefined) ?? sandboxPolicyOf(p) ?? sandboxPolicyOf(FALLBACK_PROFILE)!;
     }
     return o;
   }

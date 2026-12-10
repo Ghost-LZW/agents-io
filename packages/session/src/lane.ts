@@ -2030,6 +2030,8 @@ export class Lane {
       const { replyRoute: _drop, ...body } = merged.body;
       merged = { ...merged, body };
     }
+    // A run a harness says it began under shows as the lane's own do: a setting by its key, a variable's value hidden (`shownRun`).
+    if ((merged.body.t === 'turn.started' || merged.body.t === 'turn.adopted') && merged.body.run) merged = { ...merged, body: { ...merged.body, run: shownRun(merged.body.run) } };
     return this.o.hub.append(this.sessionKey, {
       ...merged,
       harness: this.adapter.id,

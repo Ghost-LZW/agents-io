@@ -83,12 +83,20 @@ export function runEnvValues(env: Readonly<Record<string, RunEnvValue>> | undefi
 }
 
 /**
- * A run as the session's log and its clients see it (`turn.started.run`): a variable's value given as
- * it is shows as `…` (it may be a credential the owner typed); a secret shows by its name.
+ * A run as the session's log and its clients see it (`turn.started.run`, `turn.adopted.run`): a
+ * variable's value given as it is shows as `…` (it may be a credential the owner typed), a secret by
+ * its name; a setting shows by its key alone, its value `…` (a value may hold one too: an `env`
+ * block, a provider's headers or bearer token). What runs is never read back from the log.
  */
-export function shownRun<T extends { env?: Readonly<Record<string, RunEnvValue>> | undefined }>(run: T): T {
-  if (!run.env || !Object.keys(run.env).length) return run;
-  return { ...run, env: Object.fromEntries(Object.entries(run.env).map(([k, v]) => [k, typeof v === 'string' ? '…' : v])) };
+export function shownRun<T extends { env?: Readonly<Record<string, RunEnvValue>> | undefined; settings?: Readonly<Record<string, unknown>> | undefined }>(run: T): T {
+  const env = run.env && Object.keys(run.env).length ? run.env : undefined;
+  const settings = run.settings && Object.keys(run.settings).length ? run.settings : undefined;
+  if (!env && !settings) return run;
+  return {
+    ...run,
+    ...(env ? { env: Object.fromEntries(Object.entries(env).map(([k, v]) => [k, typeof v === 'string' ? '…' : v])) } : {}),
+    ...(settings ? { settings: Object.fromEntries(Object.keys(settings).map((k) => [k, '…'])) } : {}),
+  };
 }
 
 /** Whether a run carries the harness's own settings or variables (`RunSpec.settings`, `RunSpec.env`). */
