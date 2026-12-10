@@ -7,7 +7,7 @@ process on stdio or as WebSocket frames over a Unix socket to a server that outl
 
 ## Supported codex-cli versions
 
-`SUPPORTED_CODEX_LINES` in `src/version.ts`: **0.160.x and 0.171.x** are verified. The version comes
+`SUPPORTED_CODEX_LINES` in `src/version.ts`: **0.160.x, 0.171.x, 0.174.x and 0.175.x** are verified. The version comes
 from the `userAgent` of the `initialize` answer. Codex updates itself, so the adapter does not stop
 working when it does (decision 17, HC-1):
 
@@ -33,8 +33,8 @@ know still opens, offering the decisions that map back. An approval whose params
 declined, with a notice, and the turn goes on. A notification with an unexpected shape is recorded as
 `native` with a detail-level notice, and the session continues.
 
-The app-server protocol types in `src/generated/` are generated from 0.171.0 (`CODEX_GENERATED_VERSION`).
-One code path drives both lines. Checked against both binaries on 2026-11-24 (`generate-ts`, with
+The app-server protocol types in `src/generated/` are generated from 0.175.0 (`CODEX_GENERATED_VERSION`,
+since 2026-12-11; 0.171.0 before). One code path drives every line. Checked against both binaries on 2026-11-24 (`generate-ts`, with
 and without `--experimental`, and real turns). From 0.160 to 0.171 the protocol only grew:
 
 - Requests the adapter sends (`initialize`, `thread/start`, `thread/resume`, `thread/unsubscribe`,
@@ -68,6 +68,27 @@ Since decision 17 it runs with the warning above. It was checked on 2026-11-25 w
 few fields (app tools, login, model access), and renames one realtime item variant the adapter does
 not read. Nothing the adapter sends or reads was removed or renamed. The experimental schema was not
 diffed, so 0.172 is still not a verified line.
+
+0.174 and 0.175 were checked on 2026-12-11 (`generate-ts` stable and `--experimental` of 0.172.0, 0.174.0
+and 0.175.0, and an `app-server` handshake on 0.174.0). Nothing the adapter sends or reads was removed or
+renamed:
+
+- Stable types the adapter imports only grew: `CodexErrorInfo` adds `apiKeySpendLimitExceeded`,
+  `projectSpendLimitExceeded` and `organizationSpendLimitExceeded` (not retryable here), agent message
+  `moderation` adds `promptWellbeingResults`, image generation items add `imageMetadata`. The adapter
+  ignores the new fields.
+- Requests: 0.174 adds `account/voiceSettings/read` and `/write`; the voice of a realtime session moved
+  there, so `thread/realtime/start` no longer has `voice`. The adapter still sends `voice` when a live
+  asks for one: 0.174 ignores unknown fields (checked), older lines use it. The other fields it sends
+  (`turn/start` with `collaborationMode`, `turn/steer`, `thread/settings/update`, `thread/inject_items`,
+  `thread/realtime/*`) are unchanged.
+- Notifications and server requests: none removed or renamed. 0.175 adds `thread/sample/textDelta`, which
+  the adapter does not map, so it is in `DEFAULT_OPT_OUT`.
+- 0.175 changes only documentation of fields the adapter sets (`approvalsReviewer`, `environments`).
+  It still sends `approvalsReviewer` explicitly.
+
+The experimental schema of 0.171 against 0.172 was never diffed, so 0.172, between the verified lines,
+still runs with the warning.
 
 ## Switching a deployment's codex version
 

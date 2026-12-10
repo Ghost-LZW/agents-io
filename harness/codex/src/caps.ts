@@ -4,7 +4,8 @@ import type { HarnessCaps } from '@agents-io/protocol';
  * Notifications nothing in this adapter maps; suppressed per connection. Codex ignores
  * names it does not know, so the ones a newer line adds are listed too (0.171:
  * `thread/prediction/updated`, `thread/readState/changed`, `thread/search/partial`,
- * `thread/section/changed`), keeping the event stream the same on every supported line.
+ * `thread/section/changed`; 0.175: `thread/sample/textDelta`), keeping the event stream the same
+ * on every supported line.
  */
 export const DEFAULT_OPT_OUT = [
   'account/login/completed',
@@ -38,6 +39,7 @@ export const DEFAULT_OPT_OUT = [
   'thread/realtime/transcript/delta',
   'thread/realtime/transcript/done',
   'thread/readState/changed',
+  'thread/sample/textDelta',
   'thread/search/partial',
   'thread/section/changed',
   'windows/worldWritableWarning',

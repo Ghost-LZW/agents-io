@@ -23,11 +23,11 @@ describe('open', () => {
 });
 
 describe('handshake', () => {
-  it('opts out of the notifications codex-cli 0.171 adds and nothing here maps, so the stream is the same on 0.160 and 0.171', async () => {
+  it('opts out of the notifications codex-cli 0.171 and 0.175 add and nothing here maps, so the stream is the same on every supported line', async () => {
     const { fake, harness } = setup();
     await harness.probe();
     const out = fake.sent('initialize')[0]!.params.capabilities.optOutNotificationMethods;
-    expect(out).toEqual(expect.arrayContaining(['thread/prediction/updated', 'thread/readState/changed', 'thread/search/partial', 'thread/section/changed']));
+    expect(out).toEqual(expect.arrayContaining(['thread/prediction/updated', 'thread/readState/changed', 'thread/search/partial', 'thread/section/changed', 'thread/sample/textDelta']));
   });
 });
 
