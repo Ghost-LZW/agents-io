@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
 import {
+  ADMIN_WS_SUBPROTOCOL,
   ClientFrame,
+  PROTOCOL_VERSION,
   SessionFsFindAnswer,
   SessionFsListAnswer,
   SessionFsReadAnswer,
@@ -17,9 +20,19 @@ import {
   sanitizeFsReadAnswer,
   sanitizeGitDiffAnswer,
   sanitizeGitStatusAnswer,
+  workspaceFsFind,
+  workspaceFsList,
+  workspaceFsRead,
+  workspaceGitDiff,
+  workspaceGitStatus,
+  type HarnessAdapter,
+  type HarnessPlace,
   type KernelContext,
   type ModuleManifest,
+  type ObserveDeclaration,
   type Origin,
+  type PlacementMachine,
+  type PlacementObserved,
 } from '@agents-io/protocol';
 import { LocalClient, ModuleRegistry } from '@agents-io/kernel';
 import { FakeChannel, FakeHarness } from '@agents-io/testkit';
@@ -33,7 +46,7 @@ import {
 } from '../src/cli.js';
 import { Gateway, InstanceHarness, resolveConfig } from '../src/defaults.js';
 import { CLAUDE_CODE_DECLARES } from './declares.js';
-import { cleanups, until } from './helpers.js';
+import { cleanups, daemon, until } from './helpers.js';
 
 function tmp(prefix = 'aio-workspace-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -774,5 +787,545 @@ describe('session.git.* and session.fs.* (#SI-10)', () => {
     await expect(ctx.sessions.fsList!({ sessionKey: key }, forgedOwner)).rejects.toThrow(/refused origin/);
     await expect(ctx.sessions.fsRead!({ sessionKey: key, path: '.env' }, forgedOwner)).rejects.toThrow(/refused origin/);
     await expect(ctx.sessions.fsFind!({ sessionKey: key }, forgedOwner)).rejects.toThrow(/refused origin/);
+  });
+});
+
+interface WsClient {
+  ask(frame: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
+  close(): void;
+}
+
+function connectWsClient(httpUrl: string, token: string): Promise<WsClient> {
+  return new Promise((resolveConn, rejectConn) => {
+    const ws = new WebSocket(httpUrl.replace(/^http/, 'ws') + '/ws', [ADMIN_WS_SUBPROTOCOL], {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    let seq = 0;
+    const pending = new Map<string, (r: Record<string, unknown>) => void>();
+    ws.on('message', (data) => {
+      const f = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (f.type === 'result' && typeof f.id === 'string') {
+        const fn = pending.get(f.id);
+        if (fn) {
+          pending.delete(f.id);
+          fn(f);
+        }
+      }
+    });
+    ws.once('open', () => {
+      const conn: WsClient = {
+        close: () => ws.close(),
+        ask: (frame, timeoutMs = 5000) =>
+          new Promise((res, rej) => {
+            const id = `ws_${++seq}`;
+            const t = setTimeout(() => {
+              pending.delete(id);
+              rej(new Error(`ws timeout waiting for ${String(frame.type)}`));
+            }, timeoutMs);
+            t.unref?.();
+            pending.set(id, (r) => {
+              clearTimeout(t);
+              res(r);
+            });
+            ws.send(JSON.stringify({ v: PROTOCOL_VERSION, id, ...frame }));
+          }),
+      };
+      cleanups.push(() => conn.close());
+      resolveConn(conn);
+    });
+    ws.once('error', rejectConn);
+  });
+}
+
+function withinRoot(p: string, root: string): boolean {
+  const realP = realpathSync(p);
+  const realR = realpathSync(root);
+  return realP === realR || realP.startsWith(realR.endsWith(sep) ? realR : realR + sep);
+}
+
+/** Fake remote executor module enforcing `cwdRoots` and serving real workspace/diff queries on `remoteRoot`. */
+function fakeWorkspaceExecutor(opts: {
+  machine: string;
+  cwdRoots: string[];
+  defaultCwd: string;
+  harness?: FakeHarness;
+  localObserve?: {
+    agentName: string;
+    adapter: HarnessAdapter;
+    entry: PlacementObserved;
+    defaultCwd: string;
+  };
+}) {
+  const fake = opts.harness ?? new FakeHarness();
+  const seenQueries: Array<{ machine: string; op: string; args: Record<string, unknown> }> = [];
+  const checkRoot = (raw: unknown): string => {
+    const sent = typeof raw === 'string' && raw.trim() ? raw.trim() : opts.defaultCwd;
+    const norm = resolve(sent);
+    let ok = false;
+    try {
+      ok = opts.cwdRoots.some((r) => withinRoot(norm, r));
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      throw Object.assign(
+        new Error(`cwd "${sent}" is outside this machine's cwdRoots (${opts.cwdRoots.join(', ')})`),
+        { code: 'cwd_refused', detail: { reason: 'outside_roots', path: sent } },
+      );
+    }
+    return realpathSync(norm);
+  };
+
+  const machines: PlacementMachine[] = [
+    {
+      name: opts.machine,
+      self: false,
+      hostname: `${opts.machine}.example`,
+      state: 'ready',
+      kinds: ['claude-code'],
+      defaultCwd: opts.defaultCwd,
+      instances: [{ target: 'cc', kind: 'claude-code' }],
+      features: ['query', 'workspace', 'item.diff'],
+      observed: [],
+    },
+    ...(opts.localObserve
+      ? [
+          {
+            name: 'local',
+            self: true,
+            hostname: 'localhost',
+            state: 'ready' as const,
+            kinds: ['claude-code'],
+            defaultCwd: opts.localObserve.defaultCwd,
+            features: [],
+            instances: [],
+            observed: [opts.localObserve.entry],
+          },
+        ]
+      : []),
+  ];
+
+  const mod: ModuleManifest = {
+    id: `fake-exec-${opts.machine}`,
+    kind: 'feature',
+    setup: (k) => ({
+      ...(opts.localObserve ? { start: async () => k.agents.provide(opts.localObserve!.agentName, opts.localObserve!.adapter) } : {}),
+      placement: {
+        machines: () => machines,
+        adapterFor: (m: string, target: string, x: { cwdOf(key: string): string | undefined }): HarnessAdapter => {
+          if (m === 'local' && opts.localObserve) return opts.localObserve.adapter;
+          return {
+            id: `@${m}/${target}`,
+            probe: () => fake.probe(),
+            open: (args) => fake.open(args),
+            placeOf: (key: string): HarnessPlace => ({
+              machine: m,
+              machineId: 'm_remoteworker0000001',
+              hostname: `${m}.example`,
+              target,
+              kind: 'claude-code',
+              cwd: x.cwdOf(key) ?? opts.defaultCwd,
+            }),
+          };
+        },
+        query: async (m: string, op: string, args: Record<string, unknown>) => {
+          seenQueries.push({ machine: m, op, args });
+          if (op === 'place.check') {
+            const cwd = checkRoot(args.cwd);
+            return { cwd, target: 'cc', kind: 'claude-code' };
+          }
+          const cwd = checkRoot(args.cwd);
+          const changedPaths = new Set<string>(
+            Array.isArray(args.changedPaths) ? args.changedPaths.filter((p): p is string => typeof p === 'string') : [],
+          );
+          if (op === 'workspace.fs.read') {
+            const r = await workspaceFsRead({ cwd, path: String(args.path ?? ''), allowSecrets: false });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+            return r.value as unknown as Record<string, unknown>;
+          }
+          if (op === 'workspace.fs.list') {
+            const r = await workspaceFsList({ cwd, ...(typeof args.path === 'string' ? { path: args.path } : {}), changedPaths });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+            return r.value as unknown as Record<string, unknown>;
+          }
+          if (op === 'workspace.fs.find') {
+            const r = await workspaceFsFind({
+              cwd,
+              ...(typeof args.query === 'string' ? { query: args.query } : {}),
+              ...(typeof args.glob === 'string' ? { glob: args.glob } : {}),
+              ...(typeof args.path === 'string' ? { path: args.path } : {}),
+              changedPaths,
+            });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+            return r.value as unknown as Record<string, unknown>;
+          }
+          if (op === 'workspace.git.status') {
+            const r = await workspaceGitStatus({ cwd, changedPaths });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+            return r.value as unknown as Record<string, unknown>;
+          }
+          if (op === 'workspace.git.diff') {
+            const r = await workspaceGitDiff({ cwd, path: String(args.path ?? ''), scope: (args.scope as 'head' | 'staged' | 'unstaged') ?? 'head', allowSecrets: false });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+            return r.value as unknown as Record<string, unknown>;
+          }
+          if (op === 'session.diff.file') {
+            return {
+              sessionKey: String(args.sessionKey ?? ''),
+              path: String(args.path ?? ''),
+              entries: [
+                {
+                  itemId: 'i_remote_1',
+                  seq: 0,
+                  ts: 1000,
+                  source: 'transcript',
+                  available: true,
+                  patch: {
+                    path: String(args.path ?? ''),
+                    op: 'edit',
+                    added: 1,
+                    removed: 1,
+                    hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: [{ kind: 'del', text: 'v1', oldLine: 1 }, { kind: 'add', text: 'v2', newLine: 1 }] }],
+                  },
+                },
+              ],
+              truncated: false,
+            };
+          }
+          throw Object.assign(new Error(`unsupported op ${op}`), { code: 'unsupported' });
+        },
+      },
+    }),
+  };
+
+  return { mod, seenQueries, fake };
+}
+
+describe('remote placement and regression cwd resolution (#SI-10)', () => {
+  it('resolves the placement cwd (not the host lane default) for all workspace, git, files, and diff.file queries on a remote executor, for both scoped client keys and owners #SI-10 #PL-1 #CK-3', async () => {
+    const dir = tmp('aio-remote-cwd-');
+    const hostDir = join(dir, 'host-install');
+    const agentHostDir = join(dir, 'agent-host-dir');
+    const remoteRoot = join(dir, 'remote-root');
+    const remoteRepo = join(remoteRoot, 'proj');
+    const remoteSibling = join(remoteRoot, 'sibling');
+    mkdirSync(hostDir, { recursive: true });
+    mkdirSync(agentHostDir, { recursive: true });
+    mkdirSync(remoteRepo, { recursive: true });
+    mkdirSync(remoteSibling, { recursive: true });
+
+    // Initialize a real git repo in remoteRepo and put distinct files in hostDir & remoteSibling.
+    git(remoteRepo, 'init', '-b', 'main');
+    writeFileSync(join(remoteRepo, 'tracked.txt'), 'v1\n');
+    git(remoteRepo, 'add', 'tracked.txt');
+    git(remoteRepo, 'commit', '-m', 'init');
+    writeFileSync(join(remoteRepo, 'tracked.txt'), 'v2\n');
+    writeFileSync(join(remoteRepo, 'hello.txt'), 'from remote repo\n');
+    writeFileSync(join(remoteSibling, 'other.txt'), 'outside session cwd\n');
+    writeFileSync(join(hostDir, 'hello.txt'), 'wrong host file\n');
+    writeFileSync(join(agentHostDir, 'hello.txt'), 'wrong agent host file\n');
+
+    const realRemoteRepo = realpathSync(remoteRepo);
+    const realRemoteRoot = realpathSync(remoteRoot);
+    const exec = fakeWorkspaceExecutor({
+      machine: 'box-a',
+      cwdRoots: [realRemoteRoot],
+      defaultCwd: realRemoteRepo,
+      harness: new FakeHarness(async (t) => {
+        t.emit({
+          t: 'item.completed',
+          item: {
+            itemId: 'i_edit_remote',
+            type: 'file_change',
+            title: 'Edit tracked.txt',
+            status: 'completed',
+            detail: { kind: 'file', files: [{ path: join(realRemoteRepo, 'tracked.txt'), op: 'edit', added: 1, removed: 1 }] },
+          },
+        });
+        t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+      }),
+    });
+
+    const w = await daemon({
+      dir,
+      console: true,
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, { manifest: exec.mod, origin: 'module' as const }]),
+      raw: {
+        cwd: hostDir,
+        harnesses: { cc: { use: 'claude-code', run: { model: 'demo-sonnet' } } },
+        agents: {
+          // Agent with NO directory of its own: its local lane default is hostDir.
+          worker: {
+            harness: 'cc',
+            sessionParams: { machines: ['box-a'], cwdRoots: [realRemoteRoot], envKeys: [] },
+          },
+          // Agent WITH a host directory of its own: still must use placement cwd on box-a.
+          anchored: {
+            harness: 'cc',
+            cwd: agentHostDir,
+            sessionParams: { machines: ['box-a'], cwdRoots: [realRemoteRoot], envKeys: [] },
+          },
+        },
+        defaultAgent: 'worker',
+      },
+    });
+
+    const hostClient = await w.host();
+    const ownerClient = await w.client();
+    const keyRes = await hostClient.clientsKey('scoped-worker', 'issue', {
+      scopes: ['sessions:create', 'sessions:read', 'sessions:files'],
+      bounds: { agents: ['worker'], machines: ['box-a'], cwdRoots: [realRemoteRoot], harnesses: ['cc'] },
+    });
+    const scopedWs = await connectWsClient(w.gw.console!.url, keyRes.key!);
+
+    // 1) Scoped client key creates a session on box-a with explicit cwd and initial input (opens the lane!).
+    const createRes = await scopedWs.ask({
+      type: 'session.create',
+      opId: 'op-remote-scoped-1',
+      agent: 'worker',
+      machine: 'box-a',
+      cwd: realRemoteRepo,
+      input: { content: [{ type: 'text', text: 'say ok' }] },
+    });
+    expect(createRes).toMatchObject({ ok: true });
+    const sk = (createRes.value as { sessionKey: string }).sessionKey;
+    await until(() => w.gw.hub.log.read(sk, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    // Confirm the lane is open (so laneInfo is populated on the host).
+    expect(w.gw.hub.snapshot(sk).state).toBe('idle');
+
+    // Every single one of the 7 operations succeeds for the scoped client key against realRemoteRepo.
+    const fsRead = await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: 'hello.txt' });
+    expect(fsRead).toMatchObject({ ok: true, value: { kind: 'text', path: 'hello.txt', content: 'from remote repo' } });
+
+    const fsList = await scopedWs.ask({ type: 'session.fs.list', sessionKey: sk });
+    expect(fsList).toMatchObject({ ok: true });
+    expect((fsList.value as { entries: Array<{ name: string }> }).entries.map((e) => e.name)).toContain('hello.txt');
+
+    const fsFind = await scopedWs.ask({ type: 'session.fs.find', sessionKey: sk, glob: '*.txt' });
+    expect(fsFind).toMatchObject({ ok: true });
+    expect((fsFind.value as { entries: Array<{ path: string }> }).entries.map((e) => e.path)).toEqual(
+      expect.arrayContaining(['hello.txt', 'tracked.txt']),
+    );
+
+    const gitSt = await scopedWs.ask({ type: 'session.git.status', sessionKey: sk });
+    expect(gitSt).toMatchObject({ ok: true, value: { isGit: true, branch: 'main' } });
+    expect((gitSt.value as { entries: Array<{ path: string; status: string }> }).entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'tracked.txt', status: 'modified' }),
+        expect.objectContaining({ path: 'hello.txt', status: 'untracked' }),
+      ]),
+    );
+
+    const gitDiff = await scopedWs.ask({ type: 'session.git.diff', sessionKey: sk, path: 'tracked.txt' });
+    expect(gitDiff).toMatchObject({ ok: true, value: { isGit: true, path: 'tracked.txt', status: 'modified' } });
+
+    const filesRes = await scopedWs.ask({ type: 'session.files', sessionKey: sk });
+    expect(filesRes).toMatchObject({ ok: true, value: { outside: 0 } });
+    expect((filesRes.value as { files: Array<{ path: string }> }).files).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: 'tracked.txt' })]),
+    );
+
+    const turnId = w.gw.hub.log.read(sk, 0).find((e) => e.body.t === 'turn.started')?.turnId;
+    const filesTurnRes = await scopedWs.ask({ type: 'session.files', sessionKey: sk, turnId });
+    expect(filesTurnRes).toMatchObject({ ok: true, value: { outside: 0 } });
+    expect((filesTurnRes.value as { files: Array<{ path: string }> }).files).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: 'tracked.txt' })]),
+    );
+
+    const diffFileRel = await scopedWs.ask({ type: 'session.diff.file', sessionKey: sk, path: 'tracked.txt' });
+    expect(diffFileRel).toMatchObject({ ok: true, value: { path: 'tracked.txt' } });
+    expect((diffFileRel.value as { entries: unknown[] }).entries.length).toBeGreaterThan(0);
+
+    const diffFileAbs = await scopedWs.ask({ type: 'session.diff.file', sessionKey: sk, path: join(realRemoteRepo, 'tracked.txt') });
+    expect(diffFileAbs).toMatchObject({ ok: true, value: { path: 'tracked.txt' } });
+
+    // Boundary: path outside the session's directory (even inside executor cwdRoots) is refused.
+    const outsideRead = await scopedWs.ask({ type: 'session.fs.read', sessionKey: sk, path: '../sibling/other.txt' });
+    expect(outsideRead).toMatchObject({ ok: false, error: { code: 'outside_scope' } });
+    const outsideDiff = await scopedWs.ask({ type: 'session.diff.file', sessionKey: sk, path: '../sibling/other.txt' });
+    expect(outsideDiff).toMatchObject({ ok: false, error: { code: 'outside_scope' } });
+
+    // 2) Owner creates a session on box-a under `anchored` (which has a host cwd) with explicit remote cwd.
+    const ownerCreated = await ownerClient.createSession({
+      opId: 'op-remote-owner-1',
+      agent: 'anchored',
+      machine: 'box-a',
+      cwd: realRemoteRepo,
+      input: { content: [{ type: 'text', text: 'say ok' }] },
+    });
+    const ownerSk = ownerCreated.sessionKey;
+    await until(() => w.gw.hub.log.read(ownerSk, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+
+    expect(await ownerClient.sessionFsRead({ sessionKey: ownerSk, path: 'hello.txt' })).toMatchObject({
+      kind: 'text',
+      path: 'hello.txt',
+      content: 'from remote repo',
+    });
+    expect(await ownerClient.sessionGitStatus({ sessionKey: ownerSk })).toMatchObject({
+      isGit: true,
+      branch: 'main',
+    });
+
+    // Boundary: scoped client key cannot read the owner's remote session.
+    expect(await scopedWs.ask({ type: 'session.fs.read', sessionKey: ownerSk, path: 'hello.txt' })).toMatchObject({
+      ok: false,
+      error: { code: 'forbidden' },
+    });
+    expect(await scopedWs.ask({ type: 'session.git.status', sessionKey: ownerSk })).toMatchObject({
+      ok: false,
+      error: { code: 'forbidden' },
+    });
+
+    // Every remote workspace/diff query sent realRemoteRepo, never hostDir or agentHostDir.
+    const wsQueries = exec.seenQueries.filter((q) => q.op !== 'place.check');
+    expect(wsQueries.length).toBeGreaterThanOrEqual(7);
+    for (const q of wsQueries) {
+      expect(q.args.cwd).toBe(realRemoteRepo);
+    }
+  });
+
+  it('preserves cwd resolution for local hosted sessions, sessions without explicit cwd (local and remote), and observed terminal sessions #SI-10 #PL-1', async () => {
+    const dir = tmp('aio-cwd-regress-');
+    const hostDefault = join(dir, 'host-default');
+    const explicitLocal = join(dir, 'explicit-local');
+    const observedDir = join(dir, 'observed-term');
+    const remoteRoot = join(dir, 'remote-root');
+    const remoteDefault = join(remoteRoot, 'default-proj');
+    for (const d of [hostDefault, explicitLocal, observedDir, remoteDefault]) mkdirSync(d, { recursive: true });
+
+    writeFileSync(join(hostDefault, 'where.txt'), 'host-default\n');
+    writeFileSync(join(explicitLocal, 'where.txt'), 'explicit-local\n');
+    writeFileSync(join(observedDir, 'where.txt'), 'observed-term\n');
+    writeFileSync(join(remoteDefault, 'where.txt'), 'remote-default\n');
+
+    git(observedDir, 'init', '-b', 'main');
+    writeFileSync(join(observedDir, 'obs.txt'), 'obs\n');
+    git(remoteDefault, 'init', '-b', 'main');
+
+    const realRemoteRoot = realpathSync(remoteRoot);
+    const realRemoteDefault = realpathSync(remoteDefault);
+    const realObservedDir = realpathSync(observedDir);
+
+    // Fake local observed terminal session running in `observedDir` (distinct from hostDefault).
+    const obsKey = 'watched:term1';
+    const obsEntry: PlacementObserved = {
+      ref: 'd_obs1',
+      kind: 'claude-code',
+      startedAt: 1,
+      where: { mux: 'herdr' },
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+      nativeId: 'nat-obs-1',
+      state: 'idle',
+      bound: true,
+      sessionKey: obsKey,
+    };
+    const obsDecl: ObserveDeclaration = {
+      input: 'pane',
+      answers: 'none',
+      interrupt: 'none',
+      fidelity: 'transcript',
+      where: 'herdr w1:p1',
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+    };
+    const obsFake = new FakeHarness(async (t) => {
+      t.emit({ t: 'session.bound', nativeId: 'nat-obs-1', observe: obsDecl });
+      t.emit({ t: 'text.snapshot', text: 'obs ok', final: true }, { audience: 'answer' });
+    });
+    const obsAdapter: HarnessAdapter = {
+      id: 'observe-local',
+      probe: () => obsFake.probe(),
+      open: (args) => obsFake.open(args),
+      placeOf: (): HarnessPlace => ({
+        machine: 'local',
+        self: true,
+        target: 'observe-claude',
+        kind: 'claude-code',
+        cwd: realObservedDir,
+      }),
+    };
+
+    const exec = fakeWorkspaceExecutor({
+      machine: 'box-b',
+      cwdRoots: [realRemoteRoot],
+      defaultCwd: realRemoteDefault,
+      localObserve: {
+        agentName: 'watched',
+        adapter: obsAdapter,
+        entry: obsEntry,
+        defaultCwd: hostDefault,
+      },
+    });
+
+    const w = await daemon({
+      dir,
+      moduleRegistry: new ModuleRegistry([
+        ...builtinModules.modules,
+        { manifest: exec.mod, origin: 'module' as const },
+      ]),
+      raw: {
+        cwd: hostDefault,
+        harnesses: { cc: { use: 'claude-code', run: { model: 'demo-sonnet' } } },
+        agents: {
+          worker: { harness: 'cc' },
+        },
+        defaultAgent: 'worker',
+      },
+    });
+    const client = await w.client();
+
+    // (a) Hosted session on the host's own machine with explicit cwd.
+    const localExp = await client.createSession({
+      opId: 'op-local-exp',
+      agent: 'worker',
+      cwd: explicitLocal,
+      input: { content: [{ type: 'text', text: 'hi' }] },
+    });
+    await until(() => w.gw.hub.log.read(localExp.sessionKey, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    expect(await client.sessionFsRead({ sessionKey: localExp.sessionKey, path: 'where.txt' })).toMatchObject({
+      kind: 'text',
+      content: 'explicit-local',
+    });
+
+    // (b1) Hosted session on the host's own machine with NO explicit cwd -> uses hostDefault.
+    const localDef = await client.createSession({
+      opId: 'op-local-def',
+      agent: 'worker',
+      input: { content: [{ type: 'text', text: 'hi' }] },
+    });
+    await until(() => w.gw.hub.log.read(localDef.sessionKey, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    expect(await client.sessionFsRead({ sessionKey: localDef.sessionKey, path: 'where.txt' })).toMatchObject({
+      kind: 'text',
+      content: 'host-default',
+    });
+
+    // (b2) Remote session with NO explicit cwd -> uses executor's defaultCwd (NOT hostDefault).
+    const remoteDef = await client.createSession({
+      opId: 'op-remote-def',
+      agent: 'worker',
+      machine: 'box-b',
+      input: { content: [{ type: 'text', text: 'hi' }] },
+    });
+    await until(() => w.gw.hub.log.read(remoteDef.sessionKey, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    expect(await client.sessionFsRead({ sessionKey: remoteDef.sessionKey, path: 'where.txt' })).toMatchObject({
+      kind: 'text',
+      content: 'remote-default',
+    });
+    expect(await client.sessionGitStatus({ sessionKey: remoteDef.sessionKey })).toMatchObject({
+      isGit: true,
+      branch: 'main',
+    });
+
+    // (c) Observed (hand-opened) terminal session -> uses observedDir.
+    await client.input(obsKey, 'hello terminal');
+    await until(() => w.gw.hub.log.read(obsKey, 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    expect(await client.sessionFsRead({ sessionKey: obsKey, path: 'where.txt' })).toMatchObject({
+      kind: 'text',
+      content: 'observed-term',
+    });
+    const obsGit = await client.sessionGitStatus({ sessionKey: obsKey });
+    expect(obsGit).toMatchObject({ isGit: true, branch: 'main' });
+    if (obsGit.isGit) {
+      expect(obsGit.entries.map((e) => e.path)).toContain('obs.txt');
+    }
   });
 });

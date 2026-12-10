@@ -9750,11 +9750,9 @@ ${a.summary}` }],
       return refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' });
     }
     const extraDirs = this.sessionExtraDirs(sessionKey);
-    const cwd =
-      this.laneInfo.get(sessionKey)?.cwd ??
-      this.placement(sessionKey)?.cwd ??
-      this.index.get(sessionKey)?.cwd ??
-      this.indexTables(sessionKey).cwd;
+    const placement = this.placement(sessionKey);
+    const row = this.index.get(sessionKey);
+    const cwd = this.sessionCwd(sessionKey, placement, row);
     const turnId = opts?.turnId;
     const needsFold = turnId !== undefined || (!full && Boolean(this.hub.log.hasChecked?.(sessionKey)));
     if (needsFold) {
@@ -9801,6 +9799,25 @@ ${a.summary}` }],
     return [...out];
   }
 
+  /**
+   * Resolve a session's working directory on the machine where it runs, for file/git/diff queries.
+   * For a session placed on another machine or an observed terminal session, `laneInfo` holds only
+   * the host-side lane default, never the session's directory on its machine — prefer the placement
+   * record's explicit `cwd` (preserving unshortened remote paths), then `placement.cwd`, then `row.cwd`.
+   */
+  protected sessionCwd(
+    sessionKey: string,
+    placement: Placement | undefined,
+    row: IndexRow | undefined,
+  ): string | undefined {
+    const place = this.placeRecord(sessionKey);
+    const machine = placement?.machine ?? place?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    if (machine !== LOCAL_MACHINE || placement?.observed === true) {
+      return (place && place.machine === machine ? place.cwd : undefined) ?? placement?.cwd ?? row?.cwd;
+    }
+    return this.laneInfo.get(sessionKey)?.cwd ?? place?.cwd ?? placement?.cwd ?? row?.cwd ?? this.indexTables(sessionKey).cwd;
+  }
+
   /** Common `full`-tier authorization and session placement lookup for diff / git / fs queries. */
   protected authorizeFullSession(
     sessionKey: string,
@@ -9842,7 +9859,7 @@ ${a.summary}` }],
       (instance ? row?.natives[instance] : undefined) ??
       Object.values(row?.natives ?? {})[0];
     const nativeId = rawNative !== undefined && rawNative.includes('/') ? rawNative.slice(rawNative.indexOf('/') + 1) : rawNative;
-    const cwd = this.laneInfo.get(sessionKey)?.cwd ?? placement?.cwd ?? row?.cwd ?? this.indexTables(sessionKey).cwd;
+    const cwd = this.sessionCwd(sessionKey, placement, row);
     const extraDirs = this.sessionExtraDirs(sessionKey);
     return { ok: true, full, machine, kind, instance, nativeId, cwd, extraDirs };
   }
@@ -11633,7 +11650,7 @@ ${a.summary}` }],
   }
 
   /** Set of relative paths changed in this session (respecting U20 withholding for non-owner callers). */
-  private sessionChangedPaths(sessionKey: string, full: boolean): Set<string> {
+  private sessionChangedPaths(sessionKey: string, full: boolean, cwd?: string): Set<string> {
     const out = new Set<string>();
     const filesAns =
       !full && this.hub.log.hasChecked?.(sessionKey)
@@ -11641,13 +11658,13 @@ ${a.summary}` }],
             const all = this.hub.log.read(sessionKey, 0);
             const w = withholding(all);
             return w.none
-              ? this.index.files(sessionKey)
+              ? this.index.files(sessionKey, { ...(cwd !== undefined ? { cwd } : {}) })
               : foldEventsToSessionFiles(all, {
-                  initialCwd: this.indexTables(sessionKey).cwd,
+                  initialCwd: (all.length > 0 && all[0]!.seq > 1 ? cwd : undefined) ?? this.indexTables(sessionKey).cwd,
                   allow: (e) => w.of(e) === undefined,
                 });
           })()
-        : this.index.files(sessionKey);
+        : this.index.files(sessionKey, { ...(cwd !== undefined ? { cwd } : {}) });
     for (const f of filesAns.files) {
       if (f.changed) out.add(f.path);
     }
@@ -11682,7 +11699,7 @@ ${a.summary}` }],
     const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.git.status');
     if (!auth.ok) return auth.outcome;
     if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
-    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full, auth.cwd);
 
     if (auth.machine === LOCAL_MACHINE) {
       const r = await workspaceGitStatus({ cwd: auth.cwd, limit: q.limit, cursor: q.cursor, changedPaths });
@@ -11744,7 +11761,7 @@ ${a.summary}` }],
     const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.list');
     if (!auth.ok) return auth.outcome;
     if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
-    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full, auth.cwd);
 
     if (auth.machine === LOCAL_MACHINE) {
       const r = await workspaceFsList({
@@ -11825,7 +11842,7 @@ ${a.summary}` }],
     const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.find');
     if (!auth.ok) return auth.outcome;
     if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
-    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full, auth.cwd);
 
     if (auth.machine === LOCAL_MACHINE) {
       const r = await workspaceFsFind({
@@ -14530,6 +14547,10 @@ ${a.summary}` }],
     if (place) {
       const rec = placeBox.value;
       cwd = (rec && !inProcess(rec) ? rec.shown : undefined) ?? place.cwd ?? row?.cwd;
+    }
+    else if (fallback) {
+      const rec = placeBox.value;
+      cwd = (rec && !inProcess(rec) ? (rec.shown ?? rec.cwd) : undefined) ?? row?.cwd;
     }
     else {
       const open = this.laneInfo.get(sessionKey)?.cwd;
