@@ -571,17 +571,25 @@ export class FrameConn implements Peer {
     // Strict default-deny: verifies key still active, enforces per-key & total frame rate, checks
     // explicit scope allowlist, handles `blob.put` directly, and enforces per-key session ownership.
     const ck = this.opts.clientKey;
+    let ckCurrent: VerifiedClientKey | undefined;
     if (ck !== undefined) {
-      if (rawId === undefined) return;
       const current = this.host.clientKeyCurrent?.(ck.id, ck.keyId);
       if (!current) {
         setImmediate(() => this.end('this client key is no longer valid'));
-        return this.result(rawId, { ok: false, code: 'unauthorized', message: 'this client key is no longer valid' });
+        if (rawId !== undefined) {
+          this.result(rawId, { ok: false, code: 'unauthorized', message: 'this client key is no longer valid' });
+        }
+        return;
       }
+      ckCurrent = current;
       const rate = this.host.checkClientKeyFrameRate?.(ck.id);
       if (rate && !rate.ok) {
-        return this.result(rawId, { ok: false, code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } });
+        if (rawId !== undefined) {
+          this.result(rawId, { ok: false, code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } });
+        }
+        return;
       }
+      if (rawId === undefined) return;
       const cls = classifyClientKeyFrame(raw);
       if (cls.kind === 'forbidden') {
         return this.result(rawId, {
@@ -646,6 +654,19 @@ export class FrameConn implements Peer {
         }
         case 'models':
           if (f.sessionKey !== undefined && !owns(f.sessionKey)) return notOwner(f.sessionKey);
+          if (
+            f.machine !== undefined &&
+            ckCurrent?.bounds?.machines !== undefined &&
+            ckCurrent.bounds.machines !== '*' &&
+            !ckCurrent.bounds.machines.includes(f.machine)
+          ) {
+            return this.result(f.id, {
+              ok: false,
+              code: 'launch_not_allowed',
+              message: `client key "${ck.id}" is not allowed to query machine ${f.machine}`,
+              detail: { fields: ['machine'], machine: f.machine },
+            });
+          }
           break;
         case 'session.info':
           if ('sessionKey' in f && typeof (f as { sessionKey?: unknown }).sessionKey === 'string') {
@@ -738,7 +759,18 @@ export class FrameConn implements Peer {
     if (f.type === 'machines') {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
       try {
-        return this.result(f.id, { ok: true, value: { machines: this.host.machines() } });
+        const machines = this.host.machines();
+        // CK-3: never expose owner's hand-opened observed terminal sessions or internal executor metadata to scoped client keys.
+        const out =
+          ck !== undefined
+            ? machines
+                .filter((m) => {
+                  const allowed = ckCurrent?.bounds?.machines;
+                  return allowed === undefined || allowed === '*' || allowed.includes(m.name);
+                })
+                .map(({ observed: _observed, observeTrusted: _ot, observeWarning: _ow, wsUrl: _ws, update: _u, machineId: _mid, version: _ver, versionRelation: _vr, startup: _st, ...rest }) => rest)
+            : machines;
+        return this.result(f.id, { ok: true, value: { machines: out } });
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
@@ -1383,7 +1415,7 @@ export class FrameConn implements Peer {
       this.releaseCallerWait(cmd.sessionKey);
     }
     // The result is written before the pump starts, so it always precedes the replay.
-    queueMicrotask(() => void this.pump(sub));
+    queueMicrotask(() => void this.pump(cmd.sessionKey, sub));
     // Feature `session.caps`: the same object as the session's `SessionInfo.caps`, when it is known.
     const caps = this.host.sessionCaps?.(cmd.sessionKey);
     // Feature `session.placement`: the same object as the session's `SessionInfo.placement`.
@@ -1391,8 +1423,14 @@ export class FrameConn implements Peer {
     return { ok: true, value: { head: this.host.hub.log.head(cmd.sessionKey), ...(caps ? { caps } : {}), ...(placement ? { placement } : {}) } };
   }
 
-  private async pump(sub: Subscription): Promise<void> {
+  private async pump(sessionKey: string, sub: Subscription): Promise<void> {
     for await (const event of sub) {
+      if (this.opts.clientKey !== undefined && this.host.ownsClientSession?.(this.opts.clientKey.id, sessionKey) !== true) {
+        sub.close();
+        if (this.subs.get(sessionKey) === sub) this.subs.delete(sessionKey);
+        this.send({ v: PROTOCOL_VERSION, type: 'closed', sessionKey, reason: 'session is no longer exclusively held by this client key' });
+        return;
+      }
       if (!this.send({ v: PROTOCOL_VERSION, type: 'event', event })) {
         if (this.closed || this.transport.gone) return;
         await this.transport.drained();

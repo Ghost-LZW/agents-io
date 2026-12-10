@@ -699,7 +699,7 @@ describe('scoped client keys (CK-1..CK-4)', () => {
     }
 
     // 2. Key in URL query is refused (400) on BOTH /ws and /api/* (even when valid Authorization header is also sent!).
-    for (const query of [`?token=${kA}`, `?key=${kA}`, `?access_token=${kA}`, `?foo=${kA}`]) {
+    for (const query of [`?token=${kA}`, `?key=${kA}`, `?access_token=${kA}`, `?foo=${kA}`, `?${kA}`, `?foo=Bearer%20${kA}`]) {
       await expect(connectWs(`${wsUrl}${query}`)).rejects.toMatchObject({ status: 400 });
       await expect(connectWs(`${wsUrl}${query}`, { token: kA })).rejects.toMatchObject({ status: 400 });
       const httpRes = await fetch(`${baseUrl}/api/status${query}`, { headers: { Authorization: `Bearer ${kA}` } });
@@ -902,5 +902,193 @@ describe('scoped client keys (CK-1..CK-4)', () => {
     expect(await aliceWs.ask({ type: 'session.info', sessionKey: sAlice })).toMatchObject({ ok: true });
     expect(await aliceWs.ask({ type: 'session.info', sessionKey: sBob })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
     expect(await bobWs.ask({ type: 'session.info', sessionKey: sAlice })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+  });
+
+  it('hardens against audit attack vectors: remote ~/.. escape, pre-claiming reserved keys, owner-turn revocation, machines observed stripping, pre-query bounds, revoke/re-issue isolation, and sessions.past machine hiding #CK-3 #CK-4', async () => {
+    const allowedDir = tmp('aio-ck-harden-ok-');
+    const outsideDir = tmp('aio-ck-harden-out-');
+    let queryCalls = 0;
+    const fake = new FakeHarness();
+    const remoteMod: ModuleManifest = {
+      id: 'fake-remote-audit',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [
+            {
+              name: 'box-a',
+              machineId: 'm_secret_box_a_123456',
+              self: false,
+              hostname: 'box-a.internal',
+              state: 'ready',
+              kinds: ['claude-code', 'codex'],
+              defaultCwd: '~/work',
+              instances: [
+                { target: 'cc', kind: 'claude-code' },
+                { target: 'cx', kind: 'codex' },
+              ],
+              features: ['query'],
+              wsUrl: 'wss://internal.example/exec',
+              observed: [
+                {
+                  ref: 'tab-secret',
+                  kind: 'claude-code',
+                  cwd: '/private/owner/repo',
+                  startedAt: 1,
+                  where: {},
+                  nativeId: 'nat_secret_1',
+                  state: 'idle',
+                  bound: false,
+                },
+              ],
+            },
+            {
+              name: 'box-secret',
+              machineId: 'm_secret_box_b_123456',
+              self: false,
+              hostname: 'box-secret.internal',
+              state: 'ready',
+              kinds: ['claude-code'],
+              defaultCwd: '/srv',
+              instances: [{ target: 'cc', kind: 'claude-code' }],
+              features: ['query'],
+              observed: [],
+            },
+          ],
+          adapterFor: (m: string, target: string, x: { cwdOf(key: string): string | undefined }): HarnessAdapter => ({
+            id: `@${m}/${target}`,
+            probe: () => fake.probe(),
+            open: (args) => fake.open(args),
+            placeOf: (key: string): HarnessPlace => ({
+              machine: m,
+              machineId: `m_${m}`,
+              target,
+              kind: target === 'cx' ? 'codex' : 'claude-code',
+              ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}),
+            }),
+          }),
+          query: async (_m: string, _op: string, body: Record<string, unknown>) => {
+            queryCalls++;
+            return { cwd: typeof body.cwd === 'string' ? body.cwd : '~/work' };
+          },
+        },
+      }),
+    };
+    const raw = {
+      cwd: outsideDir,
+      harnesses: {
+        cc: { use: 'claude-code', run: { model: 'sonnet' } },
+        cx: { use: 'codex' },
+      },
+      agents: {
+        dev: {
+          harness: 'cc',
+          cwd: allowedDir,
+          sessionParams: { cwdRoots: [allowedDir], envKeys: [], machines: ['box-a'], models: '*' },
+        },
+        noAgentCwd: {
+          harness: 'cc',
+          sessionParams: { cwdRoots: [allowedDir], envKeys: [] },
+        },
+      },
+      defaultAgent: 'dev',
+    };
+    const w = await daemon({
+      raw,
+      console: true,
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, remoteMod]),
+    });
+    const wsUrl = wsUrlOf(w.gw.console!.url);
+    const h = await w.host();
+    const localOwner = await w.client();
+
+    // 1. Remote ~/../../etc escape AND pre-query bounds enforcement (Findings 1 & 4).
+    const remoteKey = (
+      await h.clientsKey('rem', 'issue', {
+        scopes: ['machines:read', 'sessions:create', 'sessions:read', 'sessions:control', 'waits'],
+        bounds: { agents: ['dev', 'noAgentCwd'], machines: ['local', 'box-a'], cwdRoots: ['~', allowedDir], harnesses: ['cc'] },
+      })
+    ).key!;
+    const remWs = await connectWs(wsUrl, { token: remoteKey });
+
+    // machines:read strips observed/wsUrl/machineId AND filters to bounds.machines (box-secret hidden).
+    const mRes = await remWs.ask({ type: 'machines' });
+    expect(mRes).toMatchObject({ ok: true });
+    const machinesList = (mRes.value as { machines: Array<Record<string, unknown>> }).machines;
+    expect(machinesList.map((m) => m.name)).toEqual(['local', 'box-a']);
+    for (const m of machinesList) {
+      expect(m.observed).toBeUndefined();
+      expect(m.wsUrl).toBeUndefined();
+      expect(m.machineId).toBeUndefined();
+    }
+
+    // Remote ~/../../etc and disallowed harness 'cx' are refused BEFORE calling placement.query.
+    queryCalls = 0;
+    expect(await remWs.ask({ type: 'session.create', opId: 'esc-1', agent: 'dev', machine: 'box-a', cwd: '~/../../etc' })).toMatchObject({
+      ok: false,
+      error: { code: 'cwd_refused' },
+    });
+    expect(await remWs.ask({ type: 'session.create', opId: 'esc-2', agent: 'dev', machine: 'box-a', cwd: '/etc' })).toMatchObject({
+      ok: false,
+      error: { code: 'cwd_refused' },
+    });
+    expect(await remWs.ask({ type: 'session.create', opId: 'esc-3', agent: 'dev', machine: 'box-a', cwd: '~/work', harness: 'cx' })).toMatchObject({
+      ok: false,
+      error: { code: 'launch_not_allowed', detail: { fields: ['harness'] } },
+    });
+    expect(queryCalls).toBe(0);
+
+    // Local omitted cwd when config.cwd is outside agent.sessionParams.cwdRoots is refused (Finding 4).
+    expect(await remWs.ask({ type: 'session.create', opId: 'omit-cwd', agent: 'noAgentCwd' })).toMatchObject({
+      ok: false,
+      error: { code: 'cwd_refused' },
+    });
+
+    // 2. Pre-claiming reserved / cross-prefix sessionKey is refused (Finding 2).
+    for (const badKey of ['local:main', 'observe:m_1/nat_1', 'host:admin', 's:other:123', 'lark-bot:me:oc_1']) {
+      expect(await remWs.ask({ type: 'session.create', opId: `pre-${badKey}`, agent: 'dev', cwd: allowedDir, sessionKey: badKey })).toMatchObject({
+        ok: false,
+        error: { code: 'forbidden' },
+      });
+    }
+
+    // 3. When the owner takes a turn in a session created by a client key, the client key loses access (Finding 2).
+    const created = await remWs.ask({ type: 'session.create', opId: 'own-turn-1', agent: 'dev', cwd: allowedDir });
+    expect(created).toMatchObject({ ok: true });
+    const sk = (created.value as { sessionKey: string }).sessionKey;
+    expect(await remWs.ask({ type: 'session.history', sessionKey: sk })).toMatchObject({ ok: true });
+    // Owner sends an input turn into sk.
+    await localOwner.exchange({ type: 'command', command: { type: 'input', sessionKey: sk, mode: 'queue', input: { content: [{ type: 'text', text: 'owner takes over' }] } } });
+    await until(() => w.gw.hub.log.read(sk, 0).some((e) => e.body.t === 'turn.completed'));
+    // Client key can no longer read, inspect history, subscribe, or control sk!
+    expect(await remWs.ask({ type: 'session.history', sessionKey: sk })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await remWs.ask({ type: 'command', command: { type: 'subscribe', sessionKey: sk, tier: 'full' } })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await remWs.ask({ type: 'command', command: { type: 'input', sessionKey: sk, mode: 'queue', input: { content: [{ type: 'text', text: 'sneak' }] } } })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+
+    // 4. Revoking a key and re-issuing the SAME id never inherits old sessions, waits, or opIds (Finding 5).
+    const c2 = await remWs.ask({ type: 'session.create', opId: 'gen-op-1', agent: 'dev', cwd: allowedDir });
+    const sk2 = (c2.value as { sessionKey: string }).sessionKey;
+    expect(await remWs.ask({ type: 'wait.add', child: { sessionKey: sk2 } })).toMatchObject({ ok: true });
+    await h.clientsKey('rem', 'revoke');
+    await expect(remWs.closed).resolves.toBeDefined();
+    const reissuedKey = (
+      await h.clientsKey('rem', 'issue', {
+        scopes: ['sessions:create', 'sessions:read', 'sessions:control', 'waits'],
+      })
+    ).key!;
+    const reWs = await connectWs(wsUrl, { token: reissuedKey });
+    expect(await reWs.ask({ type: 'sessions' })).toMatchObject({ ok: true, value: [] });
+    expect(await reWs.ask({ type: 'session.info', sessionKey: sk2 })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await reWs.ask({ type: 'wait.list' })).toMatchObject({ ok: true, value: [] });
+
+    // 5. sessions.past without machines:read hides enrolled remote machine names (Finding 6).
+    const pastRes = await reWs.ask({ type: 'sessions.past' });
+    expect(pastRes).toMatchObject({ ok: true });
+    expect(JSON.stringify(pastRes.value)).not.toContain('box-secret');
+    expect(JSON.stringify(pastRes.value)).not.toContain('box-a');
+    const badMachinePast = await reWs.ask({ type: 'sessions.past', machine: 'nope' });
+    expect(badMachinePast).toMatchObject({ ok: false, error: { code: 'machine_unknown' } });
+    expect(JSON.stringify(badMachinePast)).not.toContain('box-secret');
+    expect(JSON.stringify(badMachinePast)).not.toContain('box-a');
   });
 });

@@ -67,7 +67,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
     | 'inPut' | 'inGet' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
     | 'flagGet' | 'flagPut' | 'flagDel'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
-    | 'opGet' | 'opPut'
+    | 'opGet' | 'opPut' | 'opDelPrincipal'
     | 'bkAll' | 'bkPut' | 'bkDel' | 'bkaPut' | 'bkaDel' | 'bkaDelAll'
     | 'ckAll' | 'ckPut' | 'ckDel',
     StatementSync
@@ -195,6 +195,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       // an op id is answered the same way whenever it comes again.
       opGet: p('SELECT frame_type, session_key, status, result, seq, turn_id, at FROM client_ops WHERE principal = ? AND op_id = ?'),
       opPut: p('INSERT INTO client_ops (principal, op_id, frame_type, session_key, status, result, seq, turn_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(principal, op_id) DO UPDATE SET status = excluded.status, result = excluded.result, seq = excluded.seq, turn_id = excluded.turn_id, at = excluded.at'),
+      opDelPrincipal: p('DELETE FROM client_ops WHERE principal = ?'),
     };
     const retain = o.retainMs ?? 30 * DAY;
     this.q.inPrune.run(Date.now() - retain);
@@ -448,9 +449,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
       if (r.bounds_json !== null) {
         try {
           const parsed = JSON.parse(r.bounds_json);
-          if (parsed && typeof parsed === 'object') bounds = parsed as ClientKeyBounds;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) bounds = parsed as ClientKeyBounds;
+          else bounds = { agents: [], machines: [], cwdRoots: [], harnesses: [], models: [], permissionModes: [] };
         } catch {
-          bounds = undefined;
+          // Fail closed on corrupted bounds JSON so a damaged row can never widen a key's bounds.
+          bounds = { agents: [], machines: [], cwdRoots: [], harnesses: [], models: [], permissionModes: [] };
         }
       }
       return {
@@ -484,6 +487,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
       row.createdAt,
       row.rotatedAt ?? null,
     );
+  }
+
+  /** Delete all idempotent op receipts for `principal` (used when revoking a scoped client key so re-issuing the same id never replays old receipts). */
+  delClientOps(principal: string): number {
+    return Number(this.q.opDelPrincipal.run(principal).changes);
   }
 
   /** Delete a scoped client key digest; returns whether one existed. */

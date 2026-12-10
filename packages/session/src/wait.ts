@@ -58,7 +58,7 @@ export interface WaitRegistryOptions {
   onRestoreFailure?: (failure: RestoreFailure) => void;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'hasFreeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'hasFreeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackRead' | 'ackWait' | 'ackWaitRead' | 'ackEvent' | 'ackEventRead' | 'pruneClaims' | 'pruneNotices' | 'delPersonNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
 
 interface RawNoticeRow {
   seq: number;
@@ -155,6 +155,7 @@ export class WaitRegistry {
       pruneClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       // Only read rows: an unread one is what someone has not been told yet (WN-2), kept until read.
       pruneNotices: p('DELETE FROM wait_notices WHERE read_at IS NOT NULL AND read_at < ?'),
+      delPersonNotices: p('DELETE FROM wait_notices WHERE principal = ?'),
       rateGet: p('SELECT window_start, count, folded FROM wait_rates WHERE key = ?'),
       ratePut: p('INSERT INTO wait_rates (key, window_start, count, folded) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count, folded = excluded.folded'),
       pruneRates: p('DELETE FROM wait_rates WHERE window_start < ?'),
@@ -457,6 +458,11 @@ export class WaitRegistry {
       total += this.unread(p);
     }
     return total;
+  }
+
+  /** Delete every feed notice row belonging to `person` (used when revoking a scoped client key). */
+  purgePerson(person: string): number {
+    return Number(this.q.delPersonNotices.run(this.canon(person)).changes);
   }
 
   /** Mark rows read: `seq <= upTo` (all without it), only `wait`'s when given. Returns how many were marked now. */

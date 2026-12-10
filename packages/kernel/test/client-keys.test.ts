@@ -21,6 +21,9 @@ import {
   clientKeyIdOfOrigin,
   clientKeyOrigin,
   isValidClientKeyId,
+  localPathUnderRoots,
+  normalizeRemotePath,
+  remotePathUnderRoots,
 } from '../src/index.js';
 import { DaemonRecords } from '../src/records.js';
 import type { Peer } from '../src/local-server.js';
@@ -400,5 +403,44 @@ describe('ClientKeyLimiter and ClientBlobs bounds', () => {
     // Forgetting 'a' frees total quota so 'b' can now upload 45 bytes.
     blobs.forget('a');
     expect(await blobs.put('b', { base64: b45.toString('base64') })).toMatchObject({ ok: true, value: { size: 45 } });
+
+    // Racing forget against an in-flight put aborts the upload and leaves zero staged files for that key.
+    const inflight = blobs.put('c', { base64: Buffer.alloc(10, 0x65).toString('base64') });
+    blobs.forget('c');
+    expect(await inflight).toMatchObject({ ok: false, code: 'unauthorized' });
+  });
+
+  it('rejects ~/ dot-dot escapes in remotePathUnderRoots, expands ~ in localPathUnderRoots, and advances generation across revoke/re-issue #CK-3 #CK-4', () => {
+    // Remote path traversal checks (Finding 1).
+    expect(normalizeRemotePath('~/../../etc')).toBeUndefined();
+    expect(normalizeRemotePath('~/../work')).toBeUndefined();
+    expect(normalizeRemotePath('~/sub/../../etc')).toBeUndefined();
+    expect(normalizeRemotePath('relative/path')).toBeUndefined();
+    expect(normalizeRemotePath('~/sub/../work')).toBe('~/work');
+    expect(remotePathUnderRoots('~/../../etc', ['~'])).toBe(false);
+    expect(remotePathUnderRoots('~/../work', ['~/work'])).toBe(false);
+    expect(remotePathUnderRoots('~/work/repo', ['~/work'])).toBe(true);
+    expect(remotePathUnderRoots('/srv/work/../../etc', ['/srv/work'])).toBe(false);
+    expect(remotePathUnderRoots('/srv/work/sub', ['/srv/work'])).toBe(true);
+
+    // Local ~ expansion check.
+    const home = tmpDir();
+    expect(localPathUnderRoots(home, ['~'], home)).toBe(true);
+    expect(localPathUnderRoots('~', ['~'], home)).toBe(true);
+
+    // Key generation monotonicity across issue / rotate / revoke / re-issue (Finding 5).
+    const records = new DaemonRecords();
+    cleanups.push(() => records.close());
+    const keys = new ClientKeys(records);
+    expect(keys.generationOf('worker')).toBeUndefined();
+    keys.issue('worker', { scopes: ['sessions:create'] });
+    const g1 = keys.generationOf('worker');
+    expect(g1).toBe(1);
+    keys.rotate('worker');
+    expect(keys.generationOf('worker')).toBe(g1); // rotate preserves generation
+    keys.revoke('worker');
+    expect(keys.generationOf('worker')).toBeUndefined();
+    keys.issue('worker', { scopes: ['sessions:create'] });
+    expect(keys.generationOf('worker')).toBeGreaterThan(g1!); // re-issued key gets a new generation
   });
 });

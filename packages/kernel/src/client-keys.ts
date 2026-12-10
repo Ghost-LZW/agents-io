@@ -185,10 +185,43 @@ function toVerified(r: {
 }
 
 export class ClientKeys {
+  private readonly memGen = new Map<string, number>();
+
   constructor(
-    private readonly records: Pick<DaemonRecords, 'clientKeys' | 'putClientKey' | 'delClientKey'>,
+    private readonly records: Pick<DaemonRecords, 'clientKeys' | 'putClientKey' | 'delClientKey'> & Partial<Pick<DaemonRecords, 'flag' | 'setFlag'>>,
     private readonly now: () => number = Date.now,
   ) {}
+
+  private genFlag(id: string): string {
+    return `client_key_gen:${id}`;
+  }
+
+  private readGen(id: string): number {
+    if (this.records.flag) {
+      const raw = this.records.flag(this.genFlag(id));
+      const n = raw !== undefined ? Number(raw) : 0;
+      return Number.isInteger(n) && n > 0 ? n : 0;
+    }
+    return this.memGen.get(id) ?? 0;
+  }
+
+  private bumpGen(id: string): number {
+    const next = this.readGen(id) + 1;
+    if (this.records.setFlag) this.records.setFlag(this.genFlag(id), String(next));
+    else this.memGen.set(id, next);
+    return next;
+  }
+
+  /**
+   * Current monotonic generation for active client key `id` (preserved across `rotate`, incremented
+   * on `issue` and `revoke` so a re-issued key with the same `id` never inherits sessions from a
+   * previously revoked key). Returns `undefined` when no key `id` currently exists.
+   */
+  generationOf(id: string): number | undefined {
+    if (!this.records.clientKeys().some((r) => r.id === id)) return undefined;
+    const g = this.readGen(id);
+    return g > 0 ? g : 1;
+  }
 
   private assertId(id: string): void {
     if (!isValidClientKeyId(id)) {
@@ -208,6 +241,7 @@ export class ClientKeys {
     const key = `${CLIENT_KEY_PREFIX}${id}_${randomBytes(32).toString('base64url')}`;
     const hash = digest(key).toString('hex');
     const createdAt = this.now();
+    this.bumpGen(id);
     this.records.putClientKey({
       id,
       hash,
@@ -258,10 +292,12 @@ export class ClientKeys {
     };
   }
 
-  /** Revoke (delete) a client key; returns whether one existed. */
+  /** Revoke (delete) a client key and advance its generation; returns whether one existed. */
   revoke(id: string): boolean {
     this.assertId(id);
-    return this.records.delClientKey(id);
+    const had = this.records.delClientKey(id);
+    if (had) this.bumpGen(id);
+    return had;
   }
 
   /**
@@ -544,9 +580,21 @@ export class ClientBlobs {
   private readonly now: () => number;
   private readonly parts = new Map<string, Map<string, Part>>();
   private readonly promoted = new Map<string, Set<string>>();
+  /** Monotonic per-key epoch bumped on rotate (`dropParts`) and revoke (`forget`) to abort in-flight uploads. */
+  private readonly epochs = new Map<string, number>();
   /** Global serialization chain across all client keys so total byte quota checks never race. */
   private queue: Promise<unknown> = Promise.resolve();
   private timer: NodeJS.Timeout | undefined;
+
+  private epochOf(clientId: string): number {
+    return this.epochs.get(clientId) ?? 0;
+  }
+
+  private bumpEpoch(clientId: string): number {
+    const next = this.epochOf(clientId) + 1;
+    this.epochs.set(clientId, next);
+    return next;
+  }
 
   constructor(private readonly o: ClientBlobsOptions) {
     this.now = o.now ?? Date.now;
@@ -608,14 +656,16 @@ export class ClientBlobs {
     }
     const max = this.o.store.maxBytes;
     const tooLarge = (size: number) => fail('too_large', `a blob of ${size} bytes exceeds the ${max}-byte limit`);
+    const startEpoch = this.epochOf(clientId);
 
     return this.serial(async () => {
+      if (this.epochOf(clientId) !== startEpoch) return fail('unauthorized', 'this client key was rotated or revoked');
       const now = this.now();
       this.dropIdle(now);
       if (!f.part) {
         if (bytes.byteLength === 0) return fail('invalid_frame', 'the blob is empty');
         if (bytes.byteLength > max) return tooLarge(bytes.byteLength);
-        return this.stage(clientId, bytes);
+        return this.stage(clientId, bytes, startEpoch);
       }
       let mine = this.parts.get(clientId);
       let part = mine?.get(f.part.upload);
@@ -636,6 +686,7 @@ export class ClientBlobs {
       }
       // Check per-key and total byte budgets BEFORE buffering intermediate parts so partial uploads cannot exceed quotas.
       const usage = await this.measureUsage(clientId);
+      if (this.epochOf(clientId) !== startEpoch) return fail('unauthorized', 'this client key was rotated or revoked');
       const pendingKey = this.pendingBytesFor(clientId, f.part.upload);
       const pendingAll = this.pendingBytesTotal({ clientId, upload: f.part.upload });
       if (usage.keyBytes + pendingKey + nextSize > this.o.limits.maxBlobBytesPerKey) {
@@ -664,7 +715,7 @@ export class ClientBlobs {
       mine?.delete(f.part.upload);
       if (mine && mine.size === 0) this.parts.delete(clientId);
       if (part.size === 0) return fail('invalid_frame', 'the blob is empty');
-      return this.stage(clientId, Buffer.concat(partBuffers(part), part.size));
+      return this.stage(clientId, Buffer.concat(partBuffers(part), part.size), startEpoch);
     });
   }
 
@@ -730,11 +781,13 @@ export class ClientBlobs {
 
   /** Drop unfinished multipart uploads for `clientId` (on rotate/revoke). */
   dropParts(clientId: string): void {
+    this.bumpEpoch(clientId);
     this.parts.delete(clientId);
   }
 
-  /** Remove all staged uploads and unfinished parts for `clientId` (on revoke). */
+  /** Remove all staged uploads and unfinished parts for `clientId` (on revoke), serialized against in-flight puts. */
   forget(clientId: string): void {
+    const epoch = this.bumpEpoch(clientId);
     this.parts.delete(clientId);
     this.promoted.delete(clientId);
     if (!isValidClientKeyId(clientId)) return;
@@ -743,6 +796,12 @@ export class ClientBlobs {
     } catch (e) {
       this.o.log('warn', `client key ${clientId}: staged uploads could not be removed: ${(e as Error).message}`);
     }
+    void this.serial(async () => {
+      if (this.epochOf(clientId) !== epoch) return;
+      this.parts.delete(clientId);
+      this.promoted.delete(clientId);
+      await rm(this.dir(clientId), { recursive: true, force: true }).catch(() => undefined);
+    });
   }
 
   async sweep(): Promise<number> {
@@ -840,13 +899,12 @@ export class ClientBlobs {
     return { keyFiles, keyBytes, totalBytes };
   }
 
-  private async stage(clientId: string, bytes: Buffer): Promise<Outcome> {
+  private async stage(clientId: string, bytes: Buffer, startEpoch: number): Promise<Outcome> {
+    if (this.epochOf(clientId) !== startEpoch) return fail('unauthorized', 'this client key was rotated or revoked');
     const hex = createHash('sha256').update(bytes).digest('hex');
     const dir = this.dir(clientId);
-    await mkdir(this.o.uploadsDir, { recursive: true, mode: 0o700 });
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await chmod(dir, 0o700);
     const usage = await this.measureUsage(clientId, hex);
+    if (this.epochOf(clientId) !== startEpoch) return fail('unauthorized', 'this client key was rotated or revoked');
     const pendingKey = this.pendingBytesFor(clientId);
     const pendingAll = this.pendingBytesTotal();
     if (usage.keyFiles + 1 > this.o.limits.maxBlobFilesPerKey) {
@@ -867,10 +925,21 @@ export class ClientBlobs {
         `total scoped client key blob quota exceeded (${usage.totalBytes + pendingAll + bytes.byteLength} > ${this.o.limits.maxBlobBytesTotal} bytes)`,
       );
     }
+    await mkdir(this.o.uploadsDir, { recursive: true, mode: 0o700 });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+    if (this.epochOf(clientId) !== startEpoch) {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      return fail('unauthorized', 'this client key was rotated or revoked');
+    }
     const target = join(dir, hex);
     const tmp = `${target}.${randomBytes(6).toString('hex')}.tmp`;
     try {
       await writeFile(tmp, bytes, { mode: 0o600, flag: 'wx' });
+      if (this.epochOf(clientId) !== startEpoch) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+        return fail('unauthorized', 'this client key was rotated or revoked');
+      }
       const at = new Date(this.now());
       await utimes(tmp, at, at);
       await rename(tmp, target);

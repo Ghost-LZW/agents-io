@@ -1,5 +1,6 @@
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, posix, relative } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join, posix, relative } from 'node:path';
 import type { ClientKeyBounds, ClientKeyScope } from '@agents-io/protocol';
 import { refusal, type CreateRefusal } from './session-create.js';
 
@@ -102,12 +103,14 @@ export function classifyClientKeyFrame(raw: unknown): ClientKeyFrameClassificati
   }
 }
 
-/** Check whether a local path lies under at least one of `roots` (by realpath). */
-export function localPathUnderRoots(targetPath: string, roots: readonly string[]): boolean {
-  if (!isAbsolute(targetPath)) return false;
+/** Check whether a local path lies under at least one of `roots` (by realpath, expanding leading `~`). */
+export function localPathUnderRoots(targetPath: string, roots: readonly string[], home: string = homedir()): boolean {
+  const expand = (p: string): string => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
+  const expandedTarget = expand(targetPath);
+  if (!isAbsolute(expandedTarget)) return false;
   let real: string;
   try {
-    real = realpathSync(targetPath);
+    real = realpathSync(expandedTarget);
     if (!statSync(real).isDirectory()) return false;
   } catch {
     return false;
@@ -115,7 +118,7 @@ export function localPathUnderRoots(targetPath: string, roots: readonly string[]
   for (const root of roots) {
     let r: string;
     try {
-      r = realpathSync(root);
+      r = realpathSync(expand(root));
     } catch {
       continue;
     }
@@ -125,22 +128,29 @@ export function localPathUnderRoots(targetPath: string, roots: readonly string[]
   return false;
 }
 
+/**
+ * Normalize a remote POSIX path (`/` or `~` / `~/...`).
+ * Rejects empty strings, relative paths, and `~/` paths whose `..` segments escape above `~`.
+ */
+export function normalizeRemotePath(p: string): string | undefined {
+  const trimmed = p.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === '~') return '~';
+  if (trimmed.startsWith('~/')) {
+    const rel = posix.normalize(trimmed.slice(2));
+    if (rel === '..' || rel.startsWith('../')) return undefined;
+    return rel === '.' || rel === '' ? '~' : `~/${rel}`;
+  }
+  if (!trimmed.startsWith('/')) return undefined;
+  return posix.normalize(trimmed);
+}
+
 /** Lexical normalized path prefix check for remote working directories against `bounds.cwdRoots`. */
 export function remotePathUnderRoots(targetPath: string, roots: readonly string[]): boolean {
-  const norm = (p: string): string | undefined => {
-    const trimmed = p.trim();
-    if (!trimmed) return undefined;
-    if (trimmed === '~' || trimmed.startsWith('~/')) {
-      const rest = posix.normalize('/' + trimmed.slice(trimmed === '~' ? 1 : 2));
-      return rest === '/' ? '~' : `~${rest}`;
-    }
-    if (!trimmed.startsWith('/')) return undefined;
-    return posix.normalize(trimmed);
-  };
-  const nt = norm(targetPath);
+  const nt = normalizeRemotePath(targetPath);
   if (!nt) return false;
   for (const root of roots) {
-    const nr = norm(root);
+    const nr = normalizeRemotePath(root);
     if (!nr) continue;
     if (nt === nr) return true;
     const prefix = nr === '/' ? '/' : `${nr}/`;

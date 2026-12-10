@@ -145,12 +145,12 @@ const QUERY_CREDENTIAL_PARAMS = new Set([
   'host_token',
 ]);
 
-const QUERY_CREDENTIAL_VALUE_RE = /^(?:aioc|aiob|aiobr|aios)_/;
+const QUERY_CREDENTIAL_VALUE_RE = /(?:aioc|aiob|aiobr|aios)_/;
 
 function hasQueryCredential(url: URL): boolean {
   for (const [k, v] of url.searchParams) {
     if (QUERY_CREDENTIAL_PARAMS.has(k.toLowerCase())) return true;
-    if (QUERY_CREDENTIAL_VALUE_RE.test(v)) return true;
+    if (QUERY_CREDENTIAL_VALUE_RE.test(k) || QUERY_CREDENTIAL_VALUE_RE.test(v)) return true;
   }
   return false;
 }
@@ -630,7 +630,12 @@ export class ConsoleServer {
     };
     if (this.closing) return refuse(503, 'unavailable', 'console closing');
     if (rate?.limited()) return refuse(429, 'too_many', 'too many requests');
-    const parsedUrl = new URL(req.url ?? '/', 'http://console');
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? '/', 'http://console');
+    } catch {
+      return refuse(400, 'invalid_request', 'malformed request URL');
+    }
     // CK-4: credentials in URL query strings are always refused.
     if (hasQueryCredential(parsedUrl)) {
       return refuse(400, 'invalid_request', 'credentials must not be passed in the URL query; use the Authorization header or WebSocket subprotocol');
@@ -730,7 +735,11 @@ export class ConsoleServer {
       else c.end('this server has no backends');
     }
     if (clientKey !== undefined) {
-      if (this.o.host.attachClientPeer) {
+      const stillValid = this.o.host.local.clientKeyCurrent ? this.o.host.local.clientKeyCurrent(clientKey.id, clientKey.keyId) !== undefined : true;
+      if (!stillValid) {
+        releaseClientSlot?.();
+        c.end('this client key is no longer valid');
+      } else if (this.o.host.attachClientPeer) {
         this.o.host.attachClientPeer(c, { id: clientKey.id, keyId: clientKey.keyId });
         releaseClientSlot?.();
       } else {
@@ -741,11 +750,25 @@ export class ConsoleServer {
     const beat = this.heartbeat(ws, c.id);
     ws.on('message', (data, isBinary) => {
       beat.alive();
-      if (isBinary) return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'frames are text messages' } });
+      if (isBinary) {
+        if (clientKey !== undefined) {
+          const rate = this.o.host.local.checkClientKeyFrameRate?.(clientKey.id);
+          if (rate && !rate.ok) {
+            return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } } });
+          }
+        }
+        return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'frames are text messages' } });
+      }
       let raw: unknown;
       try {
         raw = JSON.parse(data.toString());
       } catch {
+        if (clientKey !== undefined) {
+          const rate = this.o.host.local.checkClientKeyFrameRate?.(clientKey.id);
+          if (rate && !rate.ok) {
+            return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } } });
+          }
+        }
         return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'message is not JSON' } });
       }
       c.receive(raw);

@@ -43,6 +43,8 @@ export interface PlaceRecord {
   by?: string;
   /** The principal whose `session.create` made it: it holds the session (`ControlArgs.holder`, feature `session.config`) while every turn there is its own. */
   creator?: string;
+  /** Monotonic generation of a scoped client key (`client_key_gen:<id>`) so revoking and re-issuing the same id never inherits old sessions (CK-3, CK-4). */
+  creatorGen?: number;
   /**
    * Feature `session.pane`: it runs its harness's own terminal UI in a new herdr tab on its machine
    * (docs/design/session-placement §5), labelled so (its title, else its agent's name).

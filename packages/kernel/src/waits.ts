@@ -440,6 +440,9 @@ export class KernelWaits {
     }
     const refused = this.refuseWaiter(origin, waiter);
     if (refused) return refused;
+    if (clientId !== undefined && 'person' in waiter && waiter.route === undefined) {
+      waiter = { ...waiter, route: 'none' };
+    }
     if ('session' in waiter) {
       if (waiter.session === child) {
         return fail('bad_request', `a session cannot wait on itself (${child})`);
@@ -568,6 +571,17 @@ export class KernelWaits {
     const canonical = this.canonicalPerson(person);
     const acked = this.dispatcher.registry.ack(canonical, f);
     return { acked, unread: this.dispatcher.registry.unread(canonical) };
+  }
+
+  /** Delete all waits and feed notices belonging to revoked scoped client key `clientId` (CK-4). */
+  revokeClient(clientId: string): void {
+    const principal = `client:${clientId}`;
+    for (const w of this.dispatcher.list({})) {
+      if (('person' in w.waiter && w.waiter.person === principal) || w.madeBy === principal) {
+        this.dispatcher.delete(w.id);
+      }
+    }
+    this.dispatcher.registry.purgePerson(principal);
   }
 
   /** `notices.ack`: marks the connection's person's unified feed read across all their principals. */
