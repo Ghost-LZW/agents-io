@@ -112,6 +112,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
         subdir: 'skills',
         program: 'claude',
         programKey: 'executable',
+        herdr: 'claude',
       },
     ],
   },

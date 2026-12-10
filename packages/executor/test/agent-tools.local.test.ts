@@ -5,7 +5,9 @@ import { delimiter, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AIO_SKILL_NAME, AIO_SKILL_TEXT, ExecAgentTools, formatAgentTools } from '@agents-io/protocol';
-import { keepAgentTools } from '../src/agent-tools.js';
+import { executorHerdrIntegrations, keepAgentTools } from '../src/agent-tools.js';
+import { loadExecutorHarnessModules } from '../src/config.js';
+import { herdrHomesOfProviders, HerdrIntegrations, parseHerdrStatus } from '../src/herdr-integration.js';
 import { AIO_LAUNCHED_AS_ENV, ensureKeeperAioLink } from '../src/aio-link.js';
 import { AIO_LAUNCHER_HELP, aioLauncher } from '../src/main.js';
 import { loader, root, tmp } from './helpers.js';
@@ -247,5 +249,148 @@ describe('the executor keeps the aio skill on its machine at each start and repo
     expect(formatAgentTools({ at: 1, skill: { targets: [{ path: shared, state: 'unchanged' }, { path: '/ro/aio/SKILL.md', state: 'failed', note: 'EACCES' }], record: { note: 'x: not ours' } } })).toBe(
       'aio skill: 1 in place, 1 refused (/ro/aio/SKILL.md: failed, EACCES); record not kept (x: not ours)',
     );
+  });
+});
+
+/**
+ * A herdr that keeps its hooks as the real one does: in `$CLAUDE_CONFIG_DIR` (else `~/.claude`),
+ * `$CODEX_HOME` (else `~/.codex`), and `~/.gemini/config` for antigravity-cli; every call logged
+ * with the variables it ran with; an install into a home holding `.refuse` fails.
+ */
+function fakeHerdr(binDir: string): string {
+  mkdirSync(binDir, { recursive: true });
+  const bin = join(binDir, 'herdr');
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+echo "$*|\${CLAUDE_CONFIG_DIR:-}|\${CODEX_HOME:-}" >> "$HERDR_LOG"
+c="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; x="\${CODEX_HOME:-$HOME/.codex}"; g="$HOME/.gemini/config"
+st() { if [ -f "$1" ]; then echo "current (v10)"; else echo "not installed"; fi; }
+case "$1 $2" in
+  "integration status")
+    echo "pi: not installed ($HOME/.pi/agent/extensions/herdr-agent-state.ts)"
+    echo "claude: $(st "$c/hooks/herdr-agent-state.sh") ($c/hooks/herdr-agent-state.sh)"
+    echo "codex: $(st "$x/herdr-agent-state.sh") ($x/herdr-agent-state.sh)"
+    echo "antigravity-cli: $(st "$g/hooks/herdr-agent-state.sh") ($g/hooks/herdr-agent-state.sh)"
+    echo "letta (experimental): not installed ($HOME/.letta/hooks/herdr-agent-session.sh)" ;;
+  "integration install")
+    case "$3" in
+      claude) h="$c"; d="$c/hooks" ;; codex) h="$x"; d="$x" ;; antigravity-cli) h="$g"; d="$g/hooks" ;; *) exit 2 ;;
+    esac
+    if [ -f "$h/.refuse" ]; then echo "permission denied: $d" >&2; exit 3; fi
+    /bin/mkdir -p "$d" && : > "$d/herdr-agent-state.sh" ;;
+  *) exit 2 ;;
+esac
+`,
+  );
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+describe("the executor keeps herdr's integration in every harness home it finds, beside the aio skill", () => {
+  it('checks each home with its own variable, installs only what is not current, reports per home, and does the providers\' homes too', async () => {
+    const b = base('aio-herdr-');
+    const home = join(b, 'home');
+    const binDir = join(b, 'bin');
+    const stateDir = join(b, 'state');
+    const work = join(b, 'claude-work');
+    const codexEnv = join(b, 'codex-env');
+    const refused = join(b, 'claude-refused');
+    for (const d of [home, binDir, stateDir, work, codexEnv, refused, join(home, '.claude', 'hooks'), join(home, '.config', 'codex'), join(home, '.gemini', 'config')]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(refused, '.refuse'), '');
+    // The default Claude home has it already (installed by hand, as herdr does by default).
+    writeFileSync(join(home, '.claude', 'hooks', 'herdr-agent-state.sh'), '');
+    const herdrBin = fakeHerdr(join(b, 'herdr-bin'));
+    const herdrLog = join(b, 'herdr.log');
+    const configPath = join(b, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { work: { use: 'claude-code', configDir: work }, bad: { use: 'claude-code', configDir: refused } } }));
+    const env = { HOME: home, XDG_STATE_HOME: join(b, 'xdg-state'), XDG_CONFIG_HOME: join(b, 'xdg-config'), PATH: binDir, CODEX_HOME: codexEnv, HERDR_LOG: herdrLog };
+    const calls = () => readFileSync(herdrLog, 'utf8').trim().split('\n');
+    const logs: string[] = [];
+    const log = (level: string, msg: string) => void logs.push(`${level} ${msg}`);
+    // herdr is found on the login shell's PATH (the service's has none).
+    const herdr = executorHerdrIntegrations({ configPath, env, readLoginPath: async () => join(b, 'herdr-bin') });
+
+    const first = await keepAgentTools({ stateDir, configPath, env, log, readLoginPath: async () => binDir, herdr });
+    expect(Value.Check(ExecAgentTools, first)).toBe(true);
+    expect(first.herdr?.path).toBe(herdrBin);
+    const byDir = new Map(first.herdr!.homes.map((h) => [h.configDir, h]));
+    expect(byDir.get(join(home, '.claude'))).toMatchObject({ harness: 'claude-code', target: 'claude', state: 'current' });
+    expect(byDir.get(work)).toMatchObject({ harness: 'claude-code', target: 'claude', state: 'installed', note: 'was not installed' });
+    expect(byDir.get(codexEnv)).toMatchObject({ harness: 'codex', target: 'codex', state: 'installed' });
+    expect(byDir.get(join(home, '.config', 'codex'))).toMatchObject({ harness: 'codex', state: 'installed' });
+    expect(byDir.get(join(home, '.gemini', 'config'))).toMatchObject({ harness: 'agy', target: 'antigravity-cli', state: 'installed' });
+    expect(byDir.get(refused)).toMatchObject({ state: 'failed', note: expect.stringContaining('permission denied') });
+    // ~/.codex does not exist: no home is made for herdr.
+    expect(byDir.has(join(home, '.codex'))).toBe(false);
+    expect(readFileSync(join(work, 'hooks', 'herdr-agent-state.sh'), 'utf8')).toBe('');
+    expect(readFileSync(join(codexEnv, 'herdr-agent-state.sh'), 'utf8')).toBe('');
+    expect(readFileSync(join(home, '.config', 'codex', 'herdr-agent-state.sh'), 'utf8')).toBe('');
+    // Each home asked with its own variable; the one that was current never installed into.
+    expect(calls()).toContain(`integration install claude|${work}|${codexEnv}`);
+    expect(calls()).toContain(`integration install codex||${join(home, '.config', 'codex')}`);
+    expect(calls().filter((c) => c.startsWith('integration install claude|') && c.includes(`|${join(home, '.claude')}|`))).toEqual([]);
+    expect(formatAgentTools(first)).toMatch(/; herdr: 6 homes: 1 current, 4 installed; claude-code \(.*claude-refused\): failed, herdr integration install claude: permission denied/);
+    expect(logs.some((l) => l.startsWith('info herdr integration:') && l.includes(`installed ${work}`))).toBe(true);
+    expect(logs.some((l) => l.startsWith('warn herdr integration: claude in') && l.includes(refused))).toBe(true);
+
+    // The next start: everything current, nothing installed again.
+    rmSync(herdrLog);
+    const again = await keepAgentTools({ stateDir, configPath, env, readLoginPath: async () => binDir, herdr: executorHerdrIntegrations({ configPath, env, readLoginPath: async () => join(b, 'herdr-bin') }) });
+    expect(again.herdr!.homes.filter((h) => h.state !== 'failed').every((h) => h.state === 'current')).toBe(true);
+    expect(calls().filter((c) => c.startsWith('integration install') && !c.includes(refused))).toEqual([]);
+
+    // A provider names a home not seen yet (a launcher's, one added by path): it gets the integration; a home
+    // herdr would not put it in (agy's own dir, outside ~/.gemini/config) is not touched.
+    const added = join(b, 'codex-added');
+    mkdirSync(added);
+    const modules = await loadExecutorHarnessModules();
+    const decided = await herdr.ensure(
+      herdrHomesOfProviders(
+        [
+          { kind: 'codex', homeAbs: added },
+          { kind: 'codex', homeAbs: codexEnv },
+          { kind: 'agy', homeAbs: join(home, '.gemini', 'antigravity-cli') },
+        ],
+        modules,
+      ),
+    );
+    expect(decided).toEqual([{ harness: 'codex', target: 'codex', configDir: added, state: 'installed', note: 'was not installed' }]);
+    mkdirSync(join(home, '.gemini', 'antigravity-cli'));
+    const [outside] = await herdr.ensure(herdrHomesOfProviders([{ kind: 'agy', homeAbs: join(home, '.gemini', 'antigravity-cli') }], modules));
+    expect(outside).toMatchObject({ state: 'not_applicable', note: expect.stringContaining('outside this home') });
+    expect((await herdr.report())!.homes.map((h) => h.configDir)).toEqual(expect.arrayContaining([added, join(home, '.gemini', 'antigravity-cli')]));
+
+    // Another user's home is never touched.
+    const other = await new HerdrIntegrations({ env, locate: () => ({ path: herdrBin }), uid: 4242 }).ensure([{ harness: 'codex', target: 'codex', configDir: added, env: 'CODEX_HOME' }]);
+    expect(other).toEqual([expect.objectContaining({ state: 'not_applicable', note: expect.stringContaining('not this user') })]);
+  });
+
+  it('does nothing where herdr is not on the machine or observe.herdr is off, and says so without a line for a person', async () => {
+    const b = base('aio-herdr-none-');
+    const home = join(b, 'home');
+    const stateDir = join(b, 'state');
+    for (const d of [home, stateDir, join(home, '.claude')]) mkdirSync(d, { recursive: true });
+    const configPath = join(b, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: {} }));
+    const env = { HOME: home, XDG_STATE_HOME: join(b, 'xdg-state'), PATH: '/usr/bin:/bin' };
+    const none = await keepAgentTools({ stateDir, configPath, env, readLoginPath: async () => undefined, herdr: executorHerdrIntegrations({ configPath, env, readLoginPath: async () => undefined }) });
+    expect(none.herdr).toEqual({ note: 'herdr is not installed on this machine', homes: [] });
+    expect(formatAgentTools(none)).not.toContain('herdr');
+
+    const herdrDir = join(b, 'herdr-bin');
+    fakeHerdr(herdrDir);
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: {}, observe: { herdr: 'off' } }));
+    const off = await keepAgentTools({ stateDir, configPath, env: { ...env, PATH: herdrDir }, readLoginPath: async () => undefined, herdr: executorHerdrIntegrations({ configPath, env: { ...env, PATH: herdrDir }, readLoginPath: async () => undefined }) });
+    expect(off.herdr).toEqual({ note: 'observe.herdr is off', homes: [] });
+  });
+});
+
+describe('parseHerdrStatus', () => {
+  it('reads each integration, its state and where its hook is', () => {
+    const m = parseHerdrStatus('claude: current (v10) (/h/.config/claude/hooks/herdr-agent-state.sh)\nletta (experimental): not installed (/h/.letta/hooks/x.sh)\ncodex: outdated (v7, current v8) (/h/.codex/herdr-agent-state.sh)\n');
+    expect(m.get('claude')).toEqual({ state: 'current (v10)', path: '/h/.config/claude/hooks/herdr-agent-state.sh' });
+    expect(m.get('letta')).toEqual({ state: 'not installed', path: '/h/.letta/hooks/x.sh' });
+    expect(m.get('codex')).toEqual({ state: 'outdated (v7, current v8)', path: '/h/.codex/herdr-agent-state.sh' });
   });
 });

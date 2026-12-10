@@ -1525,11 +1525,27 @@ interface Asked {
  */
 export class ProviderService {
   private readonly asked = new Map<string, Asked>();
+  private homesSeen: string | undefined;
+  private homesListener: ((found: readonly FoundProvider[]) => void) | undefined;
 
   constructor(private readonly ctx: () => ProviderContext) {}
 
   find(): FoundProvider[] {
-    return findProviders(this.ctx());
+    const found = findProviders(this.ctx());
+    if (this.homesListener) {
+      const seen = JSON.stringify([...new Set(found.map((p) => `${p.report.kind}\0${p.homeAbs}`))].sort());
+      if (seen !== this.homesSeen) {
+        this.homesSeen = seen;
+        this.homesListener(found);
+      }
+    }
+    return found;
+  }
+
+  /** `cb` with the providers whenever a finding (a listing, an add, a remove) names another set of homes than the one before; the next finding always does. */
+  onHomes(cb: (found: readonly FoundProvider[]) => void): void {
+    this.homesListener = cb;
+    this.homesSeen = undefined;
   }
 
   /** `providers.list`: each provider with its models and usage; `refresh` asks every one again now. */
