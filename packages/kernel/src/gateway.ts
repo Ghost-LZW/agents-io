@@ -390,6 +390,7 @@ import { answerMethod, type MethodAnswer } from './client-methods.js';
 import { methodEntry } from '@agents-io/protocol';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
+import { BLOB_REF_RE, blobRefsOfInputs, BlobRetention, type BlobRetentionLimits } from './blob-retention.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
 import { HostLock } from './host-lock.js';
 import { historyExternal, historyPage } from './external-view.js';
@@ -549,6 +550,8 @@ export interface GatewayOptions {
   hostPush?: { timeoutMs?: number; retryMs?: number };
   /** Blobs over the host protocol (PB-6): the clock and the limits of backends' staged uploads (tests). */
   hostBlobs?: HostBlobsLimits;
+  /** Retention of the shared blob store: the sweep interval, the put-away delay, the clock (tests). */
+  blobRetention?: BlobRetentionLimits;
   /** Scoped client keys (CK-4): override connection, frame-rate, and blob byte limits (tests). */
   clientKeys?: ClientKeyLimitsOverride;
   /** Serve the console API per `config.console` (default false; `aio serve` turns it on unless `console.enabled` is false); it needs `consoleFactory`. */
@@ -1064,6 +1067,8 @@ export class Gateway {
   readonly backends: BackendKeys;
   /** Blobs over the host protocol (`blob.*`): the shared store for the host token, a backend's own view for its key (PB-6). */
   readonly hostBlobs: HostBlobs;
+  /** What of the shared blob store stays: a put-away session's media go, unused media age out (`blob-retention.ts`). */
+  readonly blobRetention: BlobRetention;
   /** CK-1: scoped client keys (`aioc_<id>_<secret>`, digests only) in the log's database. */
   readonly clientKeys: ClientKeys;
   /** CK-4: per-key and total connection and frame-rate limits for scoped client keys. */
@@ -1266,6 +1271,16 @@ export class Gateway {
       onRestoreFailure: (f) => this.recordRestoreFailure(f),
     });
     this.refs = new RefHandles(this.records.db);
+    this.blobRetention = new BlobRetention({
+      store: this.blobs,
+      liveRefs: (skip) => this.blobRefsOfLiveSessions(skip),
+      inputRefs: async (key) => blobRefsOfInputs(this.hub.log.read(key, 0)),
+      log: (level, msg, data) => this.log(level, msg, data),
+      ...(c.blobs.keepDays !== undefined ? { keepDays: c.blobs.keepDays } : {}),
+      ...(c.blobs.keepBytes !== undefined ? { keepBytes: c.blobs.keepBytes } : {}),
+      ...(o.restoreOnly ? { sweepEveryMs: 0 } : {}),
+      ...o.blobRetention,
+    });
     this.dispatches = new DispatchStore(this.records.db);
     this.requestWait = new RequestWaitStore({ db: this.records.db });
     this.requestWait.prune(Date.now() - 30 * 86_400_000);
@@ -9027,11 +9042,30 @@ ${a.summary}` }],
       const e = this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived, by: principal ?? 'local' } });
       if (archived) {
         this.revokeSessionRules(key, 'session:archived');
+        this.blobRetention.putAway(key);
       }
       const out = answer();
       opts.within?.(out, e.seq);
       return { ...out, seq: e.seq };
     });
+  }
+
+  /**
+   * Every `sha256:` ref the logs of the sessions that are not archived hold (but `skip`'s): what the blob store's
+   * retention never removes. Read a session at a time, yielding between them.
+   */
+  private async blobRefsOfLiveSessions(skip?: string): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (const key of this.index.unarchivedKeys()) {
+      if (key === skip || this.stopped) continue;
+      for (const e of this.hub.log.read(key, 0)) {
+        const text = JSON.stringify(e.body);
+        if (!text.includes('sha256:')) continue;
+        for (const m of text.matchAll(BLOB_REF_RE)) out.add(m[0]);
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    return out;
   }
 
   /**
@@ -9707,6 +9741,7 @@ ${a.summary}` }],
         this.sessionTokens.revokeSession(key);
         this.revokeSessionRules(key, 'session:closed');
       }
+      if (o.why !== 'archive') this.blobRetention.putAway(key); // an archive already did
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
@@ -17179,6 +17214,7 @@ ${a.summary}` }],
 
         runSafe('host.close', () => this.host.close());
         runSafe('hostBlobs.close', () => this.hostBlobs.close());
+        runSafe('blobRetention.close', () => this.blobRetention.close());
         runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
         runSafe('clientBlobs.close', () => this.clientBlobs.close());
         runSafe('server.close', () => this.server?.close(stopReason));
@@ -17203,6 +17239,7 @@ ${a.summary}` }],
       // closing channels concurrently, checkpointing WAL, and releasing host.lock at the end.
       runSafe('host.close', () => this.host.close());
       runSafe('hostBlobs.close', () => this.hostBlobs.close());
+      runSafe('blobRetention.close', () => this.blobRetention.close());
       runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
       runSafe('clientBlobs.close', () => this.clientBlobs.close());
       const modStop = await this.modules.stop();

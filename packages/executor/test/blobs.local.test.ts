@@ -203,6 +203,39 @@ describe('ExecutorBlobClient', () => {
     expect(() => statSync(s2!.path)).toThrow();
   });
 
+  it('drops cache entries unused for longer than maxCacheAgeMs, at the next eviction and when it starts #MD-2', async () => {
+    const dir = mkTmp();
+    const b1 = Buffer.alloc(10, 1);
+    const b2 = Buffer.alloc(10, 2);
+    const byRef = new Map([
+      [shaRef(b1), b1],
+      [shaRef(b2), b2],
+    ]);
+    const opts = {
+      blobsDir: join(dir, 'blobs'),
+      hasBlobsFeature: () => true,
+      maxCacheAgeMs: 60_000,
+      requestChunk: async (req: ExecBlobChunkGet): Promise<ExecBlobChunk> => {
+        const buf = byRef.get(req.ref)!;
+        return { t: 'blob.chunk', reqId: req.reqId, ref: req.ref, offset: 0, totalSize: buf.length, mime: 'image/jpeg', dataBase64: buf.toString('base64'), eof: true };
+      },
+    };
+    const client = new ExecutorBlobClient(opts);
+    const s1 = (await client.stat(shaRef(b1)))!;
+    // b1 was last used two minutes ago.
+    const metaPath = join(dir, 'blobs', `${createHash('sha256').update(b1).digest('hex')}.json`);
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    writeFileSync(metaPath, JSON.stringify({ ...meta, lastUsedAt: Date.now() - 120_000 }));
+    const s2 = (await client.stat(shaRef(b2)))!;
+    expect(existsSync(s1.path)).toBe(false);
+    expect(existsSync(s2.path)).toBe(true);
+    // At start too.
+    const metaPath2 = join(dir, 'blobs', `${createHash('sha256').update(b2).digest('hex')}.json`);
+    writeFileSync(metaPath2, JSON.stringify({ ...JSON.parse(readFileSync(metaPath2, 'utf8')), lastUsedAt: Date.now() - 120_000 }));
+    new ExecutorBlobClient(opts);
+    expect(existsSync(s2.path)).toBe(false);
+  });
+
   it('preserves forbidden/not_found error codes for non-optional waiters coalesced with concurrent stat()', async () => {
     const dir = mkTmp();
     const ref = shaRef(Buffer.from('secret-blob'));
