@@ -150,10 +150,15 @@ export function decodeClientId(clientId: string): string[] {
 
 const PREVIEW = 2000;
 
+/** The whole size (UTF-8 bytes) of each cut preview, for `ItemSummary.full` (feature `session.item.full`). */
+const CUT_SIZES = new WeakMap<object, number>();
+
 function preview(s: string | null | undefined, isError: boolean): ItemSummary['result'] {
   if (s == null) return undefined;
   const truncated = s.length > PREVIEW;
-  return { preview: truncated ? '…' + s.slice(-PREVIEW) : s, truncated, isError };
+  const r = { preview: truncated ? '…' + s.slice(-PREVIEW) : s, truncated, isError };
+  if (truncated) CUT_SIZES.set(r, Buffer.byteLength(s, 'utf8'));
+  return r;
 }
 
 function clip(s: string, n = 200): string {
@@ -201,8 +206,38 @@ function countSingleDiff(diff: string): { added: number; removed: number } | und
   return { added, removed };
 }
 
-/** Maps a Codex ThreadItem to an ItemSummary. Returns undefined for items that only go out as `native`. */
+/**
+ * Maps a Codex ThreadItem to an ItemSummary. Returns undefined for items that only go out as `native`.
+ * A cut output says its whole size (`full.result`); a spawned agent is a `subagent` item with its
+ * detail (feature `item.subagent`): the new thread, the prompt, the model, its run's state.
+ */
 export function summarizeItem(item: ThreadItem, cwd?: string): MappedItem | undefined {
+  const m = summarizeItemOnly(item, cwd);
+  if (!m) return m;
+  const size = m.summary.result ? CUT_SIZES.get(m.summary.result) : undefined;
+  if (size !== undefined) m.summary.full = { ...(m.summary.full ?? {}), result: size };
+  if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') {
+    const agentId = item.receiverThreadIds[0];
+    const state = agentId ? item.agentsStates?.[agentId] : undefined;
+    const st = (state as { status?: unknown } | undefined)?.status;
+    const run = st === 'completed' || st === 'shutdown' ? 'completed' : st === 'errored' || st === 'notFound' ? 'failed' : 'running';
+    const prompt = item.prompt ?? undefined;
+    m.summary.detail = {
+      kind: 'subagent',
+      agentType: 'spawned agent',
+      ...(agentId ? { agentId } : {}),
+      ...(prompt ? { description: clip(prompt.split('\n')[0] ?? '', 200), prompt: prompt.length > 4000 ? { text: prompt.slice(0, 4000), cut: true, bytes: Buffer.byteLength(prompt, 'utf8') } : { text: prompt } } : {}),
+      ...(item.model ? { model: item.model } : {}),
+      ...(run !== 'running' && state?.message ? { report: state.message.length > 8000 ? { text: state.message.slice(0, 8000), cut: true, bytes: Buffer.byteLength(state.message, 'utf8') } : { text: state.message } } : {}),
+      background: true,
+      run: m.summary.status === 'failed' ? 'failed' : run,
+    };
+    if (prompt && prompt.length > 4000) m.summary.full = { ...(m.summary.full ?? {}), input: Buffer.byteLength(prompt, 'utf8') };
+  }
+  return m;
+}
+
+function summarizeItemOnly(item: ThreadItem, cwd?: string): MappedItem | undefined {
   const rel = (p: string) => (cwd && p.startsWith(cwd.endsWith('/') ? cwd : cwd + '/') ? p.slice(cwd.length).replace(/^\//, '') : p);
   const base = (type: ItemSummary['type'], title: string, status: ItemSummary['status']): ItemSummary => ({
     itemId: item.id,

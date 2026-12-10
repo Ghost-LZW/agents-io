@@ -51,6 +51,10 @@ import type {
   SessionFilesAnswer,
   SessionItemDiffAnswer,
   SessionItemDiffQuery,
+  SessionItemFullAnswer,
+  SessionItemFullQuery,
+  SessionItemChildrenAnswer,
+  SessionItemChildrenQuery,
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
   RequestOverturnArgs,
@@ -741,6 +745,20 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.item.diff', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionItemDiffAnswer;
+  }
+
+  /** One page of an item's part, whole (`session.item.full`, feature `session.item.full`, docs/HOSTS.md §4.53). */
+  async sessionItemFull(q: SessionItemFullQuery): Promise<SessionItemFullAnswer> {
+    const r = (await this.request({ type: 'session.item.full', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionItemFullAnswer;
+  }
+
+  /** A page of the items a subagent item's run produced (`session.item.children`, docs/HOSTS.md §4.54). */
+  async sessionItemChildren(q: SessionItemChildrenQuery): Promise<SessionItemChildrenAnswer> {
+    const r = (await this.request({ type: 'session.item.children', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionItemChildrenAnswer;
   }
 
   /** Recorded session changes to one file across the session or a turn (`session.diff.file`, feature `session.item.diff`, SI-9). */

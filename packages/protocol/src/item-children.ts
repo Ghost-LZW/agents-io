@@ -1,0 +1,69 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { ItemSummary } from './events.js';
+import { ItemFullReason } from './item-full.js';
+
+/*
+ * The items an item's run produced, read on demand (feature `session.item.children`, docs/HOSTS.md
+ * §4.54): a subagent's own conversation (its calls, its thinking, a person-facing step per call), a
+ * workflow's agents (each a `subagent` item of its own, read the same way by its id). Read from the
+ * subagent's own record on the session's machine (Claude Code's `subagents/agent-<id>.jsonl`, a Codex
+ * child thread's rollout, an agy child conversation), with the same parser that reads the session.
+ */
+
+export const ITEM_CHILDREN_LIMITS = {
+  defaultLimit: 200,
+  maxLimit: 500,
+  /** The subagent's latest words (`words`) at most. */
+  wordsChars: 8000,
+} as const;
+
+/**
+ * A page of an item's children, oldest first. Without `offset` the query gets the last page (`offset`
+ * then says where it starts: the earlier ones are `offset` items). `words`: what the subagent said
+ * last (its report, once it ended); `running`: its record says it still runs.
+ */
+export const SessionItemChildrenAnswer = Type.Object({
+  sessionKey: Type.String(),
+  itemId: Type.String(),
+  available: Type.Boolean(),
+  reason: Type.Optional(ItemFullReason),
+  items: Type.Array(ItemSummary),
+  words: Type.Optional(Type.String()),
+  running: Type.Optional(Type.Boolean()),
+  total: Type.Integer({ minimum: 0 }),
+  offset: Type.Integer({ minimum: 0 }),
+});
+export type SessionItemChildrenAnswer = Static<typeof SessionItemChildrenAnswer>;
+
+export interface SessionItemChildrenQuery {
+  sessionKey: string;
+  itemId: string;
+  offset?: number;
+  limit?: number;
+}
+
+/** What a reader found of an item's children, all of them (the caller pages). */
+export interface NativeItemChildren {
+  found: boolean;
+  items: ItemSummary[];
+  words?: string;
+  running?: boolean;
+}
+
+/** One page of `found` for `q` (the last page without `offset`). */
+export function pageItemChildren(base: { sessionKey: string; itemId: string }, found: NativeItemChildren, offset?: number, limit?: number): SessionItemChildrenAnswer {
+  const size = Math.max(1, Math.min(Math.floor(limit ?? ITEM_CHILDREN_LIMITS.defaultLimit) || ITEM_CHILDREN_LIMITS.defaultLimit, ITEM_CHILDREN_LIMITS.maxLimit));
+  const total = found.items.length;
+  const from = offset === undefined ? Math.max(0, total - size) : Math.max(0, Math.min(Math.floor(offset), total));
+  const words = found.words?.trim();
+  return {
+    ...base,
+    available: found.found,
+    ...(found.found ? {} : { reason: 'not_found' as const }),
+    items: found.items.slice(from, from + size),
+    ...(words ? { words: words.length > ITEM_CHILDREN_LIMITS.wordsChars ? words.slice(0, ITEM_CHILDREN_LIMITS.wordsChars) : words } : {}),
+    ...(found.running !== undefined ? { running: found.running } : {}),
+    total,
+    offset: from,
+  };
+}

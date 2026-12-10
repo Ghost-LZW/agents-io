@@ -56,6 +56,12 @@ import {
   type ItemDiffSource,
   type ItemDiffUnavailableReason,
   type NativeItemDiffResult,
+  type NativeItemFull,
+  type SessionItemFullAnswer,
+  type SessionItemChildrenAnswer,
+  pageItemChildren,
+  itemFullPart,
+  pageItemFull,
   type SessionDiffFileAnswer,
   type SessionDiffFileEntry,
   type SessionItemDiffAnswer,
@@ -92,6 +98,8 @@ import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
 import { readObservedItemDiff } from './observe/item-diff.js';
+import { readObservedItemFull } from './observe/item-full.js';
+import { readItemChildren } from './observe/subagents.js';
 
 /*
  * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
@@ -2413,6 +2421,8 @@ export class HostRuntime {
       {
         itemDiff: (args) => this.queryItemDiff(args),
         diffFile: (args) => this.queryDiffFile(args),
+        itemFull: (args) => this.queryItemFull(args),
+        itemChildren: (args) => this.queryItemChildren(args),
         ...(this.observer
           ? {
               observeChoose: async (args) => {
@@ -2614,6 +2624,7 @@ export class HostRuntime {
           EXEC_FEATURES.pastInfo,
           EXEC_FEATURES.itemDiff,
           EXEC_FEATURES.itemDiffOutside,
+          EXEC_FEATURES.itemFull,
           EXEC_FEATURES.workspace,
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
@@ -3896,6 +3907,78 @@ export class HostRuntime {
       if (hit) return hit;
     }
     return undefined;
+  }
+
+  /**
+   * Feature `item.full` (`session.item.full`, docs/HOSTS.md §4.53): one item's part, whole, read from
+   * the session's transcript on this machine (an observed or pane-hosted session's, through the
+   * observer; else an instance's harness), paged here.
+   */
+  private async queryItemFull(args: Record<string, unknown>): Promise<{ ok: true; value: SessionItemFullAnswer } | { ok: false; error: ExecQueryError }> {
+    const itemId = typeof args.itemId === 'string' && args.itemId ? args.itemId : undefined;
+    if (!itemId) return { ok: false, error: { code: 'invalid_args', message: 'itemId is required', retryable: false } };
+    const bid = typeof args.bid === 'string' && args.bid ? args.bid : undefined;
+    const binding = bid ? this.journal.bindings.get(bid) : undefined;
+    const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
+    const nativeId = typeof args.nativeId === 'string' && args.nativeId ? args.nativeId : binding?.nativeId;
+    const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : undefined;
+    const part = args.part === 'result' || args.part === 'input' || args.part === 'text' ? args.part : undefined;
+    const sessionKey = typeof args.sessionKey === 'string' ? args.sessionKey : '';
+    let found: NativeItemFull | undefined;
+    if (kind && nativeId) {
+      if (this.observer && (kind === 'claude-code' || kind === 'codex' || kind === 'agy')) {
+        const file = this.observer.discovery.findTranscript(nativeId, kind);
+        if (file) found = await readObservedItemFull(kind, file, { itemId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
+      }
+      if (!found?.found) {
+        for (const inst of this.cfg.instances.values()) {
+          if (inst.kind !== kind) continue;
+          let a;
+          try {
+            a = inst.adapter(this.log, this.blobs);
+          } catch {
+            continue;
+          }
+          if (typeof a.readItemFull !== 'function') continue;
+          const hit = await a.readItemFull(nativeId, { itemId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
+          if (hit?.found) {
+            found = hit;
+            break;
+          }
+        }
+      }
+    }
+    const chosen = itemFullPart(found ?? { found: false }, part);
+    const base = { sessionKey, itemId, part: chosen };
+    if (!found?.found) return { ok: true, value: { ...base, available: false, reason: 'not_found', text: '', offset: 0, total: 0, bytes: 0 } };
+    const offset = typeof args.offset === 'number' ? args.offset : 0;
+    const maxChars = typeof args.maxChars === 'number' ? args.maxChars : undefined;
+    return { ok: true, value: pageItemFull(base, found[chosen], offset, maxChars) };
+  }
+
+  /**
+   * Feature `item.full` (`session.item.children`, docs/HOSTS.md §4.54): the items a subagent item's
+   * run produced, read from its own record beside the session's transcript on this machine.
+   */
+  private async queryItemChildren(args: Record<string, unknown>): Promise<{ ok: true; value: SessionItemChildrenAnswer } | { ok: false; error: ExecQueryError }> {
+    const itemId = typeof args.itemId === 'string' && args.itemId ? args.itemId : undefined;
+    if (!itemId) return { ok: false, error: { code: 'invalid_args', message: 'itemId is required', retryable: false } };
+    const bid = typeof args.bid === 'string' && args.bid ? args.bid : undefined;
+    const binding = bid ? this.journal.bindings.get(bid) : undefined;
+    const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
+    const nativeId = typeof args.nativeId === 'string' && args.nativeId ? args.nativeId : binding?.nativeId;
+    const sessionKey = typeof args.sessionKey === 'string' ? args.sessionKey : '';
+    const offset = typeof args.offset === 'number' ? args.offset : undefined;
+    const limit = typeof args.limit === 'number' ? args.limit : undefined;
+    const base = { sessionKey, itemId };
+    const observer = this.observer;
+    if (!observer || !kind || !nativeId || (kind !== 'claude-code' && kind !== 'codex' && kind !== 'agy')) {
+      return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
+    }
+    const file = observer.discovery.findTranscript(nativeId, kind);
+    if (!file) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
+    const found = await readItemChildren(kind, file, itemId, (id, k) => observer.discovery.findTranscript(id, k)).catch(() => ({ found: false, items: [] }));
+    return { ok: true, value: pageItemChildren(base, found, offset, limit) };
   }
 
   /**

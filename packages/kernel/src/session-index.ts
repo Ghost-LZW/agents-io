@@ -534,7 +534,7 @@ export function foldEventsToSessionFiles(
     if (opts.turnId !== undefined && e.turnId !== opts.turnId) continue;
     if (b.t === 'item.completed' && b.item.status === 'completed' && b.item.detail) {
       const d = b.item.detail;
-      if (d.cut === true) producerTruncated = true;
+      if (d.kind !== 'subagent' && d.cut === true) producerTruncated = true;
       const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
       const itemId = b.item.itemId || undefined;
       if (d.kind === 'file') {
@@ -1698,7 +1698,7 @@ export class SessionIndex {
       const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
       const itemId = b.item.itemId || null;
       const sets: Record<string, string | number | null> = {};
-      if (!onlyLegacyHashes && d.cut === true && raw?.files_truncated !== 1) sets.files_truncated = 1;
+      if (!onlyLegacyHashes && d.kind !== 'subagent' && d.cut === true && raw?.files_truncated !== 1) sets.files_truncated = 1;
       if (d.kind === 'file') {
         const accs = turnAccsOverride ?? parseTurnAccs(raw?.files_turn_json);
         const acc = touchTurnAcc(accs, `${e.generation}:${e.turnId ?? '__none__'}`);

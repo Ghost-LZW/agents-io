@@ -38,6 +38,7 @@ import {
   resultPreviewText,
   riskOf,
 } from './tools.js';
+import { claudeFullSizes, claudeSubagentDetail, clipText, notificationRun, REPORT_CLIP } from './subagent.js';
 import type {
   ClaudeCodeOptions,
   ClaudeProfile,
@@ -307,6 +308,10 @@ export class ClaudeCodeSession implements HarnessSession {
   private memo = new PrefaceMemo();
   /** Tool calls started and not yet finished: their item, and the tool and input it was called with (for its result's preview). */
   private items = new Map<string, { item: ItemSummary; name: string; input: unknown; parentItemId?: string; turnId?: string }>();
+  /** Calls a running subagent made so far, by its call's id (`item.progress.steps`). */
+  private readonly subagentSteps = new Map<string, number>();
+  /** Background subagents and workflows whose run goes on after their call returned, by call id. */
+  private readonly backgroundSubagents = new Map<string, { item: ItemSummary; turnId?: string }>();
   private requests = new Map<string, OpenRequest>();
   private declined = new Set<string>();
   /** The main thread's text of its current message: what it said so far (HC-8's answer). */
@@ -1298,11 +1303,16 @@ export class ClaudeCodeSession implements HarnessSession {
         if (m.tool_use_id && this.items.has(m.tool_use_id))
           return this.progress(
             m.tool_use_id,
-            { text: oneLine(m.summary ?? (m.last_tool_name ? `${m.description} · ${m.last_tool_name}` : m.description), 200), elapsedMs: m.usage.duration_ms },
+            {
+              text: oneLine(m.summary ?? (m.last_tool_name ? `${m.description} · ${m.last_tool_name}` : m.description), 200),
+              elapsedMs: m.usage.duration_ms,
+              ...(typeof (m.usage as { tool_uses?: unknown }).tool_uses === 'number' ? { steps: (m.usage as { tool_uses: number }).tool_uses } : {}),
+            },
             m,
           );
         return this.native('system/task_progress', m);
       case 'task_notification':
+        if (m.tool_use_id && this.backgroundSubagents.has(m.tool_use_id)) return this.backgroundEnded(m.tool_use_id, m.status, m.summary, m);
         if (m.tool_use_id && this.items.has(m.tool_use_id))
           return this.progress(m.tool_use_id, { text: oneLine(`${m.status}: ${m.summary}`, 200) }, m);
         return this.native('system/task_notification', m);
@@ -1397,15 +1407,18 @@ export class ClaudeCodeSession implements HarnessSession {
         const id = String(block.id);
         const name = String(block.name);
         const tool = mcpTool(name);
-        const detail = itemDetail(name, block.input, undefined, this.init.args.cwd, false);
+        const detail = itemDetail(name, block.input, undefined, this.init.args.cwd, false) ?? claudeSubagentDetail(name, block.input);
+        const summary = inputSummary(name, block.input);
+        const full = claudeFullSizes(name, block.input, summary);
         const item: ItemSummary = {
           itemId: id,
           type: itemType(name),
           title: itemTitle(name, block.input),
           status: 'running',
-          ...(inputSummary(name, block.input) ? { inputSummary: inputSummary(name, block.input) } : {}),
+          ...(summary ? { inputSummary: summary } : {}),
           ...(tool ? { tool } : {}),
           ...(detail ? { detail } : {}),
+          ...(full ? { full } : {}),
         };
         if (!this.seenToolResultIds.has(id)) {
           this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
@@ -1413,6 +1426,11 @@ export class ClaudeCodeSession implements HarnessSession {
         if (!this.seenToolUseIds.has(id)) {
           addBoundedId(this.seenToolUseIds, id);
           this.emit({ t: 'item.started', item }, { itemId: id, ...(parentItemId ? { parentItemId } : {}) });
+          if (parentItemId && this.items.has(parentItemId)) {
+            const steps = (this.subagentSteps.get(parentItemId) ?? 0) + 1;
+            this.subagentSteps.set(parentItemId, steps);
+            this.progress(parentItemId, { text: item.title, steps }, m);
+          }
           const steps = planSteps(name, block.input);
           if (steps && !parentItemId) this.emit({ t: 'plan.updated', steps });
         }
@@ -1494,13 +1512,20 @@ export class ClaudeCodeSession implements HarnessSession {
     const p = preview(text, max);
     const status: ItemSummary['status'] = isError ? (this.declined.has(id) ? 'declined' : 'failed') : 'completed';
     this.declined.delete(id);
-    const detail = itemDetail(name, known?.input, structured, cwd, !isError);
+    const detail = itemDetail(name, known?.input, structured, cwd, !isError) ?? claudeSubagentDetail(name, known?.input, structured, text, isError);
+    const full = claudeFullSizes(name, known?.input, known?.item.inputSummary, { text, cut: p.truncated });
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status,
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(detail ? { detail } : {}),
+      ...(full ? { full } : {}),
     };
+    this.subagentSteps.delete(id);
+    if (detail?.kind === 'subagent' && (detail as { background?: true }).background && !isError) {
+      this.backgroundSubagents.set(id, { item, ...(known?.turnId ? { turnId: known.turnId } : {}) });
+      while (this.backgroundSubagents.size > 256) this.backgroundSubagents.delete(this.backgroundSubagents.keys().next().value!);
+    }
     const turnId = known?.turnId;
     const sameTurn = turnId !== undefined && this.turn?.turnId === turnId;
     this.emit(
@@ -1543,7 +1568,23 @@ export class ClaudeCodeSession implements HarnessSession {
     this.persistHoldSnapshot();
   }
 
-  private progress(itemId: string, p: { text?: string; elapsedMs?: number }, m: SDKMessage): void {
+  /** A background subagent's or workflow's run ended (`task_notification`): its call's item again, `run` ended, with the summary. */
+  private backgroundEnded(id: string, status: string, summary: string | undefined, m: SDKMessage): void {
+    const known = this.backgroundSubagents.get(id)!;
+    this.backgroundSubagents.delete(id);
+    const run = notificationRun(status);
+    const report = (summary ?? '').trim();
+    const p = report ? preview(report, this.init.options.previewChars ?? 400) : undefined;
+    const item: ItemSummary = {
+      ...known.item,
+      status: run === 'failed' ? 'failed' : 'completed',
+      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run === 'failed' } } : {}),
+      detail: { ...((known.item.detail ?? {}) as Record<string, unknown>), kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'],
+    };
+    this.emit({ t: 'item.completed', item }, { itemId: id, ...(known.turnId && known.turnId !== this.turn?.turnId ? { turnId: known.turnId } : {}), native: m });
+  }
+
+  private progress(itemId: string, p: { text?: string; elapsedMs?: number; steps?: number }, m: SDKMessage): void {
     const known = this.items.get(itemId);
     if (!known) return this.native(m.type === 'system' ? `system/${m.subtype}` : m.type, m);
     this.emit(

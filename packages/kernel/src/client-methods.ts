@@ -14,6 +14,8 @@ import type {
   SessionGitStatusQuery,
   SessionInfoQuery,
   SessionItemDiffQuery,
+  SessionItemFullQuery,
+  SessionItemChildrenQuery,
   WatchListFilter,
 } from '@agents-io/protocol';
 import { METHODS } from '@agents-io/protocol';
@@ -157,6 +159,35 @@ export async function answerMethod(
         ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
       };
       return await host.sessionItemDiffQuery(q, origin(f.sessionKey));
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
+  if (f.type === 'session.item.full') {
+    if (!host.sessionItemFullQuery) return { ok: false, code: 'unsupported', message: 'session.item.full is not supported by this server' };
+    try {
+      const q: SessionItemFullQuery = {
+        sessionKey: f.sessionKey,
+        itemId: f.itemId,
+        ...(f.part !== undefined ? { part: f.part } : {}),
+        ...(f.offset !== undefined ? { offset: f.offset } : {}),
+        ...(f.maxChars !== undefined ? { maxChars: f.maxChars } : {}),
+      };
+      return await host.sessionItemFullQuery(q, origin(f.sessionKey));
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
+  if (f.type === 'session.item.children') {
+    if (!host.sessionItemChildrenQuery) return { ok: false, code: 'unsupported', message: 'session.item.children is not supported by this server' };
+    try {
+      const q: SessionItemChildrenQuery = {
+        sessionKey: f.sessionKey,
+        itemId: f.itemId,
+        ...(f.offset !== undefined ? { offset: f.offset } : {}),
+        ...(f.limit !== undefined ? { limit: f.limit } : {}),
+      };
+      return await host.sessionItemChildrenQuery(q, origin(f.sessionKey));
     } catch (e) {
       return { ok: false, code: 'internal', message: (e as Error).message };
     }

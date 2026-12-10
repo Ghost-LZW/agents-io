@@ -24,6 +24,7 @@ import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, ag
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from './parse-codex.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
+import { SubagentWatch } from './subagents.js';
 
 /*
  * The observe instance (docs/design/observe-only §2.2, increments 1b and 1c): a `HarnessAdapter` the
@@ -540,6 +541,8 @@ export class ObserveSession implements HarnessSession {
   private reportedModel: string | undefined;
   /** The model last emitted past `skipTo` (or carried in the reopen cursor); persisted in `obs.model`. */
   private emittedModel: string | undefined;
+  /** The session's subagents while they run (`item.progress`; a background run's end, observe/subagents.ts). */
+  private readonly subagents: SubagentWatch;
 
   constructor(private readonly o: SessionOptions) {
     this.native = o.nativeId;
@@ -548,6 +551,12 @@ export class ObserveSession implements HarnessSession {
     this.hadBound = o.target !== undefined || o.cursor !== undefined || o.reopen === true;
     this.fileKey = fileKeyOf(this.native, this.path);
     this.parser = this.newParser();
+    this.subagents = new SubagentWatch({
+      kind: o.kind,
+      transcript: () => this.path,
+      find: (id, kind) => o.observer.discovery.findTranscript(id, kind),
+      emit: (events) => this.signal(events),
+    });
     this.ended = new Promise((r) => (this.endedResolve = r));
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
     const c = o.cursor;
@@ -849,6 +858,7 @@ export class ObserveSession implements HarnessSession {
 
   /** An event with the cursor it came from (§4.6); one at or below a reopen's cursor is dropped. */
   private out(e: HarnessEvent, cursor: { turnStart: number; n: number; turnKey?: string }): void {
+    this.subagents.saw(e);
     if (this.skipTo) {
       if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
       this.skipTo = undefined;
@@ -1112,6 +1122,7 @@ export class ObserveSession implements HarnessSession {
     let lastScan = this.target ? Date.now() : 0;
     while (!this.closing && !this.done) {
       this.drain();
+      this.subagents.poll();
       this.watch.unblockIfTurnEnded(this.parser.turnId);
       const pid = this.target?.pid ?? this.awaiting?.pid;
       const dead = pid === undefined || !this.o.alive(pid);
@@ -1199,7 +1210,7 @@ export class ObserveSession implements HarnessSession {
 
   private async pause(): Promise<void> {
     await new Promise<void>((done) => {
-      const timer = setTimeout(done, this.parser.turnOpen || this.input?.busy ? this.o.pace.runningMs : this.o.pace.idleMs);
+      const timer = setTimeout(done, this.parser.turnOpen || this.input?.busy || this.subagents.size > 0 ? this.o.pace.runningMs : this.o.pace.idleMs);
       this.wake = () => (clearTimeout(timer), done());
     });
     this.wake = undefined;

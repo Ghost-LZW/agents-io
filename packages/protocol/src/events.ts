@@ -4,6 +4,7 @@ import { RunSpec } from './run.js';
 import { Decision, RequestQuestion, RequestRiskLevel, ResolvedBy, Resolver } from './requests.js';
 import { InputRecord } from './inbound.js';
 import { TopicChangeReason } from './topic.js';
+import { ItemFullSizes } from './item-full.js';
 
 export const Tier = Type.Union([Type.Literal('full'), Type.Literal('card'), Type.Literal('headline'), Type.Literal('final')]);
 export type Tier = Static<typeof Tier>;
@@ -58,6 +59,13 @@ export const ItemFileRead = Type.Object({
 });
 export type ItemFileRead = Static<typeof ItemFileRead>;
 
+/** A bounded text (`ItemDetail` kind `subagent`): `cut` when it is not whole, `bytes` the whole's UTF-8 size. */
+export const ItemClip = Type.Object(
+  { text: Type.String(), cut: Type.Optional(Type.Literal(true)), bytes: Type.Optional(Type.Integer({ minimum: 0 })) },
+  { additionalProperties: true },
+);
+export type ItemClip = Static<typeof ItemClip>;
+
 /**
  * Typed structured detail on `ItemSummary` (docs/design/session-info §4.2, INVARIANTS SI-4).
  * Additional kinds (`subagent`, `command`, …) and fields are additive (`additionalProperties: true`).
@@ -77,6 +85,40 @@ export const ItemDetail = Type.Union(
         kind: Type.Literal('read'),
         files: Type.Array(ItemFileRead, { maxItems: 100 }),
         cut: Type.Optional(Type.Literal(true)),
+      },
+      { additionalProperties: true },
+    ),
+    /**
+     * A subagent the agent launched (`type: "subagent"`; feature `item.subagent`, docs/HOSTS.md §4.54):
+     * the same shape for every harness (a Claude Code Agent/Task call or a workflow, a Codex spawned
+     * agent, an agy subagent). Its own steps are items of their own whose events carry
+     * `parentItemId` = this item's id; while it runs, `item.progress` on this item says its latest step
+     * (`text`), how long it has run (`elapsedMs`) and how many calls it made (`steps`).
+     * `background`: the call returned at once and the run goes on after it; `run` then says how the run
+     * stands, sent again (`item.completed` of the same item) when it changes. `prompt` and `report` are
+     * bounded (`ItemClip`); the whole of each is `session.item.full` (`input`, `result`).
+     */
+    Type.Object(
+      {
+        kind: Type.Literal('subagent'),
+        agentType: Type.Optional(Type.String({ maxLength: 200 })),
+        agentId: Type.Optional(Type.String({ maxLength: 256 })),
+        description: Type.Optional(Type.String({ maxLength: 1000 })),
+        prompt: Type.Optional(ItemClip),
+        report: Type.Optional(ItemClip),
+        model: Type.Optional(Type.String({ maxLength: 200 })),
+        background: Type.Optional(Type.Literal(true)),
+        run: Type.Optional(Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed')])),
+        stats: Type.Optional(
+          Type.Object(
+            {
+              durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+              tokens: Type.Optional(Type.Integer({ minimum: 0 })),
+              toolUses: Type.Optional(Type.Integer({ minimum: 0 })),
+            },
+            { additionalProperties: true },
+          ),
+        ),
       },
       { additionalProperties: true },
     ),
@@ -130,6 +172,13 @@ export const ItemSummary = Type.Object({
    * only kinds, operations, and numeric counts.
    */
   detail: Type.Optional(ItemDetail),
+  /**
+   * The parts whose preview here was cut, with the UTF-8 size of each whole (feature
+   * `session.item.full`, `ItemFullSizes`): `result` (`result.preview`), `input` (`inputSummary`, or a
+   * subagent's `detail.prompt`), `text` (a thinking block's `result.preview`). A client offers to load
+   * each with `session.item.full`.
+   */
+  full: Type.Optional(ItemFullSizes),
 });
 export type ItemSummary = Static<typeof ItemSummary>;
 
@@ -404,7 +453,16 @@ export const Body = Type.Union([
      */
     truncated: Type.Optional(Type.Literal(true)),
   }),
-  T('item.progress', { itemId: Type.String(), text: Type.Optional(Type.String()), elapsedMs: Type.Optional(Type.Number()) }),
+  /**
+   * A running item's progress (passing): `text` what it does now, `elapsedMs` how long it has run;
+   * `steps` (a subagent, feature `item.subagent`) how many calls it has made so far.
+   */
+  T('item.progress', {
+    itemId: Type.String(),
+    text: Type.Optional(Type.String()),
+    elapsedMs: Type.Optional(Type.Number()),
+    steps: Type.Optional(Type.Integer({ minimum: 0 })),
+  }),
   T('plan.updated', {
     steps: Type.Array(
       Type.Object({

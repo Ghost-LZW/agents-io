@@ -9,12 +9,13 @@ import {
   type ItemDetail,
   type ItemSummary,
 } from '@agents-io/protocol';
+import { workflowMeta } from './subagent.js';
 
 type ItemType = ItemSummary['type'];
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead']);
-const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
+const SUBAGENT_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
 const NETWORK_TOOLS = new Set(['WebFetch', 'WebSearch']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 /** Switching plan mode on or off: no side effect of its own (the plan is approved, not run). */
@@ -52,6 +53,11 @@ export function inputSummary(tool: string, input: unknown, max = 120): string | 
     const plan = str(i.plan);
     return plan ? oneLine(planHeading(plan) ?? plan, max) : undefined;
   }
+  if (tool === 'Workflow') {
+    const m = workflowMeta(i.script);
+    const said = m.description ?? m.name;
+    return said ? oneLine(said, max) : undefined;
+  }
   const pick =
     str(i.command) ??
     str(i.file_path) ??
@@ -87,6 +93,10 @@ export function toolLabel(tool: string): string {
 
 export function itemTitle(tool: string, input: unknown): string {
   if (tool === 'ExitPlanMode') return planTitle(input);
+  if (tool === 'Workflow') {
+    const m = workflowMeta((input as Record<string, unknown> | undefined)?.script);
+    return m.name ? `Workflow: ${oneLine(m.name, 80)}` : 'Workflow';
+  }
   const s = inputSummary(tool, input, 80);
   // A subagent says which kind of agent it is: `Agent(general-purpose): <description>`.
   const kind = SUBAGENT_TOOLS.has(tool) ? str((input as Record<string, unknown> | undefined)?.subagent_type) : undefined;

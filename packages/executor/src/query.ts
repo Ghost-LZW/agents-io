@@ -66,6 +66,10 @@ export type QueryPast = QueryHandler;
 export interface ExtraQueryHandlers {
   itemDiff?: QueryHandler;
   diffFile?: QueryHandler;
+  /** Feature `item.full`: one item's part, whole (`session.item.full`). */
+  itemFull?: QueryHandler;
+  /** Feature `item.full`: the items a subagent item's run produced (`session.item.children`). */
+  itemChildren?: QueryHandler;
   /** Feature `observe.choose`: a person's choice of conversation for an unbound terminal agent (`{ ref, nativeId }`). */
   observeChoose?: QueryHandler;
 }
@@ -88,11 +92,21 @@ export async function answerQuery(
     (q.op === 'pane.screen.check' && !herdr) ||
     (q.op === 'session.item.diff' && !extra?.itemDiff) ||
     (q.op === 'session.diff.file' && !extra?.diffFile) ||
+    (q.op === 'session.item.full' && !extra?.itemFull) ||
+    (q.op === 'session.item.children' && !extra?.itemChildren) ||
     (q.op === 'observe.choose' && !extra?.observeChoose)
   )
     return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
   if (q.op === 'session.item.diff') {
     const r = await extra!.itemDiff!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
+  if (q.op === 'session.item.children') {
+    const r = await extra!.itemChildren!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
+  if (q.op === 'session.item.full') {
+    const r = await extra!.itemFull!(q.args);
     return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
   }
   if (q.op === 'observe.choose') {

@@ -98,6 +98,11 @@ import {
   type SessionGitDiffQuery,
   type SessionGitStatusQuery,
   type SessionItemDiffQuery,
+  type SessionItemFullQuery,
+  type SessionItemChildrenQuery,
+  type NativeItemFull,
+  itemFullPart,
+  pageItemFull,
   type Attention,
   type ConfigFollowStatus,
   type ReplayProgress,
@@ -10199,6 +10204,144 @@ ${a.summary}` }],
       },
     });
     return { ok: true, value: answer };
+  }
+
+  /**
+   * Feature `session.item.full` (docs/HOSTS.md §4.53): one item's part, whole, page by page, read from
+   * the session's own source on its machine: a harness of this host (its transcript or rollout), else
+   * the executor of the machine the session runs on (an observed or pane-hosted session's transcript,
+   * or an instance there). Nothing is pushed or stored.
+   */
+  async sessionItemFullQuery(q: SessionItemFullQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.item.full');
+    if (!auth.ok) return auth.outcome;
+    const unavailable = (reason: 'not_found' | 'machine_away' | 'unsupported') => ({
+      ok: true as const,
+      value: { sessionKey: q.sessionKey, itemId: q.itemId, part: q.part ?? 'result', available: false, reason, text: '', offset: 0, total: 0, bytes: 0 },
+    });
+    if (auth.machine === LOCAL_MACHINE && auth.kind && auth.nativeId) {
+      const hit = await this.readLocalAdapterItemFull(auth.kind, auth.nativeId, { itemId: q.itemId, ...(auth.cwd ? { cwd: auth.cwd } : {}) });
+      if (hit?.found) {
+        const part = itemFullPart(hit, q.part);
+        return { ok: true, value: pageItemFull({ sessionKey: q.sessionKey, itemId: q.itemId, part }, hit[part], q.offset, q.maxChars) };
+      }
+    }
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return unavailable('not_found');
+    const m = this.machines().find((x) => x.name === auth.machine);
+    if (!m) return unavailable('not_found');
+    if (m.state === 'away') return unavailable('machine_away');
+    try {
+      const raw = await provider.query(auth.machine, 'session.item.full', {
+        sessionKey: q.sessionKey,
+        ...(auth.instance ? { instance: auth.instance } : {}),
+        ...(auth.kind ? { kind: auth.kind } : {}),
+        ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
+        ...(auth.cwd ? { cwd: auth.cwd } : {}),
+        itemId: q.itemId,
+        ...(q.part ? { part: q.part } : {}),
+        ...(q.offset !== undefined ? { offset: q.offset } : {}),
+        ...(q.maxChars !== undefined ? { maxChars: q.maxChars } : {}),
+      });
+      const r = raw as Record<string, unknown>;
+      const text = typeof r.text === 'string' ? r.text : '';
+      const num = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined);
+      const part = r.part === 'result' || r.part === 'input' || r.part === 'text' ? r.part : (q.part ?? 'result');
+      const reason = r.reason === 'not_found' || r.reason === 'no_content' || r.reason === 'machine_away' || r.reason === 'unsupported' ? r.reason : undefined;
+      return {
+        ok: true,
+        value: {
+          sessionKey: q.sessionKey,
+          itemId: q.itemId,
+          part,
+          available: r.available === true,
+          ...(reason ? { reason } : {}),
+          text,
+          offset: num(r.offset) ?? 0,
+          total: num(r.total) ?? text.length,
+          bytes: num(r.bytes) ?? Buffer.byteLength(text, 'utf8'),
+          ...(num(r.next) !== undefined ? { next: num(r.next) } : {}),
+          ...(r.cut === true ? { cut: true } : {}),
+        },
+      };
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'machine_away' || code === 'unreachable') return unavailable('machine_away');
+      if (code === 'unsupported') return unavailable('unsupported');
+      return unavailable('not_found');
+    }
+  }
+
+  /**
+   * Feature `session.item.children` (docs/HOSTS.md §4.54): the items a subagent item's run produced,
+   * read by the executor of the machine the session runs on from the subagent's own record. A
+   * session this host runs in process carries them in its own events (`parentItemId`).
+   */
+  async sessionItemChildrenQuery(q: SessionItemChildrenQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.item.children');
+    if (!auth.ok) return auth.outcome;
+    const none = (reason: 'not_found' | 'machine_away' | 'unsupported') => ({
+      ok: true as const,
+      value: { sessionKey: q.sessionKey, itemId: q.itemId, available: false, reason, items: [], total: 0, offset: 0 },
+    });
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return none('not_found');
+    const m = this.machines().find((x) => x.name === auth.machine);
+    if (!m) return none('not_found');
+    if (m.state === 'away') return none('machine_away');
+    try {
+      const raw = (await provider.query(auth.machine, 'session.item.children', {
+        sessionKey: q.sessionKey,
+        ...(auth.instance ? { instance: auth.instance } : {}),
+        ...(auth.kind ? { kind: auth.kind } : {}),
+        ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
+        itemId: q.itemId,
+        ...(q.offset !== undefined ? { offset: q.offset } : {}),
+        ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      })) as Record<string, unknown>;
+      const items = Array.isArray(raw.items) ? raw.items.filter((x) => x && typeof x === 'object' && typeof (x as { itemId?: unknown }).itemId === 'string') : [];
+      const num = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined);
+      return {
+        ok: true,
+        value: {
+          sessionKey: q.sessionKey,
+          itemId: q.itemId,
+          available: raw.available === true,
+          ...(raw.reason === 'not_found' || raw.reason === 'unsupported' ? { reason: raw.reason } : {}),
+          items,
+          ...(typeof raw.words === 'string' ? { words: raw.words } : {}),
+          ...(typeof raw.running === 'boolean' ? { running: raw.running } : {}),
+          total: num(raw.total) ?? items.length,
+          offset: num(raw.offset) ?? 0,
+        },
+      };
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'machine_away' || code === 'unreachable') return none('machine_away');
+      if (code === 'unsupported') return none('unsupported');
+      return none('not_found');
+    }
+  }
+
+  private async readLocalAdapterItemFull(kind: string, nativeId: string, q: { itemId: string; cwd?: string }): Promise<NativeItemFull | undefined> {
+    const seen = new Set<HarnessAdapter>();
+    const tryAdapter = async (a: HarnessAdapter | undefined) => {
+      if (!a || seen.has(a) || typeof a.readItemFull !== 'function') return undefined;
+      seen.add(a);
+      return a.readItemFull(nativeId, q).catch(() => undefined);
+    };
+    if (this.o.harness) {
+      const hit = await tryAdapter(this.o.harness);
+      if (hit?.found) return hit;
+    }
+    for (const inst of Object.values(this.o.config.harnesses)) {
+      if (inst.unavailable || (inst.kind !== 'module' && inst.kind !== kind) || this.runsElsewhere(inst.name)) continue;
+      const a = this.declared(inst.name);
+      const inner = a ? innerAdapter(a) : undefined;
+      const hit = await tryAdapter(inner);
+      if (hit?.found) return hit;
+    }
+    return undefined;
   }
 
   /**

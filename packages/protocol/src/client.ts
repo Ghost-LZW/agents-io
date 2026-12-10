@@ -3,6 +3,8 @@ import { SESSION_HISTORY_LIMIT_MAX } from './constants.js';
 import { Attention } from './attention.js';
 import { ExecAgentTools } from './agent-tools.js';
 import { SessionDiffFileAnswer, SessionItemDiffAnswer, WORKSPACE_LIMITS } from './workspace-files.js';
+import { ITEM_FULL_LIMITS, ItemFullPart, SessionItemFullAnswer } from './item-full.js';
+import { ITEM_CHILDREN_LIMITS, SessionItemChildrenAnswer } from './item-children.js';
 import {
   GitDiffScope,
   SessionFsFindAnswer,
@@ -607,6 +609,42 @@ export const ClientFrame = Type.Union([
       cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
       maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxDiffLines })),
       maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxDiffBytes })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read the whole of one item's text, page by page (feature `session.item.full`, docs/HOSTS.md
+   * §4.53): a tool's output, its input, a thinking block, whose preview in the event stream was cut
+   * (`ItemSummary.full`). Read from the session's source on its machine, never pushed or stored
+   * again. Value: `SessionItemFullAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.item.full'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      itemId: Type.String({ minLength: 1, maxLength: 256 }),
+      part: Type.Optional(ItemFullPart),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
+      maxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEM_FULL_LIMITS.maxChars })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read the items an item's run produced, page by page (feature `session.item.children`,
+   * docs/HOSTS.md §4.54): a subagent's own conversation, a workflow's agents. Value:
+   * `SessionItemChildrenAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.item.children'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      itemId: Type.String({ minLength: 1, maxLength: 256 }),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: ITEM_CHILDREN_LIMITS.maxLimit })),
     },
     { additionalProperties: false },
   ),
@@ -2045,7 +2083,7 @@ export const SessionHelloAnswer = Type.Object({
 });
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
-export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
+export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer, SessionItemFullAnswer, SessionItemChildrenAnswer };
 /** Every client frame type: the methods of the catalog (methods.ts) and the connection frames. */
 export const CLIENT_FRAME_TYPES: readonly (MethodName | (typeof CONNECTION_FRAME_TYPES)[number])[] = [...CONNECTION_FRAME_TYPES, ...METHODS.map((m) => m.name)];
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

@@ -303,6 +303,7 @@ local ends (as the local principal)
   aio files     <session key> [--turn <turn id>] [--json]                (files changed (+added −removed) and read in a session or one turn,
                                                                         newest first, paths relative to cwd else ~/…; --json: SessionFilesAnswer;
                                                                         65 not_found; 69 older daemon; 77 not allowed)
+  aio item      <session key> <item id> [--part result|input|text] [--steps [--offset n] [--limit n]] [--json]
   aio diff      <session key> (--item <item id> [--path <p>] | <path> [--turn <turn id>] | --git <path> | --git-status) [--cursor <c>] [--max-lines n] [--max-bytes n] [--json]
                                                                        (structured hunks of one file-change item, one file's recorded changes,
                                                                         or live git working-tree diff/status; never in the event stream;
@@ -482,6 +483,7 @@ const EXAMPLES: Record<string, string[]> = {
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
+  item: ['aio item s:coder:abc123 toolu_01 (the whole output)', 'aio item s:coder:abc123 toolu_01 --part input', 'aio item s:coder:abc123 toolu_02 --steps --json (a subagent\'s own steps)'],
   diff: ['aio diff s:coder:abc123 --item call_1', 'aio diff s:coder:abc123 src/app.ts --turn t_1 --json'],
   git: ['aio git status s:coder:abc123 --json', 'aio git diff s:coder:abc123 src/app.ts'],
   fs: ['aio fs ls s:coder:abc123 src', 'aio fs read s:coder:abc123 src/app.ts --start-line 1 --max-lines 80', 'aio fs find s:coder:abc123 --glob "*.ts" --json'],
@@ -712,6 +714,9 @@ export function parseCli(argv: string[]): CliArgs {
         max: { type: 'string' },
         hop: { type: 'string' },
         item: { type: 'string' },
+        part: { type: 'string' },
+        steps: { type: 'boolean' },
+        offset: { type: 'string' },
         request: { type: 'string' },
         path: { type: 'string' },
         cursor: { type: 'string' },
@@ -3867,6 +3872,66 @@ async function requestCmd(a: CliArgs): Promise<number> {
  * `aio files <session key> [--turn <turnId>] [--json]` (feature `session.files`, SI-4; `--turn` SI-9).
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
  */
+/**
+ * `aio item <session key> <item id> [--part result|input|text] [--json]`: the whole of an item's text, every page
+ * (`session.item.full`); `--steps [--offset n] [--limit n]`: the items a subagent item's run produced
+ * (`session.item.children`).
+ */
+async function itemCmd(a: CliArgs): Promise<number> {
+  const [sessionKey, itemId, ...extra] = a.rest;
+  if (!sessionKey || !itemId || extra.length > 0) throw new ConfigError('usage: aio item <session key> <item id> [--part result|input|text] [--steps [--offset n] [--limit n]] [--json]');
+  const part = str(a, 'part');
+  if (part !== undefined && part !== 'result' && part !== 'input' && part !== 'text') throw new ConfigError('--part must be result, input or text');
+  const client = await LocalClient.connect(await socketOf(a));
+  try {
+    try {
+      if (a.values.steps === true) {
+        const offsetRaw = str(a, 'offset');
+        if (offsetRaw !== undefined && !/^\d+$/.test(offsetRaw)) throw new ConfigError('--offset must be a whole number');
+        const limit = posIntOpt(a, 'limit');
+        const r = await client.sessionItemChildren({ sessionKey, itemId, ...(offsetRaw !== undefined ? { offset: Number(offsetRaw) } : {}), ...(limit !== undefined ? { limit } : {}) });
+        if (a.values.json) console.log(JSON.stringify(r, null, 2));
+        else if (!r.available) {
+          console.error(`aio item: no steps of ${itemId} here (${r.reason ?? 'not_found'})`);
+          return 65;
+        } else {
+          if (r.offset > 0) console.log(`(${r.offset} earlier steps: --offset 0)`);
+          for (const it of r.items) console.log(`${it.status.padEnd(9)} ${it.itemId}  ${it.title}`);
+          if (r.words) console.log(`\n${r.words}`);
+          if (r.running) console.log('\n(still running)');
+        }
+        return r.available ? 0 : 65;
+      }
+      let offset = 0;
+      let text = '';
+      for (;;) {
+        const r = await client.sessionItemFull({ sessionKey, itemId, ...(part ? { part: part as 'result' | 'input' | 'text' } : {}), offset });
+        if (!r.available) {
+          if (a.values.json) console.log(JSON.stringify(r, null, 2));
+          else console.error(`aio item: the whole of ${itemId} is not available here (${r.reason ?? 'not_found'})`);
+          return 65;
+        }
+        text += r.text;
+        if (r.next === undefined) {
+          if (a.values.json) console.log(JSON.stringify({ ...r, text, offset: 0 }, null, 2));
+          else process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+          return 0;
+        }
+        offset = r.next;
+      }
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      console.error(e.message);
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') return 69;
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      if (e.code === 'not_found') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
 async function filesCmd(a: CliArgs): Promise<number> {
   if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--turn <turnId>] [--json]');
   const sessionKey = a.rest[0]!;
@@ -7443,7 +7508,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

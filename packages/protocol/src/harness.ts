@@ -5,6 +5,7 @@ import type { HarnessEvent } from './events.js';
 import type { LiveFramesFormat, LiveMedia } from './channel.js';
 import type { ModelArgRule, ModelLaunch } from './model-source.js';
 import type { CapturedItemDiff, NativeItemDiffResult } from './workspace-files.js';
+import type { NativeItemFull } from './item-full.js';
 
 export interface HarnessOpenArgs {
   sessionKey: string;
@@ -315,6 +316,12 @@ export interface HarnessAdapter {
    * (feature `session.item.diff`, SI-9). Read-only, bounded, never stored or pushed.
    */
   readItemDiff?(nativeId: string, q: { itemId?: string; path?: string; cwd?: string }): Promise<NativeItemDiffResult | undefined>;
+  /**
+   * The whole of one item's parts (its output, its input, a thinking block) read from this harness's
+   * own record of session `nativeId` on disk (feature `session.item.full`, docs/HOSTS.md §4.53), its
+   * subagents' records included. Read-only, bounded, never stored or pushed.
+   */
+  readItemFull?(nativeId: string, q: { itemId: string; cwd?: string }): Promise<NativeItemFull | undefined>;
   /**
    * How to start the harness's own terminal UI as another client of an open session
    * (decision 15), when the harness has several clients per session (Codex: `--remote` on

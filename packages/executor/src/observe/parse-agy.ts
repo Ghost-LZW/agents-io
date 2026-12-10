@@ -537,6 +537,11 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
         type: 'subagent',
         title,
         ...(prompt ? { inputSummary: oneLine(prompt, 120) } : role ? { inputSummary: oneLine(role, 120) } : {}),
+        startDetail: {
+          kind: 'subagent',
+          ...(role ? { agentType: oneLine(role, 200) } : {}),
+          ...(prompt ? { description: oneLine(prompt, 200), prompt: prompt.length > 4000 ? { text: prompt.slice(0, 4000), cut: true, bytes: Buffer.byteLength(prompt, 'utf8') } : { text: prompt } } : {}),
+        } as ItemDetail,
       };
     }
     case 'send_message':
@@ -836,7 +841,21 @@ export class AgyTranscriptParser {
     if (thinking && !turn.emittedThinking.has(stepIdx)) {
       turn.emittedThinking.add(stepIdx);
       const itemId = `ag:${this.o.fileKey}:s${stepIdx}:think`;
-      this.emit({ t: 'item.completed', item: { itemId, type: 'reasoning', title: oneLine(thinking, 120) || 'thinking', status: 'completed' } }, itemId);
+      const shown = clipPreview(thinking, 1200);
+      this.emit(
+        {
+          t: 'item.completed',
+          item: {
+            itemId,
+            type: 'reasoning',
+            title: oneLine(thinking, 120) || 'thinking',
+            status: 'completed',
+            result: { preview: shown.preview, truncated: shown.truncated, isError: false },
+            ...(shown.truncated ? { full: { text: Buffer.byteLength(thinking, 'utf8') } } : {}),
+          },
+        },
+        itemId,
+      );
     }
 
     const calls = Array.isArray(v.tool_calls) ? (v.tool_calls as Line[]).filter((c) => !!c && typeof c === 'object') : [];
@@ -986,6 +1005,7 @@ export class AgyTranscriptParser {
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(media.length ? { media } : {}),
       ...(detail ? { detail } : {}),
+      ...(p.truncated || TRUNCATION_RE.test(previewSource) ? { full: { ...(baseItem.full ?? {}), result: Buffer.byteLength(previewSource, 'utf8') } } : {}),
     };
     this.emit({ t: 'item.completed', item: completedItem }, finalId);
     if (!isError && !cancelled && open?.askQuestions?.length) {
