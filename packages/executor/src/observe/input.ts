@@ -1,4 +1,5 @@
 import { basename, dirname, join } from 'node:path';
+import { escapeOwnLines, preface as harnessPreface } from '@agents-io/harness-claude-code';
 import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock } from '@agents-io/protocol';
 import { ensurePrivateDirectory } from '../blobs.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
@@ -336,17 +337,38 @@ function finalizeRenderedText(
   return text;
 }
 
+/** A channel message carries its platform ref; only those get the hosted-session source preface. */
+function isChannelInput(i: InputRecord): boolean {
+  return typeof i.channelRef === 'string' && i.channelRef.length > 0;
+}
+
+/**
+ * One input's rendered body as typed into the pane. Channel inputs are prefixed with the exact
+ * structured preface a hosted harness writes (`[agents-io input from=… kind=… via=… …]`, plus the
+ * context label for context-only inputs), so an ordinary/adopted pane session sees the source the
+ * same way a hosted session does (parity, ID-2). Lines in the body that forge an agents-io preface
+ * are escaped as the hosted adapter does. Local/command inputs stay raw so a leading `/`, `!` or `#`
+ * keeps its terminal meaning.
+ */
+function withSourcePreface(i: InputRecord, body: string): string {
+  if (!isChannelInput(i)) return body;
+  const record = (i.channelContext ? i : { ...i, channelContext: {} }) as InputRecord;
+  return `${harnessPreface(record)}\n${escapeOwnLines(body)}`;
+}
+
+const isTextBlock = (c: ContentBlock): c is Exclude<ContentBlock, { type: 'image' | 'file' | 'audio' }> =>
+  c.type === 'text' || c.type === 'quote' || c.type === 'transcript' || c.type === 'ref' || c.type === 'event';
+
 /** Step 1: the inputs' text as typed (non-media blocks). Throws `input_unavailable` (media without stager) or `input_too_long`. */
 export function renderInput(inputs: readonly InputRecord[], where: string, kind: ScreenKind = 'claude-code'): string {
-  const parts: string[] = [];
-  for (const c of inputs.flatMap((i) => i.content)) {
-    if (c.type === 'text' || c.type === 'quote' || c.type === 'transcript' || c.type === 'ref' || c.type === 'event') {
-      parts.push(renderNonMediaBlock(c));
-    } else {
+  const chunks = inputs.map((i) => {
+    const blocks = i.content.map((c) => {
+      if (isTextBlock(c)) return renderNonMediaBlock(c);
       throw coded('input_unavailable', `only text is typed into ${where} (this message has ${c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : `a ${c.type}`}); nothing was typed: send it as text`);
-    }
-  }
-  return finalizeRenderedText(parts, where, kind);
+    });
+    return withSourcePreface(i, blocks.join('\n\n'));
+  });
+  return finalizeRenderedText(chunks, where, kind);
 }
 
 /**
@@ -360,30 +382,34 @@ export async function renderInputWithAttachments(
   stageAttachment?: StageAttachmentFn,
   opts: { maxBytes?: number; tooLongCode?: string; checkShellPrefixes?: boolean; forLaunch?: boolean } = {},
 ): Promise<{ text: string; imagePaths: string[] }> {
-  const parts: string[] = [];
+  const chunks: string[] = [];
   const imagePaths: string[] = [];
-  for (const c of inputs.flatMap((i) => i.content)) {
-    if (c.type === 'text' || c.type === 'quote' || c.type === 'transcript' || c.type === 'ref' || c.type === 'event') {
-      parts.push(renderNonMediaBlock(c));
-    } else {
-      if (!stageAttachment) {
-        const what = c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : `a ${c.type}`;
-        if (opts.forLaunch) {
-          throw coded('input_unavailable', `the first message of an agent in a herdr tab is text only (this one has ${what}); nothing was started in ${where}: send it as text, the next message starts it`);
+  for (const i of inputs) {
+    const blocks: string[] = [];
+    for (const c of i.content) {
+      if (isTextBlock(c)) {
+        blocks.push(renderNonMediaBlock(c));
+      } else {
+        if (!stageAttachment) {
+          const what = c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : `a ${c.type}`;
+          if (opts.forLaunch) {
+            throw coded('input_unavailable', `the first message of an agent in a herdr tab is text only (this one has ${what}); nothing was started in ${where}: send it as text, the next message starts it`);
+          }
+          throw coded('input_unavailable', `attachments are unavailable for ${where} (this message has ${what}); nothing was typed: send it as text`);
         }
-        throw coded('input_unavailable', `attachments are unavailable for ${where} (this message has ${what}); nothing was typed: send it as text`);
+        let staged: { path: string; mime: string; name?: string };
+        try {
+          staged = await stageAttachment(c);
+        } catch (e) {
+          throw coded('input_unavailable', `cannot stage ${c.type} attachment for ${where}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        blocks.push(formatAttachmentLine(c.type, staged));
+        if (c.type === 'image') imagePaths.push(staged.path);
       }
-      let staged: { path: string; mime: string; name?: string };
-      try {
-        staged = await stageAttachment(c);
-      } catch (e) {
-        throw coded('input_unavailable', `cannot stage ${c.type} attachment for ${where}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-      parts.push(formatAttachmentLine(c.type, staged));
-      if (c.type === 'image') imagePaths.push(staged.path);
     }
+    chunks.push(withSourcePreface(i, blocks.join('\n\n')));
   }
-  const text = finalizeRenderedText(parts, where, kind, opts);
+  const text = finalizeRenderedText(chunks, where, kind, opts);
   return { text, imagePaths };
 }
 

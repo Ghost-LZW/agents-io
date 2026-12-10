@@ -23,7 +23,7 @@ export { findTranscript, promptsOf, readClaudeTurns, readClaudeTurnsFile } from 
 export { readClaudeItemDiff, readClaudeItemDiffFile } from './item-diff.js';
 export * from './module.js';
 export { ClaudeCodeSession, defaultProfile, isBypassModel, isEffort, mapAnswers, permissionModeFor } from './session.js';
-export { CONTEXT_LABEL, inputUuid, preface, convertBlock, toTurnMessage, toUserMessage } from './content.js';
+export { CONTEXT_LABEL, escapeOwnLines, inputUuid, preface, convertBlock, toTurnMessage, toUserMessage } from './content.js';
 export * from './tools.js';
 export * from './media.js';
 export type * from './types.js';
