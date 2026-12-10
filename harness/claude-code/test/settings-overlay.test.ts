@@ -222,4 +222,39 @@ describe('claude-code: a resolved model\'s settings overlay', () => {
     expect(readdirSync(root)).toEqual([String(process.pid)]);
     expect(readdirSync(join(root, String(process.pid)))).toEqual(['claude-code~s~0.json']);
   });
+
+  it('the session\'s own roles\' models (run.aliases): in the CLI\'s env and over every settings layer\'s env, with or without a catalog file; only model choice; none without a directory to write to #session.create.aliases', async () => {
+    const w = world();
+    const aliases = { subagent: 'claude-haiku-made-up', opus: 'claude-opus-made-up', sonnet: 'claude-sonnet-made-up' };
+    // With the catalog's file: its routing, then the roles.
+    const fq = fakeQueryFn();
+    const h = new ClaudeCodeHarness({ query: fq.fn, claudePath: '/usr/local/bin/claude', sdkVersion: '0.3.291', cliVersion: async () => '2.1.291', settings: w.ownFile, sessionFiles: w.sessionFiles });
+    const a = await h.open({ sessionKey: 's:roles', generation: 1, cwd: '/tmp/x', run: { ...run, aliases }, launchArgs: ['--settings', w.catalog], unsetEnv: ['ANTHROPIC_API_KEY'] });
+    const qa = fq.last();
+    expect(qa.options.env).toMatchObject({ CLAUDE_CODE_SUBAGENT_MODEL: 'claude-haiku-made-up', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-made-up', ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-made-up' });
+    const wa = JSON.parse(readFileSync(qa.options.settings as string, 'utf8')) as { env: Record<string, string> };
+    expect(wa.env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://gateway.example.test', CLAUDE_CODE_SUBAGENT_MODEL: 'claude-haiku-made-up', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-made-up' });
+    await a.close('done');
+    // Without one (the instance's own sign-in): an overlay all the same, the person's settings kept, the roles over their env.
+    const ownWithRole = { permissions: { deny: ['WebFetch'] }, env: { KEEP_ME: '3', ANTHROPIC_DEFAULT_OPUS_MODEL: 'the-person-s-own' } };
+    const h2 = new ClaudeCodeHarness({ query: fq.fn, claudePath: '/usr/local/bin/claude', sdkVersion: '0.3.291', cliVersion: async () => '2.1.291', settings: ownWithRole, sessionFiles: w.sessionFiles });
+    const b = await h2.open({ sessionKey: 's:roles2', generation: 1, cwd: '/tmp/x', run: { ...run, aliases: { opus: 'claude-opus-made-up', bad_role: 'x', haiku: 'a\nb' } } });
+    const qb = fq.last();
+    const pb = qb.options.settings as string;
+    expect(pb.startsWith(w.sessionFiles + '/')).toBe(true);
+    expect(JSON.parse(readFileSync(pb, 'utf8'))).toEqual({ permissions: { deny: ['WebFetch'] }, env: { KEEP_ME: '3', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-made-up' } });
+    expect(qb.options.env).not.toHaveProperty('ANTHROPIC_DEFAULT_HAIKU_MODEL');
+    await b.close('done');
+    expect(readdirSync(w.sessionFiles)).toEqual([]);
+    // No roles, no catalog file: the instance's settings as they are, no file.
+    const c = await h2.open({ sessionKey: 's:roles3', generation: 1, cwd: '/tmp/x', run });
+    expect(fq.last().options.settings).toEqual(ownWithRole);
+    await c.close('done');
+    // No directory: the roles go by the process's environment alone.
+    const h3 = new ClaudeCodeHarness({ query: fq.fn, claudePath: '/usr/local/bin/claude', sdkVersion: '0.3.291', cliVersion: async () => '2.1.291', settings: ownWithRole });
+    const d = await h3.open({ sessionKey: 's:roles4', generation: 1, cwd: '/tmp/x', run: { ...run, aliases: { opus: 'claude-opus-made-up' } } });
+    expect(fq.last().options.settings).toEqual(ownWithRole);
+    expect(fq.last().options.env).toMatchObject({ ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-made-up' });
+    await d.close('done');
+  });
 });

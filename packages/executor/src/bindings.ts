@@ -2566,6 +2566,8 @@ export class HostRuntime {
           EXEC_FEATURES.update,
           EXEC_FEATURES.observeReliable,
           ...(this.observer ? [EXEC_FEATURES.observeChoose] : []),
+          // `run.aliases`: it takes `run.aliases` (a harness's own roles' models, `runAliasEnv`) on `open` and `startTurn`.
+          EXEC_FEATURES.aliases,
         ],
       },
       inventory: await this.inventory(),

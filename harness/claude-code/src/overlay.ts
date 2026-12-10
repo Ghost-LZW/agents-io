@@ -120,12 +120,27 @@ export type SettingsOverlay = { ok: true; settings: string | Record<string, unkn
  */
 export function settingsOverlay(
   own: Own,
-  m: { launchArgs?: readonly string[] | undefined; unsetEnv?: readonly string[] | undefined },
+  m: { launchArgs?: readonly string[] | undefined; unsetEnv?: readonly string[] | undefined; env?: Readonly<Record<string, string>> | undefined },
   o: { dir: string | undefined; owner: string; session: string; isolated?: boolean; stable?: boolean; lowerLayers?: boolean },
 ): SettingsOverlay {
   const r = resolvedPath(m.launchArgs);
   if ('ok' in r) return r;
-  if (r.path === undefined) return { ok: true, settings: o.isolated ? undefined : own };
+  // The session's own roles' models (`run.aliases`, `runAliasEnv`): model choice only, laid over every settings layer's `env`.
+  const choice = Object.fromEntries(Object.entries(m.env ?? {}).filter(([k, v]) => MODEL_CHOICE_ENV.test(k) && typeof v === 'string' && v !== ''));
+  if (r.path === undefined) {
+    if (!Object.keys(choice).length || o.dir === undefined) return { ok: true, settings: o.isolated ? undefined : own };
+    // No catalog file, but the session names its roles' models: the same overlay, the person's settings with them over their `env`
+    // (a settings file's `env` would otherwise set them again inside the CLI). Settings that do not read as an object stay as they
+    // are, and the roles go by the process's environment alone.
+    const base = o.isolated ? { ok: true as const, value: {} as Record<string, unknown> } : ownSettings(own);
+    if (!base.ok) return { ok: true, settings: o.isolated ? undefined : own };
+    try {
+      const file = writeSessionFile(o.dir, sessionFileName(o.owner, o.session, o.stable === true), JSON.stringify({ ...base.value, env: { ...((base.value.env as Record<string, unknown> | undefined) ?? {}), ...choice } }));
+      return { ok: true, settings: file, file };
+    } catch {
+      return { ok: true, settings: o.isolated ? undefined : own };
+    }
+  }
   if (o.dir === undefined) {
     // A host with no session files directory (an embedder's in-memory daemon): the catalog's file itself, when nothing is under it.
     if (bareAllowed(own, o.isolated, o.lowerLayers ?? true)) return { ok: true, settings: r.path };
@@ -138,6 +153,7 @@ export function settingsOverlay(
   const env: Record<string, unknown> = { ...((base.value.env as Record<string, unknown> | undefined) ?? {}), ...route.value };
   // Empty, not deleted: the flag layer's value hides a lower layer's (a user settings env holding a key).
   for (const k of m.unsetEnv ?? []) env[k] = '';
+  Object.assign(env, choice);
   // A catalog that routes the model elsewhere: no helper of the person's (any layer) hands its credential to that endpoint.
   const routes = Object.keys(route.value).some((k) => !MODEL_CHOICE_ENV.test(k));
   const hidden = routes ? Object.fromEntries(CREDENTIAL_HELPERS.map((h) => [h, ''])) : {};

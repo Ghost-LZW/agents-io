@@ -68,6 +68,13 @@ export const CatalogEntry = Type.Object(
     effort: Type.Optional(Type.String()),
     /** Feature `session.context.limit` (SI-8): model context window size in tokens when the host's catalog knows it. */
     contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
+    /**
+     * Shown only: where its requests go (`CatalogProvider`: `{ kind: "endpoint", name }` or `{ kind: "login" }`), and the
+     * models its harness uses for its own roles (`RunAliases`). `models` passes on what has those shapes and leaves out
+     * the rest, so a resolver's other shape never costs its list.
+     */
+    provider: Type.Optional(Type.Unknown()),
+    aliases: Type.Optional(Type.Unknown()),
   },
   { additionalProperties: true },
 );

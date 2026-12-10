@@ -13,6 +13,7 @@ import {
 } from './workspace-fs.js';
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
+import { CatalogProvider, RunAliases } from './run.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import {
   AppointedDecisionsListQueryFields,
@@ -248,6 +249,15 @@ const SessionCreateFields = {
   /** A model name (see above). */
   model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  /**
+   * Feature `session.create.aliases`: the models the harness uses inside the session for its own
+   * roles, by role (`RunAliases`): Claude Code's `subagent` (`CLAUDE_CODE_SUBAGENT_MODEL`) and what
+   * its aliases `opus`, `sonnet`, `haiku`, … resolve to (`ANTHROPIC_DEFAULT_<ALIAS>_MODEL`), over
+   * what the model's catalog entry and the instance set. A model id each, passed as is; a harness
+   * that has no such roles (`runAliasEnv`) refuses them, and a caller that is not the owner names
+   * only what it could name as `id:<model id>`.
+   */
+  aliases: Type.Optional(RunAliases),
   /** Shown with the session (`session.placed.title`). */
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   /**
@@ -1413,6 +1423,10 @@ export const ModelEntry = Type.Object(
     ready: Type.Boolean(),
     why: Type.Optional(Type.String()),
     otherHarness: Type.Optional(Type.Boolean()),
+    /** A catalog name's provider as its resolver says it (`CatalogProvider`): an endpoint by its name, or the machine's sign-in. */
+    provider: Type.Optional(CatalogProvider),
+    /** A catalog name's own roles (`RunAliases`), as its resolver says them: what a session on it runs them with unless `session.create.aliases` says otherwise. */
+    aliases: Type.Optional(RunAliases),
   },
   { additionalProperties: true },
 );

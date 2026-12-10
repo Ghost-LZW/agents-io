@@ -126,6 +126,26 @@ describe('pane: the Claude Code command line', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('the session\'s own roles\' models (run.aliases) go into its environment and over the settings layers in its private overlay, with or without a catalog file; none in the command line #session.create.aliases', () => {
+    const files = mkdtempSync(join(tmpdir(), 'aio-pane-roles-'));
+    try {
+      const aliases = { subagent: 'sub-made-up', opus: 'opus-made-up' };
+      const withSettings = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: 'own' }, permissions: { deny: ['WebFetch'] } } } } as unknown as Instance;
+      const c = claudePaneCommand(withSettings, { uuid: 'u-r', run: run({ aliases }), sessionFiles: { dir: files, session: 'b_r', host: 'h_a' } }, { PATH: '/usr/bin' });
+      expect(c.env).toMatchObject({ CLAUDE_CODE_SUBAGENT_MODEL: 'sub-made-up', ANTHROPIC_DEFAULT_OPUS_MODEL: 'opus-made-up' });
+      expect(c.argv.join(' ')).not.toContain('opus-made-up');
+      const at = c.argv.indexOf('--settings');
+      expect(c.settingsFile).toBe(c.argv[at + 1]);
+      expect(JSON.parse(readFileSync(c.settingsFile!, 'utf8'))).toEqual({ permissions: { deny: ['WebFetch'] }, env: { ANTHROPIC_DEFAULT_OPUS_MODEL: 'opus-made-up', CLAUDE_CODE_SUBAGENT_MODEL: 'sub-made-up' } });
+      // None: as before, no file.
+      const plain = claudePaneCommand(withSettings, { uuid: 'u-r2', run: run(), sessionFiles: { dir: files, session: 'b_r2', host: 'h_a' } }, { PATH: '/usr/bin' });
+      expect(plain.settingsFile).toBeUndefined();
+      expect(plain.env).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_MODEL');
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+    }
+  });
+
   it('computes injectedApiKey strictly from inst.env/modelEnv minus modelUnset (never ambient base) and populates permissionMode #PL-9 #OV-5', () => {
     // 1. Ambient base ANTHROPIC_API_KEY -> injectedApiKey: false.
     const ambient = claudePaneCommand(inst, { uuid: 'u-amb', run: run() }, { ANTHROPIC_API_KEY: 'sk-ambient' });

@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
-import type { RunSpec } from '@agents-io/protocol';
+import { runAliasEnv, type RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
 /*
@@ -101,7 +101,7 @@ function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneC
   const host = a.sessionFiles?.host;
   // The terminal UI loads the user, project and local settings unless `--setting-sources` (given outside the isolated posture) leaves them out.
   const lowerLayers = isolated || sources === undefined || sources.length > 0;
-  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers });
+  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset, env: runAliasEnv('claude-code', a.run.aliases) }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers });
   if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch', reason: 'settings_overlay' });
   return { argv: l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)], ...(l.file ? { file: l.file } : {}) };
 }
@@ -125,6 +125,8 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   const env = mergeBaseEnv(inst, base, a);
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
   for (const k of a.modelUnset ?? []) delete env[k];
+  // The session's own roles' models (`run.aliases`): over every layer, the settings overlay's too (`settingsArg`).
+  Object.assign(env, runAliasEnv('claude-code', a.run.aliases));
   const explicitApiKey =
     (Object.prototype.hasOwnProperty.call(inst.env, 'ANTHROPIC_API_KEY') && inst.env.ANTHROPIC_API_KEY !== undefined) ||
     (a.modelEnv !== undefined && Object.prototype.hasOwnProperty.call(a.modelEnv, 'ANTHROPIC_API_KEY') && a.modelEnv.ANTHROPIC_API_KEY !== undefined);

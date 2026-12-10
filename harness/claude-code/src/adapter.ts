@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import { removeSessionFile, runAliasEnv, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
 import {
   HoldConnection,
   HoldProcessClient,
@@ -392,6 +392,9 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const env = this.childEnv({ ...options.env, ...args.env });
     // A resolved model's unset list goes last, over every layer (feature `models`; the executor let only model variables through, PL-8).
     for (const k of args.unsetEnv ?? []) delete env[k];
+    // The session's own roles' models (`run.aliases`, feature `session.create.aliases`): over every layer, the overlay's too.
+    const aliasEnv = runAliasEnv('claude-code', args.run.aliases);
+    Object.assign(env, aliasEnv);
     if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
 
     const mcpServers: Options['mcpServers'] = isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers };
@@ -523,7 +526,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
           settings: reattachState.snap.settingsFile ?? (isolated ? undefined : own),
           ...(reattachState.snap.settingsFile ? { file: reattachState.snap.settingsFile } : {}),
         }
-      : settingsOverlay(own, args, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
+      : settingsOverlay(own, { launchArgs: args.launchArgs, unsetEnv: args.unsetEnv, env: aliasEnv }, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
     if (!layered.ok) {
       reattachState?.conn.destroy();
       freshHold?.conn.destroy();

@@ -5,6 +5,10 @@ import { dirname, join, resolve as resolvePath } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  EXEC_FEATURES,
+  isRoleModelId,
+  RUN_ALIAS_KEY,
+  takesRunAliases,
   AppointedReplyArgs,
   AGENTS_LIST_LIMIT,
   ClientCommand as ClientCommandSchema,
@@ -700,6 +704,8 @@ interface RunOverride {
   profile?: string;
   /** The model name as chosen (feature `session.create.place`, `KernelRunOverrides.named`); `instance` names the instance (or another machine's target) the session runs on. */
   named?: KernelNamedModel;
+  /** Feature `session.create.aliases`: the models the harness uses for its own roles (`RunSpec.aliases`), set at the create. */
+  aliases?: Record<string, string>;
 }
 
 /** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
@@ -8112,6 +8118,8 @@ ${a.summary}` }],
           ...(mode !== undefined ? { mode } : {}),
           profile,
           ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
+          // Feature `session.create.aliases`: the models the harness uses for its own roles, as the create set them.
+          ...(o.aliases !== undefined && Object.keys(o.aliases).length ? { aliases: o.aliases } : {}),
         };
       },
     };
@@ -15506,6 +15514,9 @@ ${a.summary}` }],
           });
         }
       }
+      // A role's model is a free model id: as an `id:` name would be.
+      const freeAlias = Object.values(args.aliases ?? {}).find((id) => clientKeyBounds?.models !== undefined && (clientKeyBounds.models === '*' || !clientKeyBounds.models.includes(`id:${id}`)));
+      if (freeAlias !== undefined) return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use model id:${freeAlias}`, { fields: ['aliases'], model: `id:${freeAlias}` });
     }
     // What a caller that is not the owner may choose: the agent's `sessionParams` grant (session-launch §5.2), fail closed.
     const grant = agent.configured ? agent.sessionParams : undefined;
@@ -15518,6 +15529,12 @@ ${a.summary}` }],
     // `"*"`: the names the model source lists; a free `id:` only when named in the list.
     if (!owner && args.model !== undefined && (grant!.models === '*' ? args.model.startsWith('id:') : !grant!.models!.includes(args.model)))
       return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model ${args.model}${grant!.models === '*' ? ' (only names the model source lists)' : ` (it grants ${grant!.models!.join(', ') || 'none'})`}`, { fields: ['model'], model: args.model });
+    // Feature `session.create.aliases`: each role's model is a free model id, granted only as `id:<model id>` would be.
+    const aliasIds = Object.values(args.aliases ?? {});
+    if (!owner && aliasIds.length && grant?.models === undefined) return refusal('launch_not_allowed', `only the owner chooses aliases for a new session (agent ${agent.name}'s sessionParams.models is not set: it runs its own)`, { fields: ['aliases'] });
+    const ungranted = owner ? undefined : aliasIds.find((id) => grant!.models === '*' || !grant!.models!.includes(`id:${id}`));
+    if (ungranted !== undefined)
+      return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model id:${ungranted}${grant!.models === '*' ? ' (only names the model source lists)' : ''}`, { fields: ['aliases'], model: `id:${ungranted}` });
     const machines = this.machines();
     const m = machines.find((x) => x.name === machine);
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
@@ -15794,6 +15811,16 @@ ${a.summary}` }],
       if (model.model !== undefined) run.model = model.model;
     }
     if (args.effort !== undefined) run.effort = args.effort;
+    // Feature `session.create.aliases`: only a harness that has such roles, and on another machine only an executor that takes them.
+    if (args.aliases !== undefined && Object.keys(args.aliases).length) {
+      const roles = Object.entries(args.aliases as Record<string, unknown>);
+      const role = new RegExp(RUN_ALIAS_KEY);
+      if (roles.length > 8 || roles.some(([k, v]) => !role.test(k) || !isRoleModelId(v))) return refusal('invalid_frame', 'aliases are at most 8 roles (a-z, 0-9), each a model id of 1 to 256 characters', { fields: ['aliases'] });
+      if (!takesRunAliases(harness.kind)) return refusal('unsupported', `${harness.kind} has no roles of its own to choose models for (aliases); leave them out`, { fields: ['aliases'], kind: harness.kind });
+      if (!local && !(m.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', `${machine}'s aio-exec is older: it takes no aliases (update it there)`, { fields: ['aliases'], reason: 'executor_too_old', machine });
+      if (local && place.instance !== harness.target && !(child?.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', "this machine's local executor is older: it takes no aliases (update it)", { fields: ['aliases'], reason: 'executor_too_old', machine });
+      run.aliases = { ...args.aliases };
+    }
     if (clientId !== undefined) {
       const effectiveCwd = local
         ? (localCwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd))

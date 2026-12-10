@@ -1149,6 +1149,7 @@ export const FEATURES = [
   'session.caps',
   'session.placement',
   'session.create.place',
+  'session.create.aliases',
   'models',
   'session.pane',
   'session.config',
