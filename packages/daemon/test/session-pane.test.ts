@@ -41,6 +41,7 @@ function boxA(
     kinds?: string[];
     pane?: PlacementPane;
     paneCaps?: ObserveDeclaration['paneCaps'];
+    attachments?: string[];
     name?: string;
     state?: 'ready' | 'away';
     models?: Array<{ name: string; harness: string; ready?: boolean; model?: string; process?: 'same' | 'differs' }>;
@@ -68,6 +69,7 @@ function boxA(
         pane: PANE,
         origin: 'pane',
         ...(o.paneCaps ? { paneCaps: o.paneCaps } : {}),
+        ...(o.attachments ? { attachments: o.attachments } : {}),
         ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }),
       };
       if (o.pendingFirst && turnCount === 1) {
@@ -695,6 +697,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       mode: 'input',
       pane: { ...READY, default: 'pane' },
       paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true },
+      attachments: ['image', 'file', 'audio'],
       models: [
         { name: 'same-proc', harness: 'claude-code', model: 'claude-same', process: 'same' },
         { name: 'diff-proc', harness: 'claude-code', model: 'claude-diff', process: 'differs' },
@@ -715,7 +718,10 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       modelSwitch: 'turn',
       effortSwitch: 'turn',
       efforts: ['low', 'medium', 'high'],
+      attachments: { supported: true, kinds: ['image', 'file', 'audio'] },
     });
+    // The run config says the same, for a client that asks about one session.
+    expect((await frame(c, { type: 'session.config', sessionKey: key })).value).toMatchObject({ caps: { attachments: { supported: true, kinds: ['image', 'file', 'audio'] } } });
 
     // session.compact works (host frame)!
     await until(() => w.gw.sessions().find((s) => s.sessionKey === key)?.state === 'idle');

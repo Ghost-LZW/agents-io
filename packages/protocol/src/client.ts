@@ -939,6 +939,13 @@ export const TuiAttach = Type.Object({
 });
 export type TuiAttach = Static<typeof TuiAttach>;
 
+/** What media an input may carry (`SessionCaps.attachments`, `SessionConfig.caps.attachments`). */
+const AttachmentCaps = Type.Object({
+  supported: Type.Boolean(),
+  kinds: Type.Optional(Type.Array(Type.Union([Type.Literal('image'), Type.Literal('file'), Type.Literal('audio')]))),
+  reason: Type.Optional(Type.Literal('read_only')),
+});
+
 /** How a run-config change applies (`SessionCaps.modelSwitch`, `.effortSwitch`). */
 const SwitchCap = Type.Union([Type.Literal('turn'), Type.Literal('reopen'), Type.Literal('none')]);
 
@@ -991,13 +998,7 @@ export const SessionCaps = Type.Object({
    * session: staged and typed as a path). `supported` false: none (`reason` `read_only` where the
    * session takes no input). Absent: not declared (a session no executor speaks for, or an older one).
    */
-  attachments: Type.Optional(
-    Type.Object({
-      supported: Type.Boolean(),
-      kinds: Type.Optional(Type.Array(Type.Union([Type.Literal('image'), Type.Literal('file'), Type.Literal('audio')]))),
-      reason: Type.Optional(Type.Literal('read_only')),
-    }),
-  ),
+  attachments: Type.Optional(AttachmentCaps),
 });
 export type SessionCaps = Static<typeof SessionCaps>;
 
@@ -1781,7 +1782,7 @@ export const SessionConfig = Type.Object(
       ),
     ),
     harness: Type.Object({ instance: Type.String(), kind: Type.String(), plan: Type.Boolean(), compact: Type.Boolean() }, { additionalProperties: true }),
-    caps: Type.Object({ modelSwitch: Type.Optional(SwitchCap), effortSwitch: Type.Optional(SwitchCap), efforts: Type.Optional(Type.Array(Type.String())) }),
+    caps: Type.Object({ modelSwitch: Type.Optional(SwitchCap), effortSwitch: Type.Optional(SwitchCap), efforts: Type.Optional(Type.Array(Type.String())), attachments: Type.Optional(AttachmentCaps) }),
     machine: Type.String(),
     applies: Type.Optional(RunConfigApplies),
   },

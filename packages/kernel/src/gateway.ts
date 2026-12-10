@@ -8636,6 +8636,7 @@ ${a.summary}` }],
         ...(caps?.modelSwitch !== undefined ? { modelSwitch: caps.modelSwitch } : {}),
         ...(caps?.effortSwitch !== undefined ? { effortSwitch: caps.effortSwitch } : {}),
         ...(caps?.efforts !== undefined ? { efforts: caps.efforts } : {}),
+        ...(caps?.attachments !== undefined ? { attachments: caps.attachments } : {}),
       },
       machine: this.placement(key)?.machine ?? LOCAL_MACHINE,
     };
