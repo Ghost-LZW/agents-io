@@ -28,7 +28,6 @@ import {
   isRoleModelId,
   runAliasEnv,
   RUN_ALIAS_KEY,
-  takesRunAliases,
   AppointedReplyArgs,
   AGENTS_LIST_LIMIT,
   ClientCommand as ClientCommandSchema,
@@ -747,9 +746,6 @@ interface RunOverride {
 
 /** Feature `settings.defaults`: where saved defaults were merged for (`RunOverride.defaults.at`). */
 const defaultsAt = (kind: string, machine: string, provider: string): string => JSON.stringify([kind, machine, provider]);
-
-/** The harness kinds that take a session's own settings and variables (feature `session.create.settings`). */
-const SETTINGS_KINDS: ReadonlySet<string> = new Set(['claude-code', 'codex', 'acp']);
 
 /**
  * Feature `session.create.settings`: what a turn of the owner's carries (`RunSpec.settings`, `.env`): the
@@ -8765,7 +8761,7 @@ ${a.summary}` }],
     const at = defaultsAt(kind, machine, provider);
     if (at === o.defaults.at) return o;
     const saved = this.mergedDefaults(kind, run.kind, machine, provider, o.aliases);
-    const usable = SETTINGS_KINDS.has(run.kind);
+    const usable = this.harnessRegistry.get(run.kind)?.runSettings === true;
     return {
       ...o,
       ...(o.effort === undefined && saved.effort !== undefined ? { effort: saved.effort } : {}),
@@ -11533,9 +11529,9 @@ ${a.summary}` }],
   harnessSettings(_origin: Origin, kind: string): Outcome {
     const schema = this.harnessRegistry.get(kind)?.settings;
     if (schema) {
-      // Each key with its category (`settingCategory`: from the key alone; the schemas publish none), for a list grouped by them.
+      // Each key with its category, for a list grouped by them: the module's own (`HarnessSetting.category`), else `settingCategory` (from the key alone).
       const siblings = categorySiblings(schema.settings);
-      return { ok: true, value: { kind, schema: { ...schema, settings: schema.settings.map((x) => ({ ...x, category: settingCategory(x, siblings) })) } } };
+      return { ok: true, value: { kind, schema: { ...schema, settings: schema.settings.map((x) => ({ ...x, category: x.category ?? settingCategory(x, siblings) })) } } };
     }
     const known = this.harnessRegistry.get(kind) !== undefined || kind === 'agy' || kind === 'gemini';
     return {
@@ -11580,7 +11576,7 @@ ${a.summary}` }],
   private mergedDefaults(kind: string, harnessKind: string, machine: string, provider: string, aliases: Record<string, string> | undefined): SettingsLayer {
     const merged = mergeLayers(defaultLayers(this.savedDefaults().defaults, kind, machine, provider));
     if (merged.env && aliases) {
-      for (const k of Object.keys(runAliasEnv(harnessKind, aliases))) delete merged.env[k];
+      for (const k of Object.keys(runAliasEnv(this.harnessRegistry.get(harnessKind)?.roleVariable, aliases))) delete merged.env[k];
       if (!Object.keys(merged.env).length) delete merged.env;
     }
     return merged;
@@ -16459,7 +16455,7 @@ ${a.summary}` }],
       const roles = Object.entries(args.aliases as Record<string, unknown>);
       const role = new RegExp(RUN_ALIAS_KEY);
       if (roles.length > 8 || roles.some(([k, v]) => !role.test(k) || !isRoleModelId(v))) return refusal('invalid_frame', 'aliases are at most 8 roles (a-z, 0-9), each a model id of 1 to 256 characters', { fields: ['aliases'] });
-      if (!takesRunAliases(harness.kind)) return refusal('unsupported', `${harness.kind} has no roles of its own to choose models for (aliases); leave them out`, { fields: ['aliases'], kind: harness.kind });
+      if (!this.harnessRegistry.get(harness.kind)?.roleVariable) return refusal('unsupported', `${harness.kind} has no roles of its own to choose models for (aliases); leave them out`, { fields: ['aliases'], kind: harness.kind });
       if (!local && !(m.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', `${machine}'s aio-exec is older: it takes no aliases (update it there)`, { fields: ['aliases'], reason: 'executor_too_old', machine });
       if (local && place.instance !== harness.target && !(child?.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', "this machine's local executor is older: it takes no aliases (update it)", { fields: ['aliases'], reason: 'executor_too_old', machine });
       run.aliases = { ...args.aliases };
@@ -16473,13 +16469,14 @@ ${a.summary}` }],
       const own = { ...(args.settings && Object.keys(args.settings).length ? { settings: { ...args.settings } } : {}), ...(args.env && Object.keys(args.env).length ? { env: { ...args.env } } : {}) };
       const runsOnExecutor = !local || place.instance !== harness.target;
       const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
-      const cannot = !SETTINGS_KINDS.has(harness.kind)
+      const takesSettings = this.harnessRegistry.get(harness.kind)?.runSettings === true;
+      const cannot = !takesSettings
         ? `${harness.kind} takes no settings or variables of a session`
         : runsOnExecutor && !execFeatures.includes(EXEC_FEATURES.settings)
           ? `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it takes no settings or variables of a session (update it there)`
           : undefined;
       if (hasRunSettings(own)) {
-        if (cannot) return refusal('unsupported', `${cannot}; leave them out`, { fields: ['settings', 'env'], ...(SETTINGS_KINDS.has(harness.kind) ? { reason: 'executor_too_old', machine } : { kind: harness.kind }) });
+        if (cannot) return refusal('unsupported', `${cannot}; leave them out`, { fields: ['settings', 'env'], ...(takesSettings ? { reason: 'executor_too_old', machine } : { kind: harness.kind }) });
         const schema = this.harnessRegistry.get(harness.kind)?.settings;
         for (const part of ['settings', 'env'] as const)
           for (const [k, v] of Object.entries(own[part] ?? {})) {
@@ -17046,7 +17043,9 @@ ${a.summary}` }],
     if ((!seen || Date.now() - seen.at > 5 * 60_000) && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
     // Their details (contents, values, home, usedBy, account) for the owner alone (`providerDetail`).
     const detail = this.providerDetail(origin);
-    const providers = seen?.providers.filter((p) => q.kind === undefined || p.kind === q.kind || (q.kind === 'acp' && p.kind === 'agy')).map((p) => (detail ? p : providerForOthers(p)));
+    // Of a kind: its own, and those of the flavors its module names (an ACP kind's agents, `SkillDirSpec.flavor`), as an executor tells a provider's kind.
+    const kindsOf = q.kind === undefined ? undefined : new Set([q.kind, ...(this.harnessRegistry.get(q.kind)?.defaults?.skillDirs ?? []).flatMap((d) => (d.flavor !== undefined ? [d.flavor] : []))]);
+    const providers = seen?.providers.filter((p) => kindsOf === undefined || kindsOf.has(p.kind)).map((p) => (detail ? p : providerForOthers(p)));
     return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources, models, ...(providers ? { providers: providers as unknown as Record<string, unknown>[] } : {}) } satisfies ModelsAnswer };
   }
 

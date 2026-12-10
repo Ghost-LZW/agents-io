@@ -824,7 +824,7 @@ describe('io-rules-plan', () => {
     expect(quietPlan.plan.allowsHeadlessUpgrade).toBe(false);
   });
 
-  it('when.kinds names letter kinds too: each event is filtered by the kinds of its own family', () => {
+  it('when.kinds names letter kinds too: each event is filtered by the kinds of its own family #IR-1', () => {
     expect(validateRuleDraft({ id: 'p', on: ['request'], when: { kinds: ['problem'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
     expect(validateRuleDraft({ id: 'p', on: ['letter'], when: { kinds: ['nonsense' as 'problem'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
     const mk = (draft: IoRuleDraft): LegacyLoweredIoRule => {

@@ -85,6 +85,7 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   kind: 'codex',
   // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs).
   settings: SETTINGS_SCHEMA,
+  runSettings: true,
   schema: Instance,
   resumeCommand: (nativeId) => `codex resume ${nativeId}`,
   defaults: {

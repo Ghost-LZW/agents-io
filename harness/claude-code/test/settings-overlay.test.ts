@@ -223,7 +223,7 @@ describe('claude-code: a resolved model\'s settings overlay', () => {
     expect(readdirSync(join(root, String(process.pid)))).toEqual(['claude-code~s~0.json']);
   });
 
-  it('the session\'s own roles\' models (run.aliases): in the CLI\'s env and over every settings layer\'s env, with or without a catalog file; only model choice; none without a directory to write to #session.create.aliases', async () => {
+  it('the session\'s own roles\' models (run.aliases): in the CLI\'s env and over every settings layer\'s env, with or without a catalog file; only model choice; none without a directory to write to #session.create.aliases #HS-2', async () => {
     const w = world();
     const aliases = { subagent: 'claude-haiku-made-up', opus: 'claude-opus-made-up', sonnet: 'claude-sonnet-made-up' };
     // With the catalog's file: its routing, then the roles.

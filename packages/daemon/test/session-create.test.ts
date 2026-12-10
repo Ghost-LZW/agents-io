@@ -526,7 +526,7 @@ describe('session.create', () => {
 });
 
 describe('session.create aliases (feature session.create.aliases)', () => {
-  it('the models a harness uses for its own roles: kept with the session and in every turn\'s run; refused for a harness that has none, an executor that takes none, a caller not granted them as id: names, and a malformed role #session.create.aliases', async () => {
+  it('the models a harness uses for its own roles: kept with the session and in every turn\'s run; refused for a harness that has none, an executor that takes none, a caller not granted them as id: names, and a malformed role #session.create.aliases #HS-2', async () => {
     const w = await daemon({ raw: raw() });
     const c = await w.client();
     expect(await c.features()).toEqual(expect.arrayContaining(['session.create.aliases']));
@@ -571,7 +571,7 @@ describe('session.create aliases (feature session.create.aliases)', () => {
 
 
 describe('session.create settings (features harness.settings, settings.defaults, session.create.settings)', () => {
-  it('a harness\'s settings from its own schema; defaults saved at three scopes and the session\'s own merged into every turn\'s run, the most specific winning; a key set nowhere is not written #session.create.settings #settings.defaults', async () => {
+  it('a harness\'s settings from its own schema; defaults saved at three scopes and the session\'s own merged into every turn\'s run, the most specific winning; a key set nowhere is not written #session.create.settings #settings.defaults #HS-1', async () => {
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
     const c = await w.client();
     const schema = await frame(c, { type: 'harness.settings', kind: 'claude-code' });
@@ -617,7 +617,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect(w.harness.sessions.at(-1)!.args.run.settings).toBeUndefined();
   });
 
-  it('only the owner sets a session\'s own settings and variables; another machine\'s executor takes them only when it lists run.settings #session.create.settings', async () => {
+  it('only the owner sets a session\'s own settings and variables; another machine\'s executor takes them only when it lists run.settings #session.create.settings #HS-1', async () => {
     const g = boxA({ features: ['query', 'run.settings'] });
     const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
     expect(await g.kernel().sessions.create({ opId: 'so-1', machine: 'box-a', settings: { model: 'x' } }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['settings'] } });
@@ -633,7 +633,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     void w;
   });
 
-  it('a machine\'s providers as it reports them; a session started with one carries its id to that machine; the owner\'s use of each key counted #session.create.provider #providers #settings.usage', async () => {
+  it('a machine\'s providers as it reports them; a session started with one carries its id to that machine; the owner\'s use of each key counted #session.create.provider #providers #settings.usage #HS-3', async () => {
     const providers = [
       { id: 'claude-code:~/.config/claude', kind: 'claude-code', home: '~/.config/claude', file: '~/.config/claude/settings.json', via: ['found'], access: 'gateway', baseUrl: 'https://gw.example', model: 'gw-model', values: { settings: { model: 'gw-model', 'permissions.defaultMode': 'plan' }, env: { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_AUTH_TOKEN: 'set' } }, models: { state: 'ok', ids: [{ id: 'gw-model' }] } },
       { id: 'claude-code:~/.claude', kind: 'claude-code', home: '~/.claude', via: ['home'], access: 'subscription', values: { settings: { 'permissions.defaultMode': 'acceptEdits' } }, account: { state: 'ok', plan: 'max', usage: [{ id: 'five_hour', usedPercent: 12 }] } },
@@ -680,7 +680,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect((await frame(c2, { type: 'session.create', opId: 'pv-4', machine: 'box-a', provider: 'claude-code:~/.claude' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
   });
 
-  it("a machine's provider candidates for the owner alone, asked of an executor that answers them #providers.candidates", async () => {
+  it("a machine's provider candidates for the owner alone, asked of an executor that answers them #providers.candidates #HS-3", async () => {
     const g = boxA({ features: ['query', 'providers', 'providers.candidates'] });
     const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
     const c = await w.client();
@@ -693,7 +693,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect((await frame(await w2.client(), { type: 'providers.candidates', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
   });
 
-  it("a machine's providers from its executor's current run only: a new version or a reconnect never gets an earlier run's report #providers", async () => {
+  it("a machine's providers from its executor's current run only: a new version or a reconnect never gets an earlier run's report #providers #HS-3", async () => {
     const providers: Record<string, unknown>[] = [{ id: 'codex:~/.codex#gw', kind: 'codex', home: '~/.codex', via: ['home'], access: 'gateway', models: { state: 'failed', message: 'HTTP 401' } }];
     const g = boxA({ features: ['query', 'run.provider', 'providers'], providers });
     Object.assign(g.machine, { version: '1.0.0', helloAt: 1000 });
@@ -725,7 +725,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect((await frame(c, { type: 'providers', machine: 'box-a' })).value).toMatchObject({ stale: true, providers: [{ id: 'codex:~/.codex#gw' }] });
   });
 
-  it('the saved defaults reach only a session the owner creates: not one a display\'s plugin creates, also when the owner talks in it #settings.defaults', async () => {
+  it('the saved defaults reach only a session the owner creates: not one a display\'s plugin creates, also when the owner talks in it #settings.defaults #HS-1', async () => {
     const box = boxA();
     const w = await daemon({ raw: granted(), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -751,7 +751,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect(runs().at(-1)).toMatchObject({ effort: 'high', settings: { 'permissions.defaultMode': 'bypassPermissions' }, env: { ANTHROPIC_BASE_URL: 'https://gw.example' } });
   });
 
-  it('a session\'s own settings and variables go only with a turn whose inputs are all the owner\'s: another\'s turn reopens the harness without them, the owner\'s next one with them; the log shows them by key #session.create.settings', async () => {
+  it('a session\'s own settings and variables go only with a turn whose inputs are all the owner\'s: another\'s turn reopens the harness without them, the owner\'s next one with them; the log shows them by key #session.create.settings #HS-1', async () => {
     const box = boxA();
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     // A harness that resumes (as Claude Code and Codex do).
@@ -785,7 +785,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect(w.harness.sessions[2]!.startedRuns.at(-1)).toMatchObject({ settings: { 'permissions.defaultMode': 'bypassPermissions' }, env: { EXTRA: 'plain-value' } });
   });
 
-  it('a change of provider merges that provider\'s saved defaults again: one\'s endpoint never goes with another\'s key #settings.defaults', async () => {
+  it('a change of provider merges that provider\'s saved defaults again: one\'s endpoint never goes with another\'s key #settings.defaults #HS-1', async () => {
     const two = () => ({ ...raw(), harnesses: { ...raw().harnesses, cc2: { use: 'claude-code', run: { model: 'sonnet' } } } });
     const w = await daemon({ raw: two(), harnessRegistry: builtinHarnesses });
     const c = await w.client();
@@ -810,7 +810,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
     expect(last().settings).toEqual({ model: 'opus' });
   });
 
-  it('a credential takes no plain value (a default or a create); what would not read back is refused; while what is kept does not read nothing is saved over it #settings.defaults #session.create.settings', async () => {
+  it('a credential takes no plain value (a default or a create); what would not read back is refused; while what is kept does not read nothing is saved over it #settings.defaults #session.create.settings #HS-1', async () => {
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
     const c = await w.client();
     const plain = await frame(c, { type: 'settings.defaults.set', scope: {}, kind: 'claude-code', in: 'env', key: 'ANTHROPIC_API_KEY', value: 'sk-made-up' });
@@ -835,7 +835,7 @@ describe('session.create settings (features harness.settings, settings.defaults,
 });
 
 describe('presets (features presets, session.create.preset)', () => {
-  it('saved, renamed, made default and removed in the daemon\'s state; a credential never in clear; the owner\'s alone; what is kept and does not read is never saved over #presets', async () => {
+  it('saved, renamed, made default and removed in the daemon\'s state; a credential never in clear; the owner\'s alone; what is kept and does not read is never saved over #presets #HS-4', async () => {
     const box = boxA();
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -876,7 +876,7 @@ describe('presets (features presets, session.create.preset)', () => {
     expect(records.flag('presets')).toBe(bad);
   });
 
-  it('a create from a preset: the machine\'s preset over all machines\', filling what the create does not give, its own fields winning; unknown, another machine\'s or another kind\'s refused; the owner\'s alone #session.create.preset', async () => {
+  it('a create from a preset: the machine\'s preset over all machines\', filling what the create does not give, its own fields winning; unknown, another machine\'s or another kind\'s refused; the owner\'s alone #session.create.preset #HS-4', async () => {
     const box = boxA({ features: ['query', 'run.settings'] });
     const w = await daemon({ raw: granted(['box-a'], '*'), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -912,7 +912,7 @@ describe('presets (features presets, session.create.preset)', () => {
     expect(await w.gw.createSession({ opId: 'pp-9', preset: 'p' }, clientKeyOrigin('k1'))).toMatchObject({ ok: false, code: 'forbidden' });
   });
 
-  it('the owner\'s create that names no preset, harness, provider or model is filled from the default preset, the machine\'s before all machines\', and says so; one that names any, anyone else\'s, and unreadable presets are not #session.create.preset.default', async () => {
+  it('the owner\'s create that names no preset, harness, provider or model is filled from the default preset, the machine\'s before all machines\', and says so; one that names any, anyone else\'s, and unreadable presets are not #session.create.preset.default #HS-4', async () => {
     const box = boxA({ features: ['query', 'run.settings'] });
     const w = await daemon({ raw: granted(['box-a'], '*'), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -975,7 +975,7 @@ describe('presets (features presets, session.create.preset)', () => {
     expect(made.run).toMatchObject({ model: 'sonnet' });
   });
 
-  it('aio presets saves, lists and removes one (a credential by @name); aio new --preset creates from it; refusals exit with their code first #presets #session.create.preset', async () => {
+  it('aio presets saves, lists and removes one (a credential by @name); aio new --preset creates from it; refusals exit with their code first #presets #session.create.preset #HS-4', async () => {
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
     const sock = ['--socket', w.config.socketPath];
     const saved = await cli(['presets', 'save', '快速', ...sock, '--kind', 'claude-code', '--model', 'id:opus-x', '--effort', 'low', '--alias', 'subagent=haiku-x', '--set', 'permissions.defaultMode=plan', '--env', 'ANTHROPIC_API_KEY=@gw-key', '--env', 'A=1', '--default', '--json']);

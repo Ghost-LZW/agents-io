@@ -36,6 +36,8 @@ export const HarnessSetting = Type.Object(
     /** A credential: its value is set only by reference to the secret store. */
     secret: Type.Optional(Type.Boolean()),
     deprecated: Type.Optional(Type.Boolean()),
+    /** Its group heading, as the harness's module knows its own keys; `settingCategory` for one without. Never decides what applies. */
+    category: Type.Optional(Type.String()),
   },
   { additionalProperties: true },
 );

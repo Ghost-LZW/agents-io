@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import { claudeRoleVariable, defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
 import { nestSettings, runAliasEnv, runEnvValues, type RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
@@ -120,7 +120,7 @@ function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneC
   const lowerLayers = isolated || sources === undefined || sources.length > 0;
   const l = settingsOverlay(
     own,
-    { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset, env: runAliasEnv('claude-code', a.run.aliases), ...(Object.keys(mine.settings).length || Object.keys(mine.env).length ? { session: { settings: nestSettings(mine.settings), env: mine.env } } : {}) },
+    { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset, env: runAliasEnv(claudeRoleVariable, a.run.aliases), ...(Object.keys(mine.settings).length || Object.keys(mine.env).length ? { session: { settings: nestSettings(mine.settings), env: mine.env } } : {}) },
     { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers },
   );
   if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch', reason: 'settings_overlay' });
@@ -147,7 +147,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
   for (const k of a.modelUnset ?? []) delete env[k];
   // The session's own roles' models (`run.aliases`): over every layer, the settings overlay's too (`settingsArg`).
-  Object.assign(env, runAliasEnv('claude-code', a.run.aliases));
+  Object.assign(env, runAliasEnv(claudeRoleVariable, a.run.aliases));
   // The session's own variables and settings (`run.env`, `run.settings`): over everything, its config directory's too.
   const mine = { settings: ownSettings(a), env: ownEnv(a) };
   Object.assign(env, mine.env);

@@ -1,7 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { SETTINGS_SCHEMA } from './settings-schema.gen.js';
 import type { HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
-import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
+import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, claudeRoleVariable, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
 import { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
 import { HOLD_DAEMON_COMMAND, runHoldDaemonCli } from './hold-daemon.js';
 import type { HoldOptions } from './hold-protocol.js';
@@ -92,10 +92,21 @@ export const CLAUDE_CODE_LAUNCH_MATERIAL: LaunchMaterialSupport = {
   },
 };
 
+/** The group heading of one of Claude Code's own variables (`HarnessSetting.category`); the rest are grouped by `settingCategory`. */
+function claudeVariableCategory(key: string): string | undefined {
+  if (/^CLAUDE_CODE_(SUBAGENT_MODEL|MAX_OUTPUT|EFFORT)/.test(key)) return 'model';
+  if (/^CLAUDE_CODE_ENABLE_TELEMETRY/.test(key)) return 'telemetry';
+  if (/^(CLAUDE_BASH|CLAUDE_CODE_SHELL)/.test(key)) return 'shell';
+  if (/^(CLAUDE_CONFIG_DIR|CLAUDE_CODE_(TMPDIR|DATA|CONFIG))/.test(key)) return 'files';
+  return undefined;
+}
+
 export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   kind: 'claude-code',
-  // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs).
-  settings: SETTINGS_SCHEMA,
+  // Feature `harness.settings`: every key it reads, as it publishes them (scripts/refresh-harness-settings.mjs), its own variables grouped.
+  settings: { ...SETTINGS_SCHEMA, settings: SETTINGS_SCHEMA.settings.map((s) => { const category = s.in === 'env' ? claudeVariableCategory(s.key) : undefined; return category ? { ...s, category } : s; }) },
+  runSettings: true,
+  roleVariable: claudeRoleVariable,
   schema: Instance,
   resumeCommand: (nativeId) => `claude --resume ${nativeId}`,
   defaults: {

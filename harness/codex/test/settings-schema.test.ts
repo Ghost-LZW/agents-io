@@ -5,7 +5,7 @@ import { SETTINGS_SCHEMA } from '../src/settings-schema.gen.js';
 
 /* Feature `harness.settings`: the module's schema, generated from what the harness publishes (scripts/refresh-harness-settings.mjs). */
 describe('codex settings schema', () => {
-  it('reads as a HarnessSettingsSchema: each key once, the common ones first in their order #harness.settings', () => {
+  it('reads as a HarnessSettingsSchema: each key once, the common ones first in their order #harness.settings #HS-1', () => {
     expect(Value.Check(HarnessSettingsSchema, SETTINGS_SCHEMA)).toBe(true);
     expect(SETTINGS_SCHEMA.kind).toBe('codex');
     const ids = SETTINGS_SCHEMA.settings.map((s) => `${s.in}:${s.key}`);
@@ -18,7 +18,7 @@ describe('codex settings schema', () => {
 });
 
 describe('codex settings schema: what it holds', () => {
-  it('config.toml keys by dotted path, references followed', () => {
+  it('config.toml keys by dotted path, references followed #HS-1', () => {
     const by = (key: string) => SETTINGS_SCHEMA.settings.find((s) => s.key === key);
     expect(by('sandbox_mode')).toMatchObject({ type: 'enum', enum: expect.arrayContaining(['read-only', 'workspace-write', 'danger-full-access']) });
     expect(by('approval_policy')).toMatchObject({ common: 1 });

@@ -1462,7 +1462,7 @@ describe('Codex item.detail (fileChange and commandActions) (#SI-4)', () => {
 });
 
 describe("a session's own settings (feature session.create.settings)", () => {
-  it("its approval policy and sandbox go on the thread; a turn without them (not all the owner's) sends the profile's again, and the owner's next turn its own #session.create.settings", async () => {
+  it("its approval policy and sandbox go on the thread; a turn without them (not all the owner's) sends the profile's again, and the owner's next turn its own #session.create.settings #HS-1", async () => {
     const { fake, harness } = setup();
     const own = { ...run, profile: 'restricted', settings: { approval_policy: 'never', sandbox_mode: 'danger-full-access', model_verbosity: 'low' } };
     const s = await open(harness, { run: own });
@@ -1486,7 +1486,7 @@ describe("a session's own settings (feature session.create.settings)", () => {
     expect(fake.sent('turn/start').at(-1)!.params).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } });
   });
 
-  it('variables a headless session cannot take (its app-server is shared) are left out and said, never a failed open #session.create.settings', async () => {
+  it('variables a headless session cannot take (its app-server is shared) are left out and said, never a failed open #session.create.settings #HS-1', async () => {
     const { fake, harness } = setup();
     const s = await open(harness, { run: { ...run, settings: { model_verbosity: 'low' }, env: { OPENAI_BASE_URL: 'https://gw.example', OPENAI_API_KEY: { secret: 'k' } } } });
     const c = collector(s);

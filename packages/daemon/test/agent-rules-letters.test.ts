@@ -535,7 +535,7 @@ describe('agent session-scoped IO rules and letters to owner (decision 70)', () 
     ).rejects.toMatchObject({ code: 'forbidden' });
   });
 
-  it('a letter can carry a kind: a problem reaches the owner as a problem, rules match it by when.kinds, items.list filters by it', async () => {
+  it('a letter can carry a kind: a problem reaches the owner as a problem, rules match it by when.kinds, items.list filters by it #IR-7', async () => {
     const w = await daemon({
       raw: {
         rules: [

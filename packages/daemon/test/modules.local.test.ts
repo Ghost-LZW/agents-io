@@ -357,29 +357,57 @@ async function features(socketPath: string): Promise<string[]> {
  * `resolve.onBehalfOf` and `test.hooks` (off) and `external.mcp` (the endpoint off), then the kernel's
  * `client.opId` (core-slimming G11, after the registry) and `attention` (G7), and later ones (`waits`).
  */
+/** The Alertmanager channel's delivery module (#265): built in, last, on. */
+const ALERTMANAGER = { id: 'alertmanager-delivery', origin: 'builtin', enabled: true };
+
 const KERNEL_HELLO = [
-  'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras', 'callouts.outbound', 'callouts.contact',
-  'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
-  'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
-  'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+  'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras',
+  'callouts.outbound', 'callouts.contact', 'inbound.redispatch', 'host.takeover', 'explain.chain',
+  'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
+  'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history',
+  'item.tool', 'deliver.update', 'conversation.create', 'message.ack', 'schedules', 'history',
+  'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place',
+  'session.create.aliases', 'session.create.settings', 'session.create.provider', 'session.create.preset',
+  'session.create.preset.default', 'presets', 'providers', 'providers.candidates', 'settings.usage',
+  'harness.settings', 'settings.defaults', 'models', 'session.pane', 'session.config', 'sessions.past',
+  'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history',
+  'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit',
+  'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff',
+  'session.files', 'dispatches', 'session.item.diff', 'session.item.full', 'session.item.children',
+  'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed',
+  'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
+  'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
   it('the kernel\'s features, in order, as before the registry (external.mcp is the external MCP module\'s); hello lists them (filtered as before) with no module, and with the external MCP endpoint off', async () => {
     expect(FEATURES).toEqual([
-      'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras', 'callouts.outbound', 'callouts.contact', 'resolve.onBehalfOf',
-      'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
-      'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
-      'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+      'session.launch', 'callouts.resolve', 'callouts.review', 'resolve.native', 'resolver.human.extras',
+      'callouts.outbound', 'callouts.contact', 'resolve.onBehalfOf', 'inbound.redispatch', 'host.takeover',
+      'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external',
+      'session.compact', 'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope',
+      'reply.check', 'callout.history', 'item.tool', 'deliver.update', 'conversation.create', 'message.ack',
+      'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs',
+      'session.front', 'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement',
+      'session.create.place', 'session.create.aliases', 'session.create.settings', 'session.create.provider',
+      'session.create.preset', 'session.create.preset.default', 'presets', 'providers', 'providers.candidates',
+      'settings.usage', 'harness.settings', 'settings.defaults', 'models', 'session.pane', 'session.config',
+      'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt',
+      'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context',
+      'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'reach.rules',
+      'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.item.full',
+      'session.item.children', 'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting',
+      'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond',
+      'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
+      'turn.not_started', 'client.keys',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);
     expect(w.gw.adminStatus().modules).toEqual([]);
     const b = await daemon(builtinModules);
     expect(await features(b.socketPath)).toEqual(KERNEL_HELLO);
-    expect(b.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }]);
+    expect(b.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
     expect(b.gw.adminStatus()).not.toHaveProperty('externalMcp');
   });
 
@@ -389,7 +417,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const st = w.gw.adminStatus();
     expect(st.externalMcp).toEqual({ url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//), clients: [] });
     expect(Object.keys(st).slice(-2)).toEqual(['externalMcp', 'modules']);
-    expect(st.modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: st.externalMcp }]);
+    expect(st.modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: st.externalMcp }, ALERTMANAGER]);
     // Stopping closes it first: nothing listens there afterwards.
     await w.gw.stop();
     await expect(fetch(st.externalMcp!.url, { method: 'POST' })).rejects.toThrow();
@@ -402,7 +430,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const busy = await daemon(builtinModules, { externalMcp: { listen: `127.0.0.1:${port}`, clients: {} } }, undefined, undefined, (level, msg) => logs.push(`${level}: ${msg}`));
     expect(await features(busy.socketPath)).toEqual(KERNEL_HELLO);
     expect(busy.gw.adminStatus()).not.toHaveProperty('externalMcp');
-    expect(busy.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true }]);
+    expect(busy.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true }, ALERTMANAGER]);
     expect(logs).toContainEqual(expect.stringMatching(new RegExp(`^error: module external-mcp: external MCP endpoint not started: cannot listen on 127\\.0\\.0\\.1:${port}: `)));
   });
 
@@ -410,10 +438,10 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const settings = resolveConfig({ externalMcp: { listen: '127.0.0.1:0', clients: {} } }, { env: {}, baseDir: '/base', cwd: '/work' }).externalMcp!;
     const on = await daemon(builtinModules, {}, undefined, undefined, undefined, (c) => ({ ...c, externalMcp: settings }));
     expect(await features(on.socketPath)).toEqual([...KERNEL_HELLO, 'external.mcp']);
-    expect(on.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }]);
+    expect(on.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
     const off = await daemon(builtinModules, { externalMcp: { listen: '127.0.0.1:0', clients: {} } }, undefined, undefined, undefined, ({ externalMcp: _, ...c }) => c);
     expect(await features(off.socketPath)).toEqual(KERNEL_HELLO);
-    expect(off.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }]);
+    expect(off.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
     // A config without modules at all (built by hand, as before modules): the field still decides; a built-in module
     // without one is as a file without its section makes it (the topic titles, on as before); any other module is still an error.
     const dir = mkdtempSync(join(tmpdir(), 'aio-mod-'));
@@ -424,7 +452,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     cleanups.push(() => gw.stop());
     expect(await features(bare.socketPath)).toEqual([...KERNEL_HELLO, 'external.mcp']);
     // The presets follow their field too (`Config.presets`, deprecated): absent, they are off (none).
-    expect(gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, { ...PRESETS, enabled: false }, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }]);
+    expect(gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, { ...PRESETS, enabled: false }, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
     await gw.stop();
     const withProbe = new ModuleRegistry([...builtinModules.modules, { manifest: probe('probe', []), origin: 'module' as const }], { fields: { 'external-mcp': { config: 'externalMcp' } } });
     await expect(Gateway.start({ config: bare, harness: new FakeHarness(), log: new MemorySessionLog(), listen: false, moduleRegistry: withProbe, logger: () => {} })).rejects.toThrow('module probe is registered but the config was resolved without it');

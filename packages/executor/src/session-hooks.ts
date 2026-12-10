@@ -28,6 +28,9 @@ import { parseToml } from './toml.js';
  */
 
 export type SessionHookKind = 'claude-code' | 'codex' | 'agy';
+const SESSION_HOOK_KINDS: readonly string[] = ['claude-code', 'codex', 'agy'] satisfies SessionHookKind[];
+/** A hook this executor writes (`SkillDirSpec.sessionHook` names it); another is left out. */
+const isSessionHookKind = (k: string | undefined): k is SessionHookKind => k !== undefined && SESSION_HOOK_KINDS.includes(k);
 
 /** The script's name: also what marks an entry in a harness's hooks as ours. */
 export const SESSION_HOOK_SCRIPT = 'aio-session-hook.sh';
@@ -107,7 +110,9 @@ export interface SessionHookHome {
 
 /** The homes of the skill's plan that get the hook: every one the skill goes in, of a harness with one. */
 export function sessionHookHomesOfPlans(plans: readonly SkillProfilePlan[]): SessionHookHome[] {
-  return plans.filter((p) => p.install && p.sessionHook).map((p) => ({ harness: p.harness, hook: p.sessionHook!, configDir: p.configDir }));
+  const out: SessionHookHome[] = [];
+  for (const p of plans) if (p.install && isSessionHookKind(p.sessionHook)) out.push({ harness: p.harness, hook: p.sessionHook, configDir: p.configDir });
+  return out;
 }
 
 /** The homes the machine's providers name (`FoundProvider.homeAbs` by kind), of a harness with a hook. */
@@ -115,8 +120,8 @@ export function sessionHookHomesOfProviders(found: readonly { kind: string; home
   const out: SessionHookHome[] = [];
   for (const f of found) {
     for (const mod of modules) {
-      const spec = (mod.defaults?.skillDirs ?? []).find((s) => (s.flavor ?? mod.kind) === f.kind && s.sessionHook);
-      if (spec) out.push({ harness: f.kind, hook: spec.sessionHook!, configDir: f.homeAbs });
+      const hook = (mod.defaults?.skillDirs ?? []).find((s) => (s.flavor ?? mod.kind) === f.kind && isSessionHookKind(s.sessionHook))?.sessionHook;
+      if (isSessionHookKind(hook)) out.push({ harness: f.kind, hook, configDir: f.homeAbs });
     }
   }
   return out;
