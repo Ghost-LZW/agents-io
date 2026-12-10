@@ -1,6 +1,7 @@
 # agents-io 不变量清单
 
 > 状态：2026-10-10 初版，对应 `docs/ROADMAP.md` §1 原则 4（承诺可检验）与 §3。来源：各设计文档、决定 1–12、代码注释与行为。代码位置以写作时的 `main` 为准（`c52bad5` 加上未提交的文档改动），行号会漂移，以函数名为准。
+> 下面的带日期说明到 2026-12-10 为止，不再追加（决定 18）：之后的变化看 git 历史；各条的承诺与状态写的是现在。`invariants:check` 在 gate 与 CI 里只报告。
 > 2026-10-11：决定 14 加入 18 个编号（PR、CN、HC、SE、CT、RQ-5、OB、RT、RN、IN-7、TP、MD、LA-3，来源 `docs/design/test-suite-review/` §3.2），代码位置按当日 `main` 读过；实施时又加了 CF-7（监听的授权）、CF-8（飞书平台需求清单），两组测试原来守着它们却没有编号。每条"不成立"都有带编号的 `it.fails`（LN-4 只有 `it.todo`，假 harness 复现不了）。
 > 2026-10-11：agent 通信地基（`docs/design/agent-messaging/`，决定 13）加入 ID-7、ID-8、EX-5、EX-6、IN-8、CF-9；ID-2、EX-2 改为成立（EX-2 仍有 `live_say` 一条不成立）。
 > 2026-10-11：不成立积压清完（IN-1、IN-5、EX-2、LN-4 改为成立，`it.fails` 全部改成 `it`，LN-4 的 `it.todo` 用迟报 `live.ended` 的假 harness 复现并修好）；`pnpm invariants:check` 有漂移即非零退出（决定 14）。

@@ -218,3 +218,11 @@
 - **版本**（owner）：低于最老的已验证版本线（`SUPPORTED_CODEX_LINES[0]`，0.160）照旧明确拒绝（`UnsupportedCodexVersionError`，文字不变）；已验证的线照旧、不告警；更新的、没验证过的版本（0.172、0.180、1.x，以及两条已验证线之间的）照常运行，每个适配器告警一次：守护进程日志一条 warn（第一次连上时，通常是启动时的 probe），第一个会话的事件流里一条 detail 级的 `notice`，文字说出版本、已验证的线，并指向 `harness/codex/scripts/gen-types.sh`。读不出版本（`initialize` 的回答没有可解析的 `userAgent`）也照常运行并告警，`probe` 报 `unknown`。`allowUnknownVersion: true` 仍是"什么版本都跑、不告警"；新增 `strictVersion: true`（要显式打开）恢复以前的做法：没验证过的、读不出的都拒绝。两者都给时 `allowUnknownVersion` 优先。
 - **协议不卡死**（owner）：每个服务端请求都在有限时间内得到答复；不认识的通知不让会话结束。具体做法依原则自决，承诺写成 INVARIANTS HC-9：适配器不处理的方法立即答 `-32601`（照旧）；没有 thread 的请求立即答错误，记成这个连接上各会话的 `native`；发给还没登记的 thread 的请求最多等 10 秒（或缓存满 256 条），之后答 `-32603`，别的客户端已经答了的（`serverRequest/resolved`）不再答；审批请求带着不认识的字段或决定种类时照常打开，只给能映射回去的决定（0.171 的 `humanCommand` 只给一次性的决定）；参数完全读不了的答这种请求的拒绝，记 `native` 和一条 `notice`，这一轮接着走；通知映射抛错时记 `native` 和一条 detail 级 `notice`，会话照常；RPC 层的处理函数抛错不再传到传输层。
 - **不变**：已验证的线上，事件流、帧、错误码与文字都不变；验证一条新线的做法照旧（`harness/codex/README.md`"Supporting a new codex line"）：告警说的是"没验证过"，不是"支持了"。
+
+## 决定 18：文档不挡合并
+
+日期：2026-12-10。owner 问为什么每个修复都要 15 到 50 分钟。修订决定 14 的"`check` 有漂移即报错"。
+
+- **变更记录就是 git**：改动不再往 `docs/HOSTS.md` §4.5 之类的带日期条目、`docs/INVARIANTS.md` 开头的带日期说明里追加；已有的留着，不再加新的。对宿主可见的协议变化照旧写进它所在的那一节（那一节说的就是现在的协议）。
+- **不变量与 schema 漂移只报告**：`pnpm invariants:check` 与 `pnpm schema:check` 在 `pnpm gate` 里和 CI 里只报告（gate 的汇总写 `REPORT`，不算失败），不挡合并；单独跑时退出码照旧，看到了就顺手修。
+- **设计文档在设计变了时改**，不是每个改动都改。

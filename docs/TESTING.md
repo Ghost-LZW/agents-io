@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | `core` | `*.test.ts` | 守着 INVARIANTS 里某条承诺的测试；每个测试名都带 `#编号` | `pnpm test:core` | 每次改动 |
 | `local` | `*.local.test.ts` | 功能路径上便宜的测试（渲染、配置解析、适配器内部映射），没有承诺 | `pnpm test:local` | 与 core 一起 |
-| `e2e` | `*.e2e.test.ts` | 起子进程、靠真实计时或轮询、跨很多层的冒烟；同样带编号 | `pnpm test:e2e` | 合并到 `main` 之前 |
+| `e2e` | `*.e2e.test.ts` | 起子进程、靠真实计时或轮询、跨很多层的冒烟；同样带编号 | `pnpm test:e2e` | 碰到它守的路径时；合并后的总门禁 |
 | `live` | `*.live.test.ts` | 真实飞书、IMAP、Claude Code、Codex、ACP agent；没有对应环境变量时跳过 | `pnpm test:live` | 改通道或 harness 适配器、发布前，手动 |
 
 `pnpm test` = core + local。测试直接跑源码（vitest 把 `@agents-io/*` 指向各包的 `src/`；起子进程的 fixture 用 `scripts/source-loader.mjs`），不需要先 `pnpm build`。live 的门：`LARK_APP_ID` + `LARK_APP_SECRET` + `LARK_TEST_CHAT_ID`、`MAIL_LIVE_IMAP_HOST`、`AGENTS_IO_LIVE_CLAUDE=1`、`AGENTS_IO_LIVE_CODEX=1`、`AGENTS_IO_LIVE_ACP=1` + `AIO_ACP_COMMAND`（ACP agent 的程序，装法见 `docs/E2E.md` §1.6）。
@@ -35,7 +35,7 @@
 
 `scripts/invariants.mjs` 只读文本，不跑测试：
 
-- `pnpm invariants:check`（一致性场景的头部也算标签，见上一节）：标签指向不存在的编号；没有任何测试的编号；core 里没有标签的测试；标了"不成立"却没有 `it.fails` 的编号；INVARIANTS 里引用了、但已经不存在的测试名；没有运行器跑的场景文件（上一节）。任何一项都是错误，退出码 1（决定 14；2026-10-11 积压清完后由警告改为报错）。
+- `pnpm invariants:check`（一致性场景的头部也算标签，见上一节）：标签指向不存在的编号；没有任何测试的编号；core 里没有标签的测试；标了"不成立"却没有 `it.fails` 的编号；INVARIANTS 里引用了、但已经不存在的测试名；没有运行器跑的场景文件（上一节）。单独跑时任何一项都让退出码为 1；在 `pnpm gate` 与 CI 里它只报告，不挡合并（决定 18）。
 - `pnpm invariants:affected [文件…]`：不给文件时取相对 `main` 的改动。按 INVARIANTS 各条"实现"里写的文件找出受影响的编号，列出每个编号在各层的测试数，打印要跑的 vitest 命令；没有任何编号提到的源文件也列出来（要么它不承担承诺，要么清单漏了一条）。
 - `node scripts/invariants.mjs list [编号…]`：每个编号下的测试。
 
@@ -50,7 +50,8 @@
 
 1. 改之前：`pnpm invariants:affected <要改的文件>`，读命中的那几节 INVARIANTS。
 2. 迭代中：跑受影响编号的 core 测试（`affected` 打印的命令），以及 `pnpm test`（core + local）和 `pnpm boundaries:check`。
-3. **合并到 `main` 之前必须跑通本地总门禁：`pnpm gate`。** 它是唯一的前置门禁命令，按顺序以受限 worker 数和超时上限跑完：`pnpm build`、schema 漂移检查（`pnpm schema:check`）、`pnpm invariants:check`、`pnpm boundaries:check`、全量 `core` / `local` / `e2e` 测试套件（以及 PATH 上有 `go` 时 `persona-plugin` 的 `gofmt` / `go vet` / `go test`）。不允许只跑受影响子集就合并，也不允许把其他文件的红灯当作"不相关"跳过；必须整条 `pnpm gate` 全绿才能合并。
+3. **合并之前**：`pnpm typecheck`（或 `pnpm build`）和改动碰到的测试。**总门禁 `pnpm gate` 在合并之后对 `main` 跑**：按顺序以受限 worker 数和超时上限跑完 `pnpm build`、schema 漂移检查（`pnpm schema:check`）、`pnpm invariants:check`、`pnpm boundaries:check`、全量 `core` / `local` / `e2e` 测试套件（以及 PATH 上有 `go` 时 `persona-plugin` 的 `gofmt` / `go vet` / `go test`）。schema 漂移与不变量只报告（汇总里是 `REPORT`），不算失败；别的红了，`main` 红了就立刻修（往前修或回退）。
+   文档不挡合并（决定 18）：变更记录就是 git，不往 HOSTS、INVARIANTS 的带日期条目里追加；设计文档在设计变了时才改。
 4. **core 红了 = 可能打破了一条承诺。** 先读那条不变量。是有意改变承诺的，先改 INVARIANTS（和相关决定），再改测试；不允许只改断言让它变绿。确实是测试写错了的，要能说清为什么。
 5. **local 红了 = 一个细节变了。** 确认是有意改的，就删掉或重写这个测试；它不是信任的来源。
 6. 改了通道或 harness 适配器：列出要跑的 live 项（`pnpm test:live` 加对应环境变量、`pnpm e2e --only …`（即 `aio-e2e`，`packages/daemon-e2e`）、`docs/E2E.md` 的手工步骤）交给人，写明没跑。Codex 或 ACP 适配器写出的帧有意变了时，录下的 transcript 的回放（`harness/codex/test/transcripts.test.ts`、`harness/acp/test/transcripts.test.ts`）会红：重新录也列给人（要真模型）。

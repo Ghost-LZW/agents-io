@@ -1,6 +1,6 @@
 name: CI
 
-# The quality gates from docs/TESTING.md: typecheck, core + local, invariants, e2e; and the
+# The quality gates from docs/TESTING.md: typecheck, core + local, e2e, invariants (reported only); and the
 # core-slimming boundary guard (docs/design/core-slimming §6: its baseline only goes down).
 # The live tier (real Lark, IMAP, Claude Code, Codex) needs credentials and stays out of CI.
 on:
@@ -41,8 +41,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm test
 
-      - name: invariants
+      # Reported, not enforced: a document out of step with the tests never blocks a merge (docs/TESTING.md).
+      - name: invariants (report)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true
         run: pnpm invariants:check
 
       # Reads the sources only (no build): no core file imports a module or names a concrete one.
