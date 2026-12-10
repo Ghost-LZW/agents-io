@@ -11,7 +11,7 @@ import { ScreenWatch } from '../../src/observe/watch.js';
  * open is resolved); and a status read before a turn ended opens none either.
  */
 
-const WIDTH = 60;
+const WIDTH = 72;
 /** Terminal cells of a plain line (CJK wide, the rest narrow): the test pads the main column by them. */
 const cellsOf = (s: string) => [...s].reduce((n, ch) => n + (/[　-鿿＀-｠]/.test(ch) ? 2 : 1), 0);
 const pad = (s: string) => {
