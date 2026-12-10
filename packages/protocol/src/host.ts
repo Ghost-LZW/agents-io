@@ -760,6 +760,78 @@ export const BackendsForget = Type.Object({ ...Req('backends.forget'), backend: 
 export type BackendsForget = Static<typeof BackendsForget>;
 
 /**
+ * Explicit allowlist of capabilities a scoped client key (`aioc_<id>_<secret>`, feature `client.keys`,
+ * INVARIANTS CK-1..CK-4) may exercise over `/ws`. A key with an empty scope list can do nothing.
+ */
+export const CLIENT_KEY_SCOPES = [
+  'machines:read',
+  'models:read',
+  'sessions:create',
+  'sessions:read',
+  'sessions:control',
+  'sessions:files',
+  'blobs:put',
+  'waits',
+  'tell:owner',
+] as const;
+
+export const ClientKeyScope = Type.Union([
+  Type.Literal('machines:read'),
+  Type.Literal('models:read'),
+  Type.Literal('sessions:create'),
+  Type.Literal('sessions:read'),
+  Type.Literal('sessions:control'),
+  Type.Literal('sessions:files'),
+  Type.Literal('blobs:put'),
+  Type.Literal('waits'),
+  Type.Literal('tell:owner'),
+]);
+export type ClientKeyScope = Static<typeof ClientKeyScope>;
+
+/**
+ * Optional bounds on `sessions:create` (and `session.config.set`) for a scoped client key,
+ * always intersected with the target agent's configured `sessionParams` and tenant policy.
+ */
+export const ClientKeyBounds = Type.Object(
+  {
+    /** Allowed configured interactive agent names; omitted allows any configured agent whose sessionParams permit the call. */
+    agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Allowed machines (`"*"` or explicit names), intersected with `agent.sessionParams.machines`. */
+    machines: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
+    /** Allowed working-directory roots, intersected with `agent.sessionParams.cwdRoots` (local) and executor `cwdRoots` (remote). */
+    cwdRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Allowed harness instance names or harness kinds, intersected with `agent.sessionParams.models`. */
+    harnesses: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** Allowed model names (`"*"` or explicit names), intersected with `agent.sessionParams.models`. */
+    models: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
+    /** Allowed permission profiles (`"restricted"`, `"bypass"`, etc.); omitted defaults to `["restricted"]`. */
+    permissionModes: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  },
+  { additionalProperties: false },
+);
+export type ClientKeyBounds = Static<typeof ClientKeyBounds>;
+
+/** Scoped client key administration (CK-1): host token only; backend keys and client keys get `forbidden`. */
+export const ClientsList = Type.Object({ ...Req('clients.list') });
+export type ClientsList = Static<typeof ClientsList>;
+
+/**
+ * Issue, rotate or revoke a scoped client key (`aioc_<id>_<secret>`).
+ * `issue`: creates a new key with the explicit `scopes` allowlist (and optional `bounds` / `label`); `key_exists` if already present.
+ * `rotate`: replaces the key secret at once, closing live connections; `unknown_client` if absent.
+ * `revoke`: deletes the key and closes live connections.
+ */
+export const ClientsKey = Type.Object({
+  ...Req('clients.key'),
+  client: Type.String({ minLength: 1, maxLength: 64 }),
+  op: Type.Union([Type.Literal('issue'), Type.Literal('rotate'), Type.Literal('revoke')]),
+  scopes: Type.Optional(Type.Array(ClientKeyScope)),
+  bounds: Type.Optional(ClientKeyBounds),
+  label: Type.Optional(Type.String({ maxLength: 200 })),
+});
+export type ClientsKey = Static<typeof ClientsKey>;
+
+/**
  * Blobs over the host protocol (feature `blobs`; HOSTS §4.13, PB-6). With the host token: the
  * daemon's shared blob store. With a backend's key: only the media of the items routed to it and
  * the bytes it uploaded itself; any other ref answers like one nothing holds.
@@ -844,7 +916,7 @@ export const TenantRemove = Type.Object({ ...Req('tenant.remove'), name: TenantN
 export const HostSlotsStatusRequest = Type.Object({ ...Req('host.slots.status') });
 export type HostSlotsStatusRequest = Static<typeof HostSlotsStatusRequest>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, SchedulePause, ScheduleResume, TimersList, TimerPause, TimerResume, TimerCancel, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, SchedulePause, ScheduleResume, TimersList, TimerPause, TimerResume, TimerCancel, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, ClientsList, ClientsKey, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1173,7 +1245,7 @@ export type TimersChanged = Static<typeof TimersChanged>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, TimersChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'clients.list', 'clients.key', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'timers.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1618,6 +1690,39 @@ export type BackendsKeyResult = Static<typeof BackendsKeyResult>;
 export const BackendsForgetResult = Type.Object({ backend: Type.String(), items: Type.Number(), routes: Type.Number(), closed: Type.Number() });
 export type BackendsForgetResult = Static<typeof BackendsForgetResult>;
 
+/** One scoped client key as `clients.list` shows it: id, keyId (hash prefix), scopes, bounds, timestamps and live connections; never the secret. */
+export const ClientKeyInfo = Type.Object({
+  id: Type.String(),
+  keyId: Type.String(),
+  scopes: Type.Array(ClientKeyScope),
+  bounds: Type.Optional(ClientKeyBounds),
+  label: Type.Optional(Type.String()),
+  createdAt: Type.Number(),
+  rotatedAt: Type.Optional(Type.Number()),
+  connections: Type.Integer({ minimum: 0 }),
+});
+export type ClientKeyInfo = Static<typeof ClientKeyInfo>;
+
+export const ClientsListResult = Type.Object({ clients: Type.Array(ClientKeyInfo) });
+export type ClientsListResult = Static<typeof ClientsListResult>;
+
+/** `clients.key`: `key` is returned ONLY on `issue` and `rotate`, this once; the daemon stores only its SHA-256. */
+export const ClientsKeyResult = Type.Object({
+  client: Type.String(),
+  op: Type.Union([Type.Literal('issue'), Type.Literal('rotate'), Type.Literal('revoke')]),
+  key: Type.Optional(Type.String()),
+  keyId: Type.Optional(Type.String()),
+  scopes: Type.Optional(Type.Array(ClientKeyScope)),
+  bounds: Type.Optional(ClientKeyBounds),
+  label: Type.Optional(Type.String()),
+  createdAt: Type.Optional(Type.Number()),
+  rotatedAt: Type.Optional(Type.Number()),
+  revoked: Type.Optional(Type.Boolean()),
+  /** Live `/ws` connections of this client key that were closed. */
+  closed: Type.Integer({ minimum: 0 }),
+});
+export type ClientsKeyResult = Static<typeof ClientsKeyResult>;
+
 /** `blob.stat`: the blob's size in bytes, or `null` (not held, or not one this key may read). Never the stored mime or name. */
 export const HostBlobStatResult = Type.Union([Type.Object({ size: Type.Integer() }), Type.Null()]);
 export type HostBlobStatResult = Static<typeof HostBlobStatResult>;
@@ -1774,6 +1879,8 @@ export const HOST_RESULT_VALUES = {
   'backends.list': BackendsListResult,
   'backends.key': BackendsKeyResult,
   'backends.forget': BackendsForgetResult,
+  'clients.list': ClientsListResult,
+  'clients.key': ClientsKeyResult,
   'blob.stat': HostBlobStatResult,
   'blob.get': HostBlobGetResult,
   'blob.put': HostBlobPutResult,

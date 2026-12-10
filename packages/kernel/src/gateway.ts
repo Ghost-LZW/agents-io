@@ -78,6 +78,12 @@ import {
   type ConfigFollowStatus,
   type ReplayProgress,
   type BackendAccess,
+  type ClientKeyBounds,
+  type ClientKeyInfo,
+  type ClientKeyScope,
+  type ClientsKeyResult,
+  type ClientsListResult,
+  type HostBlobPut,
   type DispatchRecord,
   type DispatchState,
   type DispatchWaiter,
@@ -362,6 +368,16 @@ import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleLi
 import { ConfigFileWatcher } from './config-watcher.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
+import { checkClientKeyCreateBounds, DEFAULT_CLIENT_KEY_PERMISSION_MODES, localPathUnderRoots, normalizeRemotePath, remotePathUnderRoots } from './client-key-gate.js';
+import {
+  ClientBlobs,
+  ClientKeyError,
+  ClientKeyLimiter,
+  ClientKeys,
+  clientKeyIdOfOrigin,
+  type ClientKeyLimitsOverride,
+  type VerifiedClientKey,
+} from './client-keys.js';
 import { tenantChannelModuleMeta, type ChannelRegistry, type DefaultEvidence } from './channel-registry.js';
 import type { HarnessRegistry } from './harness-registry.js';
 import type { ImportConfigModules } from './config-modules.js';
@@ -527,6 +543,8 @@ export interface GatewayOptions {
   hostPush?: { timeoutMs?: number; retryMs?: number };
   /** Blobs over the host protocol (PB-6): the clock and the limits of backends' staged uploads (tests). */
   hostBlobs?: HostBlobsLimits;
+  /** Scoped client keys (CK-4): override connection, frame-rate, and blob byte limits (tests). */
+  clientKeys?: ClientKeyLimitsOverride;
   /** Serve the console API per `config.console` (default false; `aio serve` turns it on unless `console.enabled` is false); it needs `consoleFactory`. */
   console?: boolean;
   /**
@@ -1040,6 +1058,12 @@ export class Gateway {
   readonly backends: BackendKeys;
   /** Blobs over the host protocol (`blob.*`): the shared store for the host token, a backend's own view for its key (PB-6). */
   readonly hostBlobs: HostBlobs;
+  /** CK-1: scoped client keys (`aioc_<id>_<secret>`, digests only) in the log's database. */
+  readonly clientKeys: ClientKeys;
+  /** CK-4: per-key and total connection and frame-rate limits for scoped client keys. */
+  readonly clientKeyLimiter: ClientKeyLimiter;
+  /** CK-4: per-key and total bounded blob staging for scoped client keys. */
+  readonly clientBlobs: ClientBlobs;
   /** Built instance adapters, by instance name (lazily, on first use). */
   private readonly instances = new Map<string, HarnessAdapter>();
   /** What the factories of `use: "module"` instances returned, by instance name (loaded at start). */
@@ -1209,8 +1233,20 @@ export class Gateway {
       log: (level, msg, data) => this.log(level, msg, data),
       ...o.hostBlobs,
     });
+    this.clientKeys = new ClientKeys(this.records, o.clientKeys?.now);
+    this.clientKeyLimiter = new ClientKeyLimiter(o.clientKeys);
+    this.clientBlobs = new ClientBlobs({
+      store: this.blobs,
+      uploadsDir: join(c.blobs.dir, 'client-uploads'),
+      limits: this.clientKeyLimiter.limits,
+      log: (level, msg, data) => this.log(level, msg, data),
+      ...(o.clientKeys?.now ? { now: o.clientKeys.now } : {}),
+    });
     // Uploads that expired while the daemon was down go now; the rest on the hourly sweep.
-    if (!o.restoreOnly) void this.hostBlobs.sweep();
+    if (!o.restoreOnly) {
+      void this.hostBlobs.sweep();
+      void this.clientBlobs.sweep();
+    }
     for (const id of this.backends.pruneUnconfigured()) this.log('warn', `backend ${id} is no longer in the config: its keys are revoked (its queue items, cursor and send grants are kept; aio backend forget ${id} removes them)`);
     // Every topic change is recorded (topic.changed) in the session left and the one now current.
     this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch), log: (level, msg) => this.log(level, msg), onRestoreFailure: (f) => this.recordRestoreFailure(f) });
@@ -1319,8 +1355,18 @@ export class Gateway {
         return base.resolve(req, ctx, extra);
       },
       // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
-      control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
-      watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
+      // Scoped client keys (CK-3) may only control sessions they created, and never manage watches.
+      control: async (a) => {
+        if (isHostOrigin(a.origin)) return 'allow';
+        const cid = clientKeyIdOfOrigin(a.origin);
+        if (cid !== undefined) return this.ownsClientSession(cid, a.sessionKey) ? 'allow' : 'deny';
+        return base.control(a);
+      },
+      watch: async (a) => {
+        if (isHostOrigin(a.by)) return 'allow';
+        if (clientKeyIdOfOrigin(a.by) !== undefined) return 'deny';
+        return base.watch(a);
+      },
       ...o.policy,
     } as FullPolicy;
     this.policy = {
@@ -1605,6 +1651,7 @@ export class Gateway {
         put: (f, backend) => this.hostBlobs.put(f, backend),
       },
       backendsAdmin: { list: () => ({ ok: true, value: this.backendsList() }), key: (id, op, access) => this.backendKey(id, op, access), forget: (id) => this.backendForget(id) },
+      clientsAdmin: { list: () => ({ ok: true, value: this.clientsList() }), key: (id, op, opts) => this.clientKey(id, op, opts) },
       answerOnBehalf: c.policy.answerOnBehalf,
       log: (level, msg, data) => this.log(level, msg, data),
       onScope: () => this.leaveScopedLives(),
@@ -3317,9 +3364,13 @@ export class Gateway {
           const b = this.backends.verify(token);
           return b ? { id: b.id, access: b.access } : undefined;
         },
+        clientOf: (token) => this.clientKeys.verify(token),
+        reserveClientConnection: (id) => this.clientKeyLimiter.reserveConnection(id),
+        attachClientPeer: (peer, info) => this.clientKeyLimiter.attachPeer(peer, info),
         status: () => this.adminStatus(),
         queue: () => this.adminQueue(),
         backends: { list: () => this.backendsList(), key: (id, op, access) => this.backendKey(id, op, access), forget: (id) => this.backendForget(id) },
+        clients: { list: () => this.clientsList(), key: (id, op, opts) => this.clientKey(id, op, opts) },
         sessions: () => this.adminSessions(),
         explain: (id) => this.router.explain(id),
         scopes: {
@@ -3672,6 +3723,120 @@ export class Gateway {
     if (id in (this.o.config.backends ?? {})) this.hostQueue.register(`backend:${id}`, id);
     if (r.items || r.routes || closed) this.log('info', `backend ${id} forgotten: ${r.items} queue item(s) and ${r.routes} conversation grant(s) removed${closed ? `, ${closed} connection(s) closed` : ''}`);
     return { ok: true, value: { backend: id, items: r.items, routes: r.routes, closed } satisfies BackendsForgetResult };
+  }
+
+  // ---- Scoped client keys (CK-1..CK-4) -----------------------------------
+
+  /** `clients.list` (CK-1): every scoped client key's metadata (never secrets or full digests). */
+  clientsList(): ClientsListResult {
+    const clients: ClientKeyInfo[] = this.clientKeys.list().map((k) => ({
+      id: k.id,
+      keyId: k.keyId,
+      scopes: [...k.scopes],
+      ...(k.bounds !== undefined ? { bounds: k.bounds } : {}),
+      ...(k.label !== undefined ? { label: k.label } : {}),
+      createdAt: k.createdAt,
+      ...(k.rotatedAt !== undefined ? { rotatedAt: k.rotatedAt } : {}),
+      connections: this.clientKeyLimiter.connectionsOf(k.id),
+    }));
+    return { clients };
+  }
+
+  /**
+   * `clients.key` (CK-1): issue, rotate, or revoke a scoped client key (`aioc_<id>_<secret>`).
+   * The secret is returned ONLY in the response of `issue` / `rotate`, never logged or persisted.
+   * Rotating or revoking closes every live `/ws` connection of that key at once.
+   */
+  clientKey(
+    id: string,
+    op: 'issue' | 'rotate' | 'revoke',
+    opts: { scopes?: readonly ClientKeyScope[]; bounds?: ClientKeyBounds; label?: string } = {},
+  ): Outcome {
+    try {
+      if (op === 'revoke') {
+        const had = this.clientKeys.revoke(id);
+        const closed = this.clientKeyLimiter.dropKey(id, 'client key revoked');
+        this.clientBlobs.forget(id);
+        this.waits.revokeClient(id);
+        this.records.delClientOps(`client:${id}`);
+        this.log('info', `client key ${id}: ${had ? 'revoked' : 'revoke (not found)'}${closed ? `; ${closed} connection(s) closed` : ''}`);
+        return { ok: true, value: { client: id, op, revoked: had, closed } satisfies ClientsKeyResult };
+      }
+      if (op === 'rotate') {
+        const k = this.clientKeys.rotate(id);
+        const closed = this.clientKeyLimiter.dropKey(id, 'client key rotated');
+        this.clientBlobs.dropParts(id);
+        this.log('info', `client key ${id}: rotated (key id ${k.keyId})${closed ? `; ${closed} connection(s) closed` : ''}`);
+        return {
+          ok: true,
+          value: {
+            client: id,
+            op,
+            key: k.key,
+            keyId: k.keyId,
+            scopes: k.scopes,
+            ...(k.bounds !== undefined ? { bounds: k.bounds } : {}),
+            ...(k.label !== undefined ? { label: k.label } : {}),
+            createdAt: k.createdAt,
+            ...(k.rotatedAt !== undefined ? { rotatedAt: k.rotatedAt } : {}),
+            closed,
+          } satisfies ClientsKeyResult,
+        };
+      }
+      const k = this.clientKeys.issue(id, {
+        scopes: opts.scopes ?? [],
+        ...(opts.bounds !== undefined ? { bounds: opts.bounds } : {}),
+        ...(opts.label !== undefined ? { label: opts.label } : {}),
+      });
+      this.log('info', `client key ${id}: issued (key id ${k.keyId}, ${k.scopes.length} scope(s))`);
+      return {
+        ok: true,
+        value: {
+          client: id,
+          op,
+          key: k.key,
+          keyId: k.keyId,
+          scopes: k.scopes,
+          ...(k.bounds !== undefined ? { bounds: k.bounds } : {}),
+          ...(k.label !== undefined ? { label: k.label } : {}),
+          createdAt: k.createdAt,
+          closed: 0,
+        } satisfies ClientsKeyResult,
+      };
+    } catch (e) {
+      if (e instanceof ClientKeyError) return fail(e.code, e.message);
+      throw e;
+    }
+  }
+
+  /** LocalHost hook: verify a live `/ws` client key is still current (CK-1). */
+  clientKeyCurrent(id: string, keyId: string): VerifiedClientKey | undefined {
+    return this.clientKeys.current(id, keyId);
+  }
+
+  /** LocalHost hook: enforce per-key and total frame rate limits (CK-4). */
+  checkClientKeyFrameRate(id: string): { ok: true } | { ok: false; scope: 'per_key' | 'total'; message: string } {
+    return this.clientKeyLimiter.checkFrameRate(id);
+  }
+
+  /** LocalHost hook: true iff `sessionKey` was created by the current generation of scoped client key `clientId` and remains exclusively held by it (CK-3, CK-4). */
+  ownsClientSession(clientId: string, sessionKey: string): boolean {
+    const rec = this.placeRecord(sessionKey);
+    const principal = `client:${clientId}`;
+    if (rec?.creator !== principal) return false;
+    const gen = this.clientKeys.generationOf(clientId);
+    if (gen === undefined || rec.creatorGen !== gen) return false;
+    return this.sessionHolder(sessionKey, this.ownerPrincipals()) === principal;
+  }
+
+  /** LocalHost hook: stage a blob uploaded by scoped client key `clientId` (CK-4). */
+  clientBlobPut(clientId: string, f: HostBlobPut): Promise<Outcome> {
+    return this.clientBlobs.put(clientId, f);
+  }
+
+  /** LocalHost hook: detach a closed `/ws` client key connection and free its slot (CK-4). */
+  detachClientPeer(peer: Peer): void {
+    this.clientKeyLimiter.detachPeer(peer);
   }
 
   /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), topic, run id, last event time — all from the index and in-memory tables (SI-1: no whole-log read). */
@@ -4977,7 +5142,23 @@ export class Gateway {
         // downgraded session nor breaks an owner-upgraded session on a fixed-profile harness (`ID-6`, `WN-3`),
         // and never let `agent.profile` upgrade a non-owner turn under `policy.agentOwner` (`TN-7`).
         const isSelfWake = draft.inputs.length > 0 && draft.inputs.every((i) => trustedWakeStanding(i)?.kind === 'self');
-        const forcePolicyProfile = isSelfWake || (this.o.config.policy.agentOwner && p.profile === 'restricted');
+        // CK-3 defense-in-depth: never let `agent.profile` escalate a client-key turn beyond the key's allowed permissionModes.
+        const clientInputs = draft.inputs.map((i) => clientKeyIdOfOrigin(i.origin)).filter((x): x is string => x !== undefined);
+        let clientDisallowsAgentProfile = false;
+        if (clientInputs.length > 0 && agent.profile !== undefined) {
+          for (const cid of clientInputs) {
+            const ck = this.clientKeys.getById(cid);
+            const allowed = ck?.bounds?.permissionModes ?? DEFAULT_CLIENT_KEY_PERMISSION_MODES;
+            if (!allowed.includes(agent.profile)) {
+              clientDisallowsAgentProfile = true;
+              break;
+            }
+          }
+        }
+        const forcePolicyProfile =
+          isSelfWake ||
+          clientDisallowsAgentProfile ||
+          (this.o.config.policy.agentOwner && p.profile === 'restricted');
         return { ...agentRun(agent, inst), profile: forcePolicyProfile ? p.profile : (agent.profile ?? p.profile) };
       },
     };
@@ -8515,6 +8696,17 @@ ${a.summary}` }],
       if (chosen.length && grant === undefined) return refusal('launch_not_allowed', `only the owner chooses ${chosen.join(', ')} for agent ${agent.name}'s sessions (its sessionParams.models is not set)`, { fields: chosen });
       if (typeof set.model === 'string' && (grant === '*' ? set.model.startsWith('id:') : !grant!.includes(set.model)))
         return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model ${set.model}`, { fields: ['model'], model: set.model });
+      const clientId = clientKeyIdOfOrigin(origin);
+      if (clientId !== undefined) {
+        const ck = this.clientKeys.getById(clientId);
+        const bm = ck?.bounds?.models;
+        if (bm !== undefined && typeof set.model === 'string') {
+          const okModel = bm === '*' ? !set.model.startsWith('id:') : bm.includes(set.model);
+          if (!okModel) {
+            return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use model ${set.model}`, { fields: ['model'], model: set.model });
+          }
+        }
+      }
     }
     const o: KernelRunOverrides = {};
     let takenAsId = false;
@@ -8551,6 +8743,44 @@ ${a.summary}` }],
     }
     if (set.effort !== undefined) o.effort = set.effort;
     if (set.mode !== undefined) o.mode = set.mode;
+    const cfgClientId = clientKeyIdOfOrigin(origin);
+    if (cfgClientId !== undefined) {
+      const ckBounds = this.clientKeys.getById(cfgClientId)?.bounds;
+      const merged = mergeRunOverride(this.runOverride(key), o);
+      let nextRun: ReturnType<Gateway['sessionRun']> | undefined;
+      try {
+        nextRun = this.sessionRun(key, merged);
+      } catch {
+        nextRun = undefined;
+      }
+      if (nextRun) {
+        if (ckBounds?.harnesses !== undefined) {
+          const parsedInst = parsePlacedInstance(nextRun.harness);
+          const targetName = parsedInst?.target ?? nextRun.harness;
+          const allowed = ckBounds.harnesses.includes(targetName) || ckBounds.harnesses.includes(nextRun.harness) || ckBounds.harnesses.includes(nextRun.kind);
+          if (!allowed) {
+            return refusal('launch_not_allowed', `client key ${cfgClientId} is not allowed to use harness ${targetName}`, {
+              fields: ['harness'],
+              harness: targetName,
+            });
+          }
+        }
+        const allowedModes = ckBounds?.permissionModes ?? DEFAULT_CLIENT_KEY_PERMISSION_MODES;
+        const effectiveProfile =
+          merged.named?.profile ??
+          nextRun.profile ??
+          (nextRun.preset !== undefined ? this.namedRuns.get(nextRun.preset)?.profile : undefined) ??
+          agent.profile ??
+          agent.presetProfile ??
+          'restricted';
+        if (!allowedModes.includes(effectiveProfile)) {
+          return refusal('launch_not_allowed', `client key ${cfgClientId} is not allowed to use permission mode ${effectiveProfile}`, {
+            fields: ['permissionMode'],
+            permissionMode: effectiveProfile,
+          });
+        }
+      }
+    }
     // Plan mode only where the next turn's harness has it (`runConfig.set` stores it anyway, as it always did; the harness ignores it).
     if (set.mode === 'plan') {
       let plan = false;
@@ -10379,20 +10609,23 @@ ${a.summary}` }],
     const owners = this.ownerPrincipals();
     const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
+    const reqClientId = clientKeyIdOfOrigin(origin);
+    const mayReadSession = (k: string): boolean =>
+      reqClientId !== undefined ? this.ownsClientSession(reqClientId, k) : full || (principal !== undefined && this.sessionHolder(k, owners) === principal);
     let keys: string[];
     if (opts?.sessionKey !== undefined) {
       const k = opts.sessionKey;
       if (!this.isOurSession(k) || !this.sessionExists(k)) {
         return refusal('not_found', `no session ${k}`, { sessionKey: k });
       }
-      if (!full && (principal === undefined || this.sessionHolder(k, owners) !== principal)) {
+      if (!mayReadSession(k)) {
         return refusal('forbidden', `reading requests of ${k} is not allowed for ${principal ?? 'this caller'}`, { sessionKey: k, reason: 'not_holder' });
       }
       keys = [k];
     } else {
       keys = this.sessions('include', true)
         .map((s) => s.sessionKey)
-        .filter((k) => full || (principal !== undefined && this.sessionHolder(k, owners) === principal));
+        .filter((k) => mayReadSession(k));
     }
     const requests: OpenRequest[] = [];
     for (const k of keys) {
@@ -10408,7 +10641,7 @@ ${a.summary}` }],
     if (opts?.includeParked) {
       parked = this.requestWait
         .listParked(opts.sessionKey)
-        .filter((p) => this.isOurSession(p.sessionKey) && (full || (principal !== undefined && this.sessionHolder(p.sessionKey, owners) === principal)))
+        .filter((p) => this.isOurSession(p.sessionKey) && mayReadSession(p.sessionKey))
         .map((p) => {
           const agent = this.agentOfSession(p.sessionKey);
           const machine = this.placement(p.sessionKey)?.machine;
@@ -13759,6 +13992,11 @@ ${a.summary}` }],
    */
   async command(cmd: ClientCommand, origin: Origin, op?: Op): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'gateway is stopping');
+    // CK-3 defense-in-depth: a scoped client key may only issue commands against sessions it created and still holds.
+    const cmdClientId = clientKeyIdOfOrigin(origin);
+    if (cmdClientId !== undefined && cmd.type !== 'unsubscribe' && !this.ownsClientSession(cmdClientId, cmd.sessionKey)) {
+      return fail('forbidden', `client key "${cmdClientId}" may only control sessions it created (${cmd.sessionKey})`);
+    }
     // Feature `session.config`: `set_model` / `set_effort` are a run-config change (the function `session.config.set` goes through); no lane is opened for them.
     if (cmd.type === 'control' && (cmd.op === 'set_model' || cmd.op === 'set_effort')) {
       if (!this.isOurSession(cmd.sessionKey)) return fail('not_found', `no session ${cmd.sessionKey}`);
@@ -13788,6 +14026,11 @@ ${a.summary}` }],
     switch (cmd.type) {
       case 'input': {
         let content: ContentBlock[] = cmd.input.content;
+        const clientId = clientKeyIdOfOrigin(origin);
+        if (clientId !== undefined) {
+          const promoted = await this.clientBlobs.promoteContent(clientId, content);
+          if (!promoted.ok) return fail(promoted.code, promoted.message);
+        }
         if (this.tools && content.some((c) => c.type === 'event' && c.name === 'choice')) {
           // `/choose <id> <n>` from attach: the answer to an ask_choice, checked and filled in.
           try {
@@ -13796,11 +14039,12 @@ ${a.summary}` }],
             return fail('bad_choice', e instanceof ToolError ? e.message : (e as Error).message);
           }
         }
-        const source: InputSource = isHostOrigin(origin)
-          ? { kind: 'agents_api' }
-          : origin.kind === 'peer'
-            ? { kind: 'a2a' }
-            : { kind: 'owner_device' };
+        const source: InputSource =
+          isHostOrigin(origin) || clientId !== undefined
+            ? { kind: 'agents_api' }
+            : origin.kind === 'peer'
+              ? { kind: 'a2a' }
+              : { kind: 'owner_device' };
         const input: InputRecord = {
           inputId: inputId!,
           origin,
@@ -14709,6 +14953,19 @@ ${a.summary}` }],
     if (named !== undefined && (typeof named !== 'string' || !named || named.startsWith('run:'))) return refusal('invalid_frame', `${JSON.stringify(named)} is not a key a session is created under (run:… keys are task runs', run.start makes them)`, { sessionKey: named });
     const agent = this.createAgent(args.agent);
     if (!agent.ok) return agent;
+    // CK-3: scoped client keys may not pre-claim reserved or cross-prefix session keys (e.g. local:main, observe:*, channel routes).
+    const createClientId = clientKeyIdOfOrigin(origin);
+    if (createClientId !== undefined && named !== undefined) {
+      const prefix = `s:${agent.agent.name}:`;
+      const suffix = named.startsWith(prefix) ? named.slice(prefix.length) : '';
+      if (named === this.o.config.local.session || !named.startsWith(prefix) || !/^[A-Za-z0-9._-]{1,64}$/.test(suffix)) {
+        return refusal(
+          'forbidden',
+          `client key "${createClientId}" may only name sessionKey as ${prefix}<id> (alphanumeric, ".", "_", "-"; or omit sessionKey)`,
+          { sessionKey: named },
+        );
+      }
+    }
     const sessionKey = named ?? createdSessionKey(agent.agent.name, principal, args.opId);
     // An agent not in the config gets no agent row, so a named key must lead back to it (not by a module's or another agent's prefix).
     if (named !== undefined && !agent.agent.configured) {
@@ -14751,11 +15008,38 @@ ${a.summary}` }],
         }
       }
     }
+    const clientId = createClientId;
+    if (clientId !== undefined && args.input) {
+      const promoted = await this.clientBlobs.promoteContent(clientId, args.input.content);
+      if (!promoted.ok) return refusal(promoted.code, promoted.message);
+    }
+    // Re-check synchronously after async placePlan / promoteContent to close TOCTOU races that could otherwise inject args.input into a foreign session.
+    if (!prior) {
+      if (this.isOurSession(sessionKey) || this.sessionExists(sessionKey)) {
+        return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
+      }
+    } else if (clientId !== undefined && !this.ownsClientSession(clientId, sessionKey)) {
+      return refusal('forbidden', `client key "${clientId}" may only access sessions it created (${sessionKey})`, { sessionKey });
+    }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
     // Who created it is kept with its place (`PlaceRecord.creator`): it holds the session (`ControlArgs.holder`) while every turn there is its own.
     const creator = origin.principal?.id;
+    const creatorGen = clientId !== undefined ? this.clientKeys.generationOf(clientId) : undefined;
     if (created) {
-      this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
+      this.applyPlace(
+        sessionKey,
+        {
+          ...plan!,
+          place: {
+            ...plan!.place,
+            ...(by !== undefined ? { by } : {}),
+            ...(creator !== undefined ? { creator } : {}),
+            ...(creatorGen !== undefined ? { creatorGen } : {}),
+          },
+        },
+        args.title,
+        principal,
+      );
       const bySession = explicitBy ?? agentBy;
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;
@@ -15006,6 +15290,37 @@ ${a.summary}` }],
     const modelPresetInst = modelPreset ? c.harnesses[modelPreset.harness] : undefined;
     const modelPresetLaunch = remoteLaunchOf(modelPresetInst);
     const machine = args.machine ?? modelPresetLaunch?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE;
+    // CK-3: check client-key agent/machine/model bounds early before querying any remote executor.
+    const clientId = clientKeyIdOfOrigin(origin);
+    const clientKeyBounds = clientId !== undefined ? this.clientKeys.getById(clientId)?.bounds : undefined;
+    if (clientId !== undefined) {
+      if (!agent.configured) {
+        return refusal('launch_not_allowed', `client key ${clientId} may only create sessions for configured agents`, { fields: ['agent'], agent: agent.name });
+      }
+      if (clientKeyBounds?.agents !== undefined && !clientKeyBounds.agents.includes(agent.name)) {
+        return refusal('launch_not_allowed', `client key ${clientId} is not allowed to create sessions for agent ${agent.name}`, {
+          fields: ['agent'],
+          agent: agent.name,
+          allowed: clientKeyBounds.agents,
+        });
+      }
+      if (clientKeyBounds?.machines !== undefined && clientKeyBounds.machines !== '*' && !clientKeyBounds.machines.includes(machine)) {
+        return refusal('launch_not_allowed', `client key ${clientId} is not allowed to place sessions on machine ${machine}`, {
+          fields: ['machine'],
+          machine,
+          allowed: clientKeyBounds.machines,
+        });
+      }
+      if (clientKeyBounds?.models !== undefined && args.model !== undefined) {
+        const okModel = clientKeyBounds.models === '*' ? !args.model.startsWith('id:') : clientKeyBounds.models.includes(args.model);
+        if (!okModel) {
+          return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use model ${args.model}`, {
+            fields: ['model'],
+            model: args.model,
+          });
+        }
+      }
+    }
     // What a caller that is not the owner may choose: the agent's `sessionParams` grant (session-launch §5.2), fail closed.
     const grant = agent.configured ? agent.sessionParams : undefined;
     const granted = (list: string[] | '*' | undefined, x: string) => list === '*' || (list?.includes(x) ?? false);
@@ -15073,6 +15388,30 @@ ${a.summary}` }],
       if (!('target' in u) || u.target !== args.harness)
         return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the instance ${args.harness}${'target' in u ? ` (this create runs on ${u.target} without it)` : ''}; name instance:${args.harness} there`, { fields: ['harness'], harness: args.harness });
     }
+    // CK-3: enforce client-key harness bounds BEFORE any local disk probe or remote executor query.
+    if (clientId !== undefined && clientKeyBounds?.harnesses !== undefined) {
+      if (args.harness !== undefined) {
+        const chosenKind = 'target' in harness ? harness.kind : undefined;
+        const okHarness = clientKeyBounds.harnesses.includes(args.harness) || (chosenKind !== undefined && clientKeyBounds.harnesses.includes(chosenKind));
+        if (!okHarness) {
+          return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use harness ${args.harness}`, {
+            fields: ['harness'],
+            harness: args.harness,
+            allowed: clientKeyBounds.harnesses,
+          });
+        }
+      } else if ('target' in harness) {
+        const okHarness = clientKeyBounds.harnesses.includes(harness.target) || clientKeyBounds.harnesses.includes(harness.kind);
+        if (!okHarness) {
+          return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use harness ${harness.target}`, {
+            fields: ['harness'],
+            harness: harness.target,
+            kind: harness.kind,
+            allowed: clientKeyBounds.harnesses,
+          });
+        }
+      }
+    }
     // On this machine a tab is opened by the local executor child's pane-only instance (never in this process).
     const child = local ? this.modules.placementMachines().find((x) => x.name === LOCAL_MACHINE) : undefined;
     // Feature `session.pane`: what the create asked (`pane`), else the target machine's `pane.default`
@@ -15105,6 +15444,17 @@ ${a.summary}` }],
     let modelContextWindow: number | undefined;
     const provider = this.modules.placementProvider();
     if (local) {
+      // CK-3: check client-key cwdRoots BEFORE checkLaunch so disallowed paths cannot be probed via error differences.
+      if (clientId !== undefined && clientKeyBounds?.cwdRoots !== undefined) {
+        const rawLocal = args.cwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd);
+        if (!rawLocal || !localPathUnderRoots(rawLocal, clientKeyBounds.cwdRoots)) {
+          return refusal('cwd_refused', `cwd ${rawLocal ?? '(unset)'} is outside client key ${clientId}'s allowed cwdRoots`, {
+            fields: ['cwd'],
+            ...(rawLocal !== undefined ? { path: rawLocal } : {}),
+            machine,
+          });
+        }
+      }
       if (args.cwd !== undefined) {
         if (owner) {
           const r = checkLocalCwd(args.cwd);
@@ -15115,6 +15465,16 @@ ${a.summary}` }],
           if (!r.ok) return refusal(r.code === 'bad_cwd' ? 'cwd_refused' : r.code, r.message, { path: args.cwd, machine });
           localCwd = r.launch.cwd;
         }
+        cwdShown = shortenHome(localCwd!);
+      } else if (!owner && grant?.cwdRoots !== undefined) {
+        // Ensure omitting `cwd` on a non-owner create cannot escape `agent.sessionParams.cwdRoots` via `c.cwd`.
+        const defaultLocal = agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd;
+        if (!defaultLocal) {
+          return refusal('cwd_refused', `agent ${agent.name} requires a cwd within its sessionParams.cwdRoots`, { fields: ['cwd'], machine });
+        }
+        const r = checkLaunch(agent, { cwd: defaultLocal }, () => undefined);
+        if (!r.ok) return refusal(r.code === 'bad_cwd' ? 'cwd_refused' : r.code, r.message, { path: defaultLocal, machine });
+        localCwd = r.launch.cwd;
         cwdShown = shortenHome(localCwd!);
       }
       if (wantPane !== undefined && wantPane !== false && mayPane && 'target' in harness && child?.state === 'ready' && (child.features ?? []).includes('pane') && provider?.query) {
@@ -15135,6 +15495,26 @@ ${a.summary}` }],
     } else {
       // No directory given on the agent's own machine: the preset's remoteCwd (if remote), else the agent instance's remoteCwd, else the machine's default.
       remoteCwd = args.cwd ?? (modelPresetLaunch?.machine === machine ? modelPresetLaunch.remoteCwd : undefined) ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined) ?? (agentLaunch?.machine === machine ? agentLaunch.remoteCwd : undefined);
+      // CK-3: normalize remoteCwd (blocking `~/..` escapes) and enforce client-key cwdRoots BEFORE querying the remote executor.
+      if (clientId !== undefined) {
+        if (remoteCwd !== undefined) {
+          const normalized = normalizeRemotePath(remoteCwd);
+          if (!normalized) {
+            return refusal('cwd_refused', `cwd ${remoteCwd} is invalid or escapes its root`, { fields: ['cwd'], path: remoteCwd, machine });
+          }
+          remoteCwd = normalized;
+        }
+        if (clientKeyBounds?.cwdRoots !== undefined) {
+          const candidate = remoteCwd ?? m.defaultCwd;
+          if (!candidate || !remotePathUnderRoots(candidate, clientKeyBounds.cwdRoots)) {
+            return refusal('cwd_refused', `cwd ${candidate ?? '(unset)'} is outside client key ${clientId}'s allowed cwdRoots`, {
+              fields: ['cwd'],
+              ...(candidate !== undefined ? { path: candidate } : {}),
+              machine,
+            });
+          }
+        }
+      }
       // Feature `session.pane`: the same question asks that machine's executor whether its herdr can open a tab for that kind there.
       const askPane = wantPane !== undefined && wantPane !== false && mayPane && (m.features ?? []).includes('pane') && 'target' in harness;
       if ((m.features ?? []).includes('query') && provider?.query) {
@@ -15219,6 +15599,27 @@ ${a.summary}` }],
       if (model.model !== undefined) run.model = model.model;
     }
     if (args.effort !== undefined) run.effort = args.effort;
+    if (clientId !== undefined) {
+      const effectiveCwd = local
+        ? (localCwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd))
+        : (remoteCwd ?? m.defaultCwd);
+      const presetProf = model?.ok && model.preset !== undefined ? this.namedRuns.get(model.preset)?.profile : undefined;
+      const effectiveProfile = modelProfile ?? presetProf ?? agent.profile ?? agent.presetProfile ?? 'restricted';
+      const refused = checkClientKeyCreateBounds({
+        clientId,
+        ...(clientKeyBounds !== undefined ? { bounds: clientKeyBounds } : {}),
+        agent: agent.name,
+        agentConfigured: agent.configured,
+        machine,
+        local,
+        ...(effectiveCwd !== undefined ? { effectiveCwd } : {}),
+        harnessTarget: harness.target,
+        harnessKind: harness.kind,
+        ...(args.model !== undefined ? { requestedModel: args.model } : {}),
+        effectiveProfile,
+      });
+      if (refused) return refused;
+    }
     return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}) };
   }
 
@@ -15691,11 +16092,17 @@ ${a.summary}` }],
     if (q.cwd !== undefined && !expandHome(q.cwd).startsWith('/')) return refusal('invalid_frame', `cwd ${q.cwd} is not absolute (or ~/…)`, { cwd: q.cwd });
     const owners = this.ownerPrincipals();
     const principal = origin.principal?.id;
+    const pastClientId = clientKeyIdOfOrigin(origin);
     const full = this.ownerOrHost(origin, owners);
     if (!full && principal === undefined) return refusal('forbidden', 'earlier sessions are listed for a known caller only');
     const machines = this.machines();
-    if (q.machine !== undefined && !machines.some((m) => m.name === q.machine))
+    const canListMachines = pastClientId === undefined || this.clientKeys.getById(pastClientId)?.scopes.has('machines:read') === true;
+    if (q.machine !== undefined && !machines.some((m) => m.name === q.machine)) {
+      if (!canListMachines) {
+        return refusal('machine_unknown', `no machine ${q.machine} here`, { machine: q.machine });
+      }
       return refusal('machine_unknown', `no machine ${q.machine} here (machines: ${machines.map((m) => m.name).join(', ')}; aio executor list)`, { machine: q.machine, machines: machines.map((m) => m.name) });
+    }
     let agent: AgentConfig | undefined;
     if (q.agent !== undefined) {
       const a = this.createAgent(q.agent);
@@ -15714,12 +16121,14 @@ ${a.summary}` }],
     // Only archived sessions (feature `session.archive`): only hosted ones are, so no native part is asked.
     const onlyArchived = q.archived === 'only';
     const nativeHere = !onlyArchived && (nativeMachine === undefined || nativeMachine === LOCAL_MACHINE) && (q.machine === undefined || q.machine === LOCAL_MACHINE);
-    if (nativeHere && !full) say(LOCAL_MACHINE, 'not_allowed', 'the harnesses\' own sessions are listed for an owner or a host only');
+    if (nativeHere && !full && pastClientId === undefined) say(LOCAL_MACHINE, 'not_allowed', 'the harnesses\' own sessions are listed for an owner or a host only');
     const elsewhere = onlyArchived ? [] : machines.filter((m) => m.name !== LOCAL_MACHINE && (nativeMachine === undefined || m.name === nativeMachine) && (q.machine === undefined || m.name === q.machine));
 
     const includeChildren = q.includeChildren === true;
     const childCtx = this.childrenContext();
-    const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners }, childCtx)];
+    const sources: PastSource[] = [
+      this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners, ...(pastClientId !== undefined ? { clientId: pastClientId } : {}) }, childCtx),
+    ];
     // What each native source is, for a failure's `partial`: this machine's instance, or another machine.
     const names: ({ local: string } | { machine: string })[] = [];
     // A native session a hosted one was bound to (on any machine) is listed as hosted only.
@@ -15744,7 +16153,7 @@ ${a.summary}` }],
     const until = Date.now() + PAST_REMOTE_BUDGET.ms;
     for (const m of elsewhere) {
       if (!full) {
-        say(m.name, 'not_allowed', `${m.name}'s own sessions are listed for an owner or a host only`);
+        if (pastClientId === undefined) say(m.name, 'not_allowed', `${m.name}'s own sessions are listed for an owner or a host only`);
         continue;
       }
       if (m.state === 'away') {
@@ -15819,6 +16228,25 @@ ${a.summary}` }],
    */
   async sessionRead(q: SessionReadQuery, origin: Origin): Promise<Outcome> {
     const owners = this.ownerPrincipals();
+    const clientId = clientKeyIdOfOrigin(origin);
+    if (clientId !== undefined) {
+      const shape = readShapeRefusal(q);
+      if (shape) return shape;
+      let target: RefTarget;
+      if (q.ref !== undefined) {
+        const row = REF_HANDLE.test(q.ref) ? this.refs.get(q.ref) : undefined;
+        if (!row || row.holder !== `client:${clientId}` || !('session' in row.target) || !this.ownsClientSession(clientId, row.target.session)) {
+          return refusal('forbidden', `client key "${clientId}" may only read sessions it created`, { reason: 'not_creator' });
+        }
+        target = row.target;
+      } else {
+        target = q.target!;
+        if (!('session' in target) || !this.ownsClientSession(clientId, target.session)) {
+          return refusal('forbidden', `client key "${clientId}" may only read sessions it created`, { reason: 'not_creator' });
+        }
+      }
+      return this.readTarget(q, target, `client:${clientId}`, owners);
+    }
     if (!this.ownerOrHost(origin, owners)) return refusal('not_allowed', 'reading another session is for an owner or a host connection, or a session\'s agent over its own pass (RF-22)', { reason: 'not_allowed' });
     const shape = readShapeRefusal(q);
     if (shape) return shape;
@@ -16223,7 +16651,7 @@ ${a.summary}` }],
   private pastHostedSource(
     q: SessionsPastQuery,
     before: PastPos | undefined,
-    holder: { principal: string; owners: string[] } | undefined,
+    holder: { principal: string; owners: string[]; clientId?: string } | undefined,
     childCtx: ReturnType<Gateway['childrenContext']>,
   ): PastSource {
     // At the cursor's time, a hosted cursor's key and the keys after it; a native cursor's time has no hosted one after it (`h:` < `n:`).
@@ -16254,7 +16682,13 @@ ${a.summary}` }],
           // Feature `session.archive`: put away or not, as asked (absent: both, an archived one marked).
           if (q.archived === 'exclude' && row.archivedAt !== undefined) continue;
           if (q.archived === 'only' && row.archivedAt === undefined) continue;
-          if (holder && this.sessionHolder(key, holder.owners) !== holder.principal) continue;
+          if (holder) {
+            if (holder.clientId !== undefined) {
+              if (!this.ownsClientSession(holder.clientId, key)) continue;
+            } else if (this.sessionHolder(key, holder.owners) !== holder.principal) {
+              continue;
+            }
+          }
           items.push({ pos: { lastAt: row.lastAt, id: hostedPastId(key) }, entry: e });
         }
         // A batch it could not move past (a row gone meanwhile) ends it rather than asking again.
@@ -16594,6 +17028,8 @@ ${a.summary}` }],
 
         runSafe('host.close', () => this.host.close());
         runSafe('hostBlobs.close', () => this.hostBlobs.close());
+        runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
+        runSafe('clientBlobs.close', () => this.clientBlobs.close());
         runSafe('server.close', () => this.server?.close(stopReason));
         await closeConsole(stopReason, { handover: true });
         runSafe('closeAdmin', () => this.closeAdmin());
@@ -16616,6 +17052,8 @@ ${a.summary}` }],
       // closing channels concurrently, checkpointing WAL, and releasing host.lock at the end.
       runSafe('host.close', () => this.host.close());
       runSafe('hostBlobs.close', () => this.hostBlobs.close());
+      runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
+      runSafe('clientBlobs.close', () => this.clientBlobs.close());
       const modStop = await this.modules.stop();
       for (const id of modStop.timedOut) timedOut.push(`module.stop:${id}`);
       for (const hold of [...this.takeovers.values()]) this.endTakeover(hold, 'daemon stopping');

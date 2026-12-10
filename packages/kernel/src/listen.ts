@@ -46,6 +46,7 @@ import {
   type WaitDelivery,
 } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
+import { clientKeyIdOfOrigin } from './client-keys.js';
 import type { LogFn, Outcome } from './gateway.js';
 import { agentSessionOf, type KernelWaits } from './waits.js';
 
@@ -322,6 +323,54 @@ export class KernelListen {
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
     const self = agentSessionOf(origin);
+    const clientId = clientKeyIdOfOrigin(origin);
+    if (clientId !== undefined) {
+      // CK-2 / IR-7: a scoped client key with `tell:owner` may only send a hardened one-line owner letter.
+      if (f.target !== 'owner') {
+        return fail('forbidden', `client key ${clientId} may only send letters to "owner", not ${f.target}`);
+      }
+      const from = `client:${clientId}`;
+      if (f.from !== undefined && f.from !== from) {
+        return fail('forbidden', `client key ${clientId} may not send tell as ${f.from}`);
+      }
+      if (f.body !== undefined && f.body.trim().length > 0) {
+        return fail(
+          'bad_request',
+          `letters to owner must be one line of at most ${LISTEN_LIMITS.letterLineMaxChars} characters; send a reference for longer text`,
+        );
+      }
+      const cleaned = cleanOneLine(f.line, Number.MAX_SAFE_INTEGER);
+      if (!cleaned) {
+        return fail('bad_request', 'letter line must not be empty');
+      }
+      if (cleaned.length > LISTEN_LIMITS.letterLineMaxChars) {
+        return fail(
+          'bad_request',
+          `letter line exceeds ${LISTEN_LIMITS.letterLineMaxChars} characters (${cleaned.length}); send a one-line summary with a reference for longer text`,
+        );
+      }
+      const id = f.clientId ? `tell:owner:${from}:${f.clientId}` : `tell:owner:${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      if (f.clientId !== undefined && this.d.waits.hasOwnerNotice(id)) {
+        const res: SessionTellResult = { delivery: 'delivered', itemId: id };
+        return ok(res);
+      }
+      if (!this.d.waits.hasOwnerFeed()) {
+        const res: SessionTellResult = { delivery: 'unknown_recipient', reason: 'no owner feed configured' };
+        return ok(res);
+      }
+      const lim = this.manager.consumeOwnerTellLimit({
+        from,
+        ...(f.hop !== undefined ? { hop: f.hop } : {}),
+      });
+      if (!lim.ok) return this.refused(lim);
+      const seqs = this.d.waits.addOwnerNotice(id, { code: 'tell', text: cleaned, target: from.slice(0, 512) }, '');
+      if (!seqs.length && !this.d.waits.hasOwnerNotice(id)) {
+        const res: SessionTellResult = { delivery: 'unknown_recipient', reason: 'no owner feed configured' };
+        return ok(res);
+      }
+      const res: SessionTellResult = { delivery: 'delivered', itemId: id };
+      return ok(res);
+    }
     if (self !== undefined) {
       if (f.from !== undefined && f.from !== self) {
         return fail('forbidden', `session ${self} may not send tell as ${f.from}`);

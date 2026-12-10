@@ -12,6 +12,7 @@ import {
   WATCH_SOURCE_KINDS,
   type AdminEndpoint,
   AdminBackendKeyRequest,
+  AdminClientKeyRequest,
   AdminConfigPut,
   AdminConfigValidateRequest,
   AdminLoginRequest,
@@ -38,6 +39,7 @@ import {
   type ContributedRoute,
   type FrameTransport,
   type HarnessRegistry,
+  type VerifiedClientKey,
 } from '@agents-io/kernel';
 
 /*
@@ -121,14 +123,43 @@ function compileRoute(r: ContributedRoute): CompiledRoute {
   return { ...r, pattern: new RegExp(`^${source}$`), names };
 }
 
-type Role = 'host' | 'session' | 'backend';
-type Checked = { ok: true; role: 'host' | 'session' } | { ok: true; role: 'backend'; backend: string; access: BackendAccess } | { ok: false; why: string };
+type Role = 'host' | 'session' | 'backend' | 'client';
+type Checked =
+  | { ok: true; role: 'host' | 'session' }
+  | { ok: true; role: 'backend'; backend: string; access: BackendAccess }
+  | { ok: true; role: 'client'; client: VerifiedClientKey }
+  | { ok: false; why: string };
+
+const QUERY_CREDENTIAL_PARAMS = new Set([
+  'token',
+  'key',
+  'api_key',
+  'apikey',
+  'access_token',
+  'auth',
+  'bearer',
+  'authorization',
+  'secret',
+  'client_key',
+  'clientkey',
+  'host_token',
+]);
+
+const QUERY_CREDENTIAL_VALUE_RE = /(?:aioc|aiob|aiobr|aios)_/;
+
+function hasQueryCredential(url: URL): boolean {
+  for (const [k, v] of url.searchParams) {
+    if (QUERY_CREDENTIAL_PARAMS.has(k.toLowerCase())) return true;
+    if (QUERY_CREDENTIAL_VALUE_RE.test(k) || QUERY_CREDENTIAL_VALUE_RE.test(v)) return true;
+  }
+  return false;
+}
 
 /** One-time login tokens and console sessions, in memory (gone at restart). Stored hashed. */
 export class ConsoleAuth {
   private readonly logins = new Map<string, number>();
   private readonly sessions = new Map<string, { exp: number; host?: string }>();
-  private readonly host: Buffer;
+  private readonly hostDigest: Buffer;
 
   constructor(
     hostToken: string,
@@ -136,8 +167,10 @@ export class ConsoleAuth {
     private readonly now: () => number = Date.now,
     /** The backend whose key a token is, and the key's level (PB-1, PB-7); absent: no token is a backend's. */
     private readonly backendOf?: (token: string) => { id: string; access: BackendAccess } | undefined,
+    /** The scoped client key a token is (CK-1); absent: no token is a client key. */
+    private readonly clientOf?: (token: string) => VerifiedClientKey | undefined,
   ) {
-    this.host = Buffer.from(hostToken);
+    this.hostDigest = createHash('sha256').update(hostToken).digest();
   }
 
   /** A fresh one-time login token. */
@@ -161,14 +194,19 @@ export class ConsoleAuth {
     return { token, expiresAt };
   }
 
-  /** Who a token is (presented through `host`): the host, a backend (its key), a live session, or nobody (with why). */
+  /** Who a token is (presented through `host`): the host, a backend (its key), a scoped client key, a live session, or nobody (with why). */
   check(token: string | undefined, host?: string): Checked {
     if (!token) return { ok: false, why: 'missing credentials (Authorization: Bearer <token>, the console cookie, or the bearer subprotocol)' };
-    const given = Buffer.from(token);
-    if (given.length === this.host.length && timingSafeEqual(given, this.host)) return { ok: true, role: 'host' };
-    const backend = this.backendOf?.(token);
+    const givenDigest = createHash('sha256').update(token).digest();
+    const isHost = timingSafeEqual(givenDigest, this.hostDigest);
+    // Run backend and client constant-time digest scans unconditionally when not host so wrong,
+    // revoked, and unknown keys follow the exact same timing path and return the exact same error (CK-4).
+    const backend = isHost ? undefined : this.backendOf?.(token);
+    const client = isHost ? undefined : this.clientOf?.(token);
+    if (isHost) return { ok: true, role: 'host' };
     if (backend !== undefined) return { ok: true, role: 'backend', backend: backend.id, access: backend.access };
-    const k = hash(token);
+    if (client !== undefined) return { ok: true, role: 'client', client };
+    const k = givenDigest.toString('hex');
     const s = this.sessions.get(k);
     if (s === undefined) return { ok: false, why: 'wrong token' };
     if (s.exp <= this.now()) {
@@ -214,7 +252,13 @@ export class ConsoleServer {
   private handoverClosing = false;
 
   constructor(private readonly o: ConsoleServerOptions) {
-    this.auth = new ConsoleAuth(o.host.token, o.config.sessionTtlMs, o.now, o.host.backendOf ? (token) => o.host.backendOf!(token) : undefined);
+    this.auth = new ConsoleAuth(
+      o.host.token,
+      o.config.sessionTtlMs,
+      o.now,
+      o.host.backendOf ? (token) => o.host.backendOf!(token) : undefined,
+      o.host.clientOf ? (token) => o.host.clientOf!(token) : undefined,
+    );
     this.routes = (o.host.routes ?? []).map(compileRoute);
   }
 
@@ -406,6 +450,10 @@ export class ConsoleServer {
       }
       const url = new URL(req.url ?? '/', 'http://console');
       const pathname = subPath !== undefined ? subPath : url.pathname;
+      // CK-4: credentials in URL query strings are always refused and never logged.
+      if (hasQueryCredential(url)) {
+        throw new HttpError(400, 'invalid_request', 'credentials must not be passed in the URL query; use the Authorization header or WebSocket subprotocol');
+      }
       if (req.method === 'OPTIONS') {
         if (kind !== 'allowed') throw new HttpError(403, 'forbidden', 'CORS preflight from an origin that is not allowed');
         res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE');
@@ -421,16 +469,18 @@ export class ConsoleServer {
     } catch (e) {
       const err = e instanceof HttpError ? e : new HttpError(500, 'internal', (e as Error).message);
       if (err.status === 401 || err.status === 403) rate?.noteFailure();
-      if (err.status === 500) this.o.log('error', `console ${req.method} ${req.url}: ${err.message}`);
+      const safePath = subPath ?? (req.url ?? '/').split('?')[0];
+      if (err.status === 500) this.o.log('error', `console ${req.method} ${safePath}: ${err.message}`);
       send(res, err.status, { error: { code: err.code, message: err.message } } satisfies AdminError);
     }
   }
 
-  /** The admin credential behind a request: the host token or a console session. A backend's key is neither (PB-1, PB-3). */
+  /** The admin credential behind a request: the host token or a console session. Backend keys and scoped client keys are neither (PB-1, PB-3, CK-4). */
   private authorize(req: IncomingMessage): 'host' | 'session' {
     const r = this.auth.check(this.credentials(req), req.headers.host);
     if (!r.ok) throw new HttpError(401, 'unauthorized', r.why);
     if (r.role === 'backend') throw new HttpError(403, 'forbidden', 'a backend key opens /ws only (host.hello with the key); the console API needs the host token or a console session');
+    if (r.role === 'client') throw new HttpError(403, 'forbidden', 'a scoped client key opens /ws only; the console HTTP API needs the host token or a console session');
     return r.role;
   }
 
@@ -438,6 +488,14 @@ export class ConsoleServer {
     const h = this.o.host;
     const m = req.method;
     const p = pathname;
+    // CK-4: a valid scoped client key is refused 403 on EVERY /api/* route, including public login/proof routes.
+    const presented = this.credentials(req);
+    if (presented) {
+      const checked = this.auth.check(presented, req.headers.host);
+      if (checked.ok && checked.role === 'client') {
+        throw new HttpError(403, 'forbidden', 'a scoped client key opens /ws only; the console HTTP API needs the host token or a console session');
+      }
+    }
     if (m === 'POST' && p === '/api/login') {
       const body = await readJson(req, AdminLoginRequest);
       const r = this.auth.login(body.loginToken, req.headers.host);
@@ -507,6 +565,28 @@ export class ConsoleServer {
       if (r.ok) return { status: 200, body: r.value };
       throw new HttpError(r.code === 'unknown_backend' ? 404 : r.code === 'key_exists' ? 409 : r.code === 'invalid_frame' ? 400 : 500, r.code === 'invalid_frame' ? 'invalid_request' : r.code, r.message);
     }
+    // CK-1: scoped client keys are managed with the admin credential (the host token or a console session).
+    if (h.clients && m === 'GET' && p === '/api/clients') return { status: 200, body: h.clients.list() };
+    const clientRoute = h.clients && m === 'POST' ? /^\/api\/clients\/([^/]+)\/key$/.exec(p) : null;
+    if (h.clients && clientRoute) {
+      const id = decode(clientRoute[1]!);
+      const body = await readJson(req, AdminClientKeyRequest);
+      const r = h.clients.key(id, body.op, {
+        ...(body.scopes !== undefined ? { scopes: body.scopes } : {}),
+        ...(body.bounds !== undefined ? { bounds: body.bounds } : {}),
+        ...(body.label !== undefined ? { label: body.label } : {}),
+      });
+      if (r.ok) return { status: 200, body: r.value };
+      const status =
+        r.code === 'unknown_client'
+          ? 404
+          : r.code === 'key_exists'
+            ? 409
+            : r.code === 'invalid_client_id' || r.code === 'invalid_scope' || r.code === 'invalid_bounds' || r.code === 'invalid_frame'
+              ? 400
+              : 500;
+      throw new HttpError(status, r.code === 'invalid_frame' ? 'invalid_request' : r.code, r.message);
+    }
     if (p === '/api/config' || p === '/api/config/validate') {
       const store = h.configStore;
       if (!store) throw new HttpError(404, 'not_found', 'this daemon was started without a config file');
@@ -550,7 +630,17 @@ export class ConsoleServer {
     };
     if (this.closing) return refuse(503, 'unavailable', 'console closing');
     if (rate?.limited()) return refuse(429, 'too_many', 'too many requests');
-    const pathname = subPath !== undefined ? subPath : new URL(req.url ?? '/', 'http://console').pathname;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? '/', 'http://console');
+    } catch {
+      return refuse(400, 'invalid_request', 'malformed request URL');
+    }
+    // CK-4: credentials in URL query strings are always refused.
+    if (hasQueryCredential(parsedUrl)) {
+      return refuse(400, 'invalid_request', 'credentials must not be passed in the URL query; use the Authorization header or WebSocket subprotocol');
+    }
+    const pathname = subPath !== undefined ? subPath : parsedUrl.pathname;
     if (pathname !== ADMIN_WS_PATH) return refuse(404, 'not_found', `no WebSocket at ${pathname}`);
     if (!this.hostOk(req)) return refuse(403, 'forbidden', 'unexpected Host header');
     if (this.originKind(req) === 'forbidden') return refuse(403, 'forbidden', `origin ${req.headers.origin} is not allowed (console.origins)`);
@@ -563,21 +653,38 @@ export class ConsoleServer {
     const r = this.auth.check(this.credentials(req, bearer), req.headers.host);
     if (!r.ok) return refuse(401, 'unauthorized', r.why);
     const backend = r.role === 'backend' ? { id: r.backend, access: r.access } : undefined;
+    const clientKey = r.role === 'client' ? r.client : undefined;
+    let releaseClientSlot: (() => void) | undefined;
+    if (clientKey !== undefined) {
+      if (!this.o.host.attachClientPeer) return refuse(403, 'forbidden', 'this server does not accept scoped client keys');
+      const reserved = this.o.host.reserveClientConnection?.(clientKey.id);
+      if (reserved && !reserved.ok) return refuse(429, 'too_many_connections', reserved.message);
+      releaseClientSlot = reserved?.release;
+      socket.once('close', () => releaseClientSlot?.());
+    }
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       release();
       if (this.closing) {
+        releaseClientSlot?.();
         ws.close(this.handoverClosing ? 1012 : 1001, this.handoverClosing ? 'host handover' : 'closing');
         return;
       }
-      this.onSocket(ws, backend);
+      this.onSocket(ws, backend, clientKey, releaseClientSlot);
     });
   }
 
   /**
    * `backend`: the connection was admitted with that backend's key; it speaks host frames only, as
    * that backend (PB-1), and at the level of the key it was admitted with (PB-7).
+   * `clientKey`: the connection was admitted with a scoped client key (CK-1..CK-4); it speaks only
+   * the frames its scopes allow, strictly scoped to sessions it created and bounded per key & total.
    */
-  private onSocket(ws: WebSocket, backend?: { id: string; access: BackendAccess }): void {
+  private onSocket(
+    ws: WebSocket,
+    backend?: { id: string; access: BackendAccess },
+    clientKey?: VerifiedClientKey,
+    releaseClientSlot?: () => void,
+  ): void {
     // Frames handed to the socket and not yet written out by it; who waits for that (PR-2: `blob.get`).
     let unwritten = 0;
     const waiting: (() => void)[] = [];
@@ -614,7 +721,11 @@ export class ConsoleServer {
         ws.once('close', () => clearTimeout(t));
       },
     };
-    const c = new FrameConn(transport, this.o.host.local, () => this.conns.delete(c), { origin: (key) => this.o.host.consoleOrigin(key), ...(backend !== undefined ? { backend: backend.id } : {}) });
+    const c = new FrameConn(transport, this.o.host.local, () => this.conns.delete(c), {
+      origin: (key) => this.o.host.consoleOrigin(key),
+      ...(backend !== undefined ? { backend: backend.id } : {}),
+      ...(clientKey !== undefined ? { clientKey } : {}),
+    });
     this.conns.add(c);
     if (backend !== undefined) {
       const hf = this.o.host.local.hostFrames;
@@ -623,14 +734,41 @@ export class ConsoleServer {
       // Without it nothing would hold the connection to its backend: do not keep it.
       else c.end('this server has no backends');
     }
+    if (clientKey !== undefined) {
+      const stillValid = this.o.host.local.clientKeyCurrent ? this.o.host.local.clientKeyCurrent(clientKey.id, clientKey.keyId) !== undefined : true;
+      if (!stillValid) {
+        releaseClientSlot?.();
+        c.end('this client key is no longer valid');
+      } else if (this.o.host.attachClientPeer) {
+        this.o.host.attachClientPeer(c, { id: clientKey.id, keyId: clientKey.keyId });
+        releaseClientSlot?.();
+      } else {
+        releaseClientSlot?.();
+        c.end('this server has no scoped client keys');
+      }
+    }
     const beat = this.heartbeat(ws, c.id);
     ws.on('message', (data, isBinary) => {
       beat.alive();
-      if (isBinary) return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'frames are text messages' } });
+      if (isBinary) {
+        if (clientKey !== undefined) {
+          const rate = this.o.host.local.checkClientKeyFrameRate?.(clientKey.id);
+          if (rate && !rate.ok) {
+            return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } } });
+          }
+        }
+        return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'frames are text messages' } });
+      }
       let raw: unknown;
       try {
         raw = JSON.parse(data.toString());
       } catch {
+        if (clientKey !== undefined) {
+          const rate = this.o.host.local.checkClientKeyFrameRate?.(clientKey.id);
+          if (rate && !rate.ok) {
+            return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } } });
+          }
+        }
         return void c.send({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'bad_json', message: 'message is not JSON' } });
       }
       c.receive(raw);
