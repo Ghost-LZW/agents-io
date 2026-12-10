@@ -7,6 +7,7 @@ import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, 
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import { classifyClientKeyFrame } from './client-key-gate.js';
+import { answerMethod } from './client-methods.js';
 import { clientKeyOrigin, type VerifiedClientKey } from './client-keys.js';
 import type { OpFrame, OpOutcome } from './client-ops.js';
 import { ConfigError } from './config-error.js';
@@ -513,10 +514,9 @@ export class FrameConn implements Peer {
     );
   }
 
-  /** The frame, when its `opId` is one the server honours (input and interrupt commands, topic.switch, watch.add). */
+  /** The command, when its `opId` is one the server honours (input and interrupt; a method's own are `answerMethod`'s). */
   private opFrame(f: ClientFrame): OpFrame | undefined {
     if (!this.host.clientOp || !('opId' in f) || f.opId === undefined) return undefined;
-    if (f.type === 'watch.add' || f.type === 'topic.switch') return f as OpFrame;
     if (f.type === 'command' && (f.command.type === 'input' || f.command.type === 'interrupt')) return f as OpFrame;
     return undefined;
   }
@@ -756,531 +756,13 @@ export class FrameConn implements Peer {
         },
       });
     }
-    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude', f.includeChildren === true) });
-    if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
-    if (f.type === 'machines') {
-      if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
-      try {
-        const machines = this.host.machines();
-        // CK-3: never expose owner's hand-opened observed terminal sessions or internal executor metadata to scoped client keys.
-        const out =
-          ck !== undefined
-            ? machines
-                .filter((m) => {
-                  const allowed = ckCurrent?.bounds?.machines;
-                  return allowed === undefined || allowed === '*' || allowed.includes(m.name);
-                })
-                .map(({ observed: _observed, observeTrusted: _ot, observeWarning: _ow, wsUrl: _ws, update: _u, machineId: _mid, version: _ver, versionRelation: _vr, startup: _st, ...rest }) => rest)
-            : machines;
-        return this.result(f.id, { ok: true, value: { machines: out } });
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'agents.list') {
-      if (!this.host.agentsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'agents.list is not supported by this server' });
-      try {
-        return this.result(f.id, { ok: true, value: this.host.agentsList() });
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.create') {
-      if (!this.host.createSession) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.create is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...args } = f;
-      const callerWaits = args.callerWaits === true && args.input !== undefined;
-      let createdKey: string | undefined;
-      try {
-        const res = await this.host.createSession(
-          args,
-          this.origin(''),
-          callerWaits
-            ? {
-                onSessionReady: (key) => {
-                  createdKey = key;
-                  this.registerCallerWait(key);
-                },
-              }
-            : undefined,
-        );
-        if (callerWaits) {
-          const val = res.ok ? (res.value as { sessionKey?: string; input?: { error?: unknown }; paneStart?: { state?: string } } | undefined) : undefined;
-          const keepWaiting = res.ok && typeof val?.sessionKey === 'string' && !val.input?.error && val.paneStart?.state !== 'failed';
-          if (keepWaiting) {
-            this.registerCallerWait(val.sessionKey!);
-          } else if (createdKey !== undefined) {
-            this.releaseCallerWait(createdKey);
-          }
-        }
-        return this.result(f.id, { ...res, opId: f.opId });
-      } catch (e) {
-        if (createdKey !== undefined) this.releaseCallerWait(createdKey);
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, opId: f.opId });
-      }
-    }
-    if (f.type === 'models') {
-      if (!this.host.modelsAnswer) return this.result(f.id, { ok: false, code: 'unsupported', message: 'models is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, await this.host.modelsAnswer(q));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.config' || f.type === 'session.config.set') {
-      if (!this.host.sessionConfigAnswer || !this.host.setSessionConfig) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
-      try {
-        if (f.type === 'session.config') return this.result(f.id, this.host.sessionConfigAnswer(f.sessionKey));
-        const { v: _v, type: _t, id: _i, ...args } = f;
-        return this.result(f.id, { ...(await this.host.setSessionConfig(args, this.origin(f.sessionKey))), opId: f.opId });
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.type === 'session.config.set' ? { opId: f.opId } : {}) });
-      }
-    }
-    if (f.type === 'sessions.past') {
-      if (!this.host.sessionsPast) return this.result(f.id, { ok: false, code: 'unsupported', message: 'sessions.past is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, await this.host.sessionsPast(q, this.origin('')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.archive') {
-      if (!this.host.sessionArchive) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.archive is not supported by this server' });
-      const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}), ...(f.close !== undefined ? { close: f.close } : {}), ...(f.force !== undefined ? { force: f.force } : {}) };
-      try {
-        const r = await this.host.sessionArchive(args, this.origin(f.sessionKey));
-        // `seq` and `replayed` only with an honoured `opId` (client.opId), as for every frame.
-        const { seq: _seq, replayed: _replayed, ...plain } = r;
-        return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) });
-      }
-    }
-    if (f.type === 'session.rename') {
-      if (!this.host.sessionRename) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.rename is not supported by this server' });
-      const args = { sessionKey: f.sessionKey, title: f.title, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
-      try {
-        const r = await this.host.sessionRename(args, this.origin(f.sessionKey));
-        const { seq: _seq, replayed: _replayed, ...plain } = r;
-        return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) });
-      }
-    }
-    if (f.type === 'session.info') {
-      if (!this.host.sessionInfoQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.info is not supported by this server' });
-      const q: SessionInfoQuery = typeof (f as { sessionKey?: unknown }).sessionKey === 'string'
-        ? { sessionKey: (f as { sessionKey: string }).sessionKey }
-        : { machine: (f as { machine: string }).machine, kind: (f as { kind: string }).kind, nativeId: (f as { nativeId: string }).nativeId };
-      try {
-        return this.result(f.id, await this.host.sessionInfoQuery(q, this.origin('sessionKey' in q ? q.sessionKey : '')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.files') {
-      if (!this.host.sessionFilesQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.files is not supported by this server' });
-      try {
-        return this.result(
-          f.id,
-          this.host.sessionFilesQuery(f.sessionKey, this.origin(f.sessionKey), f.turnId !== undefined ? { turnId: f.turnId } : undefined),
-        );
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.item.diff') {
-      if (!this.host.sessionItemDiffQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.item.diff is not supported by this server' });
-      try {
-        const q: SessionItemDiffQuery = {
-          sessionKey: f.sessionKey,
-          itemId: f.itemId,
-          ...(f.path !== undefined ? { path: f.path } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
-          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
-        };
-        return this.result(f.id, await this.host.sessionItemDiffQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.diff.file') {
-      if (!this.host.sessionDiffFileQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.diff.file is not supported by this server' });
-      try {
-        const q: SessionDiffFileQuery = {
-          sessionKey: f.sessionKey,
-          path: f.path,
-          ...(f.turnId !== undefined ? { turnId: f.turnId } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
-          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
-        };
-        return this.result(f.id, await this.host.sessionDiffFileQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'requests.list') {
-      if (!this.host.requestsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.list is not supported by this server' });
-      try {
-        const reqOpts: { sessionKey?: string; includeParked?: boolean } = {};
-        if (f.sessionKey !== undefined) reqOpts.sessionKey = f.sessionKey;
-        if (f.includeParked === true) reqOpts.includeParked = true;
-        return this.result(f.id, this.host.requestsList(this.origin(f.sessionKey ?? ''), Object.keys(reqOpts).length > 0 ? reqOpts : undefined));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.git.status') {
-      if (!this.host.sessionGitStatusQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.git.status is not supported by this server' });
-      try {
-        const q: SessionGitStatusQuery = {
-          sessionKey: f.sessionKey,
-          ...(f.limit !== undefined ? { limit: f.limit } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-        };
-        return this.result(f.id, await this.host.sessionGitStatusQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.git.diff') {
-      if (!this.host.sessionGitDiffQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.git.diff is not supported by this server' });
-      try {
-        const q: SessionGitDiffQuery = {
-          sessionKey: f.sessionKey,
-          path: f.path,
-          ...(f.scope !== undefined ? { scope: f.scope } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
-          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
-        };
-        return this.result(f.id, await this.host.sessionGitDiffQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.fs.list') {
-      if (!this.host.sessionFsListQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.list is not supported by this server' });
-      try {
-        const q: SessionFsListQuery = {
-          sessionKey: f.sessionKey,
-          ...(f.path !== undefined ? { path: f.path } : {}),
-          ...(f.includeIgnored !== undefined ? { includeIgnored: f.includeIgnored } : {}),
-          ...(f.limit !== undefined ? { limit: f.limit } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-        };
-        return this.result(f.id, await this.host.sessionFsListQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.fs.read') {
-      if (!this.host.sessionFsReadQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.read is not supported by this server' });
-      try {
-        const q: SessionFsReadQuery = {
-          sessionKey: f.sessionKey,
-          path: f.path,
-          ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
-          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
-          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
-        };
-        return this.result(f.id, await this.host.sessionFsReadQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.fs.find') {
-      if (!this.host.sessionFsFindQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.find is not supported by this server' });
-      try {
-        const q: SessionFsFindQuery = {
-          sessionKey: f.sessionKey,
-          ...(f.query !== undefined ? { query: f.query } : {}),
-          ...(f.glob !== undefined ? { glob: f.glob } : {}),
-          ...(f.path !== undefined ? { path: f.path } : {}),
-          ...(f.maxDepth !== undefined ? { maxDepth: f.maxDepth } : {}),
-          ...(f.includeIgnored !== undefined ? { includeIgnored: f.includeIgnored } : {}),
-          ...(f.limit !== undefined ? { limit: f.limit } : {}),
-          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
-        };
-        return this.result(f.id, await this.host.sessionFsFindQuery(q, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.close') {
-      if (!this.host.sessionClose) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.close is not supported by this server' });
-      try {
-        return this.result(f.id, await this.host.sessionClose({ sessionKey: f.sessionKey, ...(f.force !== undefined ? { force: f.force } : {}) }, this.origin(f.sessionKey)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.adopt') {
-      if (!this.host.sessionAdopt) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.adopt is not supported by this server' });
-      const args: SessionAdoptArgs = {
-        ...(f.ref !== undefined ? { ref: f.ref } : {}),
-        ...(f.machine !== undefined ? { machine: f.machine } : {}),
-        ...(f.pane !== undefined ? { pane: f.pane } : {}),
-        ...(f.nativeId !== undefined ? { nativeId: f.nativeId } : {}),
-      };
-      try {
-        return this.result(f.id, await this.host.sessionAdopt(args, this.origin('')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.history') {
-      if (!this.host.sessionHistory) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.history is not supported by this server' });
-      try {
-        return this.result(
-          f.id,
-          this.host.sessionHistory({
-            sessionKey: f.sessionKey,
-            ...(f.before !== undefined ? { before: f.before } : {}),
-            ...(f.limit !== undefined ? { limit: f.limit } : {}),
-            ...(f.tier !== undefined ? { tier: f.tier } : {}),
-          }),
-        );
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'session.read') {
-      if (!this.host.sessionRead) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.read is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, await this.host.sessionRead(q, this.origin('')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (
-      f.type === 'session.tell' ||
-      f.type === 'session.ask' ||
-      f.type === 'listen.add' ||
-      f.type === 'listen.list' ||
-      f.type === 'listen.stop' ||
-      f.type === 'listen.next' ||
-      f.type === 'listen.consent' ||
-      f.type === 'listen.timer.add' ||
-      f.type === 'listen.timer.list' ||
-      f.type === 'listen.timer.cancel' ||
-      f.type === 'listen.timer.pause' ||
-      f.type === 'listen.timer.resume'
-    ) {
-      const l = this.host.listenFrames;
-      if (!l) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
-      try {
-        const { v: _v, type: _t, id: _i, ...body } = f;
-        switch (f.type) {
-          case 'session.tell':
-            return this.result(f.id, await l.tell(this.origin(f.target), body as Parameters<KernelListen['tell']>[1]));
-          case 'session.ask':
-            return this.result(f.id, await l.ask(this.origin(f.target), body as Parameters<KernelListen['ask']>[1]));
-          case 'listen.add':
-            return this.result(f.id, await l.add(this.origin(f.target), body as Parameters<KernelListen['add']>[1]));
-          case 'listen.list':
-            return this.result(f.id, l.list(this.origin(f.target ?? ''), body as Parameters<KernelListen['list']>[1]));
-          case 'listen.stop':
-            return this.result(f.id, await l.stopListener(this.origin(''), body as Parameters<KernelListen['stopListener']>[1]));
-          case 'listen.next':
-            return this.result(f.id, await l.next(this.origin(f.target), body as Parameters<KernelListen['next']>[1], this.signal));
-          case 'listen.consent':
-            return this.result(f.id, await l.consent(this.origin(f.target), body as Parameters<KernelListen['consent']>[1]));
-          case 'listen.timer.add':
-            return this.result(f.id, await l.addTimer(this.origin(f.target ?? ''), body as Parameters<KernelListen['addTimer']>[1]));
-          case 'listen.timer.list':
-            return this.result(f.id, l.listTimers(this.origin(f.target ?? ''), body as Parameters<KernelListen['listTimers']>[1]));
-          case 'listen.timer.cancel':
-            return this.result(f.id, await l.cancelTimer(this.origin(''), body as Parameters<KernelListen['cancelTimer']>[1]));
-          case 'listen.timer.pause':
-            return this.result(
-              f.id,
-              l.pauseTimer
-                ? await l.pauseTimer(this.origin(''), body as ListenTimerPauseRequest)
-                : { ok: false, code: 'not_implemented', message: 'listen.timer.pause is not implemented' },
-            );
-          case 'listen.timer.resume':
-            return this.result(
-              f.id,
-              l.resumeTimer
-                ? await l.resumeTimer(this.origin(''), body as ListenTimerResumeRequest)
-                : { ok: false, code: 'not_implemented', message: 'listen.timer.resume is not implemented' },
-            );
-        }
-      } catch (e) {
-        const err = e as { code?: unknown; message?: unknown; detail?: Record<string, unknown>; retryable?: boolean };
-        if (typeof err?.code === 'string' && err.code) {
-          return this.result(f.id, {
-            ok: false,
-            code: err.code,
-            message: typeof err.message === 'string' && err.message ? err.message : err.code,
-            ...(err.detail ? { detail: err.detail } : {}),
-            ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
-          });
-        }
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
     if (f.type === 'module.connect') return this.onModuleConnect(f);
-    const op = this.opFrame(f);
-    if (op) return this.onOp(op);
-    try {
-      // The local client is the owner: its origin goes to Policy.watch like any other creator's.
-      if (f.type === 'watch.list') {
-        const filter: WatchListFilter = {
-          ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}),
-          ...(f.sourceKind !== undefined ? { sourceKind: f.sourceKind } : {}),
-          ...(f.includeExpired !== undefined ? { includeExpired: f.includeExpired } : {}),
-        };
-        return this.result(f.id, { ok: true, value: this.host.listWatches(filter) });
-      }
-      if (f.type === 'watch.add') {
-        const r = await this.host.addWatch(this.origin(f.watch.target.sessionKey), f.watch);
-        return this.result(f.id, r.ok ? { ok: true, value: r.watch } : { ok: false, code: r.code, message: r.message });
-      }
-      if (f.type === 'watch.remove') {
-        const r = await this.host.removeWatch(this.origin(''), f.watchId);
-        return this.result(f.id, r.ok ? { ok: true, value: { removed: r.removed } } : { ok: false, code: r.code, message: r.message });
-      }
-    } catch (e) {
-      return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-    }
     if (f.type === 'tui.attach') {
       // The owner at this machine only: a host connection (token) does not open terminals.
       if (this.auth || !(this.origin('').principal?.labels ?? []).includes('owner')) return this.result(f.id, { ok: false, code: 'forbidden', message: 'tui.attach is for the local owner' });
       if (!this.host.tuiAttach) return this.result(f.id, { ok: false, code: 'unsupported', message: 'tui.attach is not supported by this server' });
       try {
         return this.result(f.id, await this.host.tuiAttach(f.sessionKey));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    // Durable dispatch records (feature `dispatches`, EX-9): as the connection's origin.
-    if (f.type === 'dispatched.list') {
-      if (!this.host.dispatchedList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'dispatched.list is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, this.host.dispatchedList(q, this.origin(q.of ?? q.by ?? '')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    // Durable feed channel delivery receipts (feature `feed.deliveries`, FD-2): owner or host only.
-    if (f.type === 'deliveries.list') {
-      if (!this.host.deliveriesList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'deliveries.list is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, this.host.deliveriesList(q, this.origin(q.sessionKey ?? '')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    // Unified IO item record (feature `io.items`): owner or host only.
-    if (f.type === 'items.list') {
-      if (!this.host.itemsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'items.list is not supported by this server' });
-      const { v: _v, type: _t, id: _i, ...q } = f;
-      try {
-        return this.result(f.id, this.host.itemsList(q, this.origin(q.sessionKey ?? '')));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    // Waits (feature `waits`): as the connection's principal (the local person; a host as itself).
-    if (f.type === 'wait.add' || f.type === 'wait.remove' || f.type === 'wait.resume' || f.type === 'wait.list' || f.type === 'notices.read' || f.type === 'notices.ack') {
-      const w = this.host.waitFrames;
-      if (!w) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
-      try {
-        switch (f.type) {
-          case 'wait.add': {
-            const { v: _v, type: _t, id: _i, ...body } = f;
-            return this.result(f.id, await w.add(this.origin(f.child.sessionKey), body));
-          }
-          case 'wait.remove':
-            return this.result(f.id, w.remove(this.origin(''), f.waitId));
-          case 'wait.resume':
-            return this.result(f.id, w.resume(this.origin(''), f.waitId));
-          case 'wait.list':
-            return this.result(f.id, w.list(this.origin(f.child ?? ''), { ...(f.child !== undefined ? { child: f.child } : {}), ...(f.waiter !== undefined ? { waiter: f.waiter } : {}) }));
-          case 'notices.read': {
-            const { v: _v, type: _t, id: _i, ...q } = f;
-            return this.result(f.id, await w.read(this.origin(''), q, this.signal));
-          }
-          case 'notices.ack':
-            return this.result(f.id, w.ack(this.origin(''), { ...(f.upTo !== undefined ? { upTo: f.upTo } : {}), ...(f.wait !== undefined ? { wait: f.wait } : {}) }));
-        }
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    // Topics (decision 6): a switch is checked by Policy.control against this connection's origin.
-    if (f.type === 'topic.list' || f.type === 'topic.switch') {
-      const t = this.host.topicFrames;
-      if (!t) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
-      try {
-        if (f.type === 'topic.list') return this.result(f.id, { ok: true, value: t.topicList(f) });
-        return this.result(f.id, await t.topicSwitch(f, this.origin(f.conversation)));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'appointments.list') {
-      if (!this.host.appointmentsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.list is not supported by this server' });
-      try {
-        return this.result(f.id, this.host.appointmentsList(this.origin(''), f.includeAll === true ? { includeAll: true } : undefined));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'appointments.add') {
-      if (!this.host.appointmentsAdd) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.add is not supported by this server' });
-      try {
-        return this.result(f.id, this.host.appointmentsAdd(this.origin(''), f.appointment));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'appointments.remove') {
-      if (!this.host.appointmentsRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.remove is not supported by this server' });
-      try {
-        return this.result(f.id, await this.host.appointmentsRemove(this.origin(''), f.appointmentId));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'requests.appointed.list') {
-      if (!this.host.requestsAppointedList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.appointed.list is not supported by this server' });
-      try {
-        const q: AppointedDecisionsListQuery = {
-          ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}),
-          ...(f.appointmentId !== undefined ? { appointmentId: f.appointmentId } : {}),
-          ...(f.delegateSessionKey !== undefined ? { delegateSessionKey: f.delegateSessionKey } : {}),
-          ...(f.since !== undefined ? { since: f.since } : {}),
-          ...(f.limit !== undefined ? { limit: f.limit } : {}),
-        };
-        return this.result(f.id, this.host.requestsAppointedList(this.origin(f.sessionKey ?? ''), q));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'requests.overturn') {
-      if (!this.host.requestsOverturn) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.overturn is not supported by this server' });
-      try {
-        const args: RequestOverturnArgs = {
-          sessionKey: f.sessionKey,
-          requestId: f.requestId,
-          ...(f.turnKey !== undefined ? { turnKey: f.turnKey } : {}),
-          ...(f.decision !== undefined ? { decision: f.decision } : {}),
-          ...(f.note !== undefined ? { note: f.note } : {}),
-          ...(f.interrupt !== undefined ? { interrupt: f.interrupt } : {}),
-          ...(f.revokeAppointment !== undefined ? { revokeAppointment: f.revokeAppointment } : {}),
-          ...(f.revokeRule !== undefined ? { revokeRule: f.revokeRule } : {}),
-        };
-        return this.result(f.id, await this.host.requestsOverturn(this.origin(f.sessionKey), args));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
@@ -1292,38 +774,43 @@ export class FrameConn implements Peer {
         message: 'request.appointed.reply requires a session-token connection for the appointed delegate session',
       });
     }
-    if (f.type === 'rules.list') {
-      if (!this.host.rulesList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.list is not supported by this server' });
+    // A caller that waits on the session it creates: this connection waits (connection-scoped), the rest is the method's.
+    if (f.type === 'session.create' && f.callerWaits === true && f.input !== undefined) {
+      let createdKey: string | undefined;
       try {
-        return this.result(f.id, this.host.rulesList(this.origin(''), f.includeAll === true ? { includeAll: true } : undefined));
+        const res = await answerMethod(this.host, f, (key) => this.origin(key), this.signal, {
+          onSessionReady: (key) => {
+            createdKey = key;
+            this.registerCallerWait(key);
+          },
+        });
+        const val = res.ok ? (res.value as { sessionKey?: string; input?: { error?: unknown }; paneStart?: { state?: string } } | undefined) : undefined;
+        const keepWaiting = res.ok && typeof val?.sessionKey === 'string' && !val.input?.error && val.paneStart?.state !== 'failed';
+        if (keepWaiting) {
+          this.registerCallerWait(val.sessionKey!);
+        } else if (createdKey !== undefined) {
+          this.releaseCallerWait(createdKey);
+        }
+        return this.result(f.id, res);
       } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+        if (createdKey !== undefined) this.releaseCallerWait(createdKey);
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, opId: f.opId });
       }
     }
-    if (f.type === 'rules.add') {
-      if (!this.host.rulesAdd) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.add is not supported by this server' });
-      try {
-        return this.result(f.id, this.host.rulesAdd(this.origin(''), f.rule));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+    if (f.type !== 'command') {
+      const o = await answerMethod(this.host, f, (key) => this.origin(key), this.signal);
+      if (f.type === 'machines' && ck !== undefined && o.ok) {
+        // CK-3: never expose owner's hand-opened observed terminal sessions or internal executor metadata to scoped client keys.
+        const allowed = ckCurrent?.bounds?.machines;
+        const machines = (o.value as { machines: PlacementMachine[] }).machines
+          .filter((m) => allowed === undefined || allowed === '*' || allowed.includes(m.name))
+          .map(({ observed: _observed, observeTrusted: _ot, observeWarning: _ow, wsUrl: _ws, update: _u, machineId: _mid, version: _ver, versionRelation: _vr, startup: _st, ...rest }) => rest);
+        return this.result(f.id, { ok: true, value: { machines } });
       }
+      return this.result(f.id, o);
     }
-    if (f.type === 'rules.remove') {
-      if (!this.host.rulesRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.remove is not supported by this server' });
-      try {
-        return this.result(f.id, await this.host.rulesRemove(this.origin(''), f.ruleId));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
-    if (f.type === 'rules.test') {
-      if (!this.host.rulesTest) return this.result(f.id, { ok: false, code: 'unsupported', message: 'rules.test is not supported by this server' });
-      try {
-        return this.result(f.id, this.host.rulesTest(this.origin(''), f.sample));
-      } catch (e) {
-        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
-      }
-    }
+    const op = this.opFrame(f);
+    if (op) return this.onOp(op);
     const cmd = f.command;
     try {
       if (cmd.type === 'subscribe') return this.result(f.id, this.subscribe(cmd));

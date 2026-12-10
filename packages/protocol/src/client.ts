@@ -28,6 +28,7 @@ import {
   RulesTestArgsFields,
 } from './rules.js';
 import { SessionReadFields } from './refs.js';
+import { CONNECTION_FRAME_TYPES, METHODS, MethodEntry, type MethodName } from './methods.js';
 import {
   CallerLimits,
   ListenAddFields,
@@ -1878,8 +1879,12 @@ export const SessionInfo = Type.Object({
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
-/** `client.features`'s answer: the features this daemon speaks (as `host.hello` lists them). */
-export const ClientFeatures = Type.Object({ features: Type.Array(Type.String()) });
+/**
+ * `client.features`'s answer: the features this daemon speaks (as `host.hello` lists them) and its
+ * methods (`METHODS`, the catalog: what each is and who may be answered). An older daemon has no
+ * `methods`: a client then knows its methods only by its features.
+ */
+export const ClientFeatures = Type.Object({ features: Type.Array(Type.String()), methods: Type.Optional(Type.Array(MethodEntry)) });
 export type ClientFeatures = Static<typeof ClientFeatures>;
 
 /**
@@ -1947,5 +1952,6 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'rules.list', 'rules.add', 'rules.remove', 'rules.test', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'items.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'agents.list', 'module.connect'] as const;
+/** Every client frame type: the methods of the catalog (methods.ts) and the connection frames. */
+export const CLIENT_FRAME_TYPES: readonly (MethodName | (typeof CONNECTION_FRAME_TYPES)[number])[] = [...CONNECTION_FRAME_TYPES, ...METHODS.map((m) => m.name)];
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

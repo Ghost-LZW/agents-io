@@ -9,6 +9,7 @@ import {
   proveByChild,
 } from '@agents-io/protocol/lite';
 import type {
+  MethodEntry,
   AppointedDecisionsListAnswer,
   AppointedDecisionsListQuery,
   AppointedReplyArgs,
@@ -514,6 +515,17 @@ export class LocalClient {
   async features(): Promise<string[]> {
     const r = await this.request({ type: 'client.features' });
     if (r.ok) return (r.value as { features?: string[] } | undefined)?.features ?? [];
+    if (r.error?.code === 'invalid_frame') return [];
+    throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+  }
+
+  /**
+   * The daemon's methods (`client.features`'s `methods`): each request it answers, read
+   * or write, for the owner or any client. A daemon before the catalog lists none.
+   */
+  async methods(): Promise<MethodEntry[]> {
+    const r = await this.request({ type: 'client.features' });
+    if (r.ok) return (r.value as { methods?: MethodEntry[] } | undefined)?.methods ?? [];
     if (r.error?.code === 'invalid_frame') return [];
     throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
   }
