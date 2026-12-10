@@ -254,6 +254,9 @@ import {
   launchMaterialEvents,
   prepareLaunch,
   sessionWithEvents,
+  acpInstanceFlavor,
+  formatDrivenHarnesses,
+  harnessMatchesInstance,
   hasProcessSettings,
   sameModelProcess,
   processSessionFilesDir,
@@ -8127,8 +8130,11 @@ ${a.summary}` }],
       model = undefined;
       effort = undefined;
       const k = catalog.kind ?? kind;
-      if (k !== undefined && k !== place.kind) {
-        const mapped = this.targetsOf(place.machine).find((t) => t.kind === k);
+      const allTargets = this.targetsOf(place.machine);
+      const curTarget = target !== undefined ? allTargets.find((t) => t.target === target) : undefined;
+      const curMatches = curTarget !== undefined ? (k !== undefined && harnessMatchesInstance(k, curTarget)) : k === place.kind;
+      if (k !== undefined && !curMatches) {
+        const mapped = allTargets.find((t) => t.kind === k) ?? allTargets.find((t) => acpInstanceFlavor(t) === k);
         if (mapped) {
           target = mapped.target;
           kind = mapped.kind;
@@ -8173,7 +8179,7 @@ ${a.summary}` }],
   }
 
   /** The driven instances of a machine (`local`: this daemon's), as `machines` lists them. */
-  private targetsOf(machine: string): { target: string; kind: string }[] {
+  private targetsOf(machine: string): { target: string; kind: string; flavor?: string }[] {
     return this.machines().find((m) => m.name === machine)?.instances ?? [];
   }
 
@@ -8839,12 +8845,21 @@ ${a.summary}` }],
       return refusal('model_unavailable', `${raw} is a name of ${away}'s model catalog; session ${key} runs there on a configured instance, which takes agents-io's own model names only (a session created there with session.create takes catalog names)`, { model: raw, machine: away, reason: 'configured_instance' });
     if (place && !inProcess(place)) {
       const machine = place.machine;
-      const target = place.kind === kind && place.target !== undefined ? place.target : this.targetsOf(machine).find((t) => t.kind === kind)?.target;
-      if (target === undefined) return refusal('harness_unavailable', `${raw} runs on ${kind}, which ${machine} does not drive; session ${key} runs there and stays there`, { model: raw, machine, kind });
+      const allTargets = this.targetsOf(machine);
+      const curTarget = place.target !== undefined ? allTargets.find((t) => t.target === place.target) : undefined;
+      const matched =
+        curTarget && harnessMatchesInstance(kind, curTarget)
+          ? curTarget
+          : (allTargets.find((t) => t.kind === kind) ?? allTargets.find((t) => acpInstanceFlavor(t) === kind));
+      if (matched === undefined) {
+        const { kinds, flavors, summary } = formatDrivenHarnesses(allTargets, 'nothing');
+        return refusal('harness_unavailable', `${raw} runs on ${kind}, which ${machine} does not drive (it drives ${summary}); session ${key} runs there and stays there`, { model: raw, machine, kind, kinds, ...(flavors.length ? { flavors } : {}) });
+      }
+      const target = matched.target;
       const provider = this.modules.placementProvider();
       if (!provider?.query) return refusal('unavailable', `no module asks ${machine} about model names here`, { machine });
       try {
-        const v = await provider.query(machine, 'place.check', { namedModel: name, kind, target, sessionKey: key, instance: placedInstance(machine, target) });
+        const v = await provider.query(machine, 'place.check', { namedModel: name, kind: matched.kind, target, sessionKey: key, instance: placedInstance(machine, target) });
         const resolved = v.model as { profile?: unknown; contextWindow?: unknown } | undefined;
         const profile = resolved?.profile;
         const contextWindow = typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1 ? resolved.contextWindow : undefined;
@@ -8882,7 +8897,11 @@ ${a.summary}` }],
       agentHarness = undefined;
     }
     const inst = this.localInstanceOf(kind, place?.instance, run?.harness, agentHarness);
-    if (!inst) return refusal('harness_unavailable', `${raw} runs on ${kind}, and no ${kind} instance runs on this machine`, { model: raw, machine: LOCAL_MACHINE, kind });
+    if (!inst) {
+      const local = Object.values(this.o.config.harnesses).filter((i) => !i.unavailable && !this.runsElsewhere(i.name));
+      const { kinds, flavors, summary } = formatDrivenHarnesses(local, 'nothing');
+      return refusal('harness_unavailable', `${raw} runs on ${kind}, and no ${kind} instance runs on this machine (it drives ${summary})`, { model: raw, machine: LOCAL_MACHINE, kind, kinds, ...(flavors.length ? { flavors } : {}) });
+    }
     const x = await this.localResolve(name, inst.name);
     if (!x.ok) return refusal(x.error.code, x.error.message, { ...x.error.detail, model: raw, machine: LOCAL_MACHINE });
     const cur = this.localModels.get(key);
@@ -14762,14 +14781,15 @@ ${a.summary}` }],
   machines(): PlacementMachine[] {
     if (this.listing) return this.listing.machines;
     const c = this.o.config;
-    const instances: { target: string; kind: string }[] = [];
+    const instances: { target: string; kind: string; flavor?: string }[] = [];
     for (const inst of Object.values(c.harnesses)) {
       // A `remote` instance is never this machine's, also when its adapter cannot be built now.
       if (inst.unavailable || inst.kind === 'remote') continue;
       const a = this.declared(inst.name);
       // An instance whose adapter runs its sessions elsewhere is that machine's, not this one's.
       if (a && typeof innerAdapter(a).placeOf === 'function') continue;
-      instances.push({ target: inst.name, kind: inst.kind });
+      const flavor = acpInstanceFlavor(inst);
+      instances.push({ target: inst.name, kind: inst.kind, ...(flavor !== undefined ? { flavor } : {}) });
     }
     const others = this.modules.placementMachines();
     // The provider's `local` (the local observe child, or an executor enrolled under that name): its agents, kinds and targets join this one's.
@@ -15428,10 +15448,12 @@ ${a.summary}` }],
     // The harness there, decided now, refused after the directory (the order a person reads them in).
     // This machine's are its config's instances (what `harness()` builds), never the local executor's targets.
     const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined);
-    const kinds = [...new Set(targets.map((t) => t.kind))];
-    const noHarness = (why: string, extra: Record<string, unknown> = {}) => refusal('harness_unavailable', `${why} on ${machine} (it drives ${kinds.join(', ') || 'nothing'})`, { machine, kinds, ...extra });
-    // Without a named harness: the model's instance, the preset's, else the agent's own (of the wanted kind).
-    const usual = (): { target: string; kind: string } | CreateRefusal => {
+    const { kinds, flavors, summary } = formatDrivenHarnesses(targets, 'nothing');
+    const noHarness = (why: string, extra: Record<string, unknown> = {}) =>
+      refusal('harness_unavailable', `${why} on ${machine} (it drives ${summary})`, { machine, kinds, ...(flavors.length ? { flavors } : {}), ...extra });
+    const findTargetOf = (want: string) => targets.find((x) => x.kind === want) ?? targets.find((x) => acpInstanceFlavor(x) === want);
+    // Without a named harness: the model's instance, the preset's, else the agent's own (of the wanted kind or ACP flavor).
+    const usual = (): { target: string; kind: string; flavor?: string } | CreateRefusal => {
       if (model?.ok && model.instance !== undefined) return targets.find((x) => x.target === model.instance) ?? noHarness(`no instance ${model.instance}`, { harness: model.instance });
       if (model?.ok && model.preset !== undefined) {
         const inst = c.harnesses[this.namedRuns.get(model.preset)?.harness ?? ''];
@@ -15441,7 +15463,7 @@ ${a.summary}` }],
           return targets.find((x) => x.target === launch.target) ?? noHarness(`no instance ${launch.target}`, { harness: launch.target });
         }
         if (local) {
-          return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
+          return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind, ...(acpInstanceFlavor(inst) ? { flavor: acpInstanceFlavor(inst)! } : {}) } : ((modelKind !== undefined ? findTargetOf(modelKind) : undefined) ?? noHarness(`no ${modelKind} instance`));
         }
       }
       const want = modelKind ?? agentKind;
@@ -15449,18 +15471,18 @@ ${a.summary}` }],
       const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
       // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
       if (own !== undefined && !mine) return noHarness(`agent ${agent.name}'s instance ${own} is not available`, { harness: own });
-      if (mine && (want === undefined || mine.kind === want)) return mine;
-      return targets.find((x) => want === undefined || x.kind === want) ?? noHarness(`no ${want ?? ''} instance`.replace('  ', ' '));
+      if (mine && (want === undefined || harnessMatchesInstance(want, mine))) return mine;
+      return (want === undefined ? targets[0] : findTargetOf(want)) ?? noHarness(`no ${want ?? ''} instance`.replace('  ', ' '));
     };
-    let harness: { target: string; kind: string } | CreateRefusal;
+    let harness: { target: string; kind: string; flavor?: string } | CreateRefusal;
     if (args.harness !== undefined) {
       const t = targets.find((x) => x.target === args.harness);
       harness = !t
         ? noHarness(`no instance ${args.harness}`, { harness: args.harness })
         : modelPresetLaunch !== undefined && args.harness !== modelPresetLaunch.target
           ? noHarness(`preset ${modelPreset!.name} runs on ${modelPresetLaunch.target}, not ${args.harness}`, { harness: args.harness })
-          : modelKind !== undefined && t.kind !== modelKind
-            ? noHarness(`${args.harness} is ${t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness })
+          : modelKind !== undefined && !harnessMatchesInstance(modelKind, t)
+            ? noHarness(`${args.harness} is ${t.flavor ? `${t.kind} (flavor: ${t.flavor})` : t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness })
             : t;
     } else harness = usual();
     // A granted list of names: a named harness only when it is the one this create runs without it (the agent's own, the granted
@@ -15474,7 +15496,11 @@ ${a.summary}` }],
     if (clientId !== undefined && clientKeyBounds?.harnesses !== undefined) {
       if (args.harness !== undefined) {
         const chosenKind = 'target' in harness ? harness.kind : undefined;
-        const okHarness = clientKeyBounds.harnesses.includes(args.harness) || (chosenKind !== undefined && clientKeyBounds.harnesses.includes(chosenKind));
+        const chosenFlavor = 'target' in harness ? harness.flavor : undefined;
+        const okHarness =
+          clientKeyBounds.harnesses.includes(args.harness) ||
+          (chosenKind !== undefined && clientKeyBounds.harnesses.includes(chosenKind)) ||
+          (chosenFlavor !== undefined && clientKeyBounds.harnesses.includes(chosenFlavor));
         if (!okHarness) {
           return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use harness ${args.harness}`, {
             fields: ['harness'],
@@ -15483,7 +15509,10 @@ ${a.summary}` }],
           });
         }
       } else if ('target' in harness) {
-        const okHarness = clientKeyBounds.harnesses.includes(harness.target) || clientKeyBounds.harnesses.includes(harness.kind);
+        const okHarness =
+          clientKeyBounds.harnesses.includes(harness.target) ||
+          clientKeyBounds.harnesses.includes(harness.kind) ||
+          (harness.flavor !== undefined && clientKeyBounds.harnesses.includes(harness.flavor));
         if (!okHarness) {
           return refusal('launch_not_allowed', `client key ${clientId} is not allowed to use harness ${harness.target}`, {
             fields: ['harness'],
@@ -15992,16 +16021,18 @@ ${a.summary}` }],
 
   /**
    * The instance of this daemon a catalog name of `kind` runs on (feature `models`): `prefer` (the
-   * session's, the agent's, a named `harness`) when it is of that kind, else the first configured
-   * instance of that kind that runs here (config order).
+   * session's, the agent's, a named `harness`) when it matches `kind` (by kind or explicit ACP
+   * flavor), else the first configured instance matching `kind` that runs here (exact kind first,
+   * then explicit ACP flavor, in config order).
    */
   private localInstanceOf(kind: string, ...prefer: (string | undefined)[]): HarnessInstance | undefined {
     const c = this.o.config;
     for (const p of prefer) {
       const inst = p !== undefined ? c.harnesses[p] : undefined;
-      if (inst && inst.kind === kind && !this.runsElsewhere(inst.name)) return inst;
+      if (inst && harnessMatchesInstance(kind, inst) && !this.runsElsewhere(inst.name)) return inst;
     }
-    return Object.values(c.harnesses).find((i) => i.kind === kind && !i.unavailable && !this.runsElsewhere(i.name));
+    const local = Object.values(c.harnesses).filter((i) => !i.unavailable && !this.runsElsewhere(i.name));
+    return local.find((i) => i.kind === kind) ?? local.find((i) => acpInstanceFlavor(i) === kind);
   }
 
   /**
@@ -16127,6 +16158,7 @@ ${a.summary}` }],
   async modelsAnswer(q: ModelsQuery): Promise<Outcome> {
     let machine = q.machine;
     let sessionKind: string | undefined;
+    let sessionTarget: string | undefined;
     /** A session on a configured instance elsewhere takes no catalog name (`catalogCheck`): none is listed for it. */
     let noCatalog = false;
     if (q.sessionKey !== undefined) {
@@ -16134,13 +16166,20 @@ ${a.summary}` }],
       if (!p) return fail('not_found', `no session ${q.sessionKey}`);
       machine ??= p.machine;
       sessionKind = p.harness?.kind;
+      sessionTarget = p.harness?.target ?? p.harness?.instance;
       noCatalog = this.configuredElsewhere(q.sessionKey) !== undefined;
     }
     machine ??= LOCAL_MACHINE;
     const m = this.machines().find((x) => x.name === machine);
     if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine} here`, detail: { machine } };
+    const sessionFlavor =
+      sessionTarget !== undefined ? (m.instances ?? []).find((t) => t.target === sessionTarget)?.flavor : undefined;
     const names = this.configNames(machine);
-    const kinds = { ...(q.kind !== undefined ? { kind: q.kind } : {}), ...(sessionKind !== undefined ? { sessionKind } : {}) };
+    const kinds = {
+      ...(q.kind !== undefined ? { kind: q.kind } : {}),
+      ...(sessionKind !== undefined ? { sessionKind } : {}),
+      ...(sessionFlavor !== undefined ? { sessionFlavor } : {}),
+    };
     const models = modelEntries(names, kinds);
     const sources: ModelsAnswer['sources'] = [{ source: 'config', state: 'ok' }];
     const cat = noCatalog ? undefined : await this.catalogOf(machine);

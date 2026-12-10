@@ -212,6 +212,8 @@ export class AcpSession implements HarnessSession {
     private readonly link: AcpLink,
     /** The ACP session id: the native id. */
     private id: string,
+    /** The run spec passed to `open`, used when a turn omits `run`. */
+    private readonly openRun?: RunSpec,
   ) {}
 
   /** The ACP session id: the native id (another once the session was opened again as a new one). */
@@ -281,7 +283,8 @@ export class AcpSession implements HarnessSession {
     // The agent still runs the prompt of a turn whose cancel timed out: a second prompt beside it would get what it streams.
     if (this.stale) await this.outlast(this.stale);
     this.usable();
-    if (run) await this.applyRun(run);
+    const effectiveRun = run ?? this.openRun;
+    if (effectiveRun) await this.applyRun(effectiveRun);
     // A harness command (the compaction command, the only one the host sends) may drop what the
     // model was shown: the next input's preface gives its context in full again (ID-2).
     if (inputs.length === 1 && isNativeCommand(inputs[0]!)) this.memo.reset();

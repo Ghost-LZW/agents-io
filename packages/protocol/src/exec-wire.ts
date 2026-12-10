@@ -441,6 +441,8 @@ export const ExecInventoryEntry = Type.Object({
   name: Type.String({ minLength: 1 }),
   /** The adapter kind behind it. */
   kind: Type.String({ minLength: 1 }),
+  /** Explicit ACP flavor configured on this instance (e.g. `agy`, `claude`), when `kind === 'acp'` and `flavor` is set. */
+  flavor: Type.Optional(Type.String({ minLength: 1 })),
   version: Type.String(),
   /**
    * `drive`, or `observe` (docs/design/observe-only §2.2): an instance that adopts a terminal agent a

@@ -150,6 +150,9 @@
                 },
                 "kind": {
                   "type": "string"
+                },
+                "flavor": {
+                  "type": "string"
                 }
               }
             }

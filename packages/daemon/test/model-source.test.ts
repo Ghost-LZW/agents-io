@@ -582,4 +582,154 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     holdTurn();
     await w4.stop();
   });
+
+  it('ACP flavor catalog models: session.create with harness + model resolves to an ACP instance of that flavor, refuses unknown flavor with flavors listed, and never matches unflavored ACP instances', async () => {
+    const asked: { machine: string; op: string; args: Record<string, unknown> }[] = [];
+    const opened: { machine: string; target: string; namedModel: string | undefined }[] = [];
+    const machines: PlacementMachine[] = [
+      {
+        name: 'box-a',
+        self: false,
+        hostname: 'box-a.example',
+        state: 'ready',
+        kinds: ['claude-code', 'codex', 'acp'],
+        defaultCwd: '~',
+        features: ['query', 'models', 'pane'],
+        pane: { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code', 'codex', 'acp'] },
+        instances: [
+          { target: 'claude', kind: 'claude-code' },
+          { target: 'codex', kind: 'codex' },
+          { target: 'agy', kind: 'acp', flavor: 'agy' },
+        ],
+        observed: [],
+      },
+      {
+        name: 'box-b',
+        self: false,
+        hostname: 'box-b.example',
+        state: 'ready',
+        kinds: ['acp'],
+        defaultCwd: '~',
+        features: ['query', 'models'],
+        // Named "agy", but has NO configured flavor: must never match a catalog model whose harness is "agy".
+        instances: [{ target: 'agy', kind: 'acp' }],
+        observed: [],
+      },
+    ];
+    const catalog = [
+      { name: 'cc-pro', harness: 'claude-code', ready: true, model: 'cc-pro-v1' },
+      { name: 'cx-pro', harness: 'codex', ready: true, model: 'cx-pro-v1' },
+      { name: 'acme-pro', harness: 'agy', ready: true, model: 'acme-pro-v1' },
+      { name: 'ghost-pro', harness: 'ghost', ready: true, model: 'ghost-v1' },
+    ];
+    const mod: ModuleManifest = {
+      id: 'acp-flavor-box',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => machines,
+          adapterFor: (m, target, x): HarnessAdapter => {
+            const fake = new FakeHarness(bound);
+            const instKind = machines.find((x) => x.name === m)?.instances?.find((i) => i.target === target)?.kind ?? 'acp';
+            return {
+              id: `@${m}/${target}`,
+              probe: () => fake.probe(),
+              open: async (args) => {
+                opened.push({ machine: m, target, namedModel: x.namedOf?.(args.sessionKey) });
+                return fake.open(args);
+              },
+              placeOf: (key): HarnessPlace => ({ machine: m, machineId: `m_${m}`, hostname: `${m}.example`, target, kind: instKind, ...(x.cwdOf(key) ? { cwd: x.cwdOf(key)! } : {}) }),
+            };
+          },
+          query: async (m, op, args) => {
+            asked.push({ machine: m, op, args });
+            if (op === 'models.list') return { source: { state: 'ok' }, models: catalog };
+            if (args.target === undefined && args.namedModel === 'ghost-pro') {
+              throw Object.assign(new Error("no driven ghost harness in this machine's executor config (it drives claude-code, codex, acp (flavors: agy))"), {
+                code: 'harness_unknown',
+                detail: { kinds: ['claude-code', 'codex', 'acp'], flavors: ['agy'] },
+              });
+            }
+            if (m === 'box-b' && args.namedModel === 'acme-pro') {
+              throw Object.assign(new Error("no driven agy harness in this machine's executor config (it drives acp)"), {
+                code: 'harness_unknown',
+                detail: { kinds: ['acp'] },
+              });
+            }
+            return {
+              cwd: '~',
+              target: args.target,
+              kind: args.kind,
+              model: { name: args.namedModel, harness: catalog.find((c) => c.name === args.namedModel)?.harness ?? 'agy', ready: true, envKeys: [] },
+              ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}),
+            };
+          },
+        },
+      }),
+    };
+
+    const w = await daemon({ moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod]) });
+    const c = await w.client();
+
+    // 1) Exact reproduction: session.create { machine, harness: "agy", model: "acme-pro" } (headless and pane).
+    const rPane = await c.createSession({ machine: 'box-a', harness: 'agy', model: 'acme-pro', pane: 'required', input: text('hi pane') });
+    expect(rPane.placement).toMatchObject({ machine: 'box-a', harness: { target: 'agy', kind: 'acp' } });
+    expect(rPane.hosting).toBe('pane');
+    await until(() => w.gw.hub.log.read(rPane.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(opened.at(-1)).toEqual({ machine: 'box-a', target: 'agy', namedModel: 'acme-pro' });
+
+    const rHeadless = await c.createSession({ machine: 'box-a', harness: 'agy', model: 'acme-pro', pane: false, input: text('hi headless') });
+    expect(rHeadless.placement).toMatchObject({ machine: 'box-a', harness: { target: 'agy', kind: 'acp' } });
+    await until(() => w.gw.hub.log.read(rHeadless.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(opened.at(-1)).toEqual({ machine: 'box-a', target: 'agy', namedModel: 'acme-pro' });
+
+    // Without explicit harness, model's harness "agy" still resolves to the ACP instance of flavor "agy".
+    const rImplicit = await c.createSession({ machine: 'box-a', model: 'acme-pro', input: text('hi implicit') });
+    expect(rImplicit.placement).toMatchObject({ machine: 'box-a', harness: { target: 'agy', kind: 'acp' } });
+
+    // Inside the agy session, models listing does not mark agy catalog models as otherHarness.
+    const listed = await c.models({ sessionKey: rHeadless.sessionKey });
+    expect(listed.models.find((m) => m.name === 'acme-pro')?.otherHarness).toBeUndefined();
+    expect(listed.models.find((m) => m.name === 'cc-pro')?.otherHarness).toBe(true);
+
+    // 2) Unknown flavor is still refused harness_unavailable and lists the driven flavors too.
+    const noFlavor = await c.createSession({ machine: 'box-a', model: 'ghost-pro' }).then(
+      () => undefined,
+      (e: unknown) => e as { code?: string; message?: string; detail?: Record<string, unknown> },
+    );
+    expect(noFlavor).toMatchObject({
+      code: 'harness_unavailable',
+      message: expect.stringContaining('claude-code, codex, acp (flavors: agy)'),
+      detail: { machine: 'box-a', kinds: ['claude-code', 'codex', 'acp'], flavors: ['agy'] },
+    });
+
+    // 3) claude-code and codex models continue to resolve as before.
+    const rClaude = await c.createSession({ machine: 'box-a', harness: 'claude', model: 'cc-pro' });
+    expect(rClaude.placement).toMatchObject({ machine: 'box-a', harness: { target: 'claude', kind: 'claude-code' } });
+    const rCodex = await c.createSession({ machine: 'box-a', harness: 'codex', model: 'cx-pro' });
+    expect(rCodex.placement).toMatchObject({ machine: 'box-a', harness: { target: 'codex', kind: 'codex' } });
+
+    // 4) Unflavored ACP instance (even named "agy") is never matched by flavor name.
+    const unflavored = await c.createSession({ machine: 'box-b', harness: 'agy', model: 'acme-pro' }).then(
+      () => undefined,
+      (e: unknown) => e as { code?: string; message?: string; detail?: Record<string, unknown> },
+    );
+    expect(unflavored).toMatchObject({
+      code: 'harness_unavailable',
+      detail: { machine: 'box-b', kinds: ['acp'] },
+    });
+    expect(unflavored?.detail).not.toHaveProperty('flavors');
+
+    const unflavoredImplicit = await c.createSession({ machine: 'box-b', model: 'acme-pro' }).then(
+      () => undefined,
+      (e: unknown) => e as { code?: string; message?: string; detail?: Record<string, unknown> },
+    );
+    expect(unflavoredImplicit).toMatchObject({
+      code: 'harness_unavailable',
+      detail: { machine: 'box-b', kinds: ['acp'] },
+    });
+    expect(asked.some((a) => a.machine === 'box-a' && a.op === 'place.check' && a.args.target === 'agy' && a.args.namedModel === 'acme-pro' && a.args.pane === true)).toBe(true);
+
+    await w.stop();
+  });
 });

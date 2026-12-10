@@ -1,7 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import type { HarnessModule } from '@agents-io/protocol';
 import { ACP_FLAVORS } from './flavors.js';
-import { AcpHarness } from './harness.js';
+import { ACP_DECLARATIONS, AcpHarness } from './harness.js';
 
 /*
  * The ACP harness kind (`{ "use": "acp", "command": …, … }`): any Agent Client Protocol agent,
@@ -51,6 +51,7 @@ const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.inclu
 export const acpHarnessModule: HarnessModule<AcpHarnessLaunch> = {
   kind: 'acp',
   schema: Instance,
+  declares: ACP_DECLARATIONS,
 
   resolve(entry, ctx) {
     const x = entry as Static<typeof Instance> & { cwd?: string; profiles?: Record<string, Record<string, unknown>> };
