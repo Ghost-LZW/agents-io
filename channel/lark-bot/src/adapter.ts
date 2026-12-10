@@ -466,6 +466,25 @@ export class LarkBotAdapter implements ChannelAdapter {
     return done;
   }
 
+  /**
+   * The person a DM the bot opened by their id is with (`SendResult.providerPerson`), as inbound events name them
+   * (union_id first, `senderId`): an open_id's union_id from inbound events or contact, and their name from contact
+   * (cached). Undefined for a chat id, or when nothing is known beyond the id. Never rejects.
+   */
+  private async personOf(id: string): Promise<{ channelUserId: string; displayName?: string } | undefined> {
+    const type = receiveIdType(id);
+    if (type === 'chat_id') return undefined;
+    try {
+      const c = await this.enricher.contact(id);
+      const union = type === 'union_id' ? id : (this.unionIds.get(id) ?? c.unionId);
+      // Without a union_id, inbound events name the person by this open_id too.
+      if (!union && !c.name) return undefined;
+      return { channelUserId: union ?? id, ...(c.name ? { displayName: c.name } : {}) };
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Remember open_ids behind the union/user ids we hand out, for outbound at tags (and the reverse, for history). */
   private learnIds(ev: RawMessageEvent): void {
     const ids = [ev.sender?.sender_id, ...(ev.message?.mentions ?? []).map((m) => m.id)];
@@ -690,9 +709,11 @@ export class LarkBotAdapter implements ChannelAdapter {
           this.previews.has(this.previewKey(route, msg.progress.turnId))) {
         await this.previewProgress(route, msg.progress, true);
       }
-      return process
+      const res = await (process
         ? this.sendProcess(route, msg, op)
-        : this.doSend(route, plain ? { text: shown.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) } : shown, op);
+        : this.doSend(route, plain ? { text: shown.text, ...(msg.attachments ? { attachments: msg.attachments } : {}) } : shown, op));
+      const person = await this.personOf(route.conversationId);
+      return person ? { ...res, providerPerson: person } : res;
     })();
     this.sends.set(op.operationId, run);
     if (this.sends.size > BOUND) {

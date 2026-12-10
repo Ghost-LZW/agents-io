@@ -284,6 +284,12 @@ function sanitizePreview(raw: string | undefined): string | undefined {
   return truncateUtf16(cleaned, MAX_PREVIEW_CHARS);
 }
 
+/** The person a send reported for a user-handle target (`SendResult.providerPerson`), as stored; null when none. */
+function personJson(rec: { providerPerson?: { channelUserId: string; displayName?: string } }): string | null {
+  const p = rec.providerPerson;
+  return p?.channelUserId ? JSON.stringify({ channelUserId: p.channelUserId, ...(p.displayName ? { displayName: p.displayName } : {}) }) : null;
+}
+
 function parseMeta(raw: string | null): ReceiptMeta {
   if (!raw) return {};
   try {
@@ -516,6 +522,7 @@ export class FeedDeliverer {
     | 'sendingReceipts'
     | 'openRequests'
     | 'canonicalOf'
+    | 'personOf'
     | 'hasDest'
     | 'prune',
     StatementSync
@@ -554,6 +561,9 @@ export class FeedDeliverer {
       CREATE INDEX IF NOT EXISTS feed_deliveries_request ON feed_deliveries (session_key, request_id);
       CREATE INDEX IF NOT EXISTS feed_deliveries_status ON feed_deliveries (status, sent_at);
     `);
+    // The person a delivery's user-handle target named (`SendResult.providerPerson`), as JSON; added after the table.
+    const cols = new Set((d.db.prepare('PRAGMA table_info(feed_deliveries)').all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has('person_json')) d.db.exec('ALTER TABLE feed_deliveries ADD COLUMN person_json TEXT');
     const p = (sql: string) => d.db.prepare(sql);
     this.q = {
       insert: p(`
@@ -565,7 +575,7 @@ export class FeedDeliverer {
       `),
       markSent: p(`
         UPDATE feed_deliveries
-        SET status = 'sent', provider_message_id = ?, canonical_conversation_id = ?
+        SET status = 'sent', provider_message_id = ?, canonical_conversation_id = ?, person_json = ?
         WHERE id = ? AND status = 'sending'
       `),
       markFailed: p(`
@@ -617,6 +627,13 @@ export class FeedDeliverer {
         SELECT canonical_conversation_id FROM feed_deliveries
         WHERE channel = ? AND account = ? AND conversation_id = ?
           AND canonical_conversation_id IS NOT NULL
+          AND status IN ('sent', 'closed')
+        ORDER BY sent_at DESC LIMIT 1
+      `),
+      personOf: p(`
+        SELECT person_json FROM feed_deliveries
+        WHERE channel = ? AND account = ? AND conversation_id = ?
+          AND person_json IS NOT NULL
           AND status IN ('sent', 'closed')
         ORDER BY sent_at DESC LIMIT 1
       `),
@@ -2029,7 +2046,7 @@ export class FeedDeliverer {
       });
       if (rec.status === 'delivered') {
         const canonical = rec.providerConversationId ?? this.knownCanonical(dest.channel, dest.account, dest.conversationId) ?? null;
-        this.q.markSent.run(rec.providerMessageId ?? null, canonical, id);
+        this.q.markSent.run(rec.providerMessageId ?? null, canonical, personJson(rec), id);
         const updated = this.getById(id);
         if (updated) this.emitChange(updated);
 
@@ -2076,7 +2093,7 @@ export class FeedDeliverer {
       });
       if (rec.status === 'delivered') {
         const canonical = rec.providerConversationId ?? this.knownCanonical(dest.channel, dest.account, dest.conversationId) ?? null;
-        this.q.markSent.run(rec.providerMessageId ?? null, canonical, id);
+        this.q.markSent.run(rec.providerMessageId ?? null, canonical, personJson(rec), id);
         const updated = this.getById(id);
         if (updated) this.emitChange(updated);
       } else {
@@ -2294,7 +2311,7 @@ export class FeedDeliverer {
             this.knownCanonical(cur.channel, cur.account, cur.conversation_id) ??
             cur.canonical_conversation_id ??
             null;
-          this.q.markSent.run(rec.providerMessageId ?? null, canonical, cur.id);
+          this.q.markSent.run(rec.providerMessageId ?? null, canonical, personJson(rec), cur.id);
           const updated = this.getById(cur.id);
           if (updated) this.emitChange(updated);
         } else {
@@ -2830,6 +2847,19 @@ export class FeedDeliverer {
   /** The platform's own id of a conversation a delivery named by another id (a person's id for their direct chat), once a send learned it. */
   canonicalConversation(channel: string, account: string, conversationId: string): string | undefined {
     return this.knownCanonical(channel, account, conversationId);
+  }
+
+  /** The person a delivery named by their own id reached, as the channel reported them once a send learned it. */
+  conversationPerson(channel: string, account: string, conversationId: string): { channelUserId: string; displayName?: string } | undefined {
+    const row = this.q.personOf.get(channel, account, conversationId) as { person_json: string } | undefined;
+    if (!row) return undefined;
+    try {
+      const v = JSON.parse(row.person_json) as { channelUserId?: unknown; displayName?: unknown };
+      if (typeof v.channelUserId !== 'string') return undefined;
+      return { channelUserId: v.channelUserId, ...(typeof v.displayName === 'string' ? { displayName: v.displayName } : {}) };
+    } catch {
+      return undefined;
+    }
   }
 
   private knownCanonical(channel: string, account: string, conversationId: string): string | undefined {

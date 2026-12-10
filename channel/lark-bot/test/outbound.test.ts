@@ -180,6 +180,19 @@ describe('providerConversationId and req: card toast', () => {
     expect(r.providerConversationId).toBe('oc_canonical_dm');
   });
 
+  it('reports the person a DM opened by their id reached, by the id inbound events carry (union_id) and their name; nothing for a chat or an unknown person', async () => {
+    const { lark, adapter } = make();
+    lark.users.set('ou_owner', { name: 'Alex', union_id: 'on_owner' });
+    lark.users.set('on_sam', { name: 'Sam' });
+    const dm = (conversationId: string) => ({ channel: 'lark-bot', account: 'acct', conversationId });
+    expect((await adapter.send(dm('ou_owner'), { text: 'hi' }, { operationId: 'p1' })).providerPerson).toEqual({ channelUserId: 'on_owner', displayName: 'Alex' });
+    expect((await adapter.send(dm('on_sam'), { text: 'hi' }, { operationId: 'p2' })).providerPerson).toEqual({ channelUserId: 'on_sam', displayName: 'Sam' });
+    expect((await adapter.send(dm('ou_stranger'), { text: 'hi' }, { operationId: 'p3' })).providerPerson).toBeUndefined();
+    expect((await adapter.send(route, { text: 'hi' }, { operationId: 'p4' })).providerPerson).toBeUndefined();
+    // Looked up once per person (cached), never for a chat.
+    expect(lark.lookups.filter((l) => l.startsWith('user:'))).toEqual(['user:ou_owner:open_id', 'user:on_sam:union_id', 'user:ou_stranger:open_id']);
+  });
+
   it('returns toast feedback for req: approval card clicks #FD-4', async () => {
     const { lark, adapter } = make();
     const run = startAdapter(adapter, {

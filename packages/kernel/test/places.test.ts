@@ -46,4 +46,26 @@ describe('channel places: how the places rules name and items went to read (rule
       { channel: 'lark-bot', account: 'bot', conversationId: 'on_sam', kind: 'dm', person: { channelUserId: 'on_sam', principal: 'sam', labels: ['family'] } },
     ]);
   });
+
+  it('a direct conversation named by an id the identity maps do not know reads through the person a delivery reached (a Lark open_id target, its union_id known)', () => {
+    const src: PlaceSources = {
+      canonical: (_c, _a, id) => (id === 'ou_owner' ? 'oc_dm' : undefined),
+      person: (_c, _a, id) => (id === 'ou_owner' ? { channelUserId: 'on_owner', displayName: 'Alex' } : id === 'ou_guest' ? { channelUserId: 'ou_guest', displayName: 'Gil' } : undefined),
+      inputs: () => [],
+      inputTitle: () => undefined,
+      identify: (_c, _a, id) => (id === 'on_owner' ? { id: 'alex', labels: ['owner'] } : undefined),
+    };
+    const got = describePlaces(
+      [
+        { channel: 'lark-bot', account: 'bot', conversationId: 'ou_owner' },
+        { channel: 'lark-bot', account: 'bot', conversationId: 'ou_guest' },
+        { channel: 'lark-bot', account: 'bot', conversationId: 'ou_nobody' },
+      ],
+      src,
+    );
+    expect(got).toEqual<ChannelPlace[]>([
+      { channel: 'lark-bot', account: 'bot', conversationId: 'ou_owner', canonicalId: 'oc_dm', kind: 'dm', person: { channelUserId: 'on_owner', displayName: 'Alex', principal: 'alex', labels: ['owner'] } },
+      { channel: 'lark-bot', account: 'bot', conversationId: 'ou_guest', kind: 'dm', person: { channelUserId: 'ou_guest', displayName: 'Gil', labels: [] } },
+    ]);
+  });
 });

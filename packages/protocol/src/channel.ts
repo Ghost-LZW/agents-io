@@ -220,6 +220,12 @@ export const SendResult = Type.Object({
   providerThreadId: Type.Optional(Type.String()),
   /** Canonical platform conversation id when the target was a user handle or alias. */
   providerConversationId: Type.Optional(Type.String()),
+  /**
+   * When the target was a user handle (a direct conversation named by the person): that person as this channel's
+   * inbound envelopes name them (`InboundEnvelope.sender.channelUserId`, so the identity maps know them), and their
+   * name, as far as the adapter knows. A Lark open_id target is reported by the person's union_id.
+   */
+  providerPerson: Type.Optional(Type.Object({ channelUserId: Type.String(), displayName: Type.Optional(Type.String()) })),
 });
 export type SendResult = Static<typeof SendResult>;
 
