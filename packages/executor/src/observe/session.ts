@@ -501,6 +501,8 @@ export class ObserveSession implements HarnessSession {
   private parser: TranscriptParser;
   private tail: JsonlTail | undefined;
   private target: ObservedLocal | undefined;
+  /** When the list `target` (and herdr's status in it) was last looked up from began to be read. */
+  private listedFrom: number | undefined;
   private declaration: string = '';
   /** The cursor of the next event: the restart point, its line key, and how many events came since it. */
   private turnStart = 0;
@@ -608,6 +610,8 @@ export class ObserveSession implements HarnessSession {
       },
       emit: (events) => this.signal(events),
       ...(o.cardsPace?.readEveryMs !== undefined ? { idleWatchMs: Math.max(o.cardsPace.readEveryMs * 2, 20) } : {}),
+      // herdr's status comes with the observer's scan the terminal agent was last looked up in.
+      statusAt: () => this.listedFrom,
     });
     if (c && c.nativeId === this.native) {
       if (c.blocked) this.watch.restore(c.blocked);
@@ -1215,11 +1219,13 @@ export class ObserveSession implements HarnessSession {
         : entries.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined) ??
           (!this.target ? entries.find((l) => l.entry.nativeId === this.native) : undefined);
     let list = await this.o.observer.snapshot(this.o.pace.scanMs);
+    this.listedFrom = this.o.observer.listedFrom;
     if (this.o.observer.failed) return 'wait';
     let now = findNow(list);
     if (!now && owner === undefined && !this.checkedWithoutOwner) {
       this.checkedWithoutOwner = true;
       list = await this.o.observer.snapshot(0);
+      this.listedFrom = this.o.observer.listedFrom;
       if (this.o.observer.failed) return 'wait';
       now = findNow(list);
       if (!now) return 'wait';

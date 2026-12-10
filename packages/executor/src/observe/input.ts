@@ -277,7 +277,7 @@ export async function checkPaneIdleEmpty(
     }
   }
   if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
-  if (sc.kind === 'dialog') return { why: `${pane.where()}: it is asking a question in its terminal` };
+  if (sc.kind === 'dialog') return { why: `${pane.where()}: ${sc.nav ? 'its own menu or side pane is open in its terminal (close it there)' : 'it is asking a question in its terminal'}` };
   // Working: typed only where its terminal takes input then, into the box it shows, with no menu or question (IN-11).
   const box = sc.kind === 'working' && opts.working ? typeableBox(kind, raw) : sc.kind === 'idle' ? sc : undefined;
   if (sc.kind === 'working' && !box) return { why: `${pane.where()}: it is working${opts.working ? ' and its input box is not showing' : ''}` };

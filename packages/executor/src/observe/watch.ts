@@ -21,6 +21,12 @@ export interface ScreenWatchOptions {
   mintBase: (turnId: string | undefined, herdrBlocked: boolean) => string;
   emit: (events: HarnessEvent[]) => void;
   idleWatchMs?: number;
+  /**
+   * When the `herdrBlocked` passed in was read (epoch ms). After a turn ends, a status read before
+   * the end is stale: it does not count as blocked (no request blinks open as the turn ends).
+   * Absent: every status is taken as fresh.
+   */
+  statusAt?: () => number | undefined;
 }
 
 export interface SyncBlockedOptions {
@@ -42,6 +48,9 @@ export class ScreenWatch {
   private blockedDone: { base: string; n: number } | undefined;
   private lastIdleWatch = 0;
   private readonly idleWatchMs: number;
+  /** The turn the last sync saw, and when the one before it ended (the settle after a turn's end). */
+  private lastTurn: string | undefined;
+  private turnEndedAt: number | undefined;
 
   constructor(private readonly o: ScreenWatchOptions) {
     this.idleWatchMs = o.idleWatchMs ?? DEFAULT_IDLE_WATCH_MS;
@@ -124,12 +133,22 @@ export class ScreenWatch {
   /** Reconcile `herdrBlocked` / `cards.hasUnrecognizedDialog` / `cards.feedbackVisible` into choiceless requests. */
   sync(herdrBlocked: boolean, opts?: SyncBlockedOptions): void {
     const cards = this.o.cards;
+    const turnNow = this.o.turnId();
+    if (this.lastTurn !== undefined && turnNow !== this.lastTurn) {
+      // A turn ended: what was blocked during it does not carry over (no blink of a request right after).
+      this.turnEndedAt = Date.now();
+      this.blockedSince = undefined;
+    }
+    this.lastTurn = turnNow;
     if (cards?.feedbackVisible) {
       this.blockedDone = undefined;
       this.blockedSince = undefined;
       return this.resolve();
     }
-    const blocked = herdrBlocked || cards?.hasUnrecognizedDialog === true;
+    const readAt = this.o.statusAt?.();
+    const stale = this.turnEndedAt !== undefined && readAt !== undefined && readAt < this.turnEndedAt;
+    const herdrSays = herdrBlocked && !stale;
+    const blocked = herdrSays || cards?.hasUnrecognizedDialog === true;
     if (!blocked) {
       // Wait for at least one screen read before resolving a cursor-restored blocked request when cards can read.
       if (this._blocked && this.restoredPending && cards && this.o.takesCards() && this.o.hasPane() && !cards.hasRead) return;
@@ -141,8 +160,8 @@ export class ScreenWatch {
     this.blockedSince ??= Date.now();
     if (this._blocked || cards?.busy) return;
     if (!opts?.immediate && cards && this.o.takesCards() && Date.now() - this.blockedSince < cards.graceMs) return;
-    const turnId = this.o.turnId();
-    const base = this.o.mintBase(turnId, herdrBlocked);
+    const turnId = turnNow;
+    const base = this.o.mintBase(turnId, herdrSays);
     const requestId = this.blockedDone?.base === base ? `${base}:${++this.blockedDone.n}` : base;
     this.blockedBase = base;
     this._blocked = { requestId, ...(turnId ? { turnId } : {}) };
