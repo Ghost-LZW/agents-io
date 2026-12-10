@@ -46,6 +46,7 @@ export * from './secret-store.js';
 export * from './cred-proxy.js';
 export * from './aio-skill.js';
 export * from './skill-install.js';
+export * from './skill-profiles.js';
 export * from './stdio.js';
 export * from './tls.js';
 export * from './restore.js';

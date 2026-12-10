@@ -146,6 +146,18 @@ export interface SkillDirSpec {
   readonly instanceDirKey?: string;
   /** Subdirectory inside the config dir where skills live. */
   readonly subdir: string;
+  /**
+   * The harness's own config dir when nothing names another (`~/.claude`): an executor reports it
+   * for every machine, whether the harness is installed there or not, and puts the skill there
+   * once it exists. Usually also in `defaultDirs`.
+   */
+  readonly homeDir?: string;
+  /** Only for instances of this flavor (`flavor` in the entry; an ACP kind's agents): also the harness's name in reports. */
+  readonly flavor?: string;
+  /** The harness's program (`claude`): found on PATH, the harness is installed on the machine. */
+  readonly program?: string;
+  /** The instance key holding the program's path or name (`executable`, `command`). */
+  readonly programKey?: string;
 }
 
 /**

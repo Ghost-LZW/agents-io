@@ -23,7 +23,7 @@ import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
-import { keepAgentTools } from './agent-tools.js';
+import { agentToolsNow, keepAgentTools } from './agent-tools.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
 /*
@@ -454,7 +454,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         totalOpenTabs,
         evictOldestIdleTab,
         getUpdateReport: () => updateClient.buildReport(),
-        getAgentTools: () => agentTools,
+        getAgentTools: () => agentTools.then(agentToolsNow),
         waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
         ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),

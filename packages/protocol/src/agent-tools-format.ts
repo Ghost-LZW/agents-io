@@ -1,4 +1,4 @@
-import type { ExecAgentTools } from './agent-tools.js';
+import type { ExecAgentTools, ExecSkillProfile } from './agent-tools.js';
 
 /* `hello.agentTools` for a person; plain (no schema), so a short-lived client can load it from `@agents-io/protocol/lite`. */
 
@@ -9,15 +9,46 @@ const REFUSED = new Set(['modified', 'unsafe', 'failed']);
 
 /**
  * `hello.agentTools` in one line for a person:
- * `aio skill: 2 in place, 1 refused (<path>: unsafe, <why>); record not kept (<why>); aio: created (launcher)`.
+ * `aio skill: 2 in place, 1 refused (<path>: unsafe, <why>); record not kept (<why>); aio: created (launcher)`;
+ * with profiles, `aio skill: 6 harness profiles: 5 current; codex default (~/.codex): missing, <why>; …`.
  */
 export function formatAgentTools(r: ExecAgentTools): string {
   const t = r.skill.targets;
   const refused = t.filter((x) => REFUSED.has(x.state));
   const placed = t.filter((x) => PLACED.has(x.state)).length;
+  const profiles = r.skill.profiles;
   const skill = r.skill.error
     ? `failed: ${r.skill.error}`
-    : `${placed} in place${refused.length ? `, ${refused.length} refused (${refused.map((x) => `${x.path}: ${x.state}${x.note ? `, ${x.note}` : ''}`).join('; ')})` : ''}`;
+    : profiles?.length
+      ? formatProfiles(profiles, r.skill.home)
+      : `${placed} in place${refused.length ? `, ${refused.length} refused (${refused.map((x) => `${x.path}: ${x.state}${x.note ? `, ${x.note}` : ''}`).join('; ')})` : ''}`;
   const record = r.skill.record && r.skill.record.path === undefined ? `; record not kept${r.skill.record.note ? ` (${r.skill.record.note})` : ''}` : '';
   return `aio skill: ${skill}${record}${r.aio ? `; aio: ${r.aio.action}${r.aio.form ? ` (${r.aio.form})` : ''}` : ''}`;
+}
+
+/** A path under `home` as `~/…`. */
+export function tildePath(path: string, home?: string): string {
+  if (!home) return path;
+  const h = home.endsWith('/') ? home.slice(0, -1) : home;
+  return path === h ? '~' : path.startsWith(`${h}/`) ? `~${path.slice(h.length)}` : path;
+}
+
+/**
+ * A harness + profile for a person: the harness, then the instances that run with its dir, else how
+ * the dir is known (`default`, `$CLAUDE_CONFIG_DIR`, `by hand`): `claude-code claude-work`, `codex default`.
+ */
+export function skillProfileLabel(p: Pick<ExecSkillProfile, 'harness' | 'via' | 'env' | 'instances'>): string {
+  if (p.via.includes('shared')) return 'shared';
+  const names = (p.instances ?? []).map((i) => i.name);
+  const how = p.via.includes('default') ? 'default' : p.env?.length ? `$${p.env[0]}` : names.length ? '' : 'by hand';
+  return `${p.harness} ${[...names, how].filter(Boolean).join(', ')}`;
+}
+
+/** `6 harness profiles: 5 current; codex default (~/.codex): missing, <why>`. */
+function formatProfiles(profiles: readonly ExecSkillProfile[], home?: string): string {
+  const current = profiles.filter((p) => p.state === 'current').length;
+  const others = profiles
+    .filter((p) => p.state !== 'current')
+    .map((p) => `${skillProfileLabel(p)} (${tildePath(p.configDir, home)}): ${p.state.replace('_', ' ')}${p.reason ? `, ${p.reason}` : ''}`);
+  return `${profiles.length} harness profile${profiles.length === 1 ? '' : 's'}: ${current} current${others.length ? `; ${others.join('; ')}` : ''}`;
 }
