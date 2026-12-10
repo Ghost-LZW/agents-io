@@ -42,8 +42,9 @@ import { parseToml } from './toml.js';
  * subscription's plan and usage as the harness reads them; every request runs in a child process with
  * the harness's environment (`HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, the settings file's own
  * `env`) and Node's proxy support on (`NODE_USE_ENV_PROXY`), never a socket around them. Keys stay in
- * that child; the answer holds names and redacted contents only. Answers are kept a few minutes and
- * asked again on demand (`refresh`).
+ * that child; the answer holds names and redacted contents only. Answers are kept a few minutes, asked
+ * again on demand (`refresh`) or when a file they were asked from changes, and asked at once when an
+ * executor starts (a new version never answers with what an earlier one asked).
  */
 
 /** How long models and usage are kept before they are asked again. */
@@ -1186,6 +1187,13 @@ export async function askProvider(p: FoundProvider): Promise<{ models: ProviderM
 
 // ---- the service --------------------------------------------------------------------------------
 
+/** The files in a provider's home its harness reads to reach models, by kind (besides its settings file). */
+const PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = {
+  'claude-code': ['settings.json', '.credentials.json'],
+  codex: ['config.toml', 'auth.json'],
+  agy: ['settings.json', 'antigravity-oauth-token'],
+};
+
 interface Asked {
   at: number;
   value?: { models: ProviderModels; account?: ProviderAccount };
@@ -1237,9 +1245,23 @@ export class ProviderService {
     };
   }
 
-  /** Asked again when the file changed: the id with its file's time. */
+  /**
+   * What an answer was asked from: the id, the time of every file the harness reads for it (its
+   * settings file and its home's own beneath it, its sign-in, Codex's `config.toml` and `auth.json`) and
+   * how it reaches models as found now. A change to any of them asks it again.
+   */
   private keyOf(p: FoundProvider): string {
-    return `${p.report.id}@${p.report.mtime ?? 0}`;
+    const r = p.report;
+    const files = new Set<string>(p.fileAbs ? [p.fileAbs] : []);
+    for (const f of PROVIDER_FILES[r.kind] ?? []) files.add(join(p.homeAbs, f));
+    const times = [...files].map((f) => {
+      try {
+        return statSync(f).mtimeMs;
+      } catch {
+        return 0;
+      }
+    });
+    return JSON.stringify([r.id, times, r.access, r.keyFrom ?? null, r.baseUrl ?? null, r.broken ?? null]);
   }
 
   /** `providers.add`: a settings file or a config home the owner names; it is listed from then on. */

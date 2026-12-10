@@ -11433,8 +11433,28 @@ ${a.summary}` }],
     return { ok: true, value: { defaults: r.defaults } };
   }
 
-  /** Feature `providers` (decision 84): each machine's providers as it reported them last, kept in memory (an away machine answers these, `stale`). */
-  private readonly providersSeen = new Map<string, { at: number; providers: MachineProvider[] }>();
+  /**
+   * Feature `providers` (decision 84): each machine's providers as it reported them last, kept in
+   * memory (an away machine answers these, `stale`), with the run of its executor that answered
+   * (`execRunOf`). Read through `seenProviders`: what an earlier run said is never served.
+   */
+  private readonly providersSeen = new Map<string, { at: number; providers: MachineProvider[]; run: string }>();
+
+  /** Which run of a machine's executor answers now: its version and when its link said hello (a new version or a reconnect is another run). */
+  private execRunOf(machine: string): string {
+    const m = this.machines().find((x) => x.name === machine);
+    return `${m?.version ?? ''}@${m?.helloAt ?? ''}`;
+  }
+
+  /** The providers a machine's executor reported in its current run (while away, its last); an earlier run's are dropped. */
+  private seenProviders(machine: string): { at: number; providers: MachineProvider[]; run: string } | undefined {
+    const seen = this.providersSeen.get(machine);
+    if (seen && seen.run !== this.execRunOf(machine)) {
+      this.providersSeen.delete(machine);
+      return undefined;
+    }
+    return seen;
+  }
 
   /** The executor features of a machine (the local one's: its local executor child's). */
   private execFeaturesOf(machine: string): readonly string[] | undefined {
@@ -11484,7 +11504,8 @@ ${a.summary}` }],
   private async readProviders(q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
     const machine = q.machine ?? LOCAL_MACHINE;
     const m = this.machines().find((x) => x.name === machine);
-    const seen = this.providersSeen.get(machine);
+    const seen = this.seenProviders(machine);
+    const run = this.execRunOf(machine);
     if (m?.state === 'away' && seen) return { ok: true, value: { machine, at: seen.at, stale: true, providers: seen.providers } };
     const r = await this.askProviders(machine, 'providers.list', { ...(q.refresh ? { refresh: true } : {}), ...(q.provider !== undefined ? { id: q.provider } : {}) });
     if (!r.ok) {
@@ -11493,8 +11514,8 @@ ${a.summary}` }],
     }
     const providers = Array.isArray(r.value.providers) ? (r.value.providers as MachineProvider[]) : [];
     const at = typeof r.value.at === 'number' ? r.value.at : Date.now();
-    if (q.provider === undefined) this.providersSeen.set(machine, { at, providers });
-    else if (seen) this.providersSeen.set(machine, { at: seen.at, providers: seen.providers.map((p) => providers.find((x) => x.id === p.id) ?? p) });
+    if (q.provider === undefined) this.providersSeen.set(machine, { at, providers, run });
+    else if (seen && seen.run === run) this.providersSeen.set(machine, { at: seen.at, providers: seen.providers.map((p) => providers.find((x) => x.id === p.id) ?? p), run });
     return { ok: true, value: { machine, at, stale: false, providers } };
   }
 
@@ -11522,7 +11543,7 @@ ${a.summary}` }],
 
   /** The providers a machine reported, asked now when none were (within `ms`, else none). */
   private async providersOf(machine: string, ms: number): Promise<MachineProvider[] | undefined> {
-    const seen = this.providersSeen.get(machine);
+    const seen = this.seenProviders(machine);
     if (seen && Date.now() - seen.at < 10 * 60_000) return seen.providers;
     if (!(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers)) return seen?.providers;
     const asked = this.readProviders({ machine }).then((r) => (r.ok ? ((r.value as { providers: MachineProvider[] }).providers) : undefined));
@@ -11538,7 +11559,7 @@ ${a.summary}` }],
   async settingsUsage(_origin: Origin, kind: string): Promise<Outcome> {
     const keys: Record<string, SettingUse> = {};
     const use = (k: string) => (keys[k] ??= { machines: 0, homes: 0, defaults: 0, sessions: 0 });
-    const machines = this.machines().filter((m) => m.state !== 'away' || this.providersSeen.has(m.name));
+    const machines = this.machines().filter((m) => m.state !== 'away' || this.seenProviders(m.name) !== undefined);
     const counted: string[] = [];
     await Promise.all(
       machines.map(async (m) => {
@@ -15235,6 +15256,8 @@ ${a.summary}` }],
       ...(own?.observed ? { observed: own.observed } : {}),
       // What the local executor child keeps for the agents here (the aio skill per target, `aio`).
       ...(own?.agentTools ? { agentTools: own.agentTools } : {}),
+      // When the local executor child said hello: its new run or reconnect.
+      ...(own?.helloAt !== undefined ? { helloAt: own.helloAt } : {}),
     };
     return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
   }
@@ -16187,7 +16210,7 @@ ${a.summary}` }],
         if (!owner || clientId !== undefined) return refusal('launch_not_allowed', "only the owner chooses a new session's provider", { fields: ['provider'] });
         const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
         if (!execFeatures.includes(EXEC_FEATURES.provider)) return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it starts no provider (update it there)`, { fields: ['provider'], reason: 'executor_too_old', machine });
-        const known = this.providersSeen.get(machine)?.providers;
+        const known = this.seenProviders(machine)?.providers;
         const p = known?.find((x) => x.id === args.provider);
         const kindKey = acpInstanceFlavor(harness) ?? harness.kind;
         if (known && !p) return refusal('provider_unknown', `no provider ${args.provider} on ${machine} (aio providers --on ${machine})`, { fields: ['provider'], provider: args.provider, machine });
@@ -16686,8 +16709,8 @@ ${a.summary}` }],
       if (cat.state === 'ok') models.push(...catalogEntries(cat.entries, kinds, configBare(names)));
       sources.push({ source: 'catalog', state: cat.state, ...(cat.state === 'failed' ? { message: cat.error.message } : {}) });
     }
-    // Feature `providers` (decision 84): the machine's providers as it reported them last; asked in the background when not yet (a listing never waits on them).
-    const seen = this.providersSeen.get(machine);
+    // Feature `providers` (decision 84): the machine's providers as its executor's current run reported them; asked in the background when not yet (a listing never waits on them).
+    const seen = this.seenProviders(machine);
     if ((!seen || Date.now() - seen.at > 5 * 60_000) && m.state !== 'away') void this.providersOf(machine, 0).catch(() => undefined);
     // Their details (contents, values, home, usedBy, account) for the owner alone (`providerDetail`).
     const detail = this.providerDetail(origin);

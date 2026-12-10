@@ -326,7 +326,7 @@ export class ExecutorHost {
   private observedSnapshot: ObservedView[] | undefined;
   /** The statements this host runs, each prepared once (`statements`). */
   private readonly q: (sql: string) => KernelStatement;
-  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined }>();
+  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number } | undefined }>();
   private readonly activeHarnessesByMachine = new Map<string, number>();
   private readonly chunkServer = new ExecutorChunkServer();
   private readonly bundleResolver = new ExecutorBundleResolver();
@@ -662,8 +662,8 @@ export class ExecutorHost {
     return this.machineRead(machineId).inventory;
   }
 
-  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, version, impl, agent tools, limits, and whether it opens herdr tabs (`pane`). */
-  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined {
+  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, version, impl, agent tools, limits, whether it opens herdr tabs (`pane`), and when it came (`helloAt`). */
+  execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number } | undefined {
     return this.machineRead(machineId).exec;
   }
 
@@ -679,17 +679,17 @@ export class ExecutorHost {
   }
 
   /** The inventory/exec row of one machine, parsed once per hello and cached until that hello is replaced. */
-  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined } {
+  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number } | undefined } {
     const cached = this.machineReadCache.get(machineId);
     if (cached) return cached;
     const r = this.db
       .prepare('SELECT inventory_json, exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?')
       .get(TENANT, machineId) as { inventory_json: string | null; exec_json: string | null } | undefined;
     const inventory = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
-    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo } | undefined;
+    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number } | undefined;
     if (r?.exec_json) {
       try {
-        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo };
+        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo; version?: string; impl?: string; agentTools?: ExecAgentTools; limits?: ExecLimitsInfo; helloAt?: number };
       } catch {
         exec = undefined;
       }
@@ -1439,6 +1439,8 @@ export class ExecutorHost {
       // What it keeps for the agents there (the aio skill per target, `aio`), at its start: `aio executor list` shows it.
       ...(hello.agentTools ? { agentTools: hello.agentTools } : {}),
       ...(limits ? { limits } : {}),
+      // When this hello came: a new run or a reconnect of the executor (what was asked of an earlier one is not this one's).
+      helloAt: Date.now(),
     };
     if (hello.activeHarnesses !== undefined) {
       this.activeHarnessesByMachine.set(machineId, hello.activeHarnesses);

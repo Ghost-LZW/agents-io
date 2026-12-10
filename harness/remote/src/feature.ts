@@ -1142,6 +1142,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(limits ? { limits: { ...limits } } : {}),
         ...(activeHarnesses !== undefined ? { activeHarnesses } : {}),
         ...(info?.agentTools ? { agentTools: info.agentTools } : {}),
+        ...(info?.helloAt !== undefined ? { helloAt: info.helloAt } : {}),
       };
     });
 }

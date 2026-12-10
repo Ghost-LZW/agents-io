@@ -479,6 +479,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     await reachServer.start();
     throwIfAborted(o.signal);
     runtimeLiveAt = Date.now();
+    // Feature `providers` (decision 84): this run asks its providers at once, so a host's first listing is this version's answer.
+    const first = runtimes.values().next().value;
+    if (first) void first.providers().list().catch((e: unknown) => o.log('warn', `asking this machine's providers: ${e instanceof Error ? e.message : String(e)}`));
     for (const [hostId, dialer] of dialers.entries()) {
       dialer.attachRuntime(runtimes.get(hostId)!);
     }
