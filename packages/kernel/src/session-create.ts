@@ -237,8 +237,8 @@ export function resolveName(raw: string, machine: string, names: readonly Config
 /** Whether a name may be a catalog name (the gateway asks the machine's resolver only for those): bare, or `catalog:`. */
 export const mayBeCatalog = (raw: string): boolean => !/^(preset|instance|id):/.test(raw);
 
-/** `models`' catalog entries (`source: "catalog"`), as listed and taken (`catalogListed`); `otherHarness` against `sessionKind`. */
-export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: string; sessionKind?: string }, bare: ReadonlySet<string>): ModelEntry[] {
+/** `models`' catalog entries (`source: "catalog"`), as listed and taken (`catalogListed`); `otherHarness` against `sessionKind` (and explicit ACP `sessionFlavor`). */
+export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: string; sessionKind?: string; sessionFlavor?: string }, bare: ReadonlySet<string>): ModelEntry[] {
   return entries
     .filter((e) => q.kind === undefined || e.harness === q.kind)
     .map((e) => ({
@@ -252,7 +252,7 @@ export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: str
       ...(e.contextWindow !== undefined ? { contextWindow: e.contextWindow } : {}),
       ready: e.ready !== false,
       ...(e.ready === false ? { why: e.why ?? 'not ready' } : {}),
-      ...(q.sessionKind !== undefined && e.harness !== q.sessionKind ? { otherHarness: true } : {}),
+      ...(q.sessionKind !== undefined && e.harness !== q.sessionKind && (q.sessionFlavor === undefined || e.harness !== q.sessionFlavor) ? { otherHarness: true } : {}),
     }));
 }
 

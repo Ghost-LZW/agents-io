@@ -11,6 +11,7 @@ import {
   EXEC_OBSERVED_LIMITS,
   KeyfileError,
   SecretStore,
+  acpInstanceFlavor,
   applyScopeAndSecretsToPatches,
   badPaneStartupPolicy,
   ensurePrivateDir,
@@ -2630,7 +2631,8 @@ export class HostRuntime {
       }
       try {
         const p = await this.served(inst).probe;
-        out.push({ name: inst.name, kind: inst.kind, version: p.version, mode: inst.mode ?? 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
+        const flavor = acpInstanceFlavor(inst);
+        out.push({ name: inst.name, kind: inst.kind, ...(flavor !== undefined ? { flavor } : {}), version: p.version, mode: inst.mode ?? 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
       } catch (err) {
         complete = false;
         this.log('warn', `harness ${inst.name} is not offered: ${err instanceof Error ? err.message : String(err)}`);

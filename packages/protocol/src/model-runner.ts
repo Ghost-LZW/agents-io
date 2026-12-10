@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import {
+  acpInstanceFlavor,
   applyModelArgs,
   checkCatalog,
   checkModelEnv,
   checkResolved,
+  harnessMatchesInstance,
   MODEL_NAME_PLACEHOLDER,
   MODEL_SOURCE_LIMITS,
   redactLine,
@@ -51,10 +53,12 @@ export interface ModelResolution {
   view: Record<string, unknown>;
 }
 
-/** What a resolver needs of a harness instance: its name and kind, its own `env` (the resolver runs in it; `null`: removed), its profiles (`bypassModels`). */
+/** What a resolver needs of a harness instance: its name and kind (and explicit ACP flavor), its own `env` (the resolver runs in it; `null`: removed), its profiles (`bypassModels`). */
 export interface ModelSourceInstance {
   name: string;
   kind: string;
+  flavor?: string;
+  launch?: unknown;
   env?: Readonly<Record<string, string | null | undefined>>;
   profiles?: Readonly<Record<string, unknown>>;
   options?: Readonly<Record<string, unknown>>;
@@ -308,7 +312,11 @@ export class CommandModelSource {
     if (!e.ok) return e;
     const here = this.where;
     if (e.value.ready === false) return unavailable(`${name} is not ready on ${here}: ${e.value.why ?? 'its catalog says so'}`, { model: name, why: e.value.why ?? 'not ready' });
-    if (e.value.harness !== inst.kind) return unavailable(`${name} runs on ${e.value.harness}, and ${inst.name} on ${here} is ${inst.kind}`, { model: name, harness: e.value.harness, kind: inst.kind });
+    if (!harnessMatchesInstance(e.value.harness, inst)) {
+      const flavor = acpInstanceFlavor(inst);
+      const actual = flavor ? `${inst.kind} (flavor: ${flavor})` : inst.kind;
+      return unavailable(`${name} runs on ${e.value.harness}, and ${inst.name} on ${here} is ${actual}`, { model: name, harness: e.value.harness, kind: inst.kind, ...(flavor ? { flavor } : {}) });
+    }
     if (!declares.modelLaunch) return unavailable(`${inst.kind} on ${here} (${inst.name}) cannot take a resolved model's settings`, { model: name, kind: inst.kind, reason: 'model_launch' });
     const m = this.section()!;
     const left = until - Date.now();
@@ -318,7 +326,7 @@ export class CommandModelSource {
     if (!raw.ok) return this.refused(raw);
     const r = checkResolved(raw.value);
     if (!r.ok) return this.refused(r);
-    if (r.value.harness !== inst.kind) return this.refused({ ok: false, error: { code: 'model_source_invalid', message: `the model resolver printed harness ${r.value.harness} for ${name}, which its list says runs on ${e.value.harness}`, detail: { source: 'catalog', field: 'harness' } } });
+    if (r.value.harness !== e.value.harness || !harnessMatchesInstance(r.value.harness, inst)) return this.refused({ ok: false, error: { code: 'model_source_invalid', message: `the model resolver printed harness ${r.value.harness} for ${name}, which its list says runs on ${e.value.harness}`, detail: { source: 'catalog', field: 'harness' } } });
     const env = checkModelEnv(r.value);
     if (!env.ok) return this.refused(env);
     const mapped = applyModelArgs(declares.modelArgs ?? [], r.value.args ?? []);

@@ -1130,7 +1130,7 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         kinds: [...new Set(driven.map((i) => i.kind))],
         ...(info?.defaultCwd !== undefined ? { defaultCwd: info.defaultCwd } : {}),
         ...(info?.features ? { features: [...info.features] } : {}),
-        instances: driven.map((i) => ({ target: i.name, kind: i.kind })),
+        instances: driven.map((i) => ({ target: i.name, kind: i.kind, ...(i.flavor ? { flavor: i.flavor } : {}) })),
         // Feature `session.pane`: it can open an agent in a new herdr tab (as its executor said at its last hello).
         ...(info?.pane ? { pane: { mux: 'herdr', state: info.pane.state, ...(info.pane.servers ? { servers: [...info.pane.servers] } : {}), default: info.pane.default, kinds: [...info.pane.kinds] } } : {}),
         observed: observed.filter((e) => e.machineId === m.machineId).map(observedEntry),

@@ -2,8 +2,11 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
 import {
+  acpInstanceFlavor,
   CONSENT_CODE_PATTERN,
   EXEC_QUERY_OPS,
+  formatDrivenHarnesses,
+  harnessMatchesInstance,
   workspaceFsFind,
   workspaceFsList,
   workspaceFsRead,
@@ -232,8 +235,9 @@ export async function paneInfo(s: PaneSettings, herdr: PaneHerdr, configPath?: s
 /**
  * `place.check { cwd?, target?, kind? }`: the directory first (absent: the config's `defaultCwd`),
  * `cwd_refused` with `detail.reason` and the path as sent; then the instance: `target` when named
- * (an instance that drives, of `kind` when both are given), else the first driven instance of
- * `kind` in config order; none: `harness_unknown` with `detail.kinds` (what it drives).
+ * (an instance that drives, matching `kind` by kind or explicit ACP flavor when both are given),
+ * else the first driven instance of `kind` (exact kind first, then explicit ACP flavor) in config
+ * order; none: `harness_unknown` with `detail.kinds` (and `detail.flavors` when present).
  */
 export function placeCheck(args: Record<string, unknown>, cfg: ExecutorConfig): { ok: true; value: { cwd: string; target?: string; kind?: string } } | { ok: false; error: ExecQueryError } {
   const str = (k: string) => (typeof args[k] === 'string' && args[k] !== '' ? (args[k] as string) : undefined);
@@ -244,14 +248,15 @@ export function placeCheck(args: Record<string, unknown>, cfg: ExecutorConfig): 
   const kind = str('kind');
   // A pane-only instance (session-placement §5.3) answers only a check that asks for a pane.
   const driven = [...cfg.instances.values()].filter((i) => ((i.mode ?? 'drive') === 'drive' || (i.mode === 'pane' && args.pane === true)) && !i.unavailable);
-  const kinds = [...new Set(driven.map((i) => i.kind))];
+  const { kinds, flavors, summary } = formatDrivenHarnesses(driven);
+  const detailBase = { kinds, ...(flavors.length ? { flavors } : {}) };
   let inst: Instance | undefined;
   if (target !== undefined) {
-    inst = driven.find((i) => i.name === target && (kind === undefined || i.kind === kind));
-    if (!inst) return { ok: false, error: no('harness_unknown', `no driven harness "${target}"${kind ? ` of kind ${kind}` : ''} in this machine's executor config (it drives ${kinds.join(', ') || 'none'})`, { harness: target, kinds }) };
+    inst = driven.find((i) => i.name === target && (kind === undefined || harnessMatchesInstance(kind, i)));
+    if (!inst) return { ok: false, error: no('harness_unknown', `no driven harness "${target}"${kind ? ` of kind ${kind}` : ''} in this machine's executor config (it drives ${summary})`, { harness: target, ...detailBase }) };
   } else if (kind !== undefined) {
-    inst = driven.find((i) => i.kind === kind);
-    if (!inst) return { ok: false, error: no('harness_unknown', `no driven ${kind} harness in this machine's executor config (it drives ${kinds.join(', ') || 'none'})`, { kinds }) };
+    inst = driven.find((i) => i.kind === kind) ?? driven.find((i) => acpInstanceFlavor(i) === kind);
+    if (!inst) return { ok: false, error: no('harness_unknown', `no driven ${kind} harness in this machine's executor config (it drives ${summary})`, detailBase) };
   }
   return { ok: true, value: { cwd: shortenHome(cwd.value), ...(inst ? { target: inst.name, kind: inst.kind } : {}) } };
 }

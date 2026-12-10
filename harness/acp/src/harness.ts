@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
-import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessOpenArgs, HarnessSession, SessionEnvSupport } from '@agents-io/protocol';
+import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, ModelArgRule, ModelLaunch, OwnProcessArgs, SessionEnvSupport } from '@agents-io/protocol';
 import {
   client,
   ndJsonStream,
@@ -205,6 +205,21 @@ interface Proc {
   stderr: { tail: string };
 }
 
+export const ACP_DECLARATIONS = Object.freeze({
+  /** One process serves every session: a launched session's env gets a process of its own. */
+  sessionEnv: 'own-process' as const,
+  /** A resolved model's process settings run on a process of the session's own (`ownProcess`). */
+  modelLaunch: 'own-process' as const,
+  /**
+   * What a model resolver's arguments may set (INVARIANTS PL-8): `--model` and `--effort`,
+   * mapped to `RunSpec.model` / `RunSpec.effort`.
+   */
+  modelArgs: Object.freeze([
+    Object.freeze({ flag: '--model', to: 'model' } as const),
+    Object.freeze({ flag: '--effort', to: 'effort' } as const),
+  ]),
+}) satisfies HarnessDeclarations;
+
 export class AcpHarness implements HarnessAdapter {
   readonly id: string;
   private proc: Proc | undefined;
@@ -251,10 +266,18 @@ export class AcpHarness implements HarnessAdapter {
   }
 
   /** One process serves every session: a launched session's env gets a process of its own. */
-  readonly sessionEnv: SessionEnvSupport = 'own-process';
+  readonly sessionEnv: SessionEnvSupport = ACP_DECLARATIONS.sessionEnv;
+  readonly modelLaunch: ModelLaunch = ACP_DECLARATIONS.modelLaunch;
+  readonly modelArgs: readonly ModelArgRule[] = ACP_DECLARATIONS.modelArgs;
 
-  ownProcess(o: { env: Record<string, string>; cwd?: string }): HarnessAdapter {
-    const a = new AcpHarness({ ...this.o, env: { ...this.o.env, ...o.env }, ...(o.cwd !== undefined ? { cwd: o.cwd } : {}) });
+  ownProcess(o: OwnProcessArgs): HarnessAdapter {
+    const unset = Object.fromEntries((o.unsetEnv ?? []).map((k) => [k, undefined]));
+    const a = new AcpHarness({
+      ...this.o,
+      env: { ...this.o.env, ...o.env, ...unset },
+      ...(o.launchArgs?.length ? { args: [...(this.o.args ?? []), ...o.launchArgs] } : {}),
+      ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
+    });
     a.seen = this.seen;
     return a;
   }
@@ -420,28 +443,28 @@ export class AcpHarness implements HarnessAdapter {
       // the next turn what that prompt streams, beside a second prompt. Loaded once it answers, else a new one.
       const busy = caps.loadSession ? await this.stillRunning(p, args.resume, link.cancelTimeoutMs) : undefined;
       if (busy) {
-        const s = await this.newSession(p, link, common);
+        const s = await this.newSession(p, link, common, args.run);
         s.notice('continuity', `could not resume ACP session ${args.resume} (the agent goes on with the prompt of turn ${busy.turnId} after session/cancel: no answer to it within ${link.cancelTimeoutMs}ms); started a new one`);
         return s;
       }
       if (caps.loadSession) {
-        const s = new AcpSession(link, args.resume);
+        const s = new AcpSession(link, args.resume, args.run);
         try {
           s.setup(await this.load(p, s, common));
           s.bound();
           return s;
         } catch (e) {
           if (e instanceof Timeout || p.gone) throw e;
-          const s2 = await this.newSession(p, link, common);
+          const s2 = await this.newSession(p, link, common, args.run);
           s2.notice('continuity', `could not resume ACP session ${args.resume} (${errMsg(e)}); started a new one`);
           return s2;
         }
       }
-      const s = await this.newSession(p, link, common);
+      const s = await this.newSession(p, link, common, args.run);
       s.notice('continuity', `the ACP agent cannot load sessions (no loadSession capability): session ${args.resume} not resumed, started a new one`);
       return s;
     }
-    return this.newSession(p, link, common);
+    return this.newSession(p, link, common, args.run);
   }
 
   /**
@@ -464,9 +487,9 @@ export class AcpHarness implements HarnessAdapter {
     return r;
   }
 
-  private async newSession(p: Proc, link: AcpLink, common: Record<string, unknown>): Promise<AcpSession> {
+  private async newSession(p: Proc, link: AcpLink, common: Record<string, unknown>, openRun?: HarnessOpenArgs['run']): Promise<AcpSession> {
     const r = await this.requestNew(p, common);
-    const s = new AcpSession(link, r.sessionId);
+    const s = new AcpSession(link, r.sessionId, openRun);
     this.register(p, s);
     s.setup(r);
     s.bound();

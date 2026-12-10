@@ -1323,7 +1323,7 @@ export const PlacementMachine = Type.Object(
     kinds: Type.Array(Type.String()),
     defaultCwd: Type.Optional(Type.String()),
     features: Type.Optional(Type.Array(Type.String())),
-    instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String() }, { additionalProperties: true }))),
+    instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String(), flavor: Type.Optional(Type.String()) }, { additionalProperties: true }))),
     /** Feature `session.pane`: it can start an agent in a new herdr tab (absent: it cannot). */
     pane: Type.Optional(PlacementPane),
     observed: Type.Optional(Type.Array(PlacementObserved)),

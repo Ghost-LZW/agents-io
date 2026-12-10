@@ -79,4 +79,66 @@ describe('place.check', () => {
       error: { code: 'pane_unsupported', detail: { reason: 'kind', kind: 'bridge' } },
     });
   });
+
+  it('resolves a catalog harness name to an ACP instance of that explicit flavor, lists flavors in refusals, and never matches an unflavored ACP instance by name', async () => {
+    const { cfg, work } = await config({
+      harnesses: {
+        claude: { use: 'claude-code', executable: '/opt/stub/claude' },
+        codex: { use: 'codex', executable: '/opt/stub/codex' },
+        agy: { use: 'acp', command: '/opt/stub/agy', args: ['acp'], flavor: 'agy' },
+        plainAcp: { use: 'acp', command: '/opt/stub/plain-acp', args: [] },
+      },
+    });
+    // Kind matches continue to work as before.
+    expect(placeCheck({ cwd: work, kind: 'claude-code' }, cfg)).toEqual({ ok: true, value: { cwd: work, target: 'claude', kind: 'claude-code' } });
+    expect(placeCheck({ cwd: work, kind: 'codex' }, cfg)).toEqual({ ok: true, value: { cwd: work, target: 'codex', kind: 'codex' } });
+    expect(placeCheck({ cwd: work, kind: 'acp' }, cfg)).toEqual({ ok: true, value: { cwd: work, target: 'agy', kind: 'acp' } });
+
+    // Explicit ACP flavor resolves both without target and with target.
+    expect(placeCheck({ cwd: work, kind: 'agy' }, cfg)).toEqual({ ok: true, value: { cwd: work, target: 'agy', kind: 'acp' } });
+    expect(placeCheck({ cwd: work, target: 'agy', kind: 'agy' }, cfg)).toEqual({ ok: true, value: { cwd: work, target: 'agy', kind: 'acp' } });
+    expect(placeCheck({ cwd: work, target: 'plainAcp', kind: 'agy' }, cfg)).toMatchObject({
+      ok: false,
+      error: { code: 'harness_unknown', detail: { harness: 'plainAcp', kinds: ['claude-code', 'codex', 'acp'], flavors: ['agy'] } },
+    });
+
+    // Unknown kind/flavor refusal lists both driven kinds and explicit ACP flavors.
+    const missing = placeCheck({ cwd: work, kind: 'unknown-flavor' }, cfg);
+    expect(missing).toMatchObject({
+      ok: false,
+      error: {
+        code: 'harness_unknown',
+        message: expect.stringContaining('claude-code, codex, acp (flavors: agy)'),
+        detail: { kinds: ['claude-code', 'codex', 'acp'], flavors: ['agy'] },
+      },
+    });
+
+    // An ACP instance with a different instance name still matches by its explicit flavor.
+    const { cfg: renamedCfg, work: renamedWork } = await config({
+      harnesses: {
+        'custom-acp': { use: 'acp', command: '/opt/stub/agy', args: ['acp'], flavor: 'agy' },
+      },
+    });
+    expect(placeCheck({ cwd: renamedWork, kind: 'agy' }, renamedCfg)).toEqual({
+      ok: true,
+      value: { cwd: renamedWork, target: 'custom-acp', kind: 'acp' },
+    });
+
+    // An ACP instance with NO flavor (even when named "agy") is never matched by a flavor name.
+    const { cfg: unflavoredCfg, work: unflavoredWork } = await config({
+      harnesses: {
+        agy: { use: 'acp', command: '/opt/stub/agy', args: ['acp'] },
+      },
+    });
+    const refused = placeCheck({ cwd: unflavoredWork, kind: 'agy' }, unflavoredCfg);
+    expect(refused).toMatchObject({
+      ok: false,
+      error: {
+        code: 'harness_unknown',
+        message: "no driven agy harness in this machine's executor config (it drives acp)",
+        detail: { kinds: ['acp'] },
+      },
+    });
+    expect(!refused.ok && refused.error.detail).not.toHaveProperty('flavors');
+  });
 });

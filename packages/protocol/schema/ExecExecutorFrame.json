@@ -138,6 +138,10 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "flavor": {
+                "minLength": 1,
+                "type": "string"
+              },
               "version": {
                 "type": "string"
               },

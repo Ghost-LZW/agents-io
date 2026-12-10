@@ -437,3 +437,43 @@ export function sameModelProcess(a: ModelProcessSettings | undefined, b: ModelPr
 
 /** How a harness takes a resolved model's process settings (`HarnessAdapter.modelLaunch`). */
 export type ModelLaunch = 'open' | 'own-process';
+
+/**
+ * Explicit ACP flavor of a harness instance (`inst.flavor`, or `inst.launch.flavor` when `inst.kind === 'acp'`).
+ * Never inferred from the instance's name or command basename: an ACP instance with no configured
+ * `flavor` has `undefined` and is never matched by a flavor name.
+ */
+export function acpInstanceFlavor(inst: { kind: string; flavor?: unknown; launch?: unknown }): string | undefined {
+  if (inst.kind !== 'acp') return undefined;
+  if (typeof inst.flavor === 'string' && inst.flavor !== '') return inst.flavor;
+  const f = (inst.launch as { flavor?: unknown } | undefined)?.flavor;
+  return typeof f === 'string' && f !== '' ? f : undefined;
+}
+
+/**
+ * Whether a catalog harness name (`CatalogEntry.harness`, `ResolvedModel.harness`, or `place.check`'s
+ * `kind`) matches a driven instance: exact kind match, OR an ACP instance with that explicit flavor.
+ */
+export function harnessMatchesInstance(harness: string, inst: { kind: string; flavor?: unknown; launch?: unknown }): boolean {
+  if (inst.kind === harness) return true;
+  const flavor = acpInstanceFlavor(inst);
+  return flavor !== undefined && flavor === harness;
+}
+
+/**
+ * Format the driven kinds (and explicit ACP flavors, when any are present) for refusal messages and details.
+ */
+export function formatDrivenHarnesses(
+  instances: readonly { kind: string; flavor?: unknown; launch?: unknown }[],
+  empty = 'none',
+): { kinds: string[]; flavors: string[]; summary: string } {
+  const kinds = [...new Set(instances.map((i) => i.kind))];
+  const flavors = [...new Set(instances.map((i) => acpInstanceFlavor(i)).filter((f): f is string => f !== undefined))];
+  const summary =
+    kinds.length === 0
+      ? empty
+      : flavors.length > 0
+        ? `${kinds.join(', ')} (flavors: ${flavors.join(', ')})`
+        : kinds.join(', ');
+  return { kinds, flavors, summary };
+}
