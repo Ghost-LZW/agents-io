@@ -14,7 +14,11 @@ import type { HarnessSetting, HarnessSettingsSchema, SettingsDefaults } from './
  * subscription its plan and usage as the harness reads them.
  *
  * What a session started with a provider runs is exactly that home and file (`RunSpec.provider`, the
- * executor resolves it again from its own files at the launch; nothing of it is sent).
+ * executor resolves it again from its own files at the launch; nothing of it is sent). One provider of
+ * each kind is marked `default`: the one a session of that kind starts with there when it names none.
+ *
+ * Files that are not providers yet but could be added by path (`providers.add`) are the machine's
+ * candidates (feature `providers.candidates`): each described as it would be as a provider.
  *
  * Pure helpers shared by the executor (which finds and reads them) and the host (which ranks the
  * settings by how often the owner sets them, feature `settings.usage`).
@@ -79,8 +83,10 @@ export interface MachineProvider {
   kind: string;
   /** The config home (`~` for the machine's home). The owner's alone (`providerForOthers`). */
   home: string;
-  /** The settings file its values come from (the home's own, or another one). */
+  /** The settings file its values come from (the home's own, or another one), as the harness is given it. */
   file?: string;
+  /** The real file when `file` is a link (a home whose `settings.json` links to another file beside it). */
+  fileTarget?: string;
   /** Files read besides it (Claude Code's home `settings.json` under another `--settings` file). */
   also?: string[];
   /** Codex: the profile or the model provider of its config it selects. */
@@ -111,12 +117,57 @@ export interface MachineProvider {
   account?: ProviderAccount;
   /** Why it cannot be started (a file that does not read). */
   broken?: string;
+  /**
+   * The provider a session of this kind starts with on this machine when it names none (at most one per
+   * kind): the launch of the machine's first instance of the kind (its config home and settings file),
+   * else the home the executor's own `CLAUDE_CONFIG_DIR` / `CODEX_HOME` names, else the harness's own
+   * home (`~/.claude`, `~/.codex` with its config's default model provider, agy's).
+   */
+  default?: true;
 }
 
 /** `providers.list`'s answer (one machine). */
 export interface ProvidersAnswer {
   machine?: string;
   providers: MachineProvider[];
+  at: number;
+}
+
+/**
+ * A file or a home on a machine that is not one of its providers yet but could be added by path
+ * (`providers.add`), described as it would be as a provider (feature `providers.candidates`). Found
+ * from the machine's files alone: other config homes, settings-shaped JSON files, the shell's aliases
+ * and functions and the scripts that start a harness with another file or home. Nothing in it is a key.
+ */
+export interface ProviderCandidate {
+  /** What `providers.add` takes: the file or the home, `~/…` under the machine's home. */
+  path: string;
+  kind: 'claude-code' | 'codex';
+  shape: 'settings-file' | 'config-home';
+  /** The id it would have once added. */
+  id: string;
+  /**
+   * Where it was seen: `dir:~/.config/foo` (a folder's listing), `alias:<name>@~/.zshrc`,
+   * `function:<name>@~/.zshrc`, `script:~/.local/bin/<name>`, `launcher:<launcher>:<harness>`.
+   */
+  from: string[];
+  access: ProviderAccess;
+  baseUrl?: string;
+  official?: boolean;
+  model?: string;
+  /** The setting that holds the key, by name (never its value). */
+  keyFrom?: string;
+  /** Codex: the model provider (and profile) its config selects. */
+  modelProvider?: string;
+  profile?: string;
+  /** Why it would not read (where, never what). */
+  broken?: string;
+}
+
+/** `providers.candidates`' answer (one machine). */
+export interface ProviderCandidatesAnswer {
+  machine?: string;
+  candidates: ProviderCandidate[];
   at: number;
 }
 

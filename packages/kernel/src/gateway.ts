@@ -11462,12 +11462,13 @@ ${a.summary}` }],
   }
 
   /** Ask a machine's executor one providers question; a refusal as an `Outcome`. */
-  private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
+  private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
     const m = this.machines().find((x) => x.name === machine);
     if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine }) };
     const provider = this.modules.placementProvider();
-    if (!provider?.query || !(this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers))
-      return { ok: false, outcome: refusal('unsupported', `${machine === LOCAL_MACHINE ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it reports no providers (update it there)`, { machine, reason: 'executor_too_old' }) };
+    const feature = op === 'providers.candidates' ? EXEC_FEATURES.providerCandidates : EXEC_FEATURES.providers;
+    if (!provider?.query || !(this.execFeaturesOf(machine) ?? []).includes(feature))
+      return { ok: false, outcome: refusal('unsupported', `${machine === LOCAL_MACHINE ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it reports no ${op === 'providers.candidates' ? 'provider candidates' : 'providers'} (update it there)`, { machine, reason: 'executor_too_old' }) };
     try {
       return { ok: true, value: (await provider.query(machine, op, args)) as Record<string, unknown> };
     } catch (e) {
@@ -11539,6 +11540,20 @@ ${a.summary}` }],
     if (!r.ok) return r.outcome;
     this.providersSeen.delete(machine);
     return { ok: true, value: { machine, ...r.value } };
+  }
+
+  /**
+   * Feature `providers.candidates`: the files and homes on a machine that are not providers yet but
+   * could be added by path, each described as it would be as a provider (owner/host only: they name
+   * the machine's files). Read there from its files; nothing asked over the network, no key in it.
+   */
+  async providersCandidates(origin: Origin, q: { machine?: string; kind?: string }): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'providers.candidates');
+    if (denied) return denied;
+    const machine = q.machine ?? LOCAL_MACHINE;
+    const r = await this.askProviders(machine, 'providers.candidates', q.kind !== undefined ? { kind: q.kind } : {});
+    if (!r.ok) return r.outcome;
+    return { ok: true, value: { ...r.value, machine } };
   }
 
   /** The providers a machine reported, asked now when none were (within `ms`, else none). */

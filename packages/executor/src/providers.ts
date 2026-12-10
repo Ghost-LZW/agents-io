@@ -13,6 +13,8 @@ import {
   type MachineProvider,
   type ProviderAccess,
   type ProviderAccount,
+  type ProviderCandidate,
+  type ProviderCandidatesAnswer,
   type ProviderModel,
   type ProviderModels,
   type ProviderUsageWindow,
@@ -37,6 +39,16 @@ import { parseToml } from './toml.js';
  *     its `config.toml`'s default, each of its `model_providers` and each of its `profiles`.
  *   - agy: its settings file.
  *   - What the owner adds by path (`providers.add`), kept in the executor's state directory.
+ *
+ * One of each kind is the `default`: what a session of that kind starts with here when it names no
+ * provider (the first instance's launch, else the executor's own variable's home, else the harness's
+ * own home). A file that is a home's own `settings.json` (the same real file: a link, or what it links
+ * to) is that home, one provider.
+ *
+ * The files and homes that could be added by path but are not providers yet are the candidates
+ * (`providers.candidates`, `findCandidates`): found from the files alone (other config homes, settings-
+ * shaped JSON files a folder deep, the shell's aliases and one-line functions, the scripts in the
+ * home's bin folders, read as text and never run), each described by the same code as an added one.
  *
  * A provider's models are asked as its harness asks them, with that config's own key, and its
  * subscription's plan and usage as the harness reads them; every request runs in a child process with
@@ -71,6 +83,8 @@ export interface ProviderContext {
   launcherConfigs?: readonly string[];
   /** The harness kinds' schemas: a settings file's keys are named as the schema names them. */
   schemas?: Readonly<Record<string, HarnessSettingsSchema | undefined>>;
+  /** Taken as added besides what the state file keeps (a candidate described as it would be; never written). */
+  alsoAdded?: readonly { kind: string; path: string }[];
 }
 
 /** A provider as found here: its report and what this machine needs to ask and to start it (never sent). */
@@ -87,6 +101,8 @@ export interface FoundProvider {
   env: Record<string, string>;
   /** Codex: the provider's table, and its auth file. */
   codex?: { name: string; table: Record<string, unknown>; auth: Record<string, unknown> };
+  /** The added paths (absolute, as kept) that name it. */
+  addedAs?: string[];
 }
 
 function realpathSafe(p: string): string {
@@ -225,7 +241,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
   for (const [k, v] of Object.entries(env)) if (typeof v === 'string') baseEnv[k] = v;
   const out: FoundProvider[] = [];
   const byId = new Map<string, FoundProvider>();
-  const added = readAdded(ctx.stateFile);
+  const added = [...readAdded(ctx.stateFile), ...(ctx.alsoAdded ?? [])];
   const launchers = (ctx.launcherConfigs ?? launcherConfigsOf(home)).flatMap(launcherSettings);
   const insts = ctx.instances ?? [];
   const push = (p: FoundProvider, via: string, usedBy?: string) => {
@@ -237,6 +253,14 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
     }
     if (!at.report.via.includes(via)) at.report.via.push(via);
     if (usedBy && !(at.report.usedBy ??= []).includes(usedBy)) at.report.usedBy!.push(usedBy);
+    return at;
+  };
+  const addedAs = (p: FoundProvider | undefined, path: string) => {
+    if (p && !(p.addedAs ??= []).includes(path)) p.addedAs.push(path);
+  };
+  const markDefault = (id: string | undefined) => {
+    const p = id === undefined ? undefined : byId.get(id);
+    if (p) p.report.default = true;
   };
 
   // ---- Claude Code ----
@@ -244,20 +268,29 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
     const schema = ctx.schemas?.['claude-code'];
     const top = claudeTopKeys(schema);
     const own = join(home, '.claude');
+    // The home a harness started without a config dir of its own gets: the executor's variable's, else its own.
+    const started = env.CLAUDE_CONFIG_DIR?.trim() ? abs(env.CLAUDE_CONFIG_DIR) : own;
     const homes: { dir: string; via: string; usedBy?: string; env?: Record<string, string | undefined> }[] = [{ dir: own, via: 'home' }];
     if (env.CLAUDE_CONFIG_DIR?.trim()) homes.push({ dir: abs(env.CLAUDE_CONFIG_DIR), via: 'env' });
     if (isDir(join(home, '.config', 'claude'))) homes.push({ dir: join(home, '.config', 'claude'), via: 'found' });
-    for (const i of insts.filter((x) => x.kind === 'claude-code')) {
+    const claudeInsts = insts.filter((x) => x.kind === 'claude-code');
+    for (const i of claudeInsts) {
       const l = isObject(i.launch) ? i.launch : {};
       const dir = str(l.configDir) ?? str(i.env?.CLAUDE_CONFIG_DIR);
-      homes.push({ dir: dir ? abs(dir) : own, via: 'instance', usedBy: `instance:${i.name}`, ...(i.env ? { env: i.env } : {}) });
+      homes.push({ dir: dir ? abs(dir) : started, via: 'instance', usedBy: `instance:${i.name}`, ...(i.env ? { env: i.env } : {}) });
     }
-    const claude = (dir: string, file: string | undefined, via: string, usedBy?: string, instEnv?: Record<string, string | undefined>) => {
+    // The ids a session of this kind may start with when it names none, in order (`default`).
+    const defaults: { instance?: string; env?: string; home?: string } = {};
+    const claude = (dir: string, file: string | undefined, via: string, usedBy?: string, instEnv?: Record<string, string | undefined>): FoundProvider => {
       const homeAbs = realpathSafe(dir);
       const defaultHome = homeAbs === realpathSafe(own);
       const ownFile = join(homeAbs, 'settings.json');
-      const fileAbs = file ? realpathSafe(abs(file)) : existsSync(ownFile) ? ownFile : undefined;
-      const isOwn = fileAbs === undefined || fileAbs === realpathSafe(ownFile);
+      const ownReal = realpathSafe(ownFile);
+      // Real paths on both sides: a file that is the home's own settings.json (a link to it, or what it links to) is the home.
+      const given = file ? realpathSafe(abs(file)) : undefined;
+      const isOwn = given === undefined || given === ownReal;
+      const fileAbs = isOwn ? (existsSync(ownFile) ? ownFile : undefined) : given;
+      const fileTarget = isOwn && fileAbs !== undefined && ownReal !== ownFile ? ownReal : undefined;
       const id = `claude-code:${shown(homeAbs)}${isOwn ? '' : fileAbs!.startsWith(`${homeAbs}/`) ? fileAbs!.slice(homeAbs.length) : `+${shown(fileAbs!)}`}`;
       if (byId.has(id)) return push(byId.get(id)!, via, usedBy);
       const base = existsSync(ownFile) ? readJson(ownFile) : ({ ok: true, value: {}, mtime: undefined } as const);
@@ -282,6 +315,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
           kind: 'claude-code',
           home: shown(homeAbs),
           ...(fileAbs ? { file: shown(fileAbs) } : {}),
+          ...(fileTarget ? { fileTarget: shown(fileTarget) } : {}),
           ...(!isOwn && existsSync(ownFile) ? { also: [shown(ownFile)] } : {}),
           via: [],
           access: 'none',
@@ -297,11 +331,14 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
         env: runEnv,
       };
       describeClaude(p);
-      push(p, via, usedBy);
+      return push(p, via, usedBy);
     };
     for (const h of homes) {
       if (!isDir(h.dir) && h.via !== 'home') continue;
-      claude(h.dir, undefined, h.via, h.usedBy, h.env);
+      const p = claude(h.dir, undefined, h.via, h.usedBy, h.env);
+      if (h.via === 'home') defaults.home = p.report.id;
+      if (h.via === 'env') defaults.env = p.report.id;
+      if (claudeInsts[0] && h.usedBy === `instance:${claudeInsts[0].name}`) defaults.instance = p.report.id;
       // Every other settings-shaped JSON file in the home: a file `--settings` takes.
       if (!isDir(h.dir) || h.via === 'instance') continue;
       let names: string[] = [];
@@ -314,10 +351,13 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
         if (r.ok && settingsShaped(r.value, top)) claude(h.dir, join(h.dir, name), 'found');
       }
     }
-    for (const i of insts.filter((x) => x.kind === 'claude-code')) {
+    for (const i of claudeInsts) {
       const l = isObject(i.launch) ? i.launch : {};
       const s = str(l.settings);
-      if (s) claude(str(l.configDir) ? abs(str(l.configDir)!) : own, s, 'instance', `instance:${i.name}`, i.env);
+      const dir = str(l.configDir) ?? str(i.env?.CLAUDE_CONFIG_DIR);
+      if (!s) continue;
+      const p = claude(dir ? abs(dir) : started, s, 'instance', `instance:${i.name}`, i.env);
+      if (i === claudeInsts[0]) defaults.instance = p.report.id;
     }
     for (const m of launchers.filter((x) => x.kind === 'claude-code')) {
       const f = abs(m.file);
@@ -326,27 +366,31 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
     }
     for (const a of added.filter((x) => x.kind === 'claude-code')) {
       const p = abs(a.path);
-      if (isDir(p)) claude(p, undefined, 'added');
+      if (isDir(p)) addedAs(claude(p, undefined, 'added'), a.path);
       else {
         const dir = homes.map((h) => realpathSafe(h.dir)).find((d) => realpathSafe(p).startsWith(`${d}/`)) ?? (existsSync(join(dirname(p), 'projects')) ? dirname(p) : own);
-        claude(dir, p, 'added');
+        addedAs(claude(dir, p, 'added'), a.path);
       }
     }
+    markDefault(defaults.instance ?? defaults.env ?? defaults.home);
   }
 
   // ---- Codex ----
   {
     const schema = ctx.schemas?.codex;
     const own = join(home, '.codex');
-    const homes: { dir: string; via: string; usedBy?: string }[] = [{ dir: own, via: 'home' }];
+    const started = env.CODEX_HOME?.trim() ? abs(env.CODEX_HOME) : own;
+    const homes: { dir: string; via: string; usedBy?: string; added?: string }[] = [{ dir: own, via: 'home' }];
     if (env.CODEX_HOME?.trim()) homes.push({ dir: abs(env.CODEX_HOME), via: 'env' });
     if (isDir(join(home, '.config', 'codex'))) homes.push({ dir: join(home, '.config', 'codex'), via: 'found' });
-    for (const i of insts.filter((x) => x.kind === 'codex')) {
+    const codexInsts = insts.filter((x) => x.kind === 'codex');
+    for (const i of codexInsts) {
       const l = isObject(i.launch) ? i.launch : {};
       const dir = str(l.codexHome) ?? str(i.env?.CODEX_HOME);
-      homes.push({ dir: dir ? abs(dir) : own, via: 'instance', usedBy: `instance:${i.name}` });
+      homes.push({ dir: dir ? abs(dir) : started, via: 'instance', usedBy: `instance:${i.name}` });
     }
-    for (const a of added.filter((x) => x.kind === 'codex')) homes.push({ dir: abs(a.path).endsWith('config.toml') ? dirname(abs(a.path)) : abs(a.path), via: 'added' });
+    for (const a of added.filter((x) => x.kind === 'codex')) homes.push({ dir: abs(a.path).endsWith('config.toml') ? dirname(abs(a.path)) : abs(a.path), via: 'added', added: a.path });
+    const defaults: { instance?: string; env?: string; home?: string } = {};
     for (const h of homes) {
       if (!isDir(h.dir)) continue;
       const homeAbs = realpathSafe(h.dir);
@@ -403,12 +447,19 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
       };
       const def = str(cfg.model_provider) ?? 'openai';
       codex('', def, undefined, cfg.model, cfg.model_reasoning_effort);
+      // The config's default is what the home is started with (no model provider or profile chosen).
+      const base = `codex:${shown(homeAbs)}`;
+      if (h.via === 'home') defaults.home = base;
+      if (h.via === 'env') defaults.env = base;
+      if (codexInsts[0] && h.usedBy === `instance:${codexInsts[0].name}`) defaults.instance = base;
+      if (h.added) addedAs(byId.get(base), h.added);
       for (const name of Object.keys(tables)) if (name !== def) codex(`#${name}`, name, undefined, cfg.model, cfg.model_reasoning_effort);
       for (const [pn, pv] of Object.entries(profiles)) {
         const t = isObject(pv) ? pv : {};
         codex(`#profile:${pn}`, str(t.model_provider) ?? def, pn, t.model ?? cfg.model, t.model_reasoning_effort ?? cfg.model_reasoning_effort);
       }
     }
+    markDefault(defaults.instance ?? defaults.env ?? defaults.home);
   }
 
   // ---- agy ----
@@ -444,6 +495,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
         env: { ...baseEnv },
       };
       push(p, 'home');
+      markDefault(p.report.id);
     }
   }
   for (const m of launchers) {
@@ -1185,6 +1237,273 @@ export async function askProvider(p: FoundProvider): Promise<{ models: ProviderM
   }
 }
 
+// ---- candidates ---------------------------------------------------------------------------------
+
+/** The kind a path added with none names: a `config.toml` or a Codex home is Codex; a Claude Code home or a JSON file is Claude Code. */
+function kindOfPath(abs: string): 'claude-code' | 'codex' {
+  if (abs.endsWith('config.toml')) return 'codex';
+  if (isDir(abs)) {
+    if (['settings.json', '.credentials.json', 'projects'].some((n) => existsSync(join(abs, n)))) return 'claude-code';
+    if (['config.toml', 'auth.json'].some((n) => existsSync(join(abs, n)))) return 'codex';
+  }
+  return !abs.endsWith('.json') && /codex/.test(abs) ? 'codex' : 'claude-code';
+}
+
+/** How much one look for candidates reads: folders one level deep, small regular files, a bounded number of them, briefly. */
+const CANDIDATE_FILES = 200;
+const CANDIDATE_MS = 400;
+const JSON_BYTES = 256 * 1024;
+const SCRIPT_BYTES = 64 * 1024;
+const SCRIPT_LINES = 40;
+/** The shell files read (as text, never run) for aliases and functions that start a harness. */
+const RC_FILES = ['.zshrc', '.bashrc', '.bash_aliases', '.zprofile', '.profile'];
+/** The folders of scripts read the same way. */
+const BIN_DIRS = ['.local/bin', 'bin'];
+/** Folders of the home never looked into (caches, package stores, the trash, the bin folders read as scripts). */
+const SKIP_DIRS = new Set(['.Trash', '.cache', '.npm', '.pnpm-store', '.git', '.local', '.cargo', '.rustup', '.nvm', '.m2', '.gradle']);
+/** The variables that make a JSON document a Claude Code settings file even when the stricter check does not. */
+const CLAUDE_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL'];
+
+type CandidateKind = ProviderCandidate['kind'];
+interface Seen {
+  kind: CandidateKind;
+  /** Absolute, as found (not resolved through links). */
+  path: string;
+  shape: ProviderCandidate['shape'];
+  from: string[];
+}
+
+/** Whether a JSON document would do as a Claude Code settings file: shaped as one, or its `env` naming an endpoint, a key or a model. */
+function claudeLike(doc: unknown, top: Set<string>): boolean {
+  if (settingsShaped(doc, top)) return true;
+  return isObject(doc) && isObject(doc.env) && CLAUDE_ENV_KEYS.some((k) => typeof (doc.env as Record<string, unknown>)[k] === 'string');
+}
+
+/** Whether a Codex `config.toml` chooses a model or a provider (not another tool's config of the same name). */
+function codexLike(cfg: Record<string, unknown>): boolean {
+  return ['model', 'model_provider', 'model_providers', 'profiles'].some((k) => k in cfg);
+}
+
+/** A shell word as written (quotes taken off), `~`, `$HOME` and `${HOME}` expanded; undefined when anything else in it is dynamic or it is not absolute. */
+function shellPath(word: string, home: string): string | undefined {
+  let w = word.replace(/^"(.*)"$/s, '$1').replace(/^'(.*)'$/s, '$1');
+  w = w.replace(/^~(?=\/|$)/, home).replace(/^\$\{HOME\}(?=\/|$)/, home).replace(/^\$HOME(?=\/|$)/, home);
+  if (/[$`*?{}()<>|;&\s]/.test(w) || !isAbsolute(w)) return undefined;
+  return resolve(w);
+}
+
+const WORD = String.raw`("[^"]*"|'[^']*'|[^\s;&|)'"]+)`;
+
+/**
+ * The files and homes a piece of shell starts a harness with: Claude Code with `--settings <file>` or
+ * `CLAUDE_CONFIG_DIR=<dir>`, Codex with `CODEX_HOME=<dir>`. Read as text; nothing dynamic is guessed.
+ */
+function harnessUses(text: string, home: string): { kind: CandidateKind; shape: Seen['shape']; path: string }[] {
+  const out: { kind: CandidateKind; shape: Seen['shape']; path: string }[] = [];
+  const runs = (cmd: string) => new RegExp(String.raw`(^|[\s;&|(])(?:[\w.~$/{}-]*/)?${cmd}(?=$|[\s;&|)])`, 'm').test(text);
+  const each = (re: RegExp, kind: CandidateKind, shape: Seen['shape']) => {
+    for (const m of text.matchAll(re)) {
+      const p = m[1]!.startsWith('{') ? undefined : shellPath(m[1]!, home);
+      if (p) out.push({ kind, shape, path: p });
+    }
+  };
+  if (runs('claude')) {
+    each(new RegExp(String.raw`--settings(?:=|\s+)${WORD}`, 'g'), 'claude-code', 'settings-file');
+    each(new RegExp(String.raw`\bCLAUDE_CONFIG_DIR=${WORD}`, 'g'), 'claude-code', 'config-home');
+  }
+  if (runs('codex')) each(new RegExp(String.raw`\bCODEX_HOME=${WORD}`, 'g'), 'codex', 'config-home');
+  return out;
+}
+
+/** A shell file's aliases and one-line functions: their name and the text they run. */
+function shellDefs(text: string): { what: 'alias' | 'function'; name: string; body: string }[] {
+  const out: { what: 'alias' | 'function'; name: string; body: string }[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const a = /^\s*alias\s+(?:--\s+)?([\w.:+-]+)=('([^']*)'|"([^"]*)"|(\S+))/.exec(line);
+    if (a) {
+      out.push({ what: 'alias', name: a[1]!, body: a[3] ?? a[4] ?? a[5] ?? '' });
+      continue;
+    }
+    const f = /^\s*(?:function\s+([\w.:+-]+)\s*(?:\(\))?|([\w.:+-]+)\s*\(\))\s*\{(.*)\}\s*;?\s*$/.exec(line);
+    if (f) out.push({ what: 'function', name: (f[1] ?? f[2])!, body: f[3]! });
+  }
+  return out;
+}
+
+/**
+ * The files and homes on this machine that are not providers yet but could be added by path
+ * (`providers.add`), each described as it would be once added: found from the files alone, a folder
+ * deep, in a bounded number of small files read (`CANDIDATE_FILES`, `CANDIDATE_MS`), and described by
+ * `findProviders` with them taken as added (nothing written, nothing asked over the network). One
+ * whose id is already a provider's is not a candidate; the key is named, never read out.
+ */
+export function findCandidates(ctx: ProviderContext = {}, o: { kind?: string } = {}): ProviderCandidate[] {
+  const env = ctx.env ?? process.env;
+  const home = resolve(ctx.home ?? (env.HOME?.trim() || homedir()));
+  const abs = (p: string) => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : resolve(home, p));
+  const shown = (p: string) => tildePath(p, home);
+  const top = claudeTopKeys(ctx.schemas?.['claude-code']);
+  const end = Date.now() + CANDIDATE_MS;
+  let budget = CANDIDATE_FILES;
+  const seen = new Map<string, Seen>();
+  const want = (k: CandidateKind) => o.kind === undefined || o.kind === k;
+  const add = (kind: CandidateKind, path: string, shape: Seen['shape'], from: string) => {
+    if (!want(kind) || !existsSync(path)) return;
+    const key = `${kind}\n${path}`;
+    const s = seen.get(key) ?? { kind, path, shape, from: [] };
+    if (!s.from.includes(from)) s.from.push(from);
+    seen.set(key, s);
+  };
+  /** A small regular file's text, counted against the budget; undefined past it or when too large. */
+  const read = (path: string, max: number): string | undefined => {
+    if (budget <= 0 || Date.now() > end) return undefined;
+    try {
+      const st = statSync(path);
+      if (!st.isFile() || st.size > max) return undefined;
+      budget--;
+      return readFileSync(path, 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
+  const list = (dir: string): string[] => {
+    try {
+      return readdirSync(dir).sort();
+    } catch {
+      return [];
+    }
+  };
+  const launcherFiles = new Set((ctx.launcherConfigs ?? launcherConfigsOf(home)).map((f) => resolve(f)));
+  const skipFiles = new Set([...launcherFiles, ...(ctx.stateFile ? [resolve(ctx.stateFile)] : [])]);
+  /** Every settings-shaped JSON file of a folder (its own `settings.json` aside: that is the folder as a home). */
+  const jsonIn = (dir: string) => {
+    for (const name of list(dir)) {
+      if (!name.endsWith('.json') || name.startsWith('.') || name === 'settings.json') continue;
+      const f = join(dir, name);
+      if (skipFiles.has(f)) continue;
+      const text = read(f, JSON_BYTES);
+      if (text === undefined) continue;
+      try {
+        if (claudeLike(JSON.parse(text), top)) add('claude-code', f, 'settings-file', `dir:${shown(dir)}`);
+      } catch {}
+    }
+  };
+  const claudeHome = (dir: string) => ['settings.json', '.credentials.json', 'projects'].some((n) => existsSync(join(dir, n)));
+  /** A folder holding a Codex `config.toml` that chooses a model or a provider. */
+  const codexHome = (dir: string, from: string, loose = false) => {
+    const text = read(join(dir, 'config.toml'), JSON_BYTES);
+    let ok = loose && existsSync(join(dir, 'auth.json'));
+    if (text !== undefined) {
+      try {
+        ok ||= codexLike(parseToml(text));
+      } catch {
+        ok ||= loose;
+      }
+    }
+    if (ok) add('codex', dir, 'config-home', from);
+  };
+  const config = join(home, '.config');
+  const dotDirs = list(home).filter((n) => n.startsWith('.') && n.length > 1 && !SKIP_DIRS.has(n) && isDir(join(home, n)));
+  const configDirs = list(config).filter((n) => !n.startsWith('.') && isDir(join(config, n)));
+
+  // Claude Code's homes this machine knows: their other settings files (a stricter check found none of them).
+  const knownClaude = [join(home, '.claude'), ...(env.CLAUDE_CONFIG_DIR?.trim() ? [abs(env.CLAUDE_CONFIG_DIR)] : []), join(config, 'claude')];
+  for (const i of ctx.instances ?? []) {
+    const l = isObject(i.launch) ? i.launch : {};
+    const dir = i.kind === 'claude-code' ? (str(l.configDir) ?? str(i.env?.CLAUDE_CONFIG_DIR)) : undefined;
+    if (dir) knownClaude.push(abs(dir));
+  }
+  if (want('claude-code')) for (const d of knownClaude) if (isDir(d)) jsonIn(d);
+  // Other Claude Code homes (`~/.claude-*`, `~/.config/claude-*`) and Codex homes (`~/.codex-*`, `~/.config/codex*`).
+  for (const [parent, names] of [[home, dotDirs], [config, configDirs]] as const) {
+    for (const n of names) {
+      const dir = join(parent, n);
+      if (want('claude-code') && (parent === home ? /^\.claude-./ : /^claude-./).test(n) && claudeHome(dir)) {
+        add('claude-code', dir, 'config-home', `dir:${shown(parent)}`);
+        jsonIn(dir);
+      }
+      if (want('codex') && (parent === home ? /^\.codex-./ : /^codex/).test(n)) codexHome(dir, `dir:${shown(parent)}`, true);
+    }
+  }
+  // What the shell's aliases and one-line functions start, and the home's scripts.
+  for (const rc of RC_FILES) {
+    const text = read(join(home, rc), JSON_BYTES);
+    for (const d of text === undefined ? [] : shellDefs(text)) for (const u of harnessUses(d.body, home)) add(u.kind, u.path, u.shape, `${d.what}:${d.name}@${shown(join(home, rc))}`);
+  }
+  for (const f of launcherFiles) {
+    const r = readJson(f);
+    if (!r.ok || !isObject(r.value) || !isObject(r.value.harnesses)) continue;
+    const launcher = basename(dirname(f)).replace(/^\./, '');
+    for (const [name, h] of Object.entries(r.value.harnesses)) {
+      if (!isObject(h)) continue;
+      const e = isObject(h.env) ? h.env : {};
+      const words = `${typeof h.cmd === 'string' ? h.cmd : ''} ${Object.entries(e).map(([k, v]) => `${k}=${typeof v === 'string' ? v : ''}`).join(' ')}`;
+      const kind = String(h.kind ?? h.cmd ?? name);
+      for (const u of harnessUses(`${/codex/.test(kind) ? 'codex' : /claude/.test(kind) ? 'claude' : ''} ${words}`, home)) if (u.shape === 'config-home') add(u.kind, u.path, u.shape, `launcher:${launcher}:${name}`);
+    }
+  }
+  for (const b of BIN_DIRS) {
+    const dir = join(home, b);
+    for (const name of list(dir)) {
+      const f = join(dir, name);
+      try {
+        if ((statSync(f).mode & 0o111) === 0) continue;
+      } catch {
+        continue;
+      }
+      const text = read(f, SCRIPT_BYTES);
+      if (text === undefined || text.includes('\0')) continue;
+      for (const u of harnessUses(text.split('\n').slice(0, SCRIPT_LINES).join('\n'), home)) add(u.kind, u.path, u.shape, `script:${shown(f)}`);
+    }
+  }
+  // Settings files and Codex homes anywhere a folder deep: `~/.config/<name>/`, `~/*.json`, `~/.<name>/`.
+  for (const n of configDirs) {
+    if (want('claude-code')) jsonIn(join(config, n));
+    if (want('codex')) codexHome(join(config, n), `dir:${shown(config)}`);
+  }
+  if (want('claude-code')) jsonIn(home);
+  for (const n of dotDirs) {
+    if (want('claude-code')) jsonIn(join(home, n));
+    if (want('codex')) codexHome(join(home, n), `dir:${shown(home)}`);
+  }
+  return describeCandidates(ctx, [...seen.values()]);
+}
+
+/** Each candidate as `findProviders` describes it once added; one already a provider dropped, one id once. */
+function describeCandidates(ctx: ProviderContext, seen: Seen[]): ProviderCandidate[] {
+  if (!seen.length) return [];
+  const home = resolve(ctx.home ?? ((ctx.env ?? process.env).HOME?.trim() || homedir()));
+  const have = new Set(findProviders(ctx).map((p) => p.report.id));
+  const found = findProviders({ ...ctx, alsoAdded: seen.map((s) => ({ kind: s.kind, path: s.path })) });
+  const byId = new Map<string, ProviderCandidate>();
+  for (const s of seen) {
+    const p = found.find((x) => x.report.kind === s.kind && x.addedAs?.includes(s.path));
+    if (!p || have.has(p.report.id)) continue;
+    const had = byId.get(p.report.id);
+    if (had) {
+      for (const f of s.from) if (!had.from.includes(f)) had.from.push(f);
+      continue;
+    }
+    const r = p.report;
+    byId.set(r.id, {
+      path: tildePath(s.path, home),
+      kind: s.kind,
+      shape: s.shape,
+      id: r.id,
+      from: [...s.from],
+      access: r.access,
+      ...(r.baseUrl !== undefined ? { baseUrl: r.baseUrl } : {}),
+      ...(r.official !== undefined ? { official: r.official } : {}),
+      ...(r.model !== undefined ? { model: r.model } : {}),
+      ...(r.keyFrom !== undefined ? { keyFrom: r.keyFrom } : {}),
+      ...(r.modelProvider !== undefined ? { modelProvider: r.modelProvider } : {}),
+      ...(r.profile !== undefined ? { profile: r.profile } : {}),
+      ...(r.broken !== undefined ? { broken: r.broken } : {}),
+    });
+  }
+  return [...byId.values()];
+}
+
 // ---- the service --------------------------------------------------------------------------------
 
 /** The files in a provider's home its harness reads to reach models, by kind (besides its settings file). */
@@ -1264,22 +1583,32 @@ export class ProviderService {
     return JSON.stringify([r.id, times, r.access, r.keyFrom ?? null, r.baseUrl ?? null, r.broken ?? null]);
   }
 
-  /** `providers.add`: a settings file or a config home the owner names; it is listed from then on. */
+  /** `providers.candidates`: the files and homes here that could be added, each as it would be as a provider. */
+  candidates(o: { kind?: string } = {}): ProviderCandidatesAnswer {
+    return { candidates: findCandidates(this.ctx(), o), at: Date.now() };
+  }
+
+  /**
+   * `providers.add`: a settings file or a config home the owner names; it is listed from then on, and
+   * its models and usage are asked at once (a listing right after shows them).
+   */
   add(path: string, kind?: string): { ok: true; value: ProvidersAnswer['providers'] } | { ok: false; message: string } {
     const c = this.ctx();
     const home = resolve(c.home ?? homedir());
     const abs = path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : resolve(path);
     if (!existsSync(abs)) return { ok: false, message: `${tildePath(abs, home)} does not exist on this machine` };
-    const k = kind ?? (/codex|config\.toml$/.test(abs) ? 'codex' : 'claude-code');
+    const k = kind ?? kindOfPath(abs);
     if (k !== 'claude-code' && k !== 'codex') return { ok: false, message: 'a provider is added for claude-code or codex' };
     if (k === 'claude-code' && !isDir(abs)) {
       const r = readJson(abs);
       if (!r.ok || !isObject(r.value)) return { ok: false, message: `${tildePath(abs, home)} is not a settings file (${r.ok ? 'not a JSON object' : r.why})` };
     }
     const added = readAdded(c.stateFile);
-    if (!added.some((a) => a.kind === k && resolve(a.path) === abs)) added.push({ kind: k, path: abs });
+    const had = added.find((a) => a.kind === k && resolve(a.path) === abs);
+    if (!had) added.push({ kind: k, path: abs });
     writeAdded(c.stateFile, added);
-    const now = this.find().filter((p) => p.report.via.includes('added') && (p.fileAbs === realpathSafe(abs) || p.homeAbs === realpathSafe(abs) || p.fileAbs === abs || p.homeAbs === abs));
+    const now = this.find().filter((p) => p.addedAs?.includes(had?.path ?? abs));
+    for (const p of now) void this.list({ id: p.report.id });
     return { ok: true, value: now.map((p) => p.report) };
   }
 
@@ -1314,7 +1643,8 @@ export function providerLaunch(id: string, ctx: ProviderContext): { kind: string
   if (!p) return undefined;
   const k = p.report.kind;
   if (k === 'claude-code') {
-    const own = p.fileAbs === undefined || basename(p.fileAbs) === 'settings.json' && dirname(p.fileAbs) === p.homeAbs;
+    // The home's own settings.json (or a link to it) is read by the harness itself: never passed again.
+    const own = p.fileAbs === undefined || realpathSafe(p.fileAbs) === realpathSafe(join(p.homeAbs, 'settings.json'));
     return {
       kind: k,
       launch: {

@@ -2379,7 +2379,7 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
-    if (q.op === 'providers.list' || q.op === 'providers.add' || q.op === 'providers.remove') {
+    if (q.op === 'providers.list' || q.op === 'providers.add' || q.op === 'providers.remove' || q.op === 'providers.candidates') {
       // Feature `providers` (decision 84): this machine's providers, found and asked here; read and kept by the owner only.
       const send = (a: ExecQueryResult) => {
         try {
@@ -2448,11 +2448,12 @@ export class HostRuntime {
     return providerServiceFor(this.stateDir ?? this.cfg.path, () => providerContextOf(this.cfg, this.stateDir));
   }
 
-  /** `providers.list` `{ refresh?, id? }`, `providers.add` `{ path, kind? }`, `providers.remove` `{ id }`. */
+  /** `providers.list` `{ refresh?, id? }`, `providers.add` `{ path, kind? }`, `providers.remove` `{ id }`, `providers.candidates` `{ kind? }`. */
   private async answerProviders(q: ExecQuery): Promise<ExecQueryResult> {
     const bad = (message: string): ExecQueryResult => ({ t: 'qr', qid: q.qid, ok: false, error: { code: 'invalid_args', message, retryable: false } });
     const a = q.args;
     if (q.op === 'providers.list') return { t: 'qr', qid: q.qid, ok: true, value: await this.providers().list({ ...(a.refresh === true ? { refresh: true } : {}), ...(typeof a.id === 'string' ? { id: a.id } : {}) }) };
+    if (q.op === 'providers.candidates') return { t: 'qr', qid: q.qid, ok: true, value: this.providers().candidates(typeof a.kind === 'string' ? { kind: a.kind } : {}) };
     if (q.op === 'providers.add') {
       if (typeof a.path !== 'string' || !a.path.trim() || a.path.length > 4096) return bad('providers.add needs path: a settings file or a config home on this machine');
       const r = this.providers().add(a.path.trim(), typeof a.kind === 'string' ? a.kind : undefined);
@@ -2624,6 +2625,8 @@ export class HostRuntime {
           EXEC_FEATURES.settings,
           // `providers`: it reports its providers, their models and usage (`providers.list`, decision 84); `run.provider`: it starts one by its id.
           EXEC_FEATURES.providers,
+          // `providers.candidates`: the files and homes here that could be added as providers, described as providers.
+          EXEC_FEATURES.providerCandidates,
           EXEC_FEATURES.provider,
         ],
       },

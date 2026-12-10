@@ -1153,6 +1153,7 @@ export const FEATURES = [
   'session.create.settings',
   'session.create.provider',
   'providers',
+  'providers.candidates',
   'settings.usage',
   'harness.settings',
   'settings.defaults',

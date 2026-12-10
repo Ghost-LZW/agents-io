@@ -7,7 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { HarnessSettingsSchema, MachineProvider, SettingUse } from '@agents-io/protocol';
+import type { HarnessSettingsSchema, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import { useScore } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
@@ -244,11 +244,16 @@ local ends (as the local principal)
                                                                        default; --variable: an environment variable, --secret: the value names a secret of that machine's
                                                                        store; 65 refused, 69 older daemon, 77 not the owner)
   aio providers [--on <machine>] [--refresh] [--json] | add <path> [--on <machine>] [--kind claude-code|codex] | remove <id> [--on <machine>]
+                | candidates [--on <machine>] [--kind claude-code|codex] [--json]
                                                                       (a machine's providers as it reports them (decision 84): each config
                                                                        home and settings file, its base URL, gateway or subscription, the
                                                                        models its endpoint lists and a subscription's plan and usage, asked
-                                                                       on that machine through its proxy; secrets shown as "set"; --refresh
+                                                                       on that machine through its proxy; secrets shown as "set"; the one a
+                                                                       session starts with when it names none marked default; --refresh
                                                                        asks again now; add/remove a settings file or home by path (owner);
+                                                                       candidates: the files and homes there that could be added (other
+                                                                       homes, settings files, shell aliases and scripts), each as it would
+                                                                       be (owner);
                                                                        aio new --provider <id> starts with one; aio settings usage <kind>:
                                                                        how often you set each key; 65 refused, 69 older daemon or executor)
   aio model     [<name> | default] [--new-context] [--session <key>] [--json]
@@ -1877,8 +1882,9 @@ async function settingsCmd(a: CliArgs): Promise<number> {
 
 /**
  * `aio providers` (feature `providers`, decision 84): a machine's providers as it reports them; `add <path>`
- * and `remove <id>` (owner). One provider a line: its id, gateway or subscription, its base URL, its
- * default model, how many models its endpoint lists, a subscription's plan and usage.
+ * and `remove <id>` (owner); `candidates` (feature `providers.candidates`, owner): what could be added
+ * there. One provider a line: its id, gateway or subscription, its base URL, its default model, how many
+ * models its endpoint lists, a subscription's plan and usage.
  */
 async function providersCmd(a: CliArgs): Promise<number> {
   const [sub, arg] = a.rest;
@@ -1894,10 +1900,12 @@ async function providersCmd(a: CliArgs): Promise<number> {
           return 2;
         }
         value = await client.call<Record<string, unknown>>(sub === 'add' ? 'providers.add' : 'providers.remove', { ...(on ? { machine: on } : {}), ...(sub === 'add' ? { path: arg, ...(str(a, 'kind') ? { kind: str(a, 'kind') } : {}) } : { provider: arg }) });
+      } else if (sub === 'candidates') {
+        value = await client.call<Record<string, unknown>>('providers.candidates', { ...(on ? { machine: on } : {}), ...(str(a, 'kind') ? { kind: str(a, 'kind') } : {}) });
       } else if (sub === undefined || sub === 'list' || sub === 'ls') {
         value = await client.call<Record<string, unknown>>('providers', { ...(on ? { machine: on } : {}), ...(a.values.refresh === true ? { refresh: true } : {}) });
       } else {
-        console.error('aio providers [--on <machine>] [--refresh] | add <path> | remove <id>');
+        console.error('aio providers [--on <machine>] [--refresh] | add <path> | remove <id> | candidates [--kind k]');
         return 2;
       }
     } catch (e) {
@@ -1909,10 +1917,16 @@ async function providersCmd(a: CliArgs): Promise<number> {
       console.log(JSON.stringify(value, null, 2));
       return 0;
     }
+    if (sub === 'candidates') {
+      const list = (value.candidates ?? []) as ProviderCandidate[];
+      if (!list.length) console.log('no candidates: every settings file and home found here is a provider already');
+      for (const c of list) console.log(`${c.path}  (${c.kind} ${c.shape})\n  ${c.access}${c.baseUrl ? ` · ${c.baseUrl}` : ''}${c.model ? ` · model ${c.model}` : ''}${c.modelProvider ? ` · ${c.modelProvider}` : ''}${c.keyFrom ? ` · key ${c.keyFrom}` : ''}${c.broken ? ` · broken: ${c.broken}` : ''}\n  ${c.from.join(' · ')}\n  aio providers add ${c.path} --kind ${c.kind}${on ? ` --on ${on}` : ''}`);
+      return 0;
+    }
     for (const p of (value.providers ?? []) as MachineProvider[]) {
       const models = p.models ? (p.models.state === 'ok' ? `${p.models.ids?.length ?? 0} models` : `models ${p.models.state}${p.models.message ? `: ${p.models.message}` : ''}`) : 'models not asked yet';
       const usage = p.account?.usage?.map((w) => `${w.id} ${w.usedPercent}%`).join(', ');
-      console.log(`${p.id}\n  ${p.access}${p.baseUrl ? ` · ${p.baseUrl}` : ''}${p.model ? ` · model ${p.model}` : ''}${p.effort ? ` · effort ${p.effort}` : ''} · ${models}${p.account?.plan ? ` · plan ${p.account.plan}` : ''}${usage ? ` · ${usage}` : ''}${p.account && p.account.state !== 'ok' && p.account.message ? ` · ${p.account.message}` : ''}${p.broken ? ` · broken: ${p.broken}` : ''}\n  ${[p.file ?? p.home, ...(p.usedBy ?? [])].join(' · ')}`);
+      console.log(`${p.id}${p.default ? '  (default)' : ''}\n  ${p.access}${p.baseUrl ? ` · ${p.baseUrl}` : ''}${p.model ? ` · model ${p.model}` : ''}${p.effort ? ` · effort ${p.effort}` : ''} · ${models}${p.account?.plan ? ` · plan ${p.account.plan}` : ''}${usage ? ` · ${usage}` : ''}${p.account && p.account.state !== 'ok' && p.account.message ? ` · ${p.account.message}` : ''}${p.broken ? ` · broken: ${p.broken}` : ''}\n  ${[p.file ?? p.home, ...(p.usedBy ?? [])].join(' · ')}`);
     }
     return 0;
   } finally {

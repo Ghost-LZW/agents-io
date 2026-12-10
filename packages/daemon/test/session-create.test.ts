@@ -79,6 +79,7 @@ function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: bo
           },
           query: async (_m: string, op: string, args: Record<string, unknown>) => {
             if (op === 'providers.list') return { at: 1, providers: [...(o.providers ?? [])] };
+            if (op === 'providers.candidates') return { at: 2, candidates: [{ path: '~/.claude-work', kind: 'claude-code', shape: 'config-home', id: 'claude-code:~/.claude-work', from: ['dir:~'], access: 'none' }].filter((c) => args.kind === undefined || c.kind === args.kind) };
             asked.push(args);
             if (o.refuseCwd) throw Object.assign(new Error(`cwd "${String(args.cwd)}" is outside this machine's cwdRoots (/srv)`), { code: 'cwd_refused', detail: { reason: 'outside_roots', path: args.cwd } });
             if (args.target !== undefined && args.target !== 'claude') throw Object.assign(new Error(`no driven harness "${String(args.target)}"`), { code: 'harness_unknown', detail: { kinds: ['claude-code'] } });
@@ -677,6 +678,19 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const c2 = await w2.client();
     expect((await frame(c2, { type: 'providers', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
     expect((await frame(c2, { type: 'session.create', opId: 'pv-4', machine: 'box-a', provider: 'claude-code:~/.claude' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
+  });
+
+  it("a machine's provider candidates for the owner alone, asked of an executor that answers them #providers.candidates", async () => {
+    const g = boxA({ features: ['query', 'providers', 'providers.candidates'] });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const c = await w.client();
+    expect(await c.features()).toContain('providers.candidates');
+    expect((await frame(c, { type: 'providers.candidates', machine: 'box-a' })).value).toMatchObject({ machine: 'box-a', candidates: [{ path: '~/.claude-work', id: 'claude-code:~/.claude-work' }] });
+    expect((await frame(c, { type: 'providers.candidates', machine: 'box-a', kind: 'codex' })).value).toMatchObject({ candidates: [] });
+    for (const origin of [DISPLAY, clientKeyOrigin('k1')]) expect((await w.gw.providersCandidates(origin, { machine: 'box-a' })).ok).toBe(false);
+    const old = boxA({ features: ['query', 'providers'] });
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, old.module]) });
+    expect((await frame(await w2.client(), { type: 'providers.candidates', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
   });
 
   it("a machine's providers from its executor's current run only: a new version or a reconnect never gets an earlier run's report #providers", async () => {
