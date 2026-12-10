@@ -1273,7 +1273,7 @@ export class Gateway {
     this.refs = new RefHandles(this.records.db);
     this.blobRetention = new BlobRetention({
       store: this.blobs,
-      liveRefs: (skip) => this.blobRefsOfLiveSessions(skip),
+      liveRefs: () => this.blobRefsHeld(),
       inputRefs: async (key) => blobRefsOfInputs(this.hub.log.read(key, 0)),
       log: (level, msg, data) => this.log(level, msg, data),
       ...(c.blobs.keepDays !== undefined ? { keepDays: c.blobs.keepDays } : {}),
@@ -9051,20 +9051,34 @@ ${a.summary}` }],
   }
 
   /**
-   * Every `sha256:` ref the logs of the sessions that are not archived hold (but `skip`'s): what the blob store's
-   * retention never removes. Read a session at a time, yielding between them.
+   * Every `sha256:` ref something still holds: what the blob store's retention never removes (MD-2). That is the log
+   * of every session that is not archived (read a session at a time, yielding between them; a session put back
+   * meanwhile is read too), and what waits outside any log: the host inbound queue's items, deferred and redispatch
+   * items and unexpired blob grants (`HostQueue.heldBlobText`), and the outbox's deliveries in flight. Never answers
+   * in part: once the daemon is stopping it throws, so whatever asked removes nothing.
    */
-  private async blobRefsOfLiveSessions(skip?: string): Promise<Set<string>> {
+  private async blobRefsHeld(): Promise<Set<string>> {
     const out = new Set<string>();
-    for (const key of this.index.unarchivedKeys()) {
-      if (key === skip || this.stopped) continue;
-      for (const e of this.hub.log.read(key, 0)) {
-        const text = JSON.stringify(e.body);
-        if (!text.includes('sha256:')) continue;
-        for (const m of text.matchAll(BLOB_REF_RE)) out.add(m[0]);
+    const add = (text: string) => {
+      if (text.includes('sha256:')) for (const m of text.matchAll(BLOB_REF_RE)) out.add(m[0]);
+    };
+    const going = () => {
+      if (this.stopped) throw new Error('the daemon is stopping');
+    };
+    for (const text of this.hostQueue.heldBlobText()) add(text);
+    for (const d of this.records.allInFlight()) add(JSON.stringify(d));
+    const read = new Set<string>();
+    for (;;) {
+      const keys = this.index.unarchivedKeys().filter((k) => !read.has(k));
+      if (keys.length === 0) break;
+      for (const key of keys) {
+        going();
+        read.add(key);
+        for (const e of this.hub.log.read(key, 0)) add(JSON.stringify(e.body));
+        await new Promise((r) => setImmediate(r));
       }
-      await new Promise((r) => setImmediate(r));
     }
+    going();
     return out;
   }
 
@@ -9741,7 +9755,6 @@ ${a.summary}` }],
         this.sessionTokens.revokeSession(key);
         this.revokeSessionRules(key, 'session:closed');
       }
-      if (o.why !== 'archive') this.blobRetention.putAway(key); // an archive already did
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };

@@ -845,6 +845,24 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(w.gw.lanes.has(key)).toBe(true);
   });
 
+  it('closing a tab, or a reset that closes it, keeps the session live and every medium of its inputs: a tab close is not an archive #MD-2 #PL-9', async () => {
+    const box = boxA({ mode: 'input' });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]), gateway: { blobRetention: { putAwayDelayMs: 0, sweepEveryMs: 0 } } });
+    const c = await w.client();
+    const photo = await w.gw.blobs.put(Buffer.from('a photo for a tab'), { mime: 'image/jpeg' });
+    const key = (await c.createSession({ machine: 'box-a', pane: true, input: { content: [{ type: 'text', text: 'look' }, { type: 'image', ref: photo, mime: 'image/jpeg' }] } })).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+
+    await box.kernel().lanes.open(key, 'coder', { reset: true });
+    await until(() => box.closed.length === 1);
+    const owner: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+    expect(await w.gw.closeSession(key, { why: 'close' }, owner)).toMatchObject({ ok: true });
+    expect(box.closed.length).toBe(2);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await w.gw.blobs.stat(photo)).toBeDefined();
+    await w.stop();
+  });
+
   it('start-time tab refusal falls back to headless with paneSkipped for default, explicit pane:true, local executor, and event-started sessions; only pane:required fails; no_workspace falls back before trying #PL-9', async () => {
     // 1. Machine reports pane.state = 'no_workspace': default falls back before trying tab create; required refuses.
     const noWs = boxA({ herdr: 'no_workspace', pane: { mux: 'herdr', state: 'no_workspace', servers: ['default'], default: 'pane', kinds: ['claude-code'] } });
