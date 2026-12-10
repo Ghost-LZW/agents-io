@@ -644,7 +644,7 @@ export const ExecPaneInfo = Type.Object(
 );
 export type ExecPaneInfo = Static<typeof ExecPaneInfo>;
 
-export { EXEC_AGENT_TOOLS_LIMITS, ExecAgentTools, ExecHerdrHome } from './agent-tools.js';
+export { EXEC_AGENT_TOOLS_LIMITS, ExecAgentTools, ExecHerdrHome, ExecSessionHookHome } from './agent-tools.js';
 export { formatAgentTools, skillProfileLabel, tildePath } from './agent-tools-format.js';
 
 /**

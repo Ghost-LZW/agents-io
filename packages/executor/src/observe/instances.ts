@@ -87,6 +87,8 @@ export function addObserveInstances(
     sessionFiles?: string;
     /** Where discovery keeps its binder's table across restarts (`DiscoverOptions.binderFile`). */
     binderFile?: string;
+    /** Where the harnesses' session hooks write (`DiscoverOptions.hookRecords`). */
+    hookRecords?: string;
   } = {},
 ): Observer | undefined {
   const s = cfg.observe;
@@ -107,6 +109,7 @@ export function addObserveInstances(
     ...(herdr ? { input: 'pane' as const } : {}),
     ...(o.herdrExec ? { herdrExec: o.herdrExec } : {}),
     ...(o.binderFile ? { binderFile: o.binderFile } : {}),
+    ...(o.hookRecords ? { hookRecords: o.hookRecords } : {}),
   });
   for (const kind of s.kinds)
     cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}), ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) }));

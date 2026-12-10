@@ -23,7 +23,7 @@ export function formatAgentTools(r: ExecAgentTools): string {
       ? formatProfiles(profiles, r.skill.home)
       : `${placed} in place${refused.length ? `, ${refused.length} refused (${refused.map((x) => `${x.path}: ${x.state}${x.note ? `, ${x.note}` : ''}`).join('; ')})` : ''}`;
   const record = r.skill.record && r.skill.record.path === undefined ? `; record not kept${r.skill.record.note ? ` (${r.skill.record.note})` : ''}` : '';
-  return `aio skill: ${skill}${record}${formatHerdr(r.herdr, r.skill.home)}${r.aio ? `; aio: ${r.aio.action}${r.aio.form ? ` (${r.aio.form})` : ''}` : ''}`;
+  return `aio skill: ${skill}${record}${formatHerdr(r.herdr, r.skill.home)}${formatSessionHooks(r.sessionHooks, r.skill.home)}${r.aio ? `; aio: ${r.aio.action}${r.aio.form ? ` (${r.aio.form})` : ''}` : ''}`;
 }
 
 /** `; herdr: 4 homes: 3 current, 1 installed; codex (~/.config/codex): failed, <why>`; nothing where herdr is not used here. */
@@ -34,6 +34,17 @@ function formatHerdr(h: ExecAgentTools['herdr'], home?: string): string {
   const counts = [`${count('current')} current`, ...(count('installed') ? [`${count('installed')} installed`] : [])].join(', ');
   const failed = homes.filter((x) => x.state === 'failed').map((x) => `; ${x.harness} (${tildePath(x.configDir, home)}): failed${x.note ? `, ${x.note}` : ''}`);
   return `; herdr: ${homes.length} home${homes.length === 1 ? '' : 's'}: ${counts}${failed.join('')}`;
+}
+
+/** `; session hooks: 4 homes: 3 current, 1 installed; codex (~/.config/codex): failed, <why>`; nothing before the first try. */
+function formatSessionHooks(h: ExecAgentTools['sessionHooks'], home?: string): string {
+  if (!h) return '';
+  if (!h.script) return `; session hooks: ${h.note ?? 'not written'}`;
+  const homes = h.homes.filter((x) => x.state !== 'not_applicable');
+  const count = (s: string) => homes.filter((x) => x.state === s).length;
+  const counts = [`${count('current')} current`, ...(count('installed') ? [`${count('installed')} installed`] : [])].join(', ');
+  const failed = homes.filter((x) => x.state === 'failed').map((x) => `; ${x.harness} (${tildePath(x.configDir, home)}): failed${x.note ? `, ${x.note}` : ''}`);
+  return `; session hooks: ${homes.length} home${homes.length === 1 ? '' : 's'}: ${counts}${failed.join('')}`;
 }
 
 /** A path under `home` as `~/…`. */

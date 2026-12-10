@@ -23,8 +23,9 @@ import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
-import { agentToolsNow, executorHerdrIntegrations, keepAgentTools, logHerdrHomes } from './agent-tools.js';
+import { agentToolsNow, executorHerdrIntegrations, keepAgentTools, logHerdrHomes, logSessionHookHomes } from './agent-tools.js';
 import { herdrHomesOfProviders } from './herdr-integration.js';
+import { sessionHookHomesOfProviders, SessionHooks } from './session-hooks.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
 /*
@@ -140,12 +141,15 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   updateClient.pruneStale();
   // The aio skill, herdr's integration and `aio` for the agents here, at each start (so after each update): reported in `hello.agentTools`.
   const herdrIntegrations = executorHerdrIntegrations({ configPath: o.configPath, env: process.env });
+  // agents-io's session hook in the same homes: each harness says which session its process runs (the observer reads it).
+  const sessionHooks = new SessionHooks({ stateDir: o.stateDir });
   const agentTools = keepAgentTools({
     stateDir: o.stateDir,
     configPath: o.configPath,
     env: process.env,
     log: o.log,
     herdr: herdrIntegrations,
+    sessionHooks,
     ...(o.keeper ? { slotsDir: o.keeper.slotsDir } : {}),
   });
   const witnessHosts = new Map<string, ReachServerWitnessHost>();
@@ -236,6 +240,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       herdr,
       sessionFiles,
       binderFile: join(o.stateDir, 'observe-binder.json'),
+      hookRecords: sessionHooks.recordsDir,
       ...(o.observe?.ps ? { ps: o.observe.ps } : {}),
       ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}),
       ...(o.observe?.pace ? { pace: o.observe.pace } : {}),
@@ -270,7 +275,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           const claudeDirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
           const codexDirs = [...new Set([...(config.pane?.codexHomes ?? defaultCodexHomes()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { codexHome?: string } | undefined)?.codexHome ? [(i.launch as { codexHome: string }).codexHome] : []))])];
           const agyDirs = [...new Set([...(config.pane?.agyHomes ?? defaultAgyHomes()), ...[...config.instances.values()].flatMap((i) => (typeof i.env.ANTIGRAVITY_CLI_CONFIG_DIR === 'string' && i.env.ANTIGRAVITY_CLI_CONFIG_DIR ? [i.env.ANTIGRAVITY_CLI_CONFIG_DIR] : []))])];
-          own ??= new Discovery({ claudeConfigDirs: claudeDirs, codexHomes: codexDirs, agyHomes: agyDirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched });
+          own ??= new Discovery({ claudeConfigDirs: claudeDirs, codexHomes: codexDirs, agyHomes: agyDirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched, hookRecords: sessionHooks.recordsDir });
           try {
             await own.scan();
             return own;
@@ -461,7 +466,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         getAgentTools: async () => {
           const r = await agentTools;
           const herdr = await herdrIntegrations.report();
-          return agentToolsNow(herdr ? { ...r, herdr } : r);
+          const hooks = sessionHooks.report();
+          return agentToolsNow({ ...r, ...(herdr ? { herdr } : {}), ...(hooks ? { sessionHooks: hooks } : {}) });
         },
         waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
@@ -496,6 +502,10 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         void agentTools
           .then(() => herdrIntegrations.ensure(herdrHomesOfProviders(found.map((p) => ({ kind: p.report.kind, homeAbs: p.homeAbs })), modules)))
           .then((decided) => logHerdrHomes(o.log, decided));
+        void agentTools.then(() => {
+          const decided = sessionHooks.ensure(sessionHookHomesOfProviders(found.map((p) => ({ kind: p.report.kind, homeAbs: p.homeAbs })), modules));
+          if (decided.length) logSessionHookHomes(o.log, { homes: decided });
+        });
       });
     }
     if (first) void first.providers().list().catch((e: unknown) => o.log('warn', `asking this machine's providers: ${e instanceof Error ? e.message : String(e)}`));

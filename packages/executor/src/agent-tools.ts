@@ -25,6 +25,7 @@ import { ensureKeeperAioLink } from './aio-link.js';
 import type { ExecLog } from './bindings.js';
 import { loadExecutorHarnessModules } from './config.js';
 import { herdrHomesOfPlans, HerdrIntegrations, locateHerdr, type HerdrRun } from './herdr-integration.js';
+import { sessionHookHomesOfPlans, type SessionHooks } from './session-hooks.js';
 import { defaultConfigPath } from './paths.js';
 import { readLoginShellPath } from './shell-path.js';
 
@@ -148,6 +149,8 @@ export interface KeepAgentToolsOptions {
   readLoginPath?: () => Promise<string | undefined>;
   /** herdr's integration, put in the same homes as the skill (absent: left alone). */
   herdr?: HerdrIntegrations;
+  /** agents-io's session hook, put in the same homes as the skill (absent: left alone). */
+  sessionHooks?: SessionHooks;
 }
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -202,6 +205,12 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     if (h) report.herdr = h;
   }
 
+  if (o.sessionHooks) {
+    o.sessionHooks.ensure(sessionHookHomesOfPlans(plans));
+    const h = o.sessionHooks.report();
+    if (h) report.sessionHooks = h;
+  }
+
   if (o.slotsDir !== undefined) {
     try {
       const r = ensureKeeperAioLink({
@@ -229,6 +238,7 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     const rec = report.skill.record;
     if (rec) o.log(rec.path ? 'info' : 'warn', rec.path ? `aio skill: install record kept in ${rec.path}${rec.note ? ` (${rec.note})` : ''}` : `aio skill: install record not kept${rec.note ? ` (${rec.note})` : ''}`);
     if (report.herdr) logHerdrHomes(o.log, report.herdr.homes);
+    if (report.sessionHooks) logSessionHookHomes(o.log, report.sessionHooks);
     if (report.aio) o.log(report.aio.action === 'failed' || report.aio.action === 'kept_existing' ? 'warn' : 'info', `aio: ${report.aio.message}`);
   }
   return report;
@@ -239,6 +249,14 @@ export function logHerdrHomes(log: ExecLog, homes: NonNullable<ExecAgentTools['h
   const ok = homes.filter((h) => h.state === 'current' || h.state === 'installed').map((h) => `${h.state} ${h.configDir}`);
   if (ok.length) log('info', `herdr integration: ${ok.join('; ')}`);
   for (const h of homes) if (h.state === 'failed') log('warn', `herdr integration: ${h.target} in ${h.configDir} failed: ${h.note ?? 'unknown'}`);
+}
+
+/** What became of the session hook in each home, for the log: a failure as a warning, the rest in one line. */
+export function logSessionHookHomes(log: ExecLog, r: NonNullable<ExecAgentTools['sessionHooks']>): void {
+  if (r.note) log('warn', `session hooks: ${r.note}`);
+  const ok = r.homes.filter((h) => h.state === 'current' || h.state === 'installed').map((h) => `${h.state} ${h.file ?? h.configDir}`);
+  if (ok.length) log('info', `session hooks: ${ok.join('; ')}`);
+  for (const h of r.homes) if (h.state === 'failed') log('warn', `session hooks: ${h.harness} in ${h.file ?? h.configDir} failed: ${h.note ?? 'unknown'}`);
 }
 
 /** The report as a hello carries it: the profiles looked at again (`recheckSkillProfiles`), so one removed or edited since the start says so. */

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
@@ -1549,5 +1549,159 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
       note: 'starting: no transcript yet',
     });
     expect(byPid.get(903)!.conversationId).toBeUndefined();
+  });
+});
+
+describe("session hooks: the harness's own word on which session its process runs (§3.3 rule 1)", () => {
+  /** A record as the hook writes it (`session-hooks.ts`), written at `atSec`. */
+  const rec = (dir: string, harness: string, session: string, pids: number[], atSec: number, extra: Record<string, string> = {}) => {
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, `${harness}.${session}.json`);
+    writeFileSync(p, JSON.stringify({ v: 1, harness, event: extra.event ?? '', source: extra.source ?? '', session, pids, at: atSec }) + '\n');
+    utimesSync(p, atSec, atSec);
+    return p;
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  it('agy started by hand outside herdr: linked by its own hook, follows /new, never takes its in-process subagent #OV-2', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy-home');
+    const app = join(base, 'app');
+    const records = join(base, 'records');
+    mkdirSync(app, { recursive: true });
+    const ag1 = '44444444-4444-4444-8444-111111111111';
+    const ag2 = '44444444-4444-4444-8444-222222222222';
+    const sub = '44444444-4444-4444-8444-333333333333';
+    const writeAgy = (id: string, line: unknown) => {
+      const logs = join(agyHome, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(logs, 'transcript.jsonl'), JSON.stringify(line) + '\n');
+    };
+    writeAgy(ag1, { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' });
+    writeAgy(ag2, { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\nnew\n</USER_REQUEST>' });
+    writeAgy(sub, { step_index: 0, source: 'SUBAGENT', type: 'SYSTEM_MESSAGE', isSubagent: true, parentConversationId: ag2, content: 'sub' });
+    const fakes: FakeProc[] = [
+      { pid: 30, ppid: 1, startSec: T - 80, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+      { pid: 31, ppid: 30, startSec: T - 70, command: '-zsh' },
+      { pid: 204, ppid: 31, startSec: T + 4, command: 'agy' },
+    ];
+    const d = new Discovery({ claudeConfigDirs: [], codexHomes: [], agyHomes: [agyHome], herdr: 'off', ps: () => psText(fakes), home: base, cwdRoots: [base], openFiles: (pid) => (pid === 204 ? { cwd: app, files: [] } : undefined), hookRecords: records });
+    const get = async () => new Map((await d.scan()).map((l) => [l.pid, l.entry])).get(204);
+    // No hook yet: no session id, nothing guessed.
+    expect(await get()).toMatchObject({ bound: false });
+    // Its first model call: the hook (run by a shell agy started) names the conversation.
+    rec(records, 'agy', ag1, [9001, 204, 31, 30], nowSec - 30, { event: 'PreInvocation' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: ag1, cwd: '~/app' });
+    // /new, and its first model call: the new conversation.
+    rec(records, 'agy', ag2, [9002, 204, 31, 30], nowSec - 20, { event: 'PreInvocation' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: ag2 });
+    // Its subagent's model call (in the same process, later): still the conversation it runs.
+    rec(records, 'agy', sub, [9003, 204, 31, 30], nowSec - 10, { event: 'PreInvocation' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: ag2 });
+  });
+
+  it('Codex on a shared app-server after /new: the server holds the old and the new conversation in the cwd; its SessionStart hook says which the TUI entered last #OV-2', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-home');
+    const app = join(base, 'app');
+    const records = join(base, 'records');
+    mkdirSync(app, { recursive: true });
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '11');
+    mkdirSync(dayDir, { recursive: true });
+    const start = nowSec - 1000;
+    const writeRollout = (id: string, metaSec: number, mtimeSec: number) => {
+      const p = join(dayDir, `rollout-${id}.jsonl`);
+      const lines = [
+        { timestamp: new Date(metaSec * 1000).toISOString(), type: 'session_meta', payload: { id, cwd: app, timestamp: new Date(metaSec * 1000).toISOString(), originator: 'codex-tui' } },
+        { timestamp: new Date((metaSec + 1) * 1000).toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      ];
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      utimesSync(p, mtimeSec, mtimeSec);
+      return p;
+    };
+    const id = (n: number) => `01a27000-0000-7000-8000-0000000000${String(n).padStart(2, '0')}`;
+    const first = writeRollout(id(1), start + 1, nowSec - 300);
+    const fakes: FakeProc[] = [
+      { pid: 20, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 21, ppid: 1, startSec: start - 90, command: '-zsh' },
+      { pid: 401, ppid: 20, startSec: start, command: 'codex' },
+      { pid: 500, ppid: 1, tty: null, startSec: start - 3 * 86400, command: '/home/u/.codex/packages/app-server-daemon/releases/0.175.0/bin/codex app-server --listen unix:// --managed-daemon' },
+    ];
+    let held = [first];
+    const opts: ConstructorParameters<typeof Discovery>[0] = {
+      claudeConfigDirs: [],
+      codexHomes: [codexHome],
+      agyHomes: [],
+      herdr: 'off',
+      ps: () => psText(fakes),
+      home: base,
+      cwdRoots: [base],
+      openFiles: (pid) => (pid === 500 ? { files: held } : { cwd: app, files: [] }),
+      codexServerLinks: (clients) => new Map(clients.map((c) => [c, [500]])),
+      hookRecords: records,
+    };
+    const d = new Discovery(opts);
+    const get = async (pid = 401) => new Map((await d.scan()).map((l) => [l.pid, l.entry])).get(pid);
+    // An observer without the hooks, beside it: the released behaviour.
+    const without = new Discovery({ ...opts, hookRecords: join(base, 'none') });
+    const getWithout = async () => new Map((await without.scan()).map((l) => [l.pid, l.entry])).get(401);
+    // The server ran the hook (its own child, its own environment): the record is the server's.
+    rec(records, 'codex', id(1), [9100, 500], start + 2, { event: 'SessionStart', source: 'startup' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: id(1) });
+    expect(await getWithout()).toMatchObject({ bound: true, nativeId: id(1) });
+    // /new and a first message: a second conversation, born long after the TUI; the server keeps both loaded.
+    const second = writeRollout(id(2), nowSec - 100, nowSec - 5);
+    held = [first, second];
+    // Without the hook's word the two can't be told apart: the pane is not linked (the limit this removes).
+    for (let i = 0; i < 2; i++) expect(await getWithout()).toMatchObject({ bound: false });
+    rec(records, 'codex', id(2), [9101, 500], nowSec - 100, { event: 'SessionStart', source: 'clear' });
+    for (let i = 0; i < 2; i++) expect(await get()).toMatchObject({ bound: true, nativeId: id(2) });
+    // /resume of the first and a message there: entered last again.
+    rec(records, 'codex', id(1), [9102, 500], nowSec - 2, { event: 'SessionStart', source: 'resume' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: id(1) });
+
+    // A second TUI on that server in that cwd, with its own conversation: a later /new could be either's, so the hook
+    // gives neither that one (never a guess between two).
+    fakes.push({ pid: 402, ppid: 21, startSec: start + 600, command: 'codex' });
+    const own = writeRollout(id(3), start + 601, nowSec - 50);
+    const third = writeRollout(id(4), nowSec - 40, nowSec - 1);
+    held = [first, second, own, third];
+    rec(records, 'codex', id(3), [9103, 500], start + 602, { source: 'startup' });
+    rec(records, 'codex', id(4), [9104, 500], nowSec - 1, { source: 'clear' });
+    const m = new Map((await d.scan()).map((l) => [l.pid, l.entry]));
+    expect(m.get(401)?.nativeId === id(4) && m.get(401)?.bound).toBeFalsy();
+    expect(m.get(402)?.nativeId === id(4) && m.get(402)?.bound).toBeFalsy();
+  });
+
+  it('Claude Code without a registry file: its SessionStart hook links it, /clear moves it to the new session, and a claude run under it never speaks for it #OV-2', async () => {
+    const base = tmp();
+    const c = claudeDir(base);
+    const app = join(base, 'app');
+    const records = join(base, 'records');
+    mkdirSync(app, { recursive: true });
+    const cc1 = '55555555-5555-4555-8555-111111111111';
+    const cc2 = '55555555-5555-4555-8555-222222222222';
+    const cc3 = '55555555-5555-4555-8555-333333333333';
+    for (const [id, text] of [[cc1, 'hi'], [cc2, 'after clear'], [cc3, 'inner']] as const) c.transcript(app, id, [{ type: 'user', message: { content: text }, uuid: `u-${id}` }]);
+    const fakes: FakeProc[] = [
+      { pid: 30, ppid: 1, startSec: T - 80, command: 'tmux' },
+      { pid: 31, ppid: 30, startSec: T - 70, command: '-zsh' },
+      { pid: 301, ppid: 31, startSec: T, command: 'claude' },
+    ];
+    const d = new Discovery({ claudeConfigDirs: [c.dir], codexHomes: [], agyHomes: [], herdr: 'off', ps: () => psText(fakes), home: base, cwdRoots: [base], openFiles: (pid) => (pid === 301 ? { cwd: app, files: [] } : undefined), hookRecords: records });
+    const get = async () => new Map((await d.scan()).map((l) => [l.pid, l.entry])).get(301);
+    expect(await get()).toMatchObject({ bound: false });
+    rec(records, 'claude-code', cc1, [9200, 301, 31, 30], nowSec - 30, { event: 'SessionStart', source: 'startup' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: cc1, cwd: '~/app' });
+    rec(records, 'claude-code', cc2, [9201, 301, 31, 30], nowSec - 20, { event: 'SessionStart', source: 'clear' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: cc2 });
+    // `claude -p` run by its Bash tool (a shell between): that one's session, not the outer's.
+    fakes.push({ pid: 303, ppid: 301, tty: null, startSec: nowSec - 15, command: '/bin/zsh -c claude -p hi' }, { pid: 302, ppid: 303, tty: null, startSec: nowSec - 15, command: 'claude -p hi' });
+    rec(records, 'claude-code', cc3, [9202, 302, 303, 301, 31, 30], nowSec - 10, { event: 'SessionStart', source: 'startup' });
+    expect(await get()).toMatchObject({ bound: true, nativeId: cc2 });
+    // A record whose processes are all gone is deleted.
+    const gone = rec(records, 'claude-code', '55555555-5555-4555-8555-444444444444', [77777], nowSec - 120);
+    await get();
+    expect(existsSync(gone)).toBe(false);
   });
 });
