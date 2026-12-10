@@ -1769,6 +1769,16 @@ A scoped client key operates under strict default-deny. A key issued with no sco
 - **Per-key and total resource limits:** Live `/ws` connections (default 4 per key / 32 total → HTTP `429 too_many_connections`), frames per second (default 50/s per key / 200/s total → `rate_limited`, retryable), and staged + pending blob bytes (default 32 MiB per key / 128 MiB total, 256 files per key → `quota_exceeded`).
 - **Constant-time authentication:** Wrong-secret, revoked, rotated-out, and unknown keys run the same constant-time SHA-256 + `timingSafeEqual` scan across all stored keys and return the identical `401 unauthorized` (`"wrong token"`) response.
 
+
+### 4.52 A terminal that takes input while it works gets a message at once (INVARIANTS IN-11)
+
+Claude Code takes a message typed while it works: it queues it and hands it to the model at its next step, mid-turn. An observed or pane-hosted session whose terminal does so says it in its declaration, and the host types a message into it at once instead of holding it until the turn ends (§4.50).
+
+- **The declaration.** `session.bound.observe.typeAhead: true`, only with `input: "pane"`. The executor declares it per harness (Claude Code yes; Codex and agy no: Codex's rollout shows such a message without a turn of its own, which its receipt does not read; agy's behaviour is not verified). Absent: §4.50 as before.
+- **What a client sees.** `session.input` while a turn runs answers `{ ok: true, disposition: "steer" }`: `input.admitted { disposition: "steer" }` with the running turn's `turnId` (any turn: the host's, a delegation, one typed in the terminal), and its route added to that turn (`turn.delivery_added`, `reason: "steer"`). Delivered: `input.consumed` in that turn. No second turn appears in the log; if the turn there ended before the agent took it, its terminal runs it as the next prompt, and that is the host's next turn, listing it.
+- **Never at a prompt.** The executor types only into the box under the spinner, empty, with no menu, permission prompt or question on the screen (herdr not `blocked`). Otherwise nothing is typed, and the message is admitted again `{ disposition: "queued" }` (§4.50's held marker without a `not_started` turn); nothing more is typed in until a request is answered, the agent says it is idle, or the turn ends, and then it goes, at once or as the next turn. A refusal after the paste, or a delivery not confirmed, rejects it with the reason on its route.
+- **Commands wait.** A native command (`/compact`, …) is queued as before.
+- **Compatibility.** Additive: one optional field of `ObserveDeclaration` (`SessionEvent.json`, `HarnessEvent.json`, `ServerFrame.json`, `HarnessAdapterFrame.json`, `ExecExecutorFrame.json`). An older executor does not declare it (the host holds the queue); an older host ignores it.
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

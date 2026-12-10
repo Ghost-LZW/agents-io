@@ -906,6 +906,14 @@ export class Lane {
   private blockedHold: { timer: ReturnType<typeof setTimeout>; reason: string } | undefined;
   /** An observed session's turn the agent runs by itself: when the queue tries again without its end (`probeUnstarted`). */
   private unstartedProbe: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * A message typed into a terminal that takes input while it works (`ObserveDeclaration.typeAhead`,
+   * IN-11), dispatched under its own id while `into` runs, not yet settled by the harness. `late`:
+   * not settled within `blockedRetryMs`; the queue no longer waits for it.
+   */
+  private ahead: { id: string; inputs: InputRecord[]; into: string; run: RunSpec; consumed: boolean; late: boolean; timer: ReturnType<typeof setTimeout> } | undefined;
+  /** The terminal refused the last message typed while it worked: none is typed again until a request is answered or the agent is idle. */
+  private aheadHeld = false;
   /** Wakes the pump when the oldest input queued while away expires. */
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** `restoreQueued` ran (once per lane). */
@@ -2224,8 +2232,13 @@ export class Lane {
   }
 
   private async enqueue(input: InputRecord, decided?: CommandHooks['decided']): Promise<CommandResult> {
+    // A terminal that takes input while it works (IN-11): typed at once, into the turn that runs there.
+    if (this.turn && this.queue.length === 0 && this.canTypeAhead([input])) {
+      const r = await this.typeAhead([input], decided);
+      if (r) return r;
+    }
     // Held for a busy agent (IN-10): it waits like behind a turn.
-    const idle = !this.turn && this.queue.length === 0 && !this.blockedHold;
+    const idle = !this.turn && this.queue.length === 0 && !this.blockedHold && !this.ahead;
     const disposition = idle ? 'new_turn' : 'queued';
     // Queued once its admission is written (with `decided`, it may roll back).
     this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input } }, { ok: true, disposition }, decided));
@@ -2237,6 +2250,165 @@ export class Lane {
       if (av && av.state() === 'away') this.waitWhileAway(av);
     }
     return { ok: true, disposition };
+  }
+
+  /** The session's terminal takes a message typed while the agent works (`ObserveDeclaration.typeAhead`, IN-11). */
+  private typesAhead(): boolean {
+    const o = this.observeDeclaration();
+    return o?.input === 'pane' && o.typeAhead === true;
+  }
+
+  /**
+   * `inputs` may be typed now into the terminal while a turn runs there (IN-11): it takes input while
+   * it works, the turn is under way (not starting, stopping or parked), nothing is in flight or held
+   * from an earlier try, its machine is there, and they are messages (a command waits for the turn's end).
+   */
+  private canTypeAhead(inputs: InputRecord[]): boolean {
+    const t = this.turn;
+    if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
+    if (this.ahead || this.aheadHeld || this.blockedHold || !this.typesAhead()) return false;
+    if (inputs.some(isNativeCommand)) return false;
+    const av = this.adapter.availability;
+    return !(av && av.state() === 'away');
+  }
+
+  /**
+   * Type `inputs` into the terminal while the turn there runs (IN-11): admitted `steer` into that turn
+   * (the agent takes them at its next step; their routes hear its answer) and dispatched under an id of
+   * their own, whose events the lane settles (`onAheadEvent`); the harness types nothing while its
+   * pane shows a menu, a permission prompt or a question, and then they wait in the queue as before
+   * (IN-10). `requeued`: they come from the head of the queue (admitted `queued` before). Undefined: not
+   * typed (the policy would run them under another profile, or failed): they are queued as before.
+   */
+  private async typeAhead(inputs: InputRecord[], decided?: CommandHooks['decided']): Promise<CommandResult | undefined> {
+    const t = this.turn!;
+    const previous = t.run ?? this.lastRun;
+    let run: RunSpec;
+    try {
+      run = await this.policy.plan({ sessionKey: this.sessionKey, inputs, ...(previous ? { previous } : {}) });
+    } catch {
+      return undefined;
+    }
+    // Permissions are never borrowed: a message the policy would run otherwise waits for a turn of its own.
+    if (previous && run.profile !== previous.profile) return undefined;
+    if (this.turn !== t || !this.canTypeAhead(inputs)) return undefined;
+    const id = this.newId('turn');
+    const timer = setTimeout(() => void this.serial(() => this.aheadLate(id)).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
+    timer.unref?.();
+    this.ahead = { id, inputs, into: t.turnId, run, consumed: false, late: false, timer };
+    const [first, ...rest] = inputs;
+    this.admitting(first!, () => this.decide({ turnId: t.turnId, body: { t: 'input.admitted', inputId: first!.inputId, disposition: 'steer', ...pid(first!), input: first! } }, { ok: true, disposition: 'steer' }, decided));
+    for (const i of rest) this.emit({ turnId: t.turnId, body: { t: 'input.admitted', inputId: i.inputId, disposition: 'steer', ...pid(i), input: i } });
+    for (const i of inputs) {
+      const extra = i.replyRoute;
+      if (extra && !sameRoute(extra, t.replyRoute) && !t.deliveries.some((d) => sameRoute(d, extra))) {
+        t.deliveries.push(extra);
+        this.emit({ turnId: t.turnId, body: { t: 'turn.delivery_added', turnId: t.turnId, route: extra, reason: 'steer', ...this.addedChecked(t, extra) } });
+      }
+    }
+    try {
+      await this.session!.startTurn(id, inputs, run);
+    } catch (err) {
+      // Refused before anything was typed, said at once: as when it comes on the stream.
+      const code = (err as { code?: unknown } | null)?.code;
+      this.settleAhead({ t: 'turn.completed', turnId: id, status: 'failed', error: { code: typeof code === 'string' ? code : 'start_failed', retryable: (err as { retryable?: unknown } | null)?.retryable !== false, message: errMsg(err) } });
+    }
+    return { ok: true, disposition: 'steer' };
+  }
+
+  /** The head of the queue typed in while the turn runs, when the terminal may take it now (IN-11). */
+  private async typeAheadQueued(): Promise<void> {
+    if (!this.turn || !this.queue.length) return;
+    if (!this.canTypeAhead([this.queue[0]!.input])) return;
+    const batch = this.takeBatch();
+    if (!(await this.typeAhead(batch.map((q) => q.input)))) this.queue.unshift(...batch);
+  }
+
+  /** A message typed in while the turn ran was not settled within `blockedRetryMs`: the queue waits for it no longer. */
+  private async aheadLate(id: string): Promise<void> {
+    const a = this.ahead;
+    if (!a || a.id !== id || this.closed) return;
+    a.late = true;
+    if (!this.turn) await this.pump();
+  }
+
+  /**
+   * An event of the message typed in while a turn ran (IN-11), under its own id: its consumption is the
+   * running turn's (`into`); a notice goes there; its end settles it: delivered, or refused before
+   * anything was typed (queued again, as with a busy agent, IN-10), or failed (rejected with the
+   * reason). If its terminal ran it as a turn of its own (the turn there had ended), that turn is the
+   * lane's, as any it starts.
+   */
+  private onAheadEvent(e: HarnessEvent, gen: number): void | Promise<void> {
+    const a = this.ahead!;
+    const b = e.body;
+    switch (b.t) {
+      case 'input.consumed':
+        a.consumed = true;
+        this.emitHarness(e, gen, { turnId: a.into, body: { ...b, turnId: a.into } });
+        return;
+      case 'turn.started': {
+        this.clearAhead();
+        const cur = this.turn;
+        if (cur?.unstarted && !cur.inputs.length) this.letGo(cur);
+        if (!this.turn) {
+          const first = a.inputs[0]!;
+          this.turn = {
+            turnId: a.id,
+            inputs: a.inputs,
+            attempts: new Map(a.inputs.map((i) => [i.inputId, 0])),
+            owner: principalId(first) ?? null,
+            replyRoute: first.replyRoute,
+            run: a.run,
+            harnessProfile: a.run.profile,
+            starting: false,
+            interruptRequested: false,
+            deliveries: [],
+            consumed: new Set(),
+            foreignConsumed: false,
+            context: [],
+          };
+          this.track(a.id, a.inputs);
+        }
+        return this.onHarnessEvent(e, gen);
+      }
+      case 'turn.completed':
+        this.settleAhead(b);
+        if (!this.turn) return this.pump();
+        return b.status === 'completed' ? this.typeAheadQueued() : undefined;
+      default:
+        // Its notice (where the terminal took it), anything else it says: the running turn's.
+        if (e.turnId === a.id) this.emitHarness(e, gen, { turnId: a.into });
+        else this.emitHarness(e, gen);
+        return;
+    }
+  }
+
+  private clearAhead(): void {
+    if (this.ahead) clearTimeout(this.ahead.timer);
+    this.ahead = undefined;
+  }
+
+  /**
+   * The end of a message typed in while a turn ran (IN-11): delivered (nothing more to write); refused
+   * before anything was typed (`retryable`, nothing consumed): queued again at the head, and no message
+   * is typed in again until a request is answered, the agent is idle or the turn ends; else rejected
+   * with the reason on its route (our text may be in its input box, or its delivery was not confirmed).
+   */
+  private settleAhead(b: BodyOf<'turn.completed'>): void {
+    const a = this.ahead;
+    if (!a || a.id !== b.turnId) return;
+    this.clearAhead();
+    if (a.consumed || b.status === 'completed') return;
+    if (b.status === 'failed' && b.error?.retryable === true && !this.closed) {
+      this.aheadHeld = true;
+      const now = Date.now();
+      this.queue.unshift(...a.inputs.map((input) => ({ input, attempts: 0, at: now })));
+      for (const i of a.inputs) this.emit({ body: { t: 'input.admitted', inputId: i.inputId, disposition: 'queued', ...pid(i), input: i } });
+      return;
+    }
+    const reason = b.error ? `${b.error.code}: ${b.error.message ?? b.status}` : b.status;
+    for (const g of byRoute(a.inputs)) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason, ...(g.route ? { replyRoute: g.route } : {}) } });
   }
 
   /**
@@ -2251,6 +2423,8 @@ export class Lane {
       return undefined;
     };
     if (!t) return undefined;
+    // A terminal that takes input while it works: typed into it instead, by `enqueue` (IN-11).
+    if (this.typesAhead()) return undefined;
     // Typed in the agent's terminal (IN-10): nobody here owns it.
     if (t.unstarted === 'foreign') return degrade('not_turn_owner');
     if (t.starting || !this.session || !t.run) return degrade('turn_starting');
@@ -2903,7 +3077,8 @@ export class Lane {
       await this.o.settleGate?.(turnId).catch(() => undefined);
     }
     // Held for the terminal's next idle signal (`agent_blocked`): the queue does not move until then.
-    while (!this.turn && this.queue.length && !this.closed && !this.blockedHold) {
+    // A message typed in while the last turn ran is not settled yet (IN-11): the next waits for it.
+    while (!this.turn && this.queue.length && !this.closed && !this.blockedHold && (!this.ahead || this.ahead.late)) {
       const batch = this.takeBatch();
       const inputs = batch.map((q) => q.input);
       const t: ActiveTurn = {
@@ -3292,6 +3467,8 @@ export class Lane {
     this.replayableResolved.clear();
     clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
+    // A message typed in while a turn ran, not settled: its outcome is not known, never typed again.
+    if (this.ahead) this.settleAhead({ t: 'turn.completed', turnId: this.ahead.id, status: 'ambiguous', error: { code: 'harness_closed', retryable: false } });
     const t = this.turn;
     if (t && !t.starting) {
       // The harness died mid-turn: outcome unknown, never auto-retried.
@@ -3338,6 +3515,14 @@ export class Lane {
     const b = e.body;
     const t = this.turn;
     if (b.t === 'session.bound' && b.observe) this.observeDecl = b.observe;
+    // A message typed in while a turn ran there (IN-11): its events are settled apart from that turn's.
+    const of = 'turnId' in b && typeof b.turnId === 'string' ? b.turnId : e.turnId;
+    if (this.ahead && of === this.ahead.id) return this.onAheadEvent(e, gen);
+    // The terminal is back at its input (a request answered, the agent idle): a message held from it may be typed again.
+    if ((b.t === 'request.resolved' || (b.t === 'session.state' && b.state === 'idle')) && this.aheadHeld) {
+      this.aheadHeld = false;
+      if (this.turn && this.queue.length) void this.serial(() => this.typeAheadQueued()).catch(() => undefined);
+    }
     switch (b.t) {
       case 'live.handoff':
         return this.onHandoff(e, b, gen);
@@ -3651,6 +3836,7 @@ export class Lane {
    */
   private letGo(t: ActiveTurn): void {
     if (this.turn !== t) return;
+    this.aheadHeld = false;
     this.stopProbe();
     if (t.parkTimer) {
       clearTimeout(t.parkTimer);
@@ -3726,6 +3912,8 @@ export class Lane {
   /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
   private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
     this.clearReplayableForTurn(t.turnId);
+    // The turn a held message was to be typed into is over: the queue moves as for any turn's end (IN-11).
+    if (this.turn === t) this.aheadHeld = false;
     if (t.parkTimer) {
       clearTimeout(t.parkTimer);
       t.parkTimer = undefined;

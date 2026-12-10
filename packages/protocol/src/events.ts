@@ -217,6 +217,14 @@ export const ObserveDeclaration = Type.Object(
     origin: Type.Optional(Type.String()),
     /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
     starting: Type.Optional(Type.Boolean()),
+    /**
+     * Its terminal takes a message typed while the agent works and hands it to the agent itself,
+     * mid-turn (Claude Code: at its next step; observe-only §5.8). Only with `input: "pane"`. The lane
+     * then types such a message at once instead of holding it until the turn ends (IN-11); the
+     * executor still types nothing while the pane shows a menu, a permission prompt or a question.
+     * Absent: the terminal takes input only when idle (the queue is held, IN-10).
+     */
+    typeAhead: Type.Optional(Type.Boolean()),
     /** Direct parent conversation identifier when this observed session was spawned by a harness as a subagent/side-chain. */
     parent: Type.Optional(Type.String({ minLength: 1 })),
     /** General session classification reported by the observer (e.g. `'subagent'`). */

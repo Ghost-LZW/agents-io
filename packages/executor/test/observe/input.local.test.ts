@@ -6,7 +6,7 @@ import { agyInputLine } from '../../src/observe/parse-agy.js';
 import { herdrPane, type InputPane } from '../../src/observe/pane.js';
 import { ClaudeTranscriptParser } from '../../src/observe/parse-claude.js';
 import { codexInputLine } from '../../src/observe/parse-codex.js';
-import { boxHolds, readClaudeScreen } from '../../src/observe/screen.js';
+import { boxHolds, readClaudeScreen, typeableBox, TYPES_WHILE_WORKING, type ScreenKind } from '../../src/observe/screen.js';
 import { allowed, PaneHerdr, type PaneHerdrResult } from '../../src/pane/herdr.js';
 
 /*
@@ -20,10 +20,10 @@ import { allowed, PaneHerdr, type PaneHerdrResult } from '../../src/pane/herdr.j
 const RULE = '─'.repeat(60);
 const HEAD = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', '', '> an earlier question', '⏺ an earlier answer', ''];
 
-/** A Claude Code screen: the idle box with what it holds, a permission dialog, or the working spinner. */
+/** A Claude Code screen: the idle box with what it holds, a permission dialog, or the working spinner (with a dialog: the spinner over it). */
 function screen(o: { box?: string; dialog?: boolean; working?: boolean }): string {
   if (o.dialog)
-    return [...HEAD, `╭${'─'.repeat(50)}╮`, '│ Bash command                                     │', '│   rm -rf build                                   │', '│ Do you want to proceed?                          │', '│ ❯ 1. Yes                                         │', '│   2. No, and tell Claude what to do differently  │', `╰${'─'.repeat(50)}╯`].join('\n');
+    return [...HEAD, ...(o.working ? ['✻ Thinking… (3s · esc to interrupt)', ''] : []), `╭${'─'.repeat(50)}╮`, '│ Bash command                                     │', '│   rm -rf build                                   │', '│ Do you want to proceed?                          │', '│ ❯ 1. Yes                                         │', '│   2. No, and tell Claude what to do differently  │', `╰${'─'.repeat(50)}╯`].join('\n');
   const box = (o.box ?? '').split('\n');
   return [...HEAD, ...(o.working ? ['✻ Thinking… (3s · esc to interrupt)', ''] : []), RULE, `> ${box[0]}`, ...box.slice(1).map((l) => `  ${l}`), RULE, '  ? for shortcuts'].join('\n');
 }
@@ -43,7 +43,7 @@ interface Pane {
   onEnter: () => void;
 }
 
-function fake(over: Partial<Pane> = {}) {
+function fake(over: Partial<Pane> = {}, kind?: ScreenKind) {
   const s: Pane = { box: '', dialog: false, working: false, status: 'idle', holds: true, log: [], onPaste: (t) => (s.box += t), onEnter: () => undefined, ...over };
   const pane: InputPane = {
     where: () => 'herdr w1:p2',
@@ -65,6 +65,7 @@ function fake(over: Partial<Pane> = {}) {
   const emitted: HarnessEvent[] = [];
   const steps: InputStep[] = [];
   const input = new PaneInput({
+    ...(kind ? { kind } : {}),
     pane: () => pane,
     step: (st) => {
       steps.push(st);
@@ -182,8 +183,8 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     const cases: [Partial<Pane>, RegExp][] = [
       [{ box: 'half a sentence' }, /someone is typing in the terminal/],
       [{ dialog: true }, /asking a question/],
-      [{ working: true }, /it is working/],
-      [{ status: 'working' }, /it is working/],
+      [{ working: true, box: 'half a sentence' }, /someone is typing in the terminal/],
+      [{ working: true, dialog: true }, /it is working and its input box is not showing/],
       [{ status: 'blocked' }, /asking a question/],
       [{ status: 'unknown', box: 'half a sentence' }, /someone is typing in the terminal/],
     ];
@@ -798,5 +799,74 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     input.close();
     retryInput.close();
     failInput.close();
+  });
+});
+
+describe('a terminal that takes input while it works (observe-only §5.8) #IN-11', () => {
+  it('declared for Claude Code only; the box under its spinner takes a message, never while a menu or question shows #IN-11', () => {
+    expect(TYPES_WHILE_WORKING).toEqual({ 'claude-code': true, codex: false, agy: false });
+    expect(typeableBox('claude-code', screen({ working: true }))).toEqual({ kind: 'idle', box: '' });
+    expect(typeableBox('claude-code', screen({ working: true, box: 'a draft' }))).toEqual({ kind: 'idle', box: 'a draft' });
+    expect(typeableBox('claude-code', screen({ working: true, dialog: true }))).toBeUndefined();
+    expect(typeableBox('claude-code', screen({}))).toEqual({ kind: 'idle', box: '' });
+  });
+
+  it('a busy Claude Code pane types at once: pasted and entered under its spinner; its terminal queuing it, or taking it into the running turn, is the receipt and ends the host turn #IN-11', async () => {
+    const f = fake({ working: true, status: 'working', onEnter: () => (f.s.box = '') });
+    await f.input.start('turn_2', [msg('in_2', 'also check the docs')], 1000);
+    await until(() => f.s.log.includes('enter'));
+    expect(f.s.log).toEqual(['step intent', 'paste also check the docs', 'step pasted', 'step entered', 'enter']);
+    const t = transcript(f.input);
+    t.line({ type: 'queue-operation', operation: 'enqueue', content: 'also check the docs', sessionId: 's', timestamp: '2026-12-10T10:00:00.000Z' });
+    expect(bodies(t.out)).toEqual([
+      { t: 'input.consumed', inputIds: ['in_2'], turnId: 'turn_2' },
+      { t: 'notice', code: 'other', message: expect.stringMatching(/queued in the terminal while it worked/) },
+      { t: 'turn.completed', turnId: 'turn_2', status: 'completed' },
+    ]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(f.s.log.filter((l) => l === 'enter')).toHaveLength(1);
+    expect(f.emitted).toEqual([]);
+
+    // Claude Code may write the turn's taking it first (`queued_command`): that is the receipt then.
+    const g = fake({ working: true, status: 'working', onEnter: () => (g.s.box = '') });
+    await g.input.start('turn_3', [msg('in_3', 'and the changelog')], 1000);
+    await until(() => g.s.log.includes('enter'));
+    const u = transcript(g.input);
+    u.line({ type: 'attachment', isSidechain: false, attachment: { type: 'queued_command', prompt: 'and the changelog', commandMode: 'prompt', origin: { kind: 'human' } }, uuid: 'q-1', timestamp: '2026-12-10T10:00:00.000Z' });
+    expect(bodies(u.out)).toContainEqual({ t: 'input.consumed', inputIds: ['in_3'], turnId: 'turn_3' });
+    expect(bodies(u.out).at(-1)).toEqual({ t: 'turn.completed', turnId: 'turn_3', status: 'completed' });
+    // A line of the terminal's queue is no receipt for a message typed while it was idle.
+    const h = fake({ onEnter: () => (h.s.box = '') });
+    await h.input.start('turn_4', [msg('in_4', 'when idle')], 1000);
+    await until(() => h.s.log.includes('enter'));
+    const v = transcript(h.input);
+    v.line({ type: 'queue-operation', operation: 'enqueue', content: 'when idle', sessionId: 's', timestamp: '2026-12-10T10:00:00.000Z' });
+    expect(v.out).toEqual([]);
+    h.input.close();
+  });
+
+  it('a busy pane at a prompt holds: a permission menu under the spinner, or herdr saying it asks: nothing typed, agent_blocked (retryable) #IN-11', async () => {
+    for (const over of [{ working: true, dialog: true, status: 'working' as const }, { working: true, status: 'blocked' as const }]) {
+      const f = fake(over);
+      await expect(f.input.start('turn_2', [msg('in_2', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+      expect(f.steps).toEqual([]);
+      expect(f.s.log).toEqual([]);
+    }
+    // A question shows after the paste: no Enter, as when idle.
+    const g = fake({ working: true, status: 'working', onPaste: () => (g.s.dialog = true) });
+    await g.input.start('turn_2', [msg('in_2', 'go')], 0);
+    await until(() => g.emitted.length > 0);
+    expect(g.s.log).not.toContain('enter');
+  });
+
+  it('a harness that does not declare it holds: Codex and agy working are refused, nothing typed; a command never goes in while Claude Code works #IN-11', async () => {
+    for (const kind of ['codex', 'agy'] as const) {
+      const f = fake({ working: true, status: 'working' }, kind);
+      await expect(f.input.start('turn_2', [msg('in_2', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/it is working/) });
+      expect(f.s.log).toEqual([]);
+    }
+    const g = fake({ working: true, status: 'working' });
+    await expect(g.input.start('turn_2', [msg('in_2', '/compact')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/it is working/) });
+    expect(g.s.log).toEqual([]);
   });
 });

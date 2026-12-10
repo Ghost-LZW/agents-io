@@ -192,6 +192,44 @@ export function readClaudeScreen(text: string): ClaudeScreen {
   return idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '❯', CLAUDE_SUGGESTION, false);
 }
 
+/**
+ * Whether a harness's terminal takes a message typed while the agent works and hands it to the agent
+ * itself, mid-turn (`ObserveDeclaration.typeAhead`, observe-only §5.8, INVARIANTS IN-11):
+ *
+ * - `claude-code`: yes. Its box stays under the spinner while it works; a message entered there is
+ *   queued by Claude Code (`queue-operation` `enqueue`) and handed to the model at its next step (an
+ *   `attachment` `queued_command` in the running turn), or, when the turn ends first, run as the next
+ *   prompt (`promptSource: "queued"`). Each of these lines is a receipt.
+ * - `codex`: not declared. Its composer takes a message while it works (Enter puts it into the
+ *   running turn, Tab queues it), but its rollout shows such a message without a turn of its own,
+ *   which the receipt (the next `task_started`) does not read: a message typed so would end
+ *   `delivery_unconfirmed`.
+ * - `agy`: not declared. What it does with a message entered while it works is not verified.
+ */
+export const TYPES_WHILE_WORKING: Readonly<Record<ScreenKind, boolean>> = { 'claude-code': true, codex: false, agy: false };
+
+/**
+ * The input box a message can be typed into now, as an idle verdict (its text, or a dim suggestion):
+ * the idle screen's box; or, for a harness whose terminal takes input while it works
+ * (`TYPES_WHILE_WORKING`), the box a working screen shows, when no menu, permission prompt or
+ * question shows anywhere on it. Undefined: nothing may be typed now.
+ */
+export function typeableBox(kind: ScreenKind, text: string): Extract<PaneScreen, { kind: 'idle' }> | undefined {
+  const sc = readScreen(kind, text);
+  if (sc.kind === 'idle') return sc;
+  // The working box is read with Claude Code's grammar only (the one harness declared above).
+  if (sc.kind !== 'working' || !TYPES_WHILE_WORKING[kind] || kind !== 'claude-code') return undefined;
+  const { raw, lines } = tailLines(text);
+  if (readClaudeMenu(text) !== undefined) return undefined;
+  const box = findBox(lines);
+  if (!box) return undefined;
+  // A dialog's words in or around the box (below it, or in the dozen lines above it) mean it is asking.
+  const near = lines.slice(Math.max(0, box.start - 12));
+  if (near.some((l) => CLAUDE_DIALOG.some((d) => d.test(l)))) return undefined;
+  const v = idleVerdict(raw.slice(box.start + 1, box.end), box.text, PROMPT, '❯', CLAUDE_SUGGESTION, false);
+  return v.kind === 'idle' ? v : undefined;
+}
+
 /** The screen's verdict (Antigravity CLI, `agy`). */
 export function readAgyScreen(text: string): PaneScreen {
   const { raw, lines } = tailLines(text);

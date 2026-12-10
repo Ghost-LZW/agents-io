@@ -127,6 +127,8 @@ export type ClaudeInputLine =
   | { k: 'stdout'; text: string }
   /** A prompt typed while a turn ran, taken into that turn (`queued_command`). */
   | { k: 'queued'; text: string }
+  /** A prompt typed while a turn ran, put in the terminal's own queue (`queue-operation` `enqueue`): noise to the parser. */
+  | { k: 'enqueued'; text: string }
   /** A compaction's boundary (`/compact`). */
   | { k: 'compact' };
 
@@ -138,6 +140,7 @@ export function claudeInputLine(value: unknown): ClaudeInputLine | undefined {
   const v = value as Line | null;
   if (!v || typeof v !== 'object' || v.isSidechain === true) return undefined;
   if (v.type === 'system' && v.subtype === 'compact_boundary') return { k: 'compact' };
+  if (v.type === 'queue-operation') return v.operation === 'enqueue' && typeof v.content === 'string' ? { k: 'enqueued', text: unwrap(v.content) } : undefined;
   if (v.type === 'attachment') {
     const a = v.attachment as Line | undefined;
     if (a?.type !== 'queued_command' || a.isMeta === true) return undefined;

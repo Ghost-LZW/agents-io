@@ -15,6 +15,7 @@ import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
+import { TYPES_WHILE_WORKING } from './screen.js';
 import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS, type AttachmentStore, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
@@ -337,7 +338,7 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
  * `answers: "screen"` and `interrupt: "keys"` too (increment 5: its menus as cards, Escape as stop),
  * else read only.
  */
-export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false): ObserveDeclaration {
+export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false, typeAhead = false): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
@@ -350,6 +351,8 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
     where,
     // What typed input stages (#214): none without typed input or without a store to stage from.
     attachments: input && attachments ? [...STAGED_KINDS] : [],
+    // Its terminal takes a message while the agent works (IN-11): the lane types at once instead of holding it.
+    ...(input && typeAhead ? { typeAhead: true } : {}),
     ...(pane ? { pane } : {}),
     ...(typeof meta?.parent === 'string' && meta.parent ? { parent: meta.parent } : {}),
     ...(meta?.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
@@ -966,7 +969,7 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && this.inputPane() !== undefined;
-    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true);
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, TYPES_WHILE_WORKING[this.o.kind]);
   }
 
   private bound(): HarnessEvent {

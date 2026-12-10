@@ -381,7 +381,9 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     if (ctx.observe && !ctx.dispatched(turnId)) return fence(e, b, turnId, 'not_observed', ctx, effects);
     return { event: e, effects };
   }
-  if (!ctx.turns.opened(turnId)) return fence(e, b, turnId, ctx.observe && !ctx.dispatched(turnId) ? 'not_observed' : 'backup', ctx, effects);
+  // A message typed into a terminal while another turn ran there (IN-11) is dispatched without a turn of the log's
+  // own (the lane records it in the running turn): its delivery's events go to the lane, which settles them.
+  if (!ctx.turns.opened(turnId) && !((ctx.observe || ctx.pane) && ctx.dispatched(turnId))) return fence(e, b, turnId, ctx.observe && !ctx.dispatched(turnId) ? 'not_observed' : 'backup', ctx, effects);
   // Drop duplicate `request.resolved` only for the same `(turnId, requestId)` (RQ-1).
   if (b.t === 'request.resolved' && typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId, turnId) !== undefined) {
     return { effects };

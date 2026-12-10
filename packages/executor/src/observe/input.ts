@@ -3,7 +3,7 @@ import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type Harnes
 import { ensurePrivateDirectory } from '../blobs.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
-import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
+import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
 
 /*
  * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
@@ -201,6 +201,11 @@ export interface ScreenCheckOptions {
   feedbackDismissMs?: number;
   staleFp?: string;
   closed?: () => boolean;
+  /**
+   * A harness whose terminal takes input while it works (`TYPES_WHILE_WORKING`, IN-11): a working
+   * screen whose box shows, empty, with no menu or question, passes too (the answer says `busy`).
+   */
+  working?: boolean;
 }
 
 /** Attempt to dismiss a CLI feedback survey (`escape`, then literal `'0'` via `dismissFeedback`) within budget and `holds()`. */
@@ -224,14 +229,14 @@ export async function checkPaneIdleEmpty(
   kind: ScreenKind,
   pane: InputPane,
   opts: ScreenCheckOptions,
-): Promise<{ why: string; raw?: string; logKind?: 'unknown' | 'feedback' } | undefined> {
+): Promise<{ why?: string; raw?: string; logKind?: 'unknown' | 'feedback'; busy?: boolean } | undefined> {
   const closed = opts.closed ?? (() => false);
   const startBudgetMs = opts.startBudgetMs ?? INPUT_PACE.startBudgetMs;
   const unknownRetries = opts.unknownRetries ?? INPUT_PACE.unknownRetries;
   const unknownRetryMs = opts.unknownRetryMs ?? INPUT_PACE.unknownRetryMs;
   const feedbackDismissMs = opts.feedbackDismissMs ?? INPUT_PACE.feedbackDismissMs;
   const st = await pane.status();
-  if (st === 'working') return { why: `${pane.where()}: it is working` };
+  if (st === 'working' && !opts.working) return { why: `${pane.where()}: it is working` };
   if (st === 'blocked' && kind !== 'agy') return { why: `${pane.where()}: it is asking a question in its terminal` };
   let raw = await pane.read(SCREEN_LINES);
   if (raw === undefined) return { why: st === 'blocked' ? `${pane.where()}: it is asking a question in its terminal` : `${pane.where()}: herdr did not show its screen` };
@@ -272,13 +277,15 @@ export async function checkPaneIdleEmpty(
   }
   if (raw === undefined) return { why: `${pane.where()}: herdr did not show its screen` };
   if (sc.kind === 'dialog') return { why: `${pane.where()}: it is asking a question in its terminal` };
-  if (sc.kind === 'working') return { why: `${pane.where()}: it is working` };
-  if (sc.kind === 'unknown') return { why: `its terminal shows an unrecognised screen; look at ${pane.where()}`, raw, logKind: 'unknown' };
-  if (sc.box !== '') {
-    const stale = opts.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(opts.staleFp.slice(0, 16)));
+  // Working: typed only where its terminal takes input then, into the box it shows, with no menu or question (IN-11).
+  const box = sc.kind === 'working' && opts.working ? typeableBox(kind, raw) : sc.kind === 'idle' ? sc : undefined;
+  if (sc.kind === 'working' && !box) return { why: `${pane.where()}: it is working${opts.working ? ' and its input box is not showing' : ''}` };
+  if (!box) return { why: `its terminal shows an unrecognised screen; look at ${pane.where()}`, raw, logKind: 'unknown' };
+  if (box.box !== '') {
+    const stale = opts.staleFp !== undefined && (isCollapsed(box.box) || fingerprint(box.box).startsWith(opts.staleFp.slice(0, 16)));
     return { why: `${pane.where()}: ${stale ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal'}` };
   }
-  return undefined;
+  return sc.kind === 'working' ? { busy: true } : undefined;
 }
 
 function renderNonMediaBlock(c: Exclude<ContentBlock, { type: 'image' | 'file' | 'audio' }>): string {
@@ -413,6 +420,8 @@ interface Delivery {
   offset: number;
   found: boolean;
   done: boolean;
+  /** Typed while the agent worked (IN-11): its terminal's own queue line (`enqueued`) is a receipt too. */
+  busy?: boolean;
   wake?: () => void;
 }
 
@@ -509,7 +518,8 @@ export class PaneInput {
       : renderInput(inputs, pane.where(), this.kind);
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const began = Date.now();
-    const check = await this.checkScreen(pane, { interactive: true, began });
+    // A message (never a command: it would wait in its terminal's queue as text) may go in while the agent works, where its terminal takes that (IN-11).
+    const check = await this.checkScreen(pane, { interactive: true, began, working: TYPES_WHILE_WORKING[this.kind] && slashOf(text) === undefined });
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
     const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
     if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
@@ -536,7 +546,7 @@ export class PaneInput {
     // Step 3: on disk before any byte reaches the pane (OV-4).
     this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
     late();
-    const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false };
+    const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false, ...(check?.busy ? { busy: true } : {}) };
     this.delivery = d;
     this.ready = undefined;
     this.staleFp = undefined;
@@ -560,10 +570,11 @@ export class PaneInput {
    * When `interactive` is true (called from `start()`), attempts to dismiss a feedback survey and
    * retries transient `unknown` reads within `startBudgetMs`. Background `poll()` passes `interactive: false`.
    */
-  private async checkScreen(pane: InputPane, opts: { interactive: boolean; began?: number }): Promise<{ why: string; raw?: string; logKind?: 'unknown' | 'feedback' } | undefined> {
+  private async checkScreen(pane: InputPane, opts: { interactive: boolean; began?: number; working?: boolean }): Promise<{ why?: string; raw?: string; logKind?: 'unknown' | 'feedback'; busy?: boolean } | undefined> {
     return checkPaneIdleEmpty(this.kind, pane, {
       interactive: opts.interactive,
       ...(opts.began !== undefined ? { began: opts.began } : {}),
+      ...(opts.working ? { working: true } : {}),
       startBudgetMs: this.pace.startBudgetMs,
       unknownRetries: this.pace.unknownRetries,
       unknownRetryMs: this.pace.unknownRetryMs,
@@ -577,6 +588,13 @@ export class PaneInput {
     return (await this.checkScreen(pane, { interactive: false }))?.why;
   }
 
+  /** The box `d`'s text may be in and entered from: the idle box; for a message, also a working one where its terminal takes that (IN-11). */
+  private boxOf(raw: string, d: Delivery): Extract<PaneScreen, { kind: 'idle' }> | undefined {
+    if (d.slash === undefined) return typeableBox(this.kind, raw);
+    const sc = readScreen(this.kind, raw);
+    return sc.kind === 'idle' ? sc : undefined;
+  }
+
   /** Steps 5 and 7 (the receipt, step 6, comes from `lineEvents`). */
   private async deliver(d: Delivery, pane: InputPane, pasted: boolean): Promise<void> {
     const text = d.text!;
@@ -585,17 +603,19 @@ export class PaneInput {
     const raw = await pane.read(SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
     const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
+    // The box to check: the idle one, or (a terminal that takes input while it works, IN-11) the box under its spinner.
+    const box = raw !== undefined ? this.boxOf(raw, d) : undefined;
     if (!pasted) {
       // herdr did not confirm it (a timeout may still land it later): never an Enter on a paste we cannot vouch for.
       this.staleFp = d.fp;
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `herdr did not confirm the paste into ${pane.where()}; not sent: if our text shows in its input box, press Enter there or clear it`);
     }
-    if (sc.kind !== 'idle' || !holdsOurs(sc, text)) {
+    if (!box || !holdsOurs(box, text)) {
       if (raw !== undefined && sc.kind === 'unknown') {
         this.o.log?.('info', `refused unknown after paste (${pane.where()}):\n${formatBoundedScreenLog(raw)}`);
       }
       this.staleFp = d.fp;
-      const why = sc.kind === 'dialog' ? 'a question showed in its terminal' : sc.kind === 'working' ? 'it started working' : sc.kind === 'unknown' ? 'its screen changed' : 'its input box holds more than our message (someone typing)';
+      const why = sc.kind === 'dialog' ? 'a question showed in its terminal' : sc.kind === 'working' && !box ? 'it started working' : sc.kind === 'unknown' ? 'its screen changed' : 'its input box holds more than our message (someone typing)';
       return this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: ${why}; our text is in its input box: press Enter there or clear it`);
     }
     if (!(await this.enter(d, pane, 1))) return;
@@ -603,8 +623,8 @@ export class PaneInput {
     // Step 7: one more Enter only while exactly our text is in the box and no dialog shows.
     const again = await pane.read(SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
-    const sc2 = again !== undefined ? readScreen(this.kind, again) : undefined;
-    if (sc2?.kind === 'idle' && holdsOurs(sc2, text)) {
+    const box2 = again !== undefined ? this.boxOf(again, d) : undefined;
+    if (box2 && holdsOurs(box2, text)) {
       if (!(await this.enter(d, pane, 2))) return;
       if (await this.waitFound(d, this.pace.secondMs)) return;
     }
@@ -694,7 +714,9 @@ export class PaneInput {
     let res: InputRes | undefined;
     let after: HarnessEvent[] = [];
     if (watching && il) {
-      const hit = d.slash !== undefined ? (il.k === 'command' && il.name === d.slash) || (d.slash === '/compact' && il.k === 'compact') : (il.k === 'prompt' || il.k === 'queued') && fingerprint(il.text).startsWith(d.fp);
+      // Typed while it worked (IN-11): its terminal putting the message in its own queue is a receipt too, the first of the lines it writes.
+      const text = il.k === 'prompt' || il.k === 'queued' || (il.k === 'enqueued' && d.busy === true) ? il.text : undefined;
+      const hit = d.slash !== undefined ? (il.k === 'command' && il.name === d.slash) || (d.slash === '/compact' && il.k === 'compact') : text !== undefined && fingerprint(text).startsWith(d.fp);
       if (hit) {
         d.found = true;
         d.wake?.();
@@ -707,12 +729,14 @@ export class PaneInput {
           this.map.set(opened.body.turnId, { host: d.turnId, inputIds: d.inputIds, consumed: false });
           res = { step: 'res', turnId: d.turnId, state: 'accepted', nativeTurn: opened.body.turnId };
         } else {
-          // Taken into a turn already running in the terminal (`queued_command`, the edge of §5.3): the host turn ends here.
+          // Taken into a turn already running in the terminal (`queued_command`, the edge of §5.3), or put in the
+          // terminal's own queue while it worked (`enqueued`, IN-11): the host turn ends here.
           const running = parsed.find((e) => e.turnId !== undefined)?.turnId;
           const r: InputRes = { step: 'res', turnId: d.turnId, state: 'done' };
+          const said = il.k === 'enqueued' ? 'queued in the terminal while it worked: the agent takes it at its next step; its answer is there' : `taken into turn ${running ?? 'already running'} in the terminal; its answer is there`;
           after = [
             ev({ t: 'input.consumed', inputIds: d.inputIds, turnId: d.turnId }, d.turnId),
-            ev({ t: 'notice', code: 'other', message: `taken into turn ${running ?? 'already running'} in the terminal; its answer is there` }, d.turnId),
+            ev({ t: 'notice', code: 'other', message: said }, d.turnId),
             withRes(ev({ t: 'turn.completed', turnId: d.turnId, status: 'completed' }, d.turnId), r),
           ];
         }
