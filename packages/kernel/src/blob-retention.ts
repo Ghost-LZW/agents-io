@@ -6,21 +6,21 @@ import type { LogFn } from './gateway.js';
  * Retention of the daemon's shared blob store (`blobs.dir`): the media that channels, clients and peers put there
  * would otherwise stay for good.
  *
- * - A session put away (archived, or its agent's tab closed): the media of its own inputs go, a couple of minutes
- *   later, unless a session that is not archived references the same bytes, or something used them after it was put
- *   away.
- * - Every hour: a blob that no session that is not archived references and that was not used (put or read) for
- *   `keepDays` goes; while the store holds more than `keepBytes`, the least recently used of those go too (never one
- *   used in the last hour).
+ * - A session archived: the media of its own inputs go, a couple of minutes later, unless something still holds the
+ *   same bytes (below; a session put back meanwhile holds its own again), or something used them after it was put
+ *   away. Closing a session's tab is not putting it away: it stays live, and its media stay.
+ * - Every hour: a blob nothing holds and that was not used (put or read) for `keepDays` goes; while the store holds
+ *   more than `keepBytes`, the least recently used of those go too (never one used in the last hour).
  *
- * A blob a session that is not archived references is never removed: that is what "live" is here. What a session
- * references is every `sha256:` ref in its log (its inputs, what its agent sent, anything else).
+ * A blob something holds is never removed: that is what "live" is here. What holds a blob is every `sha256:` ref in
+ * the log of a session that is not archived (its inputs, what its agent sent, anything else), and what waits outside
+ * any log (`liveRefs`). Whatever cannot tell all of that (the daemon stopping, a read failing) removes nothing.
  */
 
 export interface BlobRetentionOptions {
   store: FsBlobStore;
-  /** Every ref the logs of the sessions that are not archived hold, except `skip`'s. */
-  liveRefs(skip?: string): Promise<Set<string>>;
+  /** Every ref something holds (see the header); throws rather than answer in part. */
+  liveRefs(): Promise<Set<string>>;
   /** The refs of the media in a session's admitted inputs. */
   inputRefs(key: string): Promise<Set<string>>;
   log: LogFn;
@@ -79,28 +79,32 @@ export class BlobRetention {
     return run;
   }
 
-  /** The session `key` was put away: its inputs' media go after `putAwayDelayMs`, as the header says. */
+  /** The session `key` was archived: its inputs' media go after `putAwayDelayMs`, as the header says. */
   putAway(key: string): void {
     if (this.closed) return;
     const since = this.now();
     const t = setTimeout(() => {
       this.timers.delete(t);
-      void this.removeInputsOf(key, since);
+      this.removeInputsOf(key, since).catch((e: unknown) => this.o.log('warn', `blobs: removing what ${key} had failed: ${(e as Error)?.message ?? String(e)}`));
     }, this.o.putAwayDelayMs ?? 120_000);
     t.unref?.();
     this.timers.add(t);
   }
 
-  /** Removes the media of `key`'s inputs that no other live session references and nothing used after `since`. */
+  /**
+   * Removes the media of `key`'s inputs that nothing holds (`key` itself included, should it be live again) and
+   * nothing used after `since`.
+   */
   removeInputsOf(key: string, since = this.now()): Promise<{ removed: number; bytes: number }> {
     return this.serial(async () => {
       if (this.closed) return { removed: 0, bytes: 0 };
       const mine = await this.o.inputRefs(key);
       if (mine.size === 0) return { removed: 0, bytes: 0 };
-      const live = await this.o.liveRefs(key);
+      const live = await this.o.liveRefs();
       let removed = 0;
       let bytes = 0;
       for (const ref of mine) {
+        if (this.closed) break;
         if (live.has(ref)) continue;
         const freed = await this.o.store.remove(ref, { unusedSince: since });
         if (freed === undefined) continue;
@@ -119,6 +123,7 @@ export class BlobRetention {
       const keep = await this.o.liveRefs();
       const r = await this.o.store.sweep({
         keep,
+        stop: () => this.closed,
         maxAgeMs: (this.o.keepDays ?? DEFAULT_BLOB_KEEP_DAYS) * DAY_MS,
         maxTotalBytes: this.o.keepBytes ?? DEFAULT_BLOB_KEEP_BYTES,
         minAgeMs: MIN_AGE_MS,

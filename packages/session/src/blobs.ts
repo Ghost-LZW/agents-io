@@ -83,6 +83,8 @@ export interface BlobSweepOptions {
   /** A blob used this recently is never removed for size (one being handed on right now). */
   minAgeMs: number;
   now?: number;
+  /** Asked before each removal: true stops the sweep where it is (its owner is closing). */
+  stop?: () => boolean;
 }
 
 /** Parses `sha256:<hex>`; undefined for any other ref (e.g. a platform ref). */
@@ -288,6 +290,7 @@ export class FsBlobStore implements BlobStore {
     let removed = 0;
     let bytes = 0;
     const drop = async (b: StoredBlob) => {
+      if (o.stop?.()) return;
       const freed = await this.remove(b.ref, { unusedSince: b.usedAt });
       if (freed === undefined) return;
       removed += 1;

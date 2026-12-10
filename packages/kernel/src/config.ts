@@ -481,10 +481,11 @@ const KernelFile = Type.Object(
     /**
      * Content-addressed store for inbound media (`sha256:<hex>` refs): Lark images/files and
      * mail attachments are kept here and handed to the harnesses. Default dir <dataDir>/blobs,
-     * maxBytes 20 MiB per blob. What stays (`blob-retention.ts`): a blob no session that is not
-     * archived references goes after `keepDays` unused (default 14), and the least recently used
-     * of those go while the store holds more than `keepBytes` (default 2 GiB); a session put away
-     * (archived, or its tab closed) takes its inputs' media with it.
+     * maxBytes 20 MiB per blob. What stays (`blob-retention.ts`): a blob nothing holds (no session
+     * that is not archived references it, no queued, deferred or in-flight item carries it, no
+     * backend's grant to it is current) goes after `keepDays` unused (default 14), and the least
+     * recently used of those go while the store holds more than `keepBytes` (default 2 GiB); an
+     * archived session takes its inputs' media with it.
      */
     blobs: Type.Optional(
       Type.Object(

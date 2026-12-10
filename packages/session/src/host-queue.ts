@@ -93,7 +93,7 @@ export class HostQueue {
   private readonly now: () => number;
   private readonly logFn?: RestoreLog;
   private q: Record<
-    'refGet' | 'refPut' | 'trefGet' | 'trefPut' | 'pruneTrefs' | 'pruneTargeted' | 'headTarget' | 'consumerRegister' | 'consumerTarget' | 'consumersOf' | 'routePut' | 'routeGet' | 'routeCount' | 'msgPut' | 'msgGet' | 'pruneMsgs' | 'blobPut' | 'blobGet' | 'pruneBlobs' | 'forgetBlobs' | 'forgetItems' | 'forgetTrefs' | 'forgetConsumers' | 'forgetRoutes' | 'forgetMsgs' | 'insert' | 'after' | 'one' | 'consumerGet' | 'consumerPut' | 'consumerAck' | 'consumers' | 'consumerDel' | 'head' | 'prune' | 'pruneRefs' | 'pending' | 'deferPut' | 'deferGet' | 'deferAll' | 'deferDel' | 'forgetDeferred' | 'redispatchGet' | 'redispatchPut' | 'redispatchSet' | 'redispatchDel' | 'pruneRedispatch',
+    'refGet' | 'refPut' | 'trefGet' | 'trefPut' | 'pruneTrefs' | 'pruneTargeted' | 'headTarget' | 'consumerRegister' | 'consumerTarget' | 'consumersOf' | 'routePut' | 'routeGet' | 'routeCount' | 'msgPut' | 'msgGet' | 'pruneMsgs' | 'blobPut' | 'blobGet' | 'pruneBlobs' | 'forgetBlobs' | 'forgetItems' | 'forgetTrefs' | 'forgetConsumers' | 'forgetRoutes' | 'forgetMsgs' | 'insert' | 'after' | 'one' | 'consumerGet' | 'consumerPut' | 'consumerAck' | 'consumers' | 'consumerDel' | 'head' | 'prune' | 'pruneRefs' | 'pending' | 'deferPut' | 'deferGet' | 'deferAll' | 'deferDel' | 'forgetDeferred' | 'redispatchGet' | 'redispatchPut' | 'redispatchSet' | 'redispatchDel' | 'pruneRedispatch' | 'held',
     StatementSync
   >;
   private waiters = new Set<() => void>();
@@ -172,6 +172,9 @@ export class HostQueue {
       deferAll: p('SELECT id, json FROM host_deferred ORDER BY id'),
       deferDel: p('DELETE FROM host_deferred WHERE id = ?'),
       forgetDeferred: p('DELETE FROM host_deferred WHERE target = ?'),
+      held: p(
+        "SELECT json AS text FROM host_inbound WHERE json LIKE '%sha256:%' UNION ALL SELECT json FROM host_deferred WHERE json LIKE '%sha256:%' UNION ALL SELECT json FROM host_redispatch WHERE json LIKE '%sha256:%' UNION ALL SELECT ref FROM host_blob_grants WHERE at >= ?",
+      ),
     };
   }
 
@@ -449,6 +452,16 @@ export class HostQueue {
     this.q.pruneBlobs.run(now - (this.o.grantMsgTtlMs ?? 30 * DAY));
     this.q.pruneRedispatch.run(now - (this.o.refTtlMs ?? 7 * DAY));
     return n;
+  }
+
+  /**
+   * What the queue still holds that may name a blob (`sha256:` refs), for the blob store's retention (MD-2): the
+   * JSON of every item it keeps (queued, acked but not yet pruned, deferred, set aside for redispatch) and the ref of
+   * every blob grant within `grantMsgTtlMs`. None of these is in a session log.
+   */
+  heldBlobText(): string[] {
+    const since = this.now() - (this.o.grantMsgTtlMs ?? 30 * DAY);
+    return (this.q.held.all(since) as { text: string }[]).map((r) => r.text);
   }
 
   /** Whether an item routed to `target` came from this conversation (any thread). Never lapses. */
