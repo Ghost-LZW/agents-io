@@ -4,7 +4,7 @@ import { FakeChannel } from '@agents-io/testkit';
 import { daemon, until } from './helpers.js';
 
 describe('channel places in rules.list and items.list (`places`)', () => {
-  it('rules.list and items.list answer the places of the rules\' steps and of the items: the owner\'s direct conversation with their name and the owner label', async () => {
+  it('rules.list and items.list answer the places of the rules\' steps and of the items: the owner\'s direct conversation with their name and the owner label #IR-1', async () => {
     const w = await daemon({
       raw: {
         rules: [
@@ -49,7 +49,7 @@ class PersonChannel extends FakeChannel {
 }
 
 describe('channel places learned by deliveries', () => {
-  it('a direct conversation named by an id the identity maps do not know reads as the person a delivery to it reached: the owner, by the id their inputs carry', async () => {
+  it('a direct conversation named by an id the identity maps do not know reads as the person a delivery to it reached: the owner, by the id their inputs carry #IR-1 #FD-1', async () => {
     const dm = new PersonChannel('dm-bot');
     const w = await daemon({
       moreChannels: [dm],

@@ -180,7 +180,7 @@ describe('providerConversationId and req: card toast', () => {
     expect(r.providerConversationId).toBe('oc_canonical_dm');
   });
 
-  it('reports the person a DM opened by their id reached, by the id inbound events carry (union_id) and their name; nothing for a chat or an unknown person', async () => {
+  it('reports the person a DM opened by their id reached, by the id inbound events carry (union_id) and their name; nothing for a chat or an unknown person #FD-1', async () => {
     const { lark, adapter } = make();
     lark.users.set('ou_owner', { name: 'Alex', union_id: 'on_owner' });
     lark.users.set('on_sam', { name: 'Sam' });
