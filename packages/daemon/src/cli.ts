@@ -1916,7 +1916,7 @@ async function presetsCmd(a: CliArgs): Promise<number> {
       if (!(e instanceof CommandError)) throw e;
       const older = e.code === 'unsupported' || (e.code === 'invalid_frame' && !(await client.features().catch(() => [] as string[])).includes('presets'));
       console.error(older ? 'aio presets: this daemon is older: it has no presets (upgrade it)' : e.message);
-      return e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : older ? 69 : e.code === 'invalid_frame' ? 2 : 65;
+      return e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : older ? 69 : 65;
     }
     if (typeof value.unreadable === 'string') console.error(`aio presets: the saved presets do not read (${value.unreadable}): none applies, and nothing is saved over them`);
     if (json) console.log(JSON.stringify(value, null, 2));
