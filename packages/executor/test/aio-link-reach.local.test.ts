@@ -129,12 +129,18 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
     mkdirSync(binDir, { recursive: true });
     mkdirSync(stateDir, { recursive: true });
     const expectedTarget = makeFakeSlot(slotsDir);
+    // `node` on the agents' PATH: a symbolic link serves (its `#!/usr/bin/env node` finds one).
+    const nodeDir = join(base, 'node-bin');
+    mkdirSync(nodeDir, { recursive: true });
+    writeFileSync(join(nodeDir, 'node'), '#!/bin/sh\n');
+    chmodSync(join(nodeDir, 'node'), 0o755);
 
-    const env = { HOME: home, XDG_STATE_HOME: xdgState, AIO_EXEC_BIN_DIR: binDir, PATH: binDir };
+    const env = { HOME: home, XDG_STATE_HOME: xdgState, AIO_EXEC_BIN_DIR: binDir, PATH: `${binDir}${delimiter}${nodeDir}` };
 
     // 1. No aio on PATH -> creates symlink to <slotsDir>/current/packages/executor/dist/main.js.
     const rCreate = ensureKeeperAioLink({ slotsDir, stateDir, env });
     expect(rCreate.action).toBe('created');
+    expect(rCreate.form).toBe('symlink');
     expect(rCreate.message).toContain('no aio found on PATH');
     expect(rCreate.message).toContain(join(binDir, 'aio'));
     expect(readlinkSync(join(binDir, 'aio'))).toBe(expectedTarget);
@@ -142,7 +148,7 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
     // 2. Idempotent on second run.
     const rSame = ensureKeeperAioLink({ slotsDir, stateDir, env });
     expect(rSame.action).toBe('unchanged');
-    expect(rSame.message).toContain('already points to');
+    expect(rSame.message).toContain('already runs');
 
     // 3. Replaces an older / dangling agents-io executor symlink.
     rmSync(join(binDir, 'aio'));
@@ -192,7 +198,7 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
     const rDaemonOnPath = ensureKeeperAioLink({
       slotsDir,
       stateDir,
-      env: { ...env, PATH: `${otherPathDir}${delimiter}${binDir}` },
+      env: { ...env, PATH: `${otherPathDir}${delimiter}${binDir}${delimiter}${nodeDir}` },
     });
     expect(rDaemonOnPath.action).toBe('kept_existing');
     expect(rDaemonOnPath.message).toContain(join(otherPathDir, 'aio'));

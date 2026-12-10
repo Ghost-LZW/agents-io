@@ -23,6 +23,7 @@ import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
+import { keepAgentTools } from './agent-tools.js';
 import { ExecutorUpdateClient, type ExecutorKeeperContext } from './update-client.js';
 
 /*
@@ -136,6 +137,14 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     dialers,
   });
   updateClient.pruneStale();
+  // The aio skill and `aio` for the agents here, at each start (so after each update): reported in `hello.agentTools`.
+  const agentTools = keepAgentTools({
+    stateDir: o.stateDir,
+    configPath: o.configPath,
+    env: process.env,
+    log: o.log,
+    ...(o.keeper ? { slotsDir: o.keeper.slotsDir } : {}),
+  });
   const witnessHosts = new Map<string, ReachServerWitnessHost>();
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
@@ -444,6 +453,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         totalOpenTabs,
         evictOldestIdleTab,
         getUpdateReport: () => updateClient.buildReport(),
+        getAgentTools: () => agentTools,
         waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
         ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),

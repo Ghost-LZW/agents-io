@@ -13,10 +13,11 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
-import { readCurrentSlot, readSlotMeta } from '@agents-io/keeper';
+import { buildEntryInvocation, readCurrentSlot, readSlotMeta } from '@agents-io/keeper';
 import {
   defaultExecStateDir,
   discoverRunningExecutors,
@@ -38,8 +39,17 @@ export interface AioOnPathStatus {
 
 export type KeeperAioLinkAction = 'created' | 'updated' | 'unchanged' | 'kept_existing' | 'shadowed';
 
+/**
+ * How `aio` reaches the current slot: a `symlink` to its entry (run by `#!/usr/bin/env node`), or a
+ * `launcher` script that runs the entry on the executor's own runtime, for a machine whose agents
+ * have no `node` on PATH (a symbolic link would fail there with `env: node: not found`).
+ */
+export type KeeperAioLinkForm = 'symlink' | 'launcher';
+
 export interface KeeperAioLinkResult {
   readonly action: KeeperAioLinkAction;
+  /** The form wanted at `linkPath` (what is there after `created` / `updated` / `unchanged` / `shadowed`). */
+  readonly form: KeeperAioLinkForm;
   readonly linkPath: string;
   readonly target: string;
   readonly found?: {
@@ -52,6 +62,41 @@ export interface KeeperAioLinkResult {
   readonly message: string;
 }
 
+/** The environment variable a launcher passes its own path in (`$0`): `main.ts` reads it as the name it was started by. */
+export const AIO_LAUNCHED_AS_ENV = 'AIO_LAUNCHED_AS';
+
+/** The second line of every launcher agents-io writes: how one is told from a file somebody else put there. */
+const LAUNCHER_MARK = '# agents-io executor launcher:';
+
+const shQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The launcher for `target` run as `command ...prefixArgs`: a POSIX shell script that names itself to
+ * the program (`AIO_LAUNCHED_AS`, so it answers as `aio`) and carries the target on its mark line.
+ */
+export function aioLauncherScript(target: string, command: string, prefixArgs: readonly string[]): string {
+  return [
+    '#!/bin/sh',
+    `${LAUNCHER_MARK} ${target}`,
+    '# Written by the executor at its start, on its own runtime; it rewrites this file, edit nothing here.',
+    `${AIO_LAUNCHED_AS_ENV}="$0" exec ${[command, ...prefixArgs].map(shQuote).join(' ')} "$@"`,
+    '',
+  ].join('\n');
+}
+
+/** The target named on a launcher's mark line, when `filePath` is a launcher agents-io wrote. */
+function launcherTarget(filePath: string): string | undefined {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > 8192) return undefined;
+    const lines = readFileSync(filePath, 'utf8').split('\n');
+    if (lines[0] !== '#!/bin/sh' || !lines[1]?.startsWith(`${LAUNCHER_MARK} `)) return undefined;
+    return lines[1].slice(LAUNCHER_MARK.length + 1) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 interface InspectedEntry {
   readonly path: string;
   readonly isSymlink: boolean;
@@ -59,7 +104,9 @@ interface InspectedEntry {
   readonly target: string | null;
   readonly dangling: boolean;
   readonly kind: Exclude<AioExecutableKind, 'none'>;
+  /** agents-io made it: a symbolic link into an executor or daemon checkout, or a launcher (`launcher`). */
   readonly agentsIoLink: boolean;
+  readonly launcher?: boolean;
 }
 
 function canonicalPath(p: string): string {
@@ -174,6 +221,18 @@ function inspectEntry(entryPath: string): InspectedEntry | undefined {
     };
   }
 
+  const launched = launcherTarget(entryPath);
+  if (launched !== undefined) {
+    return {
+      path: entryPath,
+      isSymlink: false,
+      target: launched,
+      dangling: !existsSync(launched),
+      kind: 'executor',
+      agentsIoLink: true,
+      launcher: true,
+    };
+  }
   const kind = byPath ?? classifyRegularFileContents(entryPath) ?? 'other';
   return {
     path: entryPath,
@@ -342,12 +401,18 @@ export function inspectAioOnPath(opts: {
   };
 }
 
-function atomicSymlink(target: string, linkPath: string): void {
+/** Put a symbolic link to `target`, or a launcher file holding `launcher`, at `linkPath` in one rename. */
+function atomicPlace(linkPath: string, want: { target: string; launcher?: string }): void {
   const dir = dirname(linkPath);
   mkdirSync(dir, { recursive: true, mode: 0o755 });
   const tmp = join(dir, `.aio.link.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
   try {
-    symlinkSync(target, tmp);
+    if (want.launcher !== undefined) {
+      writeFileSync(tmp, want.launcher, { mode: 0o755, flag: 'wx' });
+      chmodSync(tmp, 0o755);
+    } else {
+      symlinkSync(want.target, tmp);
+    }
     renameSync(tmp, linkPath);
   } catch (err) {
     try {
@@ -357,6 +422,35 @@ function atomicSymlink(target: string, linkPath: string): void {
     }
     throw err;
   }
+}
+
+function findNodeOnPath(pathEnv: string | undefined): boolean {
+  for (const dir of (pathEnv ?? '').split(delimiter)) {
+    if (!dir) continue;
+    try {
+      const candidate = join(dir, 'node');
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch {
+      // Not here.
+    }
+  }
+  return false;
+}
+
+/** Join PATH strings in order, each directory once. */
+function mergePaths(paths: readonly (string | undefined)[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const p of paths) {
+    for (const d of (p ?? '').split(delimiter)) {
+      if (!d || seen.has(d)) continue;
+      seen.add(d);
+      out.push(d);
+    }
+  }
+  return out.join(delimiter);
 }
 
 function belongsToOtherLiveExecutor(
@@ -381,14 +475,21 @@ function belongsToOtherLiveExecutor(
 }
 
 /**
- * Ensure the keeper's `aio` symlink (`$AIO_EXEC_BIN_DIR/aio`, default `~/.local/bin/aio`)
- * points to `<slotsDir>/current/<entry>`, reporting clearly what was found on `PATH` and
- * what action was taken. Never overwrites a regular file or a symlink not made by agents-io.
+ * Ensure the keeper's `aio` (`$AIO_EXEC_BIN_DIR/aio`, default `~/.local/bin/aio`) runs
+ * `<slotsDir>/current/<entry>`, reporting clearly what was found on `PATH` and what action was taken.
+ * A symbolic link where every PATH the agents run with (`paths`, default `env.PATH`) has `node`, or
+ * the entry needs no runtime; else a launcher script on this process's own runtime (`aioLauncherScript`).
+ * Never overwrites a regular file or a symlink not made by agents-io, nor another live executor's,
+ * and never puts one ahead of an `aio` already on one of those PATHs.
  */
 export function ensureKeeperAioLink(opts: {
   slotsDir: string;
   stateDir: string;
   env?: Readonly<Record<string, string | undefined>>;
+  /** The PATHs the agents here run with (the service's and the login shell's); default `[env.PATH]`. */
+  paths?: readonly (string | undefined)[];
+  /** The runtime that runs a script entry (default this process's, `process.execPath`). */
+  runtime?: string;
 }): KeeperAioLinkResult {
   const env = opts.env ?? process.env;
   const resolvedSlotsDir = resolve(opts.slotsDir);
@@ -403,6 +504,16 @@ export function ensureKeeperAioLink(opts: {
     // Best-effort executable bit on the slot entry.
   }
 
+  const paths = opts.paths ?? [env.PATH];
+  const searchPath = mergePaths(paths);
+  const invocation = buildEntryInvocation(join(resolvedSlotsDir, 'current'), entryRel);
+  const needsRuntime = invocation.prefixArgs.length > 0;
+  const runtime = opts.runtime ?? process.execPath;
+  const form: KeeperAioLinkForm = needsRuntime && !paths.every((p) => findNodeOnPath(p)) ? 'launcher' : 'symlink';
+  const launcher = form === 'launcher' ? aioLauncherScript(target, runtime, [target]) : undefined;
+  const want = { target, ...(launcher !== undefined ? { launcher } : {}) };
+  const formNote = form === 'launcher' ? ` (a launcher on ${runtime}: no node on the agents' PATH)` : '';
+
   const home = env.HOME?.trim() || homedir();
   const binDirRaw = env.AIO_EXEC_BIN_DIR?.trim() || join(home, '.local', 'bin');
   const binDir = resolve(
@@ -413,11 +524,11 @@ export function ensureKeeperAioLink(opts: {
         : expandHome(binDirRaw),
   );
   const linkPath = join(binDir, 'aio');
-  const binDirOnPath = (env.PATH ?? '')
+  const binDirOnPath = searchPath
     .split(delimiter)
     .some((d) => d.length > 0 && canonicalPath(d) === canonicalPath(binDir));
 
-  const firstOnPath = findFirstAioOnPath(env.PATH);
+  const firstOnPath = findFirstAioOnPath(searchPath);
   const existing = inspectEntry(linkPath);
 
   const shadowNote = (p: InspectedEntry | undefined): string => {
@@ -434,36 +545,40 @@ export function ensureKeeperAioLink(opts: {
       target: existing.target,
       kind: existing.kind,
       isSymlink: existing.isSymlink,
+      ...(existing.launcher ? { launcher: true } : {}),
       ...(existing.dangling ? { dangling: true } : {}),
     };
 
-    if (
-      existing.isSymlink &&
-      existing.rawTarget &&
-      resolve(dirname(linkPath), existing.rawTarget) === resolve(target)
-    ) {
+    const isWanted =
+      launcher !== undefined
+        ? existing.launcher === true && readFileSafe(linkPath) === launcher
+        : existing.isSymlink && existing.rawTarget !== undefined && resolve(dirname(linkPath), existing.rawTarget) === resolve(target);
+    if (isWanted) {
       const shadow = shadowNote(firstOnPath);
       if (shadow) {
         return {
           action: 'shadowed',
+          form,
           linkPath,
           target,
           found: foundSummary,
-          message: `${linkPath} already points to ${target}${shadow}`,
+          message: `${linkPath} already runs ${target}${formNote}${shadow}`,
         };
       }
       return {
         action: 'unchanged',
+        form,
         linkPath,
         target,
         found: foundSummary,
-        message: `${linkPath} already points to ${target}${pathHint}`,
+        message: `${linkPath} already runs ${target}${formNote}${pathHint}`,
       };
     }
 
-    if (!existing.isSymlink) {
+    if (!existing.isSymlink && !existing.launcher) {
       return {
         action: 'kept_existing',
+        form,
         linkPath,
         target,
         found: foundSummary,
@@ -474,6 +589,7 @@ export function ensureKeeperAioLink(opts: {
     if (!existing.agentsIoLink) {
       return {
         action: 'kept_existing',
+        form,
         linkPath,
         target,
         found: foundSummary,
@@ -484,6 +600,7 @@ export function ensureKeeperAioLink(opts: {
     if (existing.kind === 'daemon') {
       return {
         action: 'kept_existing',
+        form,
         linkPath,
         target,
         found: foundSummary,
@@ -495,6 +612,7 @@ export function ensureKeeperAioLink(opts: {
     if (otherOwner) {
       return {
         action: 'kept_existing',
+        form,
         linkPath,
         target,
         found: foundSummary,
@@ -502,14 +620,16 @@ export function ensureKeeperAioLink(opts: {
       };
     }
 
-    atomicSymlink(target, linkPath);
-    const updatedFirst = findFirstAioOnPath(env.PATH);
+    atomicPlace(linkPath, want);
+    const updatedFirst = findFirstAioOnPath(searchPath);
+    const was = existing.launcher ? `launcher for ${existing.target}` : `${existing.rawTarget}`;
     return {
       action: 'updated',
+      form,
       linkPath,
       target,
       found: foundSummary,
-      message: `found existing agents-io executor link at ${linkPath} (-> ${existing.rawTarget}${existing.dangling ? ', dangling' : ''}); updated to ${target}${shadowNote(updatedFirst)}${pathHint}`,
+      message: `found existing agents-io executor link at ${linkPath} (-> ${was}${existing.dangling ? ', dangling' : ''}); updated to ${target}${formNote}${shadowNote(updatedFirst)}${pathHint}`,
     };
   }
 
@@ -521,6 +641,7 @@ export function ensureKeeperAioLink(opts: {
         : '';
     return {
       action: 'kept_existing',
+      form,
       linkPath,
       target,
       found: {
@@ -533,11 +654,20 @@ export function ensureKeeperAioLink(opts: {
     };
   }
 
-  atomicSymlink(target, linkPath);
+  atomicPlace(linkPath, want);
   return {
     action: 'created',
+    form,
     linkPath,
     target,
-    message: `no aio found on PATH; created ${linkPath} -> ${target}${pathHint}`,
+    message: `no aio found on PATH; created ${linkPath} -> ${target}${formNote}${pathHint}`,
   };
+}
+
+function readFileSafe(p: string): string | undefined {
+  try {
+    return readFileSync(p, 'utf8');
+  } catch {
+    return undefined;
+  }
 }

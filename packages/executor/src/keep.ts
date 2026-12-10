@@ -16,7 +16,6 @@ import {
   sessionFilesDir,
   type HostSlotsStatus,
 } from '@agents-io/protocol';
-import { ensureKeeperAioLink } from './aio-link.js';
 import { loadConfig } from './config.js';
 import { defaultSlotsDir } from './paths.js';
 import { EXECUTOR_SLOT_PROFILE, getExecutorBuildInfo } from './serve-keeper.js';
@@ -434,18 +433,7 @@ export async function runKeepCommand(opts: {
     );
   }
 
-  if (opts.link) {
-    try {
-      const linkRes = ensureKeeperAioLink({
-        slotsDir: resolvedSlotsDir,
-        stateDir: resolvedStateDir,
-        env,
-      });
-      process.stderr.write(`[keeper] aio link: ${linkRes.message}\n`);
-    } catch (err) {
-      process.stderr.write(`[keeper] aio link: warning: ${(err as Error).message}\n`);
-    }
-  }
+  // `aio` for the agents here: the executor makes sure of it at each start (agent-tools.ts), and reports it.
 
   const st = supervisor.getStatus();
   process.stderr.write(

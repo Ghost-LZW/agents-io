@@ -23,6 +23,8 @@ import {
   type ExecQueryOp,
   type ExecutorUpdatePolicy,
   type ExecutorVersionRelation,
+  type ExecAgentTools,
+  formatAgentTools,
   type KernelContext,
   type KernelOutcome,
   type ListenerTlsConfig,
@@ -256,6 +258,8 @@ export type MachineListEntry = MachineView & {
   version?: string;
   versionRelation?: ExecutorVersionRelation;
   update?: PlacementMachineUpdate;
+  /** What its executor keeps for the agents there, as its last `hello` said: the aio skill per target, and `aio`. */
+  agentTools?: ExecAgentTools;
 };
 
 /** One per-machine result item from `aio executor update` / `POST /api/executors/[:machine]/update`. */
@@ -1047,7 +1051,7 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
 }
 
 /** `aio executor list`: every machine's row, whether it is connected, the kinds it drives, its default directory, and update/version status. */
-function listMachines(host: ExecutorHost): MachineListEntry[] {
+export function listMachines(host: ExecutorHost): MachineListEntry[] {
   const wsUrl = host.publicUrl ? wsUrlOf(host.publicUrl) : undefined;
   return host.enroll.list().map((m) => {
     const kinds = [...new Set(host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive').map((i) => i.kind))];
@@ -1074,6 +1078,7 @@ function listMachines(host: ExecutorHost): MachineListEntry[] {
       ...(version !== undefined ? { version } : {}),
       ...(versionRelation !== undefined ? { versionRelation } : {}),
       ...(update ? { update } : {}),
+      ...(info?.agentTools ? { agentTools: info.agentTools } : {}),
     };
   });
 }
@@ -1791,7 +1796,9 @@ function render(cmd: ExecutorCommand, v: unknown): string {
             ver = `\tv${m.version} (${rel}${status ? `, ${status}` : ''})`;
           }
           const endpoint = m.wsUrl ? `\t${m.wsUrl}` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${endpoint}${waits}`;
+          // What its executor keeps for the agents there: `aio skill: 3 in place, 1 refused (<path>: unsafe, <why>); aio: unchanged (symlink)`.
+          const tools = m.agentTools ? `\t${formatAgentTools(m.agentTools)}` : '';
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${ver}${endpoint}${tools}${waits}`;
         })
         .join('\n')
         .concat('\n');
