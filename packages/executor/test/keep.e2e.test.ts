@@ -676,7 +676,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     }
   }, 30_000);
 
-  it('keeper --link creates aio on PATH and aio whoami/skill/status find a keeper with custom --state and separate --slots-dir #EU-1 #EU-2 #RF-18 #SK-1', async () => {
+  it('the executor under the keeper installs the aio skill and creates aio at its start, says so in hello, and aio whoami/skill/status find a keeper with custom --state and separate --slots-dir #EU-1 #EU-2 #RF-18 #SK-1', async () => {
     const base = makeTmpDir('aioek-reach-');
     const b1 = sharedB1;
 
@@ -727,7 +727,7 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
 
     const { proc, logs } = startKeepProcess(
       rel1Entry,
-      ['keep', '--state', stateDir, '--slots-dir', slotsDir, '--config', cfgPath, '--link', '--probation', '350ms'],
+      ['keep', '--state', stateDir, '--slots-dir', slotsDir, '--config', cfgPath, '--probation', '350ms'],
       sharedEnv,
     );
 
@@ -735,12 +735,20 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
       throw new Error(`${e.message}\n${logs.join('')}`);
     });
     expect(hello1.exec.version).toBe('0.1.0');
+    // No person, persona or SSH: the executor put the skill where its harness reads skills, and `aio` on PATH.
+    const ownSkill = join(claudeCfgDir, 'skills', AIO_SKILL_NAME, 'SKILL.md');
+    expect(hello1.agentTools?.skill.targets).toEqual(expect.arrayContaining([{ path: ownSkill, state: 'installed' }]));
+    expect(existsSync(ownSkill)).toBe(true);
+    expect(hello1.agentTools?.aio).toMatchObject({ action: 'created', path: join(binDir, 'aio') });
     host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
 
     const aioBin = join(binDir, 'aio');
     await until(() => existsSync(aioBin) && existsSync(reachSocketPathFor(stateDir)));
-    expect(readlinkSync(aioBin)).toBe(join(slotsDir, 'current', 'packages', 'executor', 'dist', 'main.js'));
-    expect(logs.join('')).toContain('[keeper] aio link: no aio found on PATH; created');
+    const slotEntry = join(slotsDir, 'current', 'packages', 'executor', 'dist', 'main.js');
+    // A link where the agents' PATHs have node, else a launcher on the executor's own runtime: either runs the current slot.
+    if (hello1.agentTools?.aio?.form === 'launcher') expect(readFileSync(aioBin, 'utf8')).toContain(slotEntry);
+    else expect(readlinkSync(aioBin)).toBe(slotEntry);
+    expect(logs.join('')).toContain('aio: no aio found on PATH; created');
 
     const runAio = (args: string[], extraEnv: NodeJS.ProcessEnv = {}) =>
       spawnSync(aioBin, args, {

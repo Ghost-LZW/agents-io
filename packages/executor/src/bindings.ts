@@ -46,6 +46,7 @@ import {
   type ExecResume,
   type ExecStartTurnCmd,
   type ExecUpdateReport,
+  type ExecAgentTools,
   type ExecWelcome,
   type HarnessDeclares,
   type HarnessEvent,
@@ -217,6 +218,8 @@ export interface HostRuntimeOptions {
   busyHoldMs?: number;
   /** Report current keeper-managed/update state in `hello.update`. */
   getUpdateReport?: () => Promise<ExecUpdateReport> | ExecUpdateReport;
+  /** What the executor keeps for the agents on its machine (`keepAgentTools`), sent in `hello.agentTools`. */
+  getAgentTools?: () => Promise<ExecAgentTools>;
   /** The executor's terminal agents (observe-only), when observing is on. */
   observer?: Observer;
   /** Feature `pane`: what a pane open needs (herdr, the launcher's socket, this program); the settings are the config's. */
@@ -339,6 +342,7 @@ export class HostRuntime {
   private readonly sessionTokens = new Map<string, string>();
   private readonly reachRefusedWarned = new Set<string>();
   private readonly getUpdateReport: (() => Promise<ExecUpdateReport> | ExecUpdateReport) | undefined;
+  private readonly getAgentTools: (() => Promise<ExecAgentTools>) | undefined;
   private readonly waitObserverReady: (() => Promise<void>) | undefined;
   private reopenInFlight: Promise<void> | undefined;
   private reopenAgain = false;
@@ -378,6 +382,7 @@ export class HostRuntime {
     this.stateDir = o.stateDir;
     this.reachSocket = o.reachSocket;
     this.getUpdateReport = o.getUpdateReport;
+    this.getAgentTools = o.getAgentTools;
     this.waitObserverReady = o.waitObserverReady;
   }
 
@@ -2541,6 +2546,7 @@ export class HostRuntime {
       ...(this.observer ? this.observedHello() : {}),
       ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
       update: this.getUpdateReport ? await this.getUpdateReport() : { managed: false, state: 'unmanaged' },
+      ...(this.getAgentTools ? { agentTools: await this.getAgentTools() } : {}),
     };
   }
 

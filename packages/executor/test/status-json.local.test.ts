@@ -30,7 +30,7 @@ async function capture(f: () => Promise<number>): Promise<{ code: number; out: s
 }
 
 describe('aio exec status --json', () => {
-  it('no config here: {joined: false}, exit 1; the text is as before', async () => {
+  it('no config here: {joined: false}, exit 1; the text is as before; the skill per target', async () => {
     const dir = tmp();
     dirs.push(dir);
     const missing = join(dir, 'config.json');
@@ -42,12 +42,14 @@ describe('aio exec status --json', () => {
       hosts: [],
       harnesses: [],
       aio: { path: null, target: null, kind: 'none', reachesExecutor: false, reason: 'no aio found on PATH' },
+      // Where the aio skill is for the agents here, per target (read only).
+      skill: { targets: expect.arrayContaining([{ path: join(process.env.HOME!, '.agents', 'skills', 'aio', 'SKILL.md'), state: expect.any(String) }]) },
     });
     const t = await capture(() => main(['status', '--config', missing, '--state', join(dir, 'state')]));
     expect(t).toMatchObject({ code: 1, out: `no executor config at ${missing}\n` });
   });
 
-  it('a joined host: its url and whether its token is here, the harnesses; text lines unchanged', async () => {
+  it('a joined host: its url and whether its token is here, the harnesses, the aio skill per target', async () => {
     const dir = tmp();
     dirs.push(dir);
     const config = join(dir, 'config.json');
@@ -61,12 +63,15 @@ describe('aio exec status --json', () => {
       hosts: [{ id: HOST_ID, url: 'ws://127.0.0.1:1/executor', token: false }],
       harnesses: ['claude'],
       aio: { path: null, target: null, kind: 'none', reachesExecutor: false, reason: 'no aio found on PATH' },
+      // Where the aio skill is for the agents here, per target (read only).
+      skill: { targets: expect.arrayContaining([{ path: join(process.env.HOME!, '.agents', 'skills', 'aio', 'SKILL.md'), state: expect.any(String) }]) },
     });
     mkdirSync(join(state, 'hosts', HOST_ID), { recursive: true });
     writeFileSync(tokenPath(state, HOST_ID), 'x');
     expect(JSON.parse((await capture(() => main(['status', '--json', '--config', config, '--state', state]))).out).hosts[0].token).toBe(true);
     const t = await capture(() => main(['status', '--config', config, '--state', state]));
-    expect(t.out).toBe(`${HOST_ID}  ws://127.0.0.1:1/executor  token: yes\nharnesses: claude\n`);
+    expect(t.out.startsWith(`${HOST_ID}  ws://127.0.0.1:1/executor  token: yes\nharnesses: claude\naio skill: `)).toBe(true);
+    expect(t.out).toContain(` ${join(process.env.HOME!, '.agents', 'skills', 'aio', 'SKILL.md')}\n`);
   });
 
   it('pane default --json and models --json return clean JSON on stdout with no stderr noise', async () => {

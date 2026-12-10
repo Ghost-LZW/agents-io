@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   applyStartupPolicyUpdate,
-  collectSkillInputsFromModules,
   discoverRunningExecutors,
   findRunningExecutorForState,
   flushAndExit,
@@ -16,13 +15,16 @@ import {
   runSecretCli,
   runSkillAction,
   StartupPolicyCliError,
+  statusSkill,
+  type SkillOpResult,
   type SkillCliAction,
-  type SkillOpOptions,
 } from '@agents-io/protocol';
-import { inspectAioOnPath } from './aio-link.js';
+import { AIO_LAUNCHED_AS_ENV, inspectAioOnPath } from './aio-link.js';
+import { collectExecutorSkillOptions } from './agent-tools.js';
+
+export { collectExecutorSkillOptions };
 import type { ExecLog } from './bindings.js';
 import {
-  loadExecutorHarnessModules,
   readConfigFile,
   splitCommand,
   writeModelsSource,
@@ -418,6 +420,14 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
 
     const aio = inspectAioOnPath({ stateDir: effectiveStateDir, env });
+    // Where the aio skill is for the agents here (the executor installs it at each start; read only).
+    let skill: SkillOpResult | { error: string };
+    try {
+      skill = statusSkill(await collectExecutorSkillOptions({ configPath: effectiveConfigPath, env }));
+    } catch (e) {
+      skill = { error: e instanceof Error ? e.message : String(e) };
+    }
+    const skillLine = 'error' in skill ? `aio skill: ${skill.error}\n` : skill.targets.map((t) => `aio skill: ${t.state}  ${t.path}${t.note ? ` (${t.note})` : ''}\n`).join('');
     const hasConfig = existsSync(effectiveConfigPath);
     const cfg = hasConfig ? readConfigFile(effectiveConfigPath) : undefined;
     const hosts = cfg ? Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(effectiveStateDir, id)) })) : [];
@@ -431,6 +441,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
               ...keeperRes.status,
               ...(hasConfig ? { config: effectiveConfigPath, joined: true, hosts, harnesses } : {}),
               aio,
+              skill,
             },
             null,
             2,
@@ -446,22 +457,22 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       const aioReachNote = aio.reachesExecutor
         ? 'reaches this executor'
         : `does not reach this executor${aio.reason ? `: ${aio.reason}` : ''}`;
-      process.stdout.write(`aio: ${aio.path ?? 'none'} (${aio.kind}, ${aioReachNote})\n`);
+      process.stdout.write(`aio: ${aio.path ?? 'none'} (${aio.kind}, ${aioReachNote})\n${skillLine}`);
       return 0;
     }
 
     // --json: `{ config, joined, hosts: [{ id, url, token }], harnesses, aio }` (`joined: false` and exit 1 with no config here).
     if (!hasConfig) {
-      if (values.json) process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: false, hosts: [], harnesses: [], aio }) + '\n');
+      if (values.json) process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: false, hosts: [], harnesses: [], aio, skill }) + '\n');
       else process.stdout.write(`no executor config at ${effectiveConfigPath}\n`);
       return 1;
     }
     if (values.json) {
-      process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: true, hosts, harnesses, aio }) + '\n');
+      process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: true, hosts, harnesses, aio, skill }) + '\n');
       return 0;
     }
     for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
-    process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n`);
+    process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n${skillLine}`);
     return 0;
   }
   process.stderr.write(USAGE + '\n');
@@ -887,40 +898,6 @@ export function shadowedAio(path: string | undefined, self: string): string | un
 
 const SKILL_USAGE = 'usage: aio skill (install | status | remove) [--dir <path>] [--state <dir>] [--config <file>] [--json]';
 
-function readOptionalExecutorHarnesses(configPath: string): unknown {
-  try {
-    if (!existsSync(configPath)) return undefined;
-    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return (parsed as { harnesses?: unknown }).harnesses;
-    }
-  } catch {
-    // Missing or unreadable config never blocks `aio skill`.
-  }
-  return undefined;
-}
-
-export async function collectExecutorSkillOptions(
-  opts: { configPath?: string; env?: NodeJS.ProcessEnv; dir?: string } = {},
-): Promise<SkillOpOptions> {
-  const env = opts.env ?? process.env;
-  const configPath = opts.configPath ?? defaultConfigPath(env);
-  const harnesses = readOptionalExecutorHarnesses(configPath);
-  const modules = await loadExecutorHarnessModules();
-  const { specs, instanceDirs } = collectSkillInputsFromModules({
-    modules,
-    harnesses,
-    configBaseDir: dirname(configPath),
-    env,
-  });
-  return {
-    specs,
-    instanceDirs,
-    ...(opts.dir !== undefined ? { extraDirs: [opts.dir] } : {}),
-    env,
-  };
-}
-
 async function runExecutorSkillCommand(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -1021,8 +998,11 @@ if ((import.meta as { main?: boolean }).main ?? invoked === import.meta.url) {
   // Reached through `aio exec` of the daemon: only the usage lines use the name; harnesses never see it.
   const prog = process.env[EXEC_PROG_ENV] || 'aio-exec';
   delete process.env[EXEC_PROG_ENV];
-  const asAio = invokedAsAio(process);
-  (asAio ? aioLauncher(process.argv.slice(2)) : main(process.argv.slice(2), process.env, prog)).then(
+  // Through the executor's launcher (`aioLauncherScript`): the name it was started by is the launcher's, never inherited.
+  const launchedAs = process.env[AIO_LAUNCHED_AS_ENV] || undefined;
+  delete process.env[AIO_LAUNCHED_AS_ENV];
+  const asAio = invokedAsAio(launchedAs ? { argv: [process.argv[0] ?? '', launchedAs], argv0: process.argv0, execPath: process.execPath } : process);
+  (asAio ? aioLauncher(process.argv.slice(2), process.env, launchedAs ? { self: launchedAs } : {}) : main(process.argv.slice(2), process.env, prog)).then(
     (code) => flushAndExit(code),
     (err: unknown) => {
       process.stderr.write(`${asAio ? 'aio exec' : prog}: ${err instanceof Error ? err.message : String(err)}\n`);

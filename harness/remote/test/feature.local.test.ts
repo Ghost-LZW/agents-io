@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { EXEC_FEATURES, EXEC_SUBPROTOCOL, EXEC_VERSION, type ExecObserved, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
+import { check, EXEC_FEATURES, EXEC_SUBPROTOCOL, EXEC_VERSION, ExecHello, type ExecObserved, type KernelContext, type KernelOutcome, type ModuleCliArgs, type PlacementMachine } from '@agents-io/protocol';
 import type { ExecPaneTab } from '@agents-io/protocol';
 import { ExecutorHost, UNTRUSTED_OBSERVE_WARNING, type LinkHandle } from '../src/host.js';
 import { AUTO_ADOPT_MAX_CONCURRENT, reconcileAutoAdopt } from '../src/observe.js';
-import { ask, executorsInstance, executorsModule, panesClean, placementMachines } from '../src/feature.js';
+import { ask, executorsInstance, executorsModule, listMachines, panesClean, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, joinReq, newHost, tmp } from './helpers.js';
 
 /*
@@ -124,6 +124,47 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
     w.mockRestore();
     expect(out).toContain('box-a\tconnected\tbox-a.lan\twss://host.example:7443/executor');
+  });
+
+  it('aio executor list shows what each executor keeps for its agents: the aio skill per target (refusals with why) and aio, as its last hello said', async () => {
+    const { host } = newHost();
+    const { machineId } = await enrolled(host, 'box-tools', 't'.repeat(22));
+    const link = new FakeLink(host, machineId);
+    host.register(link);
+    const agentTools = {
+      at: 1_765_000_000_000,
+      skill: {
+        targets: [
+          { path: '/home/u/.agents/skills/aio/SKILL.md', state: 'unchanged' },
+          { path: '/home/u/.claude/skills/aio/SKILL.md', state: 'updated' },
+          { path: '/srv/shared/skills/aio/SKILL.md', state: 'unsafe', note: 'unsafe dir (mode 777)' },
+        ],
+      },
+      aio: { action: 'created', form: 'launcher', path: '/home/u/.local/bin/aio', message: 'no aio found on PATH; created /home/u/.local/bin/aio' },
+    };
+    const h = hello({ agentTools });
+    expect(check(ExecHello, h)).toBe(true);
+    expect(host.sync(link, h)?.t).toBe('resume');
+    expect(listMachines(host).find((m) => m.name === 'box-tools')?.agentTools).toEqual(agentTools);
+    // An older executor says nothing of it: nothing is shown.
+    expect(check(ExecHello, hello())).toBe(true);
+
+    const path = join(tmp(), 'aio.sock');
+    const server: Server = createServer((s) => {
+      s.on('data', () =>
+        void s.write(`${JSON.stringify({ v: 1, type: 'result', id: 'executor', ok: true, value: [{ name: 'box-tools', machineId, state: 'approved', live: true, agentTools }, { name: 'box-old', machineId: 'm_old', state: 'approved', live: true }] })}\n`),
+      );
+    });
+    await new Promise<void>((r) => server.listen(path, () => r()));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    let out = '';
+    const w = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    cleanup.push(() => w.mockRestore());
+    const a: ModuleCliArgs = { options: {}, positionals: ['list'], env: {}, socket: () => path };
+    expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
+    w.mockRestore();
+    expect(out).toContain('box-tools\tconnected\taio skill: 2 in place, 1 refused (/srv/shared/skills/aio/SKILL.md: unsafe, unsafe dir (mode 777)); aio: created (launcher)\n');
+    expect(out).toContain('box-old\tconnected\n');
   });
 
   it('aio executor list prints actionable fix hints for pane no_workspace and not_running states', async () => {

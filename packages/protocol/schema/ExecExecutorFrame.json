@@ -825,6 +825,85 @@
               "type": "string"
             }
           }
+        },
+        "agentTools": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "at",
+            "skill"
+          ],
+          "properties": {
+            "at": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "skill": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "targets"
+              ],
+              "properties": {
+                "targets": {
+                  "maxItems": 64,
+                  "type": "array",
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "required": [
+                      "path",
+                      "state"
+                    ],
+                    "properties": {
+                      "path": {
+                        "maxLength": 4096,
+                        "type": "string"
+                      },
+                      "state": {
+                        "maxLength": 32,
+                        "type": "string"
+                      },
+                      "note": {
+                        "maxLength": 1024,
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "error": {
+                  "maxLength": 1024,
+                  "type": "string"
+                }
+              }
+            },
+            "aio": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "action",
+                "message"
+              ],
+              "properties": {
+                "action": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "form": {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                "path": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "message": {
+                  "maxLength": 1024,
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     },
