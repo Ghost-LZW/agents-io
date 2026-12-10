@@ -282,8 +282,11 @@ describe('observed sessions across daemon restarts', () => {
     obs2.push({ turnId: 'o:t2', body: { t: 'turn.completed', turnId: 'o:t2', status: 'completed' } });
     await until(() => w2.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed' && e.body.turnId === 'o:t2'));
 
+    // The log ends on observe's turn; the lane ran it as a turn the agent runs by itself (IN-10), so the
+    // session's own state (session.state idle) may follow it.
     const all = w2.gw.hub.log.read(key, 0);
-    expect(all.at(-1)).toMatchObject({ harness: 'observe', body: { t: 'turn.completed', turnId: 'o:t2', status: 'completed' } });
+    expect(all.at(-1)).toMatchObject({ harness: 'observe' });
+    expect(all.findLast((e) => e.body.t !== 'session.state')).toMatchObject({ harness: 'observe', body: { t: 'turn.completed', turnId: 'o:t2', status: 'completed' } });
     expect(w2.gw.hub.snapshot(key).harness).toBe('observe');
     expect(w2.harness.sessions).toHaveLength(0);
   });
