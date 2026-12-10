@@ -116,6 +116,8 @@ export interface LocalHost {
   providersAdd?(origin: Origin, q: { machine?: string; path: string; kind?: string }): Promise<Outcome>;
   /** Feature `providers`: remove a provider the owner added (owner/host only). */
   providersRemove?(origin: Origin, q: { machine?: string; provider: string }): Promise<Outcome>;
+  /** Feature `providers.candidates`: files and homes on a machine that could be added as providers (owner/host only). */
+  providersCandidates?(origin: Origin, q: { machine?: string; kind?: string }): Promise<Outcome>;
   /** Feature `settings.usage`: how often the owner sets each key of a kind. */
   settingsUsage?(origin: Origin, kind: string): Promise<Outcome>;
   /** Feature `harness.settings`: a harness kind's settings, all of them, as its module offers them. */

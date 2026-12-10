@@ -46,6 +46,7 @@ export const METHODS = [
   { name: 'providers', access: r, audience: client, scope: 'models:read' },
   { name: 'providers.add', access: w, audience: owner },
   { name: 'providers.remove', access: w, audience: owner },
+  { name: 'providers.candidates', access: r, audience: owner },
   { name: 'settings.usage', access: r, audience: client, scope: 'models:read' },
   { name: 'settings.defaults', access: r, audience: owner },
   { name: 'settings.defaults.set', access: w, audience: owner },

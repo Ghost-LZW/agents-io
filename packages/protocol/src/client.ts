@@ -441,6 +441,12 @@ export const ClientFrame = Type.Union([
   /** Remove a provider the owner added (feature `providers`). Owner. Value: `{removed}`. */
   Type.Object({ v: V, type: Type.Literal('providers.remove'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), provider: Type.String({ minLength: 1, maxLength: 1024 }) }, { additionalProperties: false }),
   /**
+   * Files and homes on that machine that are not providers yet but could be added by path with
+   * `providers.add`, each described as it would be as a provider (feature `providers.candidates`). Owner.
+   * Value: `ProviderCandidatesAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('providers.candidates'), id: Type.String(), machine: Type.Optional(Type.String({ minLength: 1 })), kind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }),
+  /**
    * How often the owner sets each key of a harness kind (feature `settings.usage`, decision 84): the
    * config homes on every machine whose files set it, the saved defaults, the sessions' own. Value:
    * `SettingsUsageAnswer`.

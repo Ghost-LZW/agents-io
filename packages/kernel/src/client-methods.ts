@@ -517,13 +517,14 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message };
     }
   }
-  if (f.type === 'providers' || f.type === 'providers.add' || f.type === 'providers.remove' || f.type === 'settings.usage') {
+  if (f.type === 'providers' || f.type === 'providers.add' || f.type === 'providers.remove' || f.type === 'providers.candidates' || f.type === 'settings.usage') {
     // Feature `providers` / `settings.usage` (decision 84): asked of the machine itself.
     const no = { ok: false as const, code: 'unsupported', message: `${f.type} is not supported by this server` };
     try {
       if (f.type === 'providers') return host.providersList ? await host.providersList(origin(''), { ...(f.machine !== undefined ? { machine: f.machine } : {}), ...(f.refresh !== undefined ? { refresh: f.refresh } : {}), ...(f.provider !== undefined ? { provider: f.provider } : {}) }) : no;
       if (f.type === 'providers.add') return host.providersAdd ? await host.providersAdd(origin(''), { ...(f.machine !== undefined ? { machine: f.machine } : {}), path: f.path, ...(f.kind !== undefined ? { kind: f.kind } : {}) }) : no;
       if (f.type === 'providers.remove') return host.providersRemove ? await host.providersRemove(origin(''), { ...(f.machine !== undefined ? { machine: f.machine } : {}), provider: f.provider }) : no;
+      if (f.type === 'providers.candidates') return host.providersCandidates ? await host.providersCandidates(origin(''), { ...(f.machine !== undefined ? { machine: f.machine } : {}), ...(f.kind !== undefined ? { kind: f.kind } : {}) }) : no;
       return host.settingsUsage ? await host.settingsUsage(origin(''), f.kind) : no;
     } catch (e) {
       return { ok: false, code: 'internal', message: (e as Error).message };

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { codexHarnessModule } from '@agents-io/harness-codex';
 import type { Instance } from '../src/config.js';
 import { withProvider } from '../src/open-args.js';
 import { claudePaneCommand, codexPaneCommand } from '../src/pane/command.js';
-import { askProvider, claudeKeychainService, claudeUsageOf, findProviders, providerLaunch, ProviderService } from '../src/providers.js';
+import { askProvider, claudeKeychainService, claudeUsageOf, findCandidates, findProviders, providerLaunch, ProviderService } from '../src/providers.js';
 import { parseToml } from '../src/toml.js';
 
 /*
@@ -162,9 +162,116 @@ describe('findProviders', () => {
     }
   });
 
+  it("takes a home whose settings.json links to another file of it, and that file given with --settings, as one provider: the home", () => {
+    const home = fakeHome();
+    const dir = join(home, '.config', 'claude');
+    // The real case: settings.json -> setting.json, and a launcher and an instance passing --settings setting.json.
+    unlinkSync(join(dir, 'settings.json'));
+    symlinkSync('setting.json', join(dir, 'settings.json'));
+    const ctx = { ...ctxOf(home), instances: [{ name: 'x', kind: 'claude-code', launch: { configDir: dir, settings: join(dir, 'setting.json') } }] };
+    const ps = findProviders(ctx).filter((p) => p.report.home === '~/.config/claude');
+    expect(ps.map((p) => p.report.id)).toEqual(['claude-code:~/.config/claude']);
+    const r = ps[0]!.report;
+    expect(r).toMatchObject({ file: '~/.config/claude/settings.json', fileTarget: '~/.config/claude/setting.json', model: 'other-model', access: 'gateway' });
+    expect(r.also).toBeUndefined();
+    expect(r.via).toEqual(expect.arrayContaining(['found', 'launcher', 'instance']));
+    expect(r.usedBy).toEqual(expect.arrayContaining(['launch:claude', 'instance:x']));
+    // Started with it: the home, never --settings (it is the home's own).
+    const l = providerLaunch('claude-code:~/.config/claude', ctx)!;
+    expect(l.launch.settingsFile).toBeUndefined();
+    expect(l.launch.launch).toMatchObject({ configDir: realpathSync(dir), settings: undefined });
+    // A plain file is no link: no fileTarget.
+    expect(findProviders(ctxOf(home)).find((p) => p.report.id === 'claude-code:~/.claude')!.report.fileTarget).toBeUndefined();
+  });
+
+  it('marks the provider a session of each kind starts with when it names none: the first instance\'s launch, else the executor\'s variable, else the harness\'s own home', () => {
+    const home = fakeHome();
+    const defaults = (ctx: Parameters<typeof findProviders>[0]) => findProviders(ctx).filter((p) => p.report.default).map((p) => p.report.id).sort();
+    expect(defaults(ctxOf(home))).toEqual(['claude-code:~/.claude', 'codex:~/.codex']);
+    mkdirSync(join(home, '.codex-env'));
+    writeFileSync(join(home, '.codex-env', 'config.toml'), 'model = "m"\n');
+    expect(defaults(ctxOf(home, { CLAUDE_CONFIG_DIR: join(home, '.config', 'claude'), CODEX_HOME: join(home, '.codex-env') }))).toEqual(['claude-code:~/.config/claude', 'codex:~/.codex-env']);
+    const instances = [
+      { name: 'cc', kind: 'claude-code', launch: { configDir: join(home, '.config', 'claude'), settings: join(home, '.config', 'claude', 'setting.json') } },
+      { name: 'cc2', kind: 'claude-code', launch: {} },
+      { name: 'cx', kind: 'codex', launch: { codexHome: join(home, '.codex-env') } },
+    ];
+    expect(defaults({ ...ctxOf(home), instances })).toEqual(['claude-code:~/.config/claude/setting.json', 'codex:~/.codex-env']);
+    // An instance with no home of its own starts with the executor's variable's home.
+    expect(defaults({ ...ctxOf(home, { CLAUDE_CONFIG_DIR: join(home, '.config', 'claude') }), instances: [{ name: 'plain', kind: 'claude-code', launch: {} }] })).toEqual(['claude-code:~/.config/claude', 'codex:~/.codex']);
+  });
+
   it('names the keychain item as Claude Code does: none for its own home, a hash of the path for another', () => {
     expect(claudeKeychainService('/h/.claude', true)).toBe('Claude Code-credentials');
     expect(claudeKeychainService('/h/.config/claude', false)).toMatch(/^Claude Code-credentials-[0-9a-f]{8}$/);
+  });
+});
+
+describe('candidates', () => {
+  /** A home with files that could be providers: an alias's --settings file, another Claude home, a settings file in ~/.config, another Codex home, a script's config dir. */
+  function candidateHome(): string {
+    const home = fakeHome();
+    mkdirSync(join(home, 'work'));
+    writeFileSync(join(home, 'work', 'claude-work.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://work.example', ANTHROPIC_AUTH_TOKEN: SECRET }, model: 'work-model' }));
+    writeFileSync(
+      join(home, '.zshrc'),
+      [
+        'export PATH="$HOME/bin:$PATH"',
+        "alias cw='claude --settings ~/work/claude-work.json'",
+        `alias cs="claude --settings=$HOME/.config/claude/setting.json"`,
+        "alias dyn='claude --settings $WORK/x.json'",
+        'cx() { CODEX_HOME=${HOME}/.codex-work codex "$@"; }',
+      ].join('\n'),
+    );
+    mkdirSync(join(home, '.claude-work', 'projects'), { recursive: true });
+    writeFileSync(join(home, '.claude-work', 'settings.json'), JSON.stringify({ model: 'sonnet' }));
+    mkdirSync(join(home, '.config', 'foo'), { recursive: true });
+    // Only its env names an endpoint: the stricter check would not take it.
+    writeFileSync(join(home, '.config', 'foo', 'claude.json'), JSON.stringify({ name: 'foo', version: 2, env: { ANTHROPIC_BASE_URL: 'https://foo.example', ANTHROPIC_API_KEY: SECRET } }));
+    writeFileSync(join(home, '.config', 'foo', 'package.json'), JSON.stringify({ name: 'foo', version: '1.0.0' }));
+    mkdirSync(join(home, '.codex-work'));
+    writeFileSync(join(home, '.codex-work', 'config.toml'), ['model = "gw-model"', 'model_provider = "gw"', '', '[model_providers.gw]', 'base_url = "https://gw.example/v1"', 'env_key = "WORK_KEY"'].join('\n'));
+    mkdirSync(join(home, 'alt-claude'));
+    writeFileSync(join(home, 'alt-claude', 'settings.json'), JSON.stringify({ model: 'haiku' }));
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.local', 'bin', 'claude-alt'), '#!/bin/sh\nexport CLAUDE_CONFIG_DIR="$HOME/alt-claude"\nexec claude "$@"\n', { mode: 0o755 });
+    return home;
+  }
+
+  it('finds files and homes that are not providers yet, each described as it would be once added; none already a provider, no key', () => {
+    const home = candidateHome();
+    const ctx = ctxOf(home, { WORK_KEY: SECRET });
+    const have = new Set(findProviders(ctx).map((p) => p.report.id));
+    const cs = findCandidates(ctx);
+    const by = (path: string) => cs.find((c) => c.path === path);
+    expect(by('~/work/claude-work.json')).toMatchObject({ kind: 'claude-code', shape: 'settings-file', id: 'claude-code:~/.claude+~/work/claude-work.json', from: ['alias:cw@~/.zshrc'], access: 'gateway', baseUrl: 'https://work.example', model: 'work-model', keyFrom: 'ANTHROPIC_AUTH_TOKEN' });
+    expect(by('~/.claude-work')).toMatchObject({ kind: 'claude-code', shape: 'config-home', id: 'claude-code:~/.claude-work', from: ['dir:~'], model: 'sonnet' });
+    expect(by('~/.config/foo/claude.json')).toMatchObject({ kind: 'claude-code', shape: 'settings-file', from: ['dir:~/.config/foo'], baseUrl: 'https://foo.example', keyFrom: 'ANTHROPIC_API_KEY' });
+    expect(by('~/.codex-work')).toMatchObject({ kind: 'codex', shape: 'config-home', id: 'codex:~/.codex-work', access: 'gateway', modelProvider: 'gw', keyFrom: 'WORK_KEY', baseUrl: 'https://gw.example/v1' });
+    expect(by('~/.codex-work')!.from).toEqual(expect.arrayContaining(['dir:~', 'function:cx@~/.zshrc']));
+    expect(by('~/alt-claude')).toMatchObject({ kind: 'claude-code', shape: 'config-home', from: ['script:~/.local/bin/claude-alt'], model: 'haiku' });
+    // Not a candidate: a provider already (an alias passing a file that is one, ~/.codex), not settings-shaped, or dynamic.
+    for (const c of cs) expect(have.has(c.id), c.id).toBe(false);
+    expect(new Set(cs.map((c) => c.id)).size).toBe(cs.length);
+    expect(cs.some((c) => /package\.json|setting\.json|\$WORK/.test(c.path) || c.path === '~/.codex')).toBe(false);
+    expect(JSON.stringify(cs)).not.toContain(SECRET);
+    expect(findCandidates(ctx, { kind: 'codex' }).map((c) => c.kind)).toEqual(['codex']);
+  });
+
+  it('a candidate added is a provider from then on, no longer a candidate; nothing is written by looking', () => {
+    const home = candidateHome();
+    const stateFile = join(home, 'state', 'providers.json');
+    const s = new ProviderService(() => ({ ...ctxOf(home), stateFile }));
+    const before = s.candidates().candidates;
+    expect(() => readFileSync(stateFile)).toThrow();
+    const c = before.find((x) => x.path === '~/.codex-work')!;
+    const r = s.add(c.path);
+    expect(r.ok && r.value.map((p) => p.id)).toEqual([c.id]);
+    expect(s.find().some((p) => p.report.id === c.id)).toBe(true);
+    expect(s.candidates().candidates.map((x) => x.path)).not.toContain('~/.codex-work');
+    // A Claude home added by its path alone is a Claude home.
+    const h = s.add('~/.claude-work');
+    expect(h.ok && h.value.map((p) => p.id)).toEqual(['claude-code:~/.claude-work']);
   });
 });
 
