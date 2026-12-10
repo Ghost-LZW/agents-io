@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
+import { claudeFullSizes, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
 import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 
@@ -29,8 +29,18 @@ export interface ClaudeParserOptions {
   cwd?: string;
   /** `result.preview` length. Default 400. */
   previewChars?: number;
+  /**
+   * A subagent's own transcript (`<session>/subagents/agent-<id>.jsonl`, every line `isSidechain`):
+   * its lines are read as a session's (`readItemChildren`, observe/subagents.ts).
+   */
+  sidechain?: boolean;
   now?: () => number;
 }
+
+/** How long a thinking block's `result.preview` is (the rest: `session.item.full`, part `text`). */
+const THINKING_PREVIEW = 1200;
+/** The subagent calls remembered for their background run's end (a notification may come many turns later). */
+const SUBAGENTS_KEPT = 256;
 
 /** Tighter is lower; an unknown mode never counts as a tightening. */
 const MODE_RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5 };
@@ -249,8 +259,59 @@ export class ClaudeTranscriptParser {
   private results = 0;
   private out: HarnessEvent[] = [];
   private ts = 0;
+  /** Background subagent calls whose run goes on after their call returned, by call id, with the turn they were in. */
+  private readonly subagents = new Map<string, { item: ItemSummary; turnId?: string }>();
 
   constructor(private readonly o: ClaudeParserOptions) {}
+
+  /** The background subagent and workflow calls still running (call id → the turn they were made in). */
+  get runningSubagents(): ReadonlyMap<string, { item: ItemSummary; turnId?: string }> {
+    return this.subagents;
+  }
+
+  private rememberSubagent(id: string, item: ItemSummary): void {
+    this.subagents.delete(id);
+    this.subagents.set(id, { item, ...(this.turn ? { turnId: this.turn.turnId } : {}) });
+    while (this.subagents.size > SUBAGENTS_KEPT) {
+      const oldest = this.subagents.keys().next().value;
+      if (oldest === undefined) break;
+      this.subagents.delete(oldest);
+    }
+  }
+
+  /**
+   * A `<task-notification>` that ends a background subagent or workflow this parser saw launched: the
+   * call's item again, its run ended, with the report (`item.completed` of the same item, in the turn
+   * it was made in).
+   */
+  private subagentEnded(v: Line): void {
+    const text = textOf(v.message?.content).text ?? '';
+    const n = claudeTaskNotification(text);
+    if (!n) return;
+    const known = this.subagents.get(n.toolUseId);
+    if (!known) return;
+    this.subagents.delete(n.toolUseId);
+    const run = notificationRun(n.status);
+    const report = (n.result ?? n.summary ?? '').trim();
+    const d = known.item.detail as Record<string, unknown> | undefined;
+    const p = report ? preview(report, this.o.previewChars ?? 400) : undefined;
+    const item: ItemSummary = {
+      ...known.item,
+      status: run === 'failed' ? 'failed' : 'completed',
+      ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError: run === 'failed' } } : {}),
+      detail: { ...(d ?? {}), kind: 'subagent', background: true, run, ...(report ? { report: clipText(report, REPORT_CLIP) } : {}) } as ItemSummary['detail'],
+      ...(p?.truncated ? { full: { ...(known.item.full ?? {}), result: Buffer.byteLength(report, 'utf8') } } : {}),
+    };
+    this.out.push({
+      ts: this.ts,
+      ...(known.turnId !== undefined ? { turnId: known.turnId } : {}),
+      itemId: n.toolUseId,
+      level: 'detail',
+      audience: 'commentary',
+      durability: 'durable',
+      body: { t: 'item.completed', item },
+    });
+  }
 
   get turnOpen(): boolean {
     return this.turn !== undefined;
@@ -274,7 +335,7 @@ export class ClaudeTranscriptParser {
   line(value: unknown): HarnessEvent[] {
     this.out = [];
     const v = value as Line | null;
-    if (!v || typeof v !== 'object' || v.isSidechain === true) return this.out;
+    if (!v || typeof v !== 'object' || (v.isSidechain === true && !this.o.sidechain)) return this.out;
     const ts = typeof v.timestamp === 'string' ? Date.parse(v.timestamp) : NaN;
     this.ts = Number.isFinite(ts) ? ts : (this.o.now ?? Date.now)();
     switch (v.type) {
@@ -310,7 +371,7 @@ export class ClaudeTranscriptParser {
    */
   prime(value: unknown): void {
     const v = value as Line | null;
-    if (!v || typeof v !== 'object' || v.isSidechain === true) return;
+    if (!v || typeof v !== 'object' || (v.isSidechain === true && !this.o.sidechain)) return;
     if (v.type === 'system' && v.subtype === 'turn_duration') this.timed = true;
     else if (v.type === 'permission-mode' && typeof v.permissionMode === 'string') this.mode = v.permissionMode;
     else if (v.type === 'user' && typeof v.permissionMode === 'string' && classifyUser(v).k === 'open') this.mode = v.permissionMode;
@@ -340,6 +401,16 @@ export class ClaudeTranscriptParser {
     this.out = [];
     this.ts = (this.o.now ?? Date.now)();
     if (!this.timed && this.turn && this.tools.size === 0 && this.turn.lastStop === 'end_turn') this.complete('completed');
+    return this.out;
+  }
+
+  /**
+   * The message still buffered, out now (its reasoning and its words): a subagent's record read to
+   * its current end (observe/subagents.ts), where no next line closes the last message yet.
+   */
+  settle(): HarnessEvent[] {
+    this.out = [];
+    this.flush();
     return this.out;
   }
 
@@ -393,6 +464,7 @@ export class ClaudeTranscriptParser {
       case 'open': {
         this.compacted = false;
         this.lastCompaction = undefined;
+        if (v.origin?.kind === 'task-notification') this.subagentEnded(v);
         const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
         this.open(v, u.initiator, base);
         if (u.notice !== undefined) {
@@ -539,7 +611,15 @@ export class ClaudeTranscriptParser {
     if (!p || !this.turn) return;
     if (p.thinking.length && p.thinkingKey) {
       const said = p.thinking.join('\n\n');
-      const item: ItemSummary = { itemId: p.thinkingKey, type: 'reasoning', title: oneLine(said, 120) || 'thinking', status: 'completed' };
+      const shown = said.trim() ? preview(said.trim(), THINKING_PREVIEW) : undefined;
+      const item: ItemSummary = {
+        itemId: p.thinkingKey,
+        type: 'reasoning',
+        title: oneLine(said, 120) || 'thinking',
+        status: 'completed',
+        ...(shown ? { result: { preview: shown.preview, truncated: shown.truncated, isError: false } } : {}),
+        ...(shown?.truncated ? { full: { text: Buffer.byteLength(said.trim(), 'utf8') } } : {}),
+      };
       this.emit({ t: 'item.completed', item }, p.thinkingKey);
     }
     if (p.text.length) {
@@ -554,7 +634,8 @@ export class ClaudeTranscriptParser {
     const name = String(b.name);
     const tool = mcpTool(name);
     const summary = inputSummary(name, b.input);
-    const detail = itemDetail(name, b.input, undefined, this.o.cwd, false);
+    const detail = itemDetail(name, b.input, undefined, this.o.cwd, false) ?? claudeSubagentDetail(name, b.input);
+    const full = claudeFullSizes(name, b.input, summary);
     const item: ItemSummary = {
       itemId: id,
       type: itemType(name),
@@ -563,6 +644,7 @@ export class ClaudeTranscriptParser {
       ...(summary ? { inputSummary: summary } : {}),
       ...(tool ? { tool } : {}),
       ...(detail ? { detail } : {}),
+      ...(full ? { full } : {}),
     };
     this.tools.set(id, { item, name, input: b.input });
     this.emit({ t: 'item.started', item }, id);
@@ -594,15 +676,20 @@ export class ClaudeTranscriptParser {
       }
     }
     const p = preview(text, this.o.previewChars ?? 400);
-    const detail = itemDetail(known?.name ?? '', known?.input, v.toolUseResult, this.o.cwd, !isError);
+    const detail =
+      itemDetail(known?.name ?? '', known?.input, v.toolUseResult, this.o.cwd, !isError) ??
+      claudeSubagentDetail(known?.name ?? '', known?.input, v.toolUseResult, text, isError);
+    const full = claudeFullSizes(known?.name ?? '', known?.input, known?.item.inputSummary, { text, cut: p.truncated });
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status: isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(resultMedia.length ? { media: resultMedia } : {}),
       ...(detail ? { detail } : {}),
+      ...(full ? { full } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
+    if (detail?.kind === 'subagent' && (detail as { background?: true }).background && !isError) this.rememberSubagent(id, item);
     if (!isError && known?.name === 'AskUserQuestion') {
       this.emitClaudeQuestionAnswer(id, known.input, b.content, v.toolUseResult);
     }
@@ -855,8 +942,10 @@ export function onceKey(e: HarnessEvent): string | undefined {
     case 'turn.completed':
       return `${b.t}:${b.turnId}`;
     case 'item.started':
-    case 'item.completed':
-      return `${b.t}:${b.item.itemId}`;
+    case 'item.completed': {
+      const run = (b.item.detail as { run?: string } | undefined)?.run;
+      return `${b.t}:${b.item.itemId}${run && run !== 'running' ? `:${run}` : ''}`;
+    }
     case 'text.snapshot':
       // Interim snapshots are per assistant message (not cumulative across tool calls): hash the text so equal-length messages do not collide.
       return `${b.t}:${turn}:${b.final ? 'final' : createHash('sha256').update(b.text).digest('hex').slice(0, 16)}`;

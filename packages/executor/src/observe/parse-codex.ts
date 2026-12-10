@@ -820,7 +820,15 @@ export class CodexTranscriptParser {
         this.ensureTurn(ord, 'harness', rawTurnId);
         const parts = Array.isArray(item.summary_text) ? (item.summary_text as unknown[]).filter((s): s is string => typeof s === 'string') : [];
         const said = parts.join('\n\n') || (typeof item.text === 'string' ? item.text : '');
-        const summary: ItemSummary = { itemId, type: 'reasoning', title: oneLine(said, 120) || 'thinking', status: 'completed' };
+        const shown = said.trim() ? clipPreview(said.trim(), 1200) : undefined;
+        const summary: ItemSummary = {
+          itemId,
+          type: 'reasoning',
+          title: oneLine(said, 120) || 'thinking',
+          status: 'completed',
+          ...(shown ? { result: { preview: shown.preview, truncated: shown.truncated, isError: false } } : {}),
+          ...(shown?.truncated ? { full: { text: Buffer.byteLength(said.trim(), 'utf8') } } : {}),
+        };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;
       }
@@ -843,6 +851,9 @@ export class CodexTranscriptParser {
           ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError },
           ...(detail ? { detail } : {}),
+          ...(p.truncated || cmd.length > 120
+            ? { full: { ...(p.truncated ? { result: Buffer.byteLength(out, 'utf8') } : {}), ...(cmd.length > 120 ? { input: Buffer.byteLength(cmd, 'utf8') } : {}) } }
+            : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;
@@ -937,6 +948,7 @@ export class CodexTranscriptParser {
           ...(allPaths.length ? { inputSummary: oneLine(allPaths.join(', '), 120) } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError: isFailed },
           ...(detailFiles.length ? { detail: { kind: 'file', files: detailFiles, ...(cut ? { cut: true } : {}) } } : {}),
+          ...(p.truncated && diff ? { full: { result: Buffer.byteLength(diff, 'utf8') } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         if (!notApplied) {
@@ -973,6 +985,7 @@ export class CodexTranscriptParser {
           status: isError ? 'failed' : 'completed',
           tool: { server, name },
           result: { preview: p.preview, truncated: p.truncated, isError },
+          ...(p.truncated ? { full: { result: Buffer.byteLength(rawOut, 'utf8') } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;
@@ -1004,6 +1017,13 @@ export class CodexTranscriptParser {
         const title = tool && prompt && !agentPath ? `${oneLine(tool, 40)}: ${oneLine(prompt, 80)}` : `subagent(${oneLine(shortName, 40)}): ${oneLine(ev, 80)}`;
         const resultText = typeof item.result === 'string' ? item.result : typeof item.error === 'string' ? item.error : '';
         const p = resultText ? clipPreview(resultText, maxPreview) : undefined;
+        // The thread it spawned or acts on: a spawned agent's own rollout is read for its steps (observe/subagents.ts).
+        const receivers = Array.isArray(item.receiver_thread_ids) ? (item.receiver_thread_ids as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+        const agentId = typeof item.agent_thread_id === 'string' ? item.agent_thread_id : typeof item.new_thread_id === 'string' ? item.new_thread_id : receivers[0];
+        const spawn = /spawn/i.test(tool) || item.type === 'SubAgentActivity';
+        const states = item.agents_states && typeof item.agents_states === 'object' ? (item.agents_states as Record<string, Line>) : undefined;
+        const st = agentId ? states?.[agentId]?.status : undefined;
+        const run = isError || st === 'errored' || st === 'not_found' ? 'failed' : st === 'completed' || st === 'shutdown' ? 'completed' : 'running';
         const summary: ItemSummary = {
           itemId,
           type: 'subagent',
@@ -1011,6 +1031,20 @@ export class CodexTranscriptParser {
           status: isError ? 'failed' : 'completed',
           ...(typeof item.agent_thread_id === 'string' ? { inputSummary: item.agent_thread_id } : prompt ? { inputSummary: oneLine(prompt, 120) } : {}),
           ...(p ? { result: { preview: p.preview, truncated: p.truncated, isError } } : {}),
+          ...(spawn
+            ? {
+                detail: {
+                  kind: 'subagent',
+                  agentType: agentPath ? shortName : 'spawned agent',
+                  ...(agentId ? { agentId } : {}),
+                  ...(prompt ? { description: oneLine(prompt, 200), prompt: prompt.length > 4000 ? { text: prompt.slice(0, 4000), cut: true, bytes: Buffer.byteLength(prompt, 'utf8') } : { text: prompt } } : {}),
+                  ...(typeof item.model === 'string' && item.model ? { model: item.model } : {}),
+                  background: true,
+                  run,
+                } as ItemDetail,
+              }
+            : {}),
+          ...(p?.truncated ? { full: { result: Buffer.byteLength(resultText, 'utf8') } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;

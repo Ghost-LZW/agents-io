@@ -413,7 +413,7 @@ describe('event mapping', () => {
 
     const prog = evs.filter((e) => e.body.t === 'item.progress');
     expect(prog.map((e) => e.body)).toContainEqual({ t: 'item.progress', itemId: 'tu1', elapsedMs: 1500 });
-    expect(prog.map((e) => e.body)).toContainEqual({ t: 'item.progress', itemId: 'ag1', text: 'scan repo · Read', elapsedMs: 900 });
+    expect(prog.map((e) => e.body)).toContainEqual({ t: 'item.progress', itemId: 'ag1', text: 'scan repo · Read', elapsedMs: 900, steps: 1 });
     expect(prog.every((e) => e.durability === 'ephemeral')).toBe(true);
 
     expect(bodies(evs, 'plan.updated')[0]!.steps).toEqual([{ text: 'a', status: 'completed' }, { text: 'b', status: 'in_progress' }]);

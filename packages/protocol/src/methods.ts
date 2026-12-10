@@ -66,6 +66,8 @@ export const METHODS = [
   { name: 'session.read', access: r, audience: owner, scope: 'sessions:read' },
   { name: 'session.files', access: r, audience: client, scope: 'sessions:files' },
   { name: 'session.item.diff', access: r, audience: client, scope: 'sessions:files' },
+  { name: 'session.item.full', access: r, audience: client, scope: 'sessions:read' },
+  { name: 'session.item.children', access: r, audience: client, scope: 'sessions:read' },
   { name: 'session.diff.file', access: r, audience: client, scope: 'sessions:files' },
   { name: 'session.git.status', access: r, audience: client, scope: 'sessions:files' },
   { name: 'session.git.diff', access: r, audience: client, scope: 'sessions:files' },

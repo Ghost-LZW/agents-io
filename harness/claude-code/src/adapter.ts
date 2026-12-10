@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { nestSettings, removeSessionFile, runAliasEnv, runEnvValues, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import { nestSettings, removeSessionFile, runAliasEnv, runEnvValues, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativeItemFull, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
 import {
   HoldConnection,
   HoldProcessClient,
@@ -15,6 +15,7 @@ import {
 } from './hold-client.js';
 import type { HoldOptions, HoldReattachOkFrame, HoldTurnSnapshot } from './hold-protocol.js';
 import { readClaudeItemDiff } from './item-diff.js';
+import { readClaudeItemFull } from './item-full.js';
 import { claudeConfigDirOf, claudePastInfo, claudePastSessions } from './past.js';
 import { readClaudeTurns } from './read-turns.js';
 import { blobResolvers } from './media.js';
@@ -316,6 +317,10 @@ export class ClaudeCodeHarness implements HarnessAdapter {
 
   readItemDiff(nativeId: string, q: { itemId?: string; path?: string; cwd?: string }): Promise<NativeItemDiffResult | undefined> {
     return readClaudeItemDiff(claudeConfigDirOf(this.config), nativeId, q);
+  }
+
+  readItemFull(nativeId: string, q: { itemId: string; cwd?: string }): Promise<NativeItemFull | undefined> {
+    return readClaudeItemFull(claudeConfigDirOf(this.config), nativeId, q);
   }
 
   private claudePath(): string {

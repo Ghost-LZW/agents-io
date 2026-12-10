@@ -21,10 +21,12 @@ export { CREDENTIAL_HELPERS, settingsOverlay, settingsOverlayRefused, type Setti
 export { PAST_HEAD_BYTES, PAST_SCAN_MAX, PAST_TAIL_BYTES, claudeConfigDirOf, claudePastInfo, claudePastSessions, claudeProjectSlug, fileIo, type PastIo } from './past.js';
 export { findTranscript, promptsOf, readClaudeTurns, readClaudeTurnsFile } from './read-turns.js';
 export { readClaudeItemDiff, readClaudeItemDiffFile } from './item-diff.js';
+export { claudeInputText, claudeSubagentFiles, readClaudeItemFull, readClaudeItemFullFile, readClaudeItemFullIn } from './item-full.js';
 export * from './module.js';
 export { ClaudeCodeSession, defaultProfile, isBypassModel, isEffort, mapAnswers, permissionModeFor } from './session.js';
 export { CONTEXT_LABEL, escapeOwnLines, inputUuid, preface, convertBlock, toTurnMessage, toUserMessage } from './content.js';
 export * from './tools.js';
+export * from './subagent.js';
 export * from './media.js';
 export type * from './types.js';
 export * from './tui.js';
