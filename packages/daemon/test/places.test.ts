@@ -8,7 +8,7 @@ describe('channel places in rules.list and items.list (`places`)', () => {
         rules: [
           {
             id: 'to-owner',
-            on: ['letter'],
+            on: ['request'],
             steps: [
               { after: 0, target: { kind: 'channel', channel: 'fake', account: 'default', conversationId: 'dm-alice' } },
               { after: '1m', target: { kind: 'channel', channel: 'fake', account: 'default', conversationId: 'alice' } },
