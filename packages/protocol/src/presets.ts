@@ -8,9 +8,10 @@ import { errors } from './validate.js';
  * a model, an effort, the models of the harness's own roles, any of its settings and variables)
  * saved under a name, for all machines or one, and picked to fill everything (`session.create`
  * `preset`, feature `session.create.preset`). Not a saved default (`settings.defaults`, which lays
- * keys under every session): a preset is applied only when named. One preset of a scope may be its
- * default: what a new session in New agent uses when the person picks nothing (the machine's
- * default over the all-machines one; `defaultPresetFor`). A credential only by reference to the
+ * keys under every session): a preset is applied when named, or as its scope's default. One preset
+ * of a scope may be its default: what the owner's `session.create` that names no preset, harness,
+ * provider or model is filled from (feature `session.create.preset.default`; the machine's default
+ * over the all-machines one; `defaultPresetFor`). A credential only by reference to the
  * secret store (`{secret}`), as in `session.create` and the saved defaults.
  */
 

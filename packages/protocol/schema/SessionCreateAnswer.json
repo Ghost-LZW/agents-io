@@ -424,6 +424,24 @@
           "type": "string"
         }
       }
+    },
+    "preset": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "default": {
+          "const": true,
+          "type": "boolean"
+        }
+      }
     }
   }
 }

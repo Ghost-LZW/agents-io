@@ -280,7 +280,10 @@ const SessionCreateFields = {
    * Feature `session.create.preset`: a saved preset (`presets`) by its name, for the create's machine
    * (that machine's first, else the all-machines one): it fills each of `model`, `harness`, `provider`,
    * `effort`, `aliases` the create does not give, and its `settings` and `env` lie under the create's
-   * own, key by key. The owner's alone; an unknown name is refused (`preset_unknown`).
+   * own, key by key. The owner's alone; an unknown name is refused (`preset_unknown`). Absent, from
+   * the owner (no client key) with no `harness`, `provider` or `model` either: the default preset
+   * (feature `session.create.preset.default`; that machine's default, else the all-machines one), when
+   * one is saved.
    */
   preset: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   /** Shown with the session (`session.placed.title`). */
@@ -1467,6 +1470,12 @@ export const SessionCreateAnswer = Type.Object({
   ),
   /** Feature `session.pane`: `pane: true` ran headless, and why (`reason` as `herdr_unavailable` / `pane_unsupported` say it). */
   paneSkipped: Type.Optional(Type.Object({ reason: Type.String(), message: Type.String() })),
+  /**
+   * Feature `session.create.preset`: the saved preset a new session was filled from, by its name and
+   * scope (`machine` absent: all machines); `default` when the create named none and it is the
+   * default preset (feature `session.create.preset.default`).
+   */
+  preset: Type.Optional(Type.Object({ name: Type.String(), machine: Type.Optional(Type.String()), default: Type.Optional(Type.Literal(true)) })),
 });
 export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
 

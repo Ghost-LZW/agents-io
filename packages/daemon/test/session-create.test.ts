@@ -912,6 +912,69 @@ describe('presets (features presets, session.create.preset)', () => {
     expect(await w.gw.createSession({ opId: 'pp-9', preset: 'p' }, clientKeyOrigin('k1'))).toMatchObject({ ok: false, code: 'forbidden' });
   });
 
+  it('the owner\'s create that names no preset, harness, provider or model is filled from the default preset, the machine\'s before all machines\', and says so; one that names any, anyone else\'s, and unreadable presets are not #session.create.preset.default', async () => {
+    const box = boxA({ features: ['query', 'run.settings'] });
+    const w = await daemon({ raw: granted(['box-a'], '*'), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    expect(await c.features()).toEqual(expect.arrayContaining(['session.create.preset.default']));
+    const save = async (preset: Record<string, unknown>) => expect((await frame(c, { type: 'presets.save', preset })).ok).toBe(true);
+    const run = async (opId: string, args: Record<string, unknown>) => {
+      const r = await frame(c, { type: 'session.create', opId, ...args, input: text('hi') });
+      expect(r.error).toBeUndefined();
+      const answer = r.value as SessionCreateAnswer;
+      expect(errors(SessionCreateAnswer, answer)).toEqual([]);
+      await until(() => w.gw.hub.log.read(answer.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+      return { answer, run: w.harness.sessions.at(-1)!.args.run };
+    };
+    // None saved as a default: as before (the agent's own instance and model).
+    await save({ name: 'quiet', scope: {}, kind: 'claude-code', model: 'id:quiet-model' });
+    let made = await run('pd-0', {});
+    expect(made.answer.preset).toBeUndefined();
+    expect(made.run).toMatchObject({ model: 'sonnet' });
+    // The all-machines default.
+    await save({ name: 'all', scope: {}, kind: 'claude-code', model: 'id:all-model', effort: 'low', default: true });
+    made = await run('pd-1', {});
+    expect(made.answer.preset).toEqual({ name: 'all', default: true });
+    expect(made.run).toMatchObject({ model: 'all-model', effort: 'low' });
+    // This machine's default over it; what the create gives itself still wins.
+    await save({ name: 'here', scope: { machine: 'local' }, kind: 'claude-code', model: 'id:here-model', effort: 'low', settings: { 'permissions.defaultMode': 'plan' }, default: true });
+    made = await run('pd-2', { effort: 'high', settings: { model: 'own' } });
+    expect(made.answer.preset).toEqual({ name: 'here', machine: 'local', default: true });
+    expect(made.answer.placement).toMatchObject({ machine: 'local', model: 'here-model', effort: 'high' });
+    expect(made.run).toMatchObject({ model: 'here-model', effort: 'high', settings: { 'permissions.defaultMode': 'plan', model: 'own' } });
+    // Another machine without its own default: the all-machines one.
+    const there = await frame(c, { type: 'session.create', opId: 'pd-3', machine: 'box-a', input: text('there') });
+    expect(there.error).toBeUndefined();
+    expect(there.value).toMatchObject({ preset: { name: 'all', default: true }, placement: { machine: 'box-a', effort: 'low' } });
+    // A create that names a model, a harness or a preset chooses itself.
+    made = await run('pd-4', { model: 'id:mine' });
+    expect(made.answer.preset).toBeUndefined();
+    expect(made.run.model).toBe('mine');
+    expect(made.run.effort).toBeUndefined();
+    made = await run('pd-5', { harness: 'cc' });
+    expect(made.answer.preset).toBeUndefined();
+    expect(made.run).toMatchObject({ model: 'sonnet' });
+    made = await run('pd-6', { preset: 'quiet' });
+    expect(made.answer.preset).toEqual({ name: 'quiet' });
+    expect(made.run).toMatchObject({ model: 'quiet-model' });
+    // Not the owner: never filled from the owner's default.
+    const shown = await box.kernel().sessions.create({ opId: 'pd-7', sessionKey: 'display:y', input: text('hi') }, DISPLAY);
+    expect(shown).toMatchObject({ ok: true });
+    expect((shown as { value: SessionCreateAnswer }).value.preset).toBeUndefined();
+    await until(() => w.gw.hub.log.read('display:y', 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.gw.hub.log.read('display:y', 0).find((e) => e.body.t === 'turn.started')!.body).toMatchObject({ run: { model: 'sonnet' } });
+    // aio new with nothing named says which default chose.
+    const said = await cli(['new', '--socket', w.config.socketPath, 'hi']);
+    expect(said.code, said.err).toBe(0);
+    expect(said.err).toContain('from the default preset here (machine local)');
+    expect(w.harness.sessions.at(-1)!.args.run).toMatchObject({ model: 'here-model' });
+    // What is kept does not read: the create goes on without a preset.
+    (w.gw as unknown as { records: { setFlag(k: string, v: string | undefined): void } }).records.setFlag('presets', '[{"name":3}]');
+    made = await run('pd-8', {});
+    expect(made.answer.preset).toBeUndefined();
+    expect(made.run).toMatchObject({ model: 'sonnet' });
+  });
+
   it('aio presets saves, lists and removes one (a credential by @name); aio new --preset creates from it; refusals exit with their code first #presets #session.create.preset', async () => {
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
     const sock = ['--socket', w.config.socketPath];

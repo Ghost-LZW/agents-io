@@ -15,6 +15,7 @@ import {
   savePreset,
   removePreset,
   presetFor,
+  defaultPresetFor,
   scopeText,
   SavedPresets as SavedPresetsSchema,
   type Preset,
@@ -756,6 +757,32 @@ function ownRunSettings(o: RunOverride): { settings?: Record<string, unknown>; e
 }
 
 /** What a run's settings and variables are, as one string: a turn carrying others reopens the harness (`Gateway.openLane`'s `harnessFor`). */
+/**
+ * Feature `session.create.preset`: `given` filled from saved preset `p` (moved to `moveTo`, a machine): its
+ * `model`, `harness` (not over an `instance:` model the create names), `provider`, `effort` and `aliases`
+ * where the create gives none; its `settings` and `env` under the create's own, key by key.
+ */
+function filledFromPreset(given: SessionCreateArgs, p: Preset, moveTo?: string): SessionCreateArgs {
+  const settings = { ...(p.settings ?? {}), ...(given.settings ?? {}) };
+  const env = { ...(p.env ?? {}), ...(given.env ?? {}) };
+  const harness = given.harness ?? (given.model?.startsWith('instance:') ? undefined : p.instance);
+  const model = given.model ?? p.model;
+  const provider = given.provider ?? p.provider;
+  const effort = given.effort ?? p.effort;
+  const aliases = given.aliases ?? p.aliases;
+  return {
+    ...given,
+    ...(moveTo !== undefined ? { machine: moveTo } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(harness !== undefined ? { harness } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(aliases !== undefined ? { aliases } : {}),
+    ...(Object.keys(settings).length ? { settings } : {}),
+    ...(Object.keys(env).length ? { env } : {}),
+  };
+}
+
 const settingsPrint = (run: RunSpec | undefined): string => (run && (hasRunSettings(run) || run.provider !== undefined) ? JSON.stringify([run.settings ?? {}, run.env ?? {}, ...(run.provider !== undefined ? [run.provider] : [])]) : '');
 
 /** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
@@ -763,6 +790,8 @@ interface PlacePlan {
   ok: true;
   agent: AgentConfig;
   place: PlaceRecord;
+  /** Feature `session.create.preset`: the saved preset the create was filled from (`default`: named by none, its scope's default). */
+  preset?: NonNullable<SessionCreateAnswer['preset']>;
   /** This machine's directory, by realpath (the session's launch). */
   localCwd?: string;
   /** The directory as shown (home shortened). */
@@ -15726,8 +15755,8 @@ ${a.summary}` }],
       }
     }
     const placement = this.placement(sessionKey);
-    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${pane.hosting === 'pane' || (pane.hosting === undefined && this.placeRecord(sessionKey)?.pane) ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
-    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane } satisfies SessionCreateAnswer };
+    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.preset ? `, ${plan.preset.default ? 'default ' : ''}preset ${plan.preset.name}` : ''}${pane.hosting === 'pane' || (pane.hosting === undefined && this.placeRecord(sessionKey)?.pane) ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
+    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane, ...(created && plan?.preset ? { preset: plan.preset } : {}) } satisfies SessionCreateAnswer };
   }
 
   /** Whether this session has ever started a pane-hosted binding (never switch a previously-running pane session to headless). */
@@ -15925,14 +15954,23 @@ ${a.summary}` }],
     // A model name's configured preset (`preset:<name>`, or a bare name that is one).
     const modelPresetOf = (model: string | undefined) =>
       model === undefined || /^(instance|id|catalog):/.test(model) ? undefined : this.namedRuns.get(model.startsWith('preset:') ? model.slice(7) : model);
-    // Feature `session.create.preset`: a saved preset fills what the create does not give (the owner's alone).
+    // Feature `session.create.preset`: a saved preset fills what the create does not give (the owner's alone); named,
+    // or (`session.create.preset.default`) the default one when the owner's create names no preset, harness, provider or model.
     let args = given;
     let preset: Preset | undefined;
+    let presetDefault = false;
+    const presetMachine = remoteLaunchOf(c.harnesses[modelPresetOf(given.model)?.harness ?? ''])?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE;
     if (given.preset !== undefined) {
-      const r = this.withPreset(given, origin, remoteLaunchOf(c.harnesses[modelPresetOf(given.model)?.harness ?? ''])?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE);
+      const r = this.withPreset(given, origin, presetMachine);
       if (!r.ok) return r;
       args = r.args;
       preset = r.preset;
+    } else {
+      preset = this.defaultPresetOf(given, origin, presetMachine);
+      if (preset) {
+        args = filledFromPreset(given, preset);
+        presetDefault = true;
+      }
     }
     const modelPreset = modelPresetOf(args.model);
     const modelPresetInst = modelPreset ? c.harnesses[modelPreset.harness] : undefined;
@@ -16354,7 +16392,8 @@ ${a.summary}` }],
       });
       if (refused) return refused;
     }
-    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}), ...(notes.length ? { notes } : {}) };
+    const presetSaid = preset ? { name: preset.name, ...(preset.scope.machine !== undefined ? { machine: preset.scope.machine } : {}), ...(presetDefault ? { default: true as const } : {}) } : undefined;
+    return { ok: true, agent, place, ...(presetSaid ? { preset: presetSaid } : {}), ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}), ...(notes.length ? { notes } : {}) };
   }
 
   /**
@@ -16387,25 +16426,21 @@ ${a.summary}` }],
       p = elsewhere[0]!;
       moveTo = p.scope.machine;
     }
-    const settings = { ...(p.settings ?? {}), ...(given.settings ?? {}) };
-    const env = { ...(p.env ?? {}), ...(given.env ?? {}) };
-    const harness = given.harness ?? (given.model?.startsWith('instance:') ? undefined : p.instance);
-    const model = given.model ?? p.model;
-    const provider = given.provider ?? p.provider;
-    const effort = given.effort ?? p.effort;
-    const aliases = given.aliases ?? p.aliases;
-    const args: SessionCreateArgs = {
-      ...given,
-      ...(moveTo !== undefined ? { machine: moveTo } : {}),
-      ...(model !== undefined ? { model } : {}),
-      ...(harness !== undefined ? { harness } : {}),
-      ...(provider !== undefined ? { provider } : {}),
-      ...(effort !== undefined ? { effort } : {}),
-      ...(aliases !== undefined ? { aliases } : {}),
-      ...(Object.keys(settings).length ? { settings } : {}),
-      ...(Object.keys(env).length ? { env } : {}),
-    };
-    return { ok: true, args, preset: p };
+    return { ok: true, args: filledFromPreset(given, p, moveTo), preset: p };
+  }
+
+  /**
+   * Feature `session.create.preset.default`: the default preset a create that names none is filled from:
+   * only the owner's (no client key), only when it names no harness, provider or model either (what it
+   * names is its choice); for the create's machine (`given.machine`, else `machine`), that machine's
+   * default, else the all-machines one. None when none is saved, or what is kept does not read (said
+   * in the log once; the create goes on without it).
+   */
+  private defaultPresetOf(given: SessionCreateArgs, origin: Origin, machine: string): Preset | undefined {
+    if (given.preset !== undefined || given.harness !== undefined || given.provider !== undefined || given.model !== undefined) return undefined;
+    if (!(origin.principal?.labels ?? []).includes(OWNER_LABEL) || clientKeyIdOfOrigin(origin) !== undefined) return undefined;
+    const saved = this.savedPresets();
+    return saved.unreadable === undefined ? defaultPresetFor(saved.presets, given.machine ?? machine) : undefined;
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
@@ -16817,7 +16852,7 @@ ${a.summary}` }],
         const h = plan.hosting;
         // Feature `session.pane`: the tab opens with the topic's first message (its initial prompt), or why it runs headless.
         const pane = h?.pane ? ` · in a new herdr tab on ${p?.machine ?? 'its machine'} with your next message (read only from here: type in that tab)` : h && 'skipped' in h && h.skipped ? ` · headless (${h.skipped.message.replace(/; started headless$/, '')})` : '';
-        return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${pane}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
+        return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${plan.preset ? ` · ${plan.preset.default ? 'default ' : ''}preset ${plan.preset.name}` : ''}${pane}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
       },
     };
   }
