@@ -98,6 +98,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         providerMessageIds: ['raw-1', 'raw-2'],
         providerThreadId: 'th-1',
         providerConversationId: 'conv-canon',
+        providerPerson: { channelUserId: 'u-canon', displayName: 'Ann' },
       },
     });
   }
