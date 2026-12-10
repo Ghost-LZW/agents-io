@@ -2127,6 +2127,9 @@
                         "starting": {
                           "type": "boolean"
                         },
+                        "typeAhead": {
+                          "type": "boolean"
+                        },
                         "parent": {
                           "minLength": 1,
                           "type": "string"
