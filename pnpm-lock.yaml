@@ -18,6 +18,19 @@ importers:
         specifier: ^3.2.0
         version: 3.2.7(@types/node@24.19.1)
 
+  channel/alertmanager:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+    devDependencies:
+      '@agents-io/testkit':
+        specifier: workspace:*
+        version: link:../../packages/testkit
+
   channel/http-webhook:
     dependencies:
       '@agents-io/protocol':
@@ -267,6 +280,9 @@ importers:
       '@agentclientprotocol/sdk':
         specifier: ^2.9.1
         version: 2.9.1(zod@4.6.5)
+      '@agents-io/channel-alertmanager':
+        specifier: workspace:*
+        version: link:../../channel/alertmanager
       '@agents-io/channel-http-webhook':
         specifier: workspace:*
         version: link:../../channel/http-webhook
