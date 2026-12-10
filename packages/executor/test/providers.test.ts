@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -177,7 +177,9 @@ describe('asking a provider', () => {
       const url = (req.url ?? '').startsWith('http') ? (req.url ?? '') : `http://${req.headers.host}${req.url ?? ''}`;
       seen.push({ url, ...(typeof req.headers.authorization === 'string' ? { auth: req.headers.authorization } : {}) });
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify(answer(url, req.headers)));
+      const a = answer(url, req.headers) as { __status?: number };
+      if (typeof a?.__status === 'number') res.statusCode = a.__status;
+      res.end(JSON.stringify(a));
     });
     s.on('connect', (_req, socket) => {
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
@@ -206,6 +208,67 @@ describe('asking a provider', () => {
     expect(r.models.message).toBeUndefined();
     expect(r.models).toMatchObject({ state: 'ok', ids: [{ id: 'gemini-3.8-flash-high' }] });
     expect(px.seen[0]).toEqual({ url: 'http://gateway.invalid/v1/models', auth: `Bearer ${SECRET}` });
+  });
+
+  it("asks a Codex provider with the token its auth command prints, kept as Codex keeps it and asked again on a 401", async () => {
+    const home = fakeHome();
+    const TOKEN = 'tok-from-command-0123456789abcdef';
+    const runs = join(home, 'auth-runs');
+    // The command prints a new token each run (its run's number after it) and notes each run, with the cwd and a variable it got.
+    writeFileSync(
+      join(home, 'print-token'),
+      `#!${process.execPath}\nconst fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), region: process.env.GW_REGION ?? null, args: process.argv.slice(2) }) + '\\n');\nconst n = fs.readFileSync(${JSON.stringify(runs)}, 'utf8').trim().split('\\n').length;\nprocess.stdout.write('  ${TOKEN}-' + n + '\\n');\n`,
+      { mode: 0o755 },
+    );
+    mkdirSync(join(home, '.codexcmd'), { recursive: true });
+    writeFileSync(
+      join(home, '.codexcmd', 'config.toml'),
+      ['model_provider = "gw"', '', '[model_providers.gw]', 'name = "GW"', 'base_url = "http://gateway.invalid/v1"', 'wire_api = "responses"', 'query_params = { api-version = "2026-01-01" }', '', '[model_providers.gw.auth]', `command = "${join(home, 'print-token')}"`, 'args = ["--audience", "gw"]', 'timeout_ms = 4000', 'refresh_interval_ms = 600000'].join('\n'),
+    );
+    let refuse = false;
+    const px = await proxy((_url, h) => (refuse && h.authorization === `Bearer ${TOKEN}-1` ? { __status: 401, error: { message: 'invalid or missing API key' } } : { object: 'list', data: [{ id: 'gw-model' }] }));
+    const ctx = ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: 'localhost', CODEX_HOME: join(home, '.codexcmd'), GW_REGION: 'eu' });
+    const p = findProviders({ ...ctx, schemas: { ...ctx.schemas, codex: codexHarnessModule.settings } }).find((x) => x.report.id === 'codex:~/.codexcmd')!;
+    expect(p.report).toMatchObject({ access: 'gateway', keyFrom: 'auth command', baseUrl: 'http://gateway.invalid/v1' });
+    expect(JSON.stringify(p.report)).not.toContain('--audience');
+    const r = await askProvider(p);
+    expect(r.models.message).toBeUndefined();
+    expect(r.models).toMatchObject({ state: 'ok', ids: [{ id: 'gw-model' }], via: 'GET http://gateway.invalid/v1/models' });
+    expect(px.seen[0]).toEqual({ url: 'http://gateway.invalid/v1/models?api-version=2026-01-01', auth: `Bearer ${TOKEN}-1` });
+    expect(JSON.stringify(r)).not.toContain(TOKEN);
+    const seen = readFileSync(runs, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { cwd: string; region: string | null; args: string[] });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ cwd: realpathSync(join(home, '.codexcmd')), region: 'eu', args: ['--audience', 'gw'] });
+    // Within refresh_interval_ms the token is kept: no second run.
+    await askProvider(p);
+    expect(readFileSync(runs, 'utf8').trim().split('\n')).toHaveLength(1);
+    // A 401 runs the command again, once, and asks with the new token.
+    refuse = true;
+    const again = await askProvider(p);
+    expect(again.models).toMatchObject({ state: 'ok' });
+    expect(readFileSync(runs, 'utf8').trim().split('\n')).toHaveLength(2);
+    expect(px.seen.at(-1)?.auth).toBe(`Bearer ${TOKEN}-2`);
+  });
+
+  it('says how an auth command failed, never what it printed; takes experimental_bearer_token as written', async () => {
+    const home = fakeHome();
+    mkdirSync(join(home, '.codexbad'), { recursive: true });
+    writeFileSync(join(home, '.codexbad', 'fail.sh'), '#!/bin/sh\necho half-a-token\necho "not signed in" >&2\nexit 3\n', { mode: 0o755 });
+    writeFileSync(
+      join(home, '.codexbad', 'config.toml'),
+      ['model_provider = "bad"', '', '[model_providers.bad]', 'base_url = "http://gateway.invalid/v1"', '[model_providers.bad.auth]', 'command = "./fail.sh"', '', '[model_providers.fixed]', 'base_url = "http://gateway.invalid/v1"', `experimental_bearer_token = "${SECRET}"`].join('\n'),
+    );
+    const px = await proxy(() => ({ data: [{ id: 'm' }] }));
+    const ps = findProviders(ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: 'localhost', CODEX_HOME: join(home, '.codexbad') }));
+    const bad = await askProvider(ps.find((x) => x.report.id === 'codex:~/.codexbad')!);
+    expect(bad.models).toMatchObject({ state: 'failed', message: 'the auth command `./fail.sh` exited with status 3: not signed in' });
+    expect(JSON.stringify(bad)).not.toContain('half-a-token');
+    expect(px.seen).toHaveLength(0);
+    const fixed = ps.find((x) => x.report.id === 'codex:~/.codexbad#fixed')!;
+    expect(fixed.report.keyFrom).toBe('experimental_bearer_token');
+    expect(JSON.stringify(fixed.report)).not.toContain(SECRET);
+    expect((await askProvider(fixed)).models).toMatchObject({ state: 'ok' });
+    expect(px.seen[0]?.auth).toBe(`Bearer ${SECRET}`);
   });
 
   it("asks Claude Code itself for a subscription's menu, plan and usage (initialize, get_usage), with the home's environment", async () => {
