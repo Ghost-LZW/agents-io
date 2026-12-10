@@ -113,7 +113,7 @@ describe('aio skill CLI consistency #SK-1', () => {
         expect(help!, `daemon help for ${inv.cmd} documents subcommand ${inv.sub}`).toContain(inv.sub);
       }
       for (const flag of inv.flags) {
-        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : undefined;
+        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : flag === '--kind' ? 'problem' : undefined;
         const argv = flagVal ? [inv.cmd, flag, flagVal] : [inv.cmd, flag];
         expect(() => parseCli(argv), `daemon parseCli accepts ${flag} on ${inv.cmd}`).not.toThrow();
         expect(help!, `daemon help for ${inv.cmd} documents ${flag}`).toContain(flag);
@@ -123,7 +123,7 @@ describe('aio skill CLI consistency #SK-1', () => {
       expect(reachCli.commands.has(inv.cmd), `reach-cli REACH_CLI_COMMANDS includes ${inv.cmd} (from "${inv.raw}")`).toBe(true);
       expect(reachCliSrc, `reach-cli.ts handles case '${inv.cmd}'`).toContain(`case '${inv.cmd}':`);
       if (inv.sub && !targetWord) {
-        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toContain(`case '${inv.sub}':`);
+        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toMatch(new RegExp(`case '${inv.sub}':|sub [!=]== '${inv.sub}'`));
       }
       for (const flag of inv.flags) {
         const optName = flag.slice(2);

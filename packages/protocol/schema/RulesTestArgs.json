@@ -227,6 +227,10 @@
             }
           ]
         },
+        "letterKind": {
+          "const": "problem",
+          "type": "string"
+        },
         "riskLevel": {
           "anyOf": [
             {

@@ -14,7 +14,7 @@ Each rule in `rules[]` has:
 - **`on`**: one or more event kinds:
   - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
   - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
-- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds`, `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds` (request kinds, and the letter kind `problem` for `on: ["letter"]`: each event is filtered by the kinds of its own family, so a rule naming no letter kind takes every letter), `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
 - **`steps`**: ordered list of 1–16 timed steps:
   - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
   - `target`:

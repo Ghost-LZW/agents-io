@@ -93,6 +93,7 @@ import {
   type IoItemDestination,
   type IoItemRecord,
   type IoNoticeUpstream,
+  type LetterKind,
   type IoRuleDraft,
   type IoRuleStanding,
   type IoRuleTestSample,
@@ -2109,11 +2110,13 @@ export class Gateway {
                 ? notice.block.lastText ?? `Session finished (${notice.block.status ?? 'completed'})`
                 : undefined;
       const isOwnerPerson = owners.has(person);
+      const letterKind = notice.block.event === 'notice' ? notice.block.letterKind : undefined;
       this.ioItems.recordOutcome({
         id: `out:${notice.eventId}`,
         kind: isTell ? 'tell' : 'notice',
         at: notice.at,
         code: notice.block.event === 'notice' ? notice.block.code : notice.block.event,
+        ...(letterKind !== undefined ? { letterKind } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         eventId: notice.eventId,
         ...(summary ? { summary } : {}),
@@ -11286,10 +11289,12 @@ ${a.summary}` }],
     const b = notice.block;
     let category: 'failed' | 'finished' | 'letter' | 'stalled' | 'notice' | undefined;
     let noticeCode: string | undefined;
+    let letterKind: LetterKind | undefined;
     let text = '';
     let sessionKey = notice.child;
     if (b.event === 'notice') {
       noticeCode = b.code;
+      letterKind = b.letterKind;
       text = b.text;
       if (!sessionKey && b.target) sessionKey = b.target;
       if (b.code === 'tell' || b.code === 'mail') category = 'letter';
@@ -11312,6 +11317,7 @@ ${a.summary}` }],
       category,
       sessionKey,
       ...(noticeCode !== undefined ? { noticeCode } : {}),
+      ...(letterKind !== undefined ? { letterKind } : {}),
       text,
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(notice.wait !== null ? { fromWait: true } : {}),
@@ -11323,6 +11329,7 @@ ${a.summary}` }],
         kind: category === 'letter' ? 'tell' : 'notice',
         at: notice.at,
         code: noticeCode ?? category,
+        ...(letterKind !== undefined ? { letterKind } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         eventId: notice.eventId,
         summary: text,

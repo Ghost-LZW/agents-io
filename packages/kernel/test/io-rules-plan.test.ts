@@ -824,6 +824,25 @@ describe('io-rules-plan', () => {
     expect(quietPlan.plan.allowsHeadlessUpgrade).toBe(false);
   });
 
+  it('when.kinds names letter kinds too: each event is filtered by the kinds of its own family', () => {
+    expect(validateRuleDraft({ id: 'p', on: ['request'], when: { kinds: ['problem'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'p', on: ['letter'], when: { kinds: ['nonsense' as 'problem'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
+    const mk = (draft: IoRuleDraft): LegacyLoweredIoRule => {
+      const v = validateRuleDraft(draft);
+      if (!v.ok) throw new Error(v.message);
+      return { ...v.value, source: 'config', createdBy: 'owner:alice', createdAt: 0 };
+    };
+    const problems = mk({ id: 'problems', on: ['letter'], when: { kinds: ['problem'] }, steps: [{ target: { kind: 'channel', channel: 'c', conversationId: 'p' } }] });
+    const letters = mk({ id: 'letters', on: ['letter'], steps: [{ target: { kind: 'channel', channel: 'c', conversationId: 'l' } }] });
+    // A rule naming request kinds and a letter kind: requests by their kinds, letters by theirs.
+    const both = mk({ id: 'both', on: ['request', 'letter'], when: { kinds: ['question', 'problem'] }, steps: [{ target: { kind: 'channel', channel: 'c', conversationId: 'b' } }] });
+    const ids = (sample: Parameters<typeof planIoEvent>[1]) => planIoEvent([problems, letters, both], sample).matched.map((m) => m.ruleId).sort();
+    expect(ids({ event: 'letter', sessionKey: 'w:1', isOwner: true })).toEqual(['letters']);
+    expect(ids({ event: 'letter', sessionKey: 'w:1', letterKind: 'problem', isOwner: true })).toEqual(['both', 'letters', 'problems']);
+    expect(ids({ event: 'question', sessionKey: 'w:1', requestKind: 'question', isOwner: true })).toEqual(['both']);
+    expect(ids({ event: 'approval', sessionKey: 'w:1', requestKind: 'tool_approval', isOwner: true })).toEqual([]);
+  });
+
   it('handles mixed request+notice rules cleanly on both request and notice dispatch #RQ-7 #FD-1', () => {
     const validated = validateRuleDraft({
       id: 'mixed-req-fail',

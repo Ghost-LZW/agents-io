@@ -362,6 +362,10 @@
                 }
               ]
             },
+            "letterKind": {
+              "const": "problem",
+              "type": "string"
+            },
             "end": {
               "type": "object",
               "required": [

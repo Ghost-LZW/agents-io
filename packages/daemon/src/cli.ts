@@ -7,7 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -19,6 +19,7 @@ import {
   EXEC_RPC_LIMITS,
   IO_ITEM_KINDS,
   ITEMS_LIMIT_MAX,
+  LETTER_KINDS,
   LISTEN_CHANNELS,
   LISTEN_KINDS,
   READ_PAGE_LIMIT_DEFAULT,
@@ -149,7 +150,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
@@ -159,7 +160,7 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
-  aio items     [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
+  aio items     [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]
                                                                       (the IO item record, newest first, including items that went to nobody: an owner
                                                                        sees every item; inside a session, the items of that session only (what it sent,
                                                                        received, or was read by; --session may only name it); --kind read: who read
@@ -172,9 +173,10 @@ local ends (as the local principal)
                                                                        listeners expire)
   aio agents    [--json]                                              (the sessions you can reach, one line each; \`you\` marks yours;
                                                                        --json: AgentsListAnswer; 69 older daemon, 77 forbidden)
-  aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
+  aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session, or target \`owner\`
                                                                        to write a one-line letter (<=200 chars) delivered by the owner's rules;
+                                                                       --kind problem: the letter reports what is wrong with your task or environment;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
                                                                        exit 0 delivered/queued, 65 unknown_recipient/self/bad_request, 75 rate/loop, 77 shared_session/forbidden)
   aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
@@ -555,6 +557,7 @@ export function parseCli(argv: string[]): CliArgs {
         'new-context': { type: 'boolean' },
         on: { type: 'string' },
         kind: { type: 'string' },
+        'letter-kind': { type: 'string' },
         for: { type: 'string' },
         child: { type: 'string' },
         waiter: { type: 'string' },
@@ -2295,7 +2298,7 @@ export { formatItemLines };
 async function itemsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) {
     throw new ConfigError(
-      'usage: aio items [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
+      'usage: aio items [--since <ts|dur>] [--until <ts|dur>] [--kind <k[,k2]>] [--letter-kind problem] [--session <key>] [--addressee <target>] [--nobody] [--limit <n>] [--cursor <c>] [--json]',
     );
   }
   const rawLimit = str(a, 'limit');
@@ -2334,6 +2337,10 @@ async function itemsCmd(a: CliArgs): Promise<number> {
   if (addressee !== undefined && addressee.length === 0) throw new ConfigError('aio items: --addressee must be non-empty');
   const cursor = str(a, 'cursor');
   if (cursor !== undefined && cursor.length === 0) throw new ConfigError('aio items: --cursor must be non-empty');
+  const letterKind = str(a, 'letter-kind');
+  if (letterKind !== undefined && !(LETTER_KINDS as readonly string[]).includes(letterKind)) {
+    throw new ConfigError(`aio items: --letter-kind must be one of ${LETTER_KINDS.join(', ')}`);
+  }
   const q: ItemsListQuery = {
     ...(since !== undefined ? { since } : {}),
     ...(until !== undefined ? { until } : {}),
@@ -2342,6 +2349,7 @@ async function itemsCmd(a: CliArgs): Promise<number> {
     ...(sessionKey !== undefined ? { sessionKey } : {}),
     ...(addressee !== undefined ? { addressee } : {}),
     ...(a.values.nobody === true ? { nobody: true } : {}),
+    ...(letterKind !== undefined ? { letterKind: letterKind as LetterKind } : {}),
     ...(limit !== undefined ? { limit } : {}),
     ...(cursor !== undefined ? { cursor } : {}),
   };
@@ -2912,6 +2920,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         'caller-waiting': { type: 'boolean' },
         'no-caller-waiting': { type: 'boolean' },
         'req-kind': { type: 'string' },
+        'letter-kind': { type: 'string' },
         risk: { type: 'string' },
         'duration-ms': { type: 'string' },
         secret: { type: 'boolean' },
@@ -2934,7 +2943,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     '  aio rules add --file <json|-> [--json]\n' +
     '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3102,12 +3111,12 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         else if (values['no-waiter'] === true) when.hasWaiter = false;
         const kindsRaw = splitMulti(values.kinds, '--kinds');
         if (kindsRaw.length > 0) {
-          const kinds: RequestKind[] = [];
+          const kinds: IoRuleKind[] = [];
           for (const k of kindsRaw) {
-            if (!VALID_REQUEST_KINDS.has(k as RequestKind)) {
-              throw new ConfigError(`aio rules add: invalid kind ${JSON.stringify(k)} in --kinds`);
+            if (!VALID_REQUEST_KINDS.has(k as RequestKind) && !(LETTER_KINDS as readonly string[]).includes(k)) {
+              throw new ConfigError(`aio rules add: invalid kind ${JSON.stringify(k)} in --kinds (a request kind, or a letter kind: ${LETTER_KINDS.join(', ')})`);
             }
-            if (!kinds.includes(k as RequestKind)) kinds.push(k as RequestKind);
+            if (!kinds.includes(k as IoRuleKind)) kinds.push(k as IoRuleKind);
           }
           when.kinds = kinds;
         }
@@ -3246,6 +3255,14 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         }
         requestKind = rk as RequestKind;
       }
+      let letterKind: LetterKind | undefined;
+      if (typeof values['letter-kind'] === 'string') {
+        const lk = values['letter-kind'].trim();
+        if (!(LETTER_KINDS as readonly string[]).includes(lk)) {
+          throw new ConfigError(`aio rules test: invalid --letter-kind ${JSON.stringify(lk)} (${LETTER_KINDS.join(', ')})`);
+        }
+        letterKind = lk as LetterKind;
+      }
       let riskLevel: RequestRiskLevel | undefined;
       if (typeof values.risk === 'string') {
         const rl = values.risk.trim();
@@ -3293,6 +3310,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(values['caller-waiting'] === true ? { callerWaiting: true } : {}),
           ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
           ...(requestKind !== undefined ? { requestKind } : {}),
+          ...(letterKind !== undefined ? { letterKind } : {}),
           ...(riskLevel !== undefined ? { riskLevel } : {}),
           ...(values.secret === true ? { hasSecretQuestion: true } : {}),
           ...(values.observed === true ? { isObservedScreenCard: true } : {}),
@@ -4790,13 +4808,20 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
 }
 
 /**
- * `aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]`
- * Fire-and-forget notice (`expect: "none"`). Never requires a waiter.
+ * `aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]`
+ * Fire-and-forget notice (`expect: "none"`). Never requires a waiter. `--kind`: a letter to the owner's kind.
  */
 async function tellCmd(a: CliArgs): Promise<number> {
   const [target, ...words] = a.rest;
   const line = words.join(' ').trim();
-  if (!target || !line) throw new ConfigError('usage: aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]');
+  if (!target || !line) throw new ConfigError('usage: aio tell <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--kind problem] [--json]');
+  const letterKind = str(a, 'kind');
+  if (letterKind !== undefined) {
+    if (!(LETTER_KINDS as readonly string[]).includes(letterKind)) {
+      throw new ConfigError(`aio tell: --kind must be one of ${LETTER_KINDS.join(', ')}`);
+    }
+    if (target !== 'owner') throw new ConfigError('aio tell: --kind is for a letter to the owner (aio tell owner --kind problem "<line>")');
+  }
   const hopStr = str(a, 'hop');
   const hop = hopStr !== undefined ? Number(hopStr) : undefined;
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
@@ -4815,6 +4840,7 @@ async function tellCmd(a: CliArgs): Promise<number> {
       ...(str(a, 'from') !== undefined ? { from: str(a, 'from')! } : {}),
       ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
       ...(hop !== undefined ? { hop } : {}),
+      ...(letterKind !== undefined ? { kind: letterKind as LetterKind } : {}),
     });
     if (a.values.json) print(r);
     else {

@@ -3,6 +3,7 @@ import {
   IO_ITEM_KINDS,
   ITEMS_LIMIT_DEFAULT,
   ITEMS_LIMIT_MAX,
+  LETTER_KINDS,
   redactLine,
   type FeedDelivery,
   type IoItemDestination,
@@ -12,6 +13,7 @@ import {
   type IoNoticeUpstream,
   type ItemsListAnswer,
   type ItemsListQuery,
+  type LetterKind,
   type Origin,
   type RouteExplanation,
   type WaitNotice,
@@ -52,6 +54,8 @@ export interface IoItemOutcomeInput {
   rules: readonly string[];
   destinations: readonly IoItemDestination[];
   upstream?: IoNoticeUpstream;
+  /** A letter to the owner with a kind (`problem`). */
+  letterKind?: LetterKind;
   /** Reason used when `destinations` has no positive delivery and no explicit `nobody` entry. */
   nobodyReason?: string;
 }
@@ -92,6 +96,7 @@ interface RawOutcomeRow {
   destinations_json: string;
   went_to_nobody: number;
   upstream_json: string | null;
+  letter_kind?: string | null;
 }
 
 interface RawExplainRow {
@@ -182,6 +187,12 @@ interface SourceStream {
 }
 
 const VALID_KINDS: ReadonlySet<string> = new Set(IO_ITEM_KINDS);
+const VALID_LETTER_KINDS: ReadonlySet<string> = new Set(LETTER_KINDS);
+
+/** A stored or carried letter kind, when it is one this version knows. */
+function letterKindOf(v: unknown): LetterKind | undefined {
+  return typeof v === 'string' && VALID_LETTER_KINDS.has(v) ? (v as LetterKind) : undefined;
+}
 
 function hasTable(db: DatabaseSync, name: string): boolean {
   try {
@@ -530,15 +541,15 @@ export class IoItemStore {
     this.q = {
       getOutcome: p(`
         SELECT id, kind, at, code, session_key, request_id, event_id, summary,
-               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
         FROM io_item_outcomes
         WHERE id = ?
       `),
       upsertOutcome: p(`
         INSERT INTO io_item_outcomes (
           id, kind, at, code, session_key, request_id, event_id, summary,
-          from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           code = COALESCE(io_item_outcomes.code, excluded.code),
           session_key = COALESCE(io_item_outcomes.session_key, excluded.session_key),
@@ -549,13 +560,14 @@ export class IoItemStore {
           rule_ids_json = excluded.rule_ids_json,
           destinations_json = excluded.destinations_json,
           went_to_nobody = excluded.went_to_nobody,
-          upstream_json = COALESCE(excluded.upstream_json, io_item_outcomes.upstream_json)
+          upstream_json = COALESCE(excluded.upstream_json, io_item_outcomes.upstream_json),
+          letter_kind = COALESCE(io_item_outcomes.letter_kind, excluded.letter_kind)
       `),
       pruneOutcomes: p('DELETE FROM io_item_outcomes WHERE at < ?'),
       hasOutcomeEventId: p('SELECT 1 AS x FROM io_item_outcomes WHERE event_id = ? LIMIT 1'),
       outcomeByEventId: p(`
         SELECT id, kind, at, code, session_key, request_id, event_id, summary,
-               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+               from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
         FROM io_item_outcomes
         WHERE event_id = ?
         LIMIT 1
@@ -596,6 +608,11 @@ export class IoItemStore {
       CREATE INDEX IF NOT EXISTS io_item_outcomes_nobody ON io_item_outcomes (went_to_nobody, at DESC);
       CREATE INDEX IF NOT EXISTS io_item_outcomes_event ON io_item_outcomes (event_id);
     `);
+    // A letter's kind (`problem`): added in place, so an older reader of the same file still reads it (TS-7).
+    const cols = this.d.recordsDb.prepare('PRAGMA table_info(io_item_outcomes)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'letter_kind')) {
+      this.d.recordsDb.exec('ALTER TABLE io_item_outcomes ADD COLUMN letter_kind TEXT');
+    }
     // Strictly-additive read indexes on composed source tables (TS-7 rollback-safe).
     if (hasTable(this.d.recordsDb, 'feed_deliveries')) {
       this.d.recordsDb.exec(`
@@ -666,6 +683,7 @@ export class IoItemStore {
     const summary = cleanSummary(input.summary) ?? (prev?.summary ?? undefined);
     const at = prev ? prev.at : input.at;
     const upstream = input.upstream ?? (prev?.upstream_json ? safeJson<IoNoticeUpstream | undefined>(prev.upstream_json, undefined) : undefined);
+    const letterKind = letterKindOf(prev?.letter_kind) ?? input.letterKind;
 
     this.q.upsertOutcome.run(
       input.id,
@@ -681,6 +699,7 @@ export class IoItemStore {
       JSON.stringify(destinations),
       wentToNobody ? 1 : 0,
       upstream ? JSON.stringify(upstream) : null,
+      letterKind ?? null,
     );
 
     if (++this.writeCount % PRUNE_EVERY === 0) {
@@ -705,6 +724,7 @@ export class IoItemStore {
       destinations,
       wentToNobody,
       ...(upstream !== undefined ? { upstream } : {}),
+      ...(letterKind !== undefined ? { letterKind } : {}),
     };
     this.emit(record);
     return record;
@@ -785,6 +805,7 @@ export class IoItemStore {
       rules: notice.wait ? [`wait:${notice.wait}`] : [],
       destinations: [{ kind: 'inbox', principal, outcome: 'delivered', seq: notice.seq }],
       wentToNobody: false,
+      ...(notice.block.event === 'notice' && notice.block.letterKind !== undefined ? { letterKind: notice.block.letterKind } : {}),
     });
   }
 
@@ -849,7 +870,13 @@ export class IoItemStore {
         kindSet.add(k);
       }
     }
-    const wantKind = (k: IoItemKind): boolean => kindSet.size === 0 || kindSet.has(k);
+    if (query.letterKind !== undefined && !VALID_LETTER_KINDS.has(query.letterKind)) {
+      return { ok: false, code: 'bad_request', message: `unknown letterKind ${JSON.stringify(query.letterKind)} (valid: ${LETTER_KINDS.join(', ')})` };
+    }
+    const letterKind = query.letterKind;
+    // A letter of a kind is a `tell` to the owner: kept as an outcome, or (before outcomes) a feed row.
+    const wantKind = (k: IoItemKind): boolean =>
+      (letterKind === undefined || k === 'tell') && (kindSet.size === 0 || kindSet.has(k));
 
     const since = query.since ?? 0;
     const until = query.until ?? Number.MAX_SAFE_INTEGER;
@@ -860,7 +887,7 @@ export class IoItemStore {
     if (wantKind('channel_message') || wantKind('webhook')) {
       streams.push(this.createExplainStream(since, until, effectiveCursor, chunkSize));
     }
-    if (wantKind('tell') || wantKind('ask')) {
+    if (letterKind === undefined && (wantKind('tell') || wantKind('ask'))) {
       streams.push(this.createListenItemsStream(since, until, effectiveCursor, chunkSize));
     }
     if (wantKind('timer')) {
@@ -873,7 +900,7 @@ export class IoItemStore {
       streams.push(this.createRemindersStream(since, until, effectiveCursor, chunkSize));
     }
     if (wantKind('notice') || wantKind('tell') || wantKind('timer') || wantKind('read')) {
-      streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey));
+      streams.push(this.createOutcomesStream(since, until, effectiveCursor, chunkSize, query.sessionKey, letterKind));
     }
     if (wantKind('notice') || wantKind('tell')) {
       streams.push(this.createWaitNoticesFallbackStream(since, until, effectiveCursor, chunkSize));
@@ -907,6 +934,7 @@ export class IoItemStore {
       if (!wantKind(candidate.kind)) continue;
       if (query.nobody === true && !candidate.wentToNobody) continue;
       if (query.nobody === false && candidate.wentToNobody) continue;
+      if (letterKind !== undefined && candidate.letterKind !== letterKind) continue;
       if (query.sessionKey !== undefined && !matchesSessionFilter(candidate, query.sessionKey)) continue;
       if (query.addressee !== undefined && !matchesAddressee(candidate, query.addressee)) continue;
 
@@ -1438,6 +1466,7 @@ export class IoItemStore {
 
     const { destinations, wentToNobody } = mergeDestinations([], rawDests);
     const kind: IoItemKind = VALID_KINDS.has(r.kind) ? (r.kind as IoItemKind) : 'notice';
+    const letterKind = letterKindOf(r.letter_kind);
 
     return {
       id: r.id,
@@ -1453,6 +1482,7 @@ export class IoItemStore {
       destinations,
       wentToNobody,
       ...(upstream !== undefined ? { upstream } : {}),
+      ...(letterKind !== undefined ? { letterKind } : {}),
     };
   }
 
@@ -1462,13 +1492,16 @@ export class IoItemStore {
     initialCursor: Cursor | undefined,
     chunkSize: number,
     sessionKey?: string,
+    letterKind?: LetterKind,
   ): SourceStream {
     let curAt = initialCursor ? Math.min(until, initialCursor.at) : until;
     let curId: string | undefined = initialCursor?.id;
-    const extraSql = sessionKey !== undefined ? 'AND (session_key = ? OR from_json LIKE ? OR destinations_json LIKE ?)' : '';
+    const extraSql =
+      (sessionKey !== undefined ? 'AND (session_key = ? OR from_json LIKE ? OR destinations_json LIKE ?)' : '') +
+      (letterKind !== undefined ? ' AND letter_kind = ?' : '');
     const stmt = this.d.recordsDb.prepare(`
       SELECT id, kind, at, code, session_key, request_id, event_id, summary,
-             from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json
+             from_json, rule_ids_json, destinations_json, went_to_nobody, upstream_json, letter_kind
       FROM io_item_outcomes
       WHERE at >= ? ${extraSql} AND (
         (? = 0 AND at <= ?)
@@ -1489,6 +1522,7 @@ export class IoItemStore {
           const likePattern = `%${sessionKey}%`;
           params.push(sessionKey, likePattern, likePattern);
         }
+        if (letterKind !== undefined) params.push(letterKind);
         params.push(mode, curAt, mode, curAt, curAt, curId ?? '', chunkSize);
         const rows = stmt.all(...params) as unknown as RawOutcomeRow[];
         if (rows.length < chunkSize) stream.exhausted = true;
@@ -1561,6 +1595,7 @@ export class IoItemStore {
           const block = safeJson<Record<string, unknown>>(r.block, {});
           const code = typeof block.code === 'string' ? block.code : r.event;
           const isTell = block.event === 'notice' && block.code === 'tell';
+          const letterKind = block.event === 'notice' ? letterKindOf(block.letterKind) : undefined;
           const sessionKey = r.child || (typeof block.target === 'string' && block.target !== 'owner' ? block.target : undefined);
           const summary =
             typeof block.text === 'string'
@@ -1620,6 +1655,7 @@ export class IoItemStore {
             rules,
             destinations,
             wentToNobody,
+            ...(letterKind !== undefined ? { letterKind } : {}),
           });
         }
         const last = rows[rows.length - 1];

@@ -2,7 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { ObservePane } from './events.js';
 import { WakeStandingKind } from './inbound.js';
 import { LISTEN_LIMITS } from './reach-local.js';
-import { Waiter } from './wait.js';
+import { LetterKind, Waiter } from './wait.js';
 
 export * from './reach-local.js';
 
@@ -200,6 +200,8 @@ export const SessionTellFields = {
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   hop: Type.Optional(Type.Integer({ minimum: 0, maximum: 64 })),
   expect: Type.Optional(Type.Literal('none')),
+  /** A letter to the owner (`target: "owner"`) only: its kind (`problem`). Refused on a tell to a session. */
+  kind: Type.Optional(LetterKind),
 };
 export const SessionTellRequest = Type.Object(SessionTellFields);
 export type SessionTellRequest = Static<typeof SessionTellRequest>;

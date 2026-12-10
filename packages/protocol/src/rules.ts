@@ -1,6 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ChannelPlace } from './places.js';
 import { RequestKind, RequestRiskLevel } from './requests.js';
+import { LetterKind } from './wait.js';
 
 export * from './rule-duration.js';
 
@@ -64,6 +65,10 @@ export const IoRuleBurst = Type.Object(
 );
 export type IoRuleBurst = Static<typeof IoRuleBurst>;
 
+/** A kind `when.kinds` names: a request's kind or a letter's. */
+export const IoRuleKind = Type.Union([RequestKind, LetterKind]);
+export type IoRuleKind = Static<typeof IoRuleKind>;
+
 export const IoRuleCondition = Type.Object(
   {
     /** Exact session keys or `prefix*` wildcards (e.g. `"worker-agent:*"`). */
@@ -82,8 +87,12 @@ export const IoRuleCondition = Type.Object(
      * not count as `true`. Set `false` to fire only when nobody else is waiting for the session.
      */
     hasWaiter: Type.Optional(Type.Boolean()),
-    /** Specific request kinds (only meaningful when `on` includes request/approval/question). */
-    kinds: Type.Optional(Type.Array(RequestKind, { minItems: 1 })),
+    /**
+     * Kinds of requests and of letters. Each event is filtered by the kinds of its own family: a request by the
+     * request kinds listed (`on` request/approval/question), a letter by the letter kinds listed (`problem`, `on`
+     * letter); a family none of whose kinds is listed is not filtered by this.
+     */
+    kinds: Type.Optional(Type.Array(IoRuleKind, { minItems: 1 })),
     /** Inclusive risk bounds evaluated against `classifyRequestRisk(req)` (`RQ-6`). */
     minRisk: Type.Optional(RequestRiskLevel),
     maxRisk: Type.Optional(RequestRiskLevel),
@@ -267,6 +276,8 @@ export const IoRuleTestSample = Type.Object(
     callerWaiting: Type.Optional(Type.Boolean()),
     upstream: Type.Optional(IoNoticeUpstream),
     requestKind: Type.Optional(RequestKind),
+    /** A `letter` event's kind (`problem`); absent: a plain letter. */
+    letterKind: Type.Optional(LetterKind),
     riskLevel: Type.Optional(RequestRiskLevel),
     hasSecretQuestion: Type.Optional(Type.Boolean()),
     isObservedScreenCard: Type.Optional(Type.Boolean()),

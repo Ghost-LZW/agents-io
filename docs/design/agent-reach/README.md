@@ -1642,7 +1642,11 @@ session.tell  { to, text, id?,   expect: 'none' }       // a notice: never refus
   line of `<= 200` chars (longer as a reference), subject to the same hop, pair, and per-sender
   rate limits, delivered exclusively by the owner's IO rules (inbox and owner-configured channels
   with burst folding; the agent chooses no destination). Guest, stranger, restricted, isolated, and
-  non-owner-upstream sessions are refused `forbidden`.
+  non-owner-upstream sessions are refused `forbidden`. A letter may carry a kind (`--kind problem`,
+  `session.tell { kind }`): what is wrong with the agent's task, brief or environment. The kind rides
+  on the feed row (`letterKind`) and on its item (`IoItemRecord.letterKind`, `items.list { letterKind }`),
+  rules match it with `when.kinds` (a rule naming no letter kind takes every letter), and a channel
+  shows it first (`Problem: …`). Only a letter to the owner has a kind.
 - **Session-scoped IO rules (`aio rules list|add|remove|test`, IR-6)**: available over both local
   and executor reach sockets (features `reach.rules` / `agent.rpc.rules`), forcing `when.sessions`
   to the caller's own session, restricting targets to `inbox` and active owner-named channel

@@ -105,6 +105,14 @@ export const WaitNoticeBlock = Type.Object({
 });
 export type WaitNoticeBlock = Static<typeof WaitNoticeBlock>;
 
+/**
+ * What kind of letter an agent wrote the owner (`aio tell owner --kind <kind>`): `problem` is something wrong with
+ * its task, its brief or its environment (a missing file, a credential that fails, a tool that fails silently).
+ * A letter with no kind is a plain letter. Rules match it (`when.kinds`), `items.list` filters by it (`letterKind`).
+ */
+export const LetterKind = Type.Union([Type.Literal('problem')]);
+export type LetterKind = Static<typeof LetterKind>;
+
 /** A wait-free feed notice block (INVARIANTS WN-9): written directly to a person's feed with no wait row (`wait: null`, `source: "notice"`). */
 export const FeedNoticeBlock = Type.Object({
   event: Type.Literal('notice'),
@@ -112,6 +120,8 @@ export const FeedNoticeBlock = Type.Object({
   text: Type.String({ maxLength: 2000 }),
   target: Type.Optional(Type.String({ maxLength: 512 })),
   requestKind: Type.Optional(RequestKind),
+  /** A letter's kind (`code: "tell"`), when it has one. */
+  letterKind: Type.Optional(LetterKind),
   /** `turn.completed` / `turn.failed` notices: why the turn ended, as its `turn.completed.end` says (feature `turn.end`). */
   end: Type.Optional(TurnEnd),
 });
