@@ -150,6 +150,7 @@
 | `session.compact` | 宿主 → 守护进程 | 让一个安静的、lane 打开着的会话的 harness 立刻压缩上下文（见下） |
 | `session.prewarm` | 宿主 → 守护进程 | 不开轮，先把一个已知会话的 harness 拉起来，等快要到的输入（见下） |
 | `backends.list` / `backends.key` / `backends.forget` | 宿主 → 守护进程 | 后端的状态与钥匙（§4.12；feature `backends`）：`backends.list` 列出每个后端的钥匙 id、连接数、积压与发送许可（没有钥匙本身）；`backends.key { backend, op: "issue" \| "rotate" \| "revoke", access?: "read" \| "readwrite" }` 签发、轮换、作废（`access` 缺省 `readwrite`；只读钥匙见 §4.12，feature `backends.access`）；`backends.forget { backend }` 清掉它的条目、游标与发送许可。只给宿主 token 的连接，后端钥匙答 `forbidden` |
+| `clients.list` / `clients.key` | 宿主 → 守护进程 | 作用域客户端钥匙（§4.51；feature `client.keys`）：`clients.list` 列出每把钥匙的 id、keyId、scopes、bounds、时间与活跃连接数（不含密钥）；`clients.key { client, op: "issue" \| "rotate" \| "revoke", scopes?, bounds?, label? }` 签发、轮换或作废 `aioc_<id>_<secret>` 并立刻断开该钥匙的活跃 `/ws` 连接。只给宿主 token 的连接，后端钥匙与客户端钥匙均答 `forbidden` |
 | `blob.stat` / `blob.get` / `blob.put` | 宿主 → 守护进程 | 读写 blob（§4.13；feature `blobs`）：`blob.stat { ref }` 答 `{ size }` 或 `null`；`blob.get { ref, offset?, length? }` 答 `{ base64, size, offset }`，每帧至多 1 MiB；`blob.put { base64, part?, mime?, name? }` 上传，答 `{ ref, size }`，分片时中间的片答 `{ upload, received }`。宿主 token 读写共用的 blob 库；后端钥匙只读得到路由给它的条目里的媒体和它自己上传的 |
 | `test.replay` / `test.fault` | 宿主 → 守护进程 | 测试入口：重投一条渠道消息 / 扔掉某通道接下来几次发送的响应（§4.3；缺省关闭，只在 `AIO_TEST_HOOKS=1` 时可用） |
 
@@ -175,7 +176,7 @@
 - **`external`**（对外 MCP 端点，§4.2，feature `callouts.external`）：端点的客户端每做一次写（`send_message` 发消息、`session_input` 排输入）都问一次：`policy { hook: "external", args: { client, principal, declared?, op: "send" | "input", route?, sessionKey?, content, id } }`，答复 `{ verdict: "allow" | "deny", reason? }`（`reason` 原样给客户端）。超时（`hostCallouts.external.timeoutMs`，默认 2000 ms）、出错、答复不合 schema 一律拒绝；声明过它的宿主断开后（名字记在本地库里，重启后也一样）所有外部写都拒绝，直到它重连或另一个宿主以不含 `external` 的 `callouts` 连上。读不问。发送另外还过外发检查：声明了 `outbound` 的宿主照样收到 `outbound` 回调，`from` 是只含这条请求的一轮（会话键 `external:<名>`、`replyRoute: null`、输入的来源是客户端），宿主不必区分新旧形状就能拒绝；没有这样的宿主时，客户端的 `send:` scope 就是本地放行。
 - **代答**：宿主连接（`origin.kind = "system"` 且 `origin.adapter = "host"`；网关与会话 lane 各查一次）发 `resolve` 时可带 `onBehalfOf: "<成员 id>"`。`human` 请求要求该成员在 `principals` 里；日志记 `request.resolved.by = { kind, id: <成员>, via: "host:<名字>" }`。非宿主连接带 `onBehalfOf` 答 `not_eligible`。**须部署方显式开启**（决定 13）：配置 `"policy": { "answerOnBehalf": true }`，缺省 `false`；未开启时宿主连接带 `onBehalfOf` 的 `resolve` 答 `on_behalf_not_allowed`（请求保持打开，宿主仍可不带 `onBehalfOf` 以自己的名义作答），`host.hello` 的 `features` 也不列 `"resolve.onBehalfOf"`。这是"以别人的名义作答"的唯一开关，决定 12 的 agent 代为审批以后也挂在它下面，不另设开关。**行为变化（2026-10-11）**：此前任何带 token 的宿主都能代答；依赖代答的部署升级后要加这一项。
 
-**能力协商**：`host.hello` 的结果带 `features: string[]`，按能力名协商而不是按版本号。目前有 `"session.launch"`：回调答复可带 `launch`、可用 `session.prepare`、规则可用 `callout.skipWhenPinned`；`"callouts.resolve"`、`"callouts.outbound"`、`"resolve.onBehalfOf"`（§4.1，只在 `policy.answerOnBehalf` 开启时列出）；`"inbound.redispatch"`（§2.1）；`"host.takeover"`：`host.hello` 支持 `takeover: true`（§2）；`"callouts.contact"`（§4.1）；`"explain.chain"`：`explain` 接受 operationId 与 `chain: true`（§5）；`"run.overrides"`、`"run.ended.usage"`、`"run.correlation"`：任务运行的三个可选项（§4 表下）；`"callouts.external"`（§4.1）；`"callouts.review"`、`"resolve.native"`、`"resolver.human.extras"`（§4.1）；`"external.mcp"`：对外 MCP 端点开着（§4.2，只在配置了 `externalMcp` 且在监听时列出）；`"session.compact"`：宿主替空闲会话压缩上下文（§4 表下）；`"deliver.update"`、`"conversation.create"`、`"message.ack"`、`"schedules"`、`"history"`（§4 表）；`"session.prewarm"`：宿主提前拉起会话的 harness（§4 表下）。`"test.hooks"`：`test.replay`、`test.fault` 两个测试入口（§4.3，只在守护进程以 `AIO_TEST_HOOKS=1` 启动时列出）。`"host-mcp.send_file.blob_scoped"`：输出工具 `send_file` 的 `blob` 只发本 session 见过的引用（INVARIANTS SE-7）；没有它的旧守护进程会把 blob 存储里任何一个文件发到本轮路由，靠它挡住跨会话外发的宿主要先看到它。`"client.opId"`：客户端帧可以带 `opId`，重发答第一次的应答（§4.7，INVARIANTS PR-3）。`"binding.tag"`：规则的 `tag` 被校验并抄到条目上（§2、§2.1）。`"blobs"`：`blob.stat` / `blob.get` / `blob.put`（§4.13）。旧守护进程的 `callouts` 只接受布尔。推荐做法：直接发钩子列表，收到 `invalid_frame` 再用 `callouts: true` 重发（旧守护进程只有 `route`）。不要先用 `callouts: true` 握手探测 features：那次握手已让这条连接成为**唯一的**宿主、只开了 `route`，想换成列表必须断开重连，期间占着宿主位置。结果里没有某个 feature 时，宿主不得依赖它。
+**能力协商**：`host.hello` 的结果带 `features: string[]`，按能力名协商而不是按版本号。目前有 `"session.launch"`：回调答复可带 `launch`、可用 `session.prepare`、规则可用 `callout.skipWhenPinned`；`"callouts.resolve"`、`"callouts.outbound"`、`"resolve.onBehalfOf"`（§4.1，只在 `policy.answerOnBehalf` 开启时列出）；`"inbound.redispatch"`（§2.1）；`"host.takeover"`：`host.hello` 支持 `takeover: true`（§2）；`"callouts.contact"`（§4.1）；`"explain.chain"`：`explain` 接受 operationId 与 `chain: true`（§5）；`"run.overrides"`、`"run.ended.usage"`、`"run.correlation"`：任务运行的三个可选项（§4 表下）；`"callouts.external"`（§4.1）；`"callouts.review"`、`"resolve.native"`、`"resolver.human.extras"`（§4.1）；`"external.mcp"`：对外 MCP 端点开着（§4.2，只在配置了 `externalMcp` 且在监听时列出）；`"session.compact"`：宿主替空闲会话压缩上下文（§4 表下）；`"deliver.update"`、`"conversation.create"`、`"message.ack"`、`"schedules"`、`"history"`（§4 表）；`"session.prewarm"`：宿主提前拉起会话的 harness（§4 表下）。`"test.hooks"`：`test.replay`、`test.fault` 两个测试入口（§4.3，只在守护进程以 `AIO_TEST_HOOKS=1` 启动时列出）。`"host-mcp.send_file.blob_scoped"`：输出工具 `send_file` 的 `blob` 只发本 session 见过的引用（INVARIANTS SE-7）；没有它的旧守护进程会把 blob 存储里任何一个文件发到本轮路由，靠它挡住跨会话外发的宿主要先看到它。`"client.opId"`：客户端帧可以带 `opId`，重发答第一次的应答（§4.7，INVARIANTS PR-3）。`"binding.tag"`：规则的 `tag` 被校验并抄到条目上（§2、§2.1）。`"blobs"`：`blob.stat` / `blob.get` / `blob.put`（§4.13）。`"client.keys"`：作用域客户端钥匙 `aioc_<id>_<secret>`（§4.51，INVARIANTS CK-1–CK-4）。旧守护进程的 `callouts` 只接受布尔。推荐做法：直接发钩子列表，收到 `invalid_frame` 再用 `callouts: true` 重发（旧守护进程只有 `route`）。不要先用 `callouts: true` 握手探测 features：那次握手已让这条连接成为**唯一的**宿主、只开了 `route`，想换成列表必须断开重连，期间占着宿主位置。结果里没有某个 feature 时，宿主不得依赖它。
 
 **`session.prepare { sessionKey, agent, launch }`**：用于不经渠道路由打开的会话（宿主连接发的客户端 `input` 帧、本地 `aio input` / `aio attach`、指向该键的 watch），也可以让宿主在键可预知时（如成员入驻时建群）提前登记，规则就不必开回调。它只登记（agent 行与 launch 行在同一事务里写入），不拉起 harness；第一条输入到达时按登记建 lane。结果 `{ sessionKey, agent, launch: { cwd?, envKeys }, created }`：同一键用相同的值再 prepare 幂等（`created: false`）。错误码：`unknown_agent`、`not_interactive_agent`、`launch_not_allowed`（agent 没有 `sessionParams`）、`bad_cwd`、`bad_env`、`launch_unsupported`（Codex `unix` 实例带 env）、`launch_conflict`（键已有不同的 launch，或已是无 launch 的会话）、`agent_conflict`（键已属于另一个 agent）、`invalid_frame`（含 `run:` 前缀的键，task run 用 `run.start`）。遇到 `launch_conflict` 换键，不要重试。每个请求的 `result.value` 都有 schema（`packages/protocol/src/host.ts` 末尾的 `HOST_RESULT_VALUES`，JSON Schema 见 `packages/protocol/schema/*Result.json`）。
 
@@ -1711,6 +1712,58 @@ Under feature `turn.not_started`, an input sent to an agent that is working wait
 - **Readers skip it.** A `not_started` turn is no turn: modules' `onTurnCompleted`, waits and their notices, agent events, runs (`run.ended`), briefs, `aio input --wait` (it prints "waiting for the agent" and keeps waiting), the ACP and AG-UI projections and channel cards (none is sent for it; one already sent ends with the line that the message waits). A reader that does not know the value treats it as neither completed nor failed.
 - **Compatibility.** Additive: one more value of `turn.completed.status` (`SessionEvent.json`, `HarnessEvent.json`, `ServerFrame.json`, `HarnessAdapterFrame.json`, `ExecExecutorFrame.json`), written by the session layer only; harnesses and executors never send it. A daemon without the feature ends such a turn `failed` and retries it once (observed) or for 10 minutes (pane-hosted), then rejects the input `agent_blocked: <reason>`.
 
+### 4.51 Scoped client keys (feature `client.keys`; INVARIANTS CK-1–CK-4)
+
+Scoped client keys let an external automation or client program connect to the client WebSocket (`/ws`, or `/t/<tenant>/ws` on a multi-tenant host) with an explicit least-privilege capability allowlist instead of holding the full-admin host token.
+
+#### Key format, storage, and CLI lifecycle
+
+- **Format:** `aioc_<id>_<secret>`, where `<id>` matches `/^[a-z0-9][a-z0-9.-]{0,63}$/` (no `_`, no `..`, no trailing `.`) and `<secret>` is 32 random bytes base64url-encoded.
+- **Hash-only persistence:** Only the SHA-256 hex digest, scope allowlist, optional bounds, label, and timestamps are stored in the tenant's SQLite database (`daemon_client_keys`). The plaintext secret is returned once on creation (`issue`) and rotation (`rotate`), and is never stored, listed, or logged. Listings and logs identify a key by its 12-hex `keyId` prefix.
+- **Authentication transport:** Present the key as `Authorization: Bearer <key>` on `/ws` or via the WebSocket subprotocol pair `["agents-io.v1", "agents-io.bearer.<key>"]`. Passing any credential or `aioc_` value in a URL query string is refused with HTTP `400 invalid_request` on both `/ws` and `/api/*`.
+- **Host CLI (requires the host token; add `--tenant <name>` for a named tenant):**
+
+```sh
+# Issue a key with explicit scopes and optional bounds (prints JSON once, including `key`)
+aio client key automation \
+  --scope machines:read,models:read,sessions:create,sessions:read,sessions:control,sessions:files,blobs:put,waits,tell:owner \
+  --agent worker --machine local,box-a --cwd-root /srv/work --harness claude-code \
+  --permission-mode restricted --label "CI runner" --json
+
+# List keys (shows id, keyId, scopes, bounds, timestamps, live connections — never the secret)
+aio client list --json
+
+# Rotate a key (replaces its secret at once and closes all live /ws connections)
+aio client rotate automation --json
+
+# Revoke a key (deletes it, closes live /ws connections, and deletes its staged blob uploads)
+aio client revoke automation --json
+```
+
+#### Scope allowlist
+
+A scoped client key operates under strict default-deny. A key issued with no scopes (`[]`) can execute nothing. Any frame whose required scope is not on the key is refused `forbidden` with `detail: { reason: "missing_scope", requiredScope }` naming the missing scope.
+
+| Scope | Allowed frames | What it is worth / boundaries |
+| --- | --- | --- |
+| `machines:read` | `machines` | Read enrolled machine readiness, features, and instance lists. |
+| `models:read` | `models` | Read model catalog entries; if `sessionKey` is given, it must be a session this key created. |
+| `sessions:create` | `session.create` | Create sessions bounded by the intersection of the target agent's `sessionParams` (`cwdRoots`, `machines`, `models`, `panes`) and the key's `bounds` (`agents`, `machines`, `cwdRoots`, `harnesses`, `models`, `permissionModes`). Defaults `permissionModes` fail-closed to `["restricted"]`. |
+| `sessions:read` | `sessions`, `sessions.past`, `session.info`, `session.history`, `session.read`, `session.config`, `requests.list`, `command { type: "subscribe" \| "unsubscribe" }` | Observe and read **only** sessions created by this key (`client:<id>`). Other clients' sessions, the owner's sessions, and native sessions are hidden or refused `forbidden`. |
+| `sessions:control` | `command { type: "input" \| "interrupt" \| "control" }`, `session.config.set`, `session.archive`, `session.close`, `session.rename` | Send inputs, interrupt, reset, adjust run config (within `sessionParams` and key bounds), rename, archive, or close **only** sessions created by this key. Never includes `command { type: "resolve" }`. |
+| `sessions:files` | `session.files`, `session.item.diff`, `session.diff.file`, `session.git.status`, `session.git.diff`, `session.fs.list`, `session.fs.read`, `session.fs.find` | Read-only file, diff, git, and workspace inspection **only** on sessions created by this key. |
+| `blobs:put` | `blob.put` | Upload single-frame or multipart blobs into this key's isolated staging area (never `blob.stat` or `blob.get`). Media blocks on `session.create` and `command: input` may reference only blobs uploaded by this key. |
+| `waits` | `wait.add`, `wait.remove`, `wait.resume`, `wait.list`, `notices.read`, `notices.ack` | Register waits on sessions created by this key and read/ack this key's own feed (`waiter: { person: "client:<id>", route: "none" }`). Cannot target another person, the owner, a channel route, or another session. |
+| `tell:owner` | `session.tell { target: "owner" }` | Send a one-way owner letter through the hardened `IR-7` letter path (single line ≤ 200 chars, no `body`, per-key rate/loop limits, attributed to `client:<id>`). Targeting any session or spoofing `from` is refused `forbidden`. |
+
+#### Hard security boundaries
+
+- **Admin HTTP API:** Every `/api/*` route refuses a valid scoped client key with HTTP `403 forbidden`.
+- **Forbidden `/ws` frames (even with all 9 scopes):** `command { type: "resolve" }` (never answers requests on the owner's behalf), `session.adopt`, `tui.attach`, `rules.*`, `appointments.*`, `requests.appointed.*`, `requests.overturn`, `request.appointed.reply`, `host.hello`, `bindings.*`, `backends.*`, `clients.*`, `tenant.*`, `blob.stat`, `blob.get`, `watch.*`, `topic.*`, `session.ask`, `listen.*`, `session.tell` to any non-`owner` target, `run.*`, `deliver*`, `schedule.*`, `timers.*`, `session.prepare`, `session.hello`, `module.connect`, `caller.whoami`, and `client.features`.
+- **Tenant isolation:** Each key lives in one tenant's database and authenticates only on that tenant's `/ws` endpoint; nothing crosses a tenant.
+- **Per-key and total resource limits:** Live `/ws` connections (default 4 per key / 32 total → HTTP `429 too_many_connections`), frames per second (default 50/s per key / 200/s total → `rate_limited`, retryable), and staged + pending blob bytes (default 32 MiB per key / 128 MiB total, 256 files per key → `quota_exceeded`).
+- **Constant-time authentication:** Wrong-secret, revoked, rotated-out, and unknown keys run the same constant-time SHA-256 + `timingSafeEqual` scan across all stored keys and return the identical `401 unauthorized` (`"wrong token"`) response.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1761,6 +1814,7 @@ Under feature `turn.not_started`, an input sent to an agent that is working wait
 | `aio explain --chain <inputId>` | 一条 agent 输入沿 cause 链走回根：每一级的 inputId、跳数、会话地址、主体、触发的轮次、是否截停；链断（另一部署、不认识的机器人）处注明 |
 | `aio verify <channelRef>` | `input.verify` |
 | `aio backend list` / `key <id> [--read]` / `rotate <id> [--read]` / `revoke <id> [--read]` / `forget <id>` | `backends.list` / `backends.key`（`issue`、`rotate`、`revoke`；`--read` 是 `access: "read"`，只读钥匙）/ `backends.forget`（§4.12）。钥匙单独一行打到 stdout，只出现这一次 |
+| `aio client list [--json]` / `key\|create <id> [--scope …] [--agent …] [--machine …] [--cwd-root …] [--harness …] [--model …] [--permission-mode …] [--label …] [--json]` / `rotate <id> [--json]` / `revoke <id> [--json]` | `clients.list` / `clients.key`（§4.51，CK-1–CK-4）：管理 `/ws` 作用域客户端钥匙（`aioc_<id>_<secret>`），轮换与作废立刻断开活跃连接 |
 | `aio replay --input <inputId> [--times N]` | `test.replay`（测试入口，§4.3；只在 `AIO_TEST_HOOKS=1` 时可用） |
 | `aio fault [list] \| drop-response --channel <id> [--account <a>] [--conversation <c>] --next <N> \| clear` | `test.fault`（同上） |
 | `aio tenant list [--json]` / `aio tenant add\|stop\|start\|remove <name>` | `tenant.list` / `tenant.apply`、`tenant.stop`、`tenant.remove`（§4.16）；`add` 先建目录 |

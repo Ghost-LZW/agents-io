@@ -6,8 +6,8 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, formatItemLines, itemsFrameLine, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, discoverRunningExecutors, flushAndExit, formatAgentsListLines, formatAmbiguousExecutorsMessage, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { CLIENT_KEY_SCOPES, DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, IO_ITEM_KINDS, ITEMS_LIMIT_MAX, formatItemLines, itemsFrameLine, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, StartupPolicyCliError, applyStartupPolicyUpdate, defaultExecStateDir, discoverRunningExecutors, flushAndExit, formatAgentsListLines, formatAmbiguousExecutorsMessage, formatRuleDuration, formatStartupPolicy, formatWhoamiLine, installStdioEpipeGuard, normalizeStartupPolicy, parseRuleDuration, reachSocketPathFor, runSecretCli } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -331,6 +331,12 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
                                                                       (--read: the backend's read key instead, kept and rotated on its own.
                                                                        It only observes: the backend's queue items and their media; it acks,
                                                                        sends and uploads nothing)
+  aio client    list [--json]                                         (scoped client keys: id, key id, scopes, bounds, connections; never a key)
+  aio client    key <id> [--scope <s1,s2>]... [--agent <a>]...        (issue a scoped client key aioc_<id>_<secret>, shown once; SHA-256 stored;
+                [--machine <m>]... [--cwd-root <path>]...              alias: create; scopes: ${CLIENT_KEY_SCOPES.join(', ')})
+                [--harness <h>]... [--model <m>]... [--permission-mode <p>]... [--label <text>] [--json]
+  aio client    rotate <id> [--json]                                  (replace its secret at once; closes live /ws connections)
+  aio client    revoke <id> [--json]                                  (delete the key and close live /ws connections)
 
 test hooks (fault injection; only when \`aio serve\` runs with AIO_TEST_HOOKS=1, host token as above; docs/HOSTS.md §4.3)
   aio replay    --input <inputId> [--times N]                         (a channel message accepted earlier, to the gateway again;
@@ -7067,6 +7073,149 @@ async function configModuleCommand(name: string, argv: string[]): Promise<Module
   }
 }
 
+async function runClientCommand(argv: string[]): Promise<number> {
+  const usage =
+    'usage: aio client list [--json] | aio client key <id> [--scope <s1,s2>]... [--agent <a>]... [--machine <m>]... [--cwd-root <path>]... [--harness <h>]... [--model <m>]... [--permission-mode <p>]... [--label <text>] [--json] | aio client rotate <id> [--json] | aio client revoke <id> [--json]';
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        config: { type: 'string' },
+        'env-file': { type: 'string' },
+        socket: { type: 'string' },
+        name: { type: 'string' },
+        scope: { type: 'string', multiple: true },
+        scopes: { type: 'string', multiple: true },
+        agent: { type: 'string', multiple: true },
+        machine: { type: 'string', multiple: true },
+        'cwd-root': { type: 'string', multiple: true },
+        harness: { type: 'string', multiple: true },
+        model: { type: 'string', multiple: true },
+        'permission-mode': { type: 'string', multiple: true },
+        label: { type: 'string' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    throw new ConfigError(`client: ${(e as Error).message}`);
+  }
+  const v = parsed.values;
+  if (v.help) {
+    console.log(commandHelp('client') ?? usage);
+    return 0;
+  }
+  const [, sub, id, ...more] = parsed.positionals;
+  const subs = ['list', 'ls', 'key', 'create', 'rotate', 'revoke'];
+  if (!sub || !subs.includes(sub) || more.length > 0) throw new ConfigError(usage);
+  const isList = sub === 'list' || sub === 'ls';
+  if (isList ? id !== undefined : !id) throw new ConfigError(usage);
+  const jsonOut = v.json === true;
+  const a: CliArgs = {
+    cmd: 'client',
+    values: {
+      ...(v.config !== undefined ? { config: v.config } : {}),
+      ...(v['env-file'] !== undefined ? { 'env-file': v['env-file'] } : {}),
+      ...(v.socket !== undefined ? { socket: v.socket } : {}),
+      ...(v.name !== undefined ? { name: v.name } : {}),
+    },
+    rest: parsed.positionals.slice(1),
+  };
+
+  const splitMulti = (arr: string[] | undefined): string[] =>
+    (arr ?? [])
+      .flatMap((s) => s.split(','))
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+  const isCreate = sub === 'key' || sub === 'create';
+  const rawScopes = [...splitMulti(v.scope), ...splitMulti(v.scopes)];
+  const rawAgents = splitMulti(v.agent);
+  const rawMachines = splitMulti(v.machine);
+  const rawCwdRoots = (v['cwd-root'] ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
+  const rawHarnesses = splitMulti(v.harness);
+  const rawModels = splitMulti(v.model);
+  const rawPermissionModes = splitMulti(v['permission-mode']);
+  if (!isCreate && (rawScopes.length || rawAgents.length || rawMachines.length || rawCwdRoots.length || rawHarnesses.length || rawModels.length || rawPermissionModes.length || v.label !== undefined)) {
+    throw new ConfigError(`client ${sub}: --scope, --agent, --machine, --cwd-root, --harness, --model, --permission-mode and --label are only for key/create`);
+  }
+
+  let bounds: ClientKeyBounds | undefined;
+  if (isCreate) {
+    const b: ClientKeyBounds = {};
+    if (rawAgents.length) b.agents = rawAgents;
+    if (rawMachines.length) b.machines = rawMachines.includes('*') ? '*' : rawMachines;
+    if (rawCwdRoots.length) b.cwdRoots = rawCwdRoots;
+    if (rawHarnesses.length) b.harnesses = rawHarnesses;
+    if (rawModels.length) b.models = rawModels.includes('*') ? '*' : rawModels;
+    if (rawPermissionModes.length) b.permissionModes = rawPermissionModes;
+    if (Object.keys(b).length > 0) bounds = b;
+    for (const s of rawScopes) {
+      if (!(CLIENT_KEY_SCOPES as readonly string[]).includes(s)) {
+        throw new ConfigError(`unknown scope ${JSON.stringify(s)} (valid: ${CLIENT_KEY_SCOPES.join(', ')})`);
+      }
+    }
+  }
+
+  const { client, hello } = await hostClientHello(a);
+  try {
+    if (hello.features && !hello.features.includes('client.keys')) {
+      throw new ConfigError('this daemon does not support scoped client keys (its host.hello lacks client.keys): restart it on this version first');
+    }
+    if (isList) {
+      const r = await client.clientsList();
+      if (jsonOut) {
+        print(r);
+        return 0;
+      }
+      if (!r.clients.length) {
+        console.log('no scoped client keys');
+        return 0;
+      }
+      for (const c of r.clients) {
+        const scopes = c.scopes.length ? c.scopes.join(',') : '(none)';
+        console.log(`${c.id}\t${c.keyId}\tscopes=${scopes}\tconnections=${c.connections}${c.label ? `\tlabel=${c.label}` : ''}`);
+      }
+      return 0;
+    }
+    if (sub === 'revoke') {
+      const r = await client.clientsKey(id!, 'revoke');
+      if (jsonOut) {
+        print(r);
+        return 0;
+      }
+      console.error(`client key ${r.client}: ${r.revoked ? 'revoked' : 'did not exist'}; ${r.closed} connection(s) closed`);
+      return 0;
+    }
+    if (sub === 'rotate') {
+      const r = await client.clientsKey(id!, 'rotate');
+      if (jsonOut) {
+        print(r);
+        return 0;
+      }
+      console.error(`rotated client key ${r.client} (key id ${r.keyId}); the old key no longer works, ${r.closed} connection(s) closed. Shown this once: the daemon keeps only its SHA-256.`);
+      console.log(r.key);
+      return 0;
+    }
+    const r = await client.clientsKey(id!, 'issue', {
+      scopes: rawScopes as ClientKeyScope[],
+      ...(bounds !== undefined ? { bounds } : {}),
+      ...(v.label !== undefined ? { label: v.label } : {}),
+    });
+    if (jsonOut) {
+      print(r);
+      return 0;
+    }
+    console.error(`issued client key ${r.client} (key id ${r.keyId}, scopes: ${r.scopes?.length ? r.scopes.join(', ') : '(none)'}). Shown this once: the daemon keeps only its SHA-256. Use as Authorization: Bearer <key> or the agents-io.bearer.<key> subprotocol on /ws.`);
+    console.log(r.key);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
 async function runPaneCommand(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const paneUsage =
     'usage: aio pane startup-policy [--local | --agent <name>] [set [--trust ask|auto|clear] [--cosmetic ask|auto|clear] [--bypass-warning ask|auto|clear] [--api-key ask|auto|clear] [--trust-root <path> ...] [--clear-trust-roots] | clear] [--config <path>] [--json]';
@@ -7374,6 +7523,7 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
   if (first === 'rules') return runRulesCommand(argv);
   if (first === 'secret') return runSecretCommand(argv, env);
   if (first === 'pane') return runPaneCommand(argv, env);
+  if (first === 'client') return runClientCommand(argv);
   const directKindCli = first !== undefined && first === argv[0] ? builtinHarnesses.cliCommand(first) : undefined;
   if (directKindCli) return directKindCli({ argv: argv.slice(1), env: cliEnv() });
   // A feature module's command parses its own options (the CLI's parser does not know them).
@@ -7463,7 +7613,7 @@ export function exitCodeFor(e: unknown): number {
   ) {
     return 65;
   }
-  if (e instanceof CommandError && ['unknown_agent', 'not_task_agent', 'bad_cwd', 'bad_env', 'bad_run_id', 'invalid_frame', 'invalid', 'task_agent', 'unknown_agent', 'conflict', 'empty_input', 'bad_override', 'bad_input_id', 'bad_correlation', 'input_id_taken', 'unknown_backend', 'key_exists'].includes(e.code)) return 2;
+  if (e instanceof CommandError && ['unknown_agent', 'not_task_agent', 'bad_cwd', 'bad_env', 'bad_run_id', 'invalid_frame', 'invalid', 'task_agent', 'unknown_agent', 'conflict', 'empty_input', 'bad_override', 'bad_input_id', 'bad_correlation', 'input_id_taken', 'unknown_backend', 'unknown_client', 'invalid_client_id', 'invalid_scope', 'invalid_bounds', 'key_exists'].includes(e.code)) return 2;
   return 1;
 }
 

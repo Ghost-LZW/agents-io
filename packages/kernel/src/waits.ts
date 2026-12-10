@@ -18,6 +18,7 @@ import {
 } from '@agents-io/protocol';
 import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type OwnerFeedGroup, type WaitDelivery, type WaitRate } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
+import { clientKeyIdOfOrigin } from './client-keys.js';
 import type { LogFn, Outcome } from './gateway.js';
 import { runWaitId } from './runs.js';
 
@@ -422,9 +423,13 @@ export class KernelWaits {
     }
     if (child.startsWith('run:') && this.d.hub.log.head(child) === 0) return fail('not_found', `no run ${child.slice(4)} (it never started)`);
     let waiter = f.waiter;
+    const clientId = clientKeyIdOfOrigin(origin);
     if (!waiter) {
       if (self !== undefined) {
         waiter = { session: self };
+      } else if (clientId !== undefined) {
+        // CK-2: a scoped client key waits on its own feed only (never routes to owner/channels).
+        waiter = { person: `client:${clientId}`, route: 'none' };
       } else {
         const me = origin.kind === 'human' ? this.feedPersonOf(origin) : undefined;
         if (me === undefined) return fail('bad_request', 'name the waiter: this connection is not a person');
@@ -588,7 +593,9 @@ export class KernelWaits {
     }
     if (isHost(origin) || isOwner(origin)) return undefined;
     if (personOf(origin) === waiter.person) {
-      if (typeof waiter.route === 'object') return { ok: false, code: 'forbidden', message: 'only an owner or a host names a route for a waiter; yours is the feed (route "none")' };
+      if (waiter.route !== undefined && waiter.route !== 'none') {
+        return { ok: false, code: 'forbidden', message: 'only an owner or a host names a route for a waiter; yours is the feed (route "none")' };
+      }
       return undefined;
     }
     return { ok: false, code: 'forbidden', message: `${personOf(origin) ?? 'this connection'} may not make ${waiterKey(waiter)} a waiter` };

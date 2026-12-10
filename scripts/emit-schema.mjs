@@ -43,9 +43,12 @@ const names = [
   'AdminChannelsApplied', 'AdminConfigValidateRequest', 'AdminConfigValidation', 'AdminQueue', 'AdminSessions',
   // Backends (docs/design/persona-backend; HOSTS §4.12): the admin frames' results and the console endpoints
   'BackendsListResult', 'BackendsKeyResult', 'BackendsForgetResult',
+  // Scoped client keys (CK-1..CK-4; HOSTS §4.51)
+  'ClientKeyScope', 'ClientKeyBounds', 'ClientKeyInfo', 'ClientsListResult', 'ClientsKeyResult',
   // Blobs over the host protocol (PB-6; HOSTS §4.13)
   'HostBlobStatResult', 'HostBlobGetResult', 'HostBlobPutResult',
   'AdminBackends', 'AdminBackendKeyRequest', 'AdminBackendKeyResult', 'AdminBackendForgetResult',
+  'AdminClients', 'AdminClientKeyRequest', 'AdminClientKeyResult',
   // The executor link and its join endpoint (docs/design/host-executor §4.1, §5)
   'ExecHostFrame', 'ExecExecutorFrame', 'ExecJoinRequest', 'ExecJoinPending', 'ExecJoinGranted', 'ExecJoinRefused',
   // Tenants: the `tenant.*` frames' results (docs/design/tenants; HOSTS §4.15)

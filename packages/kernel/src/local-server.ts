@@ -2,10 +2,12 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
   type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
+import { classifyClientKeyFrame } from './client-key-gate.js';
+import { clientKeyOrigin, type VerifiedClientKey } from './client-keys.js';
 import type { OpFrame, OpOutcome } from './client-ops.js';
 import { ConfigError } from './config-error.js';
 import { parseClientFrame, type ClientCommand, type ClientFrame, type ServerFrame, type SessionInfo } from './frames.js';
@@ -173,6 +175,12 @@ export interface LocalHost {
   moduleConnect?(module: string, hello: unknown, conn: ModuleConnection): Promise<Outcome>;
   /** Session-token authenticated RPC (`session.hello` on local socket and `ExecRpc` on executor link). */
   handleSessionRpc?(token: string, op: string, body: unknown, ctx: { machineId: string | null; signal?: AbortSignal }): Promise<Outcome>;
+  /** Scoped client key hooks (CK-1..CK-4). */
+  clientKeyCurrent?(id: string, keyId: string): VerifiedClientKey | undefined;
+  checkClientKeyFrameRate?(id: string): { ok: true } | { ok: false; scope: 'per_key' | 'total'; message: string };
+  ownsClientSession?(clientId: string, sessionKey: string): boolean;
+  clientBlobPut?(clientId: string, f: HostBlobPut): Promise<Outcome>;
+  detachClientPeer?(peer: Peer): void;
 }
 
 const HOST_TYPES = new Set<string>(HOST_REQUEST_FRAME_TYPES);
@@ -385,6 +393,11 @@ export interface FrameConnOptions {
    * client frame, before `host.hello` or after it, and its `host.hello` must be that backend's key.
    */
   backend?: string;
+  /**
+   * The connection was admitted with a scoped client key (the console's `/ws`, CK-1..CK-4):
+   * strict default-deny allowlist per scope, bounded to sessions it created, never host or owner.
+   */
+  clientKey?: VerifiedClientKey;
 }
 
 let connSeq = 0;
@@ -554,6 +567,52 @@ export class FrameConn implements Peer {
       if (typeof id === 'string') this.pending.get(id)?.(raw as ResultFrame);
       return;
     }
+    // CK-1..CK-4: Scoped client key gate runs BEFORE host frames and BEFORE general client frames.
+    // Strict default-deny: verifies key still active, enforces per-key & total frame rate, checks
+    // explicit scope allowlist, handles `blob.put` directly, and enforces per-key session ownership.
+    const ck = this.opts.clientKey;
+    if (ck !== undefined) {
+      if (rawId === undefined) return;
+      const current = this.host.clientKeyCurrent?.(ck.id, ck.keyId);
+      if (!current) {
+        setImmediate(() => this.end('this client key is no longer valid'));
+        return this.result(rawId, { ok: false, code: 'unauthorized', message: 'this client key is no longer valid' });
+      }
+      const rate = this.host.checkClientKeyFrameRate?.(ck.id);
+      if (rate && !rate.ok) {
+        return this.result(rawId, { ok: false, code: 'rate_limited', message: rate.message, retryable: true, detail: { scope: rate.scope } });
+      }
+      const cls = classifyClientKeyFrame(raw);
+      if (cls.kind === 'forbidden') {
+        return this.result(rawId, {
+          ok: false,
+          code: 'forbidden',
+          message: cls.reason,
+          detail: { reason: 'client_key_forbidden', frame: cls.label },
+        });
+      }
+      if (!current.scopes.has(cls.scope)) {
+        return this.result(rawId, {
+          ok: false,
+          code: 'forbidden',
+          message: `client key "${ck.id}" lacks required scope "${cls.scope}" for ${cls.label}`,
+          detail: { reason: 'missing_scope', requiredScope: cls.scope, frame: cls.label },
+        });
+      }
+      if (type === 'blob.put') {
+        if (!check(HostBlobPut, raw)) {
+          return this.result(rawId, { ok: false, code: 'invalid_frame', message: errors(HostBlobPut, raw).slice(0, 3).join('; ') || 'invalid frame' });
+        }
+        if (!this.host.clientBlobPut) {
+          return this.result(rawId, { ok: false, code: 'unsupported', message: 'blob.put is not supported by this server' });
+        }
+        try {
+          return this.result(rawId, await this.host.clientBlobPut(ck.id, raw as HostBlobPut));
+        } catch (e) {
+          return this.result(rawId, { ok: false, code: 'internal', message: (e as Error).message });
+        }
+      }
+    }
     if (typeof type === 'string' && HOST_TYPES.has(type)) return this.onHostFrame(raw);
     if (this.opts.backend !== undefined || this.auth?.backend) {
       // PB-1: a backend's key opens no client frame (input, subscribe, sessions, watches, topics, tui.attach).
@@ -569,6 +628,65 @@ export class FrameConn implements Peer {
       return;
     }
     const f: ClientFrame = p.frame;
+    // CK-3: enforce per-key session ownership on every session-scoped frame before any handler or op receipt runs.
+    if (ck !== undefined) {
+      const owns = (sessionKey: string): boolean => this.host.ownsClientSession?.(ck.id, sessionKey) === true;
+      const notOwner = (sessionKey: string) =>
+        this.result(f.id, {
+          ok: false,
+          code: 'forbidden',
+          message: `client key "${ck.id}" may only access sessions it created (${sessionKey})`,
+          detail: { reason: 'not_creator', sessionKey },
+        });
+      switch (f.type) {
+        case 'sessions': {
+          const all = this.host.sessions(f.archived ?? 'exclude', f.includeChildren === true);
+          const mine = all.filter((s) => owns(s.sessionKey) || (f.includeChildren === true && s.parent !== undefined && owns(s.parent)));
+          return this.result(f.id, { ok: true, value: mine });
+        }
+        case 'models':
+          if (f.sessionKey !== undefined && !owns(f.sessionKey)) return notOwner(f.sessionKey);
+          break;
+        case 'session.info':
+          if ('sessionKey' in f && typeof (f as { sessionKey?: unknown }).sessionKey === 'string') {
+            const sk = (f as { sessionKey: string }).sessionKey;
+            if (!owns(sk)) return notOwner(sk);
+          } else {
+            return this.result(f.id, {
+              ok: false,
+              code: 'forbidden',
+              message: `client key "${ck.id}" may only query session.info by sessionKey for sessions it created`,
+              detail: { reason: 'not_creator' },
+            });
+          }
+          break;
+        case 'session.history':
+        case 'session.config':
+        case 'session.config.set':
+        case 'session.archive':
+        case 'session.close':
+        case 'session.rename':
+        case 'session.files':
+        case 'session.item.diff':
+        case 'session.diff.file':
+        case 'session.git.status':
+        case 'session.git.diff':
+        case 'session.fs.list':
+        case 'session.fs.read':
+        case 'session.fs.find':
+          if (!owns(f.sessionKey)) return notOwner(f.sessionKey);
+          break;
+        case 'requests.list':
+          if (f.sessionKey !== undefined && !owns(f.sessionKey)) return notOwner(f.sessionKey);
+          break;
+        case 'wait.add':
+          if (!owns(f.child.sessionKey)) return notOwner(f.child.sessionKey);
+          break;
+        case 'command':
+          if (f.command.type !== 'unsubscribe' && !owns(f.command.sessionKey)) return notOwner(f.command.sessionKey);
+          break;
+      }
+    }
     if (f.type === 'session.hello') {
       if (this.auth || this.opts.backend !== undefined || this.subs.size > 0 || this.callerWaitTokens.size > 0 || this.connecting || this.sessionAuthenticating) {
         return this.result(f.id, {
@@ -1288,8 +1406,9 @@ export class FrameConn implements Peer {
     this.drop();
   }
 
-  /** Origin of this connection's client frames: the host's once it said hello, else the connection's own (default the local principal). */
+  /** Origin of this connection's client frames: the client key's when scoped, the host's once it said hello, else the connection's own (default the local principal). */
   private origin(sessionKey: string): Origin {
+    if (this.opts.clientKey !== undefined) return clientKeyOrigin(this.opts.clientKey.id);
     if (this.auth) return this.auth.origin(sessionKey);
     return this.opts.origin ? this.opts.origin(sessionKey) : this.host.localOrigin(sessionKey);
   }
@@ -1330,6 +1449,7 @@ export class FrameConn implements Peer {
     for (const [id, r] of [...this.pending]) r({ v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: 'disconnected', message: 'connection closed' } });
     this.pending.clear();
     this.host.hostFrames?.gone(this);
+    this.host.detachClientPeer?.(this);
     this.onGone();
   }
 }

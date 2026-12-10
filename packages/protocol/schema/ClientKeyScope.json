@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ClientKeyScope",
+  "anyOf": [
+    {
+      "const": "machines:read",
+      "type": "string"
+    },
+    {
+      "const": "models:read",
+      "type": "string"
+    },
+    {
+      "const": "sessions:create",
+      "type": "string"
+    },
+    {
+      "const": "sessions:read",
+      "type": "string"
+    },
+    {
+      "const": "sessions:control",
+      "type": "string"
+    },
+    {
+      "const": "sessions:files",
+      "type": "string"
+    },
+    {
+      "const": "blobs:put",
+      "type": "string"
+    },
+    {
+      "const": "waits",
+      "type": "string"
+    },
+    {
+      "const": "tell:owner",
+      "type": "string"
+    }
+  ]
+}

@@ -20,6 +20,10 @@ import {
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
+  type ClientKeyBounds,
+  type ClientKeyScope,
+  type ClientsKeyResult,
+  type ClientsListResult,
   type CallerWhoamiAnswer,
   type HostBlobGetResult,
   type HostBlobPutResult,
@@ -1172,6 +1176,26 @@ export class LocalClient {
   /** Remove a backend's queue items, cursor and send grants (`backends.forget`); its key stays. */
   backendsForget(backend: string): Promise<BackendsForgetResult> {
     return this.call('backends.forget', { backend });
+  }
+
+  /** List all scoped client keys (`clients.list`; host token only; never returns secrets). */
+  clientsList(): Promise<ClientsListResult> {
+    return this.call('clients.list');
+  }
+
+  /** Issue, rotate or revoke a scoped client key (`clients.key`; host token only). Secret is returned once on issue/rotate. */
+  clientsKey(
+    client: string,
+    op: 'issue' | 'rotate' | 'revoke',
+    opts?: { scopes?: readonly ClientKeyScope[]; bounds?: ClientKeyBounds; label?: string },
+  ): Promise<ClientsKeyResult> {
+    return this.call('clients.key', {
+      client,
+      op,
+      ...(opts?.scopes !== undefined ? { scopes: opts.scopes } : {}),
+      ...(opts?.bounds !== undefined ? { bounds: opts.bounds } : {}),
+      ...(opts?.label !== undefined ? { label: opts.label } : {}),
+    });
   }
 
   /** A blob's size, or null (`blob.stat`): with a backend's key, only one it was given or uploaded. */

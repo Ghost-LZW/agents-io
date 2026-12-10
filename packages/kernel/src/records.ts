@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { restoreEach, type BackendAccess, type ExternalSender, type InboundEnvelope, type InputCause, type InputVerifyResult, type LoopGuardTrip, type Origin, type ReplyRoute, type RestoreLog, type SessionLaunch, type TurnProvenance, type VerifiedInput } from '@agents-io/protocol';
+import { restoreEach, type BackendAccess, type ClientKeyBounds, type ClientKeyScope, type ExternalSender, type InboundEnvelope, type InputCause, type InputVerifyResult, type LoopGuardTrip, type Origin, type ReplyRoute, type RestoreLog, type SessionLaunch, type TurnProvenance, type VerifiedInput } from '@agents-io/protocol';
 import { channelRefOf, type DeliveryRecord, type InFlightDelivery, type OutboxStore } from '@agents-io/session';
 import type { OpReceipt, OpStore } from './client-ops.js';
 
@@ -68,7 +68,8 @@ export class DaemonRecords implements OutboxStore, OpStore {
     | 'flagGet' | 'flagPut' | 'flagDel'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut'
-    | 'bkAll' | 'bkPut' | 'bkDel' | 'bkaPut' | 'bkaDel' | 'bkaDelAll',
+    | 'bkAll' | 'bkPut' | 'bkDel' | 'bkaPut' | 'bkaDel' | 'bkaDelAll'
+    | 'ckAll' | 'ckPut' | 'ckDel',
     StatementSync
   >;
   /** Tests: called between the agent row and the launch row of `pin` (a throw rolls both back). */
@@ -92,6 +93,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       CREATE TABLE IF NOT EXISTS daemon_outbound_parts (channel TEXT NOT NULL, provider_message_id TEXT NOT NULL, operation_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, provider_message_id, operation_id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS daemon_backend_keys (backend TEXT PRIMARY KEY, hash TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS daemon_backend_access_keys (backend TEXT NOT NULL, access TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (backend, access)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS daemon_client_keys (id TEXT PRIMARY KEY, hash TEXT NOT NULL, scopes_json TEXT NOT NULL, bounds_json TEXT, label TEXT, created_at INTEGER NOT NULL, rotated_at INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS client_ops (principal TEXT NOT NULL, op_id TEXT NOT NULL, frame_type TEXT NOT NULL, session_key TEXT NOT NULL, status TEXT NOT NULL, result TEXT, seq INTEGER, turn_id TEXT, at INTEGER NOT NULL, PRIMARY KEY (principal, op_id)) WITHOUT ROWID;
     `);
     // PB-7: a read key is a row of `daemon_backend_access_keys`, never of `daemon_backend_keys`, and that
@@ -166,6 +168,10 @@ export class DaemonRecords implements OutboxStore, OpStore {
       bkaDelAll: p('DELETE FROM daemon_backend_access_keys WHERE backend = ?'),
       bkPut: p('INSERT INTO daemon_backend_keys (backend, hash, created_at) VALUES (?, ?, ?) ON CONFLICT(backend) DO UPDATE SET hash = excluded.hash, created_at = excluded.created_at'),
       bkDel: p('DELETE FROM daemon_backend_keys WHERE backend = ?'),
+      // CK-1: scoped client keys are kept as SHA-256 digests only, with explicit scopes and optional bounds.
+      ckAll: p('SELECT id, hash, scopes_json, bounds_json, label, created_at, rotated_at FROM daemon_client_keys ORDER BY id'),
+      ckPut: p('INSERT INTO daemon_client_keys (id, hash, scopes_json, bounds_json, label, created_at, rotated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, scopes_json = excluded.scopes_json, bounds_json = excluded.bounds_json, label = excluded.label, rotated_at = excluded.rotated_at'),
+      ckDel: p('DELETE FROM daemon_client_keys WHERE id = ?'),
       obPut: p('INSERT INTO daemon_outbound (operation_id, channel, provider_message_id, sent_message_id, at, json, backend) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO UPDATE SET channel = excluded.channel, provider_message_id = excluded.provider_message_id, sent_message_id = excluded.sent_message_id, at = excluded.at, json = excluded.json, backend = excluded.backend'),
       obByOp: p('SELECT json FROM daemon_outbound WHERE operation_id = ?'),
       // Only messages a turn delivered name a turn; the newest wins if a platform id was ever reused.
@@ -408,6 +414,81 @@ export class DaemonRecords implements OutboxStore, OpStore {
     if (access === 'read') n += Number(this.q.bkaDel.run(backend, access).changes);
     else if (access === undefined) n += Number(this.q.bkaDelAll.run(backend).changes);
     return n > 0;
+  }
+
+  /** CK-1: stored scoped client key digests (SHA-256 hex) and metadata. Never a secret. */
+  clientKeys(): {
+    id: string;
+    hash: string;
+    scopes: ClientKeyScope[];
+    bounds?: ClientKeyBounds;
+    label?: string;
+    createdAt: number;
+    rotatedAt?: number;
+  }[] {
+    return (
+      this.q.ckAll.all() as {
+        id: string;
+        hash: string;
+        scopes_json: string;
+        bounds_json: string | null;
+        label: string | null;
+        created_at: number;
+        rotated_at: number | null;
+      }[]
+    ).map((r) => {
+      let scopes: ClientKeyScope[] = [];
+      try {
+        const parsed = JSON.parse(r.scopes_json);
+        if (Array.isArray(parsed)) scopes = parsed as ClientKeyScope[];
+      } catch {
+        scopes = [];
+      }
+      let bounds: ClientKeyBounds | undefined;
+      if (r.bounds_json !== null) {
+        try {
+          const parsed = JSON.parse(r.bounds_json);
+          if (parsed && typeof parsed === 'object') bounds = parsed as ClientKeyBounds;
+        } catch {
+          bounds = undefined;
+        }
+      }
+      return {
+        id: r.id,
+        hash: r.hash,
+        scopes,
+        ...(bounds !== undefined ? { bounds } : {}),
+        ...(r.label !== null ? { label: r.label } : {}),
+        createdAt: r.created_at,
+        ...(r.rotated_at !== null ? { rotatedAt: r.rotated_at } : {}),
+      };
+    });
+  }
+
+  /** Insert or update a scoped client key digest and metadata. */
+  putClientKey(row: {
+    id: string;
+    hash: string;
+    scopes: readonly ClientKeyScope[];
+    bounds?: ClientKeyBounds;
+    label?: string;
+    createdAt: number;
+    rotatedAt?: number;
+  }): void {
+    this.q.ckPut.run(
+      row.id,
+      row.hash,
+      JSON.stringify([...row.scopes]),
+      row.bounds !== undefined ? JSON.stringify(row.bounds) : null,
+      row.label ?? null,
+      row.createdAt,
+      row.rotatedAt ?? null,
+    );
+  }
+
+  /** Delete a scoped client key digest; returns whether one existed. */
+  delClientKey(id: string): boolean {
+    return Number(this.q.ckDel.run(id).changes) > 0;
   }
 
   // ---- session launch (decision 7) ---------------------------------------

@@ -2367,6 +2367,38 @@
 
 ---
 
+## 14i. Scoped Client Keys (CK)
+
+### CK-1 Scoped client key lifecycle: `aioc_<id>_<secret>`, SHA-256-only persistence, CLI management with `--json`, and immediate live disconnect on rotate/revoke
+
+- **承诺**：A daemon advertises feature `client.keys` and manages scoped client keys of the form `aioc_<id>_<secret>` (where `<id>` matches `/^[a-z0-9][a-z0-9.-]{0,63}$/` without `..` or trailing `.`, and `<secret>` is 32 random bytes base64url-encoded). Only the SHA-256 hex digest, explicit scope list, optional bounds, label, and timestamps are persisted in SQLite (`daemon_client_keys`); the plaintext secret is returned once on `issue` and `rotate`, and is never stored, listed (`clients.list` / `GET /api/clients` / `aio client list --json` expose only the 12-hex `keyId` prefix), or logged. Keys are created, listed, rotated, and revoked via host-token-only frames (`clients.list`, `clients.key`), admin HTTP endpoints (`GET /api/clients`, `POST /api/clients/:id/key`), and `aio client key|create|list|rotate|revoke ... [--json]`. Rotating or revoking a key immediately invalidates the old secret, closes every live `/ws` connection authenticated with it (returning the `closed` count), and drops its unfinished blob uploads (revoking also deletes its staged uploads).
+- **实现**：`packages/protocol/src/host.ts` (`CLIENT_KEY_SCOPES`, `ClientKeyScope`, `ClientKeyBounds`, `ClientsList`, `ClientsKey`, `ClientsListResult`, `ClientsKeyResult`); `packages/protocol/src/admin.ts` (`AdminClients`, `AdminClientKeyRequest`, `AdminClientKeyResult`); `packages/kernel/src/records.ts` (`daemon_client_keys`); `packages/kernel/src/client-keys.ts` (`ClientKeys`, `ClientKeyLimiter`); `packages/kernel/src/host.ts` (`CLIENT_KEYS_FEATURE`); `packages/kernel/src/gateway.ts` (`clientsList`, `clientKey`, `clientKeyCurrent`); `packages/kernel/src/client.ts` (`clientsList`, `clientsKey`); `packages/daemon/src/cli.ts` (`runClientCommand`).
+- **测试**：标签 `#CK-1`；`packages/kernel/test/client-keys.test.ts`、`packages/daemon/test/client-keys.test.ts`.
+- **状态**：已覆盖。
+
+### CK-2 Explicit scope allowlist: strict default-deny on `/ws`, missing-scope refusal, and zero-scope key can do nothing
+
+- **承诺**：Every scoped client key carries an explicit allowlist drawn from `CLIENT_KEY_SCOPES` (`machines:read`, `models:read`, `sessions:create`, `sessions:read`, `sessions:control`, `sessions:files`, `blobs:put`, `waits`, `tell:owner`). Every frame on a client-key `/ws` connection passes through `classifyClientKeyFrame` before host-frame or client-frame dispatch: any frame outside the key's granted scopes is refused `forbidden` with `detail: { reason: "missing_scope", requiredScope }` naming the missing scope in the error message; any frame outside the 9-scope table is unconditionally refused `forbidden` (`reason: "client_key_forbidden"`), so a key with no scopes (`[]`) can execute nothing. `tell:owner` routes `session.tell { target: "owner" }` through the hardened one-line owner letter path (`IR-7`: ≤ 200 chars, no `body`, per-key rate/loop limits, attributed to `client:<id>`, non-owner targets forbidden); `waits` restricts `wait.add` / `notices.*` to the key's own principal feed (`route: "none"`).
+- **实现**：`packages/kernel/src/client-key-gate.ts` (`classifyClientKeyFrame`); `packages/kernel/src/local-server.ts` (`FrameConn.onFrame`); `packages/kernel/src/listen.ts` (`KernelListen.tell`); `packages/kernel/src/waits.ts` (`KernelWaits.add`, `refuseWaiter`).
+- **测试**：标签 `#CK-2`；`packages/kernel/test/client-keys.test.ts`、`packages/daemon/test/client-keys.test.ts`.
+- **状态**：已覆盖。
+
+### CK-3 Own-session isolation and `sessions:create` parameter bounds
+
+- **承诺**：A scoped client key authenticates with non-owner, non-host origin `client:<id>` (`clientKeyOrigin`). `sessions:read`, `sessions:control`, `sessions:files`, `models { sessionKey }`, and `waits` (`wait.add`) cover strictly sessions created by that key (`PlaceRecord.creator === "client:<id>"`): another client key's sessions, the owner's sessions, and native sessions are hidden from listings and refused `forbidden` on direct queries or commands. `sessions:create` (and `session.config.set`) enforces the intersection of the target agent's configured `sessionParams` (`cwdRoots`, `machines`, `models`, `panes`) and the key's optional `bounds` (`agents`, `machines`, `cwdRoots`, `harnesses`, `models`, `permissionModes`), defaulting `permissionModes` fail-closed to `["restricted"]` so a client key never launches or escalates to `bypass` unless explicitly permitted by both the key's bounds and tenant/agent policy.
+- **实现**：`packages/kernel/src/client-keys.ts` (`clientKeyOrigin`, `clientKeyIdOfOrigin`); `packages/kernel/src/client-key-gate.ts` (`checkClientKeyCreateBounds`, `DEFAULT_CLIENT_KEY_PERMISSION_MODES`); `packages/kernel/src/local-server.ts` (`FrameConn.onFrame`); `packages/kernel/src/gateway.ts` (`ownsClientSession`, `placePlan`, `runConfigChange`, `agentPolicy`, `sessionRead`, `policy.control`).
+- **测试**：标签 `#CK-3`；`packages/kernel/test/client-keys.test.ts`、`packages/daemon/test/client-keys.test.ts`.
+- **状态**：已覆盖。
+
+### CK-4 Scoped client key attacker boundary: 403 on all admin HTTP routes, forbidden privilege frames, tenant isolation, resource bounds, constant-time auth, secret hygiene, and URL query refusal
+
+- **承诺**：(1) A valid scoped client key receives HTTP `403 forbidden` on every `/api/*` admin HTTP route (including login/proof routes and module-contributed routes); (2) on `/ws`, even with all 9 scopes, every frame that changes configuration, manages executors/backends/client-keys/rules/appointments/tenants/watches/topics, adopts a terminal (`session.adopt`, `tui.attach`), reads arbitrary blobs (`blob.stat`, `blob.get`), calls `host.hello` / `session.hello` / `module.connect`, or resolves a request (`command { type: "resolve" }`) is refused `forbidden`; (3) keys are stored per tenant DB and never cross tenants (`/t/<name>/ws` vs `/ws`); (4) concurrent `/ws` connections, frames/sec, and staged+pending blob bytes are bounded both per key and in total across all client keys on the tenant (`429 too_many_connections`, `rate_limited`, `quota_exceeded`), and `session.create` / `command: input` promote only blobs uploaded by that key; (5) wrong-secret, revoked, rotated-out, and unknown keys run constant-time SHA-256 + `timingSafeEqual` over every stored key without early exit and return the identical `401 unauthorized` (`"wrong token"`) answer; (6) secrets are never logged, listed, or returned after creation/rotation; (7) any credential or `aioc_`/`aiob_`/`aiobr_`/`aios_` value in a URL query string is refused `400 invalid_request` on both HTTP and `/ws` and never logged.
+- **实现**：`packages/console/src/console.ts` (`ConsoleAuth.check`, `hasQueryCredential`, `ConsoleServer.onRequest`, `ConsoleServer.route`, `ConsoleServer.onUpgrade`); `packages/kernel/src/client-keys.ts` (`ClientKeys.verify`, `ClientKeyLimiter`, `ClientBlobs`); `packages/kernel/src/client-key-gate.ts` (`classifyClientKeyFrame`); `packages/kernel/src/local-server.ts`; `packages/kernel/src/gateway.ts`.
+- **测试**：标签 `#CK-4`；`packages/kernel/test/client-keys.test.ts`、`packages/daemon/test/client-keys.test.ts`.
+- **状态**：已覆盖。
+
+---
+
 ## 15. 缺口
 
 按风险从高到低。"不成立"指读代码确认、与文档承诺相反；"未测"指承诺可能成立但没有测试守着。

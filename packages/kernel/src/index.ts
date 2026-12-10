@@ -19,6 +19,8 @@ export * from './http-mux.js';
 export * from './host-lock.js';
 export * from './listen.js';
 export * from './session-tokens.js';
+export * from './client-keys.js';
+export * from './client-key-gate.js';
 export * from './client.js';
 export * from './host.js';
 export * from './runs.js';

@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/AdminClientKeyResult",
+  "type": "object",
+  "required": [
+    "client",
+    "op",
+    "closed"
+  ],
+  "properties": {
+    "client": {
+      "type": "string"
+    },
+    "op": {
+      "anyOf": [
+        {
+          "const": "issue",
+          "type": "string"
+        },
+        {
+          "const": "rotate",
+          "type": "string"
+        },
+        {
+          "const": "revoke",
+          "type": "string"
+        }
+      ]
+    },
+    "key": {
+      "type": "string"
+    },
+    "keyId": {
+      "type": "string"
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "machines:read",
+            "type": "string"
+          },
+          {
+            "const": "models:read",
+            "type": "string"
+          },
+          {
+            "const": "sessions:create",
+            "type": "string"
+          },
+          {
+            "const": "sessions:read",
+            "type": "string"
+          },
+          {
+            "const": "sessions:control",
+            "type": "string"
+          },
+          {
+            "const": "sessions:files",
+            "type": "string"
+          },
+          {
+            "const": "blobs:put",
+            "type": "string"
+          },
+          {
+            "const": "waits",
+            "type": "string"
+          },
+          {
+            "const": "tell:owner",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "bounds": {
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "machines": {
+          "anyOf": [
+            {
+              "const": "*",
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cwdRoots": {
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "models": {
+          "anyOf": [
+            {
+              "const": "*",
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "permissionModes": {
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        }
+      }
+    },
+    "label": {
+      "type": "string"
+    },
+    "createdAt": {
+      "type": "number"
+    },
+    "rotatedAt": {
+      "type": "number"
+    },
+    "revoked": {
+      "type": "boolean"
+    },
+    "closed": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  }
+}

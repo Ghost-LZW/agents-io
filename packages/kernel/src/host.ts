@@ -3,6 +3,8 @@ import {
   type Attention,
   type BackendAccess,
   type AttentionChanged,
+  type ClientKeyBounds,
+  type ClientKeyScope,
   ContactCalloutAnswer,
   ExternalCalloutAnswer,
   FrontCalloutAnswer,
@@ -114,6 +116,15 @@ export interface HostServiceDeps {
     list(): Outcome;
     key(id: string, op: 'issue' | 'rotate' | 'revoke', access?: BackendAccess): Outcome;
     forget(id: string): Outcome;
+  };
+  /** `clients.list` / `clients.key` (CK-1): scoped client keys on `/ws`. Host token only. */
+  clientsAdmin?: {
+    list(): Outcome;
+    key(
+      id: string,
+      op: 'issue' | 'rotate' | 'revoke',
+      opts?: { scopes?: readonly ClientKeyScope[]; bounds?: ClientKeyBounds; label?: string },
+    ): Outcome;
   };
   /**
    * The configured backends and their keys (PB-1, PB-3). Absent, or with no ids: only the host
@@ -450,6 +461,17 @@ export class HostService implements HostFrames {
         return this.d.backendsAdmin?.key(f.backend, f.op, f.access) ?? fail('unknown_backend', `no backend ${JSON.stringify(f.backend)} in the config (backends)`);
       case 'backends.forget':
         return this.d.backendsAdmin?.forget(f.backend) ?? ok({ backend: f.backend, items: 0, routes: 0, closed: 0 });
+      // CK-1: scoped client key management requires the host token (backend keys and client keys are refused).
+      case 'clients.list':
+        return this.d.clientsAdmin?.list() ?? ok({ clients: [] });
+      case 'clients.key':
+        return (
+          this.d.clientsAdmin?.key(f.client, f.op, {
+            ...(f.scopes !== undefined ? { scopes: f.scopes } : {}),
+            ...(f.bounds !== undefined ? { bounds: f.bounds } : {}),
+            ...(f.label !== undefined ? { label: f.label } : {}),
+          }) ?? fail('unsupported', 'this server does not support scoped client keys')
+        );
       // PB-6: with a backend's key, only its own blobs (`backend.id`); with the host token, the shared store.
       case 'blob.stat':
         return this.d.blobs ? this.d.blobs.stat(f.ref, backend?.id) : NO_BLOBS;
@@ -1021,6 +1043,7 @@ export class HostService implements HostFrames {
     return [
       ...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)),
       ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []),
+      ...(this.d.clientsAdmin ? [CLIENT_KEYS_FEATURE] : []),
       ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []),
       ...(this.d.slotsStatus ? [SLOTS_FEATURE] : []),
       ...(this.d.moduleFeatures?.() ?? []),
@@ -1179,6 +1202,7 @@ export const BACKENDS_FEATURE = 'backends';
  * ignores `access` and acts on the read-write key, so a client asks for a read key only when it is here.
  */
 export const BACKEND_ACCESS_FEATURE = 'backends.access';
+export const CLIENT_KEYS_FEATURE = 'client.keys';
 
 /** In a read key's hello where a read-write key's says `blobs` (PB-7): `blob.stat` and `blob.get`, no `blob.put`. No module's feature may be it. */
 export const BLOBS_READ_FEATURE = 'blobs.read';

@@ -1,6 +1,6 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { SessionInfo } from './client.js';
-import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, RouteExplanation } from './host.js';
+import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, ClientKeyBounds, ClientKeyScope, ClientsKeyResult, ClientsListResult, RouteExplanation } from './host.js';
 import { ConfigFollowStatus, HostSlotsStatus } from './slots.js';
 import { Topic } from './topic.js';
 import { Watch } from './watch.js';
@@ -330,6 +330,25 @@ export type AdminBackendKeyResult = Static<typeof AdminBackendKeyResult>;
 export const AdminBackendForgetResult = BackendsForgetResult;
 export type AdminBackendForgetResult = Static<typeof AdminBackendForgetResult>;
 
+// ---- scoped client keys -----------------------------------------------------
+
+/** `GET /api/clients`: what `clients.list` answers (never secrets). */
+export const AdminClients = ClientsListResult;
+export type AdminClients = Static<typeof AdminClients>;
+
+/** `POST /api/clients/:id/key`: as `clients.key`. 404 `unknown_client`, 409 `key_exists`. */
+export const AdminClientKeyRequest = Type.Object({
+  op: Type.Union([Type.Literal('issue'), Type.Literal('rotate'), Type.Literal('revoke')]),
+  scopes: Type.Optional(Type.Array(ClientKeyScope)),
+  bounds: Type.Optional(ClientKeyBounds),
+  label: Type.Optional(Type.String({ maxLength: 200 })),
+});
+export type AdminClientKeyRequest = Static<typeof AdminClientKeyRequest>;
+
+/** The key is in the answer of `issue` and `rotate` only, this once. */
+export const AdminClientKeyResult = ClientsKeyResult;
+export type AdminClientKeyResult = Static<typeof AdminClientKeyResult>;
+
 // ---- watches ----------------------------------------------------------------
 
 /** `GET /api/watches` (optional `?sessionKey=...`, `?sourceKind=...`, `?includeExpired=true`). */
@@ -368,6 +387,8 @@ export const ADMIN_ENDPOINTS = [
   { method: 'GET', path: '/api/backends', status: 200, response: AdminBackends },
   { method: 'POST', path: '/api/backends/:id/key', body: AdminBackendKeyRequest, status: 200, response: AdminBackendKeyResult },
   { method: 'POST', path: '/api/backends/:id/forget', status: 200, response: AdminBackendForgetResult },
+  { method: 'GET', path: '/api/clients', status: 200, response: AdminClients },
+  { method: 'POST', path: '/api/clients/:id/key', body: AdminClientKeyRequest, status: 200, response: AdminClientKeyResult },
   { method: 'GET', path: '/api/watches', status: 200, response: AdminWatches },
   { method: 'DELETE', path: '/api/watches/:id', status: 200, response: AdminWatchDeleteResult },
 ] as const satisfies readonly AdminEndpoint[];

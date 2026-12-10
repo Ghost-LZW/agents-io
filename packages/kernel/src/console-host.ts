@@ -1,6 +1,7 @@
 import type {
   AdminBackends,
   AdminChannelsApplied,
+  AdminClients,
   AdminConfigDocument,
   AdminConfigPutResult,
   AdminConfigValidation,
@@ -13,16 +14,19 @@ import type {
   AgentScope,
   AgentScopeChannel,
   BackendAccess,
+  ClientKeyBounds,
+  ClientKeyScope,
   ConfigAccess,
   KernelHttp,
   Origin,
 } from '@agents-io/protocol';
 import type { ChannelRegistry } from './channel-registry.js';
+import type { VerifiedClientKey } from './client-keys.js';
 import type { Config, ConsoleConfig } from './config.js';
 import type { ImportConfigModules } from './config-modules.js';
 import type { LogFn, Outcome } from './gateway.js';
 import type { HarnessRegistry } from './harness-registry.js';
-import type { LocalHost } from './local-server.js';
+import type { LocalHost, Peer } from './local-server.js';
 import type { ModuleRegistry } from './modules.js';
 
 /*
@@ -49,6 +53,12 @@ export interface ConsoleHost {
   readonly token: string;
   /** The backend whose key this token is, and the key's level (PB-1, PB-7). Such a token opens `/ws` only: every `/api/*` answers 403. */
   backendOf?(token: string): { id: string; access: BackendAccess } | undefined;
+  /** The scoped client key this token is (CK-1). Such a token opens `/ws` only: every `/api/*` answers 403. */
+  clientOf?(token: string): VerifiedClientKey | undefined;
+  /** Reserve a concurrent `/ws` connection slot for a scoped client key (per-key and total bounds, CK-4). */
+  reserveClientConnection?(id: string): { ok: true; release(): void } | { ok: false; scope: 'per_key' | 'total'; message: string };
+  /** Register a live `/ws` connection authenticated with a scoped client key so rotate/revoke closes it (CK-1). */
+  attachClientPeer?(peer: Peer, info: { id: string; keyId: string }): void;
   status(): AdminStatus;
   queue(): AdminQueue;
   sessions(): AdminSessions;
@@ -58,6 +68,15 @@ export interface ConsoleHost {
     /** `access`: which of the backend's keys (default `readwrite`). */
     key(id: string, op: 'issue' | 'rotate' | 'revoke', access?: BackendAccess): Outcome;
     forget(id: string): Outcome;
+  };
+  /** Scoped client keys (CK-1). Absent: `/api/clients*` answer 404. */
+  readonly clients?: {
+    list(): AdminClients;
+    key(
+      id: string,
+      op: 'issue' | 'rotate' | 'revoke',
+      opts?: { scopes?: readonly ClientKeyScope[]; bounds?: ClientKeyBounds; label?: string },
+    ): Outcome;
   };
   explain(inputId: string): AdminExplain | undefined;
   /** Agent inbox scopes and inbound channels (`GET /api/scopes`, `GET /api/scopes/:scope/channels`). */
