@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isAlive, signalGroup, spawnTracked, tmpDir, trackPid } from '@agents-io/testkit';
+import { isAlive, privateHomesEnv, signalGroup, spawnTracked, tmpDir, trackPid } from '@agents-io/testkit';
 import { MAX_UNIX_SOCKET_PATH_BYTES } from '@agents-io/keeper';
 import {
   ensurePrivateDir,
@@ -67,7 +67,7 @@ function runBin(
   return new Promise((resolveRun, rejectRun) => {
     const child = spawnTracked(cmd, args, {
       cwd: opts.cwd,
-      env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
+      env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -89,7 +89,7 @@ function runNodeCli(
   return new Promise((resolveRun, rejectRun) => {
     const child = spawnTracked(process.execPath, [entry, ...args], {
       cwd: opts.cwd,
-      env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
+      env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '', ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -112,7 +112,7 @@ function startKeepProcess(
   const keepHome = env.HOME ? undefined : makeTmpDir('aioht-home-');
   const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
-      ...process.env,
+      ...privateHomesEnv(),
       ...(keepHome
         ? {
             HOME: keepHome,

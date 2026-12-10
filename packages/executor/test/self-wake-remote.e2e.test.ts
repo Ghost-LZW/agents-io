@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@agents-io/protocol';
+import { privateHomesEnv } from '@agents-io/testkit';
 import { ask } from '../../../harness/remote/src/feature.js';
 import { FaultProxy, freePort } from './fault-proxy.js';
 import { calls, fakeHarness, loader, root, tmp } from './helpers.js';
@@ -38,7 +39,7 @@ function startTs(scriptArgs: string[], o: { cwd: string; env?: Record<string, st
   const child = spawn(process.execPath, [...loader, ...scriptArgs], {
     cwd: o.cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
+    env: { ...privateHomesEnv(), AIO_CONFIG: '', AIO_SOCKET: '', ...o.env },
   });
   child.stdout!.on('data', (d) => (out += String(d)));
   child.stderr!.on('data', (d) => (err += String(d)));

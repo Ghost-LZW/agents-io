@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { classifyRequestRisk, execCid, type ExecEv } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
 import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
@@ -13,7 +13,7 @@ import { cleanPanes } from '../src/pane/clean.js';
 import { endProcess, type CloseDeps } from '../src/pane/close.js';
 import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
 import { sessionTokenPath } from '../src/paths.js';
-import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
@@ -233,7 +233,7 @@ async function start(o: StartOptions = {}) {
   const f = fakeHerdr(o.herdr);
   f.state.stub = (st) => (o.stub ?? defaultStub)(st, f.state);
   const logs: string[] = [];
-  const exec: RunningExecutor = await runExecutor({
+  const exec: RunningExecutor = await startExecutor({
     stateDir: s.stateDir,
     configPath: s.configPath,
     log: quietLog(logs),
@@ -255,7 +255,7 @@ async function restartExec(t: Awaited<ReturnType<typeof start>>, o: StartOptions
   const acked = Math.max(0, ...t.host.evs(B).map((e) => e.x));
   await t.exec.stop();
   const links = t.host.links.length;
-  const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, o) });
+  const again = await startExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, o) });
   cleanup.push(() => again.stop());
   await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
   t.host.send({ t: 'resume', acks: { [B]: acked }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
@@ -968,7 +968,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     writeTurn(t.claudeDir, t.st.cwd, t.uuid, 'last words', 'echo: last words', { n: 2 });
     t.p.gone = true;
     const links = t.host.links.length;
-    const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    const again = await startExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
     cleanup.push(() => again.stop());
     await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
     t.host.send({ t: 'resume', acks: { [B]: acked }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
@@ -1299,7 +1299,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     j.append({ k: 'close', bid: B, cid: execCid.paneClose('r1'), tab: tab.cid, why: 'archive', by: 'me', pid: process.pid, start: 100 }, true);
     j.close();
     const links = t.host.links.length;
-    const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    const again = await startExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
     cleanup.push(() => again.stop());
     await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
     t.host.send({ t: 'resume', acks: { [B]: Math.max(...t.host.evs(B).map((e) => e.x)) }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
@@ -1319,7 +1319,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     t.p.gone = true;
     t.herdr.exited.add('w1:p2');
     const links2 = t.host.links.length;
-    const third = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    const third = await startExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
     cleanup.push(() => third.stop());
     await t.host.waitFor(() => t.host.links.length === links2 + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
     t.host.send({ t: 'resume', acks: { [B]: Math.max(...t.host.evs(B).map((e) => e.x)) }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });

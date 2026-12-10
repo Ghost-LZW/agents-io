@@ -15,7 +15,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isAlive, signalGroup, spawnTracked, tmpDir, waitExit } from '@agents-io/testkit';
+import { isAlive, privateHomesEnv, signalGroup, spawnTracked, tmpDir, waitExit } from '@agents-io/testkit';
 import { LocalClient, readTokenFile, tokenPath } from '@agents-io/kernel';
 import type { HostSlotsStatus, SessionEvent, SlotsChanged } from '@agents-io/protocol';
 import { MIN_READER_VERSION, SCHEMA_VERSION, readSchemaMeta } from '@agents-io/session';
@@ -934,7 +934,7 @@ describe('two-slot multi-process E2E (#TS-1 #TS-2 #TS-3 #TS-4 #TS-5 #TS-6 #TS-7 
     const execProc = spawnTracked(
       process.execPath,
       [EXECUTOR_CLI_DIST, 'run', '--state', execStateDir, '--config', execCfgFile, '--verbose'],
-      { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: REPO_ROOT, env: privateHomesEnv(), stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let execLog = '';
     execProc.stderr?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));
@@ -2261,7 +2261,7 @@ export function createChannel(init) {
     const execProc = spawnTracked(
       process.execPath,
       [EXECUTOR_CLI_DIST, 'run', '--state', execStateDir, '--config', execCfgFile, '--verbose'],
-      { cwd: REPO_ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+      { cwd: REPO_ROOT, env: privateHomesEnv(), stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let execLog = '';
     execProc.stderr?.on('data', (c: Buffer) => (execLog += c.toString('utf8')));

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { EXEC_SUBPROTOCOL, parseExecSrc, type HarnessEvent, type InputRecord } from '@agents-io/protocol';
 import { join as execJoin } from '../../../packages/executor/src/join.js';
-import { runExecutor } from '../../../packages/executor/src/executor.js';
+import { startExecutor } from '../../../packages/executor/test/helpers.js';
 import { ExecutorListener } from '../src/listener.js';
 import { RemoteHarness } from '../src/session.js';
 import { newHost, tmp } from './helpers.js';
@@ -88,7 +88,7 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     expect(await dial(wsUrl, { authorization: `Bearer aiom_${joined.machineId}_${'W'.repeat(43)}` })).toBe(401);
     expect(h.audits.filter((x) => x.what === 'token_refused')).toHaveLength(2);
 
-    const exec = await runExecutor({ stateDir, configPath, log, timers: { backoffMinMs: 20, backoffMaxMs: 100, refusedMs: 200 } });
+    const exec = await startExecutor({ stateDir, configPath, log, timers: { backoffMinMs: 20, backoffMaxMs: 100, refusedMs: 200 } });
     cleanup.push(() => exec.stop());
     await waitFor(() => h.host.isLive(joined.machineId));
     expect(h.audits.some((x) => x.what === 'connected')).toBe(true);

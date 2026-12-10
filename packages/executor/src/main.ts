@@ -779,6 +779,7 @@ async function serve(stateDir: string, configPath: string, log: ExecLog, env: No
       stateDir,
       configPath,
       log,
+      env,
       signal: startupAbort.signal,
       ...(hooks ? { observe: hooks } : {}),
       ...(timers ? { timers } : {}),

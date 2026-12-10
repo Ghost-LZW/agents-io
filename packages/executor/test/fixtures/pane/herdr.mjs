@@ -11,7 +11,7 @@
 // closed), `pane close <pane>` removes it and `tab close <tab>` removes its panes (ending a process
 // still running there with SIGHUP, as a closed terminal would: only processes this fake started).
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,7 +36,11 @@ process.on('exit', () => {
   } catch {}
 });
 const state = JSON.parse(readFileSync(file, 'utf8'));
-const save = () => writeFileSync(file, JSON.stringify(state, null, 2));
+// Written beside and renamed over: a test reading the state (without the lock) never sees half of it.
+const save = () => {
+  writeFileSync(`${file}.${process.pid}.tmp`, JSON.stringify(state, null, 2));
+  renameSync(`${file}.${process.pid}.tmp`, file);
+};
 let argv = process.argv.slice(2);
 state.calls = [...(state.calls ?? []), argv];
 let server = 'default';

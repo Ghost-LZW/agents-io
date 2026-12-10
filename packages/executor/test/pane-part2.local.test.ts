@@ -5,12 +5,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EXEC_HOST_FEATURES, execCid, type BlobAccess, type ExecEv, type HarnessEvent, type InputRecord } from '@agents-io/protocol';
 import { evFrame } from '../src/bindings.js';
 import { loadConfig } from '../src/config.js';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import { Journal, tabKey } from '../src/journal.js';
 import { argvSessionId } from '../src/observe/discover.js';
 import { renderInputWithAttachments } from '../src/observe/input.js';
 import { paneDriverFor } from '../src/pane/drivers.js';
-import { FakeHost, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 
 const timers = { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 };
@@ -234,7 +234,7 @@ describe('pane-kinds part 2 end-to-end blob transfer and idle/humanTyped bounds'
     };
 
     const logs: string[] = [];
-    const exec: RunningExecutor = await runExecutor({
+    const exec: RunningExecutor = await startExecutor({
       stateDir: s.stateDir,
       configPath: s.configPath,
       log: quietLog(logs),
@@ -360,7 +360,7 @@ describe('pane-kinds part 2 end-to-end blob transfer and idle/humanTyped bounds'
       writeTurn(claudeDir, st.cwd, uuid, msg, `echo: ${msg}`, { n: 1 });
     };
 
-    const exec: RunningExecutor = await runExecutor({
+    const exec: RunningExecutor = await startExecutor({
       stateDir: s.stateDir,
       configPath: s.configPath,
       log: quietLog([]),
@@ -435,7 +435,7 @@ describe('pane-kinds part 2 end-to-end blob transfer and idle/humanTyped bounds'
     const ref = `sha256:${createHash('sha256').update(img).digest('hex')}`;
     const f = fakeHerdr({ servers: [{ name: 'default', default: true, id: 'srv-1' }] });
     const logs: string[] = [];
-    const exec = await runExecutor({
+    const exec = await startExecutor({
       configPath: s.configPath,
       stateDir: s.stateDir,
       log: quietLog(logs),

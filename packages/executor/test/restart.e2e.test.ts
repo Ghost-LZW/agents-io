@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid } from '@agents-io/protocol';
+import { privateHomesEnv } from '@agents-io/testkit';
 import { FakeHost, bid, calls, input, loader, root, run, setup } from './helpers.js';
 
 /*
@@ -23,7 +24,7 @@ afterEach(async () => {
 
 function execProcess(stateDir: string, configPath: string) {
   const out: string[] = [];
-  const child = spawn(process.execPath, [...loader, main, 'run', '--state', stateDir, '--config', configPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [...loader, main, 'run', '--state', stateDir, '--config', configPath], { stdio: ['ignore', 'pipe', 'pipe'], env: privateHomesEnv() });
   child.stderr!.on('data', (d) => out.push(String(d)));
   children.push(child);
   return { child, out };

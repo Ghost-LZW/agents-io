@@ -2,8 +2,8 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
-import { FakeHost, bid, input, quietLog, run, setup, tmp } from './helpers.js';
+import { type RunningExecutor } from '../src/executor.js';
+import { FakeHost, startExecutor, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { fakeHerdr, flag } from './pane/helpers.js';
 
 /*
@@ -174,7 +174,7 @@ async function startWithAgy(opts: { withFlavor: boolean }) {
 
   const herdr = fakeHerdr();
   const logs: string[] = [];
-  const exec: RunningExecutor = await runExecutor({
+  const exec: RunningExecutor = await startExecutor({
     stateDir: s.stateDir,
     configPath: s.configPath,
     log: quietLog(logs),

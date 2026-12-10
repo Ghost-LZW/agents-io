@@ -1679,7 +1679,7 @@ export function providerLaunch(id: string, ctx: ProviderContext): { kind: string
 }
 
 /** What an executor's config says of its providers: its instances, its state directory, the kinds' schemas. */
-export function providerContextOf(cfg: { instances: ReadonlyMap<string, { name: string; kind: string; mode?: string; launch?: unknown; env: Record<string, string | undefined>; module: { settings?: HarnessSettingsSchema } }> }, stateDir: string | undefined): ProviderContext {
+export function providerContextOf(cfg: { instances: ReadonlyMap<string, { name: string; kind: string; mode?: string; launch?: unknown; env: Record<string, string | undefined>; module: { settings?: HarnessSettingsSchema } }> }, stateDir: string | undefined, env?: Readonly<Record<string, string | undefined>>): ProviderContext {
   const instances = [...cfg.instances.values()].filter((i) => i.mode !== 'observe');
   // The kinds' own schemas, whether or not an instance of them is configured here.
   const schemas: Record<string, HarnessSettingsSchema | undefined> = { 'claude-code': claudeCodeHarnessModule.settings, codex: codexHarnessModule.settings };
@@ -1687,6 +1687,7 @@ export function providerContextOf(cfg: { instances: ReadonlyMap<string, { name: 
   return {
     instances: instances.map((i) => ({ name: i.name, kind: i.kind, ...(i.launch !== undefined ? { launch: i.launch } : {}), env: i.env })),
     ...(stateDir ? { stateFile: join(stateDir, 'providers.json') } : {}),
+    ...(env ? { env } : {}),
     schemas,
   };
 }

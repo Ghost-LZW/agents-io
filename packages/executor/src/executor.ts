@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { ensurePrivateDir, EXEC_HOST_FEATURES, sessionFilesDir, type StartupProgress } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
@@ -52,6 +53,12 @@ export interface RunOptions {
   stateDir: string;
   configPath: string;
   log: ExecLog;
+  /**
+   * The executor's environment (default: this process's): where it finds the harnesses' homes (`HOME`,
+   * `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_*`…) that it puts the aio skill, herdr's integration and its
+   * session hooks in, and what its harnesses and panes start with. Tests hand it private homes.
+   */
+  env?: NodeJS.ProcessEnv;
   /** Tests: shorter timers and deadlines. */
   timers?: DialerOptions['timers'];
   adapterDeadlineMs?: { open: number; other: number };
@@ -88,6 +95,7 @@ export interface RunningExecutor {
 
 export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   throwIfAborted(o.signal);
+  const env = o.env ?? process.env;
   ensurePrivateDir(o.stateDir, 'state directory');
   const release = acquireLock(o.stateDir);
   // Session files (a resolved model's settings overlays, PL-2): ensure 0700 dir now, and snapshot
@@ -140,13 +148,13 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   });
   updateClient.pruneStale();
   // The aio skill, herdr's integration and `aio` for the agents here, at each start (so after each update): reported in `hello.agentTools`.
-  const herdrIntegrations = executorHerdrIntegrations({ configPath: o.configPath, env: process.env });
+  const herdrIntegrations = executorHerdrIntegrations({ configPath: o.configPath, env });
   // agents-io's session hook in the same homes: each harness says which session its process runs (the observer reads it).
   const sessionHooks = new SessionHooks({ stateDir: o.stateDir });
   const agentTools = keepAgentTools({
     stateDir: o.stateDir,
     configPath: o.configPath,
-    env: process.env,
+    env,
     log: o.log,
     herdr: herdrIntegrations,
     sessionHooks,
@@ -196,7 +204,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   };
   try {
     throwIfAborted(o.signal);
-    config = await loadConfig(o.configPath, process.env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
+    config = await loadConfig(o.configPath, env, { sessionFiles, stateDir: o.stateDir, ...(o.self ? { self: o.self } : {}) });
     throwIfAborted(o.signal);
     for (const w of config.warnings ?? []) o.log('warn', w);
     // The sessions agents-io drives here itself are never listed as terminal agents (§3.5).
@@ -272,9 +280,9 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
             return observer.failed ? undefined : observer.discovery;
           }
           // Its instances' own config/home dirs too: where their registry files or transcripts live.
-          const claudeDirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
-          const codexDirs = [...new Set([...(config.pane?.codexHomes ?? defaultCodexHomes()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { codexHome?: string } | undefined)?.codexHome ? [(i.launch as { codexHome: string }).codexHome] : []))])];
-          const agyDirs = [...new Set([...(config.pane?.agyHomes ?? defaultAgyHomes()), ...[...config.instances.values()].flatMap((i) => (typeof i.env.ANTIGRAVITY_CLI_CONFIG_DIR === 'string' && i.env.ANTIGRAVITY_CLI_CONFIG_DIR ? [i.env.ANTIGRAVITY_CLI_CONFIG_DIR] : []))])];
+          const claudeDirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs(env, env.HOME?.trim() || homedir())), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
+          const codexDirs = [...new Set([...(config.pane?.codexHomes ?? defaultCodexHomes(env, env.HOME?.trim() || homedir())), ...[...config.instances.values()].flatMap((i) => ((i.launch as { codexHome?: string } | undefined)?.codexHome ? [(i.launch as { codexHome: string }).codexHome] : []))])];
+          const agyDirs = [...new Set([...(config.pane?.agyHomes ?? defaultAgyHomes(env, env.HOME?.trim() || homedir())), ...[...config.instances.values()].flatMap((i) => (typeof i.env.ANTIGRAVITY_CLI_CONFIG_DIR === 'string' && i.env.ANTIGRAVITY_CLI_CONFIG_DIR ? [i.env.ANTIGRAVITY_CLI_CONFIG_DIR] : []))])];
           own ??= new Discovery({ claudeConfigDirs: claudeDirs, codexHomes: codexDirs, agyHomes: agyDirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched, hookRecords: sessionHooks.recordsDir });
           try {
             await own.scan();
@@ -293,7 +301,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           herdr,
           launcher,
           self: o.self ?? selfCommand(),
-          env: process.env,
+          env,
           sessionFiles,
           held: o.pane?.held ?? held,
           ...(o.pane?.proc ? { proc: o.pane.proc } : {}),
@@ -457,6 +465,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         config,
         log: o.log,
         stateDir: o.stateDir,
+        env,
         reachSocket: reach.path,
         blobs,
         totalOpenTabs,

@@ -18,11 +18,11 @@ import {
 } from '@agents-io/protocol';
 import { HostRuntime, type LinkPort } from '../src/bindings.js';
 import type { ExecutorConfig, Instance } from '../src/config.js';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { Observer } from '../src/observe/observer.js';
 import { claudeDir, psText } from './observe/helpers.js';
-import { FakeHost, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
 
 /** Minimal in-process harness session whose exit can be triggered synchronously by a test. */
 class ControllableSession implements HarnessSession {
@@ -661,7 +661,7 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     c.registry(9103, { sessionId: closedPaneId, cwd: s.work, procStartSec: T + 2, status: 'idle' });
     c.registry(9104, { sessionId: activePaneId, cwd: s.work, procStartSec: T + 3, status: 'idle' });
 
-    const exec: RunningExecutor = await runExecutor({
+    const exec: RunningExecutor = await startExecutor({
       stateDir: s.stateDir,
       configPath: s.configPath,
       log: quietLog(),

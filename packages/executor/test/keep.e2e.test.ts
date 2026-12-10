@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { signalGroup, spawnTracked, tmpDir } from '@agents-io/testkit';
+import { privateHomesEnv, signalGroup, spawnTracked, tmpDir } from '@agents-io/testkit';
 import { inspectGzipTarHeaders, readCurrentSlot } from '@agents-io/keeper';
 import {
   ensurePrivateDir,
@@ -67,7 +67,7 @@ function runNodeCli(
     const nodeArgs = opts.useSourceLoader ? [...loader, entry, ...args] : [entry, ...args];
     const child = spawnTracked(process.execPath, nodeArgs, {
       cwd: opts.cwd,
-      env: { ...process.env, ...opts.env },
+      env: { ...privateHomesEnv(), ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -90,7 +90,7 @@ function startKeepProcess(
   const keepHome = env.HOME ? undefined : makeTmpDir('aioek-home-');
   const proc = spawnTracked(process.execPath, [entry, ...args], {
     env: {
-      ...process.env,
+      ...privateHomesEnv(),
       ...(keepHome
         ? {
             HOME: keepHome,

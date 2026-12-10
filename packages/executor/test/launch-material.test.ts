@@ -6,9 +6,9 @@ import { execCid, type HarnessEvent } from '@agents-io/protocol';
 import { CLAUDE_CODE_LAUNCH_MATERIAL } from '@agents-io/harness-claude-code';
 import { CODEX_LAUNCH_MATERIAL } from '@agents-io/harness-codex';
 import { evFrame } from '../src/bindings.js';
-import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { type RunningExecutor } from '../src/executor.js';
 import type { EvRecord } from '../src/journal.js';
-import { FakeHost, HOST_ID, bid, calls, input, quietLog, setup } from './helpers.js';
+import { FakeHost, startExecutor, HOST_ID, bid, calls, input, quietLog, setup } from './helpers.js';
 
 /*
  * Launch material on an executor (docs/design/launch-material; INVARIANTS PL-12): the machine's
@@ -48,7 +48,7 @@ async function start(features: string[], extra: Record<string, unknown>) {
   const url = await host.ready();
   const s = setup(url, extra);
   const logs: string[] = [];
-  const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+  const exec: RunningExecutor = await startExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
   cleanup.push(() => exec.stop());
   await host.hello();
   host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
