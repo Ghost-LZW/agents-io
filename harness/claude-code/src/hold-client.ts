@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import net, { type Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough, Writable, type Readable } from 'node:stream';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
+import { helperScriptCommand } from '@agents-io/protocol';
 import {
   HOLD_PROTOCOL_VERSION,
   isControlRequestFrame,
@@ -345,73 +346,13 @@ export class HoldConnection {
 
 const daemonRecordFile = (stateDir: string) => join(stateDir, 'hold.json');
 
-function candidateRoots(): string[] {
-  const roots: string[] = [];
-  const seen = new Set<string>();
-  const addAncestors = (start: string, depth: number) => {
-    let cur = start;
-    for (let i = 0; i <= depth; i++) {
-      if (!seen.has(cur)) {
-        seen.add(cur);
-        roots.push(cur);
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  };
-  const entry = process.argv[1];
-  if (entry) {
-    try {
-      if (statSync(entry).isFile()) addAncestors(dirname(realpathSync(entry)), 6);
-    } catch {
-      // Ignore non-file entry paths (e.g. compiled single-file binaries).
-    }
-  }
-  addAncestors(resolve(process.cwd()), 4);
-  return roots;
-}
-
 export function resolveHoldDaemonCommand(
   daemonArgs: string[],
   daemonCommand?: { command: string; args: string[] },
 ): { command: string; args: string[] } {
-  if (daemonCommand) {
-    return {
-      command: daemonCommand.command,
-      args: [...daemonCommand.args, ...daemonArgs],
-    };
-  }
-  for (const dir of candidateRoots()) {
-    const monorepoTs = join(dir, 'harness', 'claude-code', 'src', 'hold-daemon.ts');
-    const monorepoLoader = join(dir, 'scripts', 'source-loader.mjs');
-    if (existsSync(monorepoTs) && existsSync(monorepoLoader)) {
-      return {
-        command: process.execPath,
-        args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', monorepoLoader, monorepoTs, ...daemonArgs],
-      };
-    }
-    const pkgTs = join(dir, 'src', 'hold-daemon.ts');
-    const pkgLoader = join(dir, '..', '..', 'scripts', 'source-loader.mjs');
-    if (existsSync(pkgTs) && existsSync(pkgLoader)) {
-      return {
-        command: process.execPath,
-        args: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', pkgLoader, pkgTs, ...daemonArgs],
-      };
-    }
-  }
-  for (const dir of candidateRoots()) {
-    for (const jsEntry of [
-      join(dir, 'dist', 'hold-daemon.js'),
-      join(dir, 'harness', 'claude-code', 'dist', 'hold-daemon.js'),
-      join(dir, 'node_modules', '@agents-io', 'harness-claude-code', 'dist', 'hold-daemon.js'),
-    ]) {
-      if (existsSync(jsEntry)) {
-        return { command: process.execPath, args: [jsEntry, ...daemonArgs] };
-      }
-    }
-  }
-  throw new Error('cannot resolve aio-hold daemon command (provide HoldOptions.daemonCommand)');
+  const cmd = daemonCommand ?? helperScriptCommand({ dir: 'harness/claude-code', name: '@agents-io/harness-claude-code' }, 'hold-daemon');
+  if (!cmd) throw new Error('cannot resolve aio-hold daemon command (provide HoldOptions.daemonCommand)');
+  return { command: cmd.command, args: [...cmd.args, ...daemonArgs] };
 }
 
 async function probeHoldDaemonPid(socketPath: string): Promise<number | undefined> {
