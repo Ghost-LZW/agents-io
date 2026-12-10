@@ -108,6 +108,14 @@ export const Binding = Type.Object({
   id: Type.String(),
   match: BindingMatch,
   on: BindingAction,
+  /**
+   * How the turn's answer reaches the sender's route. `"auto"` (default): the compositor sends the
+   * final answer (and cards/progress) on the input's reply route, as for a hosted session. `"manual"`:
+   * the turn runs and its answer is recorded, but nothing is auto-sent to the route; the agent sends
+   * explicitly with `aio send` / the channel send tool (the route is still in the preface `via`).
+   * Only meaningful for `on: "dispatch"`; the router falls back to the deployment default.
+   */
+  reply: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('manual')])),
   /** Target agent (a named run configuration) for dispatch/context/digest. Never a `mode: task` agent. */
   agent: Type.Optional(Type.String()),
   /** Default `per-conversation`. */
