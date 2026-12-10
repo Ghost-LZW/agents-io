@@ -1487,7 +1487,7 @@ export const ModelsAnswer = Type.Object({
   stale: Type.Boolean(),
   sources: Type.Array(Type.Object({ source: Type.String(), state: Type.String(), message: Type.Optional(Type.String()) })),
   models: Type.Array(ModelEntry),
-  /** Feature `providers` (decision 84): the machine's providers as it reported them last (`ProvidersAnswer.providers`), each with its models. */
+  /** Feature `providers` (decision 84): the machine's providers as it reported them last (`ProvidersAnswer.providers`), each with its models; their details (contents, values, home, usedBy, account) for the owner alone (`providerForOthers`). */
   providers: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
 });
 export type ModelsAnswer = Static<typeof ModelsAnswer>;

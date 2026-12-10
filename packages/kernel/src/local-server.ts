@@ -80,8 +80,8 @@ export interface LocalHost {
   canCallerWait?(sessionKey: string, origin: Origin): boolean;
   addCallerWaiter?(sessionKey: string, token: symbol, origin?: Origin): void;
   removeCallerWaiter?(sessionKey: string, token: symbol): void;
-  /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
-  modelsAnswer?(q: ModelsQuery): Outcome | Promise<Outcome>;
+  /** Feature `models`: the `models` frame's answer, as the connection's origin (a provider's details for the owner alone); without it the frame is `unsupported`. */
+  modelsAnswer?(q: ModelsQuery, origin?: Origin): Outcome | Promise<Outcome>;
   /** Feature `session.config`: the `session.config` frame's answer; without it the frame (and `session.config.set`) is `unsupported`. */
   sessionConfigAnswer?(sessionKey: string): Outcome;
   /** Feature `sessions.past`: the `sessions.past` frame's answer, as the connection's origin; without it the frame is `unsupported`. */

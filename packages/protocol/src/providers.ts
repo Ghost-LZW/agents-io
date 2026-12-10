@@ -77,7 +77,7 @@ export interface MachineProvider {
   id: string;
   /** The harness kind (`claude-code`, `codex`, `agy`). */
   kind: string;
-  /** The config home (`~` for the machine's home). */
+  /** The config home (`~` for the machine's home). The owner's alone (`providerForOthers`). */
   home: string;
   /** The settings file its values come from (the home's own, or another one). */
   file?: string;
@@ -101,9 +101,9 @@ export interface MachineProvider {
   /** The default model and effort the file sets. */
   model?: string;
   effort?: string;
-  /** The file's contents, every secret value replaced by `set`. */
+  /** The file's contents, every value not plainly harmless replaced by `set` (`redactConfig`). The owner's alone. */
   contents?: unknown;
-  /** The values it sets, by `in`: settings keys dotted, variables by name (secrets `set`): a layer of their own in Advanced. */
+  /** The values it sets, by `in`: settings keys dotted, variables by name (as `contents` shows them): a layer of their own in Advanced. */
   values?: { settings?: Record<string, unknown>; env?: Record<string, unknown> };
   /** When the file last changed (epoch ms). */
   mtime?: number;
@@ -122,30 +122,100 @@ export interface ProvidersAnswer {
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** A key whose value is a credential (`ANTHROPIC_AUTH_TOKEN`, `api_key`, `headers`), or whose value looks like one. */
-function secretAt(key: string, value: string): boolean {
-  if (value === '') return false;
-  return secretLooking(value, key) || /(^|[_.-])(key|token)$/i.test(key);
+/**
+ * Keys whose values run a program, carry headers or pass arguments (Claude Code's `apiKeyHelper`,
+ * `hooks`, `statusLine`; a server's `command`, `args`, `headers`; Codex's `notify`): every value under
+ * them is `set`, whatever it looks like. `env` is one of them below the top (an MCP server's own
+ * variables); the top-level `env` block is a harness's variables, each shown by its own rule.
+ */
+const NEVER_SHOWN = /^(apiKeyHelper|awsAuthRefresh|awsCredentialExport|otelHeadersHelper|gcpAuthRefresh|hooks|statusLine|subagentStatusLine|fileSuggestion|command|args|headers|http_headers|env_http_headers|notify|bearer_token|auth|credentials?)$/i;
+/** A value shaped as a boolean or a number (a variable's `1`, `false`, `120000`). */
+const LITERAL = /^(true|false|-?\d{1,9}(\.\d{1,6})?)$/i;
+/** A model's name: letters, digits and `._:/@[]+-`, short. */
+const MODEL_NAME = /^[A-Za-z0-9][\w.:/@[\]+-]{0,127}$/;
+/** A key that holds a model's name (`model`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `availableModels`), never a file or a prompt. */
+const MODEL_KEY = /model/i;
+const NOT_MODEL_KEY = /(file|path|instructions|prompt|key|token|secret|url)/i;
+/** A key that holds an address (`ANTHROPIC_BASE_URL`, `base_url`, `HTTPS_PROXY`, an MCP server's `url`). */
+const URL_KEY = /(url|uri|endpoint|proxy|host|origin|server|address)/i;
+
+/** A URL shown as it is: http(s) or ws(s), no user or password, no query or fragment, no part of its path that looks like a key. */
+function plainUrl(v: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return false;
+  }
+  if (!/^(https?|wss?):$/.test(u.protocol) || u.username || u.password || u.search || u.hash || /[?#@]/.test(v)) return false;
+  return !u.pathname.split('/').some((seg) => seg !== '' && secretLooking(decodeURIComponent(seg)));
+}
+
+/** A schema's settings by key, settings and variables apart. */
+function schemaIndex(schema?: Pick<HarnessSettingsSchema, 'settings'>): { settings: Map<string, HarnessSetting>; env: Map<string, HarnessSetting> } {
+  const settings = new Map<string, HarnessSetting>();
+  const env = new Map<string, HarnessSetting>();
+  for (const s of schema?.settings ?? []) (s.in === 'env' ? env : settings).set(s.key, s);
+  return { settings, env };
 }
 
 /**
- * `v` with every secret value replaced by `SECRET_SHOWN`: a string under a credential's name (or one
- * under `headers`), or one that looks like a key, a token or a URL with a password. Arrays and objects
- * walked; nothing else changed.
+ * Whether one string of a settings document is shown as it is (an allow-list: everything else is
+ * `set`). `path` is its keys from the top, array indices left out. Shown: a value the schema types as
+ * an enum and lists, a boolean or a number, a model's name under a model's key, an address under an
+ * address's key; never one under a key of `NEVER_SHOWN`, one the schema marks `secret`, or one that
+ * looks like a key.
  */
-export function redactConfig(v: unknown, key = '', depth = 0, underHeaders = false): unknown {
-  if (depth > 24) return SECRET_SHOWN;
-  if (typeof v === 'string') {
-    if (underHeaders || secretAt(key, v)) return SECRET_SHOWN;
-    return v.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, `$1${SECRET_SHOWN}@`);
-  }
-  if (Array.isArray(v)) return v.map((x) => redactConfig(x, key, depth + 1, underHeaders));
-  if (isObject(v)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) out[k] = redactConfig(x, k, depth + 1, underHeaders || /^(http_)?headers$/i.test(k));
-    return out;
-  }
-  return v;
+function shownString(v: string, path: readonly string[], idx: ReturnType<typeof schemaIndex>): boolean {
+  if (v === '') return true;
+  if (path.some((k, i) => NEVER_SHOWN.test(k) || (i > 0 && k === 'env'))) return false;
+  const last = path[path.length - 1] ?? '';
+  if (secretLooking(v, path.join('.'))) return false;
+  // The setting the schema has for it: a variable of the top-level `env` block by its name, else the dotted
+  // path, or its end (a nested table that takes the harness's own keys again, Codex's `profiles.<name>.…`).
+  let s: HarnessSetting | undefined;
+  if (path.length === 2 && path[0] === 'env') s = idx.env.get(last);
+  else for (let i = 0; i < path.length && !s; i++) s = idx.settings.get(path.slice(i).join('.'));
+  if (s?.secret) return false;
+  if (s?.type === 'enum' && s.enum?.includes(v)) return true;
+  if (LITERAL.test(v)) return true;
+  if (MODEL_KEY.test(last) && !NOT_MODEL_KEY.test(last) && MODEL_NAME.test(v)) return true;
+  if (URL_KEY.test(last) && plainUrl(v)) return true;
+  return false;
+}
+
+/**
+ * `doc` as a provider's report shows it: every value the harness's schema does not type as plainly
+ * not a secret replaced by `SECRET_SHOWN` (an allow-list, `shownString`): booleans, numbers and
+ * null kept; strings shown only as `shownString` says; every value under a key that runs a program
+ * or carries headers `set`. Arrays and objects walked, their keys kept.
+ */
+export function redactConfig(doc: unknown, schema?: Pick<HarnessSettingsSchema, 'settings'>): unknown {
+  const idx = schemaIndex(schema);
+  const walk = (v: unknown, path: string[], depth: number): unknown => {
+    if (depth > 24) return SECRET_SHOWN;
+    if (typeof v === 'string') return shownString(v, path, idx) ? v : SECRET_SHOWN;
+    if (Array.isArray(v)) return v.map((x) => walk(x, path, depth + 1));
+    if (isObject(v)) {
+      const out: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v)) out[k] = walk(x, [...path, k], depth + 1);
+      return out;
+    }
+    if (typeof v === 'boolean' || typeof v === 'number' || v === null) return path.some((k, i) => NEVER_SHOWN.test(k) || (i > 0 && k === 'env')) ? SECRET_SHOWN : v;
+    return SECRET_SHOWN;
+  };
+  return walk(doc, [], 0);
+}
+
+/**
+ * What of a provider anyone but the owner reads (`models` and `providers` answered for another: a
+ * client key, a module's request on another's behalf, a peer): how it reaches models, its models and
+ * its defaults; never its file's contents or values, its config home, what starts it, or a
+ * subscription's plan and usage.
+ */
+export function providerForOthers(p: MachineProvider): Omit<MachineProvider, 'contents' | 'values' | 'home' | 'usedBy' | 'account'> {
+  const { contents: _c, values: _v, home: _h, usedBy: _u, account: _a, ...rest } = p;
+  return rest;
 }
 
 /**
@@ -191,7 +261,7 @@ export function keysOf(doc: unknown, schema?: Pick<HarnessSettingsSchema, 'setti
 
 /** The values a document sets, flat (`settings` by the keys `keysOf` gives, `env` by name), secrets `set`. */
 export function valuesOf(doc: unknown, schema?: Pick<HarnessSettingsSchema, 'settings'>): { settings?: Record<string, unknown>; env?: Record<string, unknown> } {
-  const red = redactConfig(doc);
+  const red = redactConfig(doc, schema);
   if (!isObject(red)) return {};
   const settings: Record<string, unknown> = {};
   const env: Record<string, unknown> = {};

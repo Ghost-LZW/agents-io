@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { keysOf, redactConfig, settingCategory, useScore, valuesOf, type RunSpec } from '@agents-io/protocol';
 import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
+import { codexHarnessModule } from '@agents-io/harness-codex';
 import type { Instance } from '../src/config.js';
 import { withProvider } from '../src/open-args.js';
 import { claudePaneCommand, codexPaneCommand } from '../src/pane/command.js';
@@ -95,6 +96,70 @@ describe('findProviders', () => {
     expect(s.remove(p.report.id)).toEqual({ ok: true });
     expect(s.find().some((x) => x.report.via.includes('added'))).toBe(false);
     expect(s.add(join(home, 'nope.json')).ok).toBe(false);
+  });
+
+  it('shows only what the schema types as plainly harmless: every other string, and all a helper, a hook, a command or its arguments carry, "set"', () => {
+    const home = fakeHome();
+    const HEX = 'a3f9c27e5b8d14f60c9e2a7b3d58f1e4';
+    mkdirSync(join(home, '.leaky'), { recursive: true });
+    writeFileSync(
+      join(home, '.leaky', 'settings.json'),
+      JSON.stringify({
+        apiKeyHelper: `echo ${HEX}`,
+        env: { ANTHROPIC_BASE_URL: 'https://gw.example/v1', GATEWAY_PASS: 'hunter2-but-longer', ANTHROPIC_MODEL: 'gw-model-large[1m]', DISABLE_TELEMETRY: '1', HTTPS_PROXY: 'http://u:pw@proxy.example:8080', OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example/v1?token=abc' },
+        hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: `curl -H "X-Api-Key: ${HEX}" https://hooks.example` }] }] },
+        statusLine: { type: 'command', command: 'status.sh' },
+        mcpServers: { tool: { command: 'npx', args: ['tool-server', '--key', HEX], env: { TOOL_MODE: 'fast' }, url: 'https://mcp.example/sse' } },
+        permissions: { defaultMode: 'plan', allow: ['Bash(git status)'] },
+        includeCoAuthoredBy: false,
+        cleanupPeriodDays: 30,
+        model: 'opus',
+      }),
+    );
+    mkdirSync(join(home, '.codexleak'), { recursive: true });
+    writeFileSync(
+      join(home, '.codexleak', 'config.toml'),
+      ['model = "gpt-6.2-sol"', 'model_reasoning_effort = "high"', 'model_provider = "gw"', '', '[model_providers.gw]', 'base_url = "https://gw.example/v1"', 'env_key = "GW_KEY"', '', '[mcp_servers.search]', 'command = "search-mcp"', `args = ["--api-key", "${HEX}"]`, 'env = { SEARCH_REGION = "eu" }', '', '[profiles.deep]', 'model_reasoning_effort = "xhigh"'].join('\n'),
+    );
+    const base = ctxOf(home, { CLAUDE_CONFIG_DIR: join(home, '.leaky'), CODEX_HOME: join(home, '.codexleak') });
+    const ps = findProviders({ ...base, schemas: { ...base.schemas, codex: codexHarnessModule.settings } });
+    const cc = ps.find((p) => p.report.id === 'claude-code:~/.leaky')!.report;
+    const cx = ps.find((p) => p.report.id === 'codex:~/.codexleak')!.report;
+    for (const r of [cc, cx]) {
+      const all = JSON.stringify(r);
+      expect(all).not.toContain(HEX);
+      for (const secret of ['hunter2', 'u:pw', 'token=abc', 'status.sh', 'tool-server', 'search-mcp', 'curl', 'Bash(git']) expect(all).not.toContain(secret);
+    }
+    const c = cc.contents as Record<string, any>;
+    expect(c.apiKeyHelper).toBe('set');
+    expect(c.env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://gw.example/v1', GATEWAY_PASS: 'set', ANTHROPIC_MODEL: 'gw-model-large[1m]', DISABLE_TELEMETRY: '1', HTTPS_PROXY: 'set', OTEL_EXPORTER_OTLP_ENDPOINT: 'set' });
+    expect(c.hooks.PreToolUse[0].hooks[0]).toEqual({ type: 'set', command: 'set' });
+    expect(c.mcpServers.tool).toEqual({ command: 'set', args: ['set', 'set', 'set'], env: { TOOL_MODE: 'set' }, url: 'https://mcp.example/sse' });
+    expect(c.permissions).toEqual({ defaultMode: 'plan', allow: ['set'] });
+    expect(c).toMatchObject({ includeCoAuthoredBy: false, cleanupPeriodDays: 30, model: 'opus' });
+    expect(cc.values?.env).toMatchObject({ GATEWAY_PASS: 'set', ANTHROPIC_BASE_URL: 'https://gw.example/v1' });
+    expect(cc.values?.settings?.apiKeyHelper).toBe('set');
+    const x = cx.contents as Record<string, any>;
+    expect(x).toMatchObject({ model: 'gpt-6.2-sol', model_reasoning_effort: 'high', model_providers: { gw: { base_url: 'https://gw.example/v1', env_key: 'set' } }, profiles: { deep: { model_reasoning_effort: 'xhigh' } } });
+    expect(x.mcp_servers.search).toEqual({ command: 'set', args: ['set', 'set'], env: { SEARCH_REGION: 'set' } });
+  });
+
+  it('says where a settings file stops reading, never what is written there', () => {
+    const home = fakeHome();
+    const HEX = 'a3f9c27e5b8d14f60c9e2a7b3d58f1e4';
+    mkdirSync(join(home, '.brokenjson'), { recursive: true });
+    writeFileSync(join(home, '.brokenjson', 'settings.json'), `{\n  "env": {\n    "ANTHROPIC_AUTH_TOKEN": "${HEX}" oops\n  }\n}`);
+    mkdirSync(join(home, '.brokentoml'), { recursive: true });
+    writeFileSync(join(home, '.brokentoml', 'config.toml'), `model = "x"\nkey = ${HEX}zz\n`);
+    const ps = findProviders(ctxOf(home, { CLAUDE_CONFIG_DIR: join(home, '.brokenjson'), CODEX_HOME: join(home, '.brokentoml') }));
+    const j = ps.find((p) => p.report.id === 'claude-code:~/.brokenjson')!.report.broken!;
+    const t = ps.find((p) => p.report.id === 'codex:~/.brokentoml')!.report.broken!;
+    expect(j).toMatch(/line 3, column \d+/);
+    expect(t).toMatch(/line 2, column 7/);
+    for (const b of [j, t]) {
+      expect(b).not.toContain(HEX.slice(0, 8));
+      expect(b).not.toContain('oops');
+    }
   });
 
   it('names the keychain item as Claude Code does: none for its own home, a hash of the path for another', () => {
@@ -252,10 +317,10 @@ describe('starting a session with a provider', () => {
 });
 
 describe('helpers', () => {
-  it('redacts every credential and a password in a URL', () => {
+  it('redacts every credential and a URL with a password', () => {
     const r = redactConfig({ env: { ANTHROPIC_AUTH_TOKEN: SECRET, ANTHROPIC_BASE_URL: 'https://u:p4ss@gw.example' }, apiKeyHelper: 'echo hi', http_headers: { 'X-Team': 'abc' }, model: 'x' }) as Record<string, Record<string, string>>;
     expect(r.env!.ANTHROPIC_AUTH_TOKEN).toBe('set');
-    expect(r.env!.ANTHROPIC_BASE_URL).toBe('https://set@gw.example');
+    expect(r.env!.ANTHROPIC_BASE_URL).toBe('set');
     expect(r.http_headers!['X-Team']).toBe('set');
     expect(r.model).toBe('x');
   });

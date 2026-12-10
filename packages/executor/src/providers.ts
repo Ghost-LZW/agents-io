@@ -96,13 +96,34 @@ function realpathSafe(p: string): string {
   }
 }
 
+/**
+ * Where a JSON text stops reading, as `line L, column C` (from the parser's position), never the text
+ * itself: the file may hold keys, and why it is broken is reported.
+ */
+export function jsonErrorAt(text: string, e: unknown): string {
+  const m = /position (\d+)/.exec((e as Error)?.message ?? '');
+  const lc = /line (\d+) column (\d+)/.exec((e as Error)?.message ?? '');
+  if (lc) return `line ${lc[1]}, column ${lc[2]}`;
+  if (!m) return 'at its end';
+  const at = Math.min(Number(m[1]), text.length);
+  const before = text.slice(0, at);
+  const line = before.split('\n').length;
+  return `line ${line}, column ${at - before.lastIndexOf('\n')}`;
+}
+
 function readJson(path: string): { ok: true; value: unknown; mtime: number } | { ok: false; why: string } {
+  let text: string;
+  let mtime: number;
   try {
-    const text = readFileSync(path, 'utf8');
-    const mtime = statSync(path).mtimeMs;
+    text = readFileSync(path, 'utf8');
+    mtime = statSync(path).mtimeMs;
+  } catch (e) {
+    return { ok: false, why: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'it cannot be read' };
+  }
+  try {
     return { ok: true, value: text.trim() ? JSON.parse(text) : {}, mtime };
   } catch (e) {
-    return { ok: false, why: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : `it does not read as JSON (${(e as Error).message.slice(0, 120)})` };
+    return { ok: false, why: `it does not read as JSON (${jsonErrorAt(text, e)})` };
   }
 }
 
@@ -263,7 +284,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
           ...(!isOwn && existsSync(ownFile) ? { also: [shown(ownFile)] } : {}),
           via: [],
           access: 'none',
-          ...(Object.keys(fileDoc).length ? { contents: redactConfig(fileDoc) } : {}),
+          ...(Object.keys(fileDoc).length ? { contents: redactConfig(fileDoc, schema) } : {}),
           ...valuesReport(doc, schema),
           ...(over?.ok ? { mtime: over.mtime } : base.ok && base.mtime !== undefined ? { mtime: base.mtime } : {}),
           ...(broken ? { broken } : {}),
@@ -364,7 +385,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
             access: 'none',
             ...(str(model) ? { model: str(model) } : {}),
             ...(str(effort) ? { effort: str(effort) } : {}),
-            ...(Object.keys(cfg).length ? { contents: redactConfig(cfg) } : {}),
+            ...(Object.keys(cfg).length ? { contents: redactConfig(cfg, schema) } : {}),
             ...valuesReport(cfg, schema, true),
             ...(mtime !== undefined ? { mtime } : {}),
             ...(broken ? { broken } : {}),
@@ -410,7 +431,7 @@ export function findProviders(ctx: ProviderContext = {}): FoundProvider[] {
           official: true,
           ...(signedIn ? { keyFrom: 'oauth' } : {}),
           ...(model ? { model } : {}),
-          ...(Object.keys(doc).length ? { contents: redactConfig(doc) } : {}),
+          ...(Object.keys(doc).length ? { contents: redactConfig(doc, ctx.schemas?.agy) } : {}),
           ...valuesReport(doc, ctx.schemas?.agy),
           ...(r.ok && r.mtime !== undefined ? { mtime: r.mtime } : {}),
           ...(!r.ok ? { broken: `${shown(fileAbs)}: ${r.why}` } : {}),
