@@ -50,3 +50,4 @@ export * from './stdio.js';
 export * from './tls.js';
 export * from './restore.js';
 export * from './startup-policy-cli.js';
+export * from './title-line.js';

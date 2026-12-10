@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { restoreEach, type InputRecord, type RestoreFailure, type RestoreLog, type Topic, type TopicChangeReason, type TopicSwitchResult } from '@agents-io/protocol';
+import { restoreEach, titleLine, type InputRecord, type RestoreFailure, type RestoreLog, type Topic, type TopicChangeReason, type TopicSwitchResult } from '@agents-io/protocol';
 import type { Hub } from './hub.js';
 import { contentText } from './watch.js';
 
@@ -427,11 +427,10 @@ function clean(s: string | undefined): string | undefined {
   return t.length > TOPIC_TITLE_MAX ? `${t.slice(0, TOPIC_TITLE_MAX - 1)}…` : t;
 }
 
-/** A first topic's title from the message that opened it: its first line, short. */
+/** A first topic's title from the message that opened it: its first line (`titleLine`: without the harness's placeholders), short. */
 export function titleFrom(text: string, max = 40): string | undefined {
-  const line = text.split('\n').map((l) => l.trim()).find(Boolean);
-  if (!line || line.startsWith('/')) return undefined;
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  const line = titleLine(text, max);
+  return line && !line.startsWith('/') ? line : undefined;
 }
 
 /*

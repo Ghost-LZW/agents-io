@@ -427,6 +427,16 @@ describe('session index', () => {
     add('observe:m1/s1', 130, { t: 'item.completed', item: { itemId: 'u2', type: 'user_message', title: 'Second prompt', status: 'completed' } });
     expect(idx.get('observe:m1/s1')!.firstLine).toBe('Fix restart bug');
 
+    // The harness's placeholders for what was pasted (`[Image #N]`, `[Pasted text #N +M lines]`) are no title's words.
+    const live = '现在[Image #1] 新建agent 的逻辑还是非常令人迷惑的，[Image #2] 然后';
+    add('observe:m1/s2', 100, { t: 'session.bound', nativeId: 'm1/s2', observe: decl });
+    add('observe:m1/s2', 110, { t: 'item.completed', item: { itemId: 'u1', type: 'user_message', title: `${live} [2 images]`, inputSummary: live, status: 'completed' } });
+    expect(idx.get('observe:m1/s2')!.firstLine).toBe('现在 新建agent 的逻辑还是非常令人迷惑的， 然后');
+    // A prompt of placeholders only is titled as one without text is: by its item title (`[1 image]`).
+    add('observe:m1/s3', 100, { t: 'session.bound', nativeId: 'm1/s3', observe: decl });
+    add('observe:m1/s3', 110, { t: 'item.completed', item: { itemId: 'u1', type: 'user_message', title: '[Image #1] [1 image]', inputSummary: '[Image #1]', status: 'completed' } });
+    expect(idx.get('observe:m1/s3')!.firstLine).toBe('[1 image]');
+
     // Existing observed row whose first_line is still NULL (folded by an older daemon): backfilled on open.
     db.prepare('UPDATE session_index SET first_line = NULL WHERE session_key = ?').run('observe:m1/s1');
     expect(idx.get('observe:m1/s1')!.firstLine).toBeUndefined();

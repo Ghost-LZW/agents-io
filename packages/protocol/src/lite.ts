@@ -18,3 +18,4 @@ export * from './stdio.js';
 export * from './ownership.js';
 export * from './tls.js';
 export * from './agent-tools-format.js';
+export * from './title-line.js';
