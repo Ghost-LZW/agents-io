@@ -17,7 +17,7 @@ describe('the model resolver follows the config file', () => {
     const lines: string[] = [];
     const section = liveModels(cfg, quietLog(lines), () => t);
     expect(section()).toBeUndefined();
-    const set = { list: ['/opt/x/xm', 'model', 'list', '--for', 'agents-io'], resolve: ['/opt/x/xm', 'model', 'env', '{name}', '--for', 'agents-io'] };
+    const set = { list: ['/opt/x/resolver', 'list'], resolve: ['/opt/x/resolver', 'env', '{name}'] };
     writeModelsSource(configPath, set);
     utimesSync(configPath, new Date(), new Date(Date.now() + 5_000));
     // Not looked at again within the second.

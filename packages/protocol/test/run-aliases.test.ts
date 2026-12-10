@@ -23,7 +23,7 @@ describe('run aliases', () => {
     expect(runAliasEnv('codex', { opus: 'x' })).toEqual({});
     expect(runAliasEnv('claude-code', undefined)).toEqual({});
     expect(runAliasEnv('claude-code', { 'Bad Role': 'x', opus: 'a\nb', sonnet: '' })).toEqual({});
-    expect(isRoleModelId('model_api/seed-serving-dev-test')).toBe(true);
+    expect(isRoleModelId('vendor/some-model-v1')).toBe(true);
     expect(isRoleModelId('x'.repeat(257))).toBe(false);
     expect(isRoleModelId('a\u007fb')).toBe(false);
   });
