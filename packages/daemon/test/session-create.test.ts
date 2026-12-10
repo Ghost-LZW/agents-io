@@ -657,10 +657,11 @@ describe('session.create settings (features harness.settings, settings.defaults,
       expect(detailed(v)).toBe(0);
       expect((v as { providers: Record<string, unknown>[] }).providers[0]).toMatchObject({ id: 'claude-code:~/.config/claude', access: 'gateway', baseUrl: 'https://gw.example', model: 'gw-model', models: { state: 'ok' } });
     }
-    const other = await g.kernel().call('providers', { machine: 'box-a' }, DISPLAY);
-    expect(other.ok && detailed(other.value)).toBe(0);
-    const viaKey = await w.gw.providersList(clientKeyOrigin('k1'), { machine: 'box-a' });
-    expect(viaKey.ok && detailed(viaKey.value)).toBe(0);
+    for (const origin of [DISPLAY, clientKeyOrigin('k1')]) {
+      const other = await w.gw.providersList(origin, { machine: 'box-a' });
+      expect(other.ok && (other.value as { providers: unknown[] }).providers).toHaveLength(3);
+      expect(other.ok && detailed(other.value)).toBe(0);
+    }
     expect((await frame(c, { type: 'session.create', opId: 'pv-0', machine: 'box-a', provider: 'claude-code:~/nowhere' })).error).toMatchObject({ code: 'provider_unknown' });
     expect((await frame(c, { type: 'session.create', opId: 'pv-1', machine: 'box-a', provider: 'codex:~/.codex' })).error).toMatchObject({ code: 'provider_other_harness' });
     expect(await g.kernel().sessions.create({ opId: 'pv-2', machine: 'box-a', provider: 'claude-code:~/.claude' }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['provider'] } });
