@@ -1643,7 +1643,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     },
     models: {
       // A provider's details only as an owner's origin this module may give (`moduleOriginRefusal`); any other: without them.
-      list: (q, origin) => live().models(isObject(q) ? q : {}, isObject(origin) && !moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.()) ? origin : undefined),
+      list: (q, origin) => live().models(isObject(q) ? q : {}, isObject(origin) && (builtin || !moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.())) ? origin : undefined),
     },
     placement: {
       of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
