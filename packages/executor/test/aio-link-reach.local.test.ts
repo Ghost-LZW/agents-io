@@ -129,7 +129,7 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
     mkdirSync(binDir, { recursive: true });
     mkdirSync(stateDir, { recursive: true });
     const expectedTarget = makeFakeSlot(slotsDir);
-    // `node` on the agents' PATH: a symbolic link serves (its `#!/usr/bin/env node` finds one).
+    // `node` on the agents' PATH: still a launcher on the executor's runtime (any caller's PATH may lack node).
     const nodeDir = join(base, 'node-bin');
     mkdirSync(nodeDir, { recursive: true });
     writeFileSync(join(nodeDir, 'node'), '#!/bin/sh\n');
@@ -137,13 +137,14 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
 
     const env = { HOME: home, XDG_STATE_HOME: xdgState, AIO_EXEC_BIN_DIR: binDir, PATH: `${binDir}${delimiter}${nodeDir}` };
 
-    // 1. No aio on PATH -> creates symlink to <slotsDir>/current/packages/executor/dist/main.js.
+    // 1. No aio on PATH -> creates a launcher of <slotsDir>/current/packages/executor/dist/main.js.
     const rCreate = ensureKeeperAioLink({ slotsDir, stateDir, env });
     expect(rCreate.action).toBe('created');
-    expect(rCreate.form).toBe('symlink');
+    expect(rCreate.form).toBe('launcher');
     expect(rCreate.message).toContain('no aio found on PATH');
     expect(rCreate.message).toContain(join(binDir, 'aio'));
-    expect(readlinkSync(join(binDir, 'aio'))).toBe(expectedTarget);
+    expect(lstatSync(join(binDir, 'aio')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(binDir, 'aio'), 'utf8')).toContain(expectedTarget);
 
     // 2. Idempotent on second run.
     const rSame = ensureKeeperAioLink({ slotsDir, stateDir, env });
@@ -156,7 +157,7 @@ describe('keeper --link PATH handling and aio exec status --json aio field', () 
     const rUpdate = ensureKeeperAioLink({ slotsDir, stateDir, env });
     expect(rUpdate.action).toBe('updated');
     expect(rUpdate.message).toContain('dangling');
-    expect(readlinkSync(join(binDir, 'aio'))).toBe(expectedTarget);
+    expect(readFileSync(join(binDir, 'aio'), 'utf8')).toContain(expectedTarget);
 
     // 4. Never overwrites a regular file (even if executable).
     rmSync(join(binDir, 'aio'));

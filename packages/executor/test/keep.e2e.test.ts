@@ -6,7 +6,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
@@ -745,9 +744,9 @@ describe('aio exec keep, update, rollback, and portable bundle', () => {
     const aioBin = join(binDir, 'aio');
     await until(() => existsSync(aioBin) && existsSync(reachSocketPathFor(stateDir)));
     const slotEntry = join(slotsDir, 'current', 'packages', 'executor', 'dist', 'main.js');
-    // A link where the agents' PATHs have node, else a launcher on the executor's own runtime: either runs the current slot.
-    if (hello1.agentTools?.aio?.form === 'launcher') expect(readFileSync(aioBin, 'utf8')).toContain(slotEntry);
-    else expect(readlinkSync(aioBin)).toBe(slotEntry);
+    // A launcher on the executor's own runtime, whatever PATH its caller has: it runs the current slot.
+    expect(hello1.agentTools?.aio?.form).toBe('launcher');
+    expect(readFileSync(aioBin, 'utf8')).toContain(slotEntry);
     expect(logs.join('')).toContain('aio: no aio found on PATH; created');
 
     const runAio = (args: string[], extraEnv: NodeJS.ProcessEnv = {}) =>
