@@ -1399,6 +1399,8 @@ export const PlacementMachine = Type.Object(
     activeHarnesses: Type.Optional(Type.Integer({ minimum: 0 })),
     /** What its executor keeps for the agents there, as its last `hello` said: the aio skill per target (and why one was refused), and `aio`. */
     agentTools: Type.Optional(ExecAgentTools),
+    /** When its executor's link said hello (epoch ms; while away, its last one's): a new run or a reconnect changes it. */
+    helloAt: Type.Optional(Type.Number()),
   },
   { additionalProperties: true },
 );

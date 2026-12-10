@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -248,6 +248,26 @@ describe('asking a provider', () => {
     expect(again.models).toMatchObject({ state: 'ok' });
     expect(readFileSync(runs, 'utf8').trim().split('\n')).toHaveLength(2);
     expect(px.seen.at(-1)?.auth).toBe(`Bearer ${TOKEN}-2`);
+  });
+
+  it('asks again when a file the provider is asked from changes, also its home\'s own settings under another file', async () => {
+    const home = fakeHome();
+    const px = await proxy(() => ({ data: [{ id: 'gw-model-large' }] }));
+    // A settings file of its own in the gateway's home: its key and endpoint come from the home's settings.json beneath it.
+    const dir = join(home, '.config', 'claude');
+    const gw = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { env: Record<string, string> };
+    writeFileSync(join(dir, 'setting.json'), JSON.stringify({ model: 'other-model' }));
+    const s = new ProviderService(() => ctxOf(home, { HTTP_PROXY: px.url, NO_PROXY: '' }));
+    const id = 'claude-code:~/.config/claude/setting.json';
+    const ask = async () => (await s.list({ id })).providers[0]!;
+    expect((await ask()).models).toMatchObject({ state: 'ok' });
+    await ask();
+    expect(px.seen.map((x) => x.auth)).toEqual([`Bearer ${SECRET}`]);
+    // The key in the home's own settings.json changes; the file the provider is named by does not.
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ ...gw, env: { ...gw.env, ANTHROPIC_AUTH_TOKEN: `${SECRET}-new` } }));
+    utimesSync(join(dir, 'settings.json'), new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+    await ask();
+    expect(px.seen.map((x) => x.auth)).toEqual([`Bearer ${SECRET}`, `Bearer ${SECRET}-new`]);
   });
 
   it('says how an auth command failed, never what it printed; takes experimental_bearer_token as written', async () => {

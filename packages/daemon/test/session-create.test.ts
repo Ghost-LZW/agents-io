@@ -78,7 +78,7 @@ function boxA(o: { state?: 'ready' | 'away'; features?: string[]; refuseCwd?: bo
             };
           },
           query: async (_m: string, op: string, args: Record<string, unknown>) => {
-            if (op === 'providers.list') return { at: 1, providers: o.providers ?? [] };
+            if (op === 'providers.list') return { at: 1, providers: [...(o.providers ?? [])] };
             asked.push(args);
             if (o.refuseCwd) throw Object.assign(new Error(`cwd "${String(args.cwd)}" is outside this machine's cwdRoots (/srv)`), { code: 'cwd_refused', detail: { reason: 'outside_roots', path: args.cwd } });
             if (args.target !== undefined && args.target !== 'claude') throw Object.assign(new Error(`no driven harness "${String(args.target)}"`), { code: 'harness_unknown', detail: { kinds: ['claude-code'] } });
@@ -677,6 +677,38 @@ describe('session.create settings (features harness.settings, settings.defaults,
     const c2 = await w2.client();
     expect((await frame(c2, { type: 'providers', machine: 'box-a' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
     expect((await frame(c2, { type: 'session.create', opId: 'pv-4', machine: 'box-a', provider: 'claude-code:~/.claude' })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old' } });
+  });
+
+  it("a machine's providers from its executor's current run only: a new version or a reconnect never gets an earlier run's report #providers", async () => {
+    const providers: Record<string, unknown>[] = [{ id: 'codex:~/.codex#gw', kind: 'codex', home: '~/.codex', via: ['home'], access: 'gateway', models: { state: 'failed', message: 'HTTP 401' } }];
+    const g = boxA({ features: ['query', 'run.provider', 'providers'], providers });
+    Object.assign(g.machine, { version: '1.0.0', helloAt: 1000 });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    const c = await w.client();
+    expect((await frame(c, { type: 'providers', machine: 'box-a' })).value).toMatchObject({ providers: [{ id: 'codex:~/.codex#gw', models: { state: 'failed' } }] });
+    const listed = async () => ((await frame(c, { type: 'models', machine: 'box-a' })).value as { providers?: Record<string, unknown>[] }).providers;
+    const eventually = async (ok: () => Promise<boolean>) => {
+      for (const end = Date.now() + 3000; !(await ok()); await new Promise((r) => setTimeout(r, 10))) if (Date.now() > end) throw new Error('timed out');
+    };
+    expect(await listed()).toMatchObject([{ id: 'codex:~/.codex#gw', models: { state: 'failed' } }]);
+    // The executor is updated: its new run reports otherwise. Never the earlier run's report; the new one's soon.
+    const now = [{ id: 'codex:~/.codex#gw', kind: 'codex', home: '~/.codex', via: ['home'], access: 'gateway', keyFrom: 'auth command', models: { state: 'ok', ids: [{ id: 'gw-1' }] } }, { id: 'codex:~/.codex#other', kind: 'codex', home: '~/.codex', via: ['home'], access: 'gateway' }];
+    providers.splice(0, providers.length, ...now);
+    Object.assign(g.machine, { version: '1.1.0', helloAt: 2000 });
+    // A session may start with a provider only the new run found (the earlier run's list does not refuse it).
+    expect((await frame(c, { type: 'session.create', opId: 'pr-1', machine: 'box-a', provider: 'codex:~/.codex#other' })).error?.code).not.toBe('provider_unknown');
+    const first = await listed();
+    expect(first?.some((p) => p.models && (p.models as { state: string }).state === 'failed') ?? false).toBe(false);
+    await eventually(async () => (await listed())?.length === 2);
+    expect(await listed()).toMatchObject([{ id: 'codex:~/.codex#gw', keyFrom: 'auth command', models: { state: 'ok' } }, { id: 'codex:~/.codex#other' }]);
+    // A reconnect of the same version is another run too.
+    providers.splice(0, providers.length, now[0]!);
+    g.machine.helloAt = 3000;
+    expect((await listed())?.length ?? 0).not.toBe(2);
+    await eventually(async () => (await listed())?.length === 1);
+    // Away: the last report of its last run, said stale.
+    g.machine.state = 'away';
+    expect((await frame(c, { type: 'providers', machine: 'box-a' })).value).toMatchObject({ stale: true, providers: [{ id: 'codex:~/.codex#gw' }] });
   });
 
   it('the saved defaults reach only a session the owner creates: not one a display\'s plugin creates, also when the owner talks in it #settings.defaults', async () => {

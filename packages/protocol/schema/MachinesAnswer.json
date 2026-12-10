@@ -800,6 +800,9 @@
                 }
               }
             }
+          },
+          "helloAt": {
+            "type": "number"
           }
         }
       }

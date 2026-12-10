@@ -128,6 +128,8 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     ]);
     // Feature `respond.driven` (HX-11): a decision for a request the driven harness no longer holds is refused `unknown_request` (nothing sent to it).
     expect(h.host.execInfo(joined.machineId)?.features).toContain('respond.driven');
+    // When its hello came (a new run or a reconnect is another; the host's providers are kept per run).
+    expect(h.host.execInfo(joined.machineId)?.helloAt).toEqual(expect.any(Number));
     const esid = (h.db.prepare('SELECT esid FROM module_executors_sessions WHERE esid IS NOT NULL').get() as { esid: string } | undefined)?.esid;
     expect(esid).toMatch(/^e_[a-z0-9]+$/);
     await session.respond('req_1', { kind: 'deny' });
