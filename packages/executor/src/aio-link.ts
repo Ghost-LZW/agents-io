@@ -40,9 +40,11 @@ export interface AioOnPathStatus {
 export type KeeperAioLinkAction = 'created' | 'updated' | 'unchanged' | 'kept_existing' | 'shadowed';
 
 /**
- * How `aio` reaches the current slot: a `symlink` to its entry (run by `#!/usr/bin/env node`), or a
- * `launcher` script that runs the entry on the executor's own runtime, for a machine whose agents
- * have no `node` on PATH (a symbolic link would fail there with `env: node: not found`).
+ * How `aio` reaches the current slot: a `symlink` to its entry when the entry is a program of its own,
+ * or a `launcher` script that runs a script entry on the executor's own runtime. A script entry always
+ * gets a launcher: whoever runs `aio` (an agent, a login shell, another service on the machine with
+ * a shorter PATH) may have no `node` on its PATH, or another one, and a link would then
+ * fail with `env: node: not found` or run on a runtime the executor does not.
  */
 export type KeeperAioLinkForm = 'symlink' | 'launcher';
 
@@ -424,21 +426,6 @@ function atomicPlace(linkPath: string, want: { target: string; launcher?: string
   }
 }
 
-function findNodeOnPath(pathEnv: string | undefined): boolean {
-  for (const dir of (pathEnv ?? '').split(delimiter)) {
-    if (!dir) continue;
-    try {
-      const candidate = join(dir, 'node');
-      if (!statSync(candidate).isFile()) continue;
-      accessSync(candidate, fsConstants.X_OK);
-      return true;
-    } catch {
-      // Not here.
-    }
-  }
-  return false;
-}
-
 /** Join PATH strings in order, each directory once. */
 function mergePaths(paths: readonly (string | undefined)[]): string {
   const seen = new Set<string>();
@@ -477,8 +464,8 @@ function belongsToOtherLiveExecutor(
 /**
  * Ensure the keeper's `aio` (`$AIO_EXEC_BIN_DIR/aio`, default `~/.local/bin/aio`) runs
  * `<slotsDir>/current/<entry>`, reporting clearly what was found on `PATH` and what action was taken.
- * A symbolic link where every PATH the agents run with (`paths`, default `env.PATH`) has `node`, or
- * the entry needs no runtime; else a launcher script on this process's own runtime (`aioLauncherScript`).
+ * A launcher script on this process's own runtime (`aioLauncherScript`) when the entry needs one, so that
+ * `aio` runs the same everywhere on the machine whatever PATH its caller has; a symbolic link otherwise.
  * Never overwrites a regular file or a symlink not made by agents-io, nor another live executor's,
  * and never puts one ahead of an `aio` already on one of those PATHs.
  */
@@ -509,10 +496,10 @@ export function ensureKeeperAioLink(opts: {
   const invocation = buildEntryInvocation(join(resolvedSlotsDir, 'current'), entryRel);
   const needsRuntime = invocation.prefixArgs.length > 0;
   const runtime = opts.runtime ?? process.execPath;
-  const form: KeeperAioLinkForm = needsRuntime && !paths.every((p) => findNodeOnPath(p)) ? 'launcher' : 'symlink';
+  const form: KeeperAioLinkForm = needsRuntime ? 'launcher' : 'symlink';
   const launcher = form === 'launcher' ? aioLauncherScript(target, runtime, [target]) : undefined;
   const want = { target, ...(launcher !== undefined ? { launcher } : {}) };
-  const formNote = form === 'launcher' ? ` (a launcher on ${runtime}: no node on the agents' PATH)` : '';
+  const formNote = form === 'launcher' ? ` (a launcher on ${runtime})` : '';
 
   const home = env.HOME?.trim() || homedir();
   const binDirRaw = env.AIO_EXEC_BIN_DIR?.trim() || join(home, '.local', 'bin');

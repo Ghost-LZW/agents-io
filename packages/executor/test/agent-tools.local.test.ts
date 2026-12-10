@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -45,8 +45,8 @@ function fakeNodeDir(dir: string): string {
   return dir;
 }
 
-describe('the executor keeps aio for its agents: a launcher on its own runtime where they have no node', () => {
-  it('writes a launcher where no PATH the agents run with has node, runs the current slot on the executor runtime, and turns into a link and back as node comes and goes', () => {
+describe('the executor keeps aio for its agents: a launcher on its own runtime, whatever PATH its caller has', () => {
+  it('writes a launcher, runs the current slot on the executor runtime with no node on PATH, and keeps it a launcher where node is on PATH too', () => {
     const b = base('aio-launcher-');
     const home = join(b, 'home');
     const binDir = join(b, 'bin');
@@ -74,12 +74,13 @@ describe('the executor keeps aio for its agents: a launcher on its own runtime w
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ as: aio, argv: ["it's", 'a b', '$HOME'] });
 
-    // Again: nothing to do. Node on every PATH: a link, as before. Gone again: the launcher back.
+    // Again: nothing to do. Node on every PATH the agents have: still the launcher (another caller, a service with
+    // a shorter PATH, may have none). A link an older executor left is made a launcher.
     expect(ensureKeeperAioLink({ slotsDir, stateDir, env, paths: [binDir] })).toMatchObject({ action: 'unchanged', form: 'launcher' });
-    const linked = ensureKeeperAioLink({ slotsDir, stateDir, env, paths: [`${binDir}${delimiter}${nodeDir}`] });
-    expect(linked).toMatchObject({ action: 'updated', form: 'symlink' });
-    expect(readlinkSync(aio)).toBe(target);
-    expect(ensureKeeperAioLink({ slotsDir, stateDir, env, paths: [binDir] })).toMatchObject({ action: 'updated', form: 'launcher' });
+    expect(ensureKeeperAioLink({ slotsDir, stateDir, env, paths: [`${binDir}${delimiter}${nodeDir}`] })).toMatchObject({ action: 'unchanged', form: 'launcher' });
+    rmSync(aio);
+    symlinkSync(target, aio);
+    expect(ensureKeeperAioLink({ slotsDir, stateDir, env, paths: [`${binDir}${delimiter}${nodeDir}`] })).toMatchObject({ action: 'updated', form: 'launcher' });
     expect(readFileSync(aio, 'utf8')).toBe(text);
 
     // A script somebody else put there is never taken for ours.
