@@ -9,7 +9,7 @@ export const RUN_ALIAS_KEY = '^[a-z][a-z0-9]{0,31}$';
  * resolve to. A model id each, as the harness takes it (no control characters); at most 8. A harness
  * takes them as `runAliasEnv` says, or not at all.
  */
-export const RunAliases = Type.Record(Type.String({ pattern: RUN_ALIAS_KEY }), Type.String({ minLength: 1, maxLength: 256, pattern: '^[^\\u0000-\\u001f\\u007f]+$' }), { maxProperties: 8 });
+export const RunAliases = Type.Record(Type.String({ pattern: RUN_ALIAS_KEY }), Type.String({ minLength: 1, maxLength: 256, pattern: '^[^\\u0000-\\u001f\\u007f]+$' }), { maxProperties: 8, additionalProperties: false });
 export type RunAliases = Static<typeof RunAliases>;
 
 /**

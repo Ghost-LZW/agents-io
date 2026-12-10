@@ -11,7 +11,7 @@ import { quietLog, setup } from './helpers.js';
  */
 describe('the model resolver follows the config file', () => {
   it('set, cleared and broken: read again when the file changes, at most once a second; a broken file keeps the last section #PL-8', () => {
-    const { configPath } = setup('http://127.0.0.1:1');
+    const { configPath } = setup('ws://127.0.0.1:1');
     const cfg: { path: string; models?: { list: string[]; resolve: string[]; timeoutMs?: number } } = { path: configPath };
     let t = 1_000_000;
     const lines: string[] = [];
