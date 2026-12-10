@@ -650,8 +650,8 @@ describe('session.create settings (features harness.settings, settings.defaults,
     // another's behalf or with no origin, not a client key's.
     const detailed = (v: unknown) => ((v as { providers: Record<string, unknown>[] }).providers ?? []).filter((p) => ['values', 'contents', 'home', 'usedBy', 'account'].some((k) => k in p)).length;
     expect(detailed(models.value)).toBe(2);
-    expect(detailed(await g.kernel().models.list({ machine: 'box-a' }, OWNER))).toBe(3);
-    for (const asked of [await g.kernel().models.list({ machine: 'box-a' }), await g.kernel().models.list({ machine: 'box-a' }, DISPLAY), (await w.gw.modelsAnswer({ machine: 'box-a' }, clientKeyOrigin('k1'))) as { value: unknown }]) {
+    // A module's owner origin counts only as its ownerBy vouches for it (this one has none).
+    for (const asked of [await g.kernel().models.list({ machine: 'box-a' }), await g.kernel().models.list({ machine: 'box-a' }, DISPLAY), await g.kernel().models.list({ machine: 'box-a' }, OWNER), (await w.gw.modelsAnswer({ machine: 'box-a' }, clientKeyOrigin('k1'))) as { value: unknown }]) {
       const v = 'value' in asked ? asked.value : asked;
       expect((v as { providers: unknown[] }).providers).toHaveLength(3);
       expect(detailed(v)).toBe(0);
