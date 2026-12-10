@@ -159,6 +159,8 @@ export type ResolvedName =
       model?: string;
       /** `catalog`: the name as the machine's resolver lists it (bare, what `namedModel` carries). */
       catalog?: string;
+      /** `catalog`: the provider its requests go through, as saved defaults name it (`catalogProviderKey`). */
+      provider?: string;
       ready: boolean;
       why?: string;
     }
@@ -214,6 +216,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
       named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { settingsName: e.profile } : {}) },
       kind: e.harness,
       catalog: e.name,
+      provider: catalogProviderKey(e.provider),
       ready: e.ready !== false,
       ...(e.ready === false ? { why: e.why ?? 'its catalog says so' } : {}),
     };
@@ -236,6 +239,18 @@ export function resolveName(raw: string, machine: string, names: readonly Config
 
 /** Whether a name may be a catalog name (the gateway asks the machine's resolver only for those): bare, or `catalog:`. */
 export const mayBeCatalog = (raw: string): boolean => !/^(preset|instance|id):/.test(raw);
+
+/**
+ * The provider a catalog name goes through, as saved defaults name it (feature `settings.defaults`):
+ * `endpoint:<name>` for an endpoint, `login` for the machine's sign-in, `catalog` when the resolver
+ * says neither. An instance's own is `home:<instance>`.
+ */
+export function catalogProviderKey(v: unknown): string {
+  const p = providerOf(v).provider;
+  if (p?.kind === 'endpoint') return `endpoint:${p.name ?? ''}`;
+  if (p?.kind === 'login') return 'login';
+  return 'catalog';
+}
 
 /** A catalog entry's `provider` as `models` passes it on (`CatalogProvider`), when it has that shape: a kind and a name, nothing else. */
 function providerOf(v: unknown): { provider?: CatalogProvider } {

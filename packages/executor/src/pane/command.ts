@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import { DEFAULT_PROFILES, FALLBACK_PROFILE, tomlValue, type CodexProfile } from '@agents-io/harness-codex';
-import { runAliasEnv, type RunSpec } from '@agents-io/protocol';
+import { nestSettings, runAliasEnv, runEnvValues, type RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
 /*
@@ -88,7 +88,24 @@ export interface PaneCommandArgs {
   attachmentsDir?: string;
   /** Staged initial image paths for Turn 1 (used by Codex `-i`). */
   imagePaths?: readonly string[];
+  /** Reads a secret of `run.env` from this machine's secret store (`HarnessOpenArgs.secret`). */
+  secret?: (name: string) => string | undefined;
 }
+
+/**
+ * Feature `run.settings`: the session's own variables (`run.env`, secrets read here), laid over every
+ * other layer, the config directory's too; none in the isolated posture. A secret that cannot be read
+ * throws `secret_missing`, naming it, never a value.
+ */
+function ownEnv(a: PaneCommandArgs): Record<string, string> {
+  if (a.isolatedPosture === true || !a.run.env) return {};
+  const r = runEnvValues(a.run.env, a.secret);
+  if (!r.ok) throw coded('secret_missing', `${r.variable} names the secret ${r.missing}, which this machine's secret store does not have (aio exec secret set ${r.missing})`, { step: 'launch', secret: r.missing, variable: r.variable });
+  return r.env;
+}
+
+/** The session's own settings (`run.settings`), by dotted key; none in the isolated posture. */
+const ownSettings = (a: PaneCommandArgs): Record<string, unknown> => (a.isolatedPosture === true ? {} : (a.run.settings ?? {}));
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
 
@@ -97,11 +114,15 @@ const coded = (code: string, message: string, detail?: Record<string, unknown>) 
  * model's settings file the private overlay (`settingsOverlay`: a path, never its content on the command
  * line); a refusal throws `model_unavailable` naming no value.
  */
-function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneCommandArgs, isolated: boolean, sources: readonly string[] | undefined): { argv: string[]; file?: string } {
+function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneCommandArgs, isolated: boolean, sources: readonly string[] | undefined, mine: { settings: Record<string, unknown>; env: Record<string, string> }): { argv: string[]; file?: string } {
   const host = a.sessionFiles?.host;
   // The terminal UI loads the user, project and local settings unless `--setting-sources` (given outside the isolated posture) leaves them out.
   const lowerLayers = isolated || sources === undefined || sources.length > 0;
-  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset, env: runAliasEnv('claude-code', a.run.aliases) }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers });
+  const l = settingsOverlay(
+    own,
+    { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset, env: runAliasEnv('claude-code', a.run.aliases), ...(Object.keys(mine.settings).length || Object.keys(mine.env).length ? { session: { settings: nestSettings(mine.settings), env: mine.env } } : {}) },
+    { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid ?? 'pane', isolated, stable: true, lowerLayers },
+  );
   if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch', reason: 'settings_overlay' });
   return { argv: l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)], ...(l.file ? { file: l.file } : {}) };
 }
@@ -127,6 +148,9 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   for (const k of a.modelUnset ?? []) delete env[k];
   // The session's own roles' models (`run.aliases`): over every layer, the settings overlay's too (`settingsArg`).
   Object.assign(env, runAliasEnv('claude-code', a.run.aliases));
+  // The session's own variables and settings (`run.env`, `run.settings`): over everything, its config directory's too.
+  const mine = { settings: ownSettings(a), env: ownEnv(a) };
+  Object.assign(env, mine.env);
   const explicitApiKey =
     (Object.prototype.hasOwnProperty.call(inst.env, 'ANTHROPIC_API_KEY') && inst.env.ANTHROPIC_API_KEY !== undefined) ||
     (a.modelEnv !== undefined && Object.prototype.hasOwnProperty.call(a.modelEnv, 'ANTHROPIC_API_KEY') && a.modelEnv.ANTHROPIC_API_KEY !== undefined);
@@ -142,7 +166,9 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
   const raw = (inst.profiles[a.run.profile] as ClaudeProfile | undefined) ?? defaultProfile(a.run.profile);
   const model = a.run.model || undefined;
-  const mode = isolated ? 'default' : a.run.mode === 'plan' ? 'plan' : permissionModeFor(raw, model);
+  // A session's own `permissions.defaultMode` is its permission mode (the flag would otherwise win over the settings).
+  const ownMode = typeof mine.settings['permissions.defaultMode'] === 'string' ? (mine.settings['permissions.defaultMode'] as string) : undefined;
+  const mode = isolated ? 'default' : a.run.mode === 'plan' ? 'plan' : (ownMode ?? permissionModeFor(raw, model));
   const disallowed = [...new Set([...(raw.disallowedTools ?? []), ...(a.disallowedTools ?? []), ...(isolated ? ISOLATED_DISALLOWED_TOOLS : [])])];
   // The instance's flag-layer settings, setting sources, plugin and extra directories, as the headless
   // adapter gives them (none in the isolated posture); its `"env:NAME"` settings are already in `env`.
@@ -151,7 +177,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   const instanceDirs = isolated ? [] : [...new Set([...(launch.additionalDirectories ?? []), ...((raw as { additionalDirectories?: string[] }).additionalDirectories ?? [])])];
   const dirs = a.attachmentsDir ? [...new Set([...instanceDirs, a.attachmentsDir])] : instanceDirs;
   // Last: it may write the overlay, and nothing after it throws.
-  const settings = settingsArg(launch.settings, a, isolated, launch.settingSources);
+  const settings = settingsArg(launch.settings, a, isolated, launch.settingSources, mine);
   const layered = isolated
     ? [...settings.argv, ...dirs.flatMap((d) => ['--add-dir', d])]
     : [
@@ -194,6 +220,9 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
   const env = mergeBaseEnv(inst, base, a);
   if (launch.codexHome) env.CODEX_HOME = launch.codexHome;
   for (const k of a.modelUnset ?? []) delete env[k];
+  // The session's own variables and settings (`run.env`, `run.settings`): over everything, its CODEX_HOME too.
+  Object.assign(env, ownEnv(a));
+  const mine = ownSettings(a);
   const configured = launch.bin ?? 'codex';
   const file = configured.includes('/') ? configured : findOnPath(configured, env.PATH);
   if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
@@ -219,13 +248,23 @@ export function codexPaneCommand(inst: Instance, a: PaneCommandArgs, base: Reado
   const opts: string[] = [];
   if (a.run.model) opts.push('-m', a.run.model);
   if (a.run.effort) opts.push('-c', `model_reasoning_effort=${JSON.stringify(a.run.effort)}`);
-  if (useBypassFlag) {
+  // A session's own approval policy or sandbox goes as its `-c` below: the profile's flag would otherwise win over it.
+  const ownApproval = !isolated && !isPlan && mine.approval_policy !== undefined;
+  const ownSandbox = !isolated && !isPlan && mine.sandbox_mode !== undefined;
+  if (useBypassFlag && !ownApproval && !ownSandbox) {
     opts.push('--dangerously-bypass-approvals-and-sandbox');
   } else {
-    opts.push('-a', clampedApproval, '-s', effectiveSandbox);
+    if (!ownApproval) opts.push('-a', useBypassFlag ? 'never' : clampedApproval);
+    if (!ownSandbox) opts.push('-s', useBypassFlag ? 'danger-full-access' : effectiveSandbox);
   }
   for (const [k, v] of Object.entries(launch.config ?? {})) {
     opts.push('-c', `${k}=${tomlValue(v, `config.${k}`)}`);
+  }
+  // The session's own settings, after the instance's (a later `-c` wins). Values are on the command line, as the instance's are:
+  // a credential goes as a variable (`run.env`, a secret by reference) and a setting names it.
+  for (const [k, v] of Object.entries(mine)) {
+    if (isPlan && (k === 'sandbox_mode' || k === 'approval_policy')) continue;
+    opts.push('-c', `${k}=${tomlValue(v, `settings.${k}`)}`);
   }
   for (const feat of launch.enable ?? []) opts.push('--enable', feat);
   for (const feat of launch.disable ?? []) opts.push('--disable', feat);
@@ -279,6 +318,9 @@ export function acpPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonl
   const launch = (inst.launch ?? {}) as { command?: string; args?: string[]; flavor?: string };
   const env = mergeBaseEnv(inst, base, a);
   for (const k of a.modelUnset ?? []) delete env[k];
+  // The session's own variables (`run.env`): over everything.
+  Object.assign(env, ownEnv(a));
+  const mine = ownSettings(a);
   const configured = launch.command ?? 'agy';
   const file = configured.includes('/') ? configured : findOnPath(configured, env.PATH);
   if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
@@ -305,6 +347,8 @@ export function acpPaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonl
     if (a.run.profile === 'bypass') argv.push('--dangerously-skip-permissions');
   }
   if (a.attachmentsDir) argv.push('--add-dir', a.attachmentsDir);
+  // The session's own settings: agy's `--settings` (settings.json keys for this session only, never saved).
+  if (Object.keys(mine).length) argv.push('--settings', JSON.stringify(nestSettings(mine)));
   if (a.prompt) argv.push('--prompt-interactive', a.prompt);
   if (a.instructions) notes.push('agy interactive CLI does not support --append-system-prompt');
 

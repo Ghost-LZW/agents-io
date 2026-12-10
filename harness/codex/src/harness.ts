@@ -720,7 +720,15 @@ export class CodexHarness implements HarnessAdapter {
       throw new Error('launch_unsupported: codex cannot enforce Inbox isolation');
     }
     const profile = resolveProfile(args.run.profile, opts.profiles);
+    // Feature `session.create.settings`: the session's own config.toml keys go in the thread's config (dotted keys, as `-c`),
+    // over the instance's; its approval policy and sandbox over the profile's. Its own variables need a process of its own:
+    // this app-server is the instance's, shared, so they apply only in a terminal tab.
+    const own = (args.run.settings ?? {}) as Record<string, JsonValue>;
+    if (Object.keys(args.run.env ?? {}).length) {
+      throw Object.assign(new Error("launch_unsupported: Codex runs one app-server for this instance, so a session's own variables (env) apply only when it runs in a terminal tab (pane)"), { code: 'launch_unsupported' });
+    }
     const config: Record<string, JsonValue> = { ...(opts.config as Record<string, JsonValue> | undefined) };
+    for (const [k, v] of Object.entries(own)) if (k !== 'approval_policy' && k !== 'sandbox_mode') config[k] = v;
     if (args.mcp) {
       const mcpServers = { ...((config.mcp_servers as Record<string, JsonValue> | undefined) ?? {}) };
       mcpServers[opts.mcpServerName ?? 'agents_io'] = {
@@ -734,9 +742,9 @@ export class CodexHarness implements HarnessAdapter {
     }
     const common = {
       cwd: args.cwd,
-      approvalPolicy: profile.approvalPolicy ?? null,
+      approvalPolicy: (own.approval_policy as ThreadStartParams['approvalPolicy'] | undefined) ?? profile.approvalPolicy ?? null,
       approvalsReviewer: profile.approvalsReviewer ?? null,
-      sandbox: sandboxModeOf(profile) ?? null,
+      sandbox: (own.sandbox_mode as ThreadStartParams['sandbox'] | undefined) ?? sandboxModeOf(profile) ?? null,
       config: Object.keys(config).length ? config : null,
       baseInstructions: opts.baseInstructions ?? null,
       // The agent's instructions replace the options' (`HarnessOpenArgs.instructions`).

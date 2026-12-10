@@ -146,6 +146,53 @@ describe('pane: the Claude Code command line', () => {
     }
   });
 
+  it('the session\'s own settings and variables (run.settings, run.env) go over every layer: the overlay holds them, a secret is read here and never on the command line, permissions.defaultMode is its mode; none in the isolated posture #session.create.settings', () => {
+    const files = mkdtempSync(join(tmpdir(), 'aio-pane-own-'));
+    try {
+      const withSettings = { ...inst, launch: { claudePath: '/opt/stub/claude', configDir: '/home/u/.claude', settings: { env: { ANTHROPIC_BASE_URL: 'https://own.example' }, permissions: { deny: ['WebFetch'] } } } } as unknown as Instance;
+      const r = run({ settings: { 'permissions.defaultMode': 'acceptEdits', 'hooks.Stop': [{ hooks: [{ type: 'command', command: 'true' }] }] }, env: { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_API_KEY: { secret: 'gw' }, CLAUDE_CONFIG_DIR: '/home/u/.config/claude' } });
+      const c = claudePaneCommand(withSettings, { uuid: 'u-o', run: r, secret: (n) => (n === 'gw' ? 'sk-made-up' : undefined), sessionFiles: { dir: files, session: 'b_o', host: 'h_a' } }, { PATH: '/usr/bin' });
+      expect(c.env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_API_KEY: 'sk-made-up', CLAUDE_CONFIG_DIR: '/home/u/.config/claude' });
+      expect(c.argv.join(' ')).not.toContain('sk-made-up');
+      expect(c.argv[c.argv.indexOf('--permission-mode') + 1]).toBe('acceptEdits');
+      const file = JSON.parse(readFileSync(c.argv[c.argv.indexOf('--settings') + 1]!, 'utf8'));
+      expect(file).toEqual({
+        permissions: { deny: ['WebFetch'], defaultMode: 'acceptEdits' },
+        hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] },
+        env: { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_API_KEY: 'sk-made-up', CLAUDE_CONFIG_DIR: '/home/u/.config/claude' },
+      });
+      // A secret this machine does not have: refused, naming it.
+      expect(() => claudePaneCommand(withSettings, { uuid: 'u-o2', run: r, sessionFiles: { dir: files, session: 'b_o2', host: 'h_a' } }, { PATH: '/usr/bin' })).toThrow(/gw/);
+      // The isolated posture: none of them.
+      const iso = claudePaneCommand(withSettings, { uuid: 'u-o3', run: r, isolatedPosture: true, sessionFiles: { dir: files, session: 'b_o3', host: 'h_a' } }, { PATH: '/usr/bin' });
+      expect(iso.env).not.toHaveProperty('ANTHROPIC_API_KEY');
+      expect(iso.argv[iso.argv.indexOf('--permission-mode') + 1]).toBe('default');
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+    }
+  });
+
+  it('Codex in a pane: the session\'s own config.toml keys as -c after the instance\'s, its approval policy and sandbox instead of the profile\'s flags, its variables over CODEX_HOME #session.create.settings', () => {
+    const cx = { name: 'codex', kind: 'codex', env: {}, profiles: {}, options: {}, run: {}, launch: { bin: '/opt/stub/codex', codexHome: '/home/u/.codex', config: { model_verbosity: 'low' } } } as unknown as Instance;
+    const c = codexPaneCommand(cx, { run: run({ settings: { model_verbosity: 'high', approval_policy: 'on-request', 'sandbox_workspace_write.network_access': true }, env: { CODEX_HOME: '/home/u/.codex-b', OPENAI_API_KEY: { secret: 'oa' } } }), secret: () => 'sk-x' }, { PATH: '/usr/bin' });
+    const line = c.argv.join(' ');
+    expect(line).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(line).not.toContain(' -a ');
+    expect(line).toMatch(/ -s [a-z-]+ /);
+    expect(line.indexOf('model_verbosity="low"')).toBeLessThan(line.indexOf('model_verbosity="high"'));
+    expect(line).toContain('approval_policy="on-request"');
+    expect(line).toContain('sandbox_workspace_write.network_access=true');
+    expect(c.env).toMatchObject({ CODEX_HOME: '/home/u/.codex-b', OPENAI_API_KEY: 'sk-x' });
+    expect(line).not.toContain('sk-x');
+  });
+
+  it('agy in a pane: the session\'s own settings as --settings, its variables in the environment #session.create.settings', () => {
+    const agy = { name: 'agy', kind: 'acp', env: {}, profiles: {}, options: {}, run: {}, launch: { command: '/opt/stub/agy', flavor: 'agy' } } as unknown as Instance;
+    const c = acpPaneCommand(agy, { run: run({ settings: { 'permissions.allow': ['Bash(ls)'] }, env: { AGY_X: '1' } }) }, { PATH: '/usr/bin' });
+    expect(JSON.parse(c.argv[c.argv.indexOf('--settings') + 1]!)).toEqual({ permissions: { allow: ['Bash(ls)'] } });
+    expect(c.env.AGY_X).toBe('1');
+  });
+
   it('computes injectedApiKey strictly from inst.env/modelEnv minus modelUnset (never ambient base) and populates permissionMode #PL-9 #OV-5', () => {
     // 1. Ambient base ANTHROPIC_API_KEY -> injectedApiKey: false.
     const ambient = claudePaneCommand(inst, { uuid: 'u-amb', run: run() }, { ANTHROPIC_API_KEY: 'sk-ambient' });

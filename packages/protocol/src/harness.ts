@@ -29,6 +29,13 @@ export interface HarnessOpenArgs {
    */
   env?: Record<string, string>;
   /**
+   * Feature `session.create.settings`: reads a secret of `run.env` (`{secret}`) from the secret store
+   * of the machine that runs the harness (`aio secret set`, `aio exec secret set` there); set by
+   * whoever opens the adapter on that machine, never sent. Absent: a `{secret}` value cannot be read
+   * and the open fails naming the secret, never a value.
+   */
+  secret?: (name: string) => string | undefined;
+  /**
    * The agent's instructions for this session, in the harness's own way: Claude Code appends
    * them to its preset system prompt, Codex gives them as developer instructions. They replace
    * whatever native instruction option the deployment config sets.

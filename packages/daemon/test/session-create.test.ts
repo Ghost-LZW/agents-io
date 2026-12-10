@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, ModelsAnswer, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type Origin, type PlacementMachine, type SessionEvent } from '@agents-io/protocol';
 import { FakeHarness } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry, createdSessionKey, shortenHome } from '@agents-io/kernel';
-import { builtinModules } from '../src/bundle.js';
+import { builtinHarnesses, builtinModules } from '../src/bundle.js';
 import { newCwd } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
 import { daemon, until } from './helpers.js';
@@ -567,3 +567,67 @@ describe('session.create aliases (feature session.create.aliases)', () => {
   });
 });
 
+
+describe('session.create settings (features harness.settings, settings.defaults, session.create.settings)', () => {
+  it('a harness\'s settings from its own schema; defaults saved at three scopes and the session\'s own merged into every turn\'s run, the most specific winning; a key set nowhere is not written #session.create.settings #settings.defaults', async () => {
+    const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
+    const c = await w.client();
+    const schema = await frame(c, { type: 'harness.settings', kind: 'claude-code' });
+    expect(schema.ok).toBe(true);
+    expect((schema.value as { schema: { settings: { key: string }[] } }).schema.settings.some((s) => s.key === 'permissions.defaultMode')).toBe(true);
+    expect((await frame(c, { type: 'harness.settings', kind: 'agy' })).value).toMatchObject({ kind: 'agy', none: expect.stringContaining('publishes no schema') });
+    expect((await frame(c, { type: 'settings.defaults' })).value).toEqual({ defaults: {} });
+    const save = async (scope: Record<string, string>, where: string, key: string, value?: unknown) => {
+      const r = await frame(c, { type: 'settings.defaults.set', scope, kind: 'claude-code', in: where, key, ...(value !== undefined ? { value } : {}) });
+      expect(r.ok).toBe(true);
+      return r.value as { defaults: Record<string, unknown> };
+    };
+    await save({}, 'settings', 'permissions.defaultMode', 'acceptEdits');
+    await save({}, 'settings', 'model', 'opus');
+    await save({ machine: 'local' }, 'settings', 'model', 'haiku');
+    await save({ machine: 'local' }, 'effort', 'effort', 'high');
+    const kept = await save({ machine: 'local', provider: 'home:cc' }, 'env', 'ANTHROPIC_BASE_URL', 'https://gw.example');
+    expect(kept.defaults).toEqual({
+      all: { 'claude-code': { settings: { 'permissions.defaultMode': 'acceptEdits', model: 'opus' } } },
+      machines: { local: { kinds: { 'claude-code': { settings: { model: 'haiku' }, effort: 'high' } }, providers: { 'home:cc': { 'claude-code': { env: { ANTHROPIC_BASE_URL: 'https://gw.example' } } } } } },
+    });
+    expect((await frame(c, { type: 'settings.defaults.set', scope: { machine: 'nowhere' }, kind: 'claude-code', in: 'settings', key: 'model', value: 'x' })).error).toMatchObject({ code: 'machine_unknown' });
+
+    const r = await frame(c, { type: 'session.create', opId: 'st-1', settings: { 'hooks.Stop': [] }, env: { EXTRA: '1' }, input: text('hello') });
+    expect(r.ok).toBe(true);
+    const key = (r.value as SessionCreateAnswer).sessionKey;
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.harness.sessions.at(-1)!.args.run).toMatchObject({
+      effort: 'high',
+      settings: { 'permissions.defaultMode': 'acceptEdits', model: 'haiku', 'hooks.Stop': [] },
+      env: { ANTHROPIC_BASE_URL: 'https://gw.example', EXTRA: '1' },
+    });
+    // The session's own effort and keys win; reset to the layer above.
+    await save({ machine: 'local' }, 'settings', 'model');
+    const r2 = await frame(c, { type: 'session.create', opId: 'st-2', effort: 'low', settings: { 'permissions.defaultMode': 'plan' }, input: text('again') });
+    const key2 = (r2.value as SessionCreateAnswer).sessionKey;
+    await until(() => w.gw.hub.log.read(key2, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.harness.sessions.at(-1)!.args.run).toMatchObject({ effort: 'low', settings: { 'permissions.defaultMode': 'plan', model: 'opus' } });
+    // Another kind's defaults do not reach it: a Codex preset session has none of them.
+    const r3 = await frame(c, { type: 'session.create', opId: 'st-3', model: 'preset:deep', input: text('codex') });
+    const key3 = (r3.value as SessionCreateAnswer).sessionKey;
+    await until(() => w.gw.hub.log.read(key3, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(w.harness.sessions.at(-1)!.args.run.settings).toBeUndefined();
+  });
+
+  it('only the owner sets a session\'s own settings and variables; another machine\'s executor takes them only when it lists run.settings #session.create.settings', async () => {
+    const g = boxA({ features: ['query', 'run.settings'] });
+    const w = await daemon({ raw: granted(['box-a'], '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, g.module]) });
+    expect(await g.kernel().sessions.create({ opId: 'so-1', machine: 'box-a', settings: { model: 'x' } }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['settings'] } });
+    expect(await g.kernel().sessions.create({ opId: 'so-2', machine: 'box-a', env: { A: { secret: 'k' } } }, DISPLAY)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { fields: ['env'] } });
+    const placed = await g.kernel().sessions.create({ opId: 'so-3', machine: 'box-a', settings: { model: 'x' }, env: { A: { secret: 'k' } }, input: text('there') }, OWNER);
+    expect(placed).toMatchObject({ ok: true });
+    await until(() => g.opened.length > 0);
+    expect(g.opened[0]!.run).toMatchObject({ settings: { model: 'x' }, env: { A: { secret: 'k' } } });
+    const old = boxA();
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, old.module]) });
+    const c2 = await w2.client();
+    expect((await frame(c2, { type: 'session.create', opId: 'so-4', machine: 'box-a', settings: { model: 'x' } })).error).toMatchObject({ code: 'unsupported', detail: { reason: 'executor_too_old', machine: 'box-a' } });
+    void w;
+  });
+});

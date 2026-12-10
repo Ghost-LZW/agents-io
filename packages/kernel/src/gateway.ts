@@ -6,7 +6,17 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import {
   EXEC_FEATURES,
+  defaultLayers,
+  hasRunSettings,
+  mergeLayers,
+  type RunEnv,
+  setDefault,
+  SettingsDefaults as SettingsDefaultsSchema,
+  type SettingsDefaults,
+  type SettingsDefaultsSetArgs,
+  type SettingsLayer,
   isRoleModelId,
+  runAliasEnv,
   RUN_ALIAS_KEY,
   takesRunAliases,
   AppointedReplyArgs,
@@ -706,6 +716,9 @@ interface RunOverride {
   named?: KernelNamedModel;
   /** Feature `session.create.aliases`: the models the harness uses for its own roles (`RunSpec.aliases`), set at the create. */
   aliases?: Record<string, string>;
+  /** Feature `session.create.settings`: the harness's own settings and variables (`RunSpec.settings`, `.env`), the saved defaults and the create's, merged. */
+  settings?: Record<string, unknown>;
+  env?: RunEnv;
 }
 
 /** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
@@ -6407,7 +6420,9 @@ ${a.summary}` }],
       const started = this.hub.log.read(sessionKey, 0).find((e) => e.body.t === 'turn.started' && e.body.turnId === turnId);
       if (started?.body.t !== 'turn.started') return undefined;
       const name = started.body.run?.harness ?? agent.harness;
-      return { name, run: started.body.run, adapter: this.launched.get(sessionKey)?.adapter(name) ?? this.agentHarness(agent, name) };
+      // The log shows a session's own variables without their values (`shownRun`): an ephemeral turn runs without them.
+      const { env: _env, ...run } = started.body.run ?? ({} as NonNullable<typeof started.body.run>);
+      return { name, run: started.body.run ? run : undefined, adapter: this.launched.get(sessionKey)?.adapter(name) ?? this.agentHarness(agent, name) };
     };
     return {
       ephemeral: (turnId) => turn(turnId)?.adapter.ephemeralOpen === true,
@@ -8120,6 +8135,9 @@ ${a.summary}` }],
           ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
           // Feature `session.create.aliases`: the models the harness uses for its own roles, as the create set them.
           ...(o.aliases !== undefined && Object.keys(o.aliases).length ? { aliases: o.aliases } : {}),
+          // Feature `session.create.settings`: the harness's own settings and variables, as the create merged them.
+          ...(o.settings !== undefined && Object.keys(o.settings).length ? { settings: o.settings } : {}),
+          ...(o.env !== undefined && Object.keys(o.env).length ? { env: o.env } : {}),
         };
       },
     };
@@ -11239,6 +11257,58 @@ ${a.summary}` }],
       code: 'forbidden',
       message: `session ${sessionKey} upstream is not the owner (${upstream.reason ?? 'no_upstream'})`,
     };
+  }
+
+  /**
+   * Feature `harness.settings`: a harness kind's settings, all of them, as its module offers them
+   * (`HarnessModule.settings`, generated from what the harness publishes). An ACP instance is asked by
+   * its flavor (`agy`); a kind that offers none answers `none` with why: a session still sets any key
+   * of it by name. Anyone who may list models may read it (nothing in it is the owner's).
+   */
+  harnessSettings(_origin: Origin, kind: string): Outcome {
+    const schema = this.harnessRegistry.get(kind)?.settings;
+    if (schema) return { ok: true, value: { kind, schema } };
+    const known = this.harnessRegistry.get(kind) !== undefined || kind === 'agy' || kind === 'gemini';
+    return {
+      ok: true,
+      value: { kind, none: known ? `${kind} publishes no schema of its settings; a session sets any of its keys by name` : `no harness kind ${kind} here` },
+    };
+  }
+
+  /** The flag the saved defaults are kept in (`records` flags: this daemon's durable state, beside its sessions). */
+  private static readonly SETTINGS_DEFAULTS_FLAG = 'settings.defaults';
+
+  /** Feature `settings.defaults`: what is saved, `{}` when nothing is (a kept value that no longer reads is said in the log and read as nothing). */
+  private savedDefaults(): SettingsDefaults {
+    const raw = this.records.flag(Gateway.SETTINGS_DEFAULTS_FLAG);
+    if (raw === undefined) return {};
+    try {
+      const v = JSON.parse(raw) as unknown;
+      if (check(SettingsDefaultsSchema, v)) return v;
+    } catch {
+      // said below
+    }
+    this.log('warn', 'the saved settings defaults do not read; they are not applied until saved again (aio settings defaults)');
+    return {};
+  }
+
+  /** Feature `settings.defaults`: the defaults saved for sessions' settings (owner/host only). */
+  settingsDefaults(origin: Origin): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'settings.defaults');
+    if (denied) return denied;
+    return { ok: true, value: { defaults: this.savedDefaults() } };
+  }
+
+  /** Feature `settings.defaults`: save one default at one scope, or remove it so the layer above applies (owner/host only). */
+  settingsDefaultsSet(origin: Origin, args: SettingsDefaultsSetArgs): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'settings.defaults.set');
+    if (denied) return denied;
+    if (args.scope.machine !== undefined && !this.machines().some((m) => m.name === args.scope.machine))
+      return refusal('machine_unknown', `no machine ${args.scope.machine} here (aio executor list)`, { machine: args.scope.machine });
+    const r = setDefault(this.savedDefaults(), args);
+    if (!r.ok) return refusal('invalid_frame', r.message, { fields: [args.in === 'effort' ? 'value' : 'key'] });
+    this.records.setFlag(Gateway.SETTINGS_DEFAULTS_FLAG, Object.keys(r.defaults).length ? JSON.stringify(r.defaults) : undefined);
+    return { ok: true, value: { defaults: r.defaults } };
   }
 
   /** Feature `io.rules`: list IO rules (owner/host only). */
@@ -15535,6 +15605,11 @@ ${a.summary}` }],
     const ungranted = owner ? undefined : aliasIds.find((id) => grant!.models === '*' || !grant!.models!.includes(`id:${id}`));
     if (ungranted !== undefined)
       return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model id:${ungranted}${grant!.models === '*' ? ' (only names the model source lists)' : ''}`, { fields: ['aliases'], model: `id:${ungranted}` });
+    // Feature `session.create.settings`: a session's own settings and variables are the owner's alone (any key, its config
+    // directory, hooks and permissions too); a client key or a guest keeps what it may choose above (no key reaches another endpoint).
+    const ownSet = (['settings', 'env'] as const).filter((k) => args[k] !== undefined && Object.keys(args[k]!).length > 0);
+    if (ownSet.length && (!owner || clientId !== undefined))
+      return refusal('launch_not_allowed', `only the owner sets a new session's ${ownSet.join(' and ')} (the saved defaults apply to every session)`, { fields: ownSet });
     const machines = this.machines();
     const m = machines.find((x) => x.name === machine);
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
@@ -15820,6 +15895,28 @@ ${a.summary}` }],
       if (!local && !(m.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', `${machine}'s aio-exec is older: it takes no aliases (update it there)`, { fields: ['aliases'], reason: 'executor_too_old', machine });
       if (local && place.instance !== harness.target && !(child?.features ?? []).includes(EXEC_FEATURES.aliases)) return refusal('unsupported', "this machine's local executor is older: it takes no aliases (update it)", { fields: ['aliases'], reason: 'executor_too_old', machine });
       run.aliases = { ...args.aliases };
+    }
+    // Feature `session.create.settings` / `settings.defaults`: the saved defaults (all machines, this machine, its provider here)
+    // under the session's own; a key set nowhere is not written, so the harness's own default applies.
+    {
+      const kindKey = harness.flavor ?? harness.kind;
+      const provider = model?.ok && model.provider !== undefined ? model.provider : `home:${harness.target}`;
+      const merged = mergeLayers([...defaultLayers(this.savedDefaults(), kindKey, machine, provider), { ...(args.settings ? { settings: args.settings } : {}), ...(args.env ? { env: args.env } : {}) }]);
+      if (args.effort === undefined && merged.effort !== undefined) run.effort = merged.effort;
+      // The session's own roles' models (`aliases`) win over a role's variable saved as a default.
+      if (merged.env && run.aliases) {
+        for (const k of Object.keys(runAliasEnv(harness.kind, run.aliases))) if (!Object.hasOwn(args.env ?? {}, k)) delete merged.env[k];
+        if (!Object.keys(merged.env).length) delete merged.env;
+      }
+      if (hasRunSettings(merged)) {
+        if (!['claude-code', 'codex', 'acp'].includes(harness.kind)) return refusal('unsupported', `${harness.kind} takes no settings or variables of a session; leave them out`, { fields: ['settings', 'env'], kind: harness.kind });
+        const runsOnExecutor = !local || place.instance !== harness.target;
+        const execFeatures = local ? (child?.features ?? []) : (m.features ?? []);
+        if (runsOnExecutor && !execFeatures.includes(EXEC_FEATURES.settings))
+          return refusal('unsupported', `${local ? "this machine's local executor" : `${machine}'s aio-exec`} is older: it takes no settings or variables of a session (update it there)`, { fields: ['settings', 'env'], reason: 'executor_too_old', machine });
+        if (merged.settings) run.settings = merged.settings;
+        if (merged.env) run.env = merged.env;
+      }
     }
     if (clientId !== undefined) {
       const effectiveCwd = local
@@ -17978,6 +18075,20 @@ function innerAdapter(a: HarnessAdapter): HarnessAdapter {
 }
 
 /**
+ * Feature `session.create.settings`: a secret of a session's `run.env`, read from the secret store of
+ * this machine (`<dataDir>/secrets`, as `aio secret set` writes it); undefined when it has none of that name.
+ */
+function secretReader(dataDir: string | undefined): (name: string) => string | undefined {
+  return (name) => {
+    try {
+      return new SecretStore(resolveSecretsDir({ fallbackDir: dataDir ? join(dataDir, 'secrets') : undefined })).get(name);
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+/**
  * One deployment harness instance: the kind's adapter launched with the
  * instance's environment and config dirs, under the instance name, opening its
  * sessions in the instance's cwd with its options.
@@ -18061,6 +18172,8 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
       options: { ...options, ...legacy, ...args.options },
       ...(env ? { env } : {}),
       ...(instructions !== undefined ? { instructions } : {}),
+      // Feature `session.create.settings`: a `{secret}` variable is read from this machine's secret store (`aio secret set`).
+      ...(args.run.env && Object.values(args.run.env).some((v) => typeof v !== 'string') ? { secret: secretReader(this.dataDir) } : {}),
     };
     if (!i.credentials) {
       return this.launch ? this.openWithLaunch(opened, this.launch) : this.inner.open(opened);

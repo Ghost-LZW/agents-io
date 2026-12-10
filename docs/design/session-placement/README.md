@@ -446,6 +446,16 @@ with these differences:
                                     //   (`runAliasEnv`), over the catalog's and the person's settings; another harness
                                     //   refuses them (`unsupported`), as does an executor that does not list `run.aliases`;
                                     //   a caller that is not the owner names only ids granted as `id:<model id>`
+  "settings": { "permissions.defaultMode": "acceptEdits" },
+  "env": { "ANTHROPIC_BASE_URL": "https://gw.example", "ANTHROPIC_API_KEY": { "secret": "gw-key" } },
+                                    // optional (feature `session.create.settings`, owner only): the harness's own settings
+                                    //   by the dotted keys of its settings file and its variables (a secret by its name in
+                                    //   the store of the machine that runs it), over the saved defaults (`settings.defaults`:
+                                    //   all machines < the machine < its provider there); merged into `run.settings` and
+                                    //   `run.env`, laid over every layer the harness reads (Claude Code's private settings
+                                    //   overlay and its process; Codex's `-c` and thread config; agy's `--settings`); a key
+                                    //   set nowhere is not written (the harness's own default, `harness.settings` says it);
+                                    //   an executor that does not list `run.settings` refuses (`unsupported`)
   "pane": true,                     // optional (feature `session.pane`, §5.3): true: in a new herdr tab there when it can,
                                     //   else headless (paneSkipped); "required": a tab or refused; false: headless;
                                     //   absent: the machine's default for a client that declared session.pane, else headless
