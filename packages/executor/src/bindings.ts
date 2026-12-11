@@ -94,6 +94,7 @@ import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION
 import { harnessOf, procStat, procState } from './observe/discover.js';
 import type { ObservedKind } from './observe/bind.js';
 import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
+import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
@@ -301,6 +302,8 @@ export class HostRuntime {
    */
   private hostFeatures: ReadonlySet<string> = new Set();
   private readonly observer: Observer | undefined;
+  /** A conversation's transcript on this machine, whether or not observing is on (`transcripts.ts`). */
+  private readonly transcripts: TranscriptLocator;
   /** The `observed` rev this link has; a newer one goes out at most every `EXEC_OBSERVED_LIMITS.minMs`. */
   private sentRev = -1;
   /** `stale.since` of the last `observed` this link had (undefined: not stale). */
@@ -381,6 +384,7 @@ export class HostRuntime {
     this.busyHoldMs = o.busyHoldMs ?? EXEC_LIMITS.busyHoldMs;
     for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
     this.observer = o.observer;
+    this.transcripts = transcriptLocator(o.config.pane ?? {}, o.pane?.env ?? process.env, () => this.cfg.instances.values());
     this.unwatch = this.observer?.onChange(() => {
       this.sendObserved();
       if (this.observeReopenPending) {
@@ -4006,10 +4010,8 @@ export class HostRuntime {
     q: { itemId?: string; path?: string; cwd?: string },
   ): Promise<NativeItemDiffResult | undefined> {
     if (!kind || !nativeId) return undefined;
-    if (this.observer && (kind === 'claude-code' || kind === 'codex' || kind === 'agy')) {
-      const file = this.observer.discovery.findTranscript(nativeId, kind);
-      if (file) return readObservedItemDiff(kind, file, { ...q, nativeId });
-    }
+    const t = this.transcripts(nativeId, kind, q.cwd);
+    if (t) return readObservedItemDiff(t.kind, t.path, { ...q, nativeId });
     for (const inst of this.cfg.instances.values()) {
       if (inst.kind !== kind) continue;
       let a;
@@ -4027,8 +4029,8 @@ export class HostRuntime {
 
   /**
    * Feature `item.full` (`session.item.full`, docs/HOSTS.md §4.53): one item's part, whole, read from
-   * the session's transcript on this machine (an observed or pane-hosted session's, through the
-   * observer; else an instance's harness), paged here.
+   * the session's transcript on this machine (found by the executor's transcript locator, observing
+   * or not; else an instance's harness), paged here.
    */
   private async queryItemFull(args: Record<string, unknown>): Promise<{ ok: true; value: SessionItemFullAnswer } | { ok: false; error: ExecQueryError }> {
     const itemId = typeof args.itemId === 'string' && args.itemId ? args.itemId : undefined;
@@ -4042,10 +4044,8 @@ export class HostRuntime {
     const sessionKey = typeof args.sessionKey === 'string' ? args.sessionKey : '';
     let found: NativeItemFull | undefined;
     if (kind && nativeId) {
-      if (this.observer && (kind === 'claude-code' || kind === 'codex' || kind === 'agy')) {
-        const file = this.observer.discovery.findTranscript(nativeId, kind);
-        if (file) found = await readObservedItemFull(kind, file, { itemId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
-      }
+      const t = this.transcripts(nativeId, kind, cwd);
+      if (t) found = await readObservedItemFull(t.kind, t.path, { itemId, ...(cwd ? { cwd } : {}) }).catch(() => undefined);
       if (!found?.found) {
         for (const inst of this.cfg.instances.values()) {
           if (inst.kind !== kind) continue;
@@ -4087,13 +4087,9 @@ export class HostRuntime {
     const offset = typeof args.offset === 'number' ? args.offset : undefined;
     const limit = typeof args.limit === 'number' ? args.limit : undefined;
     const base = { sessionKey, itemId };
-    const observer = this.observer;
-    if (!observer || !kind || !nativeId || (kind !== 'claude-code' && kind !== 'codex' && kind !== 'agy')) {
-      return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
-    }
-    const file = observer.discovery.findTranscript(nativeId, kind);
-    if (!file) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
-    const found = await readItemChildren(kind, file, itemId, (id, k) => observer.discovery.findTranscript(id, k)).catch(() => ({ found: false, items: [] }));
+    const t = kind && nativeId ? this.transcripts(nativeId, kind) : undefined;
+    if (!t) return { ok: true, value: pageItemChildren(base, { found: false, items: [] }, offset, limit) };
+    const found = await readItemChildren(t.kind, t.path, itemId, (id, k) => this.transcripts(id, k)?.path).catch(() => ({ found: false, items: [] }));
     return { ok: true, value: pageItemChildren(base, found, offset, limit) };
   }
 
