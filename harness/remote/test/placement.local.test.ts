@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXEC_FEATURES, type ExecInventoryEntry, type ExecObserved, type HarnessCaps, type KernelContext, type KernelOutcome } from '@agents-io/protocol';
+import { EXEC_FEATURES, takeKeeperControl, type ExecInventoryEntry, type ExecObserved, type HarnessCaps, type KernelContext, type KernelOutcome } from '@agents-io/protocol';
 import { executorsInstance, executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
 import { LocalChild } from '../src/local.js';
 import { ExecutorHost } from '../src/host.js';
@@ -608,6 +608,8 @@ describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9',
     const keeperEnv = { AIO_KEEPER_CONTROL: '1', AIO_PREWARM: '0', AIO_KEEPER_GEN: '3', AIO_SLOT: 'b', AIO_SLOTS_DIR: '/k/slots', AIO_SLOT_VERSION: '9.9.9', AIO_SLOT_DIR: '/k/slots/b' };
     for (const [k, v] of Object.entries(keeperEnv)) vi.stubEnv(k, v);
     cleanup.push(() => vi.unstubAllEnvs());
+    // What `serveUnderKeeper` does first: the control is the daemon's alone.
+    expect(takeKeeperControl()).toEqual({ AIO_KEEPER_CONTROL: '1', AIO_PREWARM: '0', AIO_KEEPER_GEN: '3', AIO_SLOTS_DIR: '/k/slots' });
     const dir = mkdtempSync(join(tmpdir(), 'aio-local-child-kept-'));
     // As `aio-exec run` decides (executor main.ts): keeper control without an IPC channel ends it at once.
     const program = join(dir, 'fake-exec.mjs');

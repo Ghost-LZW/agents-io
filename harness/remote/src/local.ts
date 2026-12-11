@@ -59,22 +59,6 @@ export interface LocalChildOptions {
   stableMs?: number;
 }
 
-/**
- * What a keeper sets for the one child it controls over IPC (`@agents-io/keeper` supervisor.ts
- * `spawnSlotChild`). A daemon kept by `aio host keep` has them; its local executor is not that
- * child and has no IPC channel, so it never inherits them: with `AIO_KEEPER_CONTROL=1` it would
- * take itself for one `aio exec keep` controls and exit at once. `AIO_SLOT_DIR` stays: it names
- * the release this executor comes from (the daemon's own).
- */
-export const KEEPER_CONTROL_ENV = ['AIO_KEEPER_CONTROL', 'AIO_PREWARM', 'AIO_KEEPER_GEN', 'AIO_SLOT', 'AIO_SLOTS_DIR', 'AIO_SLOT_VERSION'] as const;
-
-/** `env` without what a keeper gives only its own child. */
-export function withoutKeeperControl(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out = { ...env };
-  for (const k of KEEPER_CONTROL_ENV) delete out[k];
-  return out;
-}
-
 /** How `aio-exec run` says its state directory is another executor's (`LockError`). */
 const LOCKED = /another executor(?: \(pid (\d+)\))? uses /;
 
@@ -151,7 +135,7 @@ export class LocalChild {
     // stdin is a pipe it watches (`AIO_EXEC_WITH_PARENT`): when this daemon dies, even by SIGKILL, it stops too.
     const child = (this.o.spawn ?? spawn)(program.command, args, {
       stdio: ['pipe', 'ignore', 'pipe'],
-      env: { ...withoutKeeperControl(process.env), ...(this.cfg.childEnv ?? {}), AIO_EXEC_PROG: 'aio exec (local)', AIO_EXEC_WITH_PARENT: 'stdin' },
+      env: { ...process.env, ...(this.cfg.childEnv ?? {}), AIO_EXEC_PROG: 'aio exec (local)', AIO_EXEC_WITH_PARENT: 'stdin' },
     });
     this.child = child;
     child.stdin?.on('error', () => {});

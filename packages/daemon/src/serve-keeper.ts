@@ -15,6 +15,7 @@ import {
 } from '@agents-io/kernel';
 import {
   KEEPER_PROTOCOL_VERSION,
+  takeKeeperControl,
   type DaemonToKeeperMsg,
   type HostSlotsStatus,
   type KeeperDrainReason,
@@ -205,9 +206,11 @@ export async function serveUnderKeeper(opts: ServeKeeperOptions): Promise<number
     throw new ConfigError('AIO_KEEPER_CONTROL=1 requires a Node IPC channel (spawned by `aio host keep`)');
   }
 
-  const genRaw = Number(process.env.AIO_KEEPER_GEN);
+  // The keeper's control is this process's alone: no child it starts (harness, module, pane launch, local executor) inherits it.
+  const kept = takeKeeperControl(process.env);
+  const genRaw = Number(kept.AIO_KEEPER_GEN);
   let gen = Number.isInteger(genRaw) && genRaw >= 1 ? genRaw : 1;
-  const prewarmMode = process.env.AIO_PREWARM === '1';
+  const prewarmMode = kept.AIO_PREWARM === '1';
   const testHooks = testHooksFromEnv(process.env);
   const info = getDaemonBuildInfo(process.env);
 
