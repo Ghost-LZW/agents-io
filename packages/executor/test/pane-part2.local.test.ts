@@ -9,6 +9,7 @@ import { type RunningExecutor } from '../src/executor.js';
 import { Journal, tabKey } from '../src/journal.js';
 import { argvSessionId } from '../src/observe/discover.js';
 import { renderInputWithAttachments } from '../src/observe/input.js';
+import { declarationOf } from '../src/observe/session.js';
 import { paneDriverFor } from '../src/pane/drivers.js';
 import { FakeHost, startExecutor, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
@@ -150,7 +151,19 @@ describe('pane-kinds part 2 unit contracts', () => {
 
     expect(claude.terminalCaps()).toEqual({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], compact: '/compact', plan: true });
     expect(codex.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
-    expect(acp.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
+    // The efforts agy documents (`agy --help` `--effort`): declared by the driver, for an agy instance and for a terminal
+    // read by its agy screen; another ACP flavor declares none. The core names no harness (it matches by what is declared).
+    const agyEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const acpInst = (launch: Record<string, unknown>) => ({ name: 'a', kind: 'acp', env: {}, profiles: {}, options: {}, run: {}, launch }) as unknown as Parameters<typeof acp.terminalCaps>[0];
+    expect(acp.terminalCaps()).toEqual({ modelSwitch: 'none', effortSwitch: 'none', efforts: agyEfforts, compact: '/compact', plan: false });
+    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/agy', flavor: 'agy' }))).toEqual({ modelSwitch: 'none', effortSwitch: 'none', efforts: agyEfforts, compact: '/compact', plan: false });
+    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/agy' })).efforts).toEqual(agyEfforts);
+    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/synth-acp', flavor: 'synth-acp' }))).toEqual({ modelSwitch: 'none', effortSwitch: 'none', compact: '/compact', plan: false });
+    expect(acp.terminalCaps(acpInst({ command: '/opt/stub/synth-acp' })).efforts).toBeUndefined();
+    // A terminal a person opened declares them as one agents-io started (decision 68), also read only (only its efforts then).
+    expect(declarationOf(undefined, true, false, false, false, acp.terminalCaps()).paneCaps).toEqual(acp.terminalCaps());
+    expect(declarationOf(undefined, false, false, false, false, acp.terminalCaps()).paneCaps).toEqual({ efforts: agyEfforts });
+    expect(declarationOf(undefined, false, false, false, false, codex.terminalCaps())).not.toHaveProperty('paneCaps');
 
     expect(codex.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: undefined, hadOpenTurn: false })).toBe(false);
     expect(codex.exitedCleanly({ pid: 1, dirs: [dir], transcriptPath: '/tmp/r.jsonl', hadOpenTurn: true })).toBe(false);

@@ -45,7 +45,7 @@ import { claudeInputLine, onceKey } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, resolveReopenStart, type InputOption, type ObsCursor } from '../observe/session.js';
 import { findOpening, JsonlTail, type TailLine } from '../observe/tail.js';
 import { PANE_PROMPT_MAX, type PaneCommand } from './command.js';
-import { paneDriverFor, type PaneDriver, type TranscriptParser } from './drivers.js';
+import { declaredPaneCaps, paneDriverFor, type PaneDriver, type TranscriptParser } from './drivers.js';
 import { holdsPid, shellReady, type NewTab, type PaneHerdr, type PaneServer } from './herdr.js';
 import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
 
@@ -1287,8 +1287,8 @@ export class PaneSession implements HarnessSession {
     const hand = this.followed?.hand === true;
     const why = hand ? ` (running without agents-io's settings: model, environment)` : extra;
     const pane = this.pane();
-    // What its terminal takes from here (model, effort, plan, compact), as for every terminal typed into.
-    const caps = input ? this.driver.terminalCaps(this.o.opt.instance) : undefined;
+    // What its terminal takes from here (model, effort, plan, compact), as for every terminal typed into; read only, its efforts.
+    const caps = declaredPaneCaps(this.driver.terminalCaps(this.o.opt.instance), input);
     return {
       input: input ? 'pane' : 'none',
       answers: keys ? 'screen' : 'none',

@@ -12,7 +12,7 @@ import type {
   SteerResult,
 } from '@agents-io/protocol';
 import type { PaneHerdr } from '../pane/herdr.js';
-import { paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
+import { declaredPaneCaps, paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
 import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
@@ -360,6 +360,7 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   const meta = target?.entry;
+  const declared = declaredPaneCaps(paneCaps, input);
   return {
     input: input ? 'pane' : 'none',
     answers: input && cards ? 'screen' : 'none',
@@ -373,8 +374,8 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
     ...(pane ? { pane } : {}),
     ...(typeof meta?.parent === 'string' && meta.parent ? { parent: meta.parent } : {}),
     ...(meta?.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
-    // What its terminal takes from here (model, effort, plan, compact), as for a terminal agents-io started.
-    ...(input && paneCaps ? { paneCaps } : {}),
+    // What its terminal takes from here (model, effort, plan, compact), as for a terminal agents-io started; read only, its efforts.
+    ...(declared ? { paneCaps: declared } : {}),
     note: input ? `messages are typed into ${where} as you` : `read only: ${where === 'its terminal' ? 'a terminal' : where}; type in its terminal`,
   };
 }

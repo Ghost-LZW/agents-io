@@ -758,7 +758,7 @@ describe('context fullness (feature session.context)', () => {
     await wCfg.stop();
   });
 
-  it('warms catalog on startup for sessions() without session.info, matches ready:false entries, applies agy effort-suffix normalization, and refuses conflicts #SI-8', async () => {
+  it('warms catalog on startup for sessions() without session.info, matches ready:false entries, strips one effort the harness declares (any kind), and refuses conflicts #SI-8', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-ctx-cat-match-'));
     const listScript = join(dir, 'list.mjs');
     const resolveScript = join(dir, 'resolve.mjs');
@@ -769,7 +769,8 @@ describe('context fullness (feature session.context)', () => {
         { name: 'cc-1m-only', harness: 'claude-code', model: 'synth-cc-bare[1m]', contextWindow: 1000000, ready: false },
         { name: 'agy-one', harness: 'agy', model: 'synth-agy-high', contextWindow: 512000, ready: true },
         { name: 'agy-c-hi', harness: 'agy', model: 'synth-conflict-high', contextWindow: 512000, ready: true },
-        { name: 'agy-c-lo', harness: 'agy', model: 'synth-conflict-low', contextWindow: 256000, ready: true }
+        { name: 'agy-c-lo', harness: 'agy', model: 'synth-conflict-low', contextWindow: 256000, ready: true },
+        { name: 'synth-one', harness: 'synth-kind', model: 'synth-m-high', contextWindow: 640000, ready: true }
       ]));\n`,
     );
     writeFileSync(resolveScript, `console.log(JSON.stringify({ harness: 'agy', model: 'synth-agy-high', contextWindow: 512000 }));\n`);
@@ -784,7 +785,8 @@ describe('context fullness (feature session.context)', () => {
         },
       });
 
-      const seedObs = (key: string, kind: string, modelId: string, used: number) => {
+      // The efforts its harness declares, as the executor reports them (`paneCaps.efforts`), also on a read-only terminal.
+      const seedObs = (key: string, kind: string, modelId: string, used: number, efforts?: string[]) => {
         w.gw.hub.append(key, {
           ts: 1_765_300_000_000,
           level: 'detail',
@@ -803,7 +805,7 @@ describe('context fullness (feature session.context)', () => {
           visibility: 'operators',
           harness: 'observe',
           generation: 1,
-          body: { t: 'session.bound', nativeId: `m1/${key}`, observe: { origin: 'terminal', input: 'none', answers: 'none', interrupt: 'none' } },
+          body: { t: 'session.bound', nativeId: `m1/${key}`, observe: { origin: 'terminal', input: 'none', answers: 'none', interrupt: 'none', ...(efforts ? { paneCaps: { efforts } } : {}) } },
         });
         w.gw.hub.append(key, {
           ts: 1_765_300_000_002,
@@ -829,11 +831,18 @@ describe('context fullness (feature session.context)', () => {
 
       seedObs('observe:m1/cc-nr', 'claude-code', 'synth-cc-base', 315000);
       seedObs('observe:m1/cc-no-strip', 'claude-code', 'synth-cc-bare', 120000);
-      seedObs('observe:m1/agy-exact', 'agy', 'synth-agy-high', 200000);
-      seedObs('observe:m1/agy-xhigh', 'agy', 'synth-agy-xhigh', 210000);
-      seedObs('observe:m1/agy-bare', 'agy', 'synth-agy', 220000);
-      seedObs('observe:m1/agy-conflict-exact', 'agy', 'synth-conflict-high', 100000);
-      seedObs('observe:m1/agy-conflict-norm', 'agy', 'synth-conflict-xhigh', 100000);
+      const agyEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+      seedObs('observe:m1/agy-exact', 'agy', 'synth-agy-high', 200000, agyEfforts);
+      seedObs('observe:m1/agy-xhigh', 'agy', 'synth-agy-xhigh', 210000, agyEfforts);
+      seedObs('observe:m1/agy-bare', 'agy', 'synth-agy', 220000, agyEfforts);
+      seedObs('observe:m1/agy-conflict-exact', 'agy', 'synth-conflict-high', 100000, agyEfforts);
+      seedObs('observe:m1/agy-conflict-norm', 'agy', 'synth-conflict-xhigh', 100000, agyEfforts);
+      // The same kind with no efforts declared: exact match only.
+      seedObs('observe:m1/agy-undeclared', 'agy', 'synth-agy-xhigh', 230000);
+      // Any kind that declares efforts is matched the same way (no harness named in the core).
+      seedObs('observe:m1/synth-xhigh', 'synth-kind', 'synth-m-xhigh', 240000, ['high', 'xhigh']);
+      // An effort it does not declare is part of the model id.
+      seedObs('observe:m1/synth-other', 'synth-kind', 'synth-m-max', 250000, ['high', 'xhigh']);
 
       // Without ever calling `session.info`, startup warm-up populates `sessions()` with catalog windows!
       await until(() => w.gw.sessions().find((s) => s.sessionKey === 'observe:m1/cc-nr')?.context?.limit === 1_000_000, 5000);
@@ -843,10 +852,13 @@ describe('context fullness (feature session.context)', () => {
       expect(byKey('observe:m1/cc-nr')).toEqual({ used: 315000, limit: 1_000_000, limitSource: 'model', updatedAt: 6000 });
       // 2. `claude-code` never strips `[1m]` from catalog entries to match a bare model id.
       expect(byKey('observe:m1/cc-no-strip')).toEqual({ used: 120000, updatedAt: 6000 });
-      // 3. `agy` matches exact first, then strips documented effort suffixes (`-low|-medium|-high|-xhigh|-max`).
+      // 3. Exact first, then ONE trailing `-<effort>` the session's harness declares is stripped from both ids.
       expect(byKey('observe:m1/agy-exact')).toEqual({ used: 200000, limit: 512000, limitSource: 'model', updatedAt: 6000 });
       expect(byKey('observe:m1/agy-xhigh')).toEqual({ used: 210000, limit: 512000, limitSource: 'model', updatedAt: 6000 });
       expect(byKey('observe:m1/agy-bare')).toEqual({ used: 220000, limit: 512000, limitSource: 'model', updatedAt: 6000 });
+      expect(byKey('observe:m1/agy-undeclared')).toEqual({ used: 230000, updatedAt: 6000 });
+      expect(byKey('observe:m1/synth-xhigh')).toEqual({ used: 240000, limit: 640000, limitSource: 'model', updatedAt: 6000 });
+      expect(byKey('observe:m1/synth-other')).toEqual({ used: 250000, updatedAt: 6000 });
       // 4. Exact match wins even when another suffix has a different window; normalized match across conflicting windows refuses to guess.
       expect(byKey('observe:m1/agy-conflict-exact')).toEqual({ used: 100000, limit: 512000, limitSource: 'model', updatedAt: 6000 });
       expect(byKey('observe:m1/agy-conflict-norm')).toEqual({ used: 100000, updatedAt: 6000 });

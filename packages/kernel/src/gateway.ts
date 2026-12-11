@@ -7975,7 +7975,7 @@ ${a.summary}` }],
     if (!nativeId) return { ok: false, code: 'unsupported', message: `${key}: harness ${harnessId} reported no session id to attach to` };
     const adapter = this.launched.get(key)?.adapter(harnessId) ?? this.harness(harnessId);
     const client = adapter.nativeClient?.(nativeId);
-    if (!client) return { ok: false, code: 'unsupported', message: `harness ${harnessId} has no terminal UI that can attach to a running session (Codex needs transport unix)` };
+    if (!client) return { ok: false, code: 'unsupported', message: `harness ${harnessId} has no terminal UI that can join a running session` };
     if (!this.hub.log.read(key, 0).some((e) => e.body.t === 'turn.started')) {
       await lane.injectContext([
         {
@@ -8675,8 +8675,8 @@ ${a.summary}` }],
     const terminalLive = obs !== undefined && harnessLive;
     // A terminal of the host's binding that is gone (closed, exited, failed to start) starts again on the next turn (`--resume`) with the new run: not frozen by its stale state.
     const startsAgain = obs !== undefined && !harnessLive && !isObserved;
-    // Nothing from here reaches it: a terminal that declares no `paneCaps` (an older executor's), or a module's agent with no terminal.
-    const noControls = obs !== undefined ? !startsAgain && obs.paneCaps === undefined : isObserved;
+    // Nothing from here reaches it: a terminal not typed into (read only; its `paneCaps` say only its efforts), one that declares no `paneCaps` (an older executor's), or a module's agent with no terminal.
+    const noControls = obs !== undefined ? !startsAgain && (obs.paneCaps === undefined || obs.input === 'none') : isObserved;
     const frozen = noControls || (own?.readOnly === true && !startsAgain) || this.takeovers.has(key);
     const why = frozen
       ? noControls
@@ -11503,9 +11503,9 @@ ${a.summary}` }],
 
   /**
    * Feature `harness.settings`: a harness kind's settings, all of them, as its module offers them
-   * (`HarnessModule.settings`, generated from what the harness publishes). An ACP instance is asked by
-   * its flavor (`agy`); a kind that offers none answers `none` with why: a session still sets any key
-   * of it by name. Anyone who may list models may read it (nothing in it is the owner's).
+   * (`HarnessModule.settings`, generated from what the harness publishes). An instance is asked by its
+   * kind or its ACP flavor, on any machine; a kind known here that offers none answers `none` with why: a
+   * session still sets any key of it by name. Anyone who may list models may read it (nothing in it is the owner's).
    */
   harnessSettings(_origin: Origin, kind: string): Outcome {
     const schema = this.harnessRegistry.get(kind)?.settings;
@@ -11514,7 +11514,8 @@ ${a.summary}` }],
       const siblings = categorySiblings(schema.settings);
       return { ok: true, value: { kind, schema: { ...schema, settings: schema.settings.map((x) => ({ ...x, category: x.category ?? settingCategory(x, siblings) })) } } };
     }
-    const known = this.harnessRegistry.get(kind) !== undefined || kind === 'agy' || kind === 'gemini';
+    const known =
+      this.harnessRegistry.get(kind) !== undefined || this.machines().some((m) => (m.instances ?? []).some((i) => i.kind === kind || i.flavor === kind));
     return {
       ok: true,
       value: { kind, none: known ? `${kind} publishes no schema of its settings; a session sets any of its keys by name` : `no harness kind ${kind} here` },
@@ -16912,8 +16913,11 @@ ${a.summary}` }],
       void this.warmCatalog(machine);
     }
     if (catalog && catalog.length > 0) {
+      // The efforts the session's harness declares: its terminal's (`paneCaps`, also read only), else its probed caps.
+      const efforts = row?.observe?.paneCaps?.efforts ?? this.declaredEfforts(sessionKey, placement?.harness?.instance);
       const fromCatalog = lookupCatalogContextWindow(catalog, {
         ...(kind !== undefined ? { kind } : {}),
+        ...(efforts !== undefined ? { efforts } : {}),
         ...(modelId !== undefined ? { modelId } : {}),
         ...(modelSource === 'catalog' && modelName !== undefined ? { catalogName: modelName } : {}),
       });
@@ -16941,6 +16945,13 @@ ${a.summary}` }],
     }
 
     return base;
+  }
+
+  /** The efforts a session's harness declares (`HarnessCaps.efforts`): as probed for the session, else for its instance. */
+  private declaredEfforts(sessionKey: string, instance: string | undefined): readonly string[] | undefined {
+    const kept = this.probedCaps.get(sessionKey);
+    if (kept !== undefined && (instance === undefined || kept.harnessId === instance)) return kept.caps.efforts;
+    return instance !== undefined ? this.instanceCaps.get(instance)?.efforts : undefined;
   }
 
   private cachedCatalogOf(machine: string): readonly CatalogEntry[] | undefined {
@@ -18810,31 +18821,27 @@ class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
 const MODEL_REFUSALS = new Set(['model_unknown', 'model_unavailable', 'model_source_failed', 'model_source_invalid']);
 
 /**
- * Per-harness model-id normalization for catalog context-window matching (SI-8):
- * - `agy`: strips ONE trailing reasoning-effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`)
- *   defined by `agy` itself (`agy --help` `--effort`), which does not alter the model's context window.
- * - `claude-code`, `codex`, and other harnesses: exact match only (never strips `[1m]`/`[200k]` markers,
- *   which change the context window itself and are parsed directly by `parseModelContextWindow`).
+ * A model id without ONE trailing `-<effort>`, where `<effort>` is one the session's harness declares
+ * (`efforts`: its caps, or its terminal's `paneCaps`), for catalog context-window matching (SI-8): an
+ * effort a harness writes into its model ids does not alter the model's window. The id as it is
+ * without such a suffix; undefined when nothing is declared (exact match only). Never strips a
+ * `[1m]`/`[200k]` marker: that changes the window itself (`parseModelContextWindow`).
  */
-const AGY_EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/i;
-
-function normalizeHarnessModelId(kind: string, id: string): string | undefined {
-  if (kind === 'agy') {
-    const stripped = id.replace(AGY_EFFORT_SUFFIX, '');
-    return stripped.length > 0 ? stripped : undefined;
-  }
-  return undefined;
+function withoutDeclaredEffort(id: string, efforts: readonly string[] | undefined): string | undefined {
+  if (efforts === undefined || efforts.length === 0) return undefined;
+  const e = efforts.find((x) => x.length > 0 && id.length > x.length + 1 && id.endsWith(`-${x}`));
+  return e === undefined ? id : id.slice(0, -(e.length + 1));
 }
 
 /**
  * Match a session's model against a machine's catalog entries to recover an unambiguous `contextWindow`.
  * Includes `ready: false` entries (`ready` is about launching, not model window metadata).
- * Matches exact id first, then per-harness documented suffix normalization (`agy` effort level only),
- * and never guesses when two matching entries disagree on window size (SI-8).
+ * Matches exact id first, then the same kind's ids without one effort its harness declares
+ * (`efforts`), and never guesses when two matching entries disagree on window size (SI-8).
  */
 function lookupCatalogContextWindow(
   entries: readonly CatalogEntry[],
-  q: { kind?: string; modelId?: string; catalogName?: string },
+  q: { kind?: string; modelId?: string; catalogName?: string; efforts?: readonly string[] },
 ): number | undefined {
   const valid = (n: unknown): number | undefined =>
     typeof n === 'number' && Number.isInteger(n) && n >= 1 ? n : undefined;
@@ -18851,13 +18858,9 @@ function lookupCatalogContextWindow(
     if (q.kind !== undefined) {
       const sameKindExact = entries.filter((e) => e.harness === q.kind && matchesModel(e));
       if (sameKindExact.length > 0) return unique(sameKindExact);
-      const wantNorm = normalizeHarnessModelId(q.kind, q.modelId);
+      const wantNorm = withoutDeclaredEffort(q.modelId, q.efforts);
       if (wantNorm !== undefined) {
-        const sameKindNorm = entries.filter((e) => {
-          if (e.harness !== q.kind) return false;
-          const entryId = e.model || e.name;
-          return normalizeHarnessModelId(q.kind!, entryId) === wantNorm;
-        });
+        const sameKindNorm = entries.filter((e) => e.harness === q.kind && withoutDeclaredEffort(e.model || e.name, q.efforts) === wantNorm);
         if (sameKindNorm.length > 0) return unique(sameKindNorm);
       }
     }

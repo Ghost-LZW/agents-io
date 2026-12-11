@@ -54,6 +54,16 @@ export interface PaneTerminalCaps {
   plan: boolean;
 }
 
+/**
+ * The `paneCaps` a terminal declares: all of them while it is typed into; read only, only the efforts its harness
+ * takes (what its model ids may end in, for matching a model's window), since nothing from here reaches it.
+ */
+export function declaredPaneCaps(caps: PaneTerminalCaps | undefined, input: boolean): PaneTerminalCaps | { efforts: string[] } | undefined {
+  if (caps === undefined) return undefined;
+  if (input) return caps;
+  return caps.efforts !== undefined ? { efforts: caps.efforts } : undefined;
+}
+
 export interface PaneControlCommands {
   modelCommand?: (model: string) => string;
   effortCommand?: (effort: string) => string;
@@ -329,6 +339,9 @@ const codexDriver: PaneDriver = {
   }),
 };
 
+/** The effort levels agy documents (`agy --help`, `--effort`). */
+const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
 const acpDriver: PaneDriver = {
   kind: 'acp',
   transcriptKind: 'agy',
@@ -397,9 +410,12 @@ const acpDriver: PaneDriver = {
     };
   },
   resumeHint: (id) => `agy --conversation ${id}`,
-  terminalCaps: () => ({
+  // The efforts agy takes (`agy --help` `--effort`; also the suffix of its model ids): an agy instance's, or a terminal
+  // read by its agy screen (no instance). Another ACP flavor declares none.
+  terminalCaps: (inst) => ({
     modelSwitch: 'none',
     effortSwitch: 'none',
+    ...(inst === undefined || resolveAcpFlavor(inst) === 'agy' ? { efforts: [...AGY_EFFORTS] } : {}),
     compact: '/compact',
     plan: false,
   }),
