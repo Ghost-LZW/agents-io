@@ -11278,9 +11278,6 @@ ${a.summary}` }],
       if (key.startsWith('run:')) {
         return { code: 'delegate_ineligible', reason: 'task run sessions ("run:*") cannot be granted answer standing' };
       }
-      if (this.hasObservedTerminal(key)) {
-        return { code: 'delegate_ineligible', reason: `observed terminal session ${key} cannot be granted answer standing` };
-      }
       if (this.isSharedListenSession(key)) {
         return { code: 'delegate_ineligible', reason: `shared or group conversation ${key} cannot be granted answer standing` };
       }
@@ -12965,36 +12962,6 @@ ${a.summary}` }],
   }
 
   /**
-   * Closed operation set for witnessed hand-opened terminal sessions (`RF-19`).
-   * Anything outside this set (e.g., `wait.*`, `schedule.*`, `request.appointed.reply`, `command`)
-   * is refused with `forbidden` and `detail: { reason: 'terminal_session' }`.
-   */
-  private static readonly OBSERVED_OPS = new Set([
-    'caller.whoami',
-    'listen.add',
-    'listen.next',
-    'listen.list',
-    'listen.stop',
-    'listen.consent',
-    'listen.timer.add',
-    'listen.timer.list',
-    'listen.timer.cancel',
-    'listen.timer.pause',
-    'listen.timer.resume',
-    'session.tell',
-    'session.ask',
-    'agents.list',
-    'session.read',
-    'items.list',
-    'rules.list',
-    'rules.add',
-    'rules.remove',
-    'rules.test',
-    'machine.state.set',
-    'machines',
-  ]);
-
-  /**
    * Single shared auth & scope enforcer for both local `session.hello` connections (`machineId: null`)
    * and remote executor `ExecRpc` calls (`machineId: 'm_...'`, bearer token or witnessed `as`).
    * Enforces `HX-3`, `HX-12`, `SC-3`, `RF-16`, and `RF-19`.
@@ -13008,17 +12975,7 @@ ${a.summary}` }],
     if (this.stopped) return { ok: false, code: 'host_unreachable', message: 'daemon is stopping', retryable: true };
     const who = this.callerOf(auth, ctx);
     if (!who.ok) return who;
-    const caller = who.caller;
-    if (caller.observed && !Gateway.OBSERVED_OPS.has(op)) {
-      return {
-        ok: false,
-        code: 'forbidden',
-        message: `operation ${op} is not allowed for terminal sessions`,
-        retryable: false,
-        detail: { reason: 'terminal_session' },
-      };
-    }
-    return this.serveSessionRpc(caller, op, body, ctx);
+    return this.serveSessionRpc(who.caller, op, body, ctx);
   }
 
   private callerOf(
@@ -13030,7 +12987,6 @@ ${a.summary}` }],
         caller: {
           session: string;
           agent: string | undefined;
-          observed: boolean;
           isolated: boolean;
           machineId: string | null;
           via: 'token' | 'process';
@@ -13063,7 +13019,7 @@ ${a.summary}` }],
       const agent = this.agentOfSession(S) ?? (row.agent || undefined);
       return {
         ok: true,
-        caller: { session: S, agent, observed: false, isolated, machineId: ctx.machineId, via: 'token' },
+        caller: { session: S, agent, isolated, machineId: ctx.machineId, via: 'token' },
       };
     }
 
@@ -13107,7 +13063,6 @@ ${a.summary}` }],
       caller: {
         session: S,
         agent: provided.agent.name,
-        observed: true,
         isolated,
         machineId: ctx.machineId,
         via: 'process',
@@ -13120,7 +13075,6 @@ ${a.summary}` }],
     caller: {
       session: string;
       agent: string | undefined;
-      observed: boolean;
       isolated: boolean;
       machineId: string | null;
       via: 'token' | 'process';
@@ -13698,9 +13652,9 @@ ${a.summary}` }],
       return failAnswer('delegate_ineligible');
     }
     if (this.hasObservedTerminal(target)) {
-      // Observed / hand-resumed terminals NEVER take `standing: 'answer'`, and `standing: 'observe'`
-      // stays pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
-      return meta.standing === 'answer' ? failAnswer('delegate_ineligible') : 'deferred';
+      // A terminal the host follows takes rule items, `answer` or `observe`, as it takes any item:
+      // pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
+      return 'deferred';
     }
     let lane: Lane;
     try {
@@ -17457,7 +17411,7 @@ ${a.summary}` }],
    * kind `read` (who read which session, which part, never what), for the owner's `aio items`.
    */
   private async sessionReadAsAgent(
-    caller: { session: string; agent: string | undefined; machineId: string | null; observed: boolean; harness?: string },
+    caller: { session: string; agent: string | undefined; machineId: string | null; harness?: string },
     q: SessionReadQuery,
   ): Promise<Outcome> {
     const S = caller.session;
@@ -17501,7 +17455,7 @@ ${a.summary}` }],
         code: a.mode,
         sessionKey: key,
         summary: `${S} read ${key}: ${a.mode}, ${part} of ${a.turns.total} (${a.ref})`,
-        from: { sessionKey: S, sourceKind: caller.observed ? 'terminal' : 'session' },
+        from: { sessionKey: S, sourceKind: 'session' },
         rules: [],
         destinations: [{ kind: 'agent', sessionKey: S, ...(caller.agent !== undefined ? { agent: caller.agent } : {}), outcome: 'delivered' }],
       });

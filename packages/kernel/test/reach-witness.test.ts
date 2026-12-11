@@ -224,7 +224,7 @@ const ownerOrigin: Origin = {
 };
 
 describe('Host standing & witness validation (RF-19, RF-20)', () => {
-  it('enforces callerOf witness checks, OBSERVED_OPS closed allowlist with terminal_session detail, and whoami via/harness #RF-19', async () => {
+  it('enforces callerOf witness checks, serves a witnessed caller the operations of a token caller, and whoami via/harness #RF-19', async () => {
     const { gw, places, kernel } = await startWitnessWorld();
 
     // Seed a hosted session and a cold hosted session (log exists, no open lane).
@@ -346,33 +346,61 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
       await gw.handleSessionRpc({ as: { session: endedObs, harness: 'claude-code' } }, 'caller.whoami', {}, { machineId: MACHINE_A }),
     ).toMatchObject({ ok: false, code: 'unauthorized', retryable: false });
 
-    // 8. Every op OUTSIDE OBSERVED_OPS -> forbidden with detail.reason === 'terminal_session'
-    const disallowedOps: [string, Record<string, unknown>][] = [
-      ['wait.add', { child: { sessionKey: 's:hosted' } }],
-      ['wait.list', {}],
-      ['wait.remove', { waitId: 'wt_1' }],
-      ['wait.resume', { waitId: 'wt_1' }],
-      ['schedule.put', { schedule: { id: 'sc1', when: { everyMinutes: 10 }, text: 'hi' } }],
-      ['schedule.list', {}],
-      ['schedule.remove', { scheduleId: 'sc1' }],
-      ['request.appointed.reply', { requestId: 'req_1', decision: { kind: 'allow_once' } }],
-      ['command', { command: { type: 'resolve', sessionKey: unadopted, requestId: 'req_1', decision: { kind: 'allow_once' } } }],
-      ['sessions', {}],
-      ['host.hello', { token: gw.token, name: 'evil' }],
-      ['module.connect', { module: 'executors', hello: {} }],
-      ['unknown.op', {}],
-    ];
-    for (const [op, body] of disallowedOps) {
-      const r = await gw.handleSessionRpc({ as: { session: unadopted, harness: 'codex' } }, op, body, { machineId: MACHINE_A });
-      expect(r, `disallowed op ${op}`).toMatchObject({
-        ok: false,
-        code: 'forbidden',
-        retryable: false,
-        detail: { reason: 'terminal_session' },
-      });
+    // 8. Decision 68: once proved, a witnessed caller gets the operations a token caller gets, with the
+    // same per-op checks (no refusal of its own for a terminal session).
+    const asObs = { as: { session: unadopted, harness: 'codex' } };
+    const viaWitness = (op: string, body: Record<string, unknown>) => gw.handleSessionRpc(asObs, op, body, { machineId: MACHINE_A });
+
+    const wAdd = await viaWitness('wait.add', { child: { sessionKey: 's:hosted' }, waiter: { session: unadopted } });
+    expect(wAdd, 'wait.add').toMatchObject({ ok: true, value: { id: expect.any(String) } });
+    const waitId = (wAdd as { ok: true; value: { id: string } }).value.id;
+    const wList = await viaWitness('wait.list', {});
+    expect(wList, 'wait.list').toMatchObject({ ok: true });
+    expect(JSON.stringify((wList as { ok: true; value: unknown }).value)).toContain(waitId);
+    expect(await viaWitness('wait.add', { child: { sessionKey: 's:hosted' }, waiter: { session: 's:hosted' } }), 'wait.add for another waiter').toMatchObject({
+      ok: false,
+      code: 'forbidden',
+      message: `session ${unadopted} may only name { session: ${unadopted} } as waiter`,
+    });
+
+    const sPut = await viaWitness('schedule.put', { schedule: { when: { everyMinutes: 60 }, text: 'check in', action: 'turn' } });
+    expect(sPut, 'schedule.put turn').toMatchObject({ ok: true, value: { schedule: { id: expect.any(String), target: { sessionKey: unadopted } } } });
+    const scheduleId = (sPut as { ok: true; value: { schedule: { id: string } } }).value.schedule.id;
+    expect(await viaWitness('schedule.list', {}), 'schedule.list').toMatchObject({
+      ok: true,
+      value: { schedules: [expect.objectContaining({ id: scheduleId })] },
+    });
+    expect(await viaWitness('schedule.put', { schedule: { when: { everyMinutes: 60 }, text: 'hi', action: 'message' } }), 'schedule.put message').toMatchObject({
+      ok: false,
+      code: 'forbidden',
+      message: `session ${unadopted} cannot set message schedules`,
+    });
+
+    expect(await viaWitness('command', { command: { type: 'interrupt', sessionKey: 's:hosted' } }), 'command other than resolve').toMatchObject({
+      ok: false,
+      code: 'forbidden',
+      message: 'session tokens may only send resolve commands',
+    });
+
+    for (const op of ['sessions', 'host.hello', 'module.connect', 'unknown.op']) {
+      const r = await viaWitness(op, {});
+      expect(r, `op ${op}`).toMatchObject({ ok: false, code: 'forbidden', message: `operation ${op} is not allowed for session tokens` });
+      expect(r).not.toHaveProperty('detail');
     }
 
-    // 9. Every op IN OBSERVED_OPS passes the standing gate and executes normally for witnessed sessions
+    // A terminal session the host follows can be given answer standing, like a hosted one.
+    expect((gw as unknown as { hasObservedTerminal(k: string): boolean }).hasObservedTerminal(adopted)).toBe(true);
+    expect(
+      gw.rulesAdd(ownerOrigin, {
+        id: 'terminal-answers',
+        on: ['request'],
+        when: { agents: ['main'] },
+        steps: [{ after: '0s', target: { kind: 'agent', sessionKey: adopted }, standing: 'answer' }],
+      }),
+      'answer standing for a followed terminal',
+    ).toMatchObject({ ok: true });
+
+    // 9. The rest of the session operations run for witnessed sessions too
     const lAdd = await gw.handleSessionRpc(
       { as: { session: unadopted, harness: 'codex' } },
       'listen.add',
