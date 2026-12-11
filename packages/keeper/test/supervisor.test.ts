@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -2168,4 +2169,49 @@ describe('KeeperSupervisor stops once what owns it is gone (AIO-3)', () => {
     await waitFor(() => !isPidAlive(servePid), 5_000);
     expect(existsSync(keeper.socketPath)).toBe(true);
   });
+});
+
+describe('KeeperSupervisor stages a release ahead of an update (EU-7)', () => {
+  it('stage puts a release into the spare slot and switches nothing; rollback refuses it; the update resumes it without unpacking again #EU-7 #TS-5', async () => {
+    const root = makeShortTempDir('ak-st-');
+    const slotsDir = join(root, 'slots');
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const relA = makeFakeDaemonRelease(join(root, 'rel-a'), { version: '1.0.0', dataDir, preflightOk: true });
+    const relB = makeFakeDaemonRelease(join(root, 'rel-b'), { version: '1.1.0', dataDir, preflightOk: true });
+    const tgz = join(root, 'rel-b.tar.gz');
+    expect(spawnSync('tar', ['-czf', tgz, '-C', relB, '.']).status).toBe(0);
+    const sha256 = createHash('sha256').update(readFileSync(tgz)).digest('hex');
+
+    const keeper = new KeeperSupervisor({ slotsDir, dataDir, seedDir: relA, keeperVersion: '1.0.0', ...fastTimings() });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+    const pidA = keeper.getStatus().slots.a!.pid!;
+
+    const staged = await client.stage({ source: tgz, sha256 });
+    expect(staged).toMatchObject({ ok: true, data: { slot: 'b', version: '1.1.0' } });
+    const st = keeper.getStatus();
+    expect(st).toMatchObject({ state: 'steady', activeSlot: 'a', op: null });
+    expect(st.slots.a?.pid).toBe(pidA);
+    expect(st.slots.b?.version).toBe('1.1.0');
+    expect(readSlotMeta(slotsDir, 'b')).toMatchObject({ version: '1.1.0', sha256, prestaged: true });
+
+    // A release that never ran is no earlier release to return to.
+    const rb = await client.rollback();
+    expect(rb).toMatchObject({ ok: false, code: 'standby_prestaged', exitCode: 65 });
+    expect(keeper.getStatus().slots.a?.pid).toBe(pidA);
+
+    // The update with the same sha takes up the staged slot as it is (a file left in it survives).
+    writeFileSync(join(slotsDir, 'b', 'left-by-stage'), 'x');
+    const up = await client.update({ source: tgz, sha256, waitProbation: true });
+    expect(up.ok).toBe(true);
+    expect(keeper.getStatus()).toMatchObject({ state: 'steady', activeSlot: 'b' });
+    expect(existsSync(join(slotsDir, 'b', 'left-by-stage'))).toBe(true);
+    expect(readSlotMeta(slotsDir, 'b')?.prestaged).toBeUndefined();
+
+    // Staging needs a steady keeper and a well-formed request.
+    const bad = await client.request({ cmd: 'stage', source: tgz, sha256: 'nope' } as never);
+    expect(bad).toMatchObject({ ok: false, code: 'invalid_request' });
+  }, 30_000);
 });

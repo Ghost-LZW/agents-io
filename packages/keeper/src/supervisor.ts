@@ -78,6 +78,7 @@ import {
   setCurrentSlot,
   settle,
   slotDir,
+  writeSlotMeta,
   SlotsLockError,
   withSlotsLock,
   writeKeeperState,
@@ -2501,6 +2502,8 @@ export class KeeperSupervisor {
       switch (req.cmd) {
         case 'update':
           return await this.handleUpdate(req, ctx, releaseOp);
+        case 'stage':
+          return await this.handleStage(req, ctx);
         case 'reload':
           return await this.handleReload(req, ctx, releaseOp);
         case 'rollback':
@@ -2512,6 +2515,62 @@ export class KeeperSupervisor {
       }
     } finally {
       releaseOp();
+    }
+  }
+
+  /**
+   * Stage a release into the spare slot and switch nothing (EU-7). The slot is marked `prestaged` until an
+   * `update` with the same `sha256` resumes it, so a `rollback` never "returns" to a release that never ran.
+   */
+  private async handleStage(
+    req: Extract<KeeperControlRequest, { cmd: 'stage' }>,
+    ctx: KeeperCommandContext,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    if (this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
+      return {
+        ok: false,
+        code: 'not_steady',
+        error: `staging needs a steady keeper with an active slot (state ${this.state})`,
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
+    const targetSlot = otherSlot(this.activeSlot);
+    try {
+      const meta = await withSlotsLock(
+        this.slotsDir,
+        async () => {
+          ctx.emit({ event: 'staging', state: this.state, message: `staging ${req.source} into slot ${targetSlot} (no switch)` });
+          const staged = await stageSlot(this.slotsDir, targetSlot, req.source, {
+            sha256: req.sha256,
+            runCommand: this.opts.runCommand,
+            fetch: this.opts.fetch,
+            profile: this.profile,
+          });
+          const marked: SlotMetadata = { ...staged, prestaged: true };
+          writeSlotMeta(this.slotsDir, targetSlot, marked);
+          return marked;
+        },
+        { staleAfterMs: this.config.lockStaleMs },
+      );
+      return {
+        ok: true,
+        exitCode: 0,
+        status: this.getStatus(),
+        data: { slot: targetSlot, version: meta.version },
+      };
+    } catch (err) {
+      if (err instanceof SlotsLockError) {
+        return { ok: false, code: 'busy', error: err.message, exitCode: 75, status: this.getStatus() };
+      }
+      const stageErr = err instanceof StageError ? err : null;
+      return {
+        ok: false,
+        code: stageErr?.code ?? 'stage_failed',
+        error: (err as Error).message,
+        exitCode: stageErr?.exitCode ?? 2,
+        status: this.getStatus(),
+      };
     }
   }
 
@@ -2861,7 +2920,9 @@ export class KeeperSupervisor {
               const parts: string[] = [];
               if (preflightSummary.snapshot) {
                 const mb = (preflightSummary.snapshot.bytes / (1024 * 1024)).toFixed(1);
-                parts.push(`snapshot ${mb} MiB in ${preflightSummary.snapshot.durationMs}ms`);
+                parts.push(
+                  `snapshot ${mb} MiB in ${preflightSummary.snapshot.durationMs}ms${preflightSummary.snapshot.method ? ` (${preflightSummary.snapshot.method})` : ''}`,
+                );
               }
               if (preflightSummary.restoreMs !== undefined) {
                 parts.push(`restore ${preflightSummary.restoreMs}ms`);
@@ -3280,6 +3341,15 @@ export class KeeperSupervisor {
     if (this.state === 'steady' && this.activeSlot && this.activeMeta) {
       const targetSlot = otherSlot(this.activeSlot);
       const targetMeta = readSlotMeta(this.slotsDir, targetSlot);
+      if (targetMeta?.prestaged === true) {
+        return {
+          ok: false,
+          code: 'standby_prestaged',
+          error: `standby slot ${targetSlot} holds ${targetMeta.version}, staged ahead of an update and never served; there is no earlier release to roll back to`,
+          exitCode: 65,
+          status: this.getStatus(),
+        };
+      }
       const gate = checkStepBackCompatibility({
         dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
         targetSlot,

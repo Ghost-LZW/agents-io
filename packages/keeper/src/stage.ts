@@ -1660,7 +1660,9 @@ export async function stageSlot(
   const resumeFrom = (sha: string): SlotMetadata | null => {
     const staged = reusableStagedSlot(slotsDir, targetSlot, sha, profile, manifestVersion);
     if (!staged) return null;
-    const meta: SlotMetadata = { ...staged, source, stagedAt: nowFn() };
+    // Taken up by an update now: no longer only staged ahead (`prestaged`, EU-7).
+    const { prestaged: _prestaged, ...rest } = staged;
+    const meta: SlotMetadata = { ...rest, source, stagedAt: nowFn() };
     writeSlotMeta(slotsDir, targetSlot, meta);
     return meta;
   };

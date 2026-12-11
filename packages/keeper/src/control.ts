@@ -62,6 +62,16 @@ export type KeeperControlRequest =
       waitProbation?: boolean;
     }
   | {
+      /**
+       * Stage `source` into the spare slot and switch nothing (EU-7): a later `update` with the same
+       * `sha256` resumes the staged slot instead of unpacking again. Refused unless `steady`.
+       */
+      cmd: 'stage';
+      id?: string;
+      source: string;
+      sha256: string;
+    }
+  | {
       cmd: 'reload';
       id?: string;
       probationMs?: number;
@@ -197,6 +207,13 @@ function isValidRequest(raw: unknown): raw is KeeperControlRequest {
       return true;
     case 'update':
       return typeof obj.source === 'string' && obj.source.length > 0;
+    case 'stage':
+      return (
+        typeof obj.source === 'string' &&
+        obj.source.length > 0 &&
+        typeof obj.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/i.test(obj.sha256)
+      );
     case 'restore-backup':
       return (
         typeof obj.backupDir === 'string' &&
@@ -702,6 +719,13 @@ export class KeeperControlClient {
     opts?: KeeperClientRequestOptions,
   ): Promise<KeeperControlResponse> {
     return this.request({ cmd: 'update', ...params }, opts);
+  }
+
+  stage(
+    params: Omit<Extract<KeeperControlRequest, { cmd: 'stage' }>, 'cmd'>,
+    opts?: KeeperClientRequestOptions,
+  ): Promise<KeeperControlResponse> {
+    return this.request({ cmd: 'stage', ...params }, opts);
   }
 
   reload(

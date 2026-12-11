@@ -2860,6 +2860,8 @@ export class HostRuntime {
           EXEC_FEATURES.workspace,
           EXEC_FEATURES.agentRpc,
           EXEC_FEATURES.update,
+          // `update.prestage`: it stages the release its host is updating to before the host switches (EU-7).
+          EXEC_FEATURES.updatePrestage,
           EXEC_FEATURES.observeReliable,
           // `observe.panes`: its `observed` list has the terminals it started in tabs too (decision 68).
           ...(this.observer ? [EXEC_FEATURES.observeChoose, EXEC_FEATURES.observePanes] : []),

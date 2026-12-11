@@ -377,6 +377,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         onRevoked: () => runtimeRefs.get(h.hostId)?.revokeAllTokens(),
         onLive: (d, rel) => void updateClient.onLive(d, rel),
         onUpdateOffer: (d, rel) => void updateClient.onOffer(d, rel),
+        onUpdatePrestage: (d, rel) => void updateClient.onPrestage(d, rel),
         onUpdateApply: (d, req) => void updateClient.onApply(d, req),
         ...(o.timers ? { timers: o.timers } : {}),
       });
