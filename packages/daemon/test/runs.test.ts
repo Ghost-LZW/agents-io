@@ -42,8 +42,8 @@ describe('run.start', () => {
     expect(s.args).toMatchObject({ sessionKey: 'run:r1', cwd: w.dir, run: { harness: 'claude-code', model: 'haiku', profile: 'bypass' } });
     const log = w.gw.hub.log.read('run:r1', 0);
     expect(log.some((e) => e.body.t === 'text.snapshot' && e.body.text === 'echo: pong please')).toBe(true);
-    // Closed: no live lane, the harness session's stream ended.
-    expect(w.gw.sessions().find((x) => x.sessionKey === 'run:r1')).toMatchObject({ live: false, state: 'idle' });
+    // Closed: no live lane, the harness session's stream ended; listed as ended, as any ended session not running (decision 68).
+    expect(w.gw.sessions().find((x) => x.sessionKey === 'run:r1')).toMatchObject({ live: false, state: 'ended' });
     // The same runId again reports how it ended instead of running again.
     const again = await h.runStart({ runId: 'r1', agent: 'exec', input: [{ type: 'text', text: 'pong please' }] });
     expect(again).toMatchObject({ state: 'ended', ended: { status: 'completed', exitCode: 0 } });

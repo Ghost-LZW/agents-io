@@ -3,10 +3,8 @@
  * words it sent, without the wrapper the harness or agents-io put around them (ItemSummary.from).
  * Plain, no TypeBox.
  *
- * The shapes, each as its producer writes it:
- * - Claude Code's cross-session message (`SendMessage` to another session): `<cross-session-message
- *   from="…" from-name="<name>" …>` around the words, as the user line's text with a preface
- *   ("Another Claude session sent a message:") and a note after it, or alone as a queued prompt.
+ * agents-io's own shapes, each as its producer writes it (a harness's own wrapper around a message,
+ * one session's to another, is read by that harness's parser, which hands its words to `peerBodyOf`):
  * - agents-io's own stamp on a message it carries between terminal sessions (native-dispatch,
  *   `stampOutboundPeerMessage`): `[agents-io peer message | from=<sender> | hop=… | …]` then the words.
  * - agents-io's wake of a hosted session (`formatListenSystemInput`): `[agents-io wake: N items (…)]`,
@@ -17,7 +15,7 @@
 
 /** A message from another agent: who (as the message names it) and what. */
 export interface PeerMessage {
-  /** The sender's name as the message gives it (Claude Code's `from-name`, agents-io's `from=`). */
+  /** The sender's name as the message gives it (agents-io's `from=`, or the name the harness's wrapper gives). */
   name?: string;
   /** The words sent, without the wrapper. */
   body: string;
@@ -26,8 +24,6 @@ export interface PeerMessage {
 /** The longest sender name kept. */
 const NAME_MAX = 120;
 
-/** Alone, or after Claude Code's one line of preface ("Another Claude session sent a message:"); a note may follow. */
-const CROSS_SESSION = /^(?:Another Claude session sent a message[^\n<]*:\s*)?<cross-session-message\b([^>]*)>([\s\S]*?)<\/cross-session-message>/;
 const STAMP = /^\[agents-io peer message \| ([^\]\n]*)\][ \t]*\r?\n?([\s\S]*)$/;
 const WAKE_HEAD = /^\[agents-io wake: \d+ items? \([^\n]*\)\]$/;
 const WAKE_ITEM = /^- \[(?:NOTICE|REQUEST) \((\w[\w.-]*)[^\]]*\)\] from=(.*?): (.*)$/;
@@ -39,11 +35,6 @@ const nameOf = (raw: string | undefined): string | undefined => {
   const n = raw?.replace(/\s+/g, ' ').trim();
   if (!n) return undefined;
   return n.length > NAME_MAX ? `${n.slice(0, NAME_MAX - 1)}…` : n;
-};
-
-const attr = (attrs: string, key: string): string | undefined => {
-  const m = new RegExp(`(?:^|\\s)${key}="([^"]*)"`).exec(attrs);
-  return m ? m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : undefined;
 };
 
 /** The sender and words of agents-io's stamp (`[agents-io peer message | from=… | …]`), else undefined. */
@@ -90,20 +81,11 @@ function wake(text: string): PeerMessage | undefined {
 
 /**
  * The message from another agent a text is, in any of the shapes above; undefined for any other
- * text (a person's prompt, a timer's wake, a system prompt). A Claude Code message that carries
- * agents-io's stamp names the stamp's sender (the relay session that delivered it is not the sender).
+ * text (a person's prompt, a timer's wake, a system prompt).
  */
 export function peerMessageOf(text: string | undefined): PeerMessage | undefined {
   if (!text) return undefined;
   const t = text.trim();
-  const cross = CROSS_SESSION.exec(t);
-  if (cross) {
-    const body = cross[2]!.trim();
-    const inner = stamped(body);
-    if (inner) return { ...(inner.name ? { name: inner.name } : {}), body: inner.body };
-    const name = nameOf(attr(cross[1]!, 'from-name'));
-    return { ...(name ? { name } : {}), body };
-  }
   const stamp = stamped(t);
   if (stamp) return stamp;
   const woke = wake(t);
@@ -117,8 +99,9 @@ export function peerMessageOf(text: string | undefined): PeerMessage | undefined
 }
 
 /**
- * A body already taken out of its wrapper by the harness (Claude Code's `origin.body`): the same
- * message, with agents-io's stamp read when it carries one.
+ * A body already taken out of its wrapper by the harness (the words and the name it gives): the same
+ * message, with agents-io's stamp read when it carries one (the stamp's sender wins: the relay session
+ * that delivered it is not the sender).
  */
 export function peerBodyOf(body: string, name: string | undefined): PeerMessage {
   const inner = stamped(body.trim());

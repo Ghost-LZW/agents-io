@@ -96,7 +96,7 @@ describe('an adopted terminal is a placed session of a configured agent (decisio
     await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
     expect(box.opened.map((o) => o.harness)).toEqual([OBSERVE]);
     expect(w.gw.hub.log.read(key, 0).find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ run: { harness: OBSERVE } });
-    expect(w.gw.sessions().find((s) => s.sessionKey === key)?.placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: OBSERVE } });
+    expect(w.gw.sessions().find((s) => s.sessionKey === key)?.placement).toMatchObject({ machine: 'box-a', hosting: 'pane', startedBy: 'person', harness: { instance: OBSERVE } });
 
     // Listed under the configured agent (`GET /api/sessions`, `sessions.agentOf`), never `observe` or the placed instance.
     expect(w.gw.adminSessions().sessions.find((s) => s.sessionKey === key)).toMatchObject({ agent: 'coder' });
@@ -120,7 +120,7 @@ describe('an adopted terminal is a placed session of a configured agent (decisio
     await until(() => again.keys.length === 1);
     expect(w2.gw.adminSessions().sessions.find((s) => s.sessionKey === legacy)).toMatchObject({ agent: 'coder' });
     expect(w2.gw.adminSessions().sessions.find((s) => s.sessionKey === key)).toMatchObject({ agent: 'coder' });
-    expect(w2.gw.sessions().find((s) => s.sessionKey === legacy)?.placement).toMatchObject({ machine: 'box-a', observed: true, harness: { instance: OBSERVE } });
+    expect(w2.gw.sessions().find((s) => s.sessionKey === legacy)?.placement).toMatchObject({ machine: 'box-a', startedBy: 'person', harness: { instance: OBSERVE } });
     await w2.stop();
   });
 });

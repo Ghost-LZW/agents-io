@@ -456,8 +456,9 @@ active listeners, and `this.machines()` (adding optional `machineId?: string` to
 importing `harness/remote`); returns for each *reachable* session `{ session, machine, harness,
 cwd (home as ~), state, listening: kinds[], can: ('tell'|'ask')[], you? }` and no titles, no content (OV-8:
 observed sessions carry none). Visibility for a session-scope caller (RF-4 style): hosted sessions that are
-not shared, isolated, ended or `run:`; observed sessions while they have an active listener (otherwise a send
-would be `unknown_recipient`, so listing them would mislead); and the caller itself is always included with
+not shared, isolated, ended or `run:`, and recorded observed sessions alike, with or without a listener
+(decision 68); the listener condition applies only to unadopted `observe:` keys, which have no record (a send to
+one without a listener would be `unknown_recipient`, so listing it would mislead); and the caller itself is always included with
 `you: true` (even if `listening: []`) so an agent sees its own row. Owner/host see what `sessions` shows.
 Bounded (200 rows), logged only to the daemon diagnostic log (`this.log('debug', ...)`, never written to
 `hub.log` so unadopted observed keys never create phantom `hub.log.sessions()` rows). Used also by displays.

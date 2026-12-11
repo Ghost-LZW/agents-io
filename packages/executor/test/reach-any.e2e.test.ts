@@ -294,6 +294,14 @@ const machinesList = async () => {
   return r.ok ? (r.value as { name: string; state: string; live: boolean; machineId: string }[]) : [];
 };
 
+/** The session the host follows a terminal agent's conversation as (decisions 56, 68: a placed session of a configured agent, its key one of that agent's), from the owner's list of the machine's terminal agents. */
+async function followedKey(machine: string, nativeId: string): Promise<string> {
+  return waitFor(`the session following ${nativeId} on ${machine}`, async () => {
+    const ms = await withOwnerClient((c) => c.machines());
+    return ms.find((m) => m.name === machine)?.observed?.find((o) => o.nativeId === nativeId)?.sessionKey;
+  }, 30_000);
+}
+
 async function withOwnerClient<T>(
   fn: (c: InstanceType<(typeof import('../../kernel/src/index.js'))['LocalClient']>) => Promise<T>,
 ): Promise<T> {
@@ -690,8 +698,8 @@ afterAll(async () => {
 describe('real two-process E2E: hand-opened session reach on remote and host machines', () => {
   it('remote machine (box-a, standalone executor + executor-only aio): full reach matrix, second-pane isolation, plain shell & hosted refusals #RF-18 #RF-19 #RF-20', async () => {
     const rEnv = { AIO_EXEC_STATE: stateDir };
-    const key1 = `observe:${boxAMachineId}/${REMOTE_SID_1}`;
-    const key2 = `observe:${boxAMachineId}/${REMOTE_SID_2}`;
+    const key1 = await followedKey('box-a', REMOTE_SID_1);
+    const key2 = await followedKey('box-a', REMOTE_SID_2);
 
     // 1. Create hosted remote session `s:alpha` and hosted local session `s:local`, and attach `input` listeners so asks start turns
     await withOwnerClient(async (c) => {
@@ -706,7 +714,7 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     expect(whoJson.code, whoJson.err).toBe(0);
     expect(JSON.parse(whoJson.out)).toMatchObject({
       session: key1,
-      agent: 'observe',
+      agent: 'localMain',
       machine: 'box-a',
       scope: 'session',
       isolated: false,
@@ -761,12 +769,12 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     expect(remoteSchedules.code, remoteSchedules.err).toBe(0);
     expect(JSON.parse(remoteSchedules.out)).toEqual({ schedules: [] });
 
-    // Register a listener on remoteStub2 via owner so key2 is known (but still unadopted/unprojected)
+    // remoteStub2 is followed as soon as it is listed (decision 68), so an ask to it is taken like one to any session.
     await withOwnerClient((c) => c.listenAdd({ target: key2, channel: { via: 'queue' }, kinds: ['tell', 'ask'] }));
 
-    const askUnproj = await runInCtl(remoteCtl1, aioLink, ['ask', key2, 'hello unprojected?', '--waiter', 'me', '--json'], rEnv);
-    expect(askUnproj.code).toBe(65);
-    expect(JSON.parse(askUnproj.out)).toMatchObject({ ok: false, error: { code: 'not_answerable' } });
+    const askOther = await runInCtl(remoteCtl1, aioLink, ['ask', key2, 'hello other terminal?', '--waiter', 'me', '--json'], rEnv);
+    expect(askOther.code, askOther.out + askOther.err).toBe(0);
+    expect(JSON.parse(askOther.out).delivery).toMatch(/^(queued|delivered)$/);
 
     const consentUnadopted = await runInCtl(remoteCtl1, aioLink, ['listen', 'consent', 'request', '--json'], rEnv);
     expect(consentUnadopted.code).toBe(65);
@@ -823,14 +831,14 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
 
   it('host machine (executors.local + daemon aio): full reach matrix, owner fallback for plain shell, and fail-closed hosted refusal #RF-18 #RF-19 #RF-20', async () => {
     const hEnv = { AIO_CONFIG: configFile };
-    const hostKey = `observe:${localMachineId}/${HOST_SID}`;
+    const hostKey = await followedKey('local', HOST_SID);
 
     // 1. whoami (via: 'process', harness, wording)
     const whoJson = await runInCtl(hostCtl, daemonAioLink, ['whoami', '--json'], hEnv);
     expect(whoJson.code, whoJson.err).toBe(0);
     expect(JSON.parse(whoJson.out)).toMatchObject({
       session: hostKey,
-      agent: 'observe',
+      agent: 'localMain',
       machine: 'local',
       scope: 'session',
       isolated: false,
@@ -868,14 +876,13 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     expect(hostItems[0]).toMatchObject({ kind: 'session', child: 's:local' });
     expect(hostItems[1]).toMatchObject({ kind: 'session', child: 's:local' });
 
-    // 3. Refusals on host:
-    // - ask to unprojected observed target (remoteStub2 is unprojected) -> not_answerable (65)
-    // - listen consent request unadopted -> pane_required (65)
-    // and, served as for a session-token caller: wait list / schedule list over local-exec reach.sock (decision 68)
-    const unprojRemoteKey = `observe:${boxAMachineId}/${REMOTE_SID_2}`;
-    const askUnproj = await runInCtl(hostCtl, daemonAioLink, ['ask', unprojRemoteKey, 'unproj?', '--waiter', 'me', '--json'], hEnv);
-    expect(askUnproj.code).toBe(65);
-    expect(JSON.parse(askUnproj.out)).toMatchObject({ ok: false, error: { code: 'not_answerable' } });
+    // 3. On host: an ask to another machine's followed terminal (remoteStub2, followed as soon as it is listed) is taken
+    // like one to any session (decision 68); listen consent request with no pane -> pane_required (65); and, served as for
+    // a session-token caller: wait list / schedule list over local-exec reach.sock (decision 68)
+    const otherRemoteKey = await followedKey('box-a', REMOTE_SID_2);
+    const askOther = await runInCtl(hostCtl, daemonAioLink, ['ask', otherRemoteKey, 'other?', '--waiter', 'me', '--json'], hEnv);
+    expect(askOther.code, askOther.out + askOther.err).toBe(0);
+    expect(JSON.parse(askOther.out).delivery).toMatch(/^(queued|delivered)$/);
 
     const consentUnadopted = await runInCtl(hostCtl, daemonAioLink, ['listen', 'consent', 'request', '--json'], hEnv);
     expect(consentUnadopted.code).toBe(65);

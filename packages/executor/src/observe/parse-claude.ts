@@ -125,7 +125,29 @@ function peerOf(origin: Line | undefined, text: string | undefined): PeerMessage
   if (origin?.kind === 'peer' && typeof origin.body === 'string' && origin.body.trim()) {
     return peerBodyOf(origin.body, typeof origin.name === 'string' ? origin.name : undefined);
   }
-  return peerMessageOf(text);
+  return claudePeerMessageOf(text);
+}
+
+/** Claude Code's cross-session message: alone, or after its one line of preface ("Another Claude session sent a message:"); a note may follow. */
+const CROSS_SESSION = /^(?:Another Claude session sent a message[^\n<]*:\s*)?<cross-session-message\b([^>]*)>([\s\S]*?)<\/cross-session-message>/;
+
+const xmlAttr = (attrs: string, key: string): string | undefined => {
+  const m = new RegExp(`(?:^|\\s)${key}="([^"]*)"`).exec(attrs);
+  return m ? m[1]!.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&') : undefined;
+};
+
+/**
+ * The message from another agent a Claude Code prompt is: Claude Code's cross-session message
+ * (`SendMessage` to another session; `<cross-session-message from="…" from-name="<name>" …>` around
+ * the words), its sender named by `from-name` unless the words carry agents-io's stamp (whose sender
+ * wins), or any of agents-io's own shapes (`peerMessageOf`); undefined for any other text.
+ */
+export function claudePeerMessageOf(text: string | undefined): PeerMessage | undefined {
+  const t = text?.trim();
+  if (!t) return undefined;
+  const cross = CROSS_SESSION.exec(t);
+  if (cross) return peerBodyOf(cross[2]!, xmlAttr(cross[1]!, 'from-name'));
+  return peerMessageOf(t);
 }
 
 function peerOpen(m: PeerMessage, initiator: 'foreign' | 'harness', media: ItemMedia[] = [], images: PromptImage[] = []): UserKind {
@@ -166,8 +188,8 @@ function classifyUser(v: Line): UserKind {
   const plain = unwrap(text ?? '');
   // A message from another agent typed into the terminal (agents-io's stamp or wake line) is still what the terminal
   // took as typed (`foreign`); a cross-session message written as a plain prompt (no `origin`) woke the agent by itself.
-  const peer = peerMessageOf(plain);
-  if (peer) return peerOpen(peer, /^(?:Another Claude session[^\n<]*:\s*)?<cross-session-message\b/.test(plain) ? 'harness' : 'foreign', media, raw);
+  const peer = claudePeerMessageOf(plain);
+  if (peer) return peerOpen(peer, CROSS_SESSION.test(plain) ? 'harness' : 'foreign', media, raw);
   // Noise the terminal writes as user lines: system reminders, slash-command records and their output, caveats, instruction files.
   if (!images && (!plain || plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
   const title = promptTitle(text, images);

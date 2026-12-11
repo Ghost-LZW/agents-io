@@ -18,7 +18,7 @@ import { claudeDir, fixture, psText } from './observe/helpers.js';
  * injected process list (`AIO_EXEC_OBSERVE_PS`, test only). The owner lists it with `aio observe` and
  * adopts it with `aio observe adopt 1`; its turns, tools and answers show in the host's session log; a
  * typed input is refused read only; an executor SIGKILL mid-turn leaves no duplicate rows; its exit
- * drains the transcript, ends the open turn ambiguous, and the host writes `session_ended`.
+ * drains the transcript, ends the open turn ambiguous, and the session stays, startable again (decision 68).
  */
 
 const CLI = join(root, 'packages', 'daemon', 'src', 'cli.ts');
@@ -79,6 +79,9 @@ const events = (sessionKey: string): SessionEvent[] =>
   (db.prepare('SELECT json FROM events WHERE session_key = ? ORDER BY seq').all(sessionKey) as { json: string }[]).map((r) => JSON.parse(r.json) as SessionEvent);
 const bodiesOf = (sessionKey: string, t: string) => events(sessionKey).filter((e) => e.body.t === t).map((e) => e.body as any);
 const logs = () => `--- daemon ---\n${daemon.out().slice(-4000)}\n--- aio-exec ---\n${exec?.out().slice(-4000) ?? ''}`;
+/** The host session that follows a conversation on a machine (`module_executors_observe`), once there is one. */
+const followedKey = (machineId: string, nativeId: string): string | undefined =>
+  (db.prepare('SELECT session_key FROM module_executors_observe WHERE machine_id = ? AND native_ids LIKE ?').get(machineId, `%${nativeId}%`) as { session_key: string } | undefined)?.session_key;
 const machine = async () => {
   const r = await ask(socket, { op: 'list' });
   return r.ok ? (r.value as { name: string; state: string; live: boolean; machineId: string }[]).find((m) => m.name === 'box-o') : undefined;
@@ -172,7 +175,8 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
       const x = await machine();
       return x?.live && x;
     }, 60_000, logs);
-    key = `observe:${m.machineId}/${SESSION}`;
+    // The session it is followed as: a placed session of a configured agent (#305), recorded with its conversation.
+    key = await waitFor('the followed session', () => followedKey(m.machineId, SESSION), 30_000, logs);
 
     const listed = await waitFor('the terminal agent in aio observe', async () => {
       const r = await cli([CLI, 'observe', '--socket', socket], dir);
@@ -239,7 +243,7 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
     checkLog(key);
   }, 120_000);
 
-  it('the terminal agent exits: its last lines are drained, the open turn ends ambiguous, and the host writes session_ended', async () => {
+  it('the terminal agent exits: its last lines are drained, the open turn ends ambiguous, and the session stays, startable again (its conversation is kept)', async () => {
     const next = JSON.parse(lines.find((l) => l.includes('"promptId":"p-0001"') && l.includes('"type":"user"'))!);
     const typed = { ...next, uuid: 'u-0101', promptId: 'p-0002', turnPromptId: 'p-0002', message: { role: 'user', content: 'and now the other test' } };
     appendFileSync(transcript, JSON.stringify(typed) + '\n');
@@ -249,7 +253,12 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
     writeFileSync(psFile, psText([{ pid: 90001, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' }]));
     const end = await waitFor('the second turn to end', () => bodiesOf(key, 'turn.completed').find((b) => b.turnId === 'o:p-0002'), 30_000, logs);
     expect(end).toMatchObject({ status: 'ambiguous', error: { code: 'process_exited' } });
-    await waitFor('session_ended', () => bodiesOf(key, 'notice').find((b) => b.code === 'session_ended'), 30_000, logs);
+    // Its conversation is still there, so it is not ended (#277, decision 68): it stays startable again as a pane session
+    // whose terminal UI exited, and this executor, with no claude-code harness that runs in a tab, says why it cannot start
+    // it again yet and what to do.
+    const said = await waitFor('the exit said', () => bodiesOf(key, 'notice').find((b) => b.code === 'other' && /^the terminal agent exited; /.test(b.message)), 30_000, logs);
+    expect(said.message).toMatch(/it cannot start again here yet: no claude-code harness in .* runs in a herdr tab .*: add one, then send again$/);
+    expect(bodiesOf(key, 'notice').filter((b) => b.code === 'session_ended')).toEqual([]);
     expect(bodiesOf(key, 'notice').filter((b) => b.code === 'other' && b.message === 'the terminal agent exited')).toHaveLength(0);
     checkLog(key);
   }, 120_000);

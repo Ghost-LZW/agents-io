@@ -410,7 +410,10 @@ describe('the host queue across a host restart (host-executor §9.3, §9.4, §7.
       await adoptProc.exited;
       expect(adoptProc.child.exitCode).toBe(0);
 
-      const obsKey = `observe:${m.machineId}/${sessionUuid}`;
+      // The host session that follows it: a placed session of a configured agent (#305), recorded with its conversation.
+      const obsKey = await waitFor2('the followed session', () =>
+        (db2!.prepare('SELECT session_key FROM module_executors_observe WHERE machine_id = ? AND native_ids LIKE ?').get(m.machineId, `%${sessionUuid}%`) as { session_key: string } | undefined)?.session_key,
+      30_000);
       await waitFor2('initial observed bound & tool item', () => bodies2(obsKey, 'session.bound').length >= 1 && bodies2(obsKey, 'item.completed').length >= 1, 30_000);
 
       // Also start a concurrent driven turn so multiple bindings replay together.

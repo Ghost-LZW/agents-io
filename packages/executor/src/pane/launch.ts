@@ -225,6 +225,8 @@ export interface LauncherOptions {
   env?: NodeJS.ProcessEnv;
   /** Tests: how the program is replaced (default `process.execve`). */
   execve?: (file: string, argv: string[], env: Record<string, string>) => void;
+  /** Tests: the pid it reports (default `process.pid`): an in-process launcher standing in for one process of several. */
+  pid?: number;
   chdir?: (dir: string) => void;
   out?: NodeJS.WritableStream;
   input?: NodeJS.ReadableStream;
@@ -252,7 +254,7 @@ export async function paneLaunch(o: LauncherOptions): Promise<number> {
     }
     sock.setEncoding('utf8');
     sock.on('error', (e) => (clearTimeout(timer), done(`cannot reach the executor (${(e as NodeJS.ErrnoException).code ?? e.message})`)));
-    sock.on('connect', () => sock!.write(JSON.stringify({ t: 'hello', id: o.id, pid: process.pid, ppid: process.ppid, ...(env.HERDR_PANE_ID ? { pane: env.HERDR_PANE_ID } : {}) }) + '\n'));
+    sock.on('connect', () => sock!.write(JSON.stringify({ t: 'hello', id: o.id, pid: o.pid ?? process.pid, ppid: process.ppid, ...(env.HERDR_PANE_ID ? { pane: env.HERDR_PANE_ID } : {}) }) + '\n'));
     sock.on('data', (d: string) => {
       buf += d;
       const i = buf.indexOf('\n');

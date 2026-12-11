@@ -31,7 +31,8 @@ function extractSkillCliRefs(markdown: string): { invocations: ExtractedInvocati
     const flags = rest.filter((t) => t.startsWith('--')).map((t) => t.split('=')[0]!);
     const firstArg = rest[0];
     const sub = firstArg && !firstArg.startsWith('-') && !firstArg.startsWith('<') && !firstArg.startsWith('"') ? firstArg : undefined;
-    invocations.push({ raw: span, cmd, ...(sub ? { sub } : {}), flags });
+    // `status|stop`: alternatives, each a subcommand of its own.
+    for (const one of sub ? sub.split('|') : [undefined]) invocations.push({ raw: span, cmd, ...(one ? { sub: one } : {}), flags });
   }
 
   return { invocations, standaloneFlags };
@@ -113,7 +114,7 @@ describe('aio skill CLI consistency #SK-1', () => {
         expect(help!, `daemon help for ${inv.cmd} documents subcommand ${inv.sub}`).toContain(inv.sub);
       }
       for (const flag of inv.flags) {
-        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : flag === '--kind' ? 'problem' : undefined;
+        const flagVal = flag === '--for' ? 'tell' : flag === '--ttl' ? '2h' : flag === '--timeout' ? '5m' : flag === '--waiter' ? 'me' : flag === '--kind' ? 'problem' : flag === '--why' ? 'reboot' : flag === '--until' ? '2h' : undefined;
         const argv = flagVal ? [inv.cmd, flag, flagVal] : [inv.cmd, flag];
         expect(() => parseCli(argv), `daemon parseCli accepts ${flag} on ${inv.cmd}`).not.toThrow();
         expect(help!, `daemon help for ${inv.cmd} documents ${flag}`).toContain(flag);
@@ -123,7 +124,7 @@ describe('aio skill CLI consistency #SK-1', () => {
       expect(reachCli.commands.has(inv.cmd), `reach-cli REACH_CLI_COMMANDS includes ${inv.cmd} (from "${inv.raw}")`).toBe(true);
       expect(reachCliSrc, `reach-cli.ts handles case '${inv.cmd}'`).toContain(`case '${inv.cmd}':`);
       if (inv.sub && !targetWord) {
-        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toMatch(new RegExp(`case '${inv.sub}':|sub [!=]== '${inv.sub}'`));
+        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toMatch(new RegExp(`case '${inv.sub}':|\\b\\w+ [!=]== '${inv.sub}'`));
       }
       for (const flag of inv.flags) {
         const optName = flag.slice(2);

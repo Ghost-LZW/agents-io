@@ -427,7 +427,16 @@ describe('agents.list / aio agents (#RF-21)', () => {
     expect(byKey.has('s:group:shared')).toBe(false);
     expect(byKey.has('s:isolated')).toBe(false);
     expect(byKey.has('run:job-1')).toBe(false);
-    expect(byKey.has(adoptedSilent)).toBe(false);
+    // Decision 68: a recorded observed session is listed like a hosted one, listener or not.
+    expect(byKey.get(adoptedSilent)).toEqual({
+      session: adoptedSilent,
+      machine: MACHINE_NAME,
+      harness: 'claude-code',
+      cwd: '/tmp/adopted-s',
+      state: 'idle',
+      listening: [],
+      can: ['tell'],
+    });
     expect(byKey.has(unadoptedSilent)).toBe(false);
 
     // OV-8: NEVER includes titles or prompt content
@@ -461,6 +470,7 @@ describe('agents.list / aio agents (#RF-21)', () => {
     });
     expect(witnessedAns.agents.some((a) => a.session === 's:peer' && a.can.includes('ask'))).toBe(true);
     expect(witnessedAns.agents.some((a) => a.session === unadoptedSilent)).toBe(false);
+    expect(witnessedAns.agents.find((a) => a.session === adoptedSilent)?.can).toContain('tell');
 
     // RF-22, RF-23: the same hand-opened caller reads what its listing lets it tell, nothing else,
     // and lists its own items; reading writes nothing to hub.log (checked below).
@@ -468,7 +478,9 @@ describe('agents.list / aio agents (#RF-21)', () => {
     const witnessedRead = await gw.handleSessionRpc(asWitness, 'session.read', { target: { session: 's:peer' } }, { machineId: MACHINE_ID });
     expect(witnessedRead).toMatchObject({ ok: true, value: { mode: 'brief', target: { session: 's:peer' } } });
     expect((witnessedRead as { ok: true; value: { text: string } }).value.text).not.toContain('Peer Secret Title');
-    for (const key of [unadoptedSilent, adoptedSilent, 's:isolated', 's:group:shared']) {
+    const adoptedSilentRead = await gw.handleSessionRpc(asWitness, 'session.read', { target: { session: adoptedSilent } }, { machineId: MACHINE_ID });
+    expect(adoptedSilentRead).toMatchObject({ ok: true, value: { mode: 'brief', target: { session: adoptedSilent } } });
+    for (const key of [unadoptedSilent, 's:isolated', 's:group:shared']) {
       const r = await gw.handleSessionRpc(asWitness, 'session.read', { target: { session: key } }, { machineId: MACHINE_ID });
       expect(r, key).toMatchObject({ ok: false, code: 'not_allowed' });
     }
