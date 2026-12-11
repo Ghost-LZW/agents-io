@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { EXEC_CLOSE, execCid, type HarnessEvent, type HarnessSession, type InputRecord } from '@agents-io/protocol';
 import type { KernelContext } from '@agents-io/protocol';
 import { AWAY_GRACE_LINK_MS, AWAY_GRACE_START_MS, observeSessionKey } from '../src/host.js';
-import { observeAdapter } from '../src/observe.js';
+import { placedAdapter } from '../src/feature.js';
 import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, newHost, tmp } from './helpers.js';
 
@@ -446,7 +446,7 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     }
   });
 
-  it('the observe adapter serves every machine: each session is away or ready as its own machine is, and keeps its queue and adopts as a placed one #HX-9', async () => {
+  it('an adopted terminal runs on its machine\'s placed observe instance: each session is away or ready as its own machine is, and keeps its queue and adopts as any placed one #HX-9', async () => {
     const h = newHost();
     const { machineId: mA } = await enrolled(h.host, 'box-a', 'a'.repeat(22));
     const { machineId: mB } = await enrolled(h.host, 'box-b', 'b'.repeat(22));
@@ -458,21 +458,23 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     const keyB = observeSessionKey(mB, 'native-b');
     h.host.adoptObserved({ sessionKey: keyA, machineId: mA, harness: 'observe-claude', nativeId: 'native-a', by: 'test' });
     h.host.adoptObserved({ sessionKey: keyB, machineId: mB, harness: 'observe-claude', nativeId: 'native-b', by: 'test' });
-    const obs = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const k = { db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext;
+    const obsA = placedAdapter(k, 'box-a', 'observe-claude', () => undefined);
+    const obsB = placedAdapter(k, 'box-b', 'observe-claude', () => undefined);
 
-    expect(obs.adopts).toBe(true);
-    expect(obs.keepsQueue).toBe(true);
-    const avA = obs.availabilityOf(keyA)!;
-    const avB = obs.availabilityOf(keyB)!;
+    expect(obsA.adopts).toBe(true);
+    expect(obsA.keepsQueue).toBe(true);
+    const avA = obsA.availabilityOf(keyA)!;
+    const avB = obsB.availabilityOf(keyB)!;
     expect(avA.state()).toBe('ready');
     expect(avB.state()).toBe('away');
     expect(avB.since()).toEqual(expect.any(Number));
     expect(avB.expireAfterMs).toBe(7 * 24 * 60 * 60 * 1000);
     expect(avB.awayNotice()).toBe('box-b is offline. Your message is queued and will run when it is back.');
     // One object per machine: the lane subscribes to it once.
-    expect(obs.availabilityOf(keyB)).toBe(avB);
-    // A session it never adopted has no machine here.
-    expect(obs.availabilityOf(observeSessionKey(mA, 'never'))).toBeUndefined();
+    expect(obsB.availabilityOf(keyB)).toBe(avB);
+    // Any session there is as its machine is, adopted or not.
+    expect(obsA.availabilityOf(observeSessionKey(mA, 'never'))).toBe(avA);
 
     const heard: string[] = [];
     avB.on((x) => heard.push(x));

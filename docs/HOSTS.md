@@ -694,7 +694,7 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 | 命令 | 做什么 |
 |---|---|
 | `aio observe [--machine <m>]` | 各台机器最近的清单，编号；离线的机器显示「last seen」；收进来的标出它的会话 |
-| `aio observe adopt <#\|ref>` | 收进来：会话 `observe:<machineId>/<nativeId>`（agent `observe`），出现在 `aio sessions` |
+| `aio observe adopt <#\|ref>` | 收进来：会话 `observe:<machineId>/<nativeId>`（跑在该机器 observe 实例的 placed adapter `@<machine>/observe-claude` 上），出现在 `aio sessions` |
 | `aio observe follow <#\|ref>` | 收进来，然后 `aio attach` 到它 |
 | `aio observe forget <session>` | 不再跟：宿主写 `session_ended`，关掉绑定；日志留着 |
 

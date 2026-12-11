@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { ExecCmd, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
 import { observeSessionKey, RemoteError } from '../src/host.js';
-import { adoptObservedSession, chatAvailabilityOf, observeAdapter, OBSERVE_AGENT } from '../src/observe.js';
+import { placedAdapter } from '../src/feature.js';
+import { adoptObservedSession, chatAvailabilityOf } from '../src/observe.js';
+import type { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, hello, JID, newHost } from './helpers.js';
 
 /*
@@ -34,7 +36,7 @@ function mkObserved(opts: { ref?: string; nativeId?: string; bound: boolean; not
   };
 }
 
-function makeKernel(h: ReturnType<typeof newHost>, adapterRef: { current: ReturnType<typeof observeAdapter> | undefined }) {
+function makeKernel(h: ReturnType<typeof newHost>, adapterRef: { current: RemoteHarness | undefined }) {
   const liveLanes = new Set<string>();
   const kernel = {
     db: h.db,
@@ -50,7 +52,7 @@ function makeKernel(h: ReturnType<typeof newHost>, adapterRef: { current: Return
           sessionKey,
           generation: 1,
           cwd: '/',
-          run: { harness: OBSERVE_AGENT, model: '', profile: 'default' },
+          run: { harness: '@box-a/observe-codex', model: '', profile: 'default' },
           ...(opts?.resume ? { resume: opts.resume } : {}),
         });
         liveLanes.add(sessionKey);
@@ -83,9 +85,9 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
 
     link.connect(hello({ observed: [mkObserved({ nativeId: oldId, bound: true })], observedRev: 1 }));
 
-    const adapterRef: { current: ReturnType<typeof observeAdapter> | undefined } = { current: undefined };
+    const adapterRef: { current: RemoteHarness | undefined } = { current: undefined };
     const { kernel, liveLanes } = makeKernel(h, adapterRef);
-    const adapter = observeAdapter(kernel, () => h.host);
+    const adapter = placedAdapter(kernel, 'box-a', 'observe-codex', () => undefined);
     adapterRef.current = adapter;
 
     // Adopt old conversation and answer executor `open`.
@@ -163,7 +165,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
         sessionKey: oldKey,
         generation: 2,
         cwd: '/',
-        run: { harness: OBSERVE_AGENT, model: '', profile: 'default' },
+        run: { harness: '@box-a/observe-codex', model: '', profile: 'default' },
         resume: `${machineId}/${oldId}`,
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RemoteError && err.code === 'observe_gone' && err.message.includes('nothing was typed'));
@@ -185,9 +187,9 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
 
     link.connect(hello({ observed: [mkObserved({ nativeId: oldId, bound: true })], observedRev: 1 }));
 
-    const adapterRef: { current: ReturnType<typeof observeAdapter> | undefined } = { current: undefined };
+    const adapterRef: { current: RemoteHarness | undefined } = { current: undefined };
     const { kernel, liveLanes } = makeKernel(h, adapterRef);
-    const adapter = observeAdapter(kernel, () => h.host);
+    const adapter = placedAdapter(kernel, 'box-a', 'observe-codex', () => undefined);
     adapterRef.current = adapter;
 
     const adoptP = adoptObservedSession(kernel, h.host, { ref: 'd_codex11111', machine: 'box-a', waitForBound: false });
@@ -250,7 +252,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
         sessionKey: oldKey,
         generation: 2,
         cwd: '/',
-        run: { harness: OBSERVE_AGENT, model: '', profile: 'default' },
+        run: { harness: '@box-a/observe-codex', model: '', profile: 'default' },
         resume: `${machineId}/${oldId}`,
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RemoteError && err.code === 'observe_gone' && err.message.includes('nothing was typed'));
@@ -262,7 +264,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
         sessionKey: oldKey,
         generation: 3,
         cwd: '/',
-        run: { harness: OBSERVE_AGENT, model: '', profile: 'default' },
+        run: { harness: '@box-a/observe-codex', model: '', profile: 'default' },
         resume: `${machineId}/${oldId}`,
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RemoteError && err.code === 'observe_gone' && err.message.includes('forgotten'));
@@ -276,9 +278,9 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const id1 = '01000000-0000-7000-8000-000000000021';
     const key1 = observeSessionKey(m1, id1);
     link1.connect(hello({ observed: [mkObserved({ nativeId: id1, bound: true })], observedRev: 1 }));
-    const adapterRef1: { current: ReturnType<typeof observeAdapter> | undefined } = { current: undefined };
+    const adapterRef1: { current: RemoteHarness | undefined } = { current: undefined };
     const k1 = makeKernel(h1, adapterRef1);
-    const adapter1 = observeAdapter(k1.kernel, () => h1.host);
+    const adapter1 = placedAdapter(k1.kernel, 'box-s1', 'observe-codex', () => undefined);
     adapterRef1.current = adapter1;
     const p1 = adoptObservedSession(k1.kernel, h1.host, { ref: 'd_codex11111', machine: 'box-s1', waitForBound: false });
     await new Promise((r) => setTimeout(r, 15));
@@ -305,9 +307,9 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const id2 = '01000000-0000-7000-8000-000000000022';
     const key2 = observeSessionKey(m2, id2);
     link2.connect(hello({ observed: [mkObserved({ nativeId: id2, bound: true })], observedRev: 1 }));
-    const adapterRef2: { current: ReturnType<typeof observeAdapter> | undefined } = { current: undefined };
+    const adapterRef2: { current: RemoteHarness | undefined } = { current: undefined };
     const k2 = makeKernel(h2, adapterRef2);
-    const adapter2 = observeAdapter(k2.kernel, () => h2.host);
+    const adapter2 = placedAdapter(k2.kernel, 'box-s2', 'observe-codex', () => undefined);
     adapterRef2.current = adapter2;
     const p2 = adoptObservedSession(k2.kernel, h2.host, { ref: 'd_codex11111', machine: 'box-s2', waitForBound: false });
     await new Promise((r) => setTimeout(r, 15));
@@ -344,9 +346,9 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const id3 = '01000000-0000-7000-8000-000000000023';
     const key3 = observeSessionKey(m3, id3);
     link3.connect(hello({ observed: [mkObserved({ nativeId: id3, bound: true })], observedRev: 1 }));
-    const adapterRef3: { current: ReturnType<typeof observeAdapter> | undefined } = { current: undefined };
+    const adapterRef3: { current: RemoteHarness | undefined } = { current: undefined };
     const k3 = makeKernel(h3, adapterRef3);
-    const adapter3 = observeAdapter(k3.kernel, () => h3.host);
+    const adapter3 = placedAdapter(k3.kernel, 'box-s3', 'observe-codex', () => undefined);
     adapterRef3.current = adapter3;
     const p3 = adoptObservedSession(k3.kernel, h3.host, { ref: 'd_codex11111', machine: 'box-s3', waitForBound: false });
     await new Promise((r) => setTimeout(r, 15));

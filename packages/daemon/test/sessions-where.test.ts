@@ -31,14 +31,16 @@ const info = (w: { gw: { sessions(): SessionInfo[] } }, key: string) => w.gw.ses
  * session there, the `observed` entries its executor last pushed (`observed: undefined`: it sends no
  * list at all), and a counted `query` so a test can prove a listing asks it nothing. `adopt`: it also
  * provides a module agent, so a session of it can be an adopted terminal agent (`observed: true`).
+ * `adoptOn`: it provides none and opens that session's lane on its observe instance's placed adapter
+ * by name, as the executors module adopts a terminal.
  */
-function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; adopt?: boolean } = {}) {
+function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; adopt?: boolean; adoptOn?: string } = {}) {
   const queries: string[] = [];
   let kernel: KernelContext | undefined;
   const observeDecl: ObserveDeclaration = { input: 'none', answers: 'screen', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p1', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } };
   // An adopted agent's binding carries its `observe` with no `origin` (a pane-hosted one says `pane`).
   const fake = new FakeHarness(async (t) => {
-    if (o.adopt) t.emit({ t: 'session.bound', nativeId: 'native-on-box-a', observe: observeDecl });
+    if (o.adopt || o.adoptOn !== undefined) t.emit({ t: 'session.bound', nativeId: 'native-on-box-a', observe: observeDecl });
     t.emit({ t: 'text.snapshot', text: 'echo', final: true }, { audience: 'answer' });
   });
   const machine: PlacementMachine = {
@@ -69,6 +71,7 @@ function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; ado
         // A module agent is provided once the kernel is up (it cannot be during setup), as the executors module adopts terminals.
         start: async () => {
           if (o.adopt) k.agents.provide('watched', adapter('box-a', 'observe-claude', { cwdOf: () => '~/src/app' }));
+          if (o.adoptOn !== undefined) await k.lanes.open(o.adoptOn, '@box-a/observe-claude');
         },
         placement: {
           machines: () => [machine],
@@ -215,6 +218,24 @@ describe('whether a harness process holds the session (session.running)', () => 
     // A machine that sends no list at all cannot say either way.
     box.machine.observed = undefined;
     expect(info(w, 'watched:one').placement!).not.toHaveProperty('running');
+  });
+
+  it('an adopted terminal opened on its machine\'s observe instance by name runs on that placed adapter with no provided agent: observed, in a terminal, its agent and harness that instance, also after a restart (decisions 56, 68) #PL-1', async () => {
+    const box = boxA({ adoptOn: 'adopted:one' });
+    const w = await withBox(box);
+    const c = await w.client();
+    await c.input('adopted:one', 'hi');
+    await settled(w, 'adopted:one');
+    expect(info(w, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: '@box-a/observe-claude', target: 'observe-claude' } });
+    expect(w.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: '@box-a/observe-claude' });
+    // Its turn ran there, never on the default agent's harness.
+    expect(w.gw.hub.log.read('adopted:one', 0).find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ run: { harness: '@box-a/observe-claude' } });
+    await w.stop();
+    // Restarted, with no lane open: the session is still the terminal's, found by the instance its log was bound to.
+    const again = await withBox(boxA(), w.dir);
+    expect(info(again, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: '@box-a/observe-claude' } });
+    expect(again.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: '@box-a/observe-claude' });
+    await again.stop();
   });
 
   it('a native entry nothing hosted is never badged headless: terminal while a process holds it, else unknown #SI-1 #SI-7', async () => {

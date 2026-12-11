@@ -1506,11 +1506,11 @@ export interface KernelContext {
      */
     tools(agent: string | undefined): string[];
     /**
-     * Provide an agent that is not in the config (the executors module's `observe`, observe-only
-     * §2.3): sessions opened with its name, and those whose key starts with `<name>:`, run on
-     * `adapter` whatever a turn's run names, with the deployment's policy, no profile, no
-     * instructions and no tools. Refused (a throw) when the config has an agent of that name. It is
-     * not offered to chats (`names()`).
+     * Provide an agent that is not in the config: sessions opened with its name, and those whose key
+     * starts with `<name>:`, run on `adapter` whatever a turn's run names, with the deployment's
+     * policy, no profile, no instructions and no tools. Refused (a throw) when the config has an agent
+     * of that name. It is not offered to chats (`names()`). A placed instance needs none:
+     * `lanes.open(key, '@<machine>/<target>')` runs the session on it the same way.
      */
     provide?(name: string, adapter: HarnessAdapter): void;
     /**
@@ -1541,6 +1541,9 @@ export interface KernelContext {
     /**
      * Open the session's lane (with this agent, and optional workspace cwd, in-memory env,
      * native disallowed tool rules, loop-guard principal exemptions, reset, or eager harness open).
+     * `agent` may name a placed instance, `@<machine>/<target>` (the placement provider's adapter):
+     * the session then runs on that instance with no profile, instructions or tools, as on a
+     * provided agent (an adopted terminal agent on its machine's observe instance, observe-only §2.3).
      */
     open(
       sessionKey: string,

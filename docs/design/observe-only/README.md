@@ -231,11 +231,15 @@ line: the same boundary for what the host may see as for what it may run.
 
 - **The session.** Adopting opens (idempotently) the session `observe:<machineId>/<nativeId>` (the
   key waited-on §3.2 already names) through the existing seam `KernelContext.lanes.open(sessionKey,
-  agent, opts)`. The `executors` feature registers a synthetic `remote` instance per
-  `(machine, observe-x)` pair (no config entry) and a built-in agent **`observe`** on it: no profile
-  and no instructions are ever used (the host never starts a run there), control is the host's
-  owners (`Policy.control`). The first `open` needs its `resume`: `lanes.open` gains an additive
-  `opts.resume` (`<machineId>/<nativeId>`, the form `RemoteSession` already reads).
+  agent, opts)`, with `agent` the placed adapter of the machine's observe instance,
+  `@<machine>/observe-claude` (as built since 2026-12-11; decisions 56 and 68): the same adapter a
+  session created on that target would run on, resolved by the kernel through the `executors`
+  feature's placement provider. No profile, no instructions and no tools are ever used, control is
+  the host's owners (`Policy.control`). The first `open` needs its `resume`: `lanes.open` gains an
+  additive `opts.resume` (`<machineId>/<nativeId>`, the form `RemoteSession` already reads). What
+  makes it a session that follows a terminal is its adoption record (`module_executors_observe`),
+  read per session (the open's ended/forgotten refusal, no turn adopted at restart, typed through its
+  pane, the native-id switch); its name, version, caps and place are any placed session's.
 - **The host owns it** exactly like a driven remote session: log, `seq`, queue, admission, requests,
   waits, mirror routes. The executor owns the native session, the transcript and the claims.
 - **One host session per conversation the person has.** A `/clear` in the same terminal (new native
@@ -1222,7 +1226,9 @@ machine (no display, no node, no hub), `aio-exec observe` lists a `claude` start
 `requires_action` within one scan when it stops on a permission prompt; with 1b, its adopted
 session gets the choiceless request, which a wait reports as `needs_you` (waited-on §3.1).
 
-**As built (1b)**, where it differs from the text above:
+**As built (1b)**, where it differs from the text above (superseded on 2026-12-11: an adopted
+terminal now runs on `@<machine>/<observe-instance>`, see §2.3; bindings pinned as `(session,
+"observe")` move there at the feature's start, their esid and native id kept):
 - Host: one adapter for the agent `observe` on every machine (not one synthetic instance per
   `(machine, observe-x)` pair): it is a `remote` adapter whose launch comes per session from the
   adoption's row (`module_executors_observe`, which also keeps `harness` and `ended_at` /
