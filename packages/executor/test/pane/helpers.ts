@@ -24,6 +24,8 @@ export interface StubStart {
   argv: string[];
   env: Record<string, string>;
   cwd: string;
+  /** The pid the launcher reported: its pane's own shell (`paneProc`), else `shellPid`. */
+  pid: number;
 }
 
 export interface FakeHerdrState {
@@ -212,13 +214,16 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
 async function launchHere(state: FakeHerdrState, pane: string, socket: string, id: string): Promise<void> {
   let cwd = '';
   const out = new Writable({ write: (c, _e, cb) => (state.launcherOut.push(String(c)), cb()) });
+  // A pane with its own process (`paneProc`) launches as that process; the others as this one (`shellPid`'s default).
+  const own = state.paneProc?.[state.launchAs ?? pane]?.shell;
   await paneLaunch({
     socket,
     id,
     env: { ...state.paneEnv, HERDR_PANE_ID: state.launchAs ?? pane },
+    ...(own !== undefined ? { pid: own } : {}),
     chdir: (d) => (cwd = d),
     execve: (file, argv, env) => {
-      const s = { file, argv, env, cwd };
+      const s = { file, argv, env, cwd, pid: own ?? process.pid };
       state.starts.push(s);
       state.stub(s);
     },
