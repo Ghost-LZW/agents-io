@@ -2032,18 +2032,7 @@ export class Gateway {
         const owners = new Set(this.ownerPrincipals());
         return principals.some((p) => owners.has(p));
       },
-      isSessionOwnerEligible: (key) => {
-        if (this.moduleSessionIsolated.get(key) === true) return false;
-        if (this.isSharedListenSession(key)) return false;
-        if (!this.sessionExists(key)) return undefined;
-        if (this.isObservedSession(key)) return true;
-        const owners = this.ownerPrincipals();
-        const creator = this.placeRecord(key)?.creator;
-        if (creator !== undefined) return owners.includes(creator);
-        const holder = this.sessionHolder(key, owners);
-        if (holder !== undefined) return owners.includes(holder);
-        return undefined;
-      },
+      isSessionOwnerEligible: (key) => this.sessionOwnerEligible(key),
       resolveSessionUpstream: (key, opts) => this.resolveSessionUpstream(key, opts),
       isSessionClosedOrArchived: (key) => this.isSessionEnded(key) || this.index.archivedAt(key) !== undefined,
     });
@@ -2061,18 +2050,7 @@ export class Gateway {
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
       resolveSessionUpstream: (key) => this.resolveSessionUpstream(key),
-      isSessionOwnerEligible: (key) => {
-        if (this.moduleSessionIsolated.get(key) === true) return false;
-        if (this.isSharedListenSession(key)) return false;
-        if (!this.sessionExists(key)) return undefined;
-        if (this.isObservedSession(key)) return true;
-        const owners = this.ownerPrincipals();
-        const creator = this.placeRecord(key)?.creator;
-        if (creator !== undefined) return owners.includes(creator);
-        const holder = this.sessionHolder(key, owners);
-        if (holder !== undefined) return owners.includes(holder);
-        return undefined;
-      },
+      isSessionOwnerEligible: (key) => this.sessionOwnerEligible(key),
       agentOfSession: (key) => this.agentOfSession(key),
       bindingOfSession: (key, ctx) => this.bindingOfSessionForRules(key, ctx),
       isChannelReachable: (target) => {
@@ -9122,6 +9100,25 @@ ${a.summary}` }],
    * the log was trimmed (earlier turns are unknown). Read back from the head, stopping at the
    * first turn that rules it out (the owner's chat: its latest owner turn).
    */
+  /**
+   * Whose session `key` is, by the facts the host holds, the same way for every kind of session (decision 68): a
+   * terminal a person opened on the owner's machine is the owner's (`me`); otherwise the principal that created its
+   * place (`PlaceRecord.creator`), then its holder. Undefined when nothing tells or the session does not exist.
+   */
+  private sessionPrincipal(key: string): string | undefined {
+    if (!this.sessionExists(key)) return undefined;
+    if (this.isObservedSession(key)) return 'me';
+    return this.placeRecord(key)?.creator ?? this.sessionHolder(key, this.ownerPrincipals());
+  }
+
+  /** Whether owner rules may treat `key` as the owner's: never a module-isolated or shared session; else by `sessionPrincipal`. */
+  private sessionOwnerEligible(key: string): boolean | undefined {
+    if (this.moduleSessionIsolated.get(key) === true) return false;
+    if (this.isSharedListenSession(key)) return false;
+    const principal = this.sessionPrincipal(key);
+    return principal === undefined ? undefined : principal === 'me' || this.ownerPrincipals().includes(principal);
+  }
+
   private sessionHolder(key: string, owners: readonly string[]): string | undefined {
     const log = this.hub.log;
     if (log.floor(key) > 0) return undefined;
@@ -9662,6 +9659,7 @@ ${a.summary}` }],
         nativeMeta,
         pastInfoNotYet,
         owners,
+        fallbackBy: row?.origin?.by ? undefined : this.sessionPrincipal(key),
         cwdFallback: this.laneInfo.get(key)?.cwd,
       });
 
@@ -19244,9 +19242,8 @@ function startedBodyDiffers(prev: IndexedStart, next: Omit<BodyOf<'session.start
   return norm(prev as Record<string, unknown>) !== norm(next as Record<string, unknown>);
 }
 
-/** Reduce a recorded principal string to its `LaunchRecord.by` kind (`owner`, `host`, `agent`, `external`, `person`, `unknown`). */
-function principalKind(by: string | undefined, owners: readonly string[], observed: boolean): string {
-  if (observed) return 'person';
+/** Reduce a principal string to its `LaunchRecord.by` kind (`owner`, `host`, `agent`, `external`, `holder`, `unknown`), the same for every session (decision 68). */
+function principalKind(by: string | undefined, owners: readonly string[]): string {
   if (!by) return 'unknown';
   if (by === 'me' || by === 'local' || owners.includes(by)) return 'owner';
   if (by.startsWith('host:')) return 'host';
@@ -19276,9 +19273,11 @@ function buildHostedLaunchRecord(args: {
   nativeMeta: NativePast | undefined;
   pastInfoNotYet: boolean;
   owners: readonly string[];
+  /** Whose session it is when no `by` is recorded (`Gateway.sessionPrincipal`): inferred; undefined when nothing tells. */
+  fallbackBy: string | undefined;
   cwdFallback: string | undefined;
 }): LaunchRecord {
-  const { row, placement, place, launchEnvKeys, nativeMeta, pastInfoNotYet, owners, cwdFallback } = args;
+  const { row, placement, place, launchEnvKeys, nativeMeta, pastInfoNotYet, owners, fallbackBy, cwdFallback } = args;
   const o = row?.origin;
   const synthesized = !o || o.synthesized === true;
   const observed = o?.adopted === true || placement?.observed === true || (placement === undefined && row?.observe !== undefined && row.observe.origin !== 'pane' && row.agent === undefined && place === undefined);
@@ -19288,8 +19287,8 @@ function buildHostedLaunchRecord(args: {
   const at: number | 'unknown' = o?.at ?? row?.createdAt ?? 'unknown';
   basis.at = o?.at !== undefined ? 'recorded' : row?.createdAt !== undefined ? 'recorded' : 'unknown';
 
-  const by = principalKind(o?.by, owners, observed);
-  basis.by = observed ? 'recorded' : o?.by ? 'recorded' : 'unknown';
+  const by = principalKind(o?.by ?? fallbackBy, owners);
+  basis.by = o?.by ? 'recorded' : fallbackBy !== undefined ? 'inferred' : 'unknown';
 
   const machine = o?.machine ?? placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
   basis.machine = 'recorded';

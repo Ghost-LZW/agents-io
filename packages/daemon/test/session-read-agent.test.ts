@@ -221,6 +221,21 @@ describe('session.read and items.list for session callers', () => {
     expect(shown.out).toContain('read:brief\ts:caller');
   });
 
+  it('a terminal a person opened reads as any session does, and its read is in the item record as a session\'s (decision 68) #RF-22', async () => {
+    const w = await world();
+    await turns(w, 's:peer', ['the secret plan']);
+    const key = 'observe:m1/reader';
+    const status = { level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', generation: 1 } as const;
+    w.gw.hub.append(key, { ...status, ts: Date.now(), harness: 'claude-code', body: { t: 'session.placed', machine: 'local', kind: 'claude-code', cwd: '/tmp/demo' } });
+    w.gw.hub.append(key, { ...status, ts: Date.now(), harness: 'observe', body: { t: 'session.bound', nativeId: 'm1/reader', observe: { origin: 'terminal', input: 'pane', answers: 'none', interrupt: 'none' } } });
+    const { c } = await asSession(w, key);
+    expect((await c.agentsList()).agents.find((a) => a.session === 's:peer')?.can).toContain('tell');
+    await c.sessionRead({ target: { session: 's:peer' } });
+    const reads = (await (await w.client()).itemsList({ kind: 'read' })).items;
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatchObject({ kind: 'read', sessionKey: 's:peer', from: { sessionKey: key, sourceKind: 'session' } });
+  });
+
   it('a session lists its own items only: what it sent, received or was read by; another session\'s are forbidden; the owner sees them all #RF-23', async () => {
     const w = await world();
     for (const key of ['s:a', 's:b', 's:c']) await turns(w, key, ['hi']);
