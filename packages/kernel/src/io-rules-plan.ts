@@ -175,8 +175,30 @@ export interface LegacyLoweredIoRule extends IoRule {
   legacyFeedPush?: 'immediate' | 'on_reminder';
   /** Preserved channel destination for dynamic legacy reminder expansion. */
   legacyFeedChannelTarget?: Extract<IoRuleTarget, { kind: 'channel' }>;
-  /** Preserved `policy.appointments[].id` for bidirectional compatibility mapping. */
+  /**
+   * The `policy.appointments[].id` a lowered rule came from: only its name in `appointments.list|remove`; the rule is
+   * matched, delivered and answered as any other rule.
+   */
   legacyAppointmentId?: string;
+}
+
+/**
+ * The conditions of the ordinary rules an appointment becomes. An appointment named sessions and agents as
+ * alternatives (either matched); a rule's conditions all hold, so a scope naming both becomes two rules: the first
+ * keeps the sessions, the second (`appointmentAgentsRuleId`) the agents. Every other condition is shared.
+ */
+export function appointmentRuleConditions(when: IoRuleCondition): IoRuleCondition[] {
+  const hasSessions = when.sessions !== undefined && when.sessions.length > 0;
+  const hasAgents = when.agents !== undefined && when.agents.length > 0;
+  if (!hasSessions || !hasAgents) return [when];
+  const { agents, ...sessionsOnly } = when;
+  const { sessions: _sessions, ...agentsOnly } = when;
+  return [sessionsOnly, { ...agentsOnly, agents: [...agents!] }];
+}
+
+/** The id of the second rule `appointmentRuleConditions` makes, for the agents an appointment named. */
+export function appointmentAgentsRuleId(id: string): string {
+  return id.includes(':') ? `${id}:agents` : `${id.slice(0, 57)}.agents`;
 }
 
 /** Sanitize/hash an arbitrary string into a safe segment (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`). */
@@ -1143,18 +1165,18 @@ export function lowerLegacyRules(
     }
   }
 
-  // 6. Appointments (`policy.appointments[]`).
+  // 6. Appointments (`policy.appointments[]`): ordinary agent-answer rules (decision 86).
   if (config.policy?.appointments) {
     for (const apt of config.policy.appointments) {
-      const id = `legacy:appoint:${normalizeLegacySegment(apt.id)}`;
-      const when: IoRuleCondition = {
+      const baseId = `legacy:appoint:${normalizeLegacySegment(apt.id)}`;
+      const scope: IoRuleCondition = {
         ...(apt.scope.sessions && apt.scope.sessions.length > 0 ? { sessions: [...apt.scope.sessions] } : {}),
         ...(apt.scope.agents && apt.scope.agents.length > 0 ? { agents: [...apt.scope.agents] } : {}),
         kinds: [...apt.scope.kinds],
         maxRisk: apt.scope.maxRisk,
       };
-      out.push({
-        id,
+      appointmentRuleConditions(scope).forEach((when, i) => out.push({
+        id: i === 0 ? baseId : appointmentAgentsRuleId(baseId),
         enabled: apt.enabled,
         priority: 0,
         on: ['request'],
@@ -1170,8 +1192,8 @@ export function lowerLegacyRules(
         source: 'legacy',
         createdBy: apt.appointedBy,
         createdAt: 0,
-        legacyAppointmentId: apt.id,
-      });
+        legacyAppointmentId: i === 0 ? apt.id : appointmentAgentsRuleId(apt.id),
+      }));
     }
   }
 
@@ -1317,26 +1339,18 @@ function matchCondition(
 
   let specificity = 0;
 
-  // Legacy appointments used OR semantics between `scope.sessions` and `scope.agents`.
-  if (rule.legacyAppointmentId !== undefined) {
-    const sessScore = w.sessions ? matchSessionPatterns(w.sessions, sample.sessionKey) : 0;
-    const agentScore = sample.agent !== undefined && w.agents?.includes(sample.agent) ? 1_000 : 0;
-    if (sessScore === 0 && agentScore === 0) return { matched: false };
-    specificity = Math.max(sessScore, agentScore);
-  } else {
-    if (w.sessions !== undefined) {
-      const sessScore = matchSessionPatterns(w.sessions, sample.sessionKey);
-      if (sessScore === 0) return { matched: false };
-      specificity = Math.max(specificity, sessScore);
-    }
-    if (w.bindings !== undefined) {
-      if (!sample.bindingId || !w.bindings.includes(sample.bindingId)) return { matched: false };
-      specificity = Math.max(specificity, 1_500);
-    }
-    if (w.agents !== undefined) {
-      if (!sample.agent || !w.agents.includes(sample.agent)) return { matched: false };
-      specificity = Math.max(specificity, 1_000);
-    }
+  if (w.sessions !== undefined) {
+    const sessScore = matchSessionPatterns(w.sessions, sample.sessionKey);
+    if (sessScore === 0) return { matched: false };
+    specificity = Math.max(specificity, sessScore);
+  }
+  if (w.bindings !== undefined) {
+    if (!sample.bindingId || !w.bindings.includes(sample.bindingId)) return { matched: false };
+    specificity = Math.max(specificity, 1_500);
+  }
+  if (w.agents !== undefined) {
+    if (!sample.agent || !w.agents.includes(sample.agent)) return { matched: false };
+    specificity = Math.max(specificity, 1_000);
   }
 
   if (w.watched !== undefined && Boolean(sample.watched) !== w.watched) {

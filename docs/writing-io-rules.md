@@ -175,6 +175,8 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 | `policy.requests` / `agents.*.requests` / `bindings[].requests` | Scoped `when` + timed `channel` / `default_answer` / `expire` steps |
 | `policy.appointments` | `{ when: { sessions/agents, kinds, maxRisk }, steps: [{ after: "0s", target: { kind: "agent", sessionKey }, standing: "answer", timeout }] }` |
 
+An appointment is just such a rule (decision 86): the agent it names answers with `aio answer` like any agent a rule gives `standing: "answer"`. An appointment that named both sessions and agents becomes two rules (`legacy:appoint:<id>` with the sessions, `legacy:appoint:<id>:agents` with the agents), since a rule's conditions all hold. `aio appoint` is gone: write `aio rules add --on request --agent worker --kinds question --max-risk medium --delegate s:reviewer --standing answer --timeout 60s`.
+
 ---
 
 ## Safety Guarantees

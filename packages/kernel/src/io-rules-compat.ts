@@ -1,11 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   APPOINTMENT_ID_PATTERN,
   classifyRequestRisk,
   parseRuleDuration,
   riskRank,
   type AgentResolver,
-  type AppointedReplyArgs,
   type Appointment,
   type AppointmentDraft,
   type AppointmentMaxRisk,
@@ -13,6 +12,8 @@ import {
   type AppointmentScope,
   type BodyOf,
   type IoRuleCondition,
+  type IoRuleDraft,
+  type RulesAddResult,
   type RulesRemoveResult,
   type TurnContext,
 } from '@agents-io/protocol';
@@ -22,26 +23,22 @@ import {
   DEFAULT_AGENT_TIMEOUT_MS,
   MAX_AGENT_TIMEOUT_MS,
   MIN_AGENT_TIMEOUT_MS,
+  appointmentAgentsRuleId,
+  appointmentRuleConditions,
   normalizeLegacySegment,
   type LegacyLoweredIoRule,
 } from './io-rules-plan.js';
-import type { IoRuleEngine, IoRuleStore, SessionResolveCmd } from './io-rules.js';
-import type { RequestWaitStore } from './request-wait.js';
+import type { IoRuleEngine, IoRuleStore } from './io-rules.js';
 
 /*
- * Isolated deprecated `v1` compatibility layer for IO Rules (docs/design/io-rules/README.md §5.1).
- *
- * Keeps `appointments.list|add|remove`, `request.appointed.reply`, and host `callouts.resolve`
- * `{ kind: 'agent' }` working 100% compatibly as thin projections/aliases over `IoRuleStore`,
- * `IoRuleEngine`, and `RequestWaitStore` for clean removal in `v2.0`.
+ * Deprecated `v1` names over IO Rules (decision 86): an appointment is an ordinary rule whose step gives an agent
+ * `standing: 'answer'`, and the agent answers with the ordinary tool (`aio answer`, `answer_request`, the session
+ * `resolve` command). `appointments.list|add|remove` stay one release as aliases that list, write and remove such
+ * rules; host `callouts.resolve` `{ kind: 'agent' }` is checked against the active rules.
  */
 
 const APPOINTMENT_ID_RE = new RegExp(APPOINTMENT_ID_PATTERN);
 const ALLOWED_APPOINTMENT_KINDS = new Set<string>(['tool_approval', 'file_change', 'question', 'elicitation']);
-
-function sha256Hex(input: string): string {
-  return createHash('sha256').update(input).digest('hex');
-}
 
 function projectKindsForRule(rule: LegacyLoweredIoRule): AppointmentRequestKind[] {
   if (rule.when?.kinds && rule.when.kinds.length > 0) {
@@ -194,29 +191,33 @@ export function appointmentsAdd(
     expiresAt = Math.trunc(draft.expiresAt);
   }
 
-  const when: IoRuleCondition = {
+  const scope: IoRuleCondition = {
     ...(sessions && sessions.length > 0 ? { sessions } : {}),
     ...(agents && agents.length > 0 ? { agents } : {}),
     kinds,
     maxRisk,
   };
-  const revokedAt = draft.enabled === false ? now : undefined;
-  const revokedBy = draft.enabled === false ? appointedBy : undefined;
 
-  const storedRule = store.addLegacyAppointmentRule({
-    id,
-    appointedBy,
-    delegateSessionKey: delegateKey,
+  // One ordinary rule per condition set (two when the scope names sessions and agents), written by `rules.add`'s
+  // own validation, so an appointment is a rule like any other: listed, paused and removed in the Rules view.
+  const drafts: IoRuleDraft[] = appointmentRuleConditions(scope).map((when, i) => ({
+    id: i === 0 ? id : appointmentAgentsRuleId(id),
+    ...(draft.enabled === false ? { enabled: false } : {}),
+    on: ['request'],
     when,
-    timeoutMs,
-    enabled: draft.enabled !== false,
+    steps: [{ after: 0, target: { kind: 'agent', sessionKey: delegateKey }, standing: 'answer', timeout: timeoutMs }],
     ...(expiresAt !== undefined ? { expiresAt } : {}),
-    ...(revokedAt !== undefined ? { revokedAt } : {}),
-    ...(revokedBy !== undefined ? { revokedBy } : {}),
-    now,
-  });
-
-  const projected = projectRuleToAppointment(storedRule);
+  }));
+  if (drafts.length > 1 && store.hasRuleIdConflict(drafts[1]!.id!, now)) {
+    return { ok: false, code: 'conflict', message: `rule id ${JSON.stringify(drafts[1]!.id)} already exists` };
+  }
+  let first: LegacyLoweredIoRule | undefined;
+  for (const d of drafts) {
+    const added = store.add(d, appointedBy);
+    if (!added.ok) return added;
+    first ??= { ...(added.value as RulesAddResult).rule };
+  }
+  const projected = first ? projectRuleToAppointment(first) : undefined;
   if (!projected) {
     return { ok: false, code: 'internal', message: 'failed to project created appointment rule' };
   }
@@ -249,74 +250,18 @@ export async function appointmentsRemove(
     return { removed: false };
   }
 
-  const res = store.remove(target.id, revokedBy);
-  if (!res.ok) return { removed: false };
-  const val = res.value as RulesRemoveResult;
-  if (val.removed) {
-    await engine.onRuleRemoved(target.id);
+  // The rule for the agents an appointment named, when it named sessions too (`appointmentRuleConditions`).
+  const agentsId = appointmentAgentsRuleId(target.id);
+  let removed = false;
+  for (const ruleId of [target.id, ...(all.some((r) => r.id === agentsId) ? [agentsId] : [])]) {
+    const res = store.remove(ruleId, revokedBy);
+    if (!res.ok || !(res.value as RulesRemoveResult).removed) continue;
+    removed = true;
+    await engine.onRuleRemoved(ruleId);
   }
   const refreshed = store.findRule(target.id, { includeAll: true });
   const appointment = refreshed ? projectRuleToAppointment(refreshed) : undefined;
-  return { removed: val.removed, ...(appointment !== undefined ? { appointment } : {}) };
-}
-
-/**
- * Deprecated `v1` alias (`request.appointed.reply` & MCP `reply_appointed_request`):
- * looks up the active grant by SHA-256 `review_token_hash` and forwards straight into
- * `IoRuleEngine.resolveFromSessionCaller`.
- */
-export async function requestAppointedReply(
-  engine: IoRuleEngine,
-  requestWait: RequestWaitStore,
-  callingSessionKey: string,
-  args: AppointedReplyArgs,
-): Promise<Outcome> {
-  const token = args.reviewToken?.trim();
-  if (!token) {
-    return { ok: false, code: 'bad_request', message: 'reviewToken is required', retryable: false };
-  }
-  const tokenHash = sha256Hex(token);
-  const waitRow = requestWait.findActiveByReviewTokenHash(tokenHash);
-  if (!waitRow) {
-    return {
-      ok: false,
-      code: 'review_expired',
-      message: 'review token is invalid, expired, or already used',
-      retryable: false,
-    };
-  }
-
-  let cmd: SessionResolveCmd;
-  if (args.action === 'pass_up') {
-    cmd = {
-      type: 'resolve',
-      sessionKey: waitRow.sessionKey,
-      requestId: waitRow.requestId,
-      passOn: true,
-      ...(args.note !== undefined ? { note: args.note } : {}),
-    };
-  } else {
-    if (!args.decision) {
-      return {
-        ok: false,
-        code: 'bad_request',
-        message: 'decision is required when action is "answer"',
-        retryable: false,
-      };
-    }
-    cmd = {
-      type: 'resolve',
-      sessionKey: waitRow.sessionKey,
-      requestId: waitRow.requestId,
-      decision: args.decision,
-      ...(args.note !== undefined ? { note: args.note } : {}),
-    };
-  }
-
-  return engine.resolveFromSessionCaller(callingSessionKey, cmd, {
-    viaLegacyReply: true,
-    expectedTurnKey: waitRow.turnKey,
-  });
+  return { removed, ...(appointment !== undefined ? { appointment } : {}) };
 }
 
 export interface HostAgentResolverCheckDeps {
@@ -362,51 +307,62 @@ export function validateHostAgentResolver(
     return { ok: false, reason: 'request_expired' };
   }
 
-  const lookupId = resolver.ruleId ?? resolver.appointmentId;
-  const activeRules = store.getPlanningRules({ includeAll: false, now });
-  const rule =
-    activeRules.find((r) => r.id === lookupId) ??
-    activeRules.find((r) => r.legacyAppointmentId === resolver.appointmentId) ??
-    activeRules.find((r) => r.id === `legacy:appoint:${normalizeLegacySegment(resolver.appointmentId)}`);
-  if (!rule) return { ok: false, reason: 'out_of_appointment_scope' };
-
-  const stepIndex = rule.steps.findIndex(
-    (s) => s.target.kind === 'agent' && s.standing === 'answer' && s.target.sessionKey === resolver.sessionKey,
-  );
-  if (stepIndex < 0) return { ok: false, reason: 'out_of_appointment_scope' };
-  const step = rule.steps[stepIndex]!;
-
-  if (resolver.sessionKey === ctx.sessionKey) {
-    return { ok: false, reason: 'self_resolution_forbidden' };
+  // The rules the resolver names: its rule, or the rules its appointment became (an appointment naming sessions and
+  // agents is two rules, `appointmentRuleConditions`); the request must be in the scope of one of them.
+  const aid = resolver.appointmentId;
+  const legacyId = `legacy:appoint:${normalizeLegacySegment(aid)}`;
+  const appointmentIds = new Set([aid, appointmentAgentsRuleId(aid), legacyId, appointmentAgentsRuleId(legacyId)]);
+  const active = store.getPlanningRules({ includeAll: false, now });
+  const byRuleId = resolver.ruleId !== undefined ? active.filter((r) => r.id === resolver.ruleId) : [];
+  const candidates =
+    byRuleId.length > 0
+      ? byRuleId
+      : active.filter(
+          (r) =>
+            appointmentIds.has(r.id) ||
+            (r.legacyAppointmentId !== undefined && (r.legacyAppointmentId === aid || r.legacyAppointmentId === appointmentAgentsRuleId(aid))),
+        );
+  let refusal: { ok: false; reason: string } = { ok: false, reason: 'out_of_appointment_scope' };
+  for (const rule of candidates) {
+    const checked = checkRule(rule);
+    if (checked.ok) return checked;
+    if (refusal.reason === 'out_of_appointment_scope') refusal = checked;
   }
-  if (store.validateDelegateSession(resolver.sessionKey, 'answer') !== undefined) {
-    return { ok: false, reason: 'out_of_appointment_scope' };
-  }
+  return refusal;
 
-  const reqEvent = req.kind === 'question' || req.kind === 'elicitation' ? 'question' : 'approval';
-  if (!rule.on.includes('request') && !rule.on.includes(reqEvent)) {
-    return { ok: false, reason: 'out_of_appointment_scope' };
-  }
+  function checkRule(rule: LegacyLoweredIoRule): { ok: true; resolver: AgentResolver } | { ok: false; reason: string } {
+    const stepIndex = rule.steps.findIndex(
+      (s) => s.target.kind === 'agent' && s.standing === 'answer' && s.target.sessionKey === resolver.sessionKey,
+    );
+    if (stepIndex < 0) return { ok: false, reason: 'out_of_appointment_scope' };
+    const step = rule.steps[stepIndex]!;
 
-  const kinds = projectKindsForRule(rule);
-  const maxRisk: AppointmentMaxRisk = rule.when?.maxRisk === 'medium' ? 'medium' : 'low';
-  const risk = classifyRequestRisk(req);
-  if (!kinds.includes(req.kind as AppointmentRequestKind) || riskRank(risk) > riskRank(maxRisk)) {
-    return { ok: false, reason: 'out_of_appointment_scope' };
-  }
-  if (rule.when?.minRisk !== undefined && riskRank(risk) < riskRank(rule.when.minRisk)) {
-    return { ok: false, reason: 'out_of_appointment_scope' };
-  }
+    if (resolver.sessionKey === ctx.sessionKey) {
+      return { ok: false, reason: 'self_resolution_forbidden' };
+    }
+    if (store.validateDelegateSession(resolver.sessionKey, 'answer') !== undefined) {
+      return { ok: false, reason: 'out_of_appointment_scope' };
+    }
 
-  const w = rule.when;
-  const agentName = deps.agentOfSession(ctx.sessionKey);
-  const bindingId = deps.bindingOfSession?.(ctx.sessionKey, ctx);
-  if (w) {
-    if (rule.legacyAppointmentId !== undefined) {
-      const sessOk = w.sessions ? matchSessionPatterns(w.sessions, ctx.sessionKey) : false;
-      const agentOk = agentName !== undefined && w.agents?.includes(agentName) === true;
-      if (!sessOk && !agentOk) return { ok: false, reason: 'out_of_appointment_scope' };
-    } else {
+    const reqEvent = req.kind === 'question' || req.kind === 'elicitation' ? 'question' : 'approval';
+    if (!rule.on.includes('request') && !rule.on.includes(reqEvent)) {
+      return { ok: false, reason: 'out_of_appointment_scope' };
+    }
+
+    const kinds = projectKindsForRule(rule);
+    const maxRisk: AppointmentMaxRisk = rule.when?.maxRisk === 'medium' ? 'medium' : 'low';
+    const risk = classifyRequestRisk(req);
+    if (!kinds.includes(req.kind as AppointmentRequestKind) || riskRank(risk) > riskRank(maxRisk)) {
+      return { ok: false, reason: 'out_of_appointment_scope' };
+    }
+    if (rule.when?.minRisk !== undefined && riskRank(risk) < riskRank(rule.when.minRisk)) {
+      return { ok: false, reason: 'out_of_appointment_scope' };
+    }
+
+    const w = rule.when;
+    const agentName = deps.agentOfSession(ctx.sessionKey);
+    const bindingId = deps.bindingOfSession?.(ctx.sessionKey, ctx);
+    if (w) {
       if (w.sessions !== undefined && !matchSessionPatterns(w.sessions, ctx.sessionKey)) {
         return { ok: false, reason: 'out_of_appointment_scope' };
       }
@@ -417,40 +373,40 @@ export function validateHostAgentResolver(
         return { ok: false, reason: 'out_of_appointment_scope' };
       }
     }
-  }
 
-  const effectiveChain: string[] = [];
-  const seen = new Set<string>();
-  for (const sk of [...(ctx.delegationChain ?? []), ctx.sessionKey]) {
-    if (sk && !seen.has(sk)) {
-      seen.add(sk);
-      effectiveChain.push(sk);
+    const effectiveChain: string[] = [];
+    const seen = new Set<string>();
+    for (const sk of [...(ctx.delegationChain ?? []), ctx.sessionKey]) {
+      if (sk && !seen.has(sk)) {
+        seen.add(sk);
+        effectiveChain.push(sk);
+      }
     }
+    const rawMax = deps.maxDelegationDepth?.();
+    const maxDepth = rawMax !== undefined && Number.isInteger(rawMax) && rawMax >= 1 && rawMax <= 6 ? rawMax : DEFAULT_MAX_DELEGATION_DEPTH;
+
+    if (effectiveChain.includes(resolver.sessionKey)) return { ok: false, reason: 'delegation_cycle' };
+    if (effectiveChain.length >= maxDepth) return { ok: false, reason: 'delegation_depth_exceeded' };
+    if (deps.hasPendingAgentPath(resolver.sessionKey, ctx.sessionKey)) {
+      return { ok: false, reason: 'delegation_cycle' };
+    }
+
+    const ruleTimeoutMs = parseRuleDuration(step.timeout ?? DEFAULT_AGENT_TIMEOUT_MS) ?? DEFAULT_AGENT_TIMEOUT_MS;
+    const clampedTimeout = Math.max(MIN_AGENT_TIMEOUT_MS, Math.min(ruleTimeoutMs, resolver.timeoutMs));
+
+    return {
+      ok: true,
+      resolver: {
+        ...resolver,
+        appointedBy: rule.createdBy,
+        appointmentId: rule.legacyAppointmentId ?? rule.id,
+        ruleId: rule.id,
+        stepIndex,
+        timeoutMs: clampedTimeout,
+        kinds: [...kinds],
+        maxRisk,
+        chain: effectiveChain,
+      },
+    };
   }
-  const rawMax = deps.maxDelegationDepth?.();
-  const maxDepth = rawMax !== undefined && Number.isInteger(rawMax) && rawMax >= 1 && rawMax <= 6 ? rawMax : DEFAULT_MAX_DELEGATION_DEPTH;
-
-  if (effectiveChain.includes(resolver.sessionKey)) return { ok: false, reason: 'delegation_cycle' };
-  if (effectiveChain.length >= maxDepth) return { ok: false, reason: 'delegation_depth_exceeded' };
-  if (deps.hasPendingAgentPath(resolver.sessionKey, ctx.sessionKey)) {
-    return { ok: false, reason: 'delegation_cycle' };
-  }
-
-  const ruleTimeoutMs = parseRuleDuration(step.timeout ?? DEFAULT_AGENT_TIMEOUT_MS) ?? DEFAULT_AGENT_TIMEOUT_MS;
-  const clampedTimeout = Math.max(MIN_AGENT_TIMEOUT_MS, Math.min(ruleTimeoutMs, resolver.timeoutMs));
-
-  return {
-    ok: true,
-    resolver: {
-      ...resolver,
-      appointedBy: rule.createdBy,
-      appointmentId: rule.legacyAppointmentId ?? rule.id,
-      ruleId: rule.id,
-      stepIndex,
-      timeoutMs: clampedTimeout,
-      kinds: [...kinds],
-      maxRisk,
-      chain: effectiveChain,
-    },
-  };
 }

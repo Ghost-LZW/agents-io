@@ -59,7 +59,6 @@ export function optInToolCatalog(tools: HostTools): ToolEntry[] {
   const out: ToolEntry[] = [];
   for (const name of OPT_IN_TOOL_NAMES) {
     if (name === 'answer_request' && !tools.hasAnswerRequest) continue;
-    if (name === 'reply_appointed_request' && !tools.hasAppointedReply) continue;
     const def = OPT_IN_TOOL_DEFS[name];
     out.push({ name, description: def.description, input: def.input, readOnly: 'readOnly' in def && Boolean(def.readOnly) });
   }

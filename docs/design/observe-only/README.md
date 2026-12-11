@@ -247,7 +247,7 @@ line: the same boundary for what the host may see as for what it may run.
   adoption record (`module_executors_observe`, read per session: the open's ended/forgotten refusal,
   the native-id switch); both are used only where that physical limit applies (typed through its
   pane, the person's screen, the terminal's turn). Its agent, name, version, caps, place, listing,
-  routing and rules are any placed session's: `aio rules --agent`, `aio appoint --agent` select it.
+  routing and rules are any placed session's: `aio rules --agent` selects it.
 - **The host owns it** exactly like a driven remote session: log, `seq`, queue, admission, requests,
   waits, mirror routes. The executor owns the native session, the transcript and the claims.
 - **One host session per conversation the person has.** A `/clear` in the same terminal (new native

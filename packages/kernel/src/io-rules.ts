@@ -81,6 +81,8 @@ import {
   effectiveAgentKindsForRule,
   lowerLegacyRules,
   normalizeLegacySegment,
+  appointmentAgentsRuleId,
+  appointmentRuleConditions,
   planIoEvent,
   requestKindsOf,
   sessionRuleIdPrefix,
@@ -357,10 +359,11 @@ export class IoRuleStore {
     };
 
     this.migrateLegacyAppointments();
+    this.migrateAppointmentRows();
   }
 
   /**
-   * Idempotent startup read-migration from legacy `request_appointments` into `io_rules`.
+   * Idempotent startup read-migration from legacy `request_appointments` into ordinary rules in `io_rules`.
    * Never drops or mutates `request_appointments` (`TS-7` rollback safety).
    */
   private migrateLegacyAppointments(): void {
@@ -435,44 +438,77 @@ export class IoRuleStore {
         },
       ];
 
+      let id: string;
+      let source: 'runtime' | 'legacy';
       if (r.source === 'runtime') {
         if (!USER_RULE_ID_RE.test(r.id)) continue;
-        this.q.insertIgnoreRow.run(
-          r.id,
-          'runtime',
-          null,
-          r.revoked_at === null ? 1 : 0,
-          0,
-          JSON.stringify(['request']),
-          JSON.stringify(when),
-          JSON.stringify(steps),
-          r.appointed_by,
-          r.created_at,
-          r.expires_at,
-          r.revoked_at,
-          r.revoked_by,
-          r.id,
-        );
+        id = r.id;
+        source = 'runtime';
       } else if (r.source === 'config' && r.revoked_at !== null) {
-        const legacyId = `legacy:appoint:${normalizeLegacySegment(r.id)}`;
-        if (!STORED_RULE_ID_RE.test(legacyId)) continue;
+        id = `legacy:appoint:${normalizeLegacySegment(r.id)}`;
+        if (!STORED_RULE_ID_RE.test(id)) continue;
+        source = 'legacy';
+      } else {
+        continue;
+      }
+      appointmentRuleConditions(when).forEach((w, i) => {
         this.q.insertIgnoreRow.run(
-          legacyId,
-          'legacy',
+          i === 0 ? id : appointmentAgentsRuleId(id),
+          source,
           null,
-          0,
+          source === 'runtime' && r.revoked_at === null ? 1 : 0,
           0,
           JSON.stringify(['request']),
-          JSON.stringify(when),
+          JSON.stringify(w),
           JSON.stringify(steps),
           r.appointed_by,
           r.created_at,
           r.expires_at,
           r.revoked_at,
           r.revoked_by,
-          r.id,
+          null,
         );
+      });
+    }
+  }
+
+  /**
+   * Idempotent startup migration of rows an older version wrote for appointments (`legacy_appointment_id` set):
+   * they become ordinary rules (decision 86). A scope that named both sessions and agents becomes two rules, as
+   * `appointmentRuleConditions` says, the second carrying the first's state (on, paused or revoked).
+   */
+  private migrateAppointmentRows(): void {
+    const rows = this.d.db
+      .prepare('SELECT * FROM io_rules WHERE legacy_appointment_id IS NOT NULL')
+      .all() as unknown as StoredIoRuleRow[];
+    if (rows.length === 0) return;
+    const clear = this.d.db.prepare('UPDATE io_rules SET when_json = ?, legacy_appointment_id = NULL WHERE id = ?');
+    for (const row of rows) {
+      let when: IoRuleCondition | undefined;
+      try {
+        when = row.when_json !== null ? (JSON.parse(row.when_json) as IoRuleCondition) : undefined;
+      } catch {
+        when = undefined;
       }
+      const parts = when !== undefined ? appointmentRuleConditions(when) : [];
+      clear.run(parts[0] !== undefined ? JSON.stringify(parts[0]) : row.when_json, row.id);
+      if (parts[1] === undefined) continue;
+      this.q.insertIgnoreRow.run(
+        appointmentAgentsRuleId(row.id),
+        row.source,
+        row.label,
+        row.enabled,
+        row.priority,
+        row.on_json,
+        JSON.stringify(parts[1]),
+        row.steps_json,
+        row.created_by,
+        row.created_at,
+        row.expires_at,
+        row.revoked_at,
+        row.revoked_by,
+        null,
+      );
     }
   }
 
@@ -572,65 +608,6 @@ export class IoRuleStore {
       return true;
     }
     return false;
-  }
-
-  /**
-   * Persist a runtime IO rule created through the deprecated `appointments.add` compatibility shim
-   * (`io-rules-compat.ts`). Sets `legacy_appointment_id = id` so legacy `reviewToken` minting and
-   * `Appointment` projection stay 100% compatible.
-   */
-  addLegacyAppointmentRule(args: {
-    id: string;
-    appointedBy: string;
-    delegateSessionKey: string;
-    when: IoRuleCondition;
-    timeoutMs: number;
-    enabled: boolean;
-    expiresAt?: number;
-    revokedAt?: number;
-    revokedBy?: string;
-    now?: number;
-  }): LegacyLoweredIoRule {
-    const now = args.now ?? this.now();
-    const steps: IoRuleStep[] = [
-      {
-        after: 0,
-        target: { kind: 'agent', sessionKey: args.delegateSessionKey },
-        standing: 'answer',
-        timeout: args.timeoutMs,
-      },
-    ];
-    this.q.upsertRow.run(
-      args.id,
-      'runtime',
-      null,
-      args.enabled && args.revokedAt === undefined ? 1 : 0,
-      0,
-      JSON.stringify(['request']),
-      JSON.stringify(args.when),
-      JSON.stringify(steps),
-      args.appointedBy,
-      now,
-      args.expiresAt ?? null,
-      args.revokedAt ?? null,
-      args.revokedBy ?? null,
-      args.id,
-    );
-    return {
-      id: args.id,
-      enabled: args.enabled && args.revokedAt === undefined,
-      priority: 0,
-      on: ['request'],
-      when: structuredClone(args.when),
-      steps,
-      source: 'runtime',
-      createdBy: args.appointedBy,
-      createdAt: now,
-      ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
-      ...(args.revokedAt !== undefined ? { revokedAt: args.revokedAt } : {}),
-      ...(args.revokedBy !== undefined ? { revokedBy: args.revokedBy } : {}),
-      legacyAppointmentId: args.id,
-    };
   }
 
   /** Validate and persist a new runtime IO rule (`rules.add`). */
@@ -2840,14 +2817,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     }
 
     const rule = this.d.store.findRule(ruleId, { includeAll: true, now });
-    const isLegacyAppointment =
-      rule?.legacyAppointmentId !== undefined || ruleId.startsWith('legacy:appoint:');
-    const targetTools = this.d.agentTools?.(targetSessionKey);
-    const hasLegacyMcpTool = targetTools?.includes('reply_appointed_request') === true;
-    const hasAnswerMcpTool = targetTools?.includes('answer_request') === true;
-    const mintLegacyToken = isLegacyAppointment || hasLegacyMcpTool;
-    const reviewToken = mintLegacyToken ? `rv_${randomBytes(24).toString('hex')}` : undefined;
-    const tokenHash = reviewToken !== undefined ? sha256Hex(reviewToken) : undefined;
+    const hasAnswerMcpTool = this.d.agentTools?.(targetSessionKey)?.includes('answer_request') === true;
 
     const hashPart = sha256Hex(`${askingSessionKey}/${turnKey}/${req.requestId}`).slice(0, 20);
     const inputId = `rule:${ruleId}:${stepIndex}:${hashPart}`;
@@ -2878,9 +2848,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         stepIndex,
         kinds: [...resolver.kinds],
         maxRisk: resolver.maxRisk,
-        ...(isLegacyAppointment ? { isLegacyAppointment: true, legacyAppointmentId: appointmentId } : {}),
       },
-      ...(tokenHash !== undefined ? { reviewTokenHash: tokenHash } : {}),
       reviewInputId: inputId,
       ...(dispatch ? { dispatchId: dispatch.id } : {}),
       kind: req.kind,
@@ -2901,7 +2869,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
       timeoutMs: Math.max(0, deadlineAt - now),
       deadlineAt,
       hasAnswerMcpTool,
-      reviewToken,
     });
 
     const grant: ActiveAgentGrant = {
@@ -3013,7 +2980,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     timeoutMs: number;
     deadlineAt: number;
     hasAnswerMcpTool: boolean;
-    reviewToken?: string;
   }): string {
     const req = args.req;
     const askingAgent = this.d.agentOfSession(args.askingSessionKey);
@@ -3021,10 +2987,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const allowedForAgent = req.allowedDecisions.filter(
       (d) => d === 'allow_once' || d === 'deny' || d === 'answer',
     );
-    const header =
-      args.reviewToken !== undefined
-        ? `[Appointed Agent Review — rule ${args.ruleId} (appointment ${args.appointmentId}), appointed by ${args.appointedBy}]`
-        : `[IO Rule Agent Review — rule ${args.ruleId} step ${args.stepIndex}, authorized by ${args.appointedBy}]`;
+    const header = `[IO Rule Agent Review — rule ${args.ruleId} step ${args.stepIndex}, authorized by ${args.appointedBy}]`;
     const lines: string[] = [
       header,
       `A pending request from another session was routed to you with single-request answer standing. Answer it within scope or pass it on to the owner — if unsure, pass on rather than guessing.`,
@@ -3081,21 +3044,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
       lines.push(
         `Or call the MCP tool \`answer_request\` with { session_key: ${JSON.stringify(args.askingSessionKey)}, request_id: ${JSON.stringify(req.requestId)}, action: "answer" | "pass_on", decision?, note? }.`,
       );
-    }
-
-    if (args.reviewToken !== undefined) {
-      lines.push('');
-      lines.push('Legacy compatibility reply (deprecated):');
-      if (allowedForAgent.includes('allow_once')) {
-        lines.push(`  Approve once: aio request reply --token ${args.reviewToken} --allow --note "<brief rationale>"`);
-      }
-      if (allowedForAgent.includes('deny')) {
-        lines.push(`  Deny:         aio request reply --token ${args.reviewToken} --deny "<reason>" --note "<brief rationale>"`);
-      }
-      if (allowedForAgent.includes('answer')) {
-        lines.push(`  Answer:       aio request reply --token ${args.reviewToken} --text "<answer>" --note "<brief rationale>"`);
-      }
-      lines.push(`  Pass up:      aio request reply --token ${args.reviewToken} --pass-up --note "<findings for the owner>"`);
     }
 
     const full = lines.join('\n');
@@ -3612,13 +3560,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
   /**
    * Canonical session-caller `resolve` handler (`command { command: { type: 'resolve', ... } }`,
-   * `aio answer`, MCP `answer_request`, and legacy `request.appointed.reply` via `io-rules-compat.ts`).
+   * `aio answer`, MCP `answer_request`): the one way an agent answers a request a rule gave it.
    * Validates the single-request grant atomically and settles via `Lane.resolveRequest(..., { byOverride })`.
    */
   async resolveFromSessionCaller(
     callerSessionKey: string,
     cmd: SessionResolveCmd,
-    opts?: { viaLegacyReply?: boolean; expectedTurnKey?: string },
+    opts?: { expectedTurnKey?: string },
   ): Promise<Outcome> {
     if (this.stopped) {
       return { ok: false, code: 'host_unreachable', message: 'daemon is stopping', retryable: true };
@@ -3632,14 +3580,11 @@ export class IoRuleEngine implements RequestScheduleDriver {
       };
     }
 
-    const expiredCode = opts?.viaLegacyReply ? 'review_expired' : 'grant_expired';
-    const scopeCode = opts?.viaLegacyReply ? 'out_of_appointment_scope' : 'out_of_rule_scope';
+    const expiredCode = 'grant_expired';
+    const scopeCode = 'out_of_rule_scope';
 
     const waitRow = this.d.requestWait.findActiveGrant(cmd.sessionKey, cmd.requestId, opts?.expectedTurnKey);
     if (!waitRow) {
-      if (opts?.viaLegacyReply) {
-        return { ok: false, code: 'review_expired', message: 'review token is invalid, expired, or already used', retryable: false };
-      }
       const latest = this.d.requestWait.findLatestBySessionReq(cmd.sessionKey, cmd.requestId);
       if (latest && latest.agentSessionKey === callerSessionKey) {
         return {
@@ -3661,9 +3606,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return {
         ok: false,
         code: 'forbidden',
-        message: opts?.viaLegacyReply
-          ? 'review token belongs to another delegate session'
-          : 'standing grant belongs to another delegate session',
+        message: 'standing grant belongs to another delegate session',
         retryable: false,
       };
     }
@@ -3673,7 +3616,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       return {
         ok: false,
         code: expiredCode,
-        message: opts?.viaLegacyReply ? 'review token has expired' : 'standing grant has expired',
+        message: 'standing grant has expired',
         retryable: false,
       };
     }
@@ -3818,11 +3761,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
     }
 
     const delegateAgent = this.d.agentOfSession(callerSessionKey);
-    const appointmentId = grantScope?.legacyAppointmentId ?? waitRow.appointmentId ?? ruleId;
-    const whereRaw =
-      opts?.viaLegacyReply || grantScope?.isLegacyAppointment
-        ? `appointed:${callerSessionKey}`
-        : `rule:${ruleId}`;
+    const appointmentId = waitRow.appointmentId ?? ruleId;
+    const whereRaw = `rule:${ruleId}`;
     const where = whereRaw.length > 64 ? whereRaw.slice(0, 64) : whereRaw;
     const byOverride: ResolvedBy = {
       kind: 'agent',
@@ -3831,6 +3771,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       ruleId,
       appointedBy: waitRow.appointedBy ?? 'owner',
       appointmentId,
+      session: callerSessionKey,
     };
     const callerOrigin: Origin = {
       kind: 'agent',
@@ -3966,6 +3907,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const appointedBy = args.by.appointedBy ?? waitRec?.appointedBy ?? 'owner';
     const delegateSessionKey =
       waitRec?.agentSessionKey ??
+      args.by.session ??
       (args.by.where?.startsWith('appointed:') ? args.by.where.slice('appointed:'.length) : undefined) ??
       (args.by.id?.startsWith('session:') ? args.by.id.slice('session:'.length) : undefined) ??
       args.by.id ??

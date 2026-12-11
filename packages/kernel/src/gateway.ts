@@ -28,7 +28,6 @@ import {
   isRoleModelId,
   runAliasEnv,
   RUN_ALIAS_KEY,
-  AppointedReplyArgs,
   AGENTS_LIST_LIMIT,
   ClientCommand as ClientCommandSchema,
   InboundEnvelope,
@@ -143,7 +142,6 @@ import {
   type OpenRequest,
   type ParkedRequest,
   type AppointedDecisionsListQuery,
-  type AppointedReplyResult,
   type AppointmentDraft,
   type RequestChangeEvent,
   type RequestOverturnArgs,
@@ -453,7 +451,6 @@ import {
   appointmentsAdd as compatAppointmentsAdd,
   appointmentsList as compatAppointmentsList,
   appointmentsRemove as compatAppointmentsRemove,
-  requestAppointedReply as compatRequestAppointedReply,
   validateHostAgentResolver as compatValidateHostAgentResolver,
 } from './io-rules-compat.js';
 import { lowerLegacyRules } from './io-rules-plan.js';
@@ -1589,16 +1586,14 @@ export class Gateway {
             ctx.inputs.length > 0 &&
             ctx.inputs.every(
               (i) =>
-                i.origin.kind === 'system' &&
-                ((i.origin.adapter === 'rule' && i.origin.principal?.id === 'system:rule') ||
-                  (i.origin.adapter === 'appointed' && i.origin.principal?.id === 'system:appointed')),
+                i.origin.kind === 'system' && i.origin.adapter === 'rule' && i.origin.principal?.id === 'system:rule',
             );
           if (fed.kind === 'human') {
             const targetsOwner = fed.principals.some((p) => ownersSet.has(p));
             const ruleTargetsOwner =
               isRuleReviewTurn &&
               fed.principals.length > 0 &&
-              fed.principals.every((p) => p === 'system:rule' || p === 'system:appointed' || ownersSet.has(p));
+              fed.principals.every((p) => p === 'system:rule' || ownersSet.has(p));
             if (targetsOwner || ruleTargetsOwner) {
               const fallback =
                 targetsOwner || owners.length === 0
@@ -2524,11 +2519,6 @@ export class Gateway {
           const r = await this.ioRuleEngine.resolveFromSessionCaller(sessionKey, cmd);
           if (!r.ok) throw new ToolError(r.message === r.code ? r.code : `${r.code}: ${r.message}`);
           return r.value as AnswerRequestResult;
-        },
-        replyAppointedRequest: async (sessionKey, args) => {
-          const r = await compatRequestAppointedReply(this.ioRuleEngine, this.requestWait, sessionKey, args);
-          if (!r.ok) throw new ToolError(r.message === r.code ? r.code : `${r.code}: ${r.message}`);
-          return r.value as AppointedReplyResult;
         },
       });
       const tools = this.tools;
@@ -13728,10 +13718,6 @@ ${a.summary}` }],
           return { ok: false, code: 'bad_request', message: 'resolve requires decision or passOn: true', retryable: false };
         }
         return nonRetryable(await this.ioRuleEngine.resolveFromSessionCaller(S, cmd as SessionResolveCmd));
-      }
-      case 'request.appointed.reply': {
-        if (!check(AppointedReplyArgs, raw)) return badSchema(AppointedReplyArgs, raw);
-        return nonRetryable(await compatRequestAppointedReply(this.ioRuleEngine, this.requestWait, S, raw));
       }
       default:
         return { ok: false, code: 'forbidden', message: `operation ${op} is not allowed for session tokens`, retryable: false };

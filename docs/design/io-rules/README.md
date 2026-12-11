@@ -1,6 +1,7 @@
 # IO Rules: Unified Event Routing, Timed Escalation, and Session Delivery (`io-rules`)
 
 > Status: Stage 0 Design Note (Revised after adversarial review)  
+> 2026-12-11, decision 86: the appointed-agent machinery described here is merged into the ordinary answering tool. Who answers is decided by IO rules only; an appointment is an ordinary rule; review tokens, `request.appointed.reply`, MCP `reply_appointed_request`, `aio request reply` and `aio appoint` are removed (INVARIANTS RQ-8, IR-3, IR-5; docs/HOSTS.md §4.46).  
 > Scope: Replaces three separate event-routing mechanisms (`feed.routes`, `policy.requests`, and `policy.appointments` / `AppointedAgentManager`) with one generic, composable **IO Rules** engine (`rules`, feature `io.rules`), while remaining 100% backwards-compatible with existing deployments, wire frames, `KernelContext` plugins, and SQLite rollbacks (`TS-7`, `MIN_READER_VERSION = 1`).  
 > Related invariants: `RQ-1`–`RQ-8`, `FD-1`–`FD-5`, `WN-3`, `WN-9`, `RF-16`, `RF-17`, `RS-6`, `RS-7`, `LN-11`, `CF-6`, `ID-10`, `PB-1`, `PB-7`, `TS-1`–`TS-10`.
 

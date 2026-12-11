@@ -6,8 +6,6 @@ import {
   WATCH_AGENT_EVENT_TYPES,
   agentRouteKey,
   routeKey,
-  type AppointedReplyArgs,
-  type AppointedReplyResult,
   type BlobStore,
   type ChannelAdapter,
   type ChannelCaps,
@@ -194,12 +192,6 @@ export interface HostToolsOptions {
    */
   answerRequest?: AnswerRequestHandler;
   /**
-   * Deprecated opt-in appointed-agent reply handler (`reply_appointed_request`, `RQ-8`): forwards to
-   * the kernel's `request.appointed.reply` validator. Never exposed in default `tools/list` (`CF-6`);
-   * only listed for agents that explicitly opt into `reply_appointed_request` in `agents.<name>.tools`.
-   */
-  replyAppointedRequest?: AppointedReplyHandler;
-  /**
    * Tools of the host's active modules (core-slimming G6), offered after the kernel's own, in
    * this order; a module that is off is not here. Names are unique and none is a kernel tool's
    * (the kernel's six, `KERNEL_TOOL_NAMES`, and a group's whose control the host passed). A tool
@@ -273,9 +265,6 @@ export interface AnswerRequestResult {
 
 /** Handler for the opt-in `answer_request` tool (`CF-6`, `RQ-8`). */
 export type AnswerRequestHandler = (sessionKey: string, args: AnswerRequestArgs) => Promise<AnswerRequestResult>;
-
-/** Handler for the deprecated opt-in `reply_appointed_request` tool (`RQ-8`). */
-export type AppointedReplyHandler = (sessionKey: string, args: AppointedReplyArgs) => Promise<AppointedReplyResult>;
 
 /** What the live_* tools need from the host (decision 11). */
 export interface LiveControl {
@@ -507,18 +496,10 @@ export class HostTools {
     return typeof this.o.answerRequest === 'function';
   }
 
-  /** Whether the deprecated opt-in `reply_appointed_request` tool has a wired host handler (`RQ-8`). */
-  get hasAppointedReply(): boolean {
-    return typeof this.o.replyAppointedRequest === 'function';
-  }
-
   /** Run one tool. Returns the JSON text result; throws ToolError for anything the model should fix. */
   async call(b: ToolBinding, name: string, args: Record<string, unknown>, meta: CallMeta = {}): Promise<string> {
     if (name === 'answer_request') {
       return json(await this.answerRequest(b, args));
-    }
-    if (name === 'reply_appointed_request') {
-      return json(await this.replyAppointedRequest(b, args));
     }
     // A group tool runs over the host's control when it passed one; else a module's tool of that name, if any.
     const g = this.groupTools.get(name);
@@ -803,43 +784,6 @@ export class HostTools {
       return await handler(b.sessionKey, {
         sessionKey,
         requestId,
-        action,
-        ...(decision !== undefined ? { decision } : {}),
-        ...(note !== undefined ? { note } : {}),
-      });
-    } catch (e) {
-      if (e instanceof ToolError) throw e;
-      const msg = (e as { message?: unknown })?.message;
-      throw new ToolError(typeof msg === 'string' && msg ? msg : String(e));
-    }
-  }
-
-  private async replyAppointedRequest(b: ToolBinding, args: Record<string, unknown>): Promise<AppointedReplyResult> {
-    const handler = this.o.replyAppointedRequest;
-    if (!handler) throw new ToolError('appointed request replies are not available on this host');
-    const reviewToken = str(args.review_token ?? args.reviewToken, 'review_token')!.trim();
-    if (!reviewToken || reviewToken.length > 256) {
-      throw new ToolError('review_token must be a non-empty string (<= 256 characters)');
-    }
-    const action = str(args.action, 'action')!;
-    if (action !== 'answer' && action !== 'pass_up') {
-      throw new ToolError('action must be "answer" or "pass_up"');
-    }
-    const note = str(args.note, 'note', true);
-    if (note !== undefined && note.length > 1000) {
-      throw new ToolError('note must be at most 1000 characters');
-    }
-    let decision: Decision | undefined;
-    if (action === 'pass_up') {
-      if (args.decision !== undefined) {
-        throw new ToolError('decision must not be provided when action is "pass_up"');
-      }
-    } else {
-      decision = this.parseAgentDecision(args.decision);
-    }
-    try {
-      return await handler(b.sessionKey, {
-        reviewToken,
         action,
         ...(decision !== undefined ? { decision } : {}),
         ...(note !== undefined ? { note } : {}),

@@ -30,8 +30,6 @@ import {
 import type {
   AgentsListAnswer,
   SessionRetireAnswer,
-  AppointedReplyArgs,
-  AppointedReplyResult,
   CallerWhoamiAnswer,
   Decision,
   IoEventKind,
@@ -88,7 +86,6 @@ export const REACH_CLI_COMMANDS = new Set([
   'schedule',
   'notify',
   'requests',
-  'request',
   'answer',
   'session',
   'items',
@@ -191,8 +188,6 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   turns of your session on a schedule (prints the schedule as JSON); its wakes count toward the self-wake cap`,
   answer: `usage: aio answer <sessionKey> <requestId> (--allow | --deny [msg] | --choose <n[,m]> | --text <ans> | --pass-on) [--note <text>] [--json]
   answer a request a rule routed to you, within its grant; --pass-on hands it back; --note: at most 1000 characters`,
-  request: `usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
-  reply to a delegated review with its single-use token (the review's prompt gives the token and its deadline)`,
   rules: `usage: aio rules list [--all] [--json]
        aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
        aio rules remove <ruleId> [--json]
@@ -298,7 +293,6 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'unbound' ||
     code === 'grant_expired' ||
     code === 'out_of_rule_scope' ||
-    code === 'review_expired' ||
     code === 'out_of_appointment_scope' ||
     code === 'decision_not_allowed' ||
     code === 'high_risk_human_only'
@@ -712,8 +706,6 @@ export const REACH_CLI_OPTIONS = {
   always: { type: 'boolean' },
   deny: { type: 'boolean' },
   choose: { type: 'string' },
-  token: { type: 'string' },
-  'pass-up': { type: 'boolean' },
   'pass-on': { type: 'boolean' },
   before: { type: 'string' },
   limit: { type: 'string' },
@@ -1464,41 +1456,6 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
       case 'requests': {
         print(await client.call('requests.list', {}));
-        return 0;
-      }
-
-      case 'request': {
-        const usage =
-          'usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]';
-        const [sub, ...extra] = rest;
-        if (sub !== 'reply') throw new ReachCliError('usage', usage, 2);
-        const reviewToken = values.token?.trim();
-        if (!reviewToken) throw new ReachCliError('usage', `${usage}: --token is required`, 2);
-        if (values.always === true) {
-          throw new ReachCliError('decision_not_allowed', 'delegate agents cannot use --always (allow_session is forbidden)', 65, false);
-        }
-        const allow = values.allow === true;
-        const deny = values.deny === true;
-        const choose = values.choose;
-        const text = values.text;
-        const passUp = values['pass-up'] === true;
-        const note = values.note;
-        const modes = [allow, deny, choose !== undefined, text !== undefined, passUp].filter(Boolean).length;
-        if (modes !== 1) {
-          throw new ReachCliError('usage', `${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-up`, 2);
-        }
-        if (extra.length > 0 && !deny) throw new ReachCliError('usage', usage, 2);
-
-        let payload: AppointedReplyArgs;
-        if (passUp) {
-          payload = { reviewToken, action: 'pass_up', ...(note !== undefined ? { note } : {}) };
-        } else {
-          const decision = buildAgentAnswerDecision({ allow, deny, choose, text, extra });
-          payload = { reviewToken, action: 'answer', decision, ...(note !== undefined ? { note } : {}) };
-        }
-        const r = await client.call<AppointedReplyResult>('request.appointed.reply', payload as unknown as Record<string, unknown>);
-        if (jsonOut) print(r);
-        else process.stdout.write(`${r.action}\t${r.sessionKey}\t${r.requestId}\n`);
         return 0;
       }
 

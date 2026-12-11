@@ -328,15 +328,21 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       }
 
       if (sk === 's:legacy-mcp-helper') {
-        // Target agent explicitly enabled `reply_appointed_request` -> legacy token IS minted for compat.
-        const m = text.match(/rv_[a-f0-9]{48}/);
-        expect(m).not.toBeNull();
+        // An older config naming `reply_appointed_request` still loads: the name stands for `answer_request`, and the
+        // prompt carries no token; the agent answers with the ordinary tool (decision 86).
+        expect(text).not.toMatch(/rv_[a-f0-9]{48}/);
+        expect(text).not.toContain('aio request reply');
+        expect(text).toContain('answer_request');
         const sess = w.harness.sessions.find((s) => s.args.sessionKey === 's:legacy-mcp-helper')!;
+        const legacyTools = await mcpTools(sess.args.mcp);
+        expect(legacyTools).toContain('answer_request');
+        expect(legacyTools).not.toContain('reply_appointed_request');
         legacyMcpRes = await mcpCall(
           sess.args.mcp,
-          'reply_appointed_request',
+          'answer_request',
           {
-            review_token: m![0],
+            session_key: 's:worker-legacy-mcp',
+            request_id: 'legacy-mcp-q-1',
             action: 'answer',
             decision: { kind: 'answer', answers: { q0: 'confirmed-via-legacy-mcp' } },
             note: 'Legacy MCP alias works',
@@ -500,7 +506,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       decision: { kind: 'answer', answers: { q0: 'confirmed-via-answer-request' } },
     });
 
-    // Turn 5: opt-in `reply_appointed_request` MCP tool mints legacy token only when enabled.
+    // Turn 5: an agent configured with the old `reply_appointed_request` name answers with `answer_request`.
     await owner.input('s:worker-legacy-mcp', 'ask legacy mcp');
     await until(() => workerDecisions.length === 5 && legacyMcpRes !== undefined, 5000);
     expect(legacyMcpRes?.isError).toBe(false);

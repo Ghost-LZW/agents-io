@@ -5708,6 +5708,10 @@
                             "ruleId": {
                               "minLength": 1,
                               "type": "string"
+                            },
+                            "session": {
+                              "minLength": 1,
+                              "type": "string"
                             }
                           }
                         },
@@ -10904,6 +10908,10 @@
                               "type": "string"
                             },
                             "ruleId": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "session": {
                               "minLength": 1,
                               "type": "string"
                             }
