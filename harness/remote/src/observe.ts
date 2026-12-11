@@ -283,14 +283,19 @@ interface AutoAdoptState {
 
 const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
 
-/** Whether one observed terminal entry currently satisfies the host's auto-adopt policy. */
+/**
+ * Whether one observed terminal entry should be followed now. A conversation a non-forgotten session
+ * already owns on that machine (active or ended) is followed again whatever the policy, as a driven
+ * session's is; the policy decides only conversations that have no session yet.
+ */
 function shouldAutoAdopt(host: ExecutorHost, policy: ObserveAdoptPolicy, e: ObservedView): boolean {
-  const mode = policy.perMachine[e.machine] ?? policy.default;
-  if (mode === 'ask') return false;
-  if (mode === 'mux' && e.where.mux === 'none') return false;
   const v = adoptabilityOf(e, { host });
   if (!v.ok || v.status !== 'adoptable') return false;
   if (host.isForgottenNative(e.machineId, v.nativeId)) return false;
+  if (host.observeSessionForNative(e.machineId, v.nativeId) !== undefined) return true;
+  const mode = policy.perMachine[e.machine] ?? policy.default;
+  if (mode === 'ask') return false;
+  if (mode === 'mux' && e.where.mux === 'none') return false;
   return true;
 }
 
@@ -348,11 +353,12 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
     const fresh = matches.find((e) => e.ref === next.ref) ?? matches[0];
     if (!fresh) continue;
     const startGen = state.host.machineLiveGen(fresh.machineId);
+    const refollow = state.host.observeSessionForNative(fresh.machineId, fresh.nativeId!) !== undefined;
     state.active.add(next.key);
     void adoptObservedSession(kernel, state.host, {
       ref: fresh.ref,
       machine: fresh.machine,
-      by: 'auto (config)',
+      by: refollow ? 'auto (re-follow)' : 'auto (config)',
       waitForBound: false,
     })
       .then((r) => {

@@ -267,6 +267,10 @@ Host config (`aio serve`), every key optional:
 }
 ```
 
+The policy decides only conversations that no session owns yet. A conversation a non-forgotten
+session already owns on that machine (driven or adopted, even one whose terminal exited) is followed
+again by that same session whatever the policy, as the resume row of §3.4 says; a forgotten one never is.
+
 ### 2.4 Fit with the HX invariants, and the new OV group
 
 | Invariant | How observing keeps it |
