@@ -42,6 +42,7 @@ export * from './items.js';
 export * from './places.js';
 export * from './schedule.js';
 export * from './slots.js';
+export * from './keeper-env.js';
 export * from './topic.js';
 export * from './admin.js';
 export * from './admin-module.js';

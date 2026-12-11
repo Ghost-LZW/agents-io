@@ -339,6 +339,7 @@ export const createChannel = {
 function writeFakeHarnessModule(dir: string): string {
   const modPath = join(dir, 'fake-harness.mjs');
   const code = `
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 
 function log(file, entry) {
@@ -469,6 +470,13 @@ export function createHarness(init) {
             return;
           }
 
+          if (text.includes('KEEPER_ENV_CHECK')) {
+            // What an agent in this session does when it runs \`aio exec run\` (executor main.ts): keeper control without an IPC channel ends it.
+            const check = "if (process.env.AIO_KEEPER_CONTROL === '1' && typeof process.send !== 'function') { console.error('AIO_KEEPER_CONTROL=1 requires a Node IPC channel'); process.exit(1); } "
+              + "console.log(JSON.stringify(Object.fromEntries(['AIO_KEEPER_CONTROL', 'AIO_PREWARM', 'AIO_KEEPER_GEN', 'AIO_SLOTS_DIR', 'AIO_SLOT', 'AIO_SLOT_DIR'].map((k) => [k, process.env[k] ?? null]))));";
+            const r = spawnSync(process.execPath, ['-e', check], { encoding: 'utf8' });
+            log(ledger, { t: 'env_check', status: r.status, stdout: r.stdout, stderr: r.stderr });
+          }
           emit({ t: 'text.snapshot', text: 'echo:' + text, final: true }, { turnId, audience: 'answer' });
           emit({ t: 'input.consumed', inputIds, turnId }, { turnId });
           emit({ t: 'turn.completed', turnId, status: 'completed' }, { turnId });
@@ -2542,4 +2550,28 @@ export function createChannel(init) {
 
     await keeper.stop();
   }, 120_000);
+
+  it('13. what a kept daemon starts never inherits the keeper\'s control: an agent in a harness session runs `aio exec run` there; the slot it comes from stays', async () => {
+    const root = makeTmpDir('aio2s-t13-');
+    const dataDir = join(root, 'data');
+    const slotsDir = join(root, 'slots');
+    const harnessLedger = join(root, 'harness-ledger.jsonl');
+    const harnessMod = writeFakeHarnessModule(root);
+    const cfgPath = writeBaseConfig(root, { dataDir, harnessMod, harnessConfig: { ledgerPath: harnessLedger } });
+    const slotASrc = makeSlotDir(root, 'src-a', { version: '0.1.0' });
+    const keeper = startKeeper(join(slotASrc, 'bin', 'aio'), ['--slots-dir', slotsDir, '--config', cfgPath, '--seed', slotASrc, '--probation', '400ms'], slotsDir);
+    await until(async () => {
+      const s = await queryHostStatus(slotsDir);
+      return s.state === 'steady' && s.activeSlot === 'a' ? s : false;
+    }, 15_000);
+    const local = await LocalClient.connect(join(dataDir, 'run', 'aio.sock'));
+    trackedCleanups.push(() => local.close());
+    await local.input('local:main', 'KEEPER_ENV_CHECK', 'queue', 'in_env_1');
+    const check = await until(() => readJsonl<{ t: string; status: number; stdout: string; stderr: string }>(harnessLedger).find((e) => e.t === 'env_check'), 10_000);
+    expect(check.stderr).toBe('');
+    expect(check.status).toBe(0);
+    expect(JSON.parse(check.stdout)).toMatchObject({ AIO_KEEPER_CONTROL: null, AIO_PREWARM: null, AIO_KEEPER_GEN: null, AIO_SLOTS_DIR: null, AIO_SLOT: 'a' });
+    expect(JSON.parse(check.stdout).AIO_SLOT_DIR).toBeTruthy();
+    await keeper.stop();
+  }, 60_000);
 });

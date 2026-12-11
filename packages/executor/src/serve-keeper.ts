@@ -6,6 +6,7 @@ import { keeperSocketPath } from '@agents-io/keeper';
 import {
   KEEPER_PROTOCOL_VERSION,
   sessionFilesDir,
+  takeKeeperControl,
   type DaemonServingChannel,
   type DaemonToKeeperMsg,
   type HostSlotsStatus,
@@ -96,12 +97,14 @@ export async function serveUnderKeeper(opts: ServeExecutorKeeperOptions): Promis
   }
 
   const env = opts.env ?? process.env;
-  const genRaw = Number(env.AIO_KEEPER_GEN);
+  // The keeper's control is this process's alone: no child it starts (harness, pane launch, model command) inherits it.
+  const kept = takeKeeperControl(env, process.env);
+  const genRaw = Number(kept.AIO_KEEPER_GEN);
   let gen = Number.isInteger(genRaw) && genRaw >= 1 ? genRaw : 1;
-  const prewarmMode = env.AIO_PREWARM === '1';
+  const prewarmMode = kept.AIO_PREWARM === '1';
   const info = getExecutorBuildInfo(env);
-  const slotsDir = env.AIO_SLOTS_DIR?.trim()
-    ? resolve(env.AIO_SLOTS_DIR.trim())
+  const slotsDir = kept.AIO_SLOTS_DIR?.trim()
+    ? resolve(kept.AIO_SLOTS_DIR.trim())
     : defaultSlotsDir(opts.stateDir);
   const keeperSock = keeperSocketPath(slotsDir);
 
