@@ -89,6 +89,10 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     const ev = { t: 'ev', bid, esid, gen: 8, x: 1313, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'hi' } } };
     expect(errors(ExecEv, ev)).toEqual([]);
     expect(check(ExecEv, { ...ev, x: 0 })).toBe(false);
+    // A passing event (§5.4 eph): no x, never acked; `lossy` marks the first after a drop.
+    const eph = { t: 'eph', bid, esid, gen: 8, e: { ts: 1, level: 'detail', audience: 'commentary', durability: 'ephemeral', body: { t: 'item.progress', itemId: 'it_1', text: 'reading', steps: 2 } }, lossy: true };
+    expect(errors(ExecExecutorFrame, eph)).toEqual([]);
+    expect(check(ExecExecutorFrame, { ...eph, lossy: false })).toBe(false);
 
     expect(errors(ExecStartTurnCmd, startTurn)).toEqual([]);
     expect(errors(ExecOpenCmd, open)).toEqual([]);
@@ -106,7 +110,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
     expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'capacity', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye']);
     expect(errors(ExecExecutorFrame, { t: 'starting', stage: 'replaying', bytesDone: 1024, bytesTotal: 4096, records: 42, segmentsDone: 1, segmentsTotal: 2 })).toEqual([]);
     expect(check(ExecExecutorFrame, { t: 'starting', stage: 'bogus' })).toBe(false);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
@@ -234,7 +238,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle', eph: 'eph' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);

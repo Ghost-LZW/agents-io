@@ -2,6 +2,7 @@ import {
   compareSemver,
   EXEC_BLOB_LIMITS,
   EXEC_CLOSE,
+  EXEC_EPH_LIMITS,
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
   EXEC_LIMITS,
@@ -16,6 +17,7 @@ import {
   type ExecBlobChunk,
   type ExecBlobChunkGet,
   type ExecCapacity,
+  type ExecEph,
   type ExecEv,
   type ExecHello,
   type ExecHostFrame,
@@ -52,7 +54,7 @@ import {
   type StartupProgress,
 } from '@agents-io/protocol';
 import { Enrollment, type WaitingJoin } from './enroll.js';
-import { LogTurns } from './filter.js';
+import { ephKey, LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
 import { ensureTables, statements, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
 import { ExecutorBundleResolver, ExecutorChunkServer, type ResolvedExecutorBundle } from './update-bundle.js';
@@ -170,7 +172,7 @@ export function redactWireFrame(frame: Record<string, unknown>): Record<string, 
 }
 
 /** Where a binding's events wait until its session pulls them. */
-type Item = { ev: ExecEv; jid: string } | { own: HarnessEvent };
+type Item = { ev: ExecEv; jid: string } | { own: HarnessEvent } | { eph: ExecEph };
 
 /** A session attached to a binding (`RemoteSession`), as the host drives it. */
 export interface BindingSession {
@@ -1333,6 +1335,7 @@ export class ExecutorHost {
         EXEC_HOST_FEATURES.update,
         ...(this.internalBlobs ? [EXEC_HOST_FEATURES.blobs] : []),
         EXEC_HOST_FEATURES.closingIdle,
+        EXEC_HOST_FEATURES.eph,
       ],
       ...(release ? { release } : {}),
     };
@@ -1355,7 +1358,7 @@ export class ExecutorHost {
       if (r.machineId !== link.machineId) continue;
       r.evBytes.clear();
       // Not pulled yet: the next link's replay brings them again, from the acked cursor.
-      for (let i = r.queue.length - 1; i >= 0; i--) if ('ev' in r.queue[i]!) r.queue.splice(i, 1);
+      for (let i = r.queue.length - 1; i >= 0; i--) if (!('own' in r.queue[i]!)) r.queue.splice(i, 1);
     }
   }
 
@@ -1717,6 +1720,31 @@ export class ExecutorHost {
     if (ev.x <= (r.replayTargetX ?? 0)) r.evBytes.set(ev.x, JSON.stringify(ev.e).length);
     r.queue.push({ ev, jid: link.jid! });
     r.session?.wake();
+  }
+
+  /**
+   * One passing event (§5.4 `eph`): for a binding of this link whose session is attached now, queued
+   * behind what its lane has yet to pull (so it never overtakes the durable events sent before it) and
+   * filtered when pulled. Never stored, never acked: with no session, or once `hostQueued` of them wait
+   * (the oldest goes), it is dropped; a newer one of the same item replaces the one still waiting.
+   */
+  passing(link: LinkHandle, f: ExecEph): void {
+    const row = this.sessionByBid(f.bid);
+    if (!row) return;
+    if (row.machine_id !== link.machineId || row.tenant !== TENANT) return this.bidMismatch(link, f.bid);
+    const r = this.routes.get(f.bid);
+    if (!r?.session) return;
+    const key = ephKey(f.e);
+    let waiting = 0;
+    for (let i = r.queue.length - 1; i >= 0; i--) {
+      const q = r.queue[i]!;
+      if (!('eph' in q)) continue;
+      if (key !== undefined && ephKey(q.eph.e) === key) r.queue.splice(i, 1);
+      else waiting += 1;
+    }
+    if (waiting >= EXEC_EPH_LIMITS.hostQueued) r.queue.splice(r.queue.findIndex((q) => 'eph' in q), 1);
+    r.queue.push({ eph: f });
+    r.session.wake();
   }
 
   /** A command's answer: recorded on its row, then racked; the proxy's session hears it. */

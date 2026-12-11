@@ -2,8 +2,9 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { EXEC_SUBPROTOCOL, parseExecSrc, type HarnessEvent, type InputRecord } from '@agents-io/protocol';
+import { EXEC_SUBPROTOCOL, parseExecSrc, type HarnessEvent, type InputRecord, type SessionEvent } from '@agents-io/protocol';
 import { join as execJoin } from '../../../packages/executor/src/join.js';
+import { Hub, MemorySessionLog } from '../../../packages/session/src/index.js';
 import { startExecutor } from '../../../packages/executor/test/helpers.js';
 import { ExecutorListener } from '../src/listener.js';
 import { RemoteHarness } from '../src/session.js';
@@ -140,5 +141,67 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
     expect(JSON.parse(answered.body_json)).not.toHaveProperty('decision');
     await session.close('test');
     await consuming;
+  }, 30_000);
+
+  it("a session on the executor's machine passes its live steps to the host's subscribers: a subagent's item.progress, a flood coalesced (latest wins), none after its item ended (§5.4 eph)", async () => {
+    const h = newHost();
+    h.host.ackDelayMs = 10;
+    const listener = new ExecutorListener(h.host, { host: '127.0.0.1', port: 0, pollMs: 200 });
+    const a = await listener.listen();
+    cleanup.push(() => listener.close());
+    h.host.publicUrl = `http://127.0.0.1:${a.port}`;
+    const base = tmp();
+    const stateDir = join(base, 'state');
+    const work = join(base, 'work');
+    mkdirSync(work);
+    const configPath = join(base, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } }, cwdRoots: [work], defaultCwd: work }));
+    const log = () => undefined;
+    const { link } = h.host.enroll.invite('box-a');
+    const joining = execJoin(link, { stateDir, configPath, log, hostname: 'box-a.lan', pollTimeoutMs: 5_000, retryMs: { min: 20, max: 50 } });
+    await waitFor(() => h.host.enroll.list()[0]?.state === 'pending');
+    h.host.enroll.approve('box-a', 'owner');
+    const joined = await joining;
+    const exec = await startExecutor({ stateDir, configPath, log, timers: { backoffMinMs: 20, backoffMaxMs: 100, refusedMs: 200 } });
+    cleanup.push(() => exec.stop());
+    await waitFor(() => h.host.isLive(joined.machineId));
+
+    // The host's session layer as its lane uses it: what the session yields is appended through the hub; a client subscribes.
+    const sessionLog = new MemorySessionLog();
+    const hub = new Hub(sessionLog);
+    const seen: SessionEvent[] = [];
+    const sub = hub.subscribe({ sessionKey: KEY, fromSeq: 0, tier: 'full' });
+    const subscribed = (async () => {
+      for await (const e of sub) seen.push(e);
+    })();
+    const harness = new RemoteHarness({ name: 'claude-a', launch: { machine: 'box-a', target: 'fake' }, kernel: { db: h.db, events: (k, from) => sessionLog.read(k, from ?? 0) }, log });
+    const session = await harness.open({ sessionKey: KEY, generation: 1, cwd: '/host/only', run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    const consuming = (async () => {
+      for await (const e of session.events) hub.append(KEY, e);
+    })();
+    await session.startTurn('t1', [input('in_1', 'progress 300')], { harness: 'claude-a', model: 'm', profile: 'default' });
+    await waitFor(() => seen.find((e) => e.body.t === 'turn.completed'));
+
+    const progress = seen.filter((e) => e.body.t === 'item.progress');
+    // Passing, as the host's own harnesses' are: never in the log, no cursor; the subagent's latest step of each burst came through.
+    expect(progress.length).toBeGreaterThanOrEqual(2);
+    for (const e of progress) expect(e).toMatchObject({ durability: 'ephemeral', turnId: 't1', body: { itemId: 'sub-1' } });
+    for (const e of progress) expect(e.src).toBeUndefined();
+    expect(sessionLog.read(KEY, 0).some((e) => e.body.t === 'item.progress')).toBe(false);
+    const texts = progress.map((e) => (e.body as { text?: string }).text);
+    expect(texts).toContain('step 300');
+    expect(texts.at(-1)).toBe('step 301');
+    // A flood of 301 is coalesced to a few frames (latest wins), not passed one by one.
+    expect(progress.length).toBeLessThanOrEqual(6);
+    // Nothing of the item passes after its durable end; the durable events stay gapless and in order.
+    const ended = seen.findIndex((e) => e.body.t === 'item.completed');
+    expect(ended).toBeGreaterThan(seen.lastIndexOf(progress.at(-1)!));
+    expect(seen.findIndex((e) => e.body.t === 'item.started')).toBeLessThan(seen.indexOf(progress[0]!));
+    const xs = sessionLog.read(KEY, 0).filter((e) => e.src).map((e) => parseExecSrc(e.src!)!.x);
+    expect(xs).toEqual(xs.map((_, i) => xs[0]! + i));
+    await session.close('test');
+    await consuming;
+    sub.close();
+    await subscribed;
   }, 30_000);
 });

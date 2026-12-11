@@ -549,6 +549,7 @@ export class Dialer {
       send: (f: ExecExecutorFrame) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
       },
+      buffered: () => ws.bufferedAmount,
       close: (code, reason) => ws.close(code, reason),
     };
 
