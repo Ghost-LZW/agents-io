@@ -1108,8 +1108,9 @@ export class PaneSession implements HarnessSession {
   follow(f: PaneFollow): void {
     const { deps: d, opt, args } = this.o;
     this.followed = f;
-    // Its own terminal UI runs what it was started with; one another hand started runs what that person chose: its first run is taken as it is.
-    if (!f.hand) this.input.launched(args.run);
+    // Its own terminal UI runs what it was started with; one another hand started runs what that person chose: taken as it is, a change chosen after is typed.
+    if (f.hand) this.input.followed(args.run);
+    else this.input.launched(args.run);
     this.recheck = true;
     this.uuid = f.nativeId;
     this.pid = f.pid;

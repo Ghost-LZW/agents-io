@@ -8653,11 +8653,12 @@ ${a.summary}` }],
     // Nothing from here reaches it: a terminal not typed into (read only; its `paneCaps` say only its efforts), one that declares no `paneCaps` (an older executor's), or a module's agent with no terminal.
     const noControls = obs !== undefined ? !startsAgain && (obs.paneCaps === undefined || obs.input === 'none') : isObserved;
     const frozen = noControls || (own?.readOnly === true && !startsAgain) || this.takeovers.has(key);
+    // One reason from what the terminal declares, whoever started it (decision 68).
     const why = frozen
       ? noControls
-        ? isObserved
-          ? 'an observed terminal agent: change it in its terminal'
-          : 'its conversation is held by a terminal that takes no change from here: change it there, or close that terminal first'
+        ? obs !== undefined && obs.input !== 'none'
+          ? 'its terminal does not take it from here (an older executor declares no paneCaps): change it in its terminal'
+          : 'it is read only: change it in its terminal'
         : this.takeovers.has(key)
           ? "its harness's own terminal UI holds it: change it there"
           : 'it is read only'

@@ -494,10 +494,12 @@ export class PaneInput {
   private closed = false;
   /**
    * What the host last asked of its terminal (`applyRun`): the launch's run where agents-io started
-   * it (`launched`); else (a terminal a person started, or resumed by hand) the first run seen, taken
-   * as it is with nothing typed for it, so a person's terminal never gets the agent's default.
+   * it (`launched`); else (a terminal a person started, or resumed by hand) the run it was followed
+   * with (`followed`), taken as it is with nothing typed for it, so a person's terminal never gets
+   * the agent's default, and a model or effort chosen after is typed, the first one too. Its mode:
+   * as the terminal says when the first change is looked at (`mode` unset until then).
    */
-  private asked: { model?: string; effort?: string; mode: string } | undefined;
+  private asked: { model?: string; effort?: string; mode?: string } | undefined;
   /** The mode its transcript last said (`permission.mode`); undefined while it said none. */
   private terminalMode: string | undefined;
   private planExitNoticed = false;
@@ -621,17 +623,29 @@ export class PaneInput {
   }
 
   /**
+   * A terminal agents-io did not start (a person's, or one resumed by hand), followed while the
+   * session's run was `run`: what that terminal runs is taken as it is (nothing typed for it); a
+   * model or effort chosen from here after is typed before the next message (`applyRun`).
+   */
+  followed(run: Pick<RunSpec, 'model' | 'effort'> | undefined): void {
+    this.asked = { ...(run?.model ? { model: run.model } : {}), ...(run?.effort ? { effort: run.effort } : {}) };
+    this.planExitNoticed = false;
+  }
+
+  /**
    * Before a message: what of `run` (model, effort, plan mode) changed since the host last asked is
    * typed into the terminal as its own slash commands (`controls`), each confirmed in its input box
-   * and entered as typed input is (OV-4), one at a time. Only a change is typed: the first run of a
-   * terminal agents-io did not launch is taken as it is (its mode as the terminal says, else
-   * `default`), so nothing is typed because the agent's default differs from what a person runs.
+   * and entered as typed input is (OV-4), one at a time. Only a change is typed: the run a terminal
+   * agents-io did not launch was followed with is taken as it is (`followed`; one never told, its
+   * first run), its mode as the terminal says, else `default`, so nothing is typed because the
+   * agent's default differs from what a person runs.
    * Throws as `start` refuses (`agent_blocked`, `input_unavailable`); what was typed stays applied.
    */
   async applyRun(run: RunSpec | undefined): Promise<void> {
     if (!run) return;
     const cmds = this.o.controls;
-    const asked = (this.asked ??= { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}), mode: this.terminalMode === 'plan' ? 'plan' : 'default' });
+    const asked = (this.asked ??= { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) });
+    asked.mode ??= this.terminalMode === 'plan' ? 'plan' : 'default';
     if (run.model && run.model !== asked.model) {
       if (cmds?.modelCommand) {
         if (!CONTROL_VALUE_RE.test(run.model)) throw coded('input_unavailable', `invalid model name ${JSON.stringify(run.model)} for terminal command`);
