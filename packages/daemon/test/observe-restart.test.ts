@@ -463,6 +463,70 @@ describe('observed sessions across daemon restarts', () => {
     expect(w2.gw.records.agentOf(obsKey)).toBeUndefined();
   });
 
+  for (const ended of [false, true]) {
+    it(
+      ended
+        ? 'input queued behind a busy observed session whose terminal ended before the restart settles session_ended, as a hosted session does #RS-6 #IN-1'
+        : 'input queued behind a busy observed session survives a restart and runs when the terminal turn ends, as a hosted session does #RS-6 #IN-1',
+      async () => {
+        const dir = tmp();
+        const key = `observe:m_machine001/native-busy-${ended ? 'ended' : 'live'}`;
+        const nativeId = `m_machine001/native-busy-${ended ? 'ended' : 'live'}`;
+        const decl: ObserveDeclaration = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr default w1:p4', pane: { mux: 'herdr', server: 'default', id: 'w1:p4' } };
+        const queued: InputRecord = {
+          inputId: 'in_behind',
+          origin: { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake:default:c1', adapter: 'fake' },
+          content: [{ type: 'text', text: 'after this turn' }],
+          replyRoute: { channel: 'fake', account: 'default', conversationId: 'c-busy' },
+          channelContext: {},
+        };
+
+        const obs1 = controllableObserve('observe');
+        const mod1 = observeModule(obs1, []);
+        const w1 = await daemon({ dir, raw: baseRaw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod1.manifest]) });
+        await mod1.kernel().lanes.open(key, 'observe', { eager: true, resume: nativeId });
+        obs1.push({ body: { t: 'session.bound', nativeId, observe: decl } });
+        obs1.push({ turnId: 'o:busy-1', body: { t: 'turn.started', turnId: 'o:busy-1', inputIds: [], replyRoute: null, initiator: 'foreign' } });
+        await until(() => w1.gw.hub.snapshot(key).turn?.turnId === 'o:busy-1');
+
+        // The terminal is busy: the input waits in the lane.
+        expect(await w1.gw.lane(key).command({ type: 'input', sessionKey: key, input: queued, mode: 'queue' })).toMatchObject({ ok: true });
+        await until(() => w1.gw.hub.snapshot(key).queued.includes('in_behind'));
+        expect(obs1.starts).toEqual([]);
+        if (ended) {
+          w1.gw.hub.append(key, { ts: Date.now(), harness: 'observe', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: 'the terminal exited' } });
+        }
+        await w1.stop();
+        expect(w1.gw.hub.snapshot(key).queued).toContain('in_behind');
+
+        // The host restarts while the terminal's turn is still going.
+        const obs2 = controllableObserve('observe');
+        const mod2 = observeModule(obs2, ended ? [] : [key]);
+        const w2 = await daemon({ dir, raw: baseRaw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod2.manifest]) });
+        const rejected = () => of(w2.gw.hub.log.read(key, 0), 'input.rejected') as BodyOf<'input.rejected'>[];
+
+        if (ended) {
+          await until(() => rejected().length > 0);
+          expect(rejected()).toEqual([expect.objectContaining({ inputIds: ['in_behind'], reason: 'session_ended' })]);
+          expect(obs2.starts).toEqual([]);
+          return;
+        }
+
+        await new Promise((r) => setTimeout(r, 40));
+        expect(rejected()).toEqual([]);
+        expect(w2.gw.lane(key).queued()).toEqual(['in_behind']);
+        expect(obs2.starts).toEqual([]);
+
+        // The terminal's turn ends: the queued input runs there next.
+        obs2.push({ turnId: 'o:busy-1', body: { t: 'turn.completed', turnId: 'o:busy-1', status: 'completed' } });
+        await until(() => obs2.starts.length === 1);
+        expect(obs2.starts).toEqual([{ sessionKey: key, machine: 'local', turnId: expect.any(String), inputIds: ['in_behind'] }]);
+        await until(() => (of(w2.gw.hub.log.read(key, 0), 'turn.started') as BodyOf<'turn.started'>[]).some((b) => b.inputIds.includes('in_behind')));
+        expect(rejected()).toEqual([]);
+      },
+    );
+  }
+
   it('pane-hosted session (origin: "pane") mid-turn at restart is not treated as an observed session #RS-4 #RS-5', async () => {
     const dir = tmp();
     const paneKey = 'coder:pane-1';
