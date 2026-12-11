@@ -104,6 +104,35 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     ]);
   });
 
+  it("a peer's cross-session message is a user_message from that agent with its words, not a contentless notice (the real shape)", () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkpeer01', now: () => 0, peerSessionOf: (pid) => (pid === 12407 ? '0b9c1d2e-aaaa-4bbb-8ccc-1d2e3f4a5b6c' : undefined) });
+    const lines = readFileSync(fixture('peer-message.jsonl'), 'utf8').split('\n').filter(Boolean);
+    const events = lines.flatMap((l) => p.line(JSON.parse(l)));
+    const users = events.flatMap((e) => (e.body.t === 'item.completed' && e.body.item.type === 'user_message' ? [{ turnId: e.turnId, ...e.body.item }] : []));
+    expect(users.map((u) => [u.turnId, u.itemId, u.title, u.inputSummary, u.from])).toEqual([
+      [
+        'o:p-0501',
+        'user:u-0501:0',
+        'Release 26 is live on both deployments.',
+        'Release 26 is live on both deployments.\nPins: `4b34141c` and `d2693bb`; nothing else changed.\n\n- the keeper reloaded\n- every executor is current',
+        { kind: 'agent', name: 'docs-site-30', nativeId: '0b9c1d2e-aaaa-4bbb-8ccc-1d2e3f4a5b6c' },
+      ],
+      ['o:p-0502', 'user:u-0502:0', 'Check the release notes', undefined, undefined],
+      // Taken by the running turn (a meta `queued_command`): no longer dropped.
+      ['o:p-0502', 'user:u-0503:0', '收到，谢谢协调。我不再自己发构建；请把 operationId 的修复带进下一个 release。', undefined, { kind: 'agent', name: 'docs-site-30', nativeId: '0b9c1d2e-aaaa-4bbb-8ccc-1d2e3f4a5b6c' }],
+      // Relayed by agents-io through a Claude Code session: the stamp's sender, not the relay's; its words without the stamp.
+      ['o:p-0503', 'user:u-0504:0', 'The gate passed on the build machine.', undefined, { kind: 'agent', name: 'builder/s:7' }],
+      // A person quoting the wrapper is a person's prompt.
+      ['o:p-0504', 'user:u-0505:0', 'Why does this show as', 'Why does this show as\n<cross-session-message from-name="x">hi</cross-session-message>', undefined],
+    ]);
+    // Neither the harness's preface and note nor the old contentless notice.
+    const said = JSON.stringify(events);
+    expect(said).not.toContain('This came from another Claude session');
+    expect(said).not.toContain('Another Claude session sent a message');
+    expect(said).not.toContain('a message from another agent');
+    expect(events.filter((e) => e.body.t === 'turn.started').map((e) => `${e.turnId} ${(e.body as { initiator?: string }).initiator}`)).toEqual(['o:p-0501 harness', 'o:p-0502 foreign', 'o:p-0503 harness', 'o:p-0504 foreign']);
+  });
+
   it('an interrupted tool call, an API error that ends the turn failed, a refusal, a pasted prompt unwrapped, a tightening reported within the turn, noise dropped', () => {
     const lines = parse('interrupt-error.jsonl').map(brief);
     expect(lines).toEqual([

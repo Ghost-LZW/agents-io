@@ -1006,7 +1006,13 @@ export class ObserveSession implements HarnessSession {
     const cwd = this.target?.cwd;
     if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
     if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
-    return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
+    return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), peerSessionOf: (pid) => this.claudeSessionOfPid(pid) });
+  }
+
+  /** The Claude Code session the terminal agent with this pid has, in the observer's last list (a message's sender). */
+  private claudeSessionOfPid(pid: number): string | undefined {
+    const owner = `pid:${pid}:`;
+    return this.o.observer.discovery.latestEntries().find((e) => e.kind === 'claude-code' && e.bound && e.nativeId && e.owner.startsWith(owner))?.nativeId;
   }
 
   private openingOptions(turns?: number) {

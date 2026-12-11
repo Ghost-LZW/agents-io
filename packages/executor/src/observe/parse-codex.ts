@@ -1,12 +1,14 @@
 import { isAbsolute, relative } from 'node:path';
 import {
   clipCompactionSummary,
+  peerMessageOf,
   type Body,
   type HarnessEvent,
   type ItemDetail,
   type ItemFileChange,
   type ItemFileRead,
   type ItemMedia,
+  type ItemSender,
   type ItemSummary,
   type RequestQuestion,
 } from '@agents-io/protocol';
@@ -410,7 +412,7 @@ interface CodexTurn {
 }
 
 type ParsedCodexUser =
-  | { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[] }
+  | { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[]; from?: ItemSender }
   | { kind: 'question_reply'; callId?: string; entries: CodexQuestionReplyEntry[]; media: ItemMedia[] };
 
 function parseUserMessage(item: Line): ParsedCodexUser {
@@ -451,10 +453,13 @@ function parseUserMessage(item: Line): ParsedCodexUser {
   if (!media.length && CODEX_WAKE_RE.test(plain)) {
     return { kind: 'wake', title: plain.toLowerCase().startsWith('<subagent_notification') ? 'a message from another agent' : 'a background task finished', media };
   }
+  // A message from another agent (agents-io's stamp or wake line, typed or sent into the thread): its words, and who.
+  const peer = peerMessageOf(plain);
+  const words = peer ? peer.body : plain;
   const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
-  const title = [oneLine(plain, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
-  const fullText = plain && plain !== title ? (plain.length > FULL_PROMPT_MAX ? plain.slice(0, FULL_PROMPT_MAX) : plain) : undefined;
-  return { kind: 'user', title, ...(fullText ? { fullText } : {}), media };
+  const title = [oneLine(words, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
+  const fullText = words && words !== title ? (words.length > FULL_PROMPT_MAX ? words.slice(0, FULL_PROMPT_MAX) : words) : undefined;
+  return { kind: 'user', title, ...(fullText ? { fullText } : {}), media, ...(peer ? { from: { kind: 'agent', ...(peer.name ? { name: peer.name } : {}) } as ItemSender } : {}) };
 }
 
 function extractAgentText(item: Line): string {
@@ -770,7 +775,8 @@ export class CodexTranscriptParser {
         if (this.turn?.emittedUserText !== undefined && this.turn.emittedUserText === userSig) return;
         const turn = this.ensureTurn(ord, u.kind === 'wake' ? 'harness' : 'foreign', rawTurnId);
         turn.emittedUserText = userSig;
-        if (u.kind === 'wake' || turn.initiator === 'harness') {
+        // A message from another agent is shown as the message it is, whatever started its turn.
+        if (u.kind === 'wake' || (turn.initiator === 'harness' && !u.from)) {
           this.out.push({
             ts: this.ts,
             turnId: turn.turnId,
@@ -792,6 +798,7 @@ export class CodexTranscriptParser {
               status: 'completed',
               ...(u.fullText ? { inputSummary: u.fullText } : {}),
               ...(u.media.length ? { media: u.media } : {}),
+              ...(u.from ? { from: u.from } : {}),
             },
           },
           id,
