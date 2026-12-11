@@ -1152,7 +1152,7 @@ export class Gateway {
     principal: string | undefined;
     fn: (ev: RequestChangeEvent) => void;
   }>();
-  /** Wake, listen, timers, tell/ask, and echo-proved pane consent (docs/design/agent-reach §13–§14). */
+  /** Wake, listen, timers, tell/ask, and pane typing (docs/design/agent-reach §13–§14; decision 85). */
   readonly listen: KernelListen;
   /** Host-minted, machine-bound session bearer tokens (`HX-3`, `HX-12`). */
   readonly sessionTokens: SessionTokenStore;
@@ -13836,8 +13836,8 @@ ${a.summary}` }],
       return failAnswer('delegate_ineligible');
     }
     if (this.heldByTerminal(target)) {
-      // A terminal a person opened takes rule items, `answer` or `observe`, as it takes any item:
-      // pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
+      // A terminal a person opened takes rule items typed into its pane as one line (`KernelListen.typeIntoPane`,
+      // decision 85), never as hosted input; an `answer` item for it waits for `listen.next` (`RF-17`).
       return 'deferred';
     }
     let lane: Lane;
@@ -14252,11 +14252,11 @@ ${a.summary}` }],
   }
 
   /**
-   * Deliver ONE framed single line (≤ 200 chars) to a consenting observed pane (a listener it added for itself, or echo-proved) through the
+   * Deliver ONE framed single line (≤ 200 chars) to an observed pane (no consent needed, decision 85) through the
    * checked OV-4 pane input path (never raw keystrokes, never queued behind a running turn:
    * if busy/offline/blocked, returns `'deferred'` so items stay queued until the pane is idle).
    * Uses a deterministic `inputId`, atomic `CommandHooks.decided`, and `listenPaneLine: true`
-   * so consented pane wakes neither double-type across a crash nor reset the self-wake streak.
+   * so pane wakes neither double-type across a crash nor reset the self-wake streak.
    */
   private async deliverListenPaneLine(
     target: string,

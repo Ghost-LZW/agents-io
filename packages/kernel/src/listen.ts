@@ -52,12 +52,12 @@ import type { LogFn, Outcome } from './gateway.js';
 import { agentSessionOf, type KernelWaits } from './waits.js';
 
 /*
- * Kernel side of wake, listen, timers, tell/ask, and echo-proved pane consent
+ * Kernel side of wake, listen, timers, tell/ask, and pane typing
  * (docs/design/agent-reach §13–§14; INVARIANTS RF-16, RF-17, WN-9, OV-4).
  */
 
 export interface TargetInfo {
-  /** True when the session is an observed/adopted terminal pane (typing into it needs its consent: self-made, or echo-proved). */
+  /** True when the session is a terminal the host did not start (an observed/adopted pane): items reach it typed into its pane (decision 85). */
   observed: boolean;
   /** True when agents-io projects turns for this target (hosted session, or adopted observed session with open lane). */
   projected?: boolean;
@@ -138,7 +138,7 @@ export interface KernelListenDeps {
     meta: RuleListenItemMeta,
     markDelivered: () => void,
   ): Promise<PushDeliveryOutcome>;
-  /** Type ONE framed line (≤ 200 chars) into a consenting observed pane (self-made listener or echo-proved) via the checked OV-4 path. */
+  /** Type ONE framed line (≤ 200 chars) into an observed pane via the checked OV-4 path (no consent needed, decision 85). */
   deliverPaneLine(target: string, line: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
   /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
   deliverExit?(target: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
@@ -185,9 +185,9 @@ function madeBy(o: Origin): string {
 }
 
 /**
- * Decision 27 + 68: whatever a session made for itself (a timer, a listener) is its own consent from
- * inside its terminal, whoever opened that terminal; `madeBy` of a session origin is the identity the
- * host or executor witnessed, never a claim.
+ * Whether a session made it (a timer) for itself: such a timer wakes it through the timer path and
+ * counts toward the self-wake cap (decision 68). `madeBy` of a session origin is the identity the host
+ * or executor witnessed, never a claim.
  */
 function madeBySelf(target: string, by: string | undefined): boolean {
   return by === `session:${target}`;
@@ -208,7 +208,11 @@ export class KernelListen {
       mayDeliverDirect: (target, item) => this.mayDeliverDirect(target, item),
       onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),
       ...(d.deliverTimerInput ? { onDeliverTimer: (item, timer, markDelivered) => this.handleDeliverTimer(item, timer, markDelivered) } : {}),
-      ...(d.deliverRuleItem ? { onDeliverRuleItem: (item, meta, markDelivered) => d.deliverRuleItem!(item.target, item, meta, markDelivered) } : {}),
+      ...(d.deliverRuleItem
+        ? {
+            onDeliverRuleItem: (item, meta, markDelivered) => this.handleDeliverRuleItem(item, meta, markDelivered),
+          }
+        : {}),
       onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
       onSelfWakeLimit: (target, count, pausedCount, trippedAt) => this.handleSelfWakeLimit(target, count, pausedCount, trippedAt),
       ...(d.onTimerChange ? { onTimerChange: (ev) => d.onTimerChange!(ev) } : {}),
@@ -652,23 +656,9 @@ export class KernelListen {
         return fail('shared_session', `${f.target} is a shared conversation; automatic wake delivery is refused (RF-16)`);
       }
     }
-    // Decision 27 + 68: a listener a session adds for itself needs no echo; anyone else's needs it on a terminal the host did not start.
-    const self = madeBySelf(f.target, actor);
-    if (channel.via === 'line') {
-      if (!self && !this.manager.isConsented(f.target, info?.pane)) {
-        return fail(
-          'consent_required',
-          `pane typing on ${f.target} requires echo-proved consent from inside that pane (run \`aio listen consent request ${f.target}\`, echo the code in that pane, then verify)`,
-        );
-      }
-    } else if (channel.via === 'input') {
-      if (info?.observed && !self && !this.manager.isConsented(f.target, info.pane)) {
-        return fail(
-          'consent_required',
-          `${f.target} is an observed terminal pane; typing into it requires echo-proved consent from inside that pane`,
-        );
-      }
-    } else if (channel.via === 'exit') {
+    // Decision 85: typing into a session needs no consent from it, whoever opened its terminal; who may
+    // add a listener at all is `checkAccess` above.
+    if (channel.via === 'exit') {
       if (info?.supportsExit === false) {
         return fail('not_yet', `exit wake channel is not supported on ${info.harnessKind ?? 'this harness'} yet; use \`input\`, \`wait\`, or \`queue\``);
       }
@@ -784,6 +774,7 @@ export class KernelListen {
   }
 
   // ---- Echo-proved pane typing consent (OV-4, RF-17) ----------------------
+  // Kept for compatibility: since decision 85 no delivery asks for it (`add`, `handlePushDeliver`, `mayDeliverDirect`).
 
   async consent(origin: Origin, f: ListenConsentRequest): Promise<Outcome> {
     const self = agentSessionOf(origin);
@@ -979,19 +970,32 @@ export class KernelListen {
   // ---- Internal delivery & wait integration -------------------------------
 
   /**
-   * Decision 27 + 68: whether `item` may be typed into `target` now without a push listener. Every
-   * session takes it the same way, whoever opened its terminal; the one physical difference is a
-   * terminal the host did not start, which takes only what it consented to from inside: a timer it
-   * armed for itself, and only while its lane is open on a live machine (a harness is never started
-   * for it). Anything else for such a terminal waits for a listener it added for itself or an echo-consented one, or `listen.next`.
+   * Decision 68 + 85: whether `item` may be handed to `target` now without a push listener. Every
+   * session takes it the same way, whoever opened its terminal, and no session has to consent to it.
+   * The one physical difference is a terminal the host did not start: it takes timers (its own, or
+   * the owner's) and the owner's `observe` rule items only while its lane is open on a live machine
+   * (a harness is never started for it), typed into its pane (`handleDeliverTimer`,
+   * `typeIntoPane`). A rule item that grants `answer` standing (`expect: "reply"`) needs its whole
+   * prompt, which one pane line cannot carry: for such a terminal it waits for `listen.next`.
    */
   private mayDeliverDirect(target: string, item: ListenItem): boolean {
     const info = this.d.targetInfo(target);
     if (info?.observed !== true) return true;
-    if (item.kind !== 'timer' || !item.timerId) return false;
-    if (!madeBySelf(target, this.manager.getTimer(item.timerId)?.madeBy)) return false;
+    if (item.kind === 'timer') {
+      if (!item.timerId) return false;
+    } else if (item.kind !== 'request' || item.expect !== 'none') {
+      return false;
+    }
     if ((info.projected ?? false) === false) return false;
     return this.d.isMachineLive ? this.d.isMachineLive(info.machine) : true;
+  }
+
+  /** A direct rule item: hosted input, or for a terminal the host did not start, one line typed into its pane (decision 85). */
+  private async handleDeliverRuleItem(item: ListenItem, meta: RuleListenItemMeta, markDelivered: () => void): Promise<PushDeliveryOutcome> {
+    if (this.d.targetInfo(item.target)?.observed !== true) return this.d.deliverRuleItem!(item.target, item, meta, markDelivered);
+    // RF-16, as on the hosted path: a shared conversation never takes a rule item.
+    if (this.d.isSharedSession(item.target)) return 'dead';
+    return this.typeIntoPane(item.target, [item], markDelivered);
   }
 
   private handleTimerFired(item: ListenItem, timer: ListenTimer): void {
@@ -1017,7 +1021,7 @@ export class KernelListen {
     const target = timer.target;
     const info = this.d.targetInfo(target);
     // Defense-in-depth (decision 27): re-check at delivery time; a refusal is `'deferred'` (never
-    // `'dropped'`) so the item stays pullable via `listen.next` or a consenting pane listener.
+    // `'dropped'`) so the item stays pullable via `listen.next` or a pane-typing listener.
     if (!this.mayDeliverDirect(target, item)) return 'deferred';
     if (!info && !this.d.knownTarget(target)) {
       this.emitUndeliverableNotice(timer, 'not_found');
@@ -1044,6 +1048,18 @@ export class KernelListen {
     }
 
     const isSelf = madeBySelf(target, timer.madeBy);
+    if (!isSelf && info?.observed === true) {
+      // Decision 85: a timer someone else (the owner) armed for a terminal the host did not start is typed
+      // into its pane as one framed line, like any item for it.
+      const outcome = await this.typeIntoPane(target, [item], () => {
+        markDelivered();
+      });
+      if (outcome === 'dead') {
+        this.emitUndeliverableNotice(timer, 'session_ended');
+        return { settled: 'dropped', reason: 'session_ended' };
+      }
+      return outcome;
+    }
     const max = this.manager.limits.maxConsecutiveSelfWakes;
     const streak = isSelf ? this.manager.getStreak(target) : undefined;
     if (isSelf && max > 0 && streak!.count >= max) {
@@ -1089,21 +1105,12 @@ export class KernelListen {
     const via = listener.channel.via;
 
     if (via === 'line' || (via === 'input' && info?.observed)) {
-      // OV-4 + Decision 27 + 68 + RF-17: type into a pane only with its consent from inside: a listener the
-      // session added for itself, or active echo-proved consent matching the current pane.
-      if (!madeBySelf(target, listener.madeBy) && !this.manager.isConsented(target, info?.pane)) return 'deferred';
-      if (this.d.isMachineLive && !this.d.isMachineLive(info?.machine)) return 'deferred';
-      if (!this.manager.hasLineQuota(target, info?.pane)) return 'deferred';
-      const line = formatListenLine(items);
       const ids = items.map((i) => i.id);
-      const outcome = await this.d.deliverPaneLine(target, line, items, () => {
+      const outcome = await this.typeIntoPane(target, items, () => {
         if (markDelivered) markDelivered(ids);
         else this.manager.markDelivered(ids);
       });
-      if (outcome === 'delivered') {
-        this.manager.bumpLineQuota(target, info?.pane);
-        this.recordObserveTyped(target, line.length, info?.pane, ids);
-      } else if (outcome === 'dead') {
+      if (outcome === 'dead') {
         for (const item of items) {
           if (item.kind === 'timer' && item.timerId) {
             const timer = this.manager.getTimer(item.timerId);
@@ -1127,6 +1134,25 @@ export class KernelListen {
     }
 
     return 'deferred';
+  }
+
+  /**
+   * OV-4 + RF-17 + decision 85: type `items` into `target`'s pane as ONE framed line (≤ 200 chars, no
+   * body), only while its machine is live and within the per-pane line quota; the pane path itself
+   * types only into an idle prompt (`deliverPaneLine` defers otherwise). No consent is asked of the
+   * session: who may send at all was decided when the item was accepted.
+   */
+  private async typeIntoPane(target: string, items: ListenItem[], markDelivered: () => void): Promise<PushDeliveryOutcome> {
+    const info = this.d.targetInfo(target);
+    if (this.d.isMachineLive && !this.d.isMachineLive(info?.machine)) return 'deferred';
+    if (!this.manager.hasLineQuota(target, info?.pane)) return 'deferred';
+    const line = formatListenLine(items);
+    const outcome = await this.d.deliverPaneLine(target, line, items, markDelivered);
+    if (outcome === 'delivered') {
+      this.manager.bumpLineQuota(target, info?.pane);
+      this.recordObserveTyped(target, line.length, info?.pane, items.map((i) => i.id));
+    }
+    return outcome;
   }
 
   private recordObserveTyped(target: string, chars: number, pane: ObservePane | undefined, itemIds: string[]): void {

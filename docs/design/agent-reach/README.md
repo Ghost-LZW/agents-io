@@ -1443,6 +1443,12 @@ and quoted as RF-10 requires (so an item can neither forge the frame nor carry a
 | (v) `input` | **No change.** WN-3's existing rules already cover a queued `system` input with a `cause`: never steered, never a person, never the owner. The item line is its text. |
 | (iv) `line` | **OV-4 is amended** (text below). OV-3 is **not** touched: an unadopted terminal is never typed into, so this channel is only for an adopted or pane-hosted session with pane input. A hand-opened terminal that was never adopted cannot have it — adoption is the person's act that gives agents-io the right to type at all, and this design does not widen that. |
 
+> **Superseded (owner decision of 2026-12-11, decision 85):** typing into a session needs no consent from
+> it, whoever opened its terminal and whoever attached the listener. The owner's sessions and rules deliver
+> into any of his sessions the same way: one framed line through the checked pane procedure, only while the
+> pane is idle and its machine is live, within `linePerHour`. Who may send at all is unchanged. The echo
+> proof below is kept for history; `listen.consent` remains on the wire and gates nothing (INVARIANTS RF-17).
+
 **How the consent is proven, given that a claim can be a lie.** §4.1's rule is that a mapping may
 add attribution or lower authority, never raise it. This channel would raise it: a liar who claims
 another agent's pane would get one line typed into *that* agent's terminal. So consent is the one

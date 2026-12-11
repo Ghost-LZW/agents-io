@@ -39,8 +39,8 @@ import {
  * - Long-poll `next()` leaves items pending if the caller disconnects before receiving them.
  * - Durable timers fire atomically (timer state + listen_item in one transaction), catching up
  *   immediately on startup after a crash or restart.
- * - Pane typing consent requires echo-proved challenge verification (`evidence: "echo"`), expires
- *   pending codes in 60 s, and revokes immediately.
+ * - Echo-proved pane consent records (`evidence: "echo"`, 60 s codes, immediate revoke) are kept for
+ *   the `listen.consent` method; since decision 85 they gate no delivery.
  */
 
 export type ListenLimits = {
@@ -1693,7 +1693,7 @@ export class ListenManager {
       }
       firstPass = false;
 
-      // Phase 2 pre-check for observed-target timer items delivered through an echo-consented listener.
+      // Phase 2 pre-check for observed-target timer items delivered through a pane-typing listener.
       const singleTimerItem = batch.length === 1 && batch[0]!.kind === 'timer' && batch[0]!.timerId ? batch[0]! : undefined;
       const singleTimer = singleTimerItem?.timerId ? this.getTimer(singleTimerItem.timerId) : undefined;
       const isSelfObservedTimer = singleTimer !== undefined && singleTimer.madeBy === `session:${target}`;

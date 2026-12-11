@@ -189,11 +189,10 @@ local ends (as the local principal)
                 wait [--timeout <dur>] [--for kinds] [--target <key>] [--child <key>] [--max <n>] [--json]
                 add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--id <id>] [--json]
                 status [--target <key>] [--all] [--json] | stop <id> [--json]
-                consent (request|status|revoke) <target> | consent verify <target> <code> [--json]
                 timer add <target> <delay> <note…> [--id <id>] | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
-                                                                       pane typing (line/observed input): no consent for your own listener, else echo-proved from inside that pane)
+                                                                       a hand-opened terminal is typed into (line/input) as one line while idle, no consent asked)
   aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
                                                                       (answers an open request as owner, or as a delegated agent session under a rule grant;
                                                                        --always: owner-only allow for the rest of the session; --pass-on: delegated agent

@@ -164,19 +164,16 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
        aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
        aio listen (status | list) [<target>] [--all] [--json]
        aio listen stop <listenerId> [--json]
-       aio listen consent (request | status | revoke) <target> | consent verify <target> <code> [--json]
        aio listen timer …   (as aio timer)
   receive what is sent to you (tells, asks, answers, child session events, timers); <target> defaults
   to your session; next claims pending items (--wait or --timeout long-polls, exit 124 when nothing came);
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
-  listener lives (each listener's expiry: aio whoami --json); typing into a hand-opened terminal's pane
-  (line, input) needs no consent for a listener the session adds for itself, else echo-proved consent
-  from inside that pane (aio listen consent)`,
+  listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
+  (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent`,
   timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
        aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
   a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time),
-  in any terminal, also one a person opened by hand; a timer you set with --target for a hand-opened
-  terminal types into it only after aio listen consent there, otherwise it waits for aio listen --once;
+  in any terminal, also one a person opened by hand (typed into it while it is idle);
   wakes by your own timers and schedules count toward the self-wake cap, reset when a person or an
   outside event reaches you (count and cap: aio whoami --json)`,
   wait: `usage: aio wait <child> [--for needs_you,turn,finished] [--until turn|end] [--timeout <dur>] [--detach] [--id <id>] [--json]

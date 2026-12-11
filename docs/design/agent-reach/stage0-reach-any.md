@@ -304,6 +304,11 @@ requires `executors.local` enabled.
 
 ## 4. Being asked (decision 27)
 
+> **Superseded in part (owner decision of 2026-12-11, decision 85):** typing into an adopted hand-opened
+> terminal needs no echo consent: anyone who may send to it (the session itself, the owner's sessions and
+> rules) is typed in as one framed line while the pane is idle on a live machine, within `linePerHour`
+> (INVARIANTS RF-17). The rest of this section (adoption, pull, `not_answerable`) stands.
+
 Nothing is typed into a hand-opened terminal unless that session consented from inside. The pieces exist;
 nothing is added except one refusal and two small fixes so unadopted hand-opened askers and waiters work end
 to end.
