@@ -1732,8 +1732,8 @@ export class ExecutorHost {
     const row = this.sessionByBid(f.bid);
     if (!row) return;
     if (row.machine_id !== link.machineId || row.tenant !== TENANT) return this.bidMismatch(link, f.bid);
-    const r = this.route(f.bid)!;
-    if (!r.session) return;
+    const r = this.routes.get(f.bid);
+    if (!r?.session) return;
     const key = ephKey(f.e);
     let waiting = 0;
     for (let i = r.queue.length - 1; i >= 0; i--) {
