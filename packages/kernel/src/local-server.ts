@@ -804,13 +804,6 @@ export class FrameConn implements Peer {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
     }
-    if (f.type === 'request.appointed.reply') {
-      return this.result(f.id, {
-        ok: false,
-        code: 'forbidden',
-        message: 'request.appointed.reply requires a session-token connection for the appointed delegate session',
-      });
-    }
     // A caller that waits on the session it creates: this connection waits (connection-scoped), the rest is the method's.
     if (f.type === 'session.create' && f.callerWaits === true && f.input !== undefined) {
       let createdKey: string | undefined;

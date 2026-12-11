@@ -750,7 +750,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(badAdd.code).toBe(65);
   });
 
-  it('migrateLegacyAppointments enforces scope/timeout invariants, preserves OR scope semantics, and orphaned config tombstones allow ID reuse #RQ-6 #RQ-7 #TS-7', async () => {
+  it('migrateLegacyAppointments enforces scope/timeout invariants, keeps an either-or scope as two ordinary rules, migrates rules older appointments wrote (decision 86), and orphaned config tombstones allow ID reuse #RQ-6 #RQ-7 #TS-7', async () => {
     const dir = tmp('aio-rules-mig-tomb-');
     const rawWithCfg = {
       policy: { owners: ['fake:alice'] },
@@ -859,6 +859,21 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       1006,
     );
 
+    // A rule an older `appointments.add` wrote (`legacy_appointment_id` set; one scope naming sessions and agents).
+    w1.gw.records.db
+      .prepare(
+        `INSERT INTO io_rules (id, source, label, enabled, priority, on_json, when_json, steps_json,
+           created_by, created_at, expires_at, revoked_at, revoked_by, legacy_appointment_id)
+         VALUES (?, 'runtime', NULL, 1, 0, ?, ?, ?, 'fake:alice', 1100, NULL, NULL, NULL, ?)`,
+      )
+      .run(
+        'old-apt',
+        JSON.stringify(['request']),
+        JSON.stringify({ sessions: ['worker:2'], agents: ['old-agent'], kinds: ['question'], maxRisk: 'low' }),
+        JSON.stringify([{ after: 0, target: { kind: 'agent', sessionKey: 'helper:main' }, standing: 'answer', timeout: 60_000 }]),
+        'old-apt',
+      );
+
     await w1.stop();
 
     // Restart daemon with `ephemeral-cfg` REMOVED from config
@@ -867,8 +882,9 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
 
     const listedAll = await c2.rulesList({ includeAll: true });
     const listedIds = listedAll.rules.map((r) => r.id);
-    // Valid OR-scope appointment migrated; all 6 invalid legacy rows were skipped
+    // Valid OR-scope appointment migrated as two ordinary rules (decision 86); all 6 invalid legacy rows were skipped
     expect(listedIds).toContain('or-scope-apt');
+    expect(listedIds).toContain('or-scope-apt.agents');
     expect(listedIds).not.toContain('bad-wild-apt');
     expect(listedIds).not.toContain('bad-empty-scope');
     expect(listedIds).not.toContain('bad-timeout-low');
@@ -879,8 +895,8 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     const migratedWire = listedAll.rules.find((r) => r.id === 'or-scope-apt') as Record<string, unknown>;
     expect(migratedWire.legacyAppointmentId).toBeUndefined();
 
-    // OR semantics preserved for migrated legacy appointment:
-    // matches when ONLY `sessionKey` matches (`agent` does NOT match `other-agent`)
+    // The appointment's either-or scope holds as two ordinary rules (their conditions all hold):
+    // the first matches when ONLY `sessionKey` matches (`agent` does NOT match `other-agent`)
     const bySession = await c2.rulesTest({
       event: 'request',
       sessionKey: 'worker:1',
@@ -891,7 +907,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     });
     expect(bySession.plan.agentAnswerSteps.map((s) => s.ruleId)).toEqual(['or-scope-apt']);
 
-    // AND matches when ONLY `agent` matches (`sessionKey` does NOT match `worker:1`)
+    // and the second when ONLY `agent` matches (`sessionKey` does NOT match `worker:1`)
     const byAgent = await c2.rulesTest({
       event: 'request',
       sessionKey: 'other:9',
@@ -900,7 +916,27 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       riskLevel: 'low',
       isOwner: true,
     });
-    expect(byAgent.plan.agentAnswerSteps.map((s) => s.ruleId)).toEqual(['or-scope-apt']);
+    expect(byAgent.plan.agentAnswerSteps.map((s) => s.ruleId)).toEqual(['or-scope-apt.agents']);
+    expect(listedAll.rules.find((r) => r.id === 'or-scope-apt')?.when).toEqual({ sessions: ['worker:1'], kinds: ['question'], maxRisk: 'low' });
+    expect(listedAll.rules.find((r) => r.id === 'or-scope-apt.agents')?.when).toEqual({ agents: ['other-agent'], kinds: ['question'], maxRisk: 'low' });
+
+    // The rule an older `appointments.add` wrote is an ordinary rule now: no appointment mark, split the same way.
+    const oldRows = w2.gw.records.db
+      .prepare("SELECT id, legacy_appointment_id AS legacy, when_json FROM io_rules WHERE id IN ('old-apt', 'old-apt.agents') ORDER BY id")
+      .all() as Array<{ id: string; legacy: string | null; when_json: string }>;
+    expect(oldRows.map((r) => [r.id, r.legacy, JSON.parse(r.when_json)])).toEqual([
+      ['old-apt', null, { sessions: ['worker:2'], kinds: ['question'], maxRisk: 'low' }],
+      ['old-apt.agents', null, { agents: ['old-agent'], kinds: ['question'], maxRisk: 'low' }],
+    ]);
+    const oldByAgent = await c2.rulesTest({
+      event: 'request',
+      sessionKey: 'other:9',
+      agent: 'old-agent',
+      requestKind: 'question',
+      riskLevel: 'low',
+      isOwner: true,
+    });
+    expect(oldByAgent.plan.agentAnswerSteps.map((s) => s.ruleId)).toEqual(['old-apt.agents']);
 
     // Orphaned tombstone `ephemeral-cfg` is NOT visible in `--all` AND no longer blocks `rules.add` ID reuse
     expect(listedIds).not.toContain('ephemeral-cfg');

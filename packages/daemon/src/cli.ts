@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -149,18 +149,11 @@ local ends (as the local principal)
                                                                        --by-agent: list decisions answered by delegate agents;
                                                                        overturn: record owner correction/override of an agent-answered decision;
                                                                        --json: { requests, parked? } / { decisions } / overturn result; 65 not_found, 69 older daemon, 77 not allowed)
-  aio appoint   add --delegate <sessionKey> (--agent <name>… | --session <key>…) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]
-  aio appoint   list [--all] [--json] | remove <id> [--json]
-                                                                      (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
-                                                                       aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
   aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--in-terminal] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
-  aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
-                                                                      (from an appointed delegate session: answer or pass up a delegated request using its single-use review token;
-                                                                       65 bad_request/review_expired/decision_not_allowed, 69 older daemon, 77 forbidden)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
@@ -493,14 +486,12 @@ const EXAMPLES: Record<string, string[]> = {
   dispatched: ['aio dispatched --by s:coder:abc123 --json', 'aio dispatched --of run:fix-1 --json', 'aio dispatched --orphaned'],
   deliveries: ['aio deliveries --session local:main --json', 'aio deliveries --request req_1 --limit 20'],
   requests: ['aio requests --json', 'aio requests --by-agent --since 24h --json', 'aio requests overturn s:worker req_1 --deny --note "revert change"'],
-  appoint: ['aio appoint add --delegate s:reviewer --agent worker --kinds question,file_change --max-risk medium --timeout 60s', 'aio appoint list --json', 'aio appoint remove apt_1'],
   rules: [
     'aio rules list --json',
     'aio rules add --id owner-ch --on request --channel chat-channel --after 30s --json',
     'aio rules test --event request --agent worker --req-kind tool_approval --risk low --json',
     'aio rules remove owner-ch',
   ],
-  request: ['aio request reply --token rv_… --allow --note "checked diff"', 'aio request reply --token rv_… --pass-up --note "needs owner sign-off"'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
@@ -765,8 +756,6 @@ export function parseCli(argv: string[]): CliArgs {
         delegate: { type: 'string' },
         kinds: { type: 'string' },
         'max-risk': { type: 'string' },
-        token: { type: 'string' },
-        'pass-up': { type: 'boolean' },
         'pass-on': { type: 'boolean' },
         'by-agent': { type: 'boolean' },
         since: { type: 'string' },
@@ -2893,19 +2882,6 @@ export function formatAppointedDecisionLines(r: AppointedDecisionsListAnswer): s
   });
 }
 
-export function formatAppointmentLines(r: AppointmentsListAnswer): string[] {
-  if (r.appointments.length === 0) return ['(no appointments)'];
-  return r.appointments.map((apt: Appointment) => {
-    const status = apt.revokedAt !== undefined ? 'revoked' : apt.expiresAt !== undefined && apt.expiresAt <= Date.now() ? 'expired' : apt.enabled ? 'active' : 'disabled';
-    const targets = [
-      ...(apt.scope.sessions?.map((s) => `session:${s}`) ?? []),
-      ...(apt.scope.agents?.map((a) => `agent:${a}`) ?? []),
-    ].join(',');
-    const exp = apt.expiresAt !== undefined ? ` exp:${new Date(apt.expiresAt).toISOString()}` : '';
-    return `${apt.id}\t${apt.source}\t${status}\tdelegate:${apt.delegate.sessionKey}\ttargets:${targets}\tkinds:${apt.scope.kinds.join(',')}\tmaxRisk:${apt.scope.maxRisk}\ttimeout:${apt.timeoutMs}ms${exp}`;
-  });
-}
-
 async function appointedSupported(client: LocalClient): Promise<boolean> {
   try {
     const f = await client.features();
@@ -3100,155 +3076,6 @@ async function requestsCmd(a: CliArgs): Promise<number> {
   } finally {
     client.close();
   }
-}
-
-const VALID_APPOINT_KINDS = new Set<AppointmentRequestKind>(['tool_approval', 'file_change', 'question', 'elicitation']);
-
-async function runAppointCommand(argv: string[]): Promise<number> {
-  let parsed;
-  try {
-    parsed = parseArgs({
-      args: argv,
-      allowPositionals: true,
-      options: {
-        config: { type: 'string' },
-        'env-file': { type: 'string' },
-        socket: { type: 'string' },
-        delegate: { type: 'string' },
-        agent: { type: 'string', multiple: true },
-        session: { type: 'string', multiple: true },
-        kinds: { type: 'string' },
-        'max-risk': { type: 'string' },
-        timeout: { type: 'string' },
-        for: { type: 'string' },
-        id: { type: 'string' },
-        all: { type: 'boolean' },
-        json: { type: 'boolean' },
-        help: { type: 'boolean', short: 'h' },
-      },
-    });
-  } catch (e) {
-    throw new ConfigError((e as Error).message);
-  }
-  const values = parsed.values;
-  const [, sub = 'list', ...rest] = parsed.positionals;
-  const usage =
-    'usage:\n' +
-    '  aio appoint add --delegate <sessionKey> (--agent <name>... | --session <key>...) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]\n' +
-    '  aio appoint list [--all] [--json]\n' +
-    '  aio appoint remove <id> [--json]';
-  if (values.help) {
-    console.log(usage);
-    return 0;
-  }
-  const a: CliArgs = {
-    cmd: 'appoint',
-    values: values as Record<string, string | boolean | string[] | undefined>,
-    rest: [sub, ...rest],
-  };
-  let client: LocalClient;
-  try {
-    client = await connectReach(a);
-  } catch (e) {
-    if (e instanceof CommandError) {
-      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
-        return emitCliError(a, e, 77);
-      }
-      return emitCliError(a, e);
-    }
-    throw e;
-  }
-  try {
-    try {
-      switch (sub) {
-        case 'list':
-        case 'ls': {
-          if (rest.length > 0) throw new ConfigError('usage: aio appoint list [--all] [--json]');
-          const r = await client.appointmentsList({ ...(values.all === true ? { includeAll: true } : {}) });
-          if (values.json) console.log(JSON.stringify(r, null, 2));
-          else for (const line of formatAppointmentLines(r)) console.log(line);
-          return 0;
-        }
-        case 'add': {
-          if (rest.length > 0) throw new ConfigError(usage);
-          const delegateKey = typeof values.delegate === 'string' ? values.delegate.trim() : '';
-          if (!delegateKey) throw new ConfigError('aio appoint add: --delegate <sessionKey> is required');
-          const agents = (Array.isArray(values.agent) ? values.agent : [])
-            .flatMap((v) => v.split(','))
-            .map((s) => s.trim())
-            .filter(Boolean);
-          const sessions = (Array.isArray(values.session) ? values.session : [])
-            .flatMap((v) => v.split(','))
-            .map((s) => s.trim())
-            .filter(Boolean);
-          if (agents.length === 0 && sessions.length === 0) {
-            throw new ConfigError('aio appoint add: at least one --agent <name> or --session <key> is required');
-          }
-          const kindsRaw = typeof values.kinds === 'string' ? values.kinds : '';
-          const kindsList = kindsRaw.split(',').map((s) => s.trim()).filter(Boolean);
-          if (kindsList.length === 0) {
-            throw new ConfigError('aio appoint add: --kinds <k1,k2> is required (tool_approval, file_change, question, elicitation)');
-          }
-          const kinds: AppointmentRequestKind[] = [];
-          for (const k of kindsList) {
-            if (!VALID_APPOINT_KINDS.has(k as AppointmentRequestKind)) {
-              throw new ConfigError(`aio appoint add: invalid kind ${JSON.stringify(k)} (allowed: tool_approval, file_change, question, elicitation)`);
-            }
-            if (!kinds.includes(k as AppointmentRequestKind)) kinds.push(k as AppointmentRequestKind);
-          }
-          const maxRiskRaw = typeof values['max-risk'] === 'string' ? values['max-risk'].trim() : undefined;
-          if (maxRiskRaw !== undefined && maxRiskRaw !== 'low' && maxRiskRaw !== 'medium') {
-            throw new ConfigError('aio appoint add: --max-risk must be "low" or "medium"');
-          }
-          const timeoutMs = typeof values.timeout === 'string' ? parseDuration(values.timeout) : undefined;
-          const ttlMs = typeof values.for === 'string' ? parseDuration(values.for) : undefined;
-          const draft: AppointmentDraft = {
-            ...(typeof values.id === 'string' && values.id.trim() ? { id: values.id.trim() } : {}),
-            delegate: { sessionKey: delegateKey },
-            scope: {
-              ...(sessions.length > 0 ? { sessions: [...new Set(sessions)] } : {}),
-              ...(agents.length > 0 ? { agents: [...new Set(agents)] } : {}),
-              kinds,
-              ...(maxRiskRaw !== undefined ? { maxRisk: maxRiskRaw as AppointmentMaxRisk } : {}),
-            },
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-            ...(ttlMs !== undefined ? { ttlMs } : {}),
-          };
-          const apt = await client.appointmentsAdd(draft);
-          if (values.json) console.log(JSON.stringify(apt, null, 2));
-          else console.log(`${apt.id}\tdelegate:${apt.delegate.sessionKey}\tkinds:${apt.scope.kinds.join(',')}\tmaxRisk:${apt.scope.maxRisk}`);
-          return 0;
-        }
-        case 'remove':
-        case 'rm': {
-          if (rest.length !== 1 || !rest[0]?.trim()) throw new ConfigError('usage: aio appoint remove <id> [--json]');
-          const r = await client.appointmentsRemove(rest[0]!);
-          if (values.json) console.log(JSON.stringify(r, null, 2));
-          else console.log(r.removed ? `removed ${rest[0]}` : `no active appointment ${rest[0]}`);
-          return r.removed ? 0 : 1;
-        }
-        default:
-          throw new ConfigError(`unknown appoint subcommand ${JSON.stringify(sub)} (add, list, remove)`);
-      }
-    } catch (e) {
-      if (!(e instanceof CommandError)) throw e;
-      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
-        if (!(await appointedSupported(client))) return 69;
-        return emitCliError(a, e, 65);
-      }
-      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
-      if (e.code === 'bad_request' || e.code === 'conflict') return emitCliError(a, e, 65);
-      return emitCliError(a, e);
-    }
-  } finally {
-    client.close();
-  }
-}
-
-async function appointCmd(a: CliArgs): Promise<number> {
-  // Fallback when invoked through COMMANDS directly; `main` routes `appoint` to `runAppointCommand`.
-  const argv = ['appoint', ...a.rest];
-  return runAppointCommand(argv);
 }
 
 const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice', 'machine']);
@@ -3876,96 +3703,6 @@ async function rulesCmd(a: CliArgs): Promise<number> {
   // Fallback when invoked through COMMANDS directly; `main` routes `rules` to `runRulesCommand`.
   const argv = ['rules', ...a.rest];
   return runRulesCommand(argv);
-}
-
-async function requestCmd(a: CliArgs): Promise<number> {
-  const usage = 'usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]';
-  const [sub, ...extra] = a.rest;
-  if (sub !== 'reply') throw new ConfigError(usage);
-  const reviewToken = str(a, 'token')?.trim();
-  if (!reviewToken) throw new ConfigError(`${usage}: --token is required`);
-  const allow = a.values.allow === true;
-  const deny = a.values.deny === true;
-  const choose = str(a, 'choose');
-  const text = str(a, 'text');
-  const passUp = a.values['pass-up'] === true;
-  const note = str(a, 'note');
-  const modes = [allow, deny, choose !== undefined, text !== undefined, passUp].filter(Boolean).length;
-  if (modes !== 1) {
-    throw new ConfigError(`${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-up`);
-  }
-  if (extra.length > 0 && !deny) throw new ConfigError(usage);
-
-  let args: AppointedReplyArgs;
-  if (passUp) {
-    args = { reviewToken, action: 'pass_up', ...(note !== undefined ? { note } : {}) };
-  } else {
-    let decision: Decision;
-    if (allow) {
-      decision = { kind: 'allow_once' };
-    } else if (deny) {
-      decision = { kind: 'deny', ...(extra.length > 0 ? { message: extra.join(' ') } : {}) };
-    } else if (choose !== undefined) {
-      decision = { kind: 'answer', answers: { '*choose': choose } };
-    } else {
-      const rawText = text!;
-      if (rawText.trim().startsWith('{')) {
-        try {
-          const parsed = JSON.parse(rawText) as unknown;
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new ConfigError('aio request reply: --text JSON must be an object keyed by question id');
-          }
-          decision = { kind: 'answer', answers: parsed as Record<string, string | string[]> };
-        } catch (e) {
-          if (e instanceof ConfigError) throw e;
-          throw new ConfigError('aio request reply: --text must be plain text or a JSON object');
-        }
-      } else {
-        decision = { kind: 'answer', answers: { '*': rawText } };
-      }
-    }
-    args = { reviewToken, action: 'answer', decision, ...(note !== undefined ? { note } : {}) };
-  }
-
-  let client: LocalClient;
-  try {
-    client = await connectReach(a);
-  } catch (e) {
-    if (e instanceof CommandError) {
-      if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'unproven' || e.code === 'hosted') {
-        return emitCliError(a, e, 77);
-      }
-      return emitCliError(a, e);
-    }
-    throw e;
-  }
-  try {
-    try {
-      const r: AppointedReplyResult = await client.requestAppointedReply(args);
-      if (a.values.json) console.log(JSON.stringify(r, null, 2));
-      else console.log(`${r.action}\t${r.sessionKey}\t${r.requestId}`);
-      return 0;
-    } catch (e) {
-      if (!(e instanceof CommandError)) throw e;
-      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'self_resolution_forbidden') {
-        return emitCliError(a, e, 77);
-      }
-      if (
-        e.code === 'grant_expired' ||
-        e.code === 'out_of_rule_scope' ||
-        e.code === 'review_expired' ||
-        e.code === 'out_of_appointment_scope' ||
-        e.code === 'decision_not_allowed' ||
-        e.code === 'high_risk_human_only' ||
-        e.code === 'bad_request'
-      ) {
-        return emitCliError(a, e, 65);
-      }
-      return emitCliError(a, e);
-    }
-  } finally {
-    client.close();
-  }
 }
 
 /**
@@ -6319,7 +6056,6 @@ async function answerCmd(a: CliArgs): Promise<number> {
         if (
           e.code === 'grant_expired' ||
           e.code === 'out_of_rule_scope' ||
-          e.code === 'review_expired' ||
           e.code === 'out_of_appointment_scope' ||
           e.code === 'decision_not_allowed' ||
           e.code === 'high_risk_human_only' ||
@@ -6402,7 +6138,6 @@ async function answerCmd(a: CliArgs): Promise<number> {
         if (
           e.code === 'grant_expired' ||
           e.code === 'out_of_rule_scope' ||
-          e.code === 'review_expired' ||
           e.code === 'out_of_appointment_scope' ||
           e.code === 'decision_not_allowed' ||
           e.code === 'high_risk_human_only'
@@ -7709,7 +7444,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, role: roleCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, role: roleCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {
@@ -8274,8 +8009,7 @@ async function runMain(argv: string[], env: NodeJS.ProcessEnv): Promise<number> 
   // The help needs no tenant.
   const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
   if (wanted !== undefined) cliTenant = await findTenant(wanted, argv, env);
-  // `aio appoint ...` and `aio rules ...` parse repeatable options without changing global single-string flags.
-  if (first === 'appoint') return runAppointCommand(argv);
+  // `aio rules ...` parses repeatable options without changing global single-string flags.
   if (first === 'rules') return runRulesCommand(argv);
   if (first === 'secret') return runSecretCommand(argv, env);
   if (first === 'pane') return runPaneCommand(argv, env);
@@ -8367,7 +8101,6 @@ export function exitCodeFor(e: unknown): number {
     [
       'grant_expired',
       'out_of_rule_scope',
-      'review_expired',
       'out_of_appointment_scope',
       'decision_not_allowed',
       'high_risk_human_only',

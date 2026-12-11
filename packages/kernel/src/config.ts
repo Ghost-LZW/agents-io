@@ -2342,12 +2342,15 @@ function resolveAgents(
     const agentRequests = validateRequestWaitPolicy(a.requests, `${where}.requests`, defaultExpireAfterMs);
     let toolNames: string[] | undefined;
     if (Array.isArray(a.tools)) {
+      // `reply_appointed_request` was the token-based answer of an appointment; an agent answers with
+      // `answer_request` now (decision 86). The old name keeps a config loading for one release.
+      const tools = a.tools.map((t) => (t === 'reply_appointed_request' ? 'answer_request' : t));
       const optInSet = new Set<string>(OPT_IN_TOOL_NAMES);
-      const unknown = catalog.open ? [] : a.tools.filter((t) => !catalog.names.includes(t) && !optInSet.has(t) && !catalog.off.has(t));
+      const unknown = catalog.open ? [] : tools.filter((t) => !catalog.names.includes(t) && !optInSet.has(t) && !catalog.off.has(t));
       if (unknown.length) fail(`${where}.tools: unknown tool ${unknown.map((t) => JSON.stringify(t)).join(', ')} (tools: ${catalog.names.join(', ')})`);
-      const off = a.tools.find((t) => catalog.off.has(t));
+      const off = tools.find((t) => catalog.off.has(t));
       if (off !== undefined) fail(`${where}.tools: ${JSON.stringify(off)} is a tool of module ${catalog.off.get(off)}, which is off`);
-      toolNames = [...new Set(a.tools)];
+      toolNames = [...new Set(tools)];
     }
     if (a.startupPolicy !== undefined) {
       const bad = badPaneStartupPolicy(a.startupPolicy);

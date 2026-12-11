@@ -1,19 +1,21 @@
-import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   ClientInput,
   prefaceContext,
   type AppointedDecision,
-  type Appointment,
   type BodyOf,
+  type ClientCommand,
   type Decision,
   type InputRecord,
   type OpenRequest,
   type Origin,
   type RequestChangeEvent,
   type RequestOverturnResult,
+  type RulesAddResult,
+  type RulesListResult,
+  type RulesRemoveResult,
 } from '@agents-io/protocol';
-import { LocalClient, requestAppointedReply, validateHostAgentResolver } from '@agents-io/kernel';
+import { LocalClient, validateHostAgentResolver } from '@agents-io/kernel';
 import { FakeChannel, defaultChannelCaps, type FakeTurnApi, type FakeTurnScript } from '@agents-io/testkit';
 import { commandHelp } from '../src/cli.js';
 import { resolveConfig } from '../src/defaults.js';
@@ -21,7 +23,11 @@ import { cli } from './cli-helpers.js';
 import { cleanups, daemon, tmp, until, type World } from './helpers.js';
 import { mcpCall, mcpTools } from './output-tools-helpers.js';
 
-const sha256Hex = (s: string) => createHash('sha256').update(s).digest('hex');
+/*
+ * Appointments are ordinary IO rules (decision 86): a config `policy.appointments` entry `X` is the rule
+ * `legacy:appoint:X`, a runtime one is the rule of its id, and the appointed agent answers with the ordinary tool
+ * (`aio answer`, `answer_request`, the session `resolve` command) like any agent a rule gave answer standing.
+ */
 
 async function untilAsync<T>(get: () => Promise<T | undefined | false>, ms = 3000): Promise<T> {
   const end = Date.now() + ms;
@@ -33,10 +39,27 @@ async function untilAsync<T>(get: () => Promise<T | undefined | false>, ms = 300
   }
 }
 
-const extractReviewToken = (text: string): string => {
-  const m = text.match(/rv_[a-f0-9]{48}/);
-  if (!m) throw new Error(`no review token in prompt: ${text.slice(0, 200)}`);
-  return m[0];
+/** The request a rule step routed to an agent, read from its review prompt (`Asking session: …`, `Request ID: …`). */
+const askedOf = (text: string): { sessionKey: string; requestId: string } => {
+  const sessionKey = /^Asking session: (\S+)/m.exec(text)?.[1];
+  const requestId = /^Request ID: (\S+)/m.exec(text)?.[1];
+  if (!sessionKey || !requestId) throw new Error(`no asked request in prompt: ${text.slice(0, 200)}`);
+  return { sessionKey, requestId };
+};
+
+/** The ordinary answer of an agent a rule gave answer standing (`#IR-3`). */
+const answerCmd = (asked: { sessionKey: string; requestId: string }, decision: Decision, note?: string): ClientCommand =>
+  ({ type: 'resolve', sessionKey: asked.sessionKey, requestId: asked.requestId, decision, ...(note !== undefined ? { note } : {}) }) as unknown as ClientCommand;
+
+/** The ordinary pass-on of an agent a rule gave answer standing. */
+const passOnCmd = (asked: { sessionKey: string; requestId: string }, note?: string): ClientCommand =>
+  ({ type: 'resolve', sessionKey: asked.sessionKey, requestId: asked.requestId, passOn: true, ...(note !== undefined ? { note } : {}) }) as unknown as ClientCommand;
+
+/** A review prompt carries no legacy token and no deprecated reply section (decision 86). */
+const expectNoToken = (text: string): void => {
+  expect(text).not.toMatch(/rv_[a-f0-9]{48}/);
+  expect(text).not.toContain('Legacy compatibility reply');
+  expect(text).not.toContain('aio request reply');
 };
 
 const promptTextOf = (t: FakeTurnApi): string =>
@@ -79,11 +102,11 @@ async function cliAsSession(token: string, argv: string[]) {
 
 const ctx = (dir: string) => ({ env: {}, baseDir: dir, cwd: dir });
 
-describe('Part B: appointed agents — real second-session integration, CLI, overturn, and refusal matrix #RQ-6 #RQ-8 #RQ-1 #RS-7 #FD-5', () => {
-  it('B1: scoped answer via config + runtime appointment, CLI (appoint, request reply, requests --by-agent), real second session RPC, audit & feed notice, token hash hygiene #IR-5 #RQ-8 #RQ-1 #FD-5', async () => {
+describe('Part B: appointed agents as ordinary rules (decision 86) — real second-session integration, CLI, overturn, and refusal matrix #RQ-6 #RQ-8 #RQ-1 #RS-7 #FD-5', () => {
+  it('B1: scoped answer via config appointment + runtime rule, CLI (rules add/list/remove, answer, requests --by-agent), real second session RPC, rule attribution, audit & feed notice, no review token #IR-3 #IR-5 #RQ-8 #RQ-1 #FD-5', async () => {
     const workerDecisions: Array<{ id: string; decision: Decision }> = [];
     const delegateSeenInputs: InputRecord[] = [];
-    const capturedTokens: string[] = [];
+    const delegatePrompts: string[] = [];
     let workerTurnCount = 0;
     let delegateClient!: LocalClient;
     let delegateToken!: string;
@@ -95,7 +118,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       if (sk === 's:worker') {
         workerTurnCount++;
         if (workerTurnCount === 1) {
-          // 1) Low-risk question answered via real session-RPC LocalClient.requestAppointedReply (static config appointment).
+          // 1) Low-risk question answered via the real session-token RPC `resolve` (static config appointment).
           t.emit({
             t: 'request.opened',
             requestId: 'q-env-1',
@@ -113,7 +136,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
           return;
         }
         if (workerTurnCount === 2) {
-          // 2) Medium-risk workspace file_change answered via CLI `aio request reply` (runtime appointment).
+          // 2) Medium-risk workspace file_change answered via CLI `aio answer` (runtime rule from `aio rules add`).
           t.emit({
             t: 'request.opened',
             requestId: 'fc-readme-2',
@@ -136,24 +159,23 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
 
       if (sk === 's:delegate') {
         delegateSeenInputs.push(t.inputs[0]!);
-        const token = extractReviewToken(text);
-        capturedTokens.push(token);
+        delegatePrompts.push(text);
+        expectNoToken(text);
 
         if (text.includes('Request ID: q-env-1')) {
-          // Verify DB stores ONLY sha256(token), never raw token, while active!
+          // A config appointment is the ordinary rule `legacy:appoint:<id>`: the prompt is an IO rule review and no
+          // review token hash is written while the grant is active.
+          expect(text).toContain('[IO Rule Agent Review — rule legacy:appoint:cfg-q-low step 0, authorized by fake:alice]');
+          expect(askedOf(text)).toEqual({ sessionKey: 's:worker', requestId: 'q-env-1' });
           const waitRow = w.gw.records.db
             .prepare('SELECT state, review_token_hash FROM request_wait_state WHERE session_key = ? AND request_id = ?')
             .get('s:worker', 'q-env-1') as { state: string; review_token_hash: string | null } | undefined;
           expect(waitRow?.state).toBe('pending_agent');
-          expect(waitRow?.review_token_hash).toBe(sha256Hex(token));
-          expect(waitRow?.review_token_hash).not.toContain(token);
+          expect(waitRow?.review_token_hash).toBeNull();
 
-          const res = await delegateClient.requestAppointedReply({
-            reviewToken: token,
-            action: 'answer',
-            decision: { kind: 'answer', answers: { env: 'staging' } },
-            note: 'Staging is the default non-prod target',
-          });
+          const res = await delegateClient.command(
+            answerCmd(askedOf(text), { kind: 'answer', answers: { env: 'staging' } }, 'Staging is the default non-prod target'),
+          );
           expect(res).toEqual({
             ok: true,
             action: 'answer',
@@ -166,14 +188,14 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         }
 
         if (text.includes('Request ID: fc-readme-2')) {
-          // Use the real CLI `aio request reply` with the delegate's session token!
+          expect(text).toContain('[IO Rule Agent Review — rule rt-fc-med step 0, authorized by ');
+          // The ordinary CLI `aio answer` with the delegate's session token.
           const cliRes = await cliAsSession(delegateToken, [
-            'request',
-            'reply',
+            'answer',
             '--socket',
             socketPath,
-            '--token',
-            token,
+            's:worker',
+            'fc-readme-2',
             '--allow',
             '--note',
             'Workspace README badge edit verified',
@@ -238,7 +260,14 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await owner.createSession({ sessionKey: 's:delegate', agent: 'reviewer' });
     ({ client: delegateClient, token: delegateToken } = await connectSessionClient(w, 's:delegate', 'reviewer'));
 
-    // Config appointment is listed.
+    // The config appointment is the ordinary rule `legacy:appoint:cfg-q-low`, and the `appointments.list` alias still
+    // shows it under its own id.
+    const rulesInit = await owner.rulesList();
+    expect(rulesInit.rules.find((r) => r.id === 'legacy:appoint:cfg-q-low')).toMatchObject({
+      on: ['request'],
+      when: { agents: ['worker'], kinds: ['question'], maxRisk: 'low' },
+      steps: [{ target: { kind: 'agent', sessionKey: 's:delegate' }, standing: 'answer' }],
+    });
     const listedInit = await owner.appointmentsList();
     expect(listedInit.appointments).toEqual([
       expect.objectContaining({
@@ -263,7 +292,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await new Promise((r) => setTimeout(r, 80));
     expect(workerTurnCount).toBe(1);
 
-    // Log attribution carries `by.kind = 'agent'` (never owner standing).
+    // Log attribution carries `by.kind = 'agent'` (never owner standing) and the rule that gave the standing.
     const resolved1 = w.gw.hub.log
       .read('s:worker', 0)
       .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === 'q-env-1')
@@ -274,77 +303,79 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       by: {
         kind: 'agent',
         id: 'agent:reviewer',
-        where: 'appointed:s:delegate',
+        where: 'rule:legacy:appoint:cfg-q-low',
+        ruleId: 'legacy:appoint:cfg-q-low',
         appointedBy: 'fake:alice',
         appointmentId: 'cfg-q-low',
       },
       reason: 'appointed_agent',
     });
 
-    // Hygiene checks: channelContext never carries reviewToken or delegationChain; delegationChain is on InputRecord; raw token never in request_wait_state or worker events.
+    // Hygiene checks: channelContext never carries reviewToken or delegationChain; delegationChain is on InputRecord;
+    // no review token reaches the worker's events or any request_wait_state row.
     expect(delegateSeenInputs[0]!.delegationChain).toEqual(['s:worker']);
     expect(delegateSeenInputs[0]!.channelContext).toEqual({ channel: 'local' });
     expect('reviewToken' in delegateSeenInputs[0]!.channelContext).toBe(false);
     expect('delegationChain' in delegateSeenInputs[0]!.channelContext).toBe(false);
-    const workerRawLog = JSON.stringify(w.gw.hub.log.read('s:worker', 0));
-    expect(workerRawLog).not.toContain(capturedTokens[0]!);
-    const allWaitRowsJson = JSON.stringify(w.gw.records.db.prepare('SELECT * FROM request_wait_state').all());
-    expect(allWaitRowsJson).not.toContain(capturedTokens[0]!);
+    expect(JSON.stringify(w.gw.hub.log.read('s:worker', 0))).not.toMatch(/rv_[a-f0-9]{48}/);
+    const hashed = w.gw.records.db.prepare('SELECT COUNT(*) AS n FROM request_wait_state WHERE review_token_hash IS NOT NULL').get() as { n: number };
+    expect(Number(hashed.n)).toBe(0);
 
-    // Reusing the single-use reviewToken fails with `review_expired` (RQ-1).
+    // Re-answering the settled request gets `grant_expired` (RQ-1).
     await expect(
-      delegateClient.requestAppointedReply({
-        reviewToken: capturedTokens[0]!,
-        action: 'pass_up',
-      }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      delegateClient.command(passOnCmd({ sessionKey: 's:worker', requestId: 'q-env-1' })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
 
-    // Non-session-token owner connection cannot call `request.appointed.reply` (`forbidden`).
+    // An owner connection answers as the owner, never as the agent: it cannot pass on (`bad_request`).
     await expect(
-      owner.requestAppointedReply({
-        reviewToken: 'rv_000000000000000000000000000000000000000000000000',
-        action: 'pass_up',
-      }),
-    ).rejects.toMatchObject({ code: 'forbidden' });
+      owner.command(passOnCmd({ sessionKey: 's:worker', requestId: 'q-env-1' })),
+    ).rejects.toMatchObject({ code: 'bad_request' });
 
-    // Add a runtime appointment via CLI `aio appoint add`, list via `aio appoint list`, then trigger medium-risk file_change.
+    // Add a runtime rule giving `s:delegate` answer standing via CLI `aio rules add`, list it via `aio rules list`,
+    // then trigger a medium-risk file_change.
     const addCli = await cli([
-      'appoint',
+      'rules',
       'add',
       '--socket',
       socketPath,
       '--id',
       'rt-fc-med',
-      '--delegate',
-      's:delegate',
+      '--on',
+      'request',
       '--session',
       's:worker',
       '--kinds',
       'file_change',
       '--max-risk',
       'medium',
+      '--delegate',
+      's:delegate',
+      '--standing',
+      'answer',
       '--timeout',
       '30s',
       '--json',
     ]);
     expect(addCli.code).toBe(0);
-    const addedApt = JSON.parse(addCli.out) as Appointment;
-    expect(addedApt).toMatchObject({
+    const added = JSON.parse(addCli.out) as RulesAddResult;
+    expect(added.rule).toMatchObject({
       id: 'rt-fc-med',
       source: 'runtime',
-      delegate: { sessionKey: 's:delegate' },
-      scope: { sessions: ['s:worker'], kinds: ['file_change'], maxRisk: 'medium' },
-      timeoutMs: 30_000,
+      on: ['request'],
+      when: { sessions: ['s:worker'], kinds: ['file_change'], maxRisk: 'medium' },
     });
+    expect(added.rule.steps).toHaveLength(1);
+    expect(added.rule.steps[0]).toMatchObject({ target: { kind: 'agent', sessionKey: 's:delegate' }, standing: 'answer', timeout: 30_000 });
 
-    const listCli = await cli(['appoint', 'list', '--socket', socketPath, '--json']);
+    const listCli = await cli(['rules', 'list', '--socket', socketPath, '--json']);
     expect(listCli.code).toBe(0);
-    expect((JSON.parse(listCli.out) as { appointments: Appointment[] }).appointments.map((a) => a.id)).toEqual([
-      'rt-fc-med',
-      'cfg-q-low',
-    ]);
+    expect((JSON.parse(listCli.out) as RulesListResult).rules.map((r) => r.id)).toEqual(
+      expect.arrayContaining(['rt-fc-med', 'legacy:appoint:cfg-q-low']),
+    );
+    // The `appointments.list` alias lists the ordinary rule too (runtime first).
+    expect((await owner.appointmentsList()).appointments.map((a) => a.id)).toEqual(['rt-fc-med', 'cfg-q-low']);
 
-    // Turn 2: worker opens medium-risk file_change -> delegate answers via CLI `aio request reply --allow`.
+    // Turn 2: worker opens medium-risk file_change -> delegate answers via CLI `aio answer --allow`.
     await owner.input('s:worker', 'edit readme');
     await until(() => workerDecisions.length === 2, 5000);
     await until(
@@ -353,6 +384,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     );
     expect(workerDecisions[1]).toEqual({ id: 'fc-readme-2', decision: { kind: 'allow_once' } });
     expect(workerTurnCount).toBe(2);
+    const resolved2 = w.gw.hub.log
+      .read('s:worker', 0)
+      .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === 'fc-readme-2')
+      ?.body as BodyOf<'request.resolved'>;
+    expect(resolved2.by).toMatchObject({ kind: 'agent', id: 'agent:reviewer', where: 'rule:rt-fc-med', ruleId: 'rt-fc-med', appointmentId: 'rt-fc-med' });
 
     // `appointed_decisions` table, LocalClient API, and CLI `aio requests --by-agent` all list both decisions.
     const byAgentRpc = await owner.requestsAppointedList({ sessionKey: 's:worker' });
@@ -383,15 +419,33 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(feedTexts.some((txt) => txt.includes('Target deploy environment?') && txt.includes('agent:reviewer') && txt.includes('cfg-q-low'))).toBe(true);
     expect(feedTexts.some((txt) => txt.includes('Update README.md badges') && txt.includes('agent:reviewer') && txt.includes('rt-fc-med'))).toBe(true);
 
-    // Runtime appointment removal via CLI `aio appoint remove` revokes it cleanly.
-    const rmCli = await cli(['appoint', 'remove', 'rt-fc-med', '--socket', socketPath, '--json']);
+    // Runtime rule removal via CLI `aio rules remove` revokes it cleanly.
+    const rmCli = await cli(['rules', 'remove', 'rt-fc-med', '--socket', socketPath, '--json']);
     expect(rmCli.code).toBe(0);
-    expect(JSON.parse(rmCli.out)).toMatchObject({ removed: true, appointment: { id: 'rt-fc-med', enabled: false } });
-    const afterRm = await owner.appointmentsList();
-    expect(afterRm.appointments.map((a) => a.id)).toEqual(['cfg-q-low']);
+    expect(JSON.parse(rmCli.out) as RulesRemoveResult).toMatchObject({ removed: true, rule: { id: 'rt-fc-med' } });
+    expect((await owner.rulesList()).rules.some((r) => r.id === 'rt-fc-med')).toBe(false);
+    expect((await owner.appointmentsList()).appointments.map((a) => a.id)).toEqual(['cfg-q-low']);
+
+    // The `appointments.add` alias for a scope naming sessions AND agents writes two ordinary rules (a rule's
+    // conditions all hold): `<id>` with the sessions and `<id>.agents` with the agents; removing `<id>` removes both.
+    await owner.appointmentsAdd({
+      id: 'rt-both',
+      delegate: { sessionKey: 's:delegate' },
+      scope: { sessions: ['s:worker'], agents: ['worker'], kinds: ['question'], maxRisk: 'low' },
+      timeoutMs: 30_000,
+    });
+    const bothRules = (await owner.rulesList()).rules;
+    const both = bothRules.find((r) => r.id === 'rt-both');
+    const bothAgents = bothRules.find((r) => r.id === 'rt-both.agents');
+    expect(both?.when).toMatchObject({ sessions: ['s:worker'], kinds: ['question'], maxRisk: 'low' });
+    expect(both?.when?.agents).toBeUndefined();
+    expect(bothAgents?.when).toMatchObject({ agents: ['worker'], kinds: ['question'], maxRisk: 'low' });
+    expect(bothAgents?.when?.sessions).toBeUndefined();
+    expect(await owner.appointmentsRemove('rt-both')).toMatchObject({ removed: true });
+    expect((await owner.rulesList()).rules.some((r) => r.id === 'rt-both' || r.id === 'rt-both.agents')).toBe(false);
   });
 
-  it('B2: pass_up with findings escalates to human with passUp.note in OpenRequest, aio requests, and feed.routes cards while preserving openedAt and turnKey #RQ-8 #FD-5', async () => {
+  it('B2: the ordinary pass-on with findings escalates to human with passUp.note in OpenRequest, aio requests, and feed.routes cards while preserving openedAt and turnKey #IR-3 #RQ-8 #FD-5', async () => {
     const workerDecisions: Decision[] = [];
     let delegateClient!: LocalClient;
     let initialOpenedAt = 0;
@@ -418,7 +472,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         return;
       }
       if (sk === 's:delegate') {
-        const token = extractReviewToken(text);
+        expectNoToken(text);
         // Wait a short beat so escalatedAt / waitingSince strictly advances past openedAt.
         const beforeRow = w.gw.records.db
           .prepare('SELECT opened_at, turn_key FROM request_wait_state WHERE session_key = ? AND request_id = ?')
@@ -427,11 +481,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         initialTurnKey = beforeRow.turn_key;
         await new Promise((r) => setTimeout(r, 25));
 
-        const res = await delegateClient.requestAppointedReply({
-          reviewToken: token,
-          action: 'pass_up',
-          note: 'Schema touches billing columns; needs owner sign-off.',
-        });
+        const res = await delegateClient.command(passOnCmd(askedOf(text), 'Schema touches billing columns; needs owner sign-off.'));
         expect(res).toEqual({
           ok: true,
           action: 'pass_up',
@@ -506,20 +556,18 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     const snap = w.gw.hub.snapshot('s:worker');
     expect(snap.pendingMeta?.['fc-passup-1']?.openedAt).toBe(initialOpenedAt);
     const afterRow = w.gw.records.db
-      .prepare('SELECT turn_key, opened_at, waiting_since, state, review_token_hash, pass_up_note FROM request_wait_state WHERE session_key = ? AND request_id = ?')
+      .prepare('SELECT turn_key, opened_at, waiting_since, state, pass_up_note FROM request_wait_state WHERE session_key = ? AND request_id = ?')
       .get('s:worker', 'fc-passup-1') as {
         turn_key: string;
         opened_at: number;
         waiting_since: number;
         state: string;
-        review_token_hash: string | null;
         pass_up_note: string | null;
       };
     expect(afterRow.turn_key).toBe(initialTurnKey);
     expect(afterRow.opened_at).toBe(initialOpenedAt);
     expect(afterRow.waiting_since).toBeGreaterThan(initialOpenedAt);
     expect(afterRow.state).toBe('open');
-    expect(afterRow.review_token_hash).toBeNull();
     expect(afterRow.pass_up_note).toBe('Schema touches billing columns; needs owner sign-off.');
 
     // CLI `aio requests` displays the pass-up findings note.
@@ -542,16 +590,15 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await until(() => dmBot.sent.some((s) => s.edits.length > 0), 3000);
   });
 
-  it('B3: timeout always passes up (withdrawing unstarted queued review input & expiring token), no-reply fallback clips output, and owner preemption cleans up #RQ-8 #RQ-1', async () => {
+  it('B3: timeout always passes up (withdrawing unstarted queued review input & expiring the grant), no-reply fallback clips output, owner preemption cleans up, and late ordinary answers get grant_expired #IR-3 #RQ-8 #RQ-1', async () => {
     const workerDecisions = new Map<string, Decision>();
     let releaseDelegateBlocker!: () => void;
     const delegateBlocker = new Promise<void>((r) => {
       releaseDelegateBlocker = r;
     });
     let delegateBusyStarted = false;
-    let hangingReviewToken: string | undefined;
-    let preemptReviewToken: string | undefined;
-    let noReplyReviewToken: string | undefined;
+    let hangPrompted = false;
+    let preemptPrompted = false;
 
     const script: FakeTurnScript = async (t) => {
       const sk = sessionKeyOf(t);
@@ -641,22 +688,24 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }
 
       if (sk === 's:delegate-hang') {
-        hangingReviewToken = extractReviewToken(text);
+        expectNoToken(text);
+        hangPrompted = true;
         // Hang until aborted / cleanup without replying.
         await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
         return;
       }
 
       if (sk === 's:delegate-noreply') {
-        noReplyReviewToken = extractReviewToken(text);
-        // Emit > 1000 chars and finish turn WITHOUT calling request.appointed.reply.
+        expectNoToken(text);
+        // Emit > 1000 chars and finish turn WITHOUT answering.
         const longFindings = `Findings: ${'x'.repeat(1300)}`;
         t.emit({ t: 'text.snapshot', text: longFindings, final: true }, { audience: 'answer' });
         return;
       }
 
       if (sk === 's:delegate-preempt') {
-        preemptReviewToken = extractReviewToken(text);
+        expectNoToken(text);
+        preemptPrompted = true;
         // Wait until test finishes / aborts.
         await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
       }
@@ -728,21 +777,22 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await owner.input('s:worker-to-q', 'go queued timeout');
     await owner.input('s:worker-to-hang', 'go hang timeout');
 
-    // Capture queued review token from delegate-busy's admitted input event.
-    const queuedToken = await until(() => {
+    // The review input queued on busy delegate-busy is the ordinary rule step's input (`rule:<ruleId>:<step>:…`).
+    const queuedReviewText = await until(() => {
       const ev = w.gw.hub.log
         .read('s:delegate-busy', 0)
         .find((e) => {
           if (e.body.t !== 'input.admitted') return false;
           const iid = (e.body as BodyOf<'input.admitted'>).input?.inputId;
-          return typeof iid === 'string' && (iid.startsWith('rule:') || iid.startsWith('appoint:'));
+          return typeof iid === 'string' && iid.startsWith('rule:legacy:appoint:apt-to-q:');
         });
       const inp = (ev?.body as BodyOf<'input.admitted'> | undefined)?.input;
       if (!inp) return false;
-      const txt = inp.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
-      return extractReviewToken(txt);
+      return inp.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
     }, 3000);
-    await until(() => hangingReviewToken !== undefined, 3000);
+    expectNoToken(queuedReviewText);
+    expect(askedOf(queuedReviewText)).toEqual({ sessionKey: 's:worker-to-q', requestId: 'req-to-queued' });
+    await until(() => hangPrompted, 3000);
 
     // Meanwhile run (b) no-reply fallback immediately while the 5s timeout ticks!
     await owner.input('s:worker-noreply', 'go noreply');
@@ -755,12 +805,12 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(noreplyEsc.passUp?.note).toContain('Findings:');
     expect(noreplyEsc.passUp!.note!.length).toBeLessThanOrEqual(1000);
     await expect(
-      noreplyDelClient.requestAppointedReply({ reviewToken: noReplyReviewToken!, action: 'pass_up' }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      noreplyDelClient.command(passOnCmd({ sessionKey: 's:worker-noreply', requestId: 'req-noreply' })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
 
     // Meanwhile run (c) owner preemption while `s:worker-preempt` is `pending_agent`!
     await owner.input('s:worker-preempt', 'go preempt');
-    await until(() => preemptReviewToken !== undefined, 3000);
+    await until(() => preemptPrompted, 3000);
     const preemptOpen = await owner.requestsList({ sessionKey: 's:worker-preempt' });
     expect(preemptOpen.requests[0]).toMatchObject({
       requestId: 'req-preempt',
@@ -781,16 +831,15 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       ?.body as BodyOf<'request.resolved'>;
     expect(preemptResolved.by).toMatchObject({ kind: 'human', id: 'me' });
     const preemptWait = w.gw.records.db
-      .prepare('SELECT state, review_token_hash, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
-      .get('s:worker-preempt', 'req-preempt') as { state: string; review_token_hash: string | null; dispatch_id: string | null };
+      .prepare('SELECT state, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
+      .get('s:worker-preempt', 'req-preempt') as { state: string; dispatch_id: string | null };
     expect(preemptWait.state).toBe('answered');
-    expect(preemptWait.review_token_hash).toBeNull();
-    // Dispatch settled cleanly (cancelled) and delegate late reply returns `review_expired`.
+    // Dispatch settled cleanly (cancelled) and the delegate's late answer gets `grant_expired`.
     const preemptDispatch = (await owner.dispatched()).dispatches.find((d) => d.id === preemptWait.dispatch_id);
     expect(preemptDispatch?.state).toBe('cancelled');
     await expect(
-      preemptDelClient.requestAppointedReply({ reviewToken: preemptReviewToken!, action: 'answer', decision: { kind: 'allow_once' } }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      preemptDelClient.command(answerCmd({ sessionKey: 's:worker-preempt', requestId: 'req-preempt' }, { kind: 'allow_once' })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
 
     // Now wait for (a) both 5s timeouts to pass up cleanly!
     const [queuedEsc, hangEsc] = await Promise.all([
@@ -810,17 +859,15 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(workerDecisions.has('req-to-queued')).toBe(false);
     expect(workerDecisions.has('req-to-hang')).toBe(false);
 
-    // Token hashes cleared & dispatches settled as `timeout`.
+    // Grants ended (rows back to `open`) & dispatches settled as `timeout`.
     const qWait = w.gw.records.db
-      .prepare('SELECT state, review_token_hash, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
-      .get('s:worker-to-q', 'req-to-queued') as { state: string; review_token_hash: string | null; dispatch_id: string };
+      .prepare('SELECT state, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
+      .get('s:worker-to-q', 'req-to-queued') as { state: string; dispatch_id: string };
     const hWait = w.gw.records.db
-      .prepare('SELECT state, review_token_hash, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
-      .get('s:worker-to-hang', 'req-to-hang') as { state: string; review_token_hash: string | null; dispatch_id: string };
+      .prepare('SELECT state, dispatch_id FROM request_wait_state WHERE session_key = ? AND request_id = ?')
+      .get('s:worker-to-hang', 'req-to-hang') as { state: string; dispatch_id: string };
     expect(qWait.state).toBe('open');
-    expect(qWait.review_token_hash).toBeNull();
     expect(hWait.state).toBe('open');
-    expect(hWait.review_token_hash).toBeNull();
 
     const dispatches = (await owner.dispatched()).dispatches;
     const qDisp = dispatches.find((d) => d.id === qWait.dispatch_id);
@@ -830,13 +877,13 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(qDisp?.endedAt).toBeDefined();
     expect(hDisp?.endedAt).toBeDefined();
 
-    // Late replies return `review_expired`.
+    // Late answers get `grant_expired`.
     await expect(
-      busyDelClient.requestAppointedReply({ reviewToken: queuedToken, action: 'answer', decision: { kind: 'answer', answers: { q0: 'yes' } } }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      busyDelClient.command(answerCmd({ sessionKey: 's:worker-to-q', requestId: 'req-to-queued' }, { kind: 'answer', answers: { q0: 'yes' } })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
     await expect(
-      hangDelClient.requestAppointedReply({ reviewToken: hangingReviewToken!, action: 'answer', decision: { kind: 'answer', answers: { q0: 'yes' } } }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      hangDelClient.command(answerCmd({ sessionKey: 's:worker-to-hang', requestId: 'req-to-hang' }, { kind: 'answer', answers: { q0: 'yes' } })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
 
     // Unstarted queued review input on `s:delegate-busy` was withdrawn: releasing the blocker must NOT run the review turn!
     releaseDelegateBlocker();
@@ -847,7 +894,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(JSON.stringify(busyEvents)).not.toContain('UNEXPECTED_QUEUED_REVIEW_RAN');
   }, 15_000);
 
-  it('B4: honest overturn semantics — deny -> overturned + follow-up approval, running question -> interrupt + correction, completed allow_once -> post_hoc_correction_only + optional revokeAppointment #RQ-8', async () => {
+  it('B4: honest overturn semantics of ordinary agent answers — deny -> overturned + follow-up approval, running question -> interrupt + correction, completed allow_once -> post_hoc_correction_only + --revoke-appointment (alias of --revoke-rule) revokes the rule #IR-3 #RQ-8', async () => {
     const workerInputsSeen: Array<{ sk: string; text: string }> = [];
     let qWaitingForInterrupt = false;
     let qTurnInterrupted = false;
@@ -930,28 +977,14 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }
 
       if (sk === 's:delegate') {
-        const token = extractReviewToken(text);
-        if (text.includes('Request ID: ov-deny-1')) {
-          await delegateClient.requestAppointedReply({
-            reviewToken: token,
-            action: 'answer',
-            decision: { kind: 'deny', message: 'Not needed yet' },
-            note: 'Conservative deny',
-          });
-        } else if (text.includes('Request ID: ov-q-2')) {
-          await delegateClient.requestAppointedReply({
-            reviewToken: token,
-            action: 'answer',
-            decision: { kind: 'answer', answers: { tier: 'canary' } },
-            note: 'Start with canary',
-          });
-        } else if (text.includes('Request ID: ov-allow-3')) {
-          await delegateClient.requestAppointedReply({
-            reviewToken: token,
-            action: 'answer',
-            decision: { kind: 'allow_once' },
-            note: 'CSS tweak looks safe',
-          });
+        expectNoToken(text);
+        const asked = askedOf(text);
+        if (asked.requestId === 'ov-deny-1') {
+          await delegateClient.command(answerCmd(asked, { kind: 'deny', message: 'Not needed yet' }, 'Conservative deny'));
+        } else if (asked.requestId === 'ov-q-2') {
+          await delegateClient.command(answerCmd(asked, { kind: 'answer', answers: { tier: 'canary' } }, 'Start with canary'));
+        } else if (asked.requestId === 'ov-allow-3') {
+          await delegateClient.command(answerCmd(asked, { kind: 'allow_once' }, 'CSS tweak looks safe'));
         }
         t.emit({ t: 'text.snapshot', text: 'reviewed', final: true }, { audience: 'answer' });
       }
@@ -993,6 +1026,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     // (a) Overturn `deny` -> `'overturned'` + follow-up approval turn.
     await owner.input('s:worker-deny', 'start deny case');
     await until(() => w.gw.hub.log.read('s:worker-deny', 0).some((e) => e.body.t === 'turn.completed'), 5000);
+    const denyResolved = w.gw.hub.log
+      .read('s:worker-deny', 0)
+      .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === 'ov-deny-1')
+      ?.body as BodyOf<'request.resolved'>;
+    expect(denyResolved.by).toMatchObject({ kind: 'agent', where: 'rule:legacy:appoint:apt-overturn', ruleId: 'legacy:appoint:apt-overturn' });
     const ovDeny = await owner.requestsOverturn({
       sessionKey: 's:worker-deny',
       requestId: 'ov-deny-1',
@@ -1070,7 +1108,8 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       inputId: expect.any(String),
     });
     expect(ovAllow.warning).toMatch(/already completed|not automatically undone/i);
-    // Appointment was revoked!
+    // The appointment's rule was revoked, so neither `rules.list` nor the `appointments.list` alias shows it.
+    expect((await owner.rulesList()).rules.some((r) => r.id === 'legacy:appoint:apt-overturn')).toBe(false);
     expect((await owner.appointmentsList()).appointments).toEqual([]);
     await until(
       () => workerInputsSeen.some((x) => x.sk === 's:worker-allow' && x.text.includes('Please revert styles.css')),
@@ -1078,7 +1117,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     );
   });
 
-  it('Refusal matrix (high-risk, out-of-scope, expired/revoked, forbidden delegates, self-appointment, self-session, allow_session/native, observed screen card) #RQ-6 #RQ-8', async () => {
+  it('Refusal matrix (high-risk, out-of-scope, expired/revoked, forbidden delegates, self-appointment, self-session, allow_session/native and another session on the ordinary answer, observed screen card) #IR-3 #RQ-6 #RQ-8', async () => {
     // 1) Config validation refuses high-risk maxRisk, permissions kind, empty scope, and invalid timeoutMs.
     const d = tmp();
     const badCfg = (apt: Record<string, unknown>, re: RegExp) =>
@@ -1115,16 +1154,12 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
 
     const delegatePrompted: string[] = [];
     let delegateClient!: LocalClient;
-    let activeReplyToken: string | undefined;
 
     const script: FakeTurnScript = async (t) => {
       const sk = sessionKeyOf(t);
       const text = promptTextOf(t);
       if (sk === 's:delegate') {
         delegatePrompted.push(text);
-        if (text.includes('rv_')) {
-          activeReplyToken = extractReviewToken(text);
-        }
         await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
         return;
       }
@@ -1377,38 +1412,31 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     w.gw.records.db.prepare('UPDATE io_rules SET expires_at = ? WHERE id = ?').run(Date.now() - 10, 'apt-expiring');
     expect((await owner.appointmentsList()).appointments.some((a) => a.id === 'apt-expiring')).toBe(false);
 
-    // 8) Reply-time refusals: `allow_session`, `native`, wrong delegate session (`forbidden`), and revoked mid-review (`out_of_appointment_scope`).
+    // 8) Answer-time refusals on the ordinary answer: `allow_session`, `native`, another session (`forbidden`), and
+    //    revoked mid-review (`grant_expired`).
     await owner.input('s:worker-reply-guards', 'test reply guards');
-    await until(() => activeReplyToken !== undefined, 3000);
+    await until(() => delegatePrompted.some((p) => p.includes('Request ID: rg-fc-1')), 3000);
+    const guardPrompt = delegatePrompted.find((p) => p.includes('Request ID: rg-fc-1'))!;
+    expectNoToken(guardPrompt);
+    const guardAsked = askedOf(guardPrompt);
+    expect(guardAsked).toEqual({ sessionKey: 's:worker-reply-guards', requestId: 'rg-fc-1' });
 
-    // Wrong delegate session token gets `forbidden`.
+    // Another session (no standing for this request) gets `forbidden`.
     await expect(
-      otherSessionClient.requestAppointedReply({
-        reviewToken: activeReplyToken!,
-        action: 'answer',
-        decision: { kind: 'allow_once' },
-      }),
+      otherSessionClient.command(answerCmd(guardAsked, { kind: 'allow_once' })),
     ).rejects.toMatchObject({ code: 'forbidden' });
 
     // `allow_session` and `native` get `decision_not_allowed`.
     await expect(
-      delegateClient.requestAppointedReply({
-        reviewToken: activeReplyToken!,
-        action: 'answer',
-        decision: { kind: 'allow_session' },
-      }),
+      delegateClient.command(answerCmd(guardAsked, { kind: 'allow_session' })),
     ).rejects.toMatchObject({ code: 'decision_not_allowed' });
 
     await expect(
-      delegateClient.requestAppointedReply({
-        reviewToken: activeReplyToken!,
-        action: 'answer',
-        decision: { kind: 'native', payload: { raw: true } },
-      }),
+      delegateClient.command(answerCmd(guardAsked, { kind: 'native', payload: { raw: true } })),
     ).rejects.toMatchObject({ code: 'decision_not_allowed' });
 
-    // Revoking the appointment mid-review immediately revokes the active grant and escalates to human (`rule_revoked`),
-    // so subsequent delegate replies return `review_expired` instead of stranding until timeout.
+    // Revoking the appointment (its rule) mid-review immediately revokes the active grant and escalates to human
+    // (`rule_revoked`), so a later answer gets `grant_expired` instead of stranding until timeout.
     await owner.appointmentsRemove('apt-wide');
     const escAfterRevoke = await untilAsync(async () => {
       const list = await owner.requestsList({ sessionKey: 's:worker-reply-guards' });
@@ -1416,12 +1444,8 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     }, 3000);
     expect(escAfterRevoke.passUp?.reason).toBe('rule_revoked');
     await expect(
-      delegateClient.requestAppointedReply({
-        reviewToken: activeReplyToken!,
-        action: 'answer',
-        decision: { kind: 'allow_once' },
-      }),
-    ).rejects.toMatchObject({ code: 'review_expired' });
+      delegateClient.command(answerCmd(guardAsked, { kind: 'allow_once' })),
+    ).rejects.toMatchObject({ code: 'grant_expired' });
 
     // 9) Host resolve callout returning `resolver.kind === 'agent'` for high-risk or self-session is refused server-side (`validateHostAgentResolver`).
     const hostCheckHigh = validateHostAgentResolver(
@@ -1744,10 +1768,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(wDepth.gw.hub.log.read('s:dep-3', 0)).toEqual([]);
   });
 
-  it('Optional static reply_appointed_request MCP tool works when opted in via agent.tools and stays absent from default tools/list (CF-6) #RQ-8', async () => {
+  it('An agent configured with the old reply_appointed_request tool gets answer_request, no token, and answers with it; neither tool is in default tools/list (CF-6, decision 86) #IR-3 #RQ-8', async () => {
     const workerDecisions: Decision[] = [];
     const seenDefaultTools: string[][] = [];
     const seenOptInTools: string[][] = [];
+    const delegatePrompts: string[] = [];
     let mcpReplyResult: { isError: boolean; text: string } | undefined;
 
     const script: FakeTurnScript = async (t) => {
@@ -1777,17 +1802,19 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         return;
       }
       if (sk === 's:delegate-mcp') {
+        delegatePrompts.push(text);
         const sess = w.harness.sessions.find((s) => s.args.sessionKey === 's:delegate-mcp')!;
         seenOptInTools.push(await mcpTools(sess.args.mcp));
-        const token = extractReviewToken(text);
+        const asked = askedOf(text);
         mcpReplyResult = await mcpCall(
           sess.args.mcp,
-          'reply_appointed_request',
+          'answer_request',
           {
-            review_token: token,
+            session_key: asked.sessionKey,
+            request_id: asked.requestId,
             action: 'answer',
             decision: { kind: 'answer', answers: { q0: 'confirmed-via-mcp' } },
-            note: 'Answered via opt-in MCP tool',
+            note: 'Answered via answer_request MCP tool',
           },
           'toolu_mcp_reply_1',
         );
@@ -1814,6 +1841,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         agents: {
           worker: { harness: 'claude-code' },
           defaultReviewer: { harness: 'claude-code', tools: true },
+          // An older config naming the removed tool still loads: the name stands for `answer_request`.
           mcpReviewer: { harness: 'claude-code', tools: ['reply_appointed_request'] },
         },
         defaultAgent: 'worker',
@@ -1825,15 +1853,20 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await owner.createSession({ sessionKey: 's:worker-mcp', agent: 'worker' });
     await owner.createSession({ sessionKey: 's:delegate-mcp', agent: 'mcpReviewer' });
 
-    // Default agent does NOT see `reply_appointed_request` in `tools/list` (`CF-6`).
+    // A default agent sees neither `reply_appointed_request` nor the opt-in `answer_request` in `tools/list` (`CF-6`).
     await owner.input('s:default-agent', 'check tools');
     await until(() => seenDefaultTools.length === 1, 3000);
     expect(seenDefaultTools[0]).not.toContain('reply_appointed_request');
+    expect(seenDefaultTools[0]).not.toContain('answer_request');
 
-    // Opted-in agent sees `reply_appointed_request` in `tools/list` and settles `s:worker-mcp`'s request end-to-end!
+    // The agent configured with `reply_appointed_request` sees `answer_request` (and not the old name), its prompt
+    // carries no token and names `answer_request`, and it settles `s:worker-mcp`'s request end-to-end with it.
     await owner.input('s:worker-mcp', 'ask mcp delegate');
     await until(() => workerDecisions.length === 1 && mcpReplyResult !== undefined, 5000);
-    expect(seenOptInTools[0]).toEqual(['reply_appointed_request']);
+    expect(seenOptInTools[0]).toEqual(['answer_request']);
+    expectNoToken(delegatePrompts[0]!);
+    expect(delegatePrompts[0]).toContain('[IO Rule Agent Review — rule legacy:appoint:apt-mcp step 0, authorized by fake:alice]');
+    expect(delegatePrompts[0]).toContain('answer_request');
     expect(mcpReplyResult?.isError).toBe(false);
     expect(JSON.parse(mcpReplyResult!.text)).toEqual({
       ok: true,
@@ -1843,6 +1876,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       settled: true,
     });
     expect(workerDecisions[0]).toEqual({ kind: 'answer', answers: { q0: 'confirmed-via-mcp' } });
+    const resolved = w.gw.hub.log
+      .read('s:worker-mcp', 0)
+      .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === 'mcp-q-1')
+      ?.body as BodyOf<'request.resolved'>;
+    expect(resolved.by).toMatchObject({ kind: 'agent', where: 'rule:legacy:appoint:apt-mcp', ruleId: 'legacy:appoint:apt-mcp', appointmentId: 'apt-mcp' });
   });
 
   it('Two-slot Gateway.stop({ handover: true }) passes up open pending_agent requests with reason host_handover #RQ-8 #RS-7 #TS-7', async () => {
@@ -1932,12 +1970,11 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }
 
       const row = log.db
-        .prepare('SELECT state, pass_up_reason, review_token_hash FROM request_wait_state WHERE session_key = ? AND request_id = ?')
-        .get('s:worker-ho', 'ho-req-1') as { state: string; pass_up_reason: string | null; review_token_hash: string | null };
+        .prepare('SELECT state, pass_up_reason FROM request_wait_state WHERE session_key = ? AND request_id = ?')
+        .get('s:worker-ho', 'ho-req-1') as { state: string; pass_up_reason: string | null };
       expect(row).toEqual({
         state: 'open',
         pass_up_reason: 'host_handover',
-        review_token_hash: null,
       });
     } finally {
       log.close();
@@ -2063,7 +2100,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(delegateInvoked).toBe(false);
   });
 
-  it('Invalid host resolve agent resolver falls back to human without re-delegating, and valid host escalate principals are expanded #IR-5 #RQ-8', async () => {
+  it('Invalid host resolve agent resolver falls back to human without re-delegating, and valid host escalate principals are expanded on the ordinary pass-on #IR-3 #IR-5 #RQ-8', async () => {
     let delegateInvoked = false;
     let delegateClient!: LocalClient;
     let mode: 'invalid-host' | 'valid-host-expand' = 'invalid-host';
@@ -2090,12 +2127,8 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }
       if (sk === 's:delegate-host') {
         delegateInvoked = true;
-        const token = extractReviewToken(text);
-        await delegateClient.requestAppointedReply({
-          reviewToken: token,
-          action: 'pass_up',
-          note: 'Passing up to check expanded owner principals',
-        });
+        expectNoToken(text);
+        await delegateClient.command(passOnCmd(askedOf(text), 'Passing up to check expanded owner principals'));
         t.emit({ t: 'text.snapshot', text: 'passed up', final: true }, { audience: 'answer' });
       }
     };
@@ -2183,7 +2216,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     }
   });
 
-  it('IO rule agent escalation emits a single consistent RequestChangeEvent (no contradictory agent/open event) #RQ-8', async () => {
+  it('IO rule agent escalation on the ordinary pass-on emits a single consistent RequestChangeEvent (no contradictory agent/open event) #IR-3 #RQ-8', async () => {
     let delegateClient!: LocalClient;
     const changeEvents: RequestChangeEvent[] = [];
 
@@ -2206,12 +2239,8 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         return;
       }
       if (sk === 's:delegate-rce') {
-        const token = extractReviewToken(text);
-        await delegateClient.requestAppointedReply({
-          reviewToken: token,
-          action: 'pass_up',
-          note: 'Needs owner confirmation',
-        });
+        expectNoToken(text);
+        await delegateClient.command(passOnCmd(askedOf(text), 'Needs owner confirmation'));
       }
     };
 
@@ -2267,8 +2296,8 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(humanEscalated[0]!.request.appointed).toBeUndefined();
   });
 
-  it('Hardening: handleReply validates delegate session, idle overturn ignores unrelated later turn, and CLI help documents appoint/request/requests #RQ-8', async () => {
-    let activeReviewToken: string | undefined;
+  it('Hardening: the ordinary answer validates the delegate session, idle overturn ignores unrelated later turn, and CLI help documents rules/requests/answer and no longer appoint or request reply #IR-3 #RQ-8', async () => {
+    let delegatePrompt: string | undefined;
     let releaseLaterTurn!: () => void;
     const laterTurnBlocker = new Promise<void>((r) => {
       releaseLaterTurn = r;
@@ -2313,7 +2342,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         return;
       }
       if (sk === 's:delegate-hard') {
-        activeReviewToken = extractReviewToken(text);
+        delegatePrompt = text;
         await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
       }
     };
@@ -2341,9 +2370,13 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await owner.createSession({ sessionKey: 's:worker-hard', agent: 'worker' });
     await owner.createSession({ sessionKey: 's:delegate-hard', agent: 'reviewer' });
 
-    // 1) If delegate becomes shared/isolated while a review token is active, direct `handleReply` (as called by opt-in MCP) returns `forbidden`.
+    // 1) If the delegate becomes shared/isolated while its grant is active, its ordinary answer returns `forbidden`.
+    const { client: delegateClient } = await connectSessionClient(w, 's:delegate-hard', 'reviewer');
     await owner.input('s:worker-hard', 'open question');
-    await until(() => activeReviewToken !== undefined, 4000);
+    await until(() => delegatePrompt !== undefined, 4000);
+    expectNoToken(delegatePrompt!);
+    const hardAsked = askedOf(delegatePrompt!);
+    expect(hardAsked).toEqual({ sessionKey: 's:worker-hard', requestId: 'hard-req-1' });
     // Simulate a non-owner human entering `s:delegate-hard`, making it a shared session.
     w.gw.hub.append('s:delegate-hard', {
       ts: Date.now(),
@@ -2364,13 +2397,18 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
         },
       },
     });
-    const directReply = await requestAppointedReply(w.gw.ioRuleEngine, w.gw.requestWait, 's:delegate-hard', {
-      reviewToken: activeReviewToken!,
-      action: 'answer',
+    // Both the engine call every answering tool ends in and the session-token RPC refuse it.
+    const directReply = await w.gw.ioRuleEngine.resolveFromSessionCaller('s:delegate-hard', {
+      type: 'resolve',
+      sessionKey: hardAsked.sessionKey,
+      requestId: hardAsked.requestId,
       decision: { kind: 'answer', answers: { q0: 'yes' } },
       note: 'should be forbidden',
     });
     expect(directReply).toMatchObject({ ok: false, code: 'forbidden' });
+    await expect(
+      delegateClient.command(answerCmd(hardAsked, { kind: 'answer', answers: { q0: 'yes' } }, 'should be forbidden')),
+    ).rejects.toMatchObject({ code: 'forbidden' });
 
     // Preempt the request as owner to finish turn 1.
     await owner.command({
@@ -2387,7 +2425,14 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       sessionKey: 's:worker-hard',
       requestId: 'idle-req-1',
       decision: { kind: 'allow_once' },
-      by: { kind: 'agent', id: 'agent:reviewer', where: 'appointed:s:delegate-hard', appointedBy: 'fake:alice', appointmentId: 'apt-hard' },
+      by: {
+        kind: 'agent',
+        id: 'agent:reviewer',
+        where: 'rule:legacy:appoint:apt-hard',
+        ruleId: 'legacy:appoint:apt-hard',
+        appointedBy: 'fake:alice',
+        appointmentId: 'apt-hard',
+      },
       decidedAt: Date.now() - 1000,
     });
     await owner.input('s:worker-hard', 'unrelated-later');
@@ -2404,25 +2449,38 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     expect(laterTurnAborted).toBe(false);
     releaseLaterTurn();
 
-    // 3) Config appointment with an override row having `revoked_at = NULL` stays enabled (`override?.revoked_at == null`).
+    // 3) A config appointment's rule with an override row having `revoked_at = NULL` stays enabled
+    //    (`override?.revoked_at == null`); rows carry no appointment mark any more (decision 86).
     w.gw.records.db
       .prepare(
         `INSERT OR REPLACE INTO io_rules
          (id, source, label, enabled, priority, on_json, when_json, steps_json, created_by, created_at, expires_at, revoked_at, revoked_by, legacy_appointment_id)
-         VALUES (?, 'legacy', NULL, 1, 0, '["request"]', '{"sessions":["s:worker-hard"],"kinds":["question"],"maxRisk":"low"}', '[{"after":0,"target":{"kind":"agent","sessionKey":"s:delegate-hard"},"standing":"answer","timeout":30000}]', 'fake:alice', 0, NULL, NULL, NULL, ?)`,
+         VALUES (?, 'legacy', NULL, 1, 0, '["request"]', '{"sessions":["s:worker-hard"],"kinds":["question"],"maxRisk":"low"}', '[{"after":0,"target":{"kind":"agent","sessionKey":"s:delegate-hard"},"standing":"answer","timeout":30000}]', 'fake:alice', 0, NULL, NULL, NULL, NULL)`,
       )
-      .run('legacy:appoint:apt-hard', 'apt-hard');
+      .run('legacy:appoint:apt-hard');
+    expect((await owner.rulesList()).rules.some((r) => r.id === 'legacy:appoint:apt-hard' && r.enabled)).toBe(true);
     expect((await owner.appointmentsList({ includeAll: false })).appointments.some((a) => a.id === 'apt-hard' && a.enabled)).toBe(true);
 
-    // 4) CLI `commandHelp` documents `appoint`, `request`, and `requests` (`--by-agent` + `overturn`).
-    const appointHelp = commandHelp('appoint');
-    expect(appointHelp).toContain('aio appoint');
-    expect(appointHelp).toContain('--delegate');
-    const requestHelp = commandHelp('request');
-    expect(requestHelp).toContain('aio request');
-    expect(requestHelp).toContain('--pass-up');
+    // 4) CLI help: `aio appoint` and `aio request reply` are gone (decision 86); `aio rules`, `aio requests`
+    //    (`--by-agent` + `overturn` + `--revoke-rule`) and the ordinary `aio answer` (`--pass-on`) are documented.
+    const help = await cli(['help']);
+    expect(help.out).not.toMatch(/aio appoint\b/);
+    expect(help.out).not.toContain('aio request reply');
+    expect(help.out).not.toMatch(/^ {2}aio request\s/m);
+    expect(help.out).toContain('aio rules');
+    expect(help.out).toContain('aio requests');
+    expect(help.out).toContain('aio answer');
+    expect(commandHelp('appoint')).toBeUndefined();
+    expect(commandHelp('request')).toBeUndefined();
+    const rulesHelp = commandHelp('rules');
+    expect(rulesHelp).toContain('aio rules');
+    expect(rulesHelp).toContain('add');
     const requestsHelp = commandHelp('requests');
     expect(requestsHelp).toContain('--by-agent');
     expect(requestsHelp).toContain('overturn');
+    expect(requestsHelp).toContain('--revoke-rule');
+    const answerHelp = commandHelp('answer');
+    expect(answerHelp).toContain('aio answer');
+    expect(answerHelp).toContain('--pass-on');
   });
 });

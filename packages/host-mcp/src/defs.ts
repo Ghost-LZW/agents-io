@@ -238,24 +238,6 @@ export const OPT_IN_TOOL_DEFS = {
       note: z.string().max(1000).optional().describe('Concise rationale for your answer or findings when passing on'),
     },
   },
-  reply_appointed_request: {
-    description:
-      'Deprecated alias for answer_request: answer or pass up a request delegated to your session by an owner appointment. Provide the single-use `review_token` from the review prompt, `action` ("answer" or "pass_up"), a `decision` when answering (`allow_once`, `deny`, or `answer` — never `allow_session` or `native`), and an optional concise `note` (<=1000 chars) explaining your rationale or pass-up findings.',
-    input: {
-      review_token: z.string().min(1).max(256).describe('Single-use review token from the delegated request prompt (rv_...)'),
-      action: z.enum(['answer', 'pass_up']).describe('"answer" to resolve within scope, or "pass_up" to escalate to the owner with findings'),
-      decision: z
-        .object({
-          kind: z.enum(['allow_once', 'deny', 'answer']),
-          message: z.string().optional().describe('Optional denial reason when kind is "deny"'),
-          interruptTurn: z.boolean().optional().describe('Optional flag to interrupt turn when kind is "deny"'),
-          answers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional().describe('Answers keyed by question id when kind is "answer"'),
-        })
-        .optional()
-        .describe('Required when action is "answer"; omitted when action is "pass_up"'),
-      note: z.string().max(1000).optional().describe('Concise rationale for your answer or findings when passing up'),
-    },
-  },
 } as const;
 
 export type OptInToolName = keyof typeof OPT_IN_TOOL_DEFS;

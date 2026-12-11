@@ -4495,6 +4495,10 @@
                     "ruleId": {
                       "minLength": 1,
                       "type": "string"
+                    },
+                    "session": {
+                      "minLength": 1,
+                      "type": "string"
                     }
                   }
                 },

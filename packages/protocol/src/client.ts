@@ -22,7 +22,6 @@ import { RunEnv, RunSettings } from './run.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import {
   AppointedDecisionsListQueryFields,
-  AppointedReplyArgsFields,
   AppointmentDraft,
   Decision,
   RequestOverturnArgsFields,
@@ -795,16 +794,6 @@ export const ClientFrame = Type.Union([
       type: Type.Literal('requests.overturn'),
       id: Type.String(),
       ...RequestOverturnArgsFields,
-    },
-    { additionalProperties: false },
-  ),
-  /** Session-scoped RPC for an appointed delegate session to answer or pass up a delegated request (`RQ-8`). Value: `AppointedReplyResult`. */
-  Type.Object(
-    {
-      v: V,
-      type: Type.Literal('request.appointed.reply'),
-      id: Type.String(),
-      ...AppointedReplyArgsFields,
     },
     { additionalProperties: false },
   ),

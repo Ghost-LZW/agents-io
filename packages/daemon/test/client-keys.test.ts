@@ -787,7 +787,6 @@ describe('scoped client keys (CK-1..CK-4)', () => {
       { type: 'appointments.remove', appointmentId: 'a_1' },
       { type: 'requests.appointed.list' },
       { type: 'requests.overturn', sessionKey: 's:x:1', requestId: 'r_1' },
-      { type: 'request.appointed.reply', sessionKey: 's:x:1', requestId: 'r_1', decision: { kind: 'allow_once' } },
       { type: 'host.hello', token: w.gw.token, name: 'evil' },
       { type: 'bindings.get' },
       { type: 'bindings.put', table: { version: '1', rules: [] } },

@@ -122,10 +122,9 @@ export type MethodName = (typeof METHODS)[number]['name'];
 /**
  * Client frames that are not methods: they hold or change the connection (`command`: subscriptions
  * and a session's input, interrupt, control and resolve; `session.hello`, `module.connect`,
- * `tui.attach`), say who it is (`caller.whoami`), or need a session-token connection
- * (`request.appointed.reply`).
+ * `tui.attach`), or say who it is (`caller.whoami`).
  */
-export const CONNECTION_FRAME_TYPES = ['command', 'session.hello', 'caller.whoami', 'module.connect', 'tui.attach', 'request.appointed.reply'] as const;
+export const CONNECTION_FRAME_TYPES = ['command', 'session.hello', 'caller.whoami', 'module.connect', 'tui.attach'] as const;
 
 const BY_NAME: ReadonlyMap<string, KernelMethod> = new Map(METHODS.map((m) => [m.name, m]));
 

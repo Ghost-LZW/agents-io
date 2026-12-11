@@ -1,41 +1,42 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { BodyOf, SessionEvent } from '@agents-io/protocol';
+import type { BodyOf, ClientCommand, SessionEvent } from '@agents-io/protocol';
 import { CommandError, LocalClient } from '@agents-io/kernel';
 import { FakeAppServer } from '../../../harness/codex/test/fake-app-server.js';
 
 /*
- * Mandatory real child-process SIGKILL (kill -9) E2E test suite for Part B (Appointed Agent
- * Delegation — Scenario B5, docs/design/waiting-requests/README.md §7.6):
+ * Mandatory real child-process SIGKILL (kill -9) E2E test suite for an agent answering under an IO rule
+ * across a daemon restart (Scenario B5, docs/design/waiting-requests/README.md §7.6). The rule is written
+ * through the `appointments.add` alias (decision 86: an appointment is an ordinary rule whose step gives an
+ * agent `standing: 'answer'`); the agent answers with the ordinary session-token `resolve` command, no token.
  *
  * - Scenario B5 (queued review input restored by RS-6): Start a real child daemon with an
- *   adoptable fake Codex harness, two real interactive sessions (`worker` and `delegate`), and an
- *   appointment routing `worker`'s low-risk `question` to `delegate`. While `delegate` is busy on
+ *   adoptable fake Codex harness, two real interactive sessions (`worker` and `delegate`), and a
+ *   rule routing `worker`'s low-risk `question` to `delegate`. While `delegate` is busy on
  *   an active turn, open the question on `worker`, wait until `worker` enters `pending_agent`
- *   (`review_token_hash` persisted in `request_wait_state`, `dispatch_id` recorded active) and
- *   `delegate` receives the queued review input (`input.admitted`, `disposition: 'queued'`). `SIGKILL` the daemon and
+ *   (grant persisted in `request_wait_state`, `dispatch_id` recorded active) and `delegate`
+ *   receives the queued review input (`input.admitted`, `disposition: 'queued'`). `SIGKILL` the daemon and
  *   restart on the same `dataDir`:
  *     1. `worker`'s adopted request deterministically passes up to `human` (`reason: 'host_restarted'`,
  *        `waitState: 'open'`, `passUp.reason === 'host_restarted'`, original `openedAt` preserved),
- *        `review_token_hash` is cleared, `dispatch_id` is marked `cancelled`, and the escalated
+ *        the grant columns are cleared, `dispatch_id` is marked `cancelled`, and the escalated
  *        human card is delivered with the pass-up note (`FD-5`).
  *     2. When `delegate`'s earlier turn finishes and `RS-6` restores & runs the queued review
- *        input carrying the old `reviewToken`, `delegate` calling `request.appointed.reply` with
- *        that old `reviewToken` cleanly receives `review_expired` (zero double-answers, zero hangs).
+ *        input, `delegate` answering (or passing on) with `command resolve` cleanly receives
+ *        `grant_expired` (zero double-answers, zero hangs).
  *     3. The owner answers `worker`'s escalated request once and `worker` completes cleanly.
  *
  * - Scenario B5b (in-flight review turn across SIGKILL + reused requestId="1" on Turn 2):
  *   `SIGKILL` while `delegate`'s review turn is actively in-flight; after restart `worker` passes
- *   up to `human` (`host_restarted`), `delegate`'s adopted review turn gets `review_expired`,
- *   owner settles Turn 1 cleanly, and Turn 2 reusing `requestId = "1"` (`RQ-1`) starts a fresh
- *   `pending_agent` review with a new token that `delegate` answers cleanly while Turn 1's old
- *   token remains `review_expired`.
+ *   up to `human` (`host_restarted`), `delegate`'s answer from its adopted review turn gets
+ *   `grant_expired`, owner settles Turn 1 cleanly, and Turn 2 reusing `requestId = "1"` (`RQ-1`)
+ *   starts a fresh `pending_agent` grant that `delegate` answers cleanly with `command resolve`,
+ *   leaving Turn 1's owner answer untouched.
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -210,6 +211,7 @@ interface WaitStateRow {
   appointment_id: string | null;
   appointed_by: string | null;
   agent_deadline_at: number | null;
+  grant_scope_json: string | null;
   review_token_hash: string | null;
   review_input_id: string | null;
   dispatch_id: string | null;
@@ -372,7 +374,7 @@ function readWaitStates(dataDir: string, sessionKey: string): WaitStateRow[] {
         `SELECT session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
                 next_action, next_action_at, reminder_stage,
                 agent_session_key, appointment_id, appointed_by, agent_deadline_at,
-                review_token_hash, review_input_id, dispatch_id,
+                grant_scope_json, review_token_hash, review_input_id, dispatch_id,
                 pass_up_note, pass_up_reason, settled_at, settled_reason
          FROM request_wait_state
          WHERE session_key = ?
@@ -400,17 +402,22 @@ function readDispatch(dataDir: string, dispatchId: string): DispatchRow | undefi
 const of = <T extends SessionEvent['body']['t']>(evs: SessionEvent[], t: T): BodyOf<T>[] =>
   evs.map((e) => e.body).filter((b): b is BodyOf<T> => b.t === t);
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 function extractPromptText(params: { input?: Array<{ text?: string }> }): string {
   return (params.input ?? []).map((i) => i.text ?? '').join('\n');
 }
 
-function extractReviewToken(text: string): string | undefined {
-  const m = text.match(/\brv_[0-9a-f]{48}\b/);
-  return m?.[0];
+/** The header every agent-answer prompt starts with (decision 86: one form for every rule). */
+const AGENT_REVIEW_HEADER = 'IO Rule Agent Review';
+
+async function commandError(p: Promise<unknown>): Promise<CommandError> {
+  let err: unknown;
+  try {
+    await p;
+  } catch (e) {
+    err = e;
+  }
+  expect(err).toBeInstanceOf(CommandError);
+  return err as CommandError;
 }
 
 function fakeInternals(fake: FakeAppServer): {
@@ -423,8 +430,8 @@ function fakeInternals(fake: FakeAppServer): {
   };
 }
 
-describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent Delegation)', () => {
-  it('Scenario B5: SIGKILL mid-delegation passes adopted worker question up to human (host_restarted), clears review_token_hash, cancels dispatch, rejects RS-6 restored delegate reply with review_expired, and lets owner answer once cleanly #RQ-8 #RS-7 #RQ-1 #FD-5', async () => {
+describe('real child-process SIGKILL restart recovery (Part B: agent answering under an IO rule)', () => {
+  it('Scenario B5: SIGKILL mid-delegation passes adopted worker question up to human (host_restarted), clears the grant, cancels dispatch, refuses the RS-6 restored delegate answer with grant_expired, and lets owner answer once cleanly #RQ-8 #RS-7 #RQ-1 #FD-5 #IR-3', async () => {
     const dir = makeDir('aio-sigkill-b5-');
     const sd = makeDir('aio-sigkill-b5-sd-');
     const sock = join(sd, 's.sock');
@@ -455,7 +462,7 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       } else if (text.includes('hold delegate busy')) {
         delegateThreadId = p.threadId;
         delegateCodexTurn1 = t;
-      } else if (text.includes('Appointed Agent Review')) {
+      } else if (text.includes(AGENT_REVIEW_HEADER)) {
         delegateCodexTurn2 = t;
         restoredDelegatePrompt = text;
       }
@@ -476,7 +483,7 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     await c1.input(workerKey, 'prepare staging deployment');
     await waitFor('worker turn 1 started', () => workerCodexTurn1 && of(readDbEvents(dir, workerKey), 'turn.started').length === 1);
 
-    // Keep `delegate` busy on its own active turn so the appointed review input queues durably (RS-6).
+    // Keep `delegate` busy on its own active turn so the review input queues durably (RS-6).
     await c1.input(delegateKey, 'hold delegate busy before review');
     await waitFor('delegate turn 1 started', () => delegateCodexTurn1 && of(readDbEvents(dir, delegateKey), 'turn.started').length === 1);
     expect(delegateThreadId).not.toBe(workerThreadId);
@@ -487,7 +494,8 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     const delegateToken = String(minted.token ?? '');
     expect(delegateToken.startsWith(`aios_${TEST_HOST_ID}_`)).toBe(true);
 
-    // 2. Register an appointment routing `worker`'s low-risk questions to `delegate`.
+    // 2. Write a rule (through the `appointments.add` alias; runtime rule id === appointment id) routing
+    //    `worker`'s low-risk questions to `delegate` with answer standing.
     const apt = await c1.appointmentsAdd({
       id: 'apt-b5-question',
       delegate: { sessionKey: delegateKey },
@@ -521,17 +529,22 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       ],
     });
 
-    // Wait until `worker` enters `pending_agent` (`review_token_hash` + `dispatch_id` persisted)
+    // Wait until `worker` enters `pending_agent` (grant + `dispatch_id` persisted)
     // and `delegate` durably receives the queued review input (`input.admitted` with `disposition: 'queued'`).
-    const waitBeforeKill = await waitFor('worker pending_agent with persisted review_token_hash & dispatch_id', () => {
+    const waitBeforeKill = await waitFor('worker pending_agent with persisted grant & dispatch_id', () => {
       const row = readWaitStates(dir, workerKey)[0];
       if (!row) return undefined;
-      if (row.state !== 'pending_agent' || !row.review_token_hash || !row.dispatch_id || !row.review_input_id) return undefined;
+      if (row.state !== 'pending_agent' || !row.grant_scope_json || !row.agent_deadline_at || !row.dispatch_id || !row.review_input_id) return undefined;
       return row;
     });
     const reqId = waitBeforeKill.request_id;
     const reviewInputId = waitBeforeKill.review_input_id!;
     const dispatchId = waitBeforeKill.dispatch_id!;
+
+    // The grant is the agent's whole standing: no review token is minted or stored (decision 86).
+    expect(waitBeforeKill.agent_session_key).toBe(delegateKey);
+    expect(waitBeforeKill.review_token_hash).toBeNull();
+    expect(JSON.parse(waitBeforeKill.grant_scope_json!)).toMatchObject({ ruleId: 'apt-b5-question', stepIndex: 0, kinds: ['question'], maxRisk: 'low' });
 
     const reviewInputEvent = await waitFor('delegate received queued review input', () =>
       of(readDbEvents(dir, delegateKey), 'input.admitted').find((r) => r.inputId === reviewInputId),
@@ -541,13 +554,12 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
       .map((c) => c.text)
       .join('\n');
-    const oldReviewToken = extractReviewToken(reviewInputText);
-    expect(oldReviewToken).toBeTruthy();
-
-    // Verify raw reviewToken is NEVER stored in `request_wait_state` or `worker`'s events — only SHA-256 hash.
-    expect(waitBeforeKill.review_token_hash).toBe(sha256Hex(oldReviewToken!));
-    expect(waitBeforeKill.review_token_hash).not.toBe(oldReviewToken);
-    expect(JSON.stringify(readDbEvents(dir, workerKey))).not.toContain(oldReviewToken!);
+    expect(reviewInputText).toContain('[IO Rule Agent Review — rule apt-b5-question step 0, authorized by ');
+    expect(reviewInputText).toContain(`Asking session: ${workerKey}`);
+    expect(reviewInputText).toContain(`Request ID: ${reqId}`);
+    expect(reviewInputText).toContain(`aio answer ${workerKey} ${reqId}`);
+    expect(reviewInputText).not.toMatch(/rv_[a-f0-9]{48}/);
+    expect(reviewInputText).not.toContain('Legacy compatibility reply');
 
     // Verify `dispatch_id` is recorded active and `worker` is `pending_agent` with 0 human cards pushed.
     const dispatchBeforeKill = readDispatch(dir, dispatchId);
@@ -594,8 +606,8 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
         readDeliveries(dir, reqId).some((d) => d.channel === 'card-bot' && d.status === 'sent'),
     );
 
-    // Assert durable DB state: `state === 'open'`, `pass_up_reason === 'host_restarted'`,
-    // `review_token_hash === null`, `opened_at` preserved, and `dispatch_id` marked `cancelled`.
+    // Assert durable DB state: `state === 'open'`, `pass_up_reason === 'host_restarted'`, grant columns
+    // (`grant_scope_json`, `agent_deadline_at`) cleared, `opened_at` preserved, and `dispatch_id` marked `cancelled`.
     const waitAfterRestart = readWaitStates(dir, workerKey)[0]!;
     expect(waitAfterRestart).toMatchObject({
       session_key: workerKey,
@@ -603,8 +615,10 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       state: 'open',
       opened_at: waitBeforeKill.opened_at,
       pass_up_reason: 'host_restarted',
-      review_token_hash: null,
+      agent_session_key: delegateKey,
+      grant_scope_json: null,
       agent_deadline_at: null,
+      review_token_hash: null,
       dispatch_id: dispatchId,
     });
     expect(waitAfterRestart.pass_up_note).toContain('Host restarted');
@@ -660,38 +674,37 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
         delegateCodexTurn2 &&
         of(readDbEvents(dir, delegateKey), 'turn.started').some((ts) => ts.inputIds.includes(reviewInputId)),
     );
-    expect(extractReviewToken(restoredDelegatePrompt)).toBe(oldReviewToken);
+    // The restored prompt is the one queued before the kill: same request, no token.
+    expect(restoredDelegatePrompt).toContain(`Request ID: ${reqId}`);
+    expect(restoredDelegatePrompt).not.toMatch(/rv_[a-f0-9]{48}/);
 
-    // 7. `delegate` (using its session-token connection) attempts `request.appointed.reply` with the old `reviewToken`.
-    // Both `answer` and `pass_up` must cleanly fail with `review_expired` (zero double-answers, zero hangs).
+    // 7. `delegate` (using its session-token connection) answers with the ordinary `command resolve`.
+    // The restart passed the request up, so its grant is gone; the request's last wait row still names
+    // `delegate` as its agent, so both answer and pass-on cleanly fail with `grant_expired` (not `forbidden`),
+    // with zero double-answers and zero hangs.
     const delegateClient = await connectSessionClient(socketPath, delegateToken);
 
-    let lateAnswerErr: unknown;
-    try {
-      await delegateClient.requestAppointedReply({
-        reviewToken: oldReviewToken!,
-        action: 'answer',
+    const lateAnswerErr = await commandError(
+      delegateClient.command({
+        type: 'resolve',
+        sessionKey: workerKey,
+        requestId: reqId,
         decision: { kind: 'answer', answers: { env: 'canary' } },
         note: 'Attempted late answer after restart',
-      });
-    } catch (e) {
-      lateAnswerErr = e;
-    }
-    expect(lateAnswerErr).toBeInstanceOf(CommandError);
-    expect((lateAnswerErr as CommandError).code).toBe('review_expired');
+      } as ClientCommand),
+    );
+    expect(lateAnswerErr.code).toBe('grant_expired');
 
-    let latePassUpErr: unknown;
-    try {
-      await delegateClient.requestAppointedReply({
-        reviewToken: oldReviewToken!,
-        action: 'pass_up',
-        note: 'Attempted late pass_up after restart',
-      });
-    } catch (e) {
-      latePassUpErr = e;
-    }
-    expect(latePassUpErr).toBeInstanceOf(CommandError);
-    expect((latePassUpErr as CommandError).code).toBe('review_expired');
+    const latePassOnErr = await commandError(
+      delegateClient.command({
+        type: 'resolve',
+        sessionKey: workerKey,
+        requestId: reqId,
+        passOn: true,
+        note: 'Attempted late pass-on after restart',
+      } as unknown as ClientCommand),
+    );
+    expect(latePassOnErr.code).toBe('grant_expired');
 
     // Complete `delegate`'s restored review turn cleanly — zero hangs, zero effect on `worker`.
     fake.completeTurn(delegateThreadId, delegateCodexTurn2, 'completed');
@@ -742,6 +755,7 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
 
     const finalWait = readWaitStates(dir, workerKey)[0]!;
     expect(finalWait.state).toBe('answered');
+    expect(finalWait.grant_scope_json).toBeNull();
     expect(finalWait.review_token_hash).toBeNull();
     expect((await c2.requestsAppointedList({ sessionKey: workerKey })).decisions).toEqual([]);
 
@@ -752,22 +766,18 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     expect(cardEdits[0]!.actions ?? []).toEqual([]);
 
     // Duplicate owner resolve cleanly fails with `already_resolved` (RQ-1).
-    let dupErr: unknown;
-    try {
-      await c2.command({
+    const dupErr = await commandError(
+      c2.command({
         type: 'resolve',
         sessionKey: workerKey,
         requestId: reqId,
         decision: { kind: 'answer', answers: { env: 'canary' } },
-      });
-    } catch (e) {
-      dupErr = e;
-    }
-    expect(dupErr).toBeInstanceOf(CommandError);
-    expect((dupErr as CommandError).code).toBe('already_resolved');
+      }),
+    );
+    expect(dupErr.code).toBe('already_resolved');
   }, 45_000);
 
-  it('Scenario B5b: SIGKILL mid in-flight delegate review turn escalates Turn 1 to human (host_restarted), rejects old token with review_expired, and isolates reused requestId="1" on Turn 2 for fresh appointed delegation #RQ-8 #RS-7 #RQ-1 #FD-5', async () => {
+  it('Scenario B5b: SIGKILL mid in-flight delegate review turn escalates Turn 1 to human (host_restarted), refuses the delegate answer with grant_expired, and isolates reused requestId="1" on Turn 2 for a fresh agent grant #RQ-8 #RS-7 #RQ-1 #FD-5 #IR-3', async () => {
     const dir = makeDir('aio-sigkill-b5b-');
     const sd = makeDir('aio-sigkill-b5b-sd-');
     const sock = join(sd, 's.sock');
@@ -785,7 +795,7 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     let workerThreadId = '';
     const workerCodexTurns: string[] = [];
     let delegateThreadId = '';
-    const delegateReviewTurns: Array<{ turnId: string; token: string }> = [];
+    const delegateReviewTurns: Array<{ turnId: string; text: string }> = [];
 
     fake.onTurnStart = (p, t) => {
       const text = extractPromptText(p);
@@ -796,8 +806,8 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       } else if (text.includes('worker release turn')) {
         workerThreadId = p.threadId;
         workerCodexTurns.push(t);
-      } else if (text.includes('Appointed Agent Review')) {
-        delegateReviewTurns.push({ turnId: t, token: extractReviewToken(text) ?? '' });
+      } else if (text.includes(AGENT_REVIEW_HEADER)) {
+        delegateReviewTurns.push({ turnId: t, text });
       }
     };
 
@@ -862,15 +872,23 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       () =>
         delegateReviewTurns.length === 1 &&
         readWaitStates(dir, workerKey)[0]?.state === 'pending_agent' &&
-        readWaitStates(dir, workerKey)[0]?.review_token_hash !== null &&
+        readWaitStates(dir, workerKey)[0]?.grant_scope_json !== null &&
         readWaitStates(dir, workerKey)[0]?.dispatch_id !== null,
     );
 
     const turn1Review = delegateReviewTurns[0]!;
-    expect(turn1Review.token).toMatch(/^rv_[0-9a-f]{48}$/);
+    expect(turn1Review.text).toContain('[IO Rule Agent Review — rule apt-b5b-question step 0, authorized by ');
+    expect(turn1Review.text).toMatch(/^Request ID: 1$/m);
+    expect(turn1Review.text).toContain(`aio answer ${workerKey} 1 `);
+    expect(turn1Review.text).not.toMatch(/rv_[a-f0-9]{48}/);
     const turn1WaitBeforeKill = readWaitStates(dir, workerKey)[0]!;
-    expect(turn1WaitBeforeKill.request_id).toBe('1');
-    expect(turn1WaitBeforeKill.review_token_hash).toBe(sha256Hex(turn1Review.token));
+    expect(turn1WaitBeforeKill).toMatchObject({
+      request_id: '1',
+      turn_key: turn1Id,
+      agent_session_key: delegateKey,
+      review_token_hash: null,
+    });
+    expect(turn1WaitBeforeKill.agent_deadline_at).toBeTypeOf('number');
     const turn1DispatchId = turn1WaitBeforeKill.dispatch_id!;
 
     // 3. SIGKILL Worker 1 while `delegate`'s review turn is actively running!
@@ -890,23 +908,25 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
         readWaitStates(dir, workerKey)[0]?.state === 'open' &&
         readWaitStates(dir, workerKey)[0]?.pass_up_reason === 'host_restarted',
     );
-    expect(readWaitStates(dir, workerKey)[0]!.review_token_hash).toBeNull();
+    expect(readWaitStates(dir, workerKey)[0]).toMatchObject({
+      grant_scope_json: null,
+      agent_deadline_at: null,
+      review_token_hash: null,
+    });
     expect(readDispatch(dir, turn1DispatchId)?.state).toBe('cancelled');
 
-    // `delegate`'s adopted in-flight review turn receives `review_expired` for Turn 1's old token.
+    // `delegate`'s adopted in-flight review turn answers Turn 1 with `command resolve`: the restart revoked
+    // the grant, so it receives `grant_expired`.
     const delegateClient = await connectSessionClient(socketPath, delegateToken);
-    let errTurn1Token: unknown;
-    try {
-      await delegateClient.requestAppointedReply({
-        reviewToken: turn1Review.token,
-        action: 'answer',
+    const errTurn1 = await commandError(
+      delegateClient.command({
+        type: 'resolve',
+        sessionKey: workerKey,
+        requestId: '1',
         decision: { kind: 'answer', answers: { env: 'canary' } },
-      });
-    } catch (e) {
-      errTurn1Token = e;
-    }
-    expect(errTurn1Token).toBeInstanceOf(CommandError);
-    expect((errTurn1Token as CommandError).code).toBe('review_expired');
+      } as ClientCommand),
+    );
+    expect(errTurn1.code).toBe('grant_expired');
 
     fake.completeTurn(delegateThreadId, turn1Review.turnId, 'completed');
     await waitFor('delegate adopted review turn finished', () => of(readDbEvents(dir, delegateKey), 'turn.completed').length === 2);
@@ -922,7 +942,20 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     fake.completeTurn(workerThreadId, workerCodexTurns[0]!, 'completed');
     await waitFor('worker turn 1 completed', () => of(readDbEvents(dir, workerKey), 'turn.completed').length === 1);
 
-    // 5. Turn 2 reuses the exact same `requestId = "1"` (`RQ-1`) -> fresh `pending_agent` review!
+    // With Turn 1 settled by the owner and no Turn 2 yet, another `delegate` answer for `requestId = "1"`
+    // still finds no grant and gets `grant_expired`; Turn 1 keeps the owner's answer.
+    const staleAgainErr = await commandError(
+      delegateClient.command({
+        type: 'resolve',
+        sessionKey: workerKey,
+        requestId: '1',
+        decision: { kind: 'answer', answers: { env: 'canary' } },
+      } as ClientCommand),
+    );
+    expect(staleAgainErr.code).toBe('grant_expired');
+    expect(readWaitStates(dir, workerKey).find((w) => w.turn_key === turn1Id)?.state).toBe('answered');
+
+    // 5. Turn 2 reuses the exact same `requestId = "1"` (`RQ-1`) -> fresh `pending_agent` grant!
     await c2.input(workerKey, 'worker release turn 2');
     await waitFor('worker turn 2 started', () => workerCodexTurns.length === 2 && of(readDbEvents(dir, workerKey), 'turn.started').length === 2);
     const turn2Id = of(readDbEvents(dir, workerKey), 'turn.started')[1]!.turnId;
@@ -953,37 +986,29 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       'turn 2 reused requestId="1" dispatched fresh review to delegate',
       () =>
         delegateReviewTurns.length === 2 &&
-        readWaitStates(dir, workerKey).some((w) => w.turn_key === turn2Id && w.request_id === '1' && w.state === 'pending_agent' && w.review_token_hash !== null),
+        readWaitStates(dir, workerKey).some(
+          (w) => w.turn_key === turn2Id && w.request_id === '1' && w.state === 'pending_agent' && w.grant_scope_json !== null,
+        ),
     );
 
     const turn2Review = delegateReviewTurns[1]!;
-    expect(turn2Review.token).toMatch(/^rv_[0-9a-f]{48}$/);
-    expect(turn2Review.token).not.toBe(turn1Review.token);
+    expect(turn2Review.text).toMatch(/^Request ID: 1$/m);
+    expect(turn2Review.text).not.toMatch(/rv_[a-f0-9]{48}/);
     const turn2Wait = readWaitStates(dir, workerKey).find((w) => w.turn_key === turn2Id)!;
     expect(turn2Wait.dispatch_id).not.toBe(turn1DispatchId);
+    expect(turn2Wait.review_input_id).not.toBe(turn1WaitBeforeKill.review_input_id);
+    expect(turn2Wait.review_token_hash).toBeNull();
 
-    // Turn 1's old reviewToken STILL fails with `review_expired` while Turn 2 is active.
-    let staleAgainErr: unknown;
-    try {
-      await delegateClient.requestAppointedReply({
-        reviewToken: turn1Review.token,
-        action: 'answer',
-        decision: { kind: 'answer', answers: { env: 'staging' } },
-      });
-    } catch (e) {
-      staleAgainErr = e;
-    }
-    expect(staleAgainErr).toBeInstanceOf(CommandError);
-    expect((staleAgainErr as CommandError).code).toBe('review_expired');
-
-    // Turn 2's fresh reviewToken cleanly answers Turn 2 as the appointed agent!
-    const reply2 = await delegateClient.requestAppointedReply({
-      reviewToken: turn2Review.token,
-      action: 'answer',
+    // The grant is keyed by (asking session, turn, request id): `command resolve` for `requestId = "1"` now finds
+    // Turn 2's fresh grant and cleanly answers Turn 2 only.
+    const reply2 = await delegateClient.command({
+      type: 'resolve',
+      sessionKey: workerKey,
+      requestId: '1',
       decision: { kind: 'answer', answers: { env: 'canary' } },
       note: 'Canary selected for turn 2 rollout.',
-    });
-    expect(reply2).toMatchObject({
+    } as ClientCommand);
+    expect(reply2).toEqual({
       ok: true,
       action: 'answer',
       sessionKey: workerKey,
@@ -992,6 +1017,17 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
     });
     expect((await turn2AnswerPromise).result).toEqual({ answers: { env: { answers: ['canary'] } } });
 
+    // A second answer after Turn 2 settled finds no grant (`grant_expired`, zero double-answers).
+    const dupAgentErr = await commandError(
+      delegateClient.command({
+        type: 'resolve',
+        sessionKey: workerKey,
+        requestId: '1',
+        decision: { kind: 'answer', answers: { env: 'staging' } },
+      } as ClientCommand),
+    );
+    expect(dupAgentErr.code).toBe('grant_expired');
+
     fake.completeTurn(delegateThreadId, turn2Review.turnId, 'completed');
     fake.completeTurn(workerThreadId, workerCodexTurns[1]!, 'completed');
     await waitFor(
@@ -999,21 +1035,37 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       () => of(readDbEvents(dir, workerKey), 'turn.completed').length === 2 && of(readDbEvents(dir, delegateKey), 'turn.completed').length === 3,
     );
 
-    // Verify strict Turn 1 vs Turn 2 isolation (`RQ-1`) and appointed audit trail (`RQ-8`).
+    // Verify strict Turn 1 vs Turn 2 isolation (`RQ-1`) and the agent-answer audit trail (`RQ-8`).
     const allWaits = readWaitStates(dir, workerKey);
     expect(allWaits).toHaveLength(2);
     expect(allWaits.find((w) => w.turn_key === turn1Id)).toMatchObject({
       request_id: '1',
       state: 'answered',
       pass_up_reason: 'host_restarted',
+      grant_scope_json: null,
       review_token_hash: null,
     });
     expect(allWaits.find((w) => w.turn_key === turn2Id)).toMatchObject({
       request_id: '1',
       state: 'answered',
       pass_up_reason: null,
+      grant_scope_json: null,
       review_token_hash: null,
     });
+
+    // Turn 1 was answered once by the owner, Turn 2 once by `delegate` under the rule (`by.where === 'rule:<id>'`).
+    expect(of(readDbEvents(dir, workerKey), 'request.resolved')).toEqual([
+      expect.objectContaining({
+        requestId: '1',
+        decision: { kind: 'answer', answers: { env: 'staging' } },
+        by: expect.objectContaining({ kind: 'human' }),
+      }),
+      expect.objectContaining({
+        requestId: '1',
+        decision: { kind: 'answer', answers: { env: 'canary' } },
+        by: expect.objectContaining({ kind: 'agent', where: 'rule:apt-b5b-question', ruleId: 'apt-b5b-question' }),
+      }),
+    ]);
 
     const appointedDecisions = await c2.requestsAppointedList({ sessionKey: workerKey });
     expect(appointedDecisions.decisions).toHaveLength(1);
@@ -1022,6 +1074,7 @@ describe('real child-process SIGKILL restart recovery (Part B: Appointed Agent D
       turnId: turn2Id,
       requestId: '1',
       appointmentId: 'apt-b5b-question',
+      ruleId: 'apt-b5b-question',
       delegateSessionKey: delegateKey,
       decision: { kind: 'answer', answers: { env: 'canary' } },
       note: 'Canary selected for turn 2 rollout.',

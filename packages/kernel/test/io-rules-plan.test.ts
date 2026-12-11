@@ -20,6 +20,8 @@ import {
   validateSessionRuleDraft,
   type LegacyLoweredIoRule,
 } from '../src/io-rules-plan.js';
+import { appointmentsList, validateHostAgentResolver } from '../src/io-rules-compat.js';
+import type { IoRuleStore } from '../src/io-rules.js';
 
 const STORED_RE = new RegExp(STORED_RULE_ID_PATTERN);
 
@@ -409,6 +411,65 @@ describe('io-rules-plan', () => {
       standing: 'observe',
       legacyRouteId: 'r0',
     });
+  });
+
+  it('an appointment is lowered to ordinary rules: a scope naming sessions and agents becomes two, each matched as any rule (decision 86) #IR-1 #IR-5 #RQ-8', () => {
+    const lowered = lowerLegacyRules({
+      policy: {
+        appointments: [
+          {
+            id: 'both',
+            appointedBy: 'owner:alice',
+            delegate: { sessionKey: 'helper:main' },
+            scope: { sessions: ['worker:1'], agents: ['worker'], kinds: ['question'], maxRisk: 'low' },
+            timeoutMs: 60_000,
+            enabled: true,
+          },
+        ],
+      },
+    });
+    expect(lowered.map((r) => [r.id, r.when])).toEqual([
+      ['legacy:appoint:both', { sessions: ['worker:1'], kinds: ['question'], maxRisk: 'low' }],
+      ['legacy:appoint:both:agents', { agents: ['worker'], kinds: ['question'], maxRisk: 'low' }],
+    ]);
+    for (const r of lowered) expect(errors(IoRule, r)).toEqual([]);
+    const rules = [...lowered, ...buildDefaultRules()];
+    const answerers = (sessionKey: string, agent: string) =>
+      planIoEvent(rules, { event: 'request', sessionKey, agent, requestKind: 'question', riskLevel: 'low', isOwner: true })
+        .plan.agentAnswerSteps.map((st) => st.ruleId);
+    expect(answerers('worker:1', 'other')).toEqual(['legacy:appoint:both']);
+    expect(answerers('other:2', 'worker')).toEqual(['legacy:appoint:both:agents']);
+    expect(answerers('other:2', 'other')).toEqual([]);
+
+    // The alias lists each rule as its own appointment, and a host resolver naming the appointment is checked against
+    // both rules: a request in scope of either is the delegate's.
+    const store = { getPlanningRules: () => lowered, validateDelegateSession: () => undefined } as unknown as IoRuleStore;
+    expect(appointmentsList(store).map((a) => a.id)).toEqual(['both', 'both.agents']);
+    const req = {
+      requestId: 'r1',
+      kind: 'question' as const,
+      title: 'Which?',
+      risk: {},
+      questions: [{ id: 'q', text: 'Which?' }],
+      allowedDecisions: ['answer' as const],
+      allowAlways: false,
+      defaultDeny: false,
+    };
+    const resolver = {
+      kind: 'agent' as const,
+      sessionKey: 'helper:main',
+      appointedBy: 'owner:alice',
+      appointmentId: 'both',
+      timeoutMs: 60_000,
+      kinds: ['question' as const],
+      maxRisk: 'low' as const,
+    };
+    const deps = { agentOfSession: (k: string) => (k === 'other:2' ? 'worker' : 'other'), hasPendingAgentPath: () => false };
+    const host = (sessionKey: string) =>
+      validateHostAgentResolver(store, deps, resolver, req as never, { sessionKey } as never);
+    expect(host('worker:1')).toMatchObject({ ok: true, resolver: { ruleId: 'legacy:appoint:both' } });
+    expect(host('other:2')).toMatchObject({ ok: true, resolver: { ruleId: 'legacy:appoint:both:agents' } });
+    expect(host('other:3')).toEqual({ ok: false, reason: 'out_of_appointment_scope' });
   });
 
   it('planIoEvent enforces §1.3 ordering, channel dedup, owner gate, agent skips, cycles, and escalation notices #IR-1 #RQ-6 #ID-10 #FD-1', () => {

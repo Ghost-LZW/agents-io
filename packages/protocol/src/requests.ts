@@ -119,6 +119,8 @@ export const ResolvedBy = Type.Union([
     appointmentId: Type.Optional(Type.String({ minLength: 1 })),
     /** IO rule id authorizing the delegate agent (`kind: 'agent'` only, `io.rules`). */
     ruleId: Type.Optional(Type.String({ minLength: 1 })),
+    /** The session that answered (`kind: 'agent'` only; decision 86, which `where: "appointed:<session>"` carried before). */
+    session: Type.Optional(Type.String({ minLength: 1 })),
   }),
   Type.Literal('timeout'),
   Type.Literal('runtime_cancelled'),
@@ -526,26 +528,3 @@ export const RequestOverturnResult = Type.Object(
 );
 export type RequestOverturnResult = Static<typeof RequestOverturnResult>;
 
-/** Arguments for session-scoped RPC `request.appointed.reply` (and opt-in MCP tool `reply_appointed_request`). */
-export const AppointedReplyArgsFields = {
-  reviewToken: Type.String({ minLength: 1, maxLength: 256 }),
-  action: Type.Union([Type.Literal('answer'), Type.Literal('pass_up')]),
-  decision: Type.Optional(Decision),
-  note: Type.Optional(Type.String({ maxLength: 1000 })),
-};
-export const AppointedReplyArgs = Type.Object(AppointedReplyArgsFields, { additionalProperties: false });
-export type AppointedReplyArgs = Static<typeof AppointedReplyArgs>;
-
-/** Result of `request.appointed.reply`. */
-export const AppointedReplyResult = Type.Object(
-  {
-    ok: Type.Literal(true),
-    action: Type.Union([Type.Literal('answer'), Type.Literal('pass_up')]),
-    sessionKey: Type.String({ minLength: 1 }),
-    requestId: Type.String({ minLength: 1 }),
-    settled: Type.Optional(Type.Boolean()),
-    escalated: Type.Optional(Type.Boolean()),
-  },
-  { additionalProperties: true },
-);
-export type AppointedReplyResult = Static<typeof AppointedReplyResult>;

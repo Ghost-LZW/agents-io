@@ -265,7 +265,6 @@ describe('classifyClientKeyFrame strict default-deny scope table', () => {
       'appointments.remove',
       'requests.appointed.list',
       'requests.overturn',
-      'request.appointed.reply',
       'watch.add',
       'watch.remove',
       'watch.list',

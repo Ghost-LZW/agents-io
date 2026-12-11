@@ -566,14 +566,12 @@ describe('waiting requests risk classification and additive schemas', () => {
     ).toEqual([]);
   });
 
-  it('Part B appointed-agent protocol schemas validate cleanly and keep delegationChain off ClientInput and prefaceContext #RQ-8 #RQ-6 #PR-1', async () => {
+  it('Part B appointed-agent protocol schemas validate cleanly, without the token reply frame (decision 86), and keep delegationChain off ClientInput and prefaceContext #RQ-8 #RQ-6 #PR-1', async () => {
     const {
       AgentResolver,
       AppointedDecision,
       AppointedDecisionsListAnswer,
       AppointedDecisionsListQuery,
-      AppointedReplyArgs,
-      AppointedReplyResult,
       Appointment,
       AppointmentDraft,
       AppointmentsListAnswer,
@@ -710,23 +708,6 @@ describe('waiting requests risk classification and additive schemas', () => {
         decision: decisionRow,
       }),
     ).toEqual([]);
-    expect(
-      errors(AppointedReplyArgs, {
-        reviewToken: 'rv_0123456789abcdef',
-        action: 'answer',
-        decision: { kind: 'allow_once' },
-        note: 'Looks safe',
-      }),
-    ).toEqual([]);
-    expect(
-      errors(AppointedReplyResult, {
-        ok: true,
-        action: 'answer',
-        sessionKey: 's:worker:1',
-        requestId: 'r1',
-        settled: true,
-      }),
-    ).toEqual([]);
 
     // InputRecord.delegationChain is supported, never on ClientInput, and never rendered in prefaceContext.
     expect('delegationChain' in ClientInput.properties).toBe(false);
@@ -757,9 +738,11 @@ describe('waiting requests risk classification and additive schemas', () => {
     expect(errors(SessionEvent, { ...baseEv, body: { t: 'notice', code: 'request_appointed_escalated', message: 'escalated' } })).toEqual([]);
     expect(errors(SessionEvent, { ...baseEv, body: { t: 'notice', code: 'request_overturned', message: 'overturned' } })).toEqual([]);
 
-    for (const t of ['appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply']) {
+    for (const t of ['appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn']) {
       expect(CLIENT_FRAME_TYPES).toContain(t);
     }
+    // Decision 86: an agent answers with the ordinary `resolve` command; the token reply frame is gone.
+    expect(CLIENT_FRAME_TYPES).not.toContain('request.appointed.reply');
     expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.list', id: 'f1', includeAll: true })).toEqual([]);
     expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.add', id: 'f2', appointment: appDraft })).toEqual([]);
     expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.remove', id: 'f3', appointmentId: 'app-1' })).toEqual([]);
@@ -774,7 +757,7 @@ describe('waiting requests risk classification and additive schemas', () => {
         action: 'pass_up',
         note: 'Unclear impact',
       }),
-    ).toEqual([]);
+    ).not.toEqual([]);
   });
 
   it('validates IO Rules schemas, duration helpers, additive request fields, resolve passOn variant, and rules.* frames #PR-1 #RQ-6 #RQ-7', async () => {

@@ -15,8 +15,6 @@ import type {
   RulesSetEnabledResult,
   AppointedDecisionsListAnswer,
   AppointedDecisionsListQuery,
-  AppointedReplyArgs,
-  AppointedReplyResult,
   Appointment,
   AppointmentDraft,
   AppointmentsListAnswer,
@@ -850,13 +848,6 @@ export class LocalClient {
     const r = await this.request({ type: 'requests.overturn', ...args });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as RequestOverturnResult;
-  }
-
-  /** Session-scoped reply or pass-up from an appointed delegate (`request.appointed.reply`, feature `requests.appointed`). */
-  async requestAppointedReply(args: AppointedReplyArgs): Promise<AppointedReplyResult> {
-    const r = await this.request({ type: 'request.appointed.reply', ...args });
-    if (!r.ok) throw LocalClient.failError(r);
-    return r.value as AppointedReplyResult;
   }
 
   /** List active (or all) IO rules (`rules.list`, feature `io.rules`). */

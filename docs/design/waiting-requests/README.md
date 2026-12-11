@@ -1,6 +1,7 @@
 # Waiting Requests, Reminders, Parking, and Appointed Agents (`waiting-requests`)
 
 > Status: Stage 0 Design Note (Revised)  
+> 2026-12-11, decision 86: the appointed-agent machinery described here is merged into the ordinary answering tool. Who answers is decided by IO rules only; an appointment is an ordinary rule; review tokens, `request.appointed.reply`, MCP `reply_appointed_request`, `aio request reply` and `aio appoint` are removed (INVARIANTS RQ-8, IR-3, IR-5; docs/HOSTS.md §4.46).  
 > Scope: Part A (`RQ-2`, `RQ-6`, `RQ-7`, `RS-7`, `FD-1`–`FD-5`, feature `requests.waiting`) and Part B (`RQ-8`, feature `requests.appointed`); builds directly on `survive-restart` (`docs/design/survive-restart/README.md`) and `two-slot` (`docs/design/two-slot/README.md`, `TS-7`)
 
 ## Goal

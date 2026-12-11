@@ -168,8 +168,6 @@ export interface RequestGrantScope {
   stepIndex: number;
   kinds: RequestKind[];
   maxRisk: 'low' | 'medium';
-  legacyAppointmentId?: string;
-  isLegacyAppointment?: boolean;
 }
 
 export interface SetPendingAgentGrantArgs {
@@ -186,7 +184,6 @@ export interface SetPendingAgentGrantArgs {
   stepIndex: number;
   agentDeadlineAt: number;
   grantScope: RequestGrantScope;
-  reviewTokenHash?: string;
   reviewInputId?: string;
   dispatchId?: string;
   kind?: RequestKind;
@@ -278,8 +275,6 @@ export function parseGrantScope(raw: string | undefined): RequestGrantScope | un
       stepIndex: v.stepIndex,
       kinds: v.kinds.filter((k): k is RequestKind => typeof k === 'string'),
       maxRisk: v.maxRisk,
-      ...(typeof v.legacyAppointmentId === 'string' && v.legacyAppointmentId ? { legacyAppointmentId: v.legacyAppointmentId } : {}),
-      ...(v.isLegacyAppointment === true ? { isLegacyAppointment: true } : {}),
     };
   } catch {
     return undefined;
@@ -377,25 +372,6 @@ function legacyRowToAppointedDecision(r: LegacyAppointedDecisionRow): AppointedD
     ...(r.overturn_note !== null ? { overturnNote: r.overturn_note } : {}),
     ...(r.overturn_input_id !== null ? { overturnInputId: r.overturn_input_id } : {}),
   };
-}
-
-export interface SetAgentPendingArgs {
-  sessionKey: string;
-  turnKey: string;
-  requestId: string;
-  openedAt: number;
-  waitingSince?: number;
-  riskLevel: RequestRiskLevel;
-  agentSessionKey: string;
-  appointmentId: string;
-  appointedBy: string;
-  agentDeadlineAt: number;
-  reviewTokenHash: string;
-  reviewInputId?: string;
-  dispatchId?: string;
-  kind?: RequestKind;
-  title?: string;
-  updatedAt?: number;
 }
 
 export interface MarkReminderSentArgs {
@@ -581,12 +557,10 @@ export class RequestWaitStore {
   private readonly now: () => number;
   private readonly q: Record<
     | 'upsertOpen'
-    | 'setAgentPending'
     | 'setPendingAgentGrant'
     | 'clearAgentReview'
     | 'findActiveGrantExact'
     | 'findActiveGrantLatest'
-    | 'findActiveByReviewTokenHash'
     | 'listPendingAgentAll'
     | 'listPendingAgentBySession'
     | 'listPendingAgentEdges'
@@ -740,30 +714,6 @@ export class RequestWaitStore {
           executed_steps_json = COALESCE(excluded.executed_steps_json, request_wait_state.executed_steps_json),
           updated_at = excluded.updated_at
       `),
-      setAgentPending: this.db.prepare(`
-        INSERT INTO request_wait_state (
-          session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
-          next_action, next_action_at, reminder_stage,
-          agent_session_key, appointment_id, appointed_by, agent_deadline_at,
-          review_token_hash, review_input_id, dispatch_id,
-          request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, 'pending_agent', ?, ?, ?, 'agent_timeout', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
-          state = 'pending_agent',
-          risk_level = excluded.risk_level,
-          next_action = 'agent_timeout',
-          next_action_at = excluded.next_action_at,
-          agent_session_key = excluded.agent_session_key,
-          appointment_id = excluded.appointment_id,
-          appointed_by = excluded.appointed_by,
-          agent_deadline_at = excluded.agent_deadline_at,
-          review_token_hash = excluded.review_token_hash,
-          review_input_id = COALESCE(excluded.review_input_id, request_wait_state.review_input_id),
-          dispatch_id = COALESCE(excluded.dispatch_id, request_wait_state.dispatch_id),
-          request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
-          request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
-          updated_at = excluded.updated_at
-      `),
       setPendingAgentGrant: this.db.prepare(`
         INSERT INTO request_wait_state (
           session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
@@ -809,11 +759,6 @@ export class RequestWaitStore {
         SELECT * FROM request_wait_state
         WHERE session_key = ? AND request_id = ? AND state = 'pending_agent'
         ORDER BY opened_at DESC, updated_at DESC
-        LIMIT 1
-      `),
-      findActiveByReviewTokenHash: this.db.prepare(`
-        SELECT * FROM request_wait_state
-        WHERE state = 'pending_agent' AND review_token_hash = ?
         LIMIT 1
       `),
       listPendingAgentAll: this.db.prepare(`
@@ -1083,35 +1028,8 @@ export class RequestWaitStore {
   }
 
   /**
-   * Persist active `pending_agent` review state (`RQ-8`). Stores ONLY `review_token_hash`
-   * (SHA-256 hex digest of the single-use opaque review token, never the raw token).
-   */
-  setAgentPending(args: SetAgentPendingArgs): void {
-    const now = args.updatedAt ?? this.now();
-    this.q.setAgentPending.run(
-      args.sessionKey,
-      args.turnKey,
-      args.requestId,
-      args.openedAt,
-      args.waitingSince ?? args.openedAt,
-      args.riskLevel,
-      args.agentDeadlineAt,
-      args.agentSessionKey,
-      args.appointmentId,
-      args.appointedBy,
-      args.agentDeadlineAt,
-      args.reviewTokenHash,
-      args.reviewInputId ?? null,
-      args.dispatchId ?? null,
-      args.kind ?? null,
-      args.title ?? null,
-      now,
-    );
-  }
-
-  /**
-   * Persist an active single-request standing grant in `request_wait_state` (`io.rules` §3.4).
-   * Stores optional SHA-256 `review_token_hash` only when a legacy review token was minted.
+   * Persist an active single-request standing grant in `request_wait_state` (`io.rules` §3.4). The grant is the
+   * agent's whole standing: it answers with the ordinary tool, no token (decision 86; `review_token_hash` stays empty).
    */
   setPendingAgentGrant(args: SetPendingAgentGrantArgs): void {
     const now = args.updatedAt ?? this.now();
@@ -1129,7 +1047,7 @@ export class RequestWaitStore {
       args.stepIndex,
       args.agentDeadlineAt,
       JSON.stringify(args.grantScope),
-      args.reviewTokenHash ?? null,
+      null,
       args.reviewInputId ?? null,
       args.dispatchId ?? null,
       args.kind ?? null,
@@ -1179,12 +1097,6 @@ export class RequestWaitStore {
   /** Look up the latest `request_wait_state` row for `(sessionKey, requestId)` regardless of state. */
   findLatestBySessionReq(sessionKey: string, requestId: string): RequestWaitRecord | undefined {
     const row = this.q.latestBySessionReq.get(sessionKey, requestId) as StoredWaitRow | undefined;
-    return row ? rowToRecord(row) : undefined;
-  }
-
-  /** Find an active `pending_agent` row matching `review_token_hash`. Returns `undefined` for non-active or unknown hashes. */
-  findActiveByReviewTokenHash(hash: string): RequestWaitRecord | undefined {
-    const row = this.q.findActiveByReviewTokenHash.get(hash) as StoredWaitRow | undefined;
     return row ? rowToRecord(row) : undefined;
   }
 
