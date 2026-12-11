@@ -23,6 +23,7 @@ export const FeedDeliveryCategory = Type.Union([
   Type.Literal('finished'),
   Type.Literal('stalled'),
   Type.Literal('notice'),
+  Type.Literal('machine'),
 ]);
 export type FeedDeliveryCategory = Static<typeof FeedDeliveryCategory>;
 

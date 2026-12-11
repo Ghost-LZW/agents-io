@@ -119,6 +119,10 @@ import {
   type DispatchedAnswer,
   type FeedDeliveryCategory,
   type IoItemDestination,
+  type MachineMaintenance,
+  MachineStateSetRequest,
+  type MachineStateSetAnswer,
+  RulesSetEnabledArgs,
   type IoItemRecord,
   type IoNoticeUpstream,
   type LetterKind,
@@ -426,6 +430,7 @@ import { historyExternal, historyPage } from './external-view.js';
 import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
+import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyText } from './machine-state.js';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
@@ -2030,6 +2035,7 @@ export class Gateway {
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
       isCallerWaiting: (key) => this.isCallerWaiting(key),
+      affectedOfMachine: (machine) => this.machineAffectedSessions(machine),
       isOwnerPrincipals: (principals) => {
         const owners = new Set(this.ownerPrincipals());
         return principals.some((p) => owners.has(p));
@@ -2723,6 +2729,8 @@ export class Gateway {
         (await gw().rulesRemove(origin, ruleId)) as Awaited<ReturnType<NonNullable<KernelBackend['rulesRemove']>>>,
       rulesTest: async (origin, sample) =>
         gw().rulesTest(origin, sample) as Awaited<ReturnType<NonNullable<KernelBackend['rulesTest']>>>,
+      rulesSetEnabled: async (origin, ruleId, enabled) =>
+        (await gw().rulesSetEnabled(origin, ruleId, enabled)) as Awaited<ReturnType<NonNullable<KernelBackend['rulesSetEnabled']>>>,
       onRequestChange: (origin, fn) => gw().onRequestChange(origin, fn),
       onAttentionChange: (origin, fn) => gw().onAttentionChange(origin, fn),
       noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
@@ -8346,7 +8354,7 @@ ${a.summary}` }],
 
   /** The driven instances of a machine (`local`: this daemon's), as `machines` lists them. */
   private targetsOf(machine: string): { target: string; kind: string; flavor?: string }[] {
-    return this.machines().find((m) => m.name === machine)?.instances ?? [];
+    return this.machineList().find((m) => m.name === machine)?.instances ?? [];
   }
 
   private command$(a: Parameters<typeof runCommand>[1]): Promise<CommandReply | undefined> {
@@ -8524,7 +8532,7 @@ ${a.summary}` }],
     const profile = rp?.profile ?? defaultProfile;
     const preset = set?.preset.name ?? agent.preset;
     const launch = chosen?.kind === undefined ? remoteLaunchOf(inst) : undefined;
-    const kind = chosen?.kind ?? (launch ? (this.machines().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
+    const kind = chosen?.kind ?? (launch ? (this.machineList().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
     const a = this.runDeclarations(harness);
     const bound = (pre?.boundHarness !== undefined ? pre.boundHarness : this.hub.snapshot(key).harness) || undefined;
     const obs = !bound || bound === harness ? (pre?.hasRow ? pre.row : this.index.get(key))?.observe : undefined;
@@ -8755,7 +8763,7 @@ ${a.summary}` }],
     }
     const machine = this.placeRecord(key)?.machine ?? LOCAL_MACHINE;
     const target = parsePlacedInstance(run.harness)?.target ?? run.harness;
-    const there = this.machines().find((m) => m.name === machine)?.instances?.find((t) => t.target === target);
+    const there = this.machineList().find((m) => m.name === machine)?.instances?.find((t) => t.target === target);
     const kind = acpInstanceFlavor(there ?? this.o.config.harnesses[target] ?? { kind: run.kind }) ?? run.kind;
     const provider = o.provider ?? (o.named?.source === 'catalog' ? (o.named.provider ?? 'catalog') : `home:${target}`);
     const at = defaultsAt(kind, machine, provider);
@@ -9073,7 +9081,7 @@ ${a.summary}` }],
         };
       } catch (e) {
         const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
-        if (err.code === 'machine_away') return refusal('machine_away', `${machine} is offline; a model name is checked there (set it when it is back)`, { machine });
+        if (err.code === 'machine_away') return refusal('machine_away', `${this.offlineText(machine)}; a model name is checked there (set it when it is back)`, { machine });
         if (err.code === 'harness_unknown') return refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
         if (err.code === 'unsupported') return refusal('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { model: raw, machine, reason: 'executor_too_old' });
         if (err.code !== undefined && MODEL_REFUSALS.has(err.code)) return refusal(err.code, `${machine}: ${err.message}`, { ...err.detail, model: raw, machine });
@@ -9479,7 +9487,7 @@ ${a.summary}` }],
     const target = placement?.harness?.target ?? parsedPlaced?.target;
     const started = info.session.started;
     const obsMatch = observed
-      ? this.machines()
+      ? this.machineList()
           .find((m) => m.name === machine)
           ?.observed?.find((o) => o.sessionKey === sessionKey || (row?.observeNative !== undefined && o.nativeId === row.observeNative))
       : undefined;
@@ -9760,10 +9768,10 @@ ${a.summary}` }],
     // Native earlier session: owner and host connections only (PL-10), never query any executor for unauthorized callers.
     if (!full) return refusal('not_allowed', 'native session info is only for the owner or a host connection', { reason: 'not_allowed' });
     const machine = q.machine;
-    const machines = this.machines();
+    const machines = this.machineList();
     const m = machines.find((x) => x.name === machine);
     if (machine !== LOCAL_MACHINE && !m) return refusal('machine_unknown', `no machine ${machine}`, { machine, machines: machines.map((x) => x.name) });
-    if (machine !== LOCAL_MACHINE && m?.state === 'away') return refusal('away', `${machine} is offline`, { machine });
+    if (machine !== LOCAL_MACHINE && m?.state === 'away') return refusal('away', this.offlineText(machine), { machine });
 
     const read = await this.readPastInfo(machine, q.kind, q.nativeId);
     if (!read.ok) {
@@ -9835,9 +9843,9 @@ ${a.summary}` }],
     }
     const provider = this.modules.placementProvider();
     if (!provider?.query) return { ok: false, code: 'not_yet', message: `${machine} cannot be queried`, notYet: true };
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine}` };
-    if (m.state === 'away') return { ok: false, code: 'machine_away', message: `${machine} is offline` };
+    if (m.state === 'away') return { ok: false, code: 'machine_away', message: this.offlineText(machine) };
     if (!(m.features ?? []).includes('past.info')) return { ok: false, code: 'not_yet', message: `${machine}'s executor has no past.info`, notYet: true };
     try {
       const v = (await provider.query(machine, 'past.info.get', { kind, nativeId })) as Record<string, unknown>;
@@ -9940,7 +9948,7 @@ ${a.summary}` }],
     const wantRef = typeof args.ref === 'string' && args.ref.length > 0 ? args.ref : undefined;
     const wantNative = typeof args.nativeId === 'string' && args.nativeId.length > 0 ? args.nativeId : undefined;
     if (wantRef || wantNative) {
-      for (const m of this.machines()) {
+      for (const m of this.machineList()) {
         if (args.machine !== undefined && m.name !== args.machine) continue;
         for (const obs of m.observed ?? []) {
           for (const child of obs.children ?? []) {
@@ -10149,7 +10157,7 @@ ${a.summary}` }],
           | undefined
         > => {
           if (!provider?.query) return undefined;
-          const m = this.machines().find((x) => x.name === auth.machine);
+          const m = this.machineList().find((x) => x.name === auth.machine);
           if (!m) return auth.machine === LOCAL_MACHINE ? undefined : { ok: false, reason: 'not_found' };
           if (m.state === 'away') return { ok: false, reason: 'machine_away' };
           try {
@@ -10224,7 +10232,7 @@ ${a.summary}` }],
     }
     const provider = this.modules.placementProvider();
     if (!provider?.query) return unavailable('not_found');
-    const m = this.machines().find((x) => x.name === auth.machine);
+    const m = this.machineList().find((x) => x.name === auth.machine);
     if (!m) return unavailable('not_found');
     if (m.state === 'away') return unavailable('machine_away');
     try {
@@ -10282,7 +10290,7 @@ ${a.summary}` }],
     });
     const provider = this.modules.placementProvider();
     if (!provider?.query) return none('not_found');
-    const m = this.machines().find((x) => x.name === auth.machine);
+    const m = this.machineList().find((x) => x.name === auth.machine);
     if (!m) return none('not_found');
     if (m.state === 'away') return none('machine_away');
     try {
@@ -10376,7 +10384,7 @@ ${a.summary}` }],
         }
         const provider = this.modules.placementProvider();
         if (!provider?.query) return { ok: false, reason: 'not_found' };
-        const m = this.machines().find((x) => x.name === auth.machine);
+        const m = this.machineList().find((x) => x.name === auth.machine);
         if (!m) return { ok: false, reason: 'not_found' };
         if (m.state === 'away') return { ok: false, reason: 'machine_away' };
         try {
@@ -10424,7 +10432,7 @@ ${a.summary}` }],
     }
     if ('remoteError' in res) {
       return res.remoteError === 'machine_away'
-        ? refusal('away', `${auth.machine} is offline`, { sessionKey: q.sessionKey, machine: auth.machine })
+        ? refusal('away', this.offlineText(auth.machine), { sessionKey: q.sessionKey, machine: auth.machine })
         : refusal('unsupported', `${auth.machine}'s executor does not support session.diff.file`, { sessionKey: q.sessionKey, machine: auth.machine });
     }
     return { ok: true, value: res };
@@ -10479,7 +10487,7 @@ ${a.summary}` }],
       addNative(placement?.nativeId);
       addNative(row?.observeNative);
       for (const v of Object.values(row?.natives ?? {})) addNative(v);
-      for (const m of this.machines()) {
+      for (const m of this.machineList()) {
         for (const obs of m.observed ?? []) {
           for (const child of obs.children ?? []) {
             if (ids.has(child.id)) {
@@ -10520,7 +10528,7 @@ ${a.summary}` }],
     const childMachine = placement?.machine;
 
     let fallbackObservedKey: string | undefined;
-    for (const m of this.machines()) {
+    for (const m of this.machineList()) {
       for (const obs of m.observed ?? []) {
         if (nativeMatches(obs.nativeId) && obs.sessionKey && obs.sessionKey !== sessionKey) {
           if (!childMachine || m.name === childMachine) {
@@ -11599,7 +11607,7 @@ ${a.summary}` }],
   settingsDefaultsSet(origin: Origin, args: SettingsDefaultsSetArgs): Outcome {
     const denied = this.requireOwnerOrHost(origin, 'settings.defaults.set');
     if (denied) return denied;
-    if (args.scope.machine !== undefined && !this.machines().some((m) => m.name === args.scope.machine))
+    if (args.scope.machine !== undefined && !this.machineList().some((m) => m.name === args.scope.machine))
       return refusal('machine_unknown', `no machine ${args.scope.machine} here (aio executor list)`, { machine: args.scope.machine });
     const saved = this.savedDefaults();
     if (saved.unreadable !== undefined)
@@ -11671,7 +11679,7 @@ ${a.summary}` }],
     const denied = this.requireOwnerOrHost(origin, 'presets.save');
     if (denied) return denied;
     const machine = args.preset.scope.machine;
-    if (machine !== undefined && !this.machines().some((m) => m.name === machine))
+    if (machine !== undefined && !this.machineList().some((m) => m.name === machine))
       return refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine, fields: ['preset.scope'] });
     return this.changePresets((presets) => savePreset(presets, args, Date.now(), this.harnessRegistry.get(args.preset.kind)?.settings));
   }
@@ -11692,7 +11700,7 @@ ${a.summary}` }],
 
   /** Which run of a machine's executor answers now: its version and when its link said hello (a new version or a reconnect is another run). */
   private execRunOf(machine: string): string {
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     return `${m?.version ?? ''}@${m?.helloAt ?? ''}`;
   }
 
@@ -11713,7 +11721,7 @@ ${a.summary}` }],
 
   /** Ask a machine's executor one providers question; a refusal as an `Outcome`. */
   private async askProviders(machine: string, op: 'providers.list' | 'providers.add' | 'providers.remove' | 'providers.candidates', args: Record<string, unknown>): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine} here (aio executor list)`, { machine }) };
     const provider = this.modules.placementProvider();
     const feature = op === 'providers.candidates' ? EXEC_FEATURES.providerCandidates : EXEC_FEATURES.providers;
@@ -11723,7 +11731,7 @@ ${a.summary}` }],
       return { ok: true, value: (await provider.query(machine, op, args)) as Record<string, unknown> };
     } catch (e) {
       const err = e as { code?: string; message?: string; detail?: Record<string, unknown> };
-      if (err.code === 'machine_away') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+      if (err.code === 'machine_away') return { ok: false, outcome: refusal('away', this.offlineText(machine), { machine }) };
       return { ok: false, outcome: refusal(err.code ?? 'failed', err.message ?? `${op} failed on ${machine}`, { machine, ...(err.detail ?? {}) }) };
     }
   }
@@ -11754,7 +11762,7 @@ ${a.summary}` }],
 
   private async readProviders(q: { machine?: string; refresh?: boolean; provider?: string }): Promise<Outcome> {
     const machine = q.machine ?? LOCAL_MACHINE;
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     const seen = this.seenProviders(machine);
     const run = this.execRunOf(machine);
     if (m?.state === 'away' && seen) return { ok: true, value: { machine, at: seen.at, stale: true, providers: seen.providers } };
@@ -11824,7 +11832,7 @@ ${a.summary}` }],
   async settingsUsage(_origin: Origin, kind: string): Promise<Outcome> {
     const keys: Record<string, SettingUse> = {};
     const use = (k: string) => (keys[k] ??= { machines: 0, homes: 0, defaults: 0, sessions: 0 });
-    const machines = this.machines().filter((m) => m.state !== 'away' || this.seenProviders(m.name) !== undefined);
+    const machines = this.machineList().filter((m) => m.state !== 'away' || this.seenProviders(m.name) !== undefined);
     const counted: string[] = [];
     await Promise.all(
       machines.map(async (m) => {
@@ -11904,6 +11912,162 @@ ${a.summary}` }],
     return { ok: true, value: this.ioRules.test(sample) };
   }
 
+  /** Feature `io.rules.pause`: pause or resume a rule, built-in ones too (owner/host only). */
+  async rulesSetEnabled(origin: Origin, ruleId: string, enabled: boolean): Promise<Outcome> {
+    const denied = this.requireOwnerOrHost(origin, 'rules.setEnabled');
+    if (denied) return denied;
+    const by = origin.principal?.id ?? this.ownerPrincipals()[0] ?? 'local:owner';
+    const res = this.ioRules.setEnabled(ruleId, enabled, by);
+    // A paused rule passes its open requests on, as a removed one does.
+    if (res.ok && !enabled && (res.value as { changed: boolean }).changed) await this.ioRuleEngine.onRuleRemoved(ruleId);
+    return res;
+  }
+
+  /**
+   * Feature `machine.state`: put a machine into maintenance or take it out (`machine.state.set`), for the owner or a
+   * host here; never a peer, a backend key, an agent's connection (it has its own, `serveSessionRpc`), or anyone
+   * through a link.
+   */
+  machineStateSet(origin: Origin, req: MachineStateSetRequest): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'machine.state.set');
+    if (denied) return denied;
+    if (origin.by?.via?.startsWith('link:')) return refusal('forbidden', 'machine.state.set never crosses a link: the owner sets a machine\'s state where it runs', { reason: 'owner_only' });
+    return this.applyMachineState(req, 'owner');
+  }
+
+  private applyMachineState(req: MachineStateSetRequest, by: string): Outcome {
+    const known = this.machineList();
+    const m = known.find((x) => x.name === req.machine);
+    if (!m) return refusal('machine_unknown', `no machine ${req.machine} here (machines: ${known.map((x) => x.name).join(', ')})`, { machine: req.machine, machines: known.map((x) => x.name) });
+    const flag = `${MAINTENANCE_FLAG}${req.machine}`;
+    const was = m.maintenance;
+    if (req.state === 'ready') {
+      if (req.why !== undefined || req.until !== undefined) return refusal('bad_request', 'a machine made ready takes no why or until', { machine: req.machine });
+      if (!was) return { ok: true, value: { machine: req.machine, state: m.state, changed: false } satisfies MachineStateSetAnswer };
+      this.records.setFlag(flag, undefined);
+      this.dispatchMachineNotice(req.machine, 'ready', readyText(req.machine, by, was), by);
+      return { ok: true, value: { machine: req.machine, state: m.state, changed: true } satisfies MachineStateSetAnswer };
+    }
+    const why = cleanWhy(req.why);
+    if (!why) return refusal('bad_request', `a machine goes into maintenance with a why: aio machine down ${req.machine} --why "<what is being done>"`, { machine: req.machine, field: 'why' });
+    const now = Date.now();
+    if (req.until !== undefined && (!Number.isFinite(req.until) || req.until <= now)) {
+      return refusal('bad_request', `until must be a time in the future (it was ${Number.isFinite(req.until) ? new Date(req.until).toISOString() : String(req.until)})`, { machine: req.machine, field: 'until' });
+    }
+    const next: MachineMaintenance = { why, ...(req.until !== undefined ? { until: req.until } : {}), by, at: now };
+    if (was && was.why === next.why && was.until === next.until) {
+      return { ok: true, value: { machine: req.machine, state: 'maintenance', maintenance: was, changed: false } satisfies MachineStateSetAnswer };
+    }
+    this.records.setFlag(flag, JSON.stringify(next));
+    this.armMaintenanceSweep();
+    this.dispatchMachineNotice(req.machine, 'maintenance', maintenanceText(req.machine, next), by);
+    return { ok: true, value: { machine: req.machine, state: 'maintenance', maintenance: next, changed: true } satisfies MachineStateSetAnswer };
+  }
+
+  /** `<machine> is offline`, or why it is in maintenance and until when: what a refusal to use it says. */
+  private offlineText(machine: string): string {
+    const m = this.machineMaintenance(machine);
+    return m ? maintenanceText(machine, m) : `${machine} is offline`;
+  }
+
+  private maintenanceSweep: ReturnType<typeof setInterval> | undefined;
+
+  /** While a maintenance has an `until`: look every 15 s whether its machine is back after it, and end it then. */
+  private armMaintenanceSweep(): void {
+    if (this.maintenanceSweep || this.stopped) return;
+    this.maintenanceSweep = setInterval(() => this.sweepMaintenance(), 15_000);
+    this.maintenanceSweep.unref?.();
+  }
+
+  /** End each maintenance whose `until` has passed on a machine that is connected again. */
+  sweepMaintenance(now = Date.now()): void {
+    if (this.stopped) return;
+    let pending = false;
+    const connected = new Map(this.machineListOf().map((m) => [m.name, m.state === 'ready']));
+    for (const f of this.records.flagsWith(MAINTENANCE_FLAG)) {
+      const machine = f.name.slice(MAINTENANCE_FLAG.length);
+      const m = parseMaintenance(f.value);
+      if (!m || m.until === undefined) continue;
+      if (m.until > now || connected.get(machine) !== true) {
+        pending = true;
+        continue;
+      }
+      this.records.setFlag(f.name, undefined);
+      this.dispatchMachineNotice(machine, 'ready', readyText(machine, 'its until passed and it is connected', m), 'system:until');
+    }
+    if (!pending && this.maintenanceSweep) {
+      clearInterval(this.maintenanceSweep);
+      this.maintenanceSweep = undefined;
+    }
+  }
+
+  /**
+   * The sessions a machine's event concerns (`affected` targets): those running on it that can be told, and the
+   * sessions waiting on or asking them (an active wait, an `ask`, the agent that dispatched one).
+   */
+  machineAffectedSessions(machine: string): string[] {
+    const out = new Set<string>();
+    const on = this.agentsList().agents.filter((a) => a.machine === machine && a.state !== 'ended' && a.can.includes('tell')).map((a) => a.session);
+    for (const key of on) out.add(key);
+    for (const key of on) {
+      for (const w of this.waits.dispatcher.registry.list({ child: key, state: 'active' })) {
+        if ('session' in w.waiter && w.waiter.session !== key) out.add(w.waiter.session);
+      }
+      const up = this.resolveSessionUpstream(key, { ignoreCallerWaiting: true });
+      if (up.kind === 'agent') out.add(up.sessionKey);
+    }
+    return [...out].sort();
+  }
+
+  /**
+   * A machine's state was set: one `machine` event (`machine.<state>`), routed whole through the IO rules here: the
+   * owner's inbox when a rule says so, the channels, and the agent sessions (`affected` and named), and kept as an io item.
+   */
+  private dispatchMachineNotice(machine: string, state: 'maintenance' | 'ready', text: string, by: string): void {
+    if (this.stopped) return;
+    const code = `machine.${state}`;
+    const ts = Date.now();
+    const eventId = `machine:${machine}:${state}:${ts}`;
+    // The session that set it knows: it is not told what it did itself.
+    const affected = this.machineAffectedSessions(machine).filter((k) => k !== by);
+    const planned = this.ioRuleEngine.planNotice({
+      category: 'machine',
+      noticeCode: code,
+      upstream: { kind: 'owner', basis: 'system' },
+      machine,
+      machineState: state,
+      affected,
+    });
+    const ruleIds = planned.matched.map((m) => m.ruleId);
+    const destinations: IoItemDestination[] = [];
+    // The owner's inbox (its rows are recorded on this item as they are written, `waits.onNotice`), else its channels.
+    if (planned.plan.inbox && this.ownerPrincipals().length > 0) {
+      this.waits.addOwnerNotice(eventId, { code, text });
+    } else if (planned.channelSteps.length > 0) {
+      const synthetic: WaitNotice = { seq: 0, at: ts, wait: null, source: 'notice', eventId, event: 'notice', child: '', final: false, read: false, block: { event: 'notice', code, text } };
+      this.feedDeliverer.onOwnerNotice(synthetic, { syntheticNoInbox: true });
+    }
+    if (planned.plan.agentObserveSteps.length > 0) {
+      for (const ao of this.ioRuleEngine.dispatchAgentObserveForNotice({ eventId, category: 'machine', sessionKey: '', noticeCode: code, text, upstream: planned.upstream, plannedSteps: planned.plan.agentObserveSteps })) {
+        destinations.push({ kind: 'agent', sessionKey: ao.sessionKey, mode: 'observe', outcome: ao.outcome, ...(ao.reason !== undefined ? { reason: ao.reason } : {}) });
+      }
+    }
+    this.ioItems.recordOutcome({
+      id: `out:${eventId}`,
+      kind: 'notice',
+      at: ts,
+      code,
+      eventId,
+      summary: text,
+      from: { machine, sourceKind: 'machine', principal: by },
+      rules: ruleIds,
+      destinations,
+      upstream: planned.upstream,
+      nobodyReason: 'no_addressee',
+    });
+    this.log('info', text, { machine, state, affected: affected.length });
+  }
+
   private async withdrawRuleQueuedInput(targetSessionKey: string, inputId: string): Promise<void> {
     const lane = this.lanes.get(targetSessionKey);
     if (!lane) return;
@@ -11918,6 +12082,8 @@ ${a.summary}` }],
     let text = '';
     let sessionKey = notice.child;
     if (b.event === 'notice') {
+      // A machine's notice (`machine.*`) was routed whole when it was written (`dispatchMachineNotice`).
+      if (b.code.startsWith('machine.')) return;
       noticeCode = b.code;
       letterKind = b.letterKind;
       text = b.text;
@@ -12407,16 +12573,16 @@ ${a.summary}` }],
   ): Promise<{ ok: true; raw: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
     const provider = this.modules.placementProvider();
     if (!provider?.query) return { ok: false, outcome: refusal('unsupported', `${machine} has no executor query support`, { machine }) };
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine}`, { machine }) };
-    if (m.state === 'away') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+    if (m.state === 'away') return { ok: false, outcome: refusal('away', this.offlineText(machine), { machine }) };
     try {
       const raw = await provider.query(machine, op, args);
       return { ok: true, raw };
     } catch (err) {
       const e = err as { code?: string; message?: string; detail?: Record<string, unknown> };
       const code = e.code ?? 'failed';
-      if (code === 'machine_away' || code === 'unreachable') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+      if (code === 'machine_away' || code === 'unreachable') return { ok: false, outcome: refusal('away', this.offlineText(machine), { machine }) };
       if (code === 'unsupported') return { ok: false, outcome: refusal('unsupported', e.message ?? `${machine}'s executor does not support ${op}`, { machine, reason: 'executor_too_old' }) };
       if (code === 'cwd_refused') return { ok: false, outcome: refusal('outside_scope', e.message ?? 'path is outside allowed roots', e.detail) };
       return { ok: false, outcome: refusal(code, e.message ?? `${op} failed`, e.detail) };
@@ -12673,7 +12839,7 @@ ${a.summary}` }],
   /** The presets their provider gives, in its order, with the model and effort their instance gives when they set none (`KernelContext.runConfig.presets`). */
   private presetViews(): KernelPreset[] {
     const c = this.o.config;
-    const machines = this.machines();
+    const machines = this.machineList();
     return this.namedRuns.names().flatMap((name) => {
       const p = this.namedRuns.get(name);
       if (!p) return [];
@@ -12838,6 +13004,8 @@ ${a.summary}` }],
     'rules.add',
     'rules.remove',
     'rules.test',
+    'machine.state.set',
+    'machines',
   ]);
 
   /**
@@ -13126,6 +13294,18 @@ ${a.summary}` }],
         if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
         return nonRetryable(this.ioRules.testForSession(S, raw.sample));
       }
+      case 'machine.state.set': {
+        // `aio machine down|up` from an agent of the owner's (never a shared, isolated or guest's session): set by it.
+        if (!check(MachineStateSetRequest, raw)) return badSchema(MachineStateSetRequest, raw);
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return nonRetryable(this.applyMachineState(raw, S));
+      }
+      case 'machines': {
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return { ok: true, value: { machines: this.machines().map(({ observed: _o, ...m }) => m) } };
+      }
       case 'wait.add': {
         const payload = { ...raw, waiter: raw.waiter ?? { session: S } };
         if (!check(WaitAddRequest, payload)) return badSchema(WaitAddRequest, payload);
@@ -13313,7 +13493,7 @@ ${a.summary}` }],
   /** Whether `machine` currently has a live connection (`local` / `undefined` is always live). */
   private isMachineLive(machine: string | undefined): boolean {
     if (!machine || machine === LOCAL_MACHINE) return true;
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     return m?.state === 'ready';
   }
 
@@ -13338,7 +13518,7 @@ ${a.summary}` }],
     const snap = this.hub.snapshot(target);
     const placement = this.placementOf(target, snap.harness, row);
     if (placement.machine && placement.machine !== LOCAL_MACHINE) {
-      const m = this.machines().find((x) => x.name === placement.machine);
+      const m = this.machineList().find((x) => x.name === placement.machine);
       if (!m) return { resumable: false, reason: 'machine_revoked' };
     }
     return { resumable: true };
@@ -14563,7 +14743,7 @@ ${a.summary}` }],
     };
 
     // 1. Live observed parent entries' `children` across ready machines.
-    for (const m of this.machines()) {
+    for (const m of this.machineList()) {
       if (m.state === 'away') continue;
       for (const obs of m.observed ?? []) {
         if (!obs.children?.length) continue;
@@ -14916,7 +15096,7 @@ ${a.summary}` }],
     // asks them), each session's index row and where its adapter places it (several of its fields ask again). It
     // writes nothing, so what it read at its start is what it answers.
     if (this.listing) return this.listSessions(archived, includeChildren);
-    this.listing = { machines: this.machines(), places: new Map() };
+    this.listing = { machines: this.machineList(), places: new Map() };
     try {
       return this.index.within(() => this.listSessions(archived, includeChildren));
     } finally {
@@ -14982,7 +15162,7 @@ ${a.summary}` }],
     this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
     const obsBySession = new Map<string, PlacementObserved>();
     const obsByMachineNative = new Map<string, PlacementObserved>();
-    for (const m of this.machines()) {
+    for (const m of this.machineList()) {
       if (m.state === 'away') continue;
       for (const obs of m.observed ?? []) {
         if (obs.sessionKey) obsBySession.set(obs.sessionKey, obs);
@@ -15299,11 +15479,11 @@ ${a.summary}` }],
     const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
     const hosting: Placement['hosting'] = observed || handFollowed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
-    const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machines() : undefined;
+    const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machineList() : undefined;
     const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt, machines: machinesList });
     const liveMachine =
       observed && running === true
-        ? (machinesList ?? this.machines()).find((x) => x.name === machine && x.observeTrusted !== false)
+        ? (machinesList ?? this.machineList()).find((x) => x.name === machine && x.observeTrusted !== false)
         : undefined;
     const bareObserveNative = authoritativeConversationId(row?.observeNative, liveMachine?.machineId ?? place?.machineId);
     const liveObsEntry = liveMachine?.observed?.find((e) => {
@@ -15388,7 +15568,7 @@ ${a.summary}` }],
       // An adopted agent runs while its machine's latest `observed` list still has it, whatever its
       // `state` (an idle adopted terminal runs); the executor lists only live ones. Matched by the key
       // it was adopted under, else by the native id its binding carries.
-      const m = (o.machines ?? this.machines()).find((x) => x.name === o.machine);
+      const m = (o.machines ?? this.machineList()).find((x) => x.name === o.machine);
       if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
       const bareObserveNative = authoritativeConversationId(o.observeNative, m.machineId);
       if (
@@ -15487,8 +15667,45 @@ ${a.summary}` }],
    * here, then those of the module that provides other machines (the executors'), whose `local`
    * (the local observe child) is merged into this one instead of listed twice.
    */
+  /**
+   * The `machines` answer (and `KernelContext.placement.machines`): `machineList`, with a machine in maintenance
+   * said so (`state: "maintenance"`, `maintenance`); `connectionState` keeps whether it is connected.
+   */
   machines(): PlacementMachine[] {
+    return this.machineList().map((m) =>
+      m.maintenance ? { ...m, state: 'maintenance' as const, connectionState: m.connectionState ?? (m.state === 'away' ? 'away' : 'connected') } : m,
+    );
+  }
+
+  /** A machine's maintenance (`machine.state.set`), kept in the records across restarts. */
+  machineMaintenance(machine: string): MachineMaintenance | undefined {
+    return parseMaintenance(this.records.flag(`${MAINTENANCE_FLAG}${machine}`));
+  }
+
+  /**
+   * The machines as this daemon reaches them: `state` is whether it is connected (`ready` / `away`), and a machine
+   * set into maintenance carries `maintenance` (the `machines` answer says `state: "maintenance"` for it).
+   */
+  machineList(): PlacementMachine[] {
     if (this.listing) return this.listing.machines;
+    return this.withMaintenance(this.machineListOf());
+  }
+
+  private withMaintenance(list: PlacementMachine[]): PlacementMachine[] {
+    const kept = this.records.flagsWith(MAINTENANCE_FLAG);
+    if (kept.length === 0) return list;
+    const by = new Map<string, MachineMaintenance>();
+    for (const f of kept) {
+      const m = parseMaintenance(f.value);
+      if (m) by.set(f.name.slice(MAINTENANCE_FLAG.length), m);
+    }
+    return list.map((m) => {
+      const mt = by.get(m.name);
+      return mt ? { ...m, maintenance: mt } : m;
+    });
+  }
+
+  private machineListOf(): PlacementMachine[] {
     const c = this.o.config;
     const instances: { target: string; kind: string; flavor?: string }[] = [];
     for (const inst of Object.values(c.harnesses)) {
@@ -15557,7 +15774,7 @@ ${a.summary}` }],
       return set ? ([...set].sort() as ListenKind[]) : [];
     };
 
-    const machines = this.machines();
+    const machines = this.machineList();
     const machineById = new Map<string, PlacementMachine>();
     const obsByMachineNativeId = new Map<string, { machine: string; obs: PlacementObserved }>();
     const obsBySessionKey = new Map<string, { machine: string; obs: PlacementObserved }>();
@@ -16172,11 +16389,13 @@ ${a.summary}` }],
     const ownSet = (['settings', 'env'] as const).filter((k) => args[k] !== undefined && Object.keys(args[k]!).length > 0);
     if (ownSet.length && (!owner || clientId !== undefined))
       return refusal('launch_not_allowed', `only the owner sets a new session's ${ownSet.join(' and ')} (the saved defaults apply to every session)`, { fields: ownSet });
-    const machines = this.machines();
+    const machines = this.machineList();
     const m = machines.find((x) => x.name === machine);
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
     if (args.machine !== undefined && modelPresetLaunch !== undefined && args.machine !== modelPresetLaunch.machine)
       return refusal('machine_mismatch', `preset ${modelPreset!.name} runs on ${modelPresetLaunch.machine}, not ${args.machine}`, { machine: args.machine, expectedMachine: modelPresetLaunch.machine, model: args.model });
+    // A machine in maintenance takes no new session, connected or not: the refusal says why and until when.
+    if (m.maintenance) return refusal('machine_away', `${maintenanceText(machine, m.maintenance)}; start the session when it is back`, { machine, maintenance: m.maintenance });
     if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
     const local = machine === LOCAL_MACHINE;
     // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
@@ -16828,7 +17047,7 @@ ${a.summary}` }],
       return l.ok ? { state: 'ok', entries: l.value, at: Date.now() } : { state: 'failed', error: l.error, at: Date.now() };
     }
     const provider = this.modules.placementProvider();
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     if (!m || !provider?.query) return undefined;
     if (!(m.features ?? []).includes('models')) return { state: 'too_old' };
     const last = this.catalogSeen.get(machine);
@@ -16926,7 +17145,7 @@ ${a.summary}` }],
   private configNames(machine: string): ConfigName[] {
     const c = this.o.config;
     const local = machine === LOCAL_MACHINE;
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     const out: ConfigName[] = [];
     if (local) {
       for (const inst of Object.values(c.harnesses)) {
@@ -16974,7 +17193,7 @@ ${a.summary}` }],
     if (f.on === '') {
       // Feature `session.pane`: "pane: herdr" where a new herdr tab can open (its executor said so at its last hello).
       const pane = (m: PlacementMachine) => (m.pane ? ` · pane: herdr${m.pane.state && m.pane.state !== 'ready' ? ` (${m.pane.state.replaceAll('_', ' ')})` : ''}${m.pane.default === 'pane' ? ' by default' : ''}` : '');
-      const lines = this.machines().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}${pane(m)}`);
+      const lines = this.machineList().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}${pane(m)}`);
       return { reply: ['Machines:', ...lines, '/new --on <machine> [--cwd <dir>] [--model <name>] [--pane | --headless] [title] starts a topic there.'].join('\n'), listed: true };
     }
     const agent = this.createAgent(a.agent);
@@ -17022,7 +17241,7 @@ ${a.summary}` }],
       noCatalog = this.configuredElsewhere(q.sessionKey) !== undefined;
     }
     machine ??= LOCAL_MACHINE;
-    const m = this.machines().find((x) => x.name === machine);
+    const m = this.machineList().find((x) => x.name === machine);
     if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine} here`, detail: { machine } };
     const sessionFlavor =
       sessionTarget !== undefined ? (m.instances ?? []).find((t) => t.target === sessionTarget)?.flavor : undefined;
@@ -17076,7 +17295,7 @@ ${a.summary}` }],
     const pastClientId = clientKeyIdOfOrigin(origin);
     const full = this.ownerOrHost(origin, owners);
     if (!full && principal === undefined) return refusal('forbidden', 'earlier sessions are listed for a known caller only');
-    const machines = this.machines();
+    const machines = this.machineList();
     const canListMachines = pastClientId === undefined || this.clientKeys.getById(pastClientId)?.scopes.has('machines:read') === true;
     if (q.machine !== undefined && !machines.some((m) => m.name === q.machine)) {
       if (!canListMachines) {
@@ -17413,7 +17632,7 @@ ${a.summary}` }],
       if (r.nativeIds.some((id) => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id) === target.nativeId)) return this.readHostedTurns(r.sessionKey, o);
     }
     if (target.machine !== LOCAL_MACHINE) {
-      if (!this.machines().some((m) => m.name === target.machine)) return no('not_found', `no machine ${target.machine} here`);
+      if (!this.machineList().some((m) => m.name === target.machine)) return no('not_found', `no machine ${target.machine} here`);
       return no('not_yet', `${target.machine}: its own sessions are not read from here yet (only the sessions this host runs there)`);
     }
     const c = this.o.config;
@@ -17432,7 +17651,7 @@ ${a.summary}` }],
       }
       if (!read) continue;
       // A turn the transcript left open is still running only while a terminal process of its kind here holds the session (this machine's observed list); else it was cut off.
-      const here = this.machines().find((m) => m.name === LOCAL_MACHINE);
+      const here = this.machineList().find((m) => m.name === LOCAL_MACHINE);
       const live = here?.state !== 'away' && (here?.observed ?? []).some((o) => o.kind === target.kind && o.nativeId === target.nativeId);
       return {
         ok: true,
@@ -17473,7 +17692,7 @@ ${a.summary}` }],
       }
     }
     const machine = row?.machine ?? LOCAL_MACHINE;
-    const m = machine !== LOCAL_MACHINE ? this.machines().find((x) => x.name === machine) : undefined;
+    const m = machine !== LOCAL_MACHINE ? this.machineList().find((x) => x.name === machine) : undefined;
     const snap = this.hub.snapshot(key);
     const state = row?.archivedAt !== undefined ? 'archived' : snap.state === 'running' ? 'working' : snap.state === 'requires_action' ? 'needs_you' : snap.state;
     const title = checked ? row?.firstLine : (row?.title ?? row?.firstLine);
@@ -17911,6 +18130,8 @@ ${a.summary}` }],
   async stop(o?: GatewayStopOptions): Promise<GatewayStopResult> {
     if (this.stopped) return { clean: true, timedOut: [] };
     this.stopped = true;
+    if (this.maintenanceSweep) clearInterval(this.maintenanceSweep);
+    this.maintenanceSweep = undefined;
     const handover = o?.handover === true;
     const timedOut: string[] = [];
     const track = async (p: Promise<unknown> | undefined, ms: number, label: string): Promise<boolean> => {

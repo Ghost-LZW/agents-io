@@ -22,6 +22,7 @@ import {
   type IoEventKind,
   type IoNoticeUpstream,
   type LetterKind,
+  type MachineStateKind,
   type IoRule,
   type IoRuleCondition,
   type IoRuleDraft,
@@ -108,7 +109,7 @@ const ALLOWED_LEGACY_APPOINT_KINDS = new Set<string>(['tool_approval', 'file_cha
 
 interface StoredIoRuleRow {
   id: string;
-  source: 'runtime' | 'config' | 'legacy' | 'session';
+  source: 'runtime' | 'config' | 'legacy' | 'session' | 'default';
   label: string | null;
   enabled: number;
   priority: number;
@@ -189,6 +190,8 @@ export interface IoRuleStoreDeps {
   resolveSessionUpstream?: (sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }) => IoNoticeUpstream;
   /** Optional read-only check of whether a session is ended or archived (deactivates its `session` rules, IR-6). */
   isSessionClosedOrArchived?: (sessionKey: string) => boolean;
+  /** The sessions a `machine` event on `machine` concerns (`affected` targets), for a dry run that names none. */
+  affectedOfMachine?: (machine: string) => string[];
   now?: () => number;
 }
 
@@ -235,6 +238,22 @@ function rowToIoRule(row: StoredIoRuleRow): LegacyLoweredIoRule | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * A config, legacy or built-in rule's `enabled` under its row in `io_rules`, if any: a revocation turns it off for
+ * good; a pause (`rules.setEnabled`, `revoked_at` null) says on or off whatever the rule itself says.
+ */
+function overriddenEnabled(own: boolean, row: StoredIoRuleRow | undefined): boolean {
+  if (!row) return own;
+  if (row.revoked_at !== null) return false;
+  return row.enabled === 1;
+}
+
+/** The machine state a machine notice's code names (`machine.maintenance` -> `maintenance`), if any. */
+function machineStateOfCode(code: string): MachineStateKind | undefined {
+  const s = code.startsWith('machine.') ? code.slice('machine.'.length) : '';
+  return s === 'maintenance' || s === 'ready' ? s : undefined;
 }
 
 function isRuleActive(rule: IoRule, now: number): boolean {
@@ -465,7 +484,8 @@ export class IoRuleStore {
     const merged: LegacyLoweredIoRule[] = [];
 
     for (const row of rows) {
-      if (row.source === 'config' || row.source === 'legacy') {
+      // Config, legacy and built-in rules live elsewhere: a row of theirs only says they were revoked or paused.
+      if (row.source === 'config' || row.source === 'legacy' || row.source === 'default') {
         tombstones.set(row.id, row);
         continue;
       }
@@ -487,7 +507,7 @@ export class IoRuleStore {
       const tomb = tombstones.get(cfg.id);
       const effective: LegacyLoweredIoRule = {
         ...cfg,
-        enabled: cfg.enabled && tomb?.revoked_at == null,
+        enabled: overriddenEnabled(cfg.enabled, tomb),
         ...(tomb?.revoked_at != null ? { revokedAt: tomb.revoked_at } : {}),
         ...(tomb?.revoked_by != null ? { revokedBy: tomb.revoked_by } : {}),
       };
@@ -499,7 +519,7 @@ export class IoRuleStore {
       const tomb = tombstones.get(leg.id);
       const effective: LegacyLoweredIoRule = {
         ...leg,
-        enabled: leg.enabled && tomb?.revoked_at == null,
+        enabled: overriddenEnabled(leg.enabled, tomb),
         ...(tomb?.revoked_at != null ? { revokedAt: tomb.revoked_at } : {}),
         ...(tomb?.revoked_by != null ? { revokedBy: tomb.revoked_by } : {}),
       };
@@ -508,7 +528,9 @@ export class IoRuleStore {
     }
 
     for (const def of buildDefaultRules({ turnNoticeAfterMs: this.d.turnNoticeAfterMs?.() ?? 0 })) {
-      merged.push(def);
+      const effective: LegacyLoweredIoRule = { ...def, enabled: overriddenEnabled(def.enabled, tombstones.get(def.id)) };
+      if (!includeAll && !isRuleActive(effective, now)) continue;
+      merged.push(effective);
     }
 
     return sortRules(merged);
@@ -799,6 +821,51 @@ export class IoRuleStore {
   }
 
   /**
+   * Pause or resume a rule (`rules.setEnabled`, feature `io.rules.pause`): a runtime rule in its own row; a config,
+   * legacy or built-in rule by a row that says only whether it is on (its body stays where it is declared). An
+   * agent's own-session rule is its session's to remove, never paused here; a revoked rule stays revoked.
+   */
+  setEnabled(ruleId: string, enabled: boolean, by: string): Outcome {
+    if (typeof ruleId !== 'string' || !STORED_RULE_ID_RE.test(ruleId)) {
+      return { ok: false, code: 'bad_request', message: `invalid ruleId ${JSON.stringify(ruleId)}` };
+    }
+    const now = this.now();
+    const rule = this.getPlanningRules({ includeAll: true, now }).find((r) => r.id === ruleId);
+    if (!rule) return { ok: false, code: 'not_found', message: `no rule ${ruleId}` };
+    if (rule.source === 'session') {
+      return { ok: false, code: 'forbidden', message: `${ruleId} is an agent's own-session rule: remove it instead (aio rules remove ${ruleId})`, detail: { reason: 'session_rule' } };
+    }
+    if (rule.revokedAt !== undefined) {
+      return { ok: false, code: 'conflict', message: `${ruleId} was removed; it cannot be resumed`, detail: { reason: 'revoked' } };
+    }
+    if (rule.enabled === enabled) {
+      return { ok: true, value: { rule: stripInternalRuleFields(rule), changed: false } };
+    }
+    const row = this.q.getRow.get(ruleId) as StoredIoRuleRow | undefined;
+    if (rule.source === 'runtime') {
+      this.d.db.prepare('UPDATE io_rules SET enabled = ? WHERE id = ? AND source = ?').run(enabled ? 1 : 0, ruleId, 'runtime');
+    } else {
+      this.q.upsertRow.run(
+        rule.id,
+        rule.source,
+        rule.label ?? null,
+        enabled ? 1 : 0,
+        rule.priority,
+        JSON.stringify(rule.on),
+        rule.when !== undefined ? JSON.stringify(rule.when) : null,
+        JSON.stringify(rule.steps),
+        row?.created_by ?? by,
+        row?.created_at ?? now,
+        rule.expiresAt ?? null,
+        null,
+        null,
+        rule.legacyAppointmentId ?? null,
+      );
+    }
+    return { ok: true, value: { rule: stripInternalRuleFields({ ...rule, enabled }), changed: true } };
+  }
+
+  /**
    * Read-only dry-run simulation against active rules and live session/wait-graph context (`rules.test`).
    * Never mutates SQLite, queues inputs, or sends messages.
    */
@@ -806,6 +873,15 @@ export class IoRuleStore {
     const now = this.now();
     const effectiveSample: IoRuleTestSample = { ...sample };
     const extraNotes: string[] = [];
+
+    if (effectiveSample.event === 'machine') {
+      if (effectiveSample.affected === undefined && effectiveSample.machine !== undefined && this.d.affectedOfMachine) {
+        effectiveSample.affected = this.d.affectedOfMachine(effectiveSample.machine);
+        extraNotes.push(`resolved ${effectiveSample.affected.length} affected session(s) on machine ${effectiveSample.machine}`);
+      }
+      // A machine's event is the host's own: the owner is its upstream.
+      if (effectiveSample.upstream === undefined && effectiveSample.sessionKey === undefined) effectiveSample.upstream = { kind: 'owner', basis: 'system' };
+    }
 
     if (effectiveSample.sessionKey !== undefined) {
       if (effectiveSample.agent === undefined) {
@@ -2120,6 +2196,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
     durationMs?: number;
     fromWait?: boolean;
     upstream?: IoNoticeUpstream;
+    /** A `machine` event's machine, the state it went into, and the sessions it concerns (`affected` targets). */
+    machine?: string;
+    machineState?: MachineStateKind;
+    affected?: readonly string[];
   }): {
     upstream: IoNoticeUpstream;
     matched: IoRuleTestMatch[];
@@ -2161,6 +2241,9 @@ export class IoRuleEngine implements RequestScheduleDriver {
         upstream,
         ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
         ...(args.letterKind !== undefined ? { letterKind: args.letterKind } : {}),
+        ...(args.machine !== undefined ? { machine: args.machine } : {}),
+        ...(args.machineState !== undefined ? { machineState: args.machineState } : {}),
+        ...(args.affected !== undefined ? { affected: [...args.affected] } : {}),
         isOwner: ownerEligible,
       },
       {
@@ -2303,11 +2386,14 @@ export class IoRuleEngine implements RequestScheduleDriver {
     }
 
     const letterKind = args.notice.block.event === 'notice' ? args.notice.block.letterKind : undefined;
+    // A machine's notice says the state it went into in its code (`machine.maintenance`, `machine.ready`).
+    const machineState = args.category === 'machine' && noticeCode !== undefined ? machineStateOfCode(noticeCode) : undefined;
     const { channelSteps } = this.planNotice({
       category: args.category,
       sessionKey: args.sessionKey,
       ...(noticeCode !== undefined ? { noticeCode } : {}),
       ...(letterKind !== undefined ? { letterKind } : {}),
+      ...(machineState !== undefined ? { machineState } : {}),
       critical: args.critical,
       ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
       ...(args.notice.wait !== null ? { fromWait: true } : {}),

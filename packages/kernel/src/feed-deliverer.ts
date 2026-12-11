@@ -374,6 +374,8 @@ function requestCategory(req: BodyOf<'request.opened'>): 'approval' | 'question'
 }
 
 function ruleMatchesCategory(when: readonly FeedRouteCategory[], category: FeedDeliveryCategory): boolean {
+  // `feed.routes` (legacy) predate machine events: only IO rules (`on: ["machine"]`) route them.
+  if (category === 'machine') return false;
   if (when.includes(category)) return true;
   if ((category === 'approval' || category === 'question') && when.includes('request')) return true;
   return false;
@@ -2721,6 +2723,7 @@ export class FeedDeliverer {
         if (opts?.durationMs === undefined && !this.d.planNoticeSteps && this.d.turnNoticeAfterMs() <= 0) return undefined;
         return 'finished';
       }
+      if (b.code.startsWith('machine.')) return 'machine';
       return 'notice';
     }
     if (b.event === 'agent.needs_you') return 'stalled';

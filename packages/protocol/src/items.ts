@@ -40,6 +40,8 @@ export const IoItemFrom = Type.Object(
     scheduleId: Type.Optional(Type.String()),
     timerId: Type.Optional(Type.String()),
     webhook: Type.Optional(Type.String()),
+    /** A machine's event (`sourceKind: "machine"`): the machine it is about. */
+    machine: Type.Optional(Type.String()),
     sourceKind: Type.Optional(Type.String()),
   },
   { additionalProperties: true },

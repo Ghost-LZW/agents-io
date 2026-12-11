@@ -55,6 +55,8 @@ describe('aio skill specification #SK-1', () => {
     // A problem is a letter of its own kind (`aio tell owner --kind problem`), and #207's read of another session.
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner --kind problem <line>`: tell the owner what is wrong with your task or environment.');
     expect(AIO_SKILL_TEXT).toContain('- `aio session read <session>`:');
+    // A machine taken down is put into maintenance first, and taken out after.
+    expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text> [--until 2h]` before you take it down; `aio machine up <m>` after.');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {

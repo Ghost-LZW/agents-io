@@ -31,6 +31,7 @@ import {
   RulesAddArgsFields,
   RulesListArgsFields,
   RulesRemoveArgsFields,
+  RulesSetEnabledArgsFields,
   RulesTestArgsFields,
 } from './rules.js';
 import { SessionReadFields } from './refs.js';
@@ -391,6 +392,44 @@ const SessionsPastFields = {
 export const SessionsPastQuery = Type.Object(SessionsPastFields);
 export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
 
+/**
+ * A machine set into maintenance (`machine.state.set`): why, until when it is expected back (epoch ms, optional), who
+ * set it (`owner`, or the session key of the agent that did) and when. Kept across restarts until `aio machine up`,
+ * or until the machine is connected again after `until`.
+ */
+export const MachineMaintenance = Type.Object(
+  {
+    why: Type.String({ minLength: 1, maxLength: 500 }),
+    until: Type.Optional(Type.Number()),
+    by: Type.String({ minLength: 1 }),
+    at: Type.Number(),
+  },
+  { additionalProperties: true },
+);
+export type MachineMaintenance = Static<typeof MachineMaintenance>;
+
+/** `machine.state.set`'s fields. */
+export const MachineStateSetFields = {
+  machine: Type.String({ minLength: 1, maxLength: 128 }),
+  state: Type.Union([Type.Literal('maintenance'), Type.Literal('ready')]),
+  why: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+  until: Type.Optional(Type.Number()),
+};
+export const MachineStateSetRequest = Type.Object(MachineStateSetFields, { additionalProperties: false });
+export type MachineStateSetRequest = Static<typeof MachineStateSetRequest>;
+
+/** `machine.state.set`'s answer: the machine's state now; `changed` false when it already was so. */
+export const MachineStateSetAnswer = Type.Object(
+  {
+    machine: Type.String(),
+    state: Type.Union([Type.Literal('ready'), Type.Literal('away'), Type.Literal('maintenance')]),
+    maintenance: Type.Optional(MachineMaintenance),
+    changed: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type MachineStateSetAnswer = Static<typeof MachineStateSetAnswer>;
+
 /** Client → server. Every request carries `id`; the server answers with a `result` frame of the same id. */
 export const ClientFrame = Type.Union([
   /** `opId`: honoured on `input` and `interrupt` commands (`OpId`). */
@@ -414,6 +453,13 @@ export const ClientFrame = Type.Union([
    * directory and the terminal agents it sees. Owner and host connections; a backend key `forbidden`.
    */
   Type.Object({ v: V, type: Type.Literal('machines'), id: Type.String() }),
+  /**
+   * Put a machine into maintenance or take it out (feature `machine.state`): `state: "maintenance"` with `why`
+   * (and `until`, epoch ms, when it is expected back), `state: "ready"` to end it. Value: `MachineStateSetAnswer`.
+   * The owner (never through a link) and the owner's agent sessions (`aio machine down|up`); a change is a `machine`
+   * event routed by the IO rules (default `default:machine-maintenance`).
+   */
+  Type.Object({ v: V, type: Type.Literal('machine.state.set'), id: Type.String(), ...MachineStateSetFields }, { additionalProperties: false }),
   /**
    * Create a session on a machine, in a directory, with a model name and its first message
    * (feature `session.create.place`, docs/HOSTS.md §4.20; INVARIANTS PL-3, PL-5). Every field but
@@ -771,6 +817,16 @@ export const ClientFrame = Type.Union([
       type: Type.Literal('rules.remove'),
       id: Type.String(),
       ...RulesRemoveArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Pause or resume an IO rule, built-in ones too (feature `io.rules.pause`, owner/host only). Value: `RulesSetEnabledResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('rules.setEnabled'),
+      id: Type.String(),
+      ...RulesSetEnabledArgsFields,
     },
     { additionalProperties: false },
   ),
@@ -1435,7 +1491,9 @@ export const PlacementMachine = Type.Object(
     machineId: Type.Optional(Type.String()),
     self: Type.Boolean(),
     hostname: Type.Optional(Type.String()),
-    state: Type.Union([Type.Literal('ready'), Type.Literal('away')]),
+    /** `maintenance` while `maintenance` is set (whether or not it is connected: `connectionState` says that). */
+    state: Type.Union([Type.Literal('ready'), Type.Literal('away'), Type.Literal('maintenance')]),
+    maintenance: Type.Optional(MachineMaintenance),
     connectionState: Type.Optional(Type.Union([Type.Literal('connected'), Type.Literal('starting'), Type.Literal('away')])),
     startup: Type.Optional(StartupProgress),
     lastSeen: Type.Optional(Type.Number()),

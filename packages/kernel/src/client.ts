@@ -10,6 +10,9 @@ import {
 } from '@agents-io/protocol/lite';
 import type {
   MethodEntry,
+  MachineStateSetAnswer,
+  MachineStateSetRequest,
+  RulesSetEnabledResult,
   AppointedDecisionsListAnswer,
   AppointedDecisionsListQuery,
   AppointedReplyArgs,
@@ -544,6 +547,13 @@ export class LocalClient {
     return (r.value as { machines?: PlacementMachine[] } | undefined)?.machines ?? [];
   }
 
+  /** Put a machine into maintenance or take it out (`machine.state.set`, feature `machine.state`). */
+  async machineStateSet(req: MachineStateSetRequest): Promise<MachineStateSetAnswer> {
+    const r = await this.request({ type: 'machine.state.set', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as MachineStateSetAnswer;
+  }
+
   /**
    * Create a session somewhere with something (`session.create`, feature `session.create.place`):
    * `opId` (default: a new UUID) makes a retry answer the first create. A refused value throws a
@@ -846,6 +856,13 @@ export class LocalClient {
     const r = await this.request({ type: 'rules.remove', ruleId });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as RulesRemoveResult;
+  }
+
+  /** Pause or resume an IO rule, built-in ones too (`rules.setEnabled`, feature `io.rules.pause`). */
+  async rulesSetEnabled(ruleId: string, enabled: boolean): Promise<RulesSetEnabledResult> {
+    const r = await this.request({ type: 'rules.setEnabled', ruleId, enabled });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RulesSetEnabledResult;
   }
 
   /** Read-only dry-run simulation against active IO rules (`rules.test`, feature `io.rules`). */

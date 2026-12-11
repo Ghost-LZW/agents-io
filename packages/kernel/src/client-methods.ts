@@ -605,6 +605,23 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message };
     }
   }
+  if (f.type === 'rules.setEnabled') {
+    if (!host.rulesSetEnabled) return { ok: false, code: 'unsupported', message: 'rules.setEnabled is not supported by this server' };
+    try {
+      return await host.rulesSetEnabled(origin(''), f.ruleId, f.enabled);
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
+  if (f.type === 'machine.state.set') {
+    if (!host.machineStateSet) return { ok: false, code: 'unsupported', message: 'machine.state.set is not supported by this server' };
+    try {
+      const { v: _v, type: _t, id: _i, ...req } = f;
+      return host.machineStateSet(origin(''), req);
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
   if (f.type === 'rules.test') {
     if (!host.rulesTest) return { ok: false, code: 'unsupported', message: 'rules.test is not supported by this server' };
     try {

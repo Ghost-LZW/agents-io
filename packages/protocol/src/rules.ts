@@ -39,6 +39,7 @@ export const IoEventKind = Type.Union([
   Type.Literal('letter'),    // mailbox / tell letter notices
   Type.Literal('stalled'),   // agent.needs_you stalled notices
   Type.Literal('notice'),    // general owner notices (incl. request lifecycle notices)
+  Type.Literal('machine'),   // a machine's state was set (`machine.state.set`: maintenance, ready again)
 ]);
 export type IoEventKind = Static<typeof IoEventKind>;
 
@@ -65,8 +66,12 @@ export const IoRuleBurst = Type.Object(
 );
 export type IoRuleBurst = Static<typeof IoRuleBurst>;
 
-/** A kind `when.kinds` names: a request's kind or a letter's. */
-export const IoRuleKind = Type.Union([RequestKind, LetterKind]);
+/** The state a `machine` event says a machine went into (`when.kinds` filters by it). */
+export const MachineStateKind = Type.Union([Type.Literal('maintenance'), Type.Literal('ready')]);
+export type MachineStateKind = Static<typeof MachineStateKind>;
+
+/** A kind `when.kinds` names: a request's kind, a letter's, or the state a machine event went into. */
+export const IoRuleKind = Type.Union([RequestKind, LetterKind, MachineStateKind]);
 export type IoRuleKind = Static<typeof IoRuleKind>;
 
 export const IoRuleCondition = Type.Object(
@@ -88,9 +93,10 @@ export const IoRuleCondition = Type.Object(
      */
     hasWaiter: Type.Optional(Type.Boolean()),
     /**
-     * Kinds of requests and of letters. Each event is filtered by the kinds of its own family: a request by the
-     * request kinds listed (`on` request/approval/question), a letter by the letter kinds listed (`problem`, `on`
-     * letter); a family none of whose kinds is listed is not filtered by this.
+     * Kinds of requests, of letters and of machine states. Each event is filtered by the kinds of its own family: a
+     * request by the request kinds listed (`on` request/approval/question), a letter by the letter kinds listed
+     * (`problem`, `on` letter), a machine event by the states listed (`maintenance`, `ready`, `on` machine); a
+     * family none of whose kinds is listed is not filtered by this.
      */
     kinds: Type.Optional(Type.Array(IoRuleKind, { minItems: 1 })),
     /** Inclusive risk bounds evaluated against `classifyRequestRisk(req)` (`RQ-6`). */
@@ -130,6 +136,11 @@ export const IoRuleTarget = Type.Union([
     },
     { additionalProperties: false },
   ),
+  /**
+   * The sessions the event concerns (notice-only, `standing: 'observe'`): for a `machine` event, the sessions
+   * running on that machine and the sessions waiting on or asking them. An event that names none reaches nobody.
+   */
+  Type.Object({ kind: Type.Literal('affected') }, { additionalProperties: false }),
   /** Terminal step: assume validated declared defaults on eligible non-high-risk `question` requests. */
   Type.Object({ kind: Type.Literal('default_answer') }, { additionalProperties: false }),
   /** Terminal step: expire an unanswered request and park its turn (never synthesize `deny`). */
@@ -283,6 +294,11 @@ export const IoRuleTestSample = Type.Object(
     isObservedScreenCard: Type.Optional(Type.Boolean()),
     hasDeclaredDefaults: Type.Optional(Type.Boolean()),
     durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** A `machine` event's machine and the state it went into (matched by `when.kinds`). */
+    machine: Type.Optional(Type.String({ minLength: 1 })),
+    machineState: Type.Optional(MachineStateKind),
+    /** The sessions the event concerns (`affected` targets); a dry run of a machine event lists them from the machine. */
+    affected: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
     delegationChain: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
     isOwner: Type.Optional(Type.Boolean()),
     principals: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
@@ -321,6 +337,7 @@ export const IoRuleTestMatch = Type.Object(
               Type.Literal('upstream'),
               Type.Literal('channel'),
               Type.Literal('agent'),
+              Type.Literal('affected'),
               Type.Literal('default_answer'),
               Type.Literal('expire'),
             ]),
@@ -450,6 +467,18 @@ export const RulesRemoveResult = Type.Object(
   { additionalProperties: true },
 );
 export type RulesRemoveResult = Static<typeof RulesRemoveResult>;
+
+/** Arguments for `rules.setEnabled` (owner/host only, feature `io.rules.pause`): pause or resume any rule but an agent's own. */
+export const RulesSetEnabledArgsFields = {
+  ruleId: Type.String({ minLength: 1, maxLength: 128, pattern: STORED_RULE_ID_PATTERN }),
+  enabled: Type.Boolean(),
+};
+export const RulesSetEnabledArgs = Type.Object(RulesSetEnabledArgsFields, { additionalProperties: false });
+export type RulesSetEnabledArgs = Static<typeof RulesSetEnabledArgs>;
+
+/** Result payload for `rules.setEnabled`: the rule as it is now; `changed` false when it already was so. */
+export const RulesSetEnabledResult = Type.Object({ rule: IoRule, changed: Type.Boolean() }, { additionalProperties: true });
+export type RulesSetEnabledResult = Static<typeof RulesSetEnabledResult>;
 
 /** Arguments for `rules.test` (owner/host only, feature `io.rules`). */
 export const RulesTestArgsFields = {

@@ -590,7 +590,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     const list1 = await cli(['rules', 'list', '--json', ...sock]);
     expect(list1.code).toBe(0);
     const list1Json = JSON.parse(list1.out) as RulesListResult;
-    expect(list1Json.rules.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream']);
+    expect(list1Json.rules.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream', 'default:machine-maintenance']);
 
     const listText = await cli(['rules', ...sock]);
     expect(listText.code).toBe(0);

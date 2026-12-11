@@ -255,7 +255,7 @@ describe('io-rules-plan', () => {
 
   it('buildDefaultRules creates schema-valid default rules that never trigger headless upgrade #IR-1 #RQ-7', () => {
     const defaults0 = buildDefaultRules({ turnNoticeAfterMs: 0 });
-    expect(defaults0.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream']);
+    expect(defaults0.map((r) => r.id)).toEqual(['default:request-lifecycle', 'default:notice-upstream', 'default:machine-maintenance']);
     for (const r of defaults0) expect(errors(IoRule, r)).toEqual([]);
     expect(defaults0[1]!.on).not.toContain('finished');
 
@@ -1946,5 +1946,62 @@ describe('io-rules-plan', () => {
       expect(rFalse).toEqual(rOmitted);
       expect(rTrue).toEqual(rOmitted);
     }
+  });
+
+  it('routes a machine going into maintenance by the default rule to the sessions it concerns and the owner only #IR-1', () => {
+    const defaults = buildDefaultRules();
+    const rule = defaults.find((r) => r.id === 'default:machine-maintenance')!;
+    expect(errors(IoRule, rule)).toEqual([]);
+    expect(rule).toMatchObject({ on: ['machine'], when: { kinds: ['maintenance'] }, source: 'default' });
+
+    const down = planIoEvent(defaults, {
+      event: 'machine',
+      machine: 'box-a',
+      machineState: 'maintenance',
+      affected: ['s:on-box', 's:waiting-on-it'],
+      upstream: { kind: 'owner', basis: 'system' },
+      isOwner: true,
+    });
+    expect(down.matched.map((m) => m.ruleId)).toEqual(['default:machine-maintenance']);
+    expect(down.plan.inbox).toBe(true);
+    expect(down.plan.agentObserveSteps.map((s) => s.target)).toEqual([
+      { kind: 'agent', sessionKey: 's:on-box' },
+      { kind: 'agent', sessionKey: 's:waiting-on-it' },
+    ]);
+    expect(down.plan.channelSteps).toEqual([]);
+
+    // The end of a maintenance, and any other notice, is not this rule's.
+    const ready = planIoEvent(defaults, { event: 'machine', machine: 'box-a', machineState: 'ready', affected: ['s:on-box'], upstream: { kind: 'owner', basis: 'system' }, isOwner: true });
+    expect(ready.matched).toEqual([]);
+    expect(ready.plan.agentObserveSteps).toEqual([]);
+    const notice = planIoEvent(defaults, { event: 'notice', sessionKey: 's:on-box', affected: ['s:other'], upstream: { kind: 'owner', basis: 'system' }, isOwner: true });
+    expect(notice.matched.map((m) => m.ruleId)).not.toContain('default:machine-maintenance');
+    expect(notice.plan.agentObserveSteps).toEqual([]);
+
+    // Paused, it routes nothing.
+    const paused = planIoEvent([{ ...rule, enabled: false }], { event: 'machine', machineState: 'maintenance', affected: ['s:on-box'], isOwner: true });
+    expect(paused.matched).toEqual([]);
+    expect(paused.plan.inbox).toBe(false);
+
+    // No session concerned: the owner alone.
+    const none = planIoEvent(defaults, { event: 'machine', machineState: 'maintenance', affected: [], upstream: { kind: 'owner', basis: 'system' }, isOwner: true });
+    expect(none.plan.inbox).toBe(true);
+    expect(none.plan.agentObserveSteps).toEqual([]);
+    expect(none.plan.skipped.map((s) => s.code)).toContain('no_affected');
+  });
+
+  it('validates machine rules: the affected target, machine states in when.kinds only with on machine #IR-1', () => {
+    const ok = validateRuleDraft({
+      id: 'machines-back',
+      on: ['machine'],
+      when: { kinds: ['ready'] },
+      steps: [{ target: { kind: 'affected' } }, { target: { kind: 'inbox' } }],
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.value.steps[0]).toEqual({ after: 0, target: { kind: 'affected' }, standing: 'observe' });
+    expect(validateRuleDraft({ id: 'm1', on: ['notice'], when: { kinds: ['maintenance'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'm1', on: ['request'], steps: [{ target: { kind: 'affected' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'm1', on: ['machine'], steps: [{ after: '10s', target: { kind: 'affected' } }] }).ok).toBe(false);
+    expect(validateSessionRuleDraft({ on: ['failed'], steps: [{ target: { kind: 'affected' } }] }, { callerSession: 's:a', allowedChannelDestinations: new Set(), generatedSuffix: 'x1' }).ok).toBe(false);
   });
 });

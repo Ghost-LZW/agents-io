@@ -36,7 +36,9 @@ import {
   formatWhoamiLine,
   installStdioEpipeGuard,
   itemsFrameLine,
+  maintenanceText,
   parseRuleDuration,
+  parseUntil,
   reachSocketPathFor,
   runSecretCli,
 } from '@agents-io/protocol/lite';
@@ -151,7 +153,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
@@ -218,6 +220,12 @@ local ends (as the local principal)
                                                                        ends at the log's head)
   aio machines  [--json]                                              (where a session can run (aio new --on takes the name): state, harness
                                                                        kinds, default directory, herdr; 69 an older daemon)
+  aio machine   down <machine> --why <text> [--until <30m | 2h | ISO time>] [--json] | up <machine> [--json]
+                                                                      (put a machine into maintenance before taking it down, and take it
+                                                                       out after: its sessions, those waiting on them and the owner are
+                                                                       told (rule default:machine-maintenance); a use of it is refused with
+                                                                       why and until; ended by up, or once it is back after --until.
+                                                                       65 unknown machine or no --why; 77 not allowed)
   aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
                 [--preset <name>] [--provider <id>] [--alias <role>=<model>]... [--set <key>=<value>]... [--env <NAME>=<value>]... [--env-secret <NAME>=<secret>]...
@@ -460,6 +468,7 @@ const EXAMPLES: Record<string, string[]> = {
   topic: ['aio topic list --session main --json', 'aio topic switch lark-bot:me:oc_123 --new --title "release notes"'],
   events: ['aio events --session main --from 0          # the whole log as JSON lines, then exits', 'aio events --session main --tier card --follow'],
   machines: ['aio machines --json'],
+  machine: ['aio machine down box-a --why "kernel upgrade" --until 30m', 'aio machine up box-a'],
   features: ['aio features | grep -x session.close'],
   wait: ['aio wait main --for turn --timeout 30m --json', 'aio wait list --waiter me --json'],
   dispatched: ['aio dispatched --by s:coder:abc123 --json', 'aio dispatched --of run:fix-1 --json', 'aio dispatched --orphaned'],
@@ -692,6 +701,7 @@ export function parseCli(argv: string[]): CliArgs {
         'op-id': { type: 'string' },
         'dry-run': { type: 'boolean' },
         reason: { type: 'string' },
+        why: { type: 'string' },
         new: { type: 'boolean' },
         output: { type: 'string', short: 'o' },
         mime: { type: 'string' },
@@ -3145,7 +3155,8 @@ async function appointCmd(a: CliArgs): Promise<number> {
   return runAppointCommand(argv);
 }
 
-const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice', 'machine']);
+const MACHINE_STATE_KINDS = ['maintenance', 'ready'] as const;
 const VALID_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
 const VALID_RISK_LEVELS = new Set<RequestRiskLevel>(['low', 'medium', 'high']);
 
@@ -3170,6 +3181,8 @@ function formatRuleTargetBrief(target: IoRuleTarget): string {
       return 'inbox';
     case 'upstream':
       return 'upstream';
+    case 'affected':
+      return 'affected';
     case 'channel':
       return target.account ? `channel:${target.channel}/${target.account}` : `channel:${target.channel}`;
     case 'agent':
@@ -3309,6 +3322,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         'no-caller-waiting': { type: 'boolean' },
         'req-kind': { type: 'string' },
         'letter-kind': { type: 'string' },
+        machine: { type: 'string' },
+        'machine-state': { type: 'string' },
         risk: { type: 'string' },
         'duration-ms': { type: 'string' },
         secret: { type: 'boolean' },
@@ -3331,7 +3346,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     '  aio rules add --file <json|-> [--json]\n' +
     '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3501,8 +3516,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         if (kindsRaw.length > 0) {
           const kinds: IoRuleKind[] = [];
           for (const k of kindsRaw) {
-            if (!VALID_REQUEST_KINDS.has(k as RequestKind) && !(LETTER_KINDS as readonly string[]).includes(k)) {
-              throw new ConfigError(`aio rules add: invalid kind ${JSON.stringify(k)} in --kinds (a request kind, or a letter kind: ${LETTER_KINDS.join(', ')})`);
+            if (!VALID_REQUEST_KINDS.has(k as RequestKind) && !(LETTER_KINDS as readonly string[]).includes(k) && !(MACHINE_STATE_KINDS as readonly string[]).includes(k)) {
+              throw new ConfigError(`aio rules add: invalid kind ${JSON.stringify(k)} in --kinds (a request kind, a letter kind: ${LETTER_KINDS.join(', ')}, or a machine state: ${MACHINE_STATE_KINDS.join(', ')})`);
             }
             if (!kinds.includes(k as IoRuleKind)) kinds.push(k as IoRuleKind);
           }
@@ -3651,6 +3666,15 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         }
         letterKind = lk as LetterKind;
       }
+      const machineName = typeof values.machine === 'string' && values.machine.trim() ? values.machine.trim() : undefined;
+      let machineState: (typeof MACHINE_STATE_KINDS)[number] | undefined;
+      if (typeof values['machine-state'] === 'string') {
+        const ms = values['machine-state'].trim();
+        if (!(MACHINE_STATE_KINDS as readonly string[]).includes(ms)) {
+          throw new ConfigError(`aio rules test: invalid --machine-state ${JSON.stringify(ms)} (${MACHINE_STATE_KINDS.join(', ')})`);
+        }
+        machineState = ms as (typeof MACHINE_STATE_KINDS)[number];
+      }
       let riskLevel: RequestRiskLevel | undefined;
       if (typeof values.risk === 'string') {
         const rl = values.risk.trim();
@@ -3699,6 +3723,8 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(values['no-caller-waiting'] === true ? { callerWaiting: false } : {}),
           ...(requestKind !== undefined ? { requestKind } : {}),
           ...(letterKind !== undefined ? { letterKind } : {}),
+          ...(machineName !== undefined ? { machine: machineName } : {}),
+          ...(machineState !== undefined ? { machineState } : evRaw === 'machine' ? { machineState: 'maintenance' as const } : {}),
           ...(riskLevel !== undefined ? { riskLevel } : {}),
           ...(values.secret === true ? { hasSecretQuestion: true } : {}),
           ...(values.observed === true ? { isObservedScreenCard: true } : {}),
@@ -7245,7 +7271,9 @@ async function machinesCmd(a: CliArgs): Promise<number> {
     }
     for (const m of ms) {
       const pane = m.pane ? `herdr ${m.pane.state ?? 'yes'} (default ${m.pane.default})` : 'no herdr';
-      const parts = [m.name, m.state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane];
+      // In maintenance: why and until when, and whether it is connected underneath.
+      const state = m.maintenance ? `maintenance (${m.connectionState === 'away' ? 'offline' : 'connected'}): ${m.maintenance.why}${m.maintenance.until !== undefined ? `, back ${new Date(m.maintenance.until).toISOString()}` : ''}, by ${m.maintenance.by}` : m.state;
+      const parts = [m.name, state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane];
       if (m.activeHarnesses !== undefined && m.limits?.maxConcurrentHarnesses !== undefined) {
         parts.push(`harnesses ${m.activeHarnesses}/${m.limits.maxConcurrentHarnesses}`);
       } else if (m.activeHarnesses !== undefined) {
@@ -7259,6 +7287,51 @@ async function machinesCmd(a: CliArgs): Promise<number> {
       console.log(parts.join('  '));
     }
     return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>]`, `aio machine up <machine>`
+ * (`machine.state.set`, feature `machine.state`): the owner, or one of the owner's agents from its session. The
+ * change is a `machine` event the IO rules route (by default to the sessions it concerns and the owner's inbox).
+ * Exit codes: 0; 2 usage; 65 refused (`machine_unknown`, `bad_request`); 69 an older daemon; 77 not allowed.
+ */
+async function machineCmd(a: CliArgs): Promise<number> {
+  const usage = 'usage: aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>] [--json] | aio machine up <machine> [--json]';
+  const [verb, machine, ...more] = a.rest;
+  if ((verb !== 'down' && verb !== 'up') || !machine?.trim() || more.length) throw new ConfigError(usage);
+  const why = str(a, 'why')?.trim();
+  const untilRaw = str(a, 'until');
+  if (verb === 'up' && (why !== undefined || untilRaw !== undefined)) throw new ConfigError(`aio machine up takes no --why or --until (${usage})`);
+  if (verb === 'down' && !why) throw new ConfigError(`aio machine down needs --why "<what is being done>" (${usage})`);
+  let until: number | undefined;
+  if (untilRaw !== undefined) {
+    until = parseUntil(untilRaw, Date.now());
+    if (until === undefined) throw new ConfigError(`aio machine down: --until ${JSON.stringify(untilRaw)} is not a time (30m, 2h, 1d, an ISO time or epoch ms)`);
+  }
+  let client: LocalClient;
+  try {
+    client = await connectReach(a);
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    const r = await client.machineStateSet({ machine: machine.trim(), state: verb === 'down' ? 'maintenance' : 'ready', ...(why ? { why } : {}), ...(until !== undefined ? { until } : {}) });
+    if (a.values.json) print(r);
+    else if (r.maintenance) console.log(`${maintenanceText(r.machine, r.maintenance)}${r.changed ? '' : ' (already so)'}`);
+    else console.log(`${r.machine} is ${r.state}${r.changed ? ' (maintenance ended)' : ' (it was not in maintenance)'}`);
+    return 0;
+  } catch (e) {
+    if (!(e instanceof CommandError)) throw e;
+    if (e.code === 'invalid_frame' || /not a method|not supported/.test(e.message)) {
+      console.error('aio: this daemon is older: it has no machine.state (upgrade it)');
+      return 69;
+    }
+    if (e.code === 'machine_unknown' || e.code === 'bad_request') return emitCliError(a, e, 65);
+    return emitCliError(a, e);
   } finally {
     client.close();
   }
@@ -7508,7 +7581,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

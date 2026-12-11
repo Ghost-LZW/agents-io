@@ -37,6 +37,7 @@ import type {
   RulesListArgs,
   RulesListResult,
   RulesRemoveResult,
+  RulesSetEnabledResult,
   RulesTestResult,
 } from './rules.js';
 import type { AgentsListAnswer, ListenTimer } from './reach.js';
@@ -1016,6 +1017,12 @@ export interface KernelRules {
     origin: Origin,
     sample: IoRuleTestSample,
   ): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** Pause or resume a rule, built-in ones too (feature `io.rules.pause`); never an agent's own-session rule. */
+  setEnabled?(
+    origin: Origin,
+    ruleId: string,
+    enabled: boolean,
+  ): Promise<{ ok: true; value: RulesSetEnabledResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
 }
 
 /**
