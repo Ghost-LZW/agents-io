@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { rmSync } from 'node:fs';
 import { EXEC_HOST_FEATURES, type ExecObserved, type KernelAgentRpcRequest } from '@agents-io/protocol';
-import { observeSessionKey } from '../src/host.js';
-import { enrolled, FakeLink, hello, newHost, tmp } from './helpers.js';
+import { enrolled, FakeLink, hello, newHost, tmp, observeSessionKey } from './helpers.js';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -112,10 +111,16 @@ describe('Remote Host observed witness validation (RF-19)', () => {
       await host.handleRpc(linkA, { t: 'rpc', id: 'r-neither', op: 'caller.whoami', body: {} }, new AbortController().signal),
     ).toMatchObject({ ok: false, code: 'bad_request', retryable: false });
 
-    // 6. Happy path: live, bound, non-forgotten entry on machineA forwards derived observe:<machineId>/<nativeId> and harness
+    // 6. Happy path: live, bound, non-forgotten entry on machineA that the host follows forwards the session that follows it and harness;
+    // one it does not follow yet is refused (adopt it first).
     host.observed(linkA, { t: 'observed', rev: 3, list: [obs({ ref: 'obs_ok', nativeId: 'nat_ok', kind: 'claude-code' })] });
     const found = host.findLiveObservedByMachineId(machineA, 'obs_ok', 'nat_ok');
     expect(found).toMatchObject({ machineId: machineA, ref: 'obs_ok', nativeId: 'nat_ok', kind: 'claude-code', bound: true, machineLive: true });
+    expect(
+      await host.handleRpc(linkA, { t: 'rpc', id: 'r-unfollowed', as: { ref: 'obs_ok', nativeId: 'nat_ok' }, op: 'caller.whoami', body: {} }, new AbortController().signal),
+    ).toMatchObject({ ok: false, code: 'forbidden', retryable: false });
+    const sessionKey = observeSessionKey(machineA, 'nat_ok');
+    host.adoptObserved({ sessionKey, machineId: machineA, harness: 'observe-claude', nativeId: 'nat_ok', by: 'owner' });
     const okRes = await host.handleRpc(
       linkA,
       { t: 'rpc', id: 'r-ok', as: { ref: 'obs_ok', nativeId: 'nat_ok' }, op: 'caller.whoami', body: { probe: 1 } },
@@ -132,8 +137,6 @@ describe('Remote Host observed witness validation (RF-19)', () => {
     expect(forwarded[0]!.token).toBeUndefined();
 
     // 7. Forgotten entry -> unauthorized
-    const sessionKey = observeSessionKey(machineA, 'nat_ok');
-    host.adoptObserved({ sessionKey, machineId: machineA, harness: 'observe-claude', nativeId: 'nat_ok', by: 'owner' });
     host.pin(sessionKey, '@box-a/observe-claude', host.machine('box-a')!);
     expect(host.observeForget(sessionKey, 'box-a')).toBe(true);
     expect(host.isForgottenNative(machineA, 'nat_ok')).toBe(true);
@@ -165,7 +168,7 @@ describe('Remote Host observed witness validation (RF-19)', () => {
     expect(host.findLiveObservedByMachineId(machineA, 'obs_rev', 'nat_rev')).toBeUndefined();
   });
 
-  it('excludes subagents, rejects superseded links, and preserves adopted entry.session only inside observe:<machineId>/ #P1-3 #P2-4', async () => {
+  it('excludes subagents, rejects superseded links, and forwards the session that follows the entry, whatever its key says #P1-3 #P2-4', async () => {
     const { host } = newHost();
     const { machineId: machineA } = await enrolled(host, 'box-a');
     const { machineId: machineB } = await enrolled(host, 'box-b', 'b'.repeat(22));
@@ -210,6 +213,7 @@ describe('Remote Host observed witness validation (RF-19)', () => {
     ).toMatchObject({ ok: false, code: 'unauthorized', retryable: false });
 
     // (b) Superseded LinkHandle is rejected while newer link is live (even if stale handle has live=true)
+    host.adoptObserved({ sessionKey: 's:coder:mainmainmain', machineId: machineA, harness: 'observe-codex', nativeId: 'nat_main', by: 'owner' });
     const linkA2 = new FakeLink(host, machineA);
     linkA2.connect(hello({ observedRev: 2, observed: [obs({ ref: 'obs_main', nativeId: 'nat_main', kind: 'codex' })] }));
     host.becameLive(linkA2);
@@ -230,7 +234,7 @@ describe('Remote Host observed witness validation (RF-19)', () => {
       ),
     ).toMatchObject({ ok: true, value: { ok: true } });
 
-    // (c) Adopted entry.session is preserved when confined to observe:<machineId>/, and ignored if outside
+    // (c) The adoption on this machine is the session, whatever its key says (a key is an opaque id; the row is this machine's)
     const insideKey = `observe:${machineA}/custom-adopted-key`;
     host.adoptObserved({ sessionKey: insideKey, machineId: machineA, harness: 'observe-codex', nativeId: 'nat_inside', by: 'owner' });
     const outsideKey = `observe:${machineB}/cross-machine-key`;
@@ -257,6 +261,6 @@ describe('Remote Host observed witness validation (RF-19)', () => {
     );
     expect(forwarded).toHaveLength(2);
     expect(forwarded[0]!.as).toEqual({ session: insideKey, harness: 'codex' });
-    expect(forwarded[1]!.as).toEqual({ session: observeSessionKey(machineA, 'nat_outside'), harness: 'codex' });
+    expect(forwarded[1]!.as).toEqual({ session: outsideKey, harness: 'codex' });
   });
 });

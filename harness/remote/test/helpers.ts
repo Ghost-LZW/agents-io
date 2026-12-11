@@ -99,3 +99,6 @@ export async function enrolled(host: ExecutorHost, name = 'box-a', nonce = NONCE
 }
 
 export const codeOf = (link: string) => /aioi_[a-z2-7]{26}$/.exec(link)![0];
+
+/** The key adoptions made before had (`observe:<machineId>/<nativeId>`): kept as an opaque id by those sessions, given to no new one. */
+export const observeSessionKey = (machineId: string, nativeId: string): string => `observe:${machineId}/${nativeId}`;

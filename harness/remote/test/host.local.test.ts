@@ -3,10 +3,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { EXEC_BLOB_LIMITS, EXEC_CLOSE, EXEC_FEATURES, EXEC_HOST_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
-import { ExecutorHost, observeSessionKey } from '../src/host.js';
+import { ExecutorHost } from '../src/host.js';
 import { HostLink } from '../src/link.js';
 import { RemoteHarness, RemoteSession } from '../src/session.js';
-import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
+import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp, observeSessionKey } from './helpers.js';
 
 /*
  * The host's side of its executors without sockets (docs/design/host-executor §4.4, §5.1, §6.3,
@@ -1628,7 +1628,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(session.processLive()).toBe(false);
   });
 
-  it('a session in a tab agents-io opened whose terminal switched conversation (/clear, /resume) ends as a followed terminal does: session_ended naming the new conversation\'s session key, never a claim that it exited (decision 68) #PL-9', async () => {
+  it('a session in a tab agents-io opened whose terminal switched conversation (/clear, /resume) ends as a followed terminal does: session_ended saying the new conversation is followed as a session of its own, never a claim that it exited (decision 68) #PL-9', async () => {
     const a = await machine(newHost(), 'box-a', 'chat:switch-1');
     const esid = `e_${'4'.repeat(26)}`;
     const oldId = '01000000-0000-7000-8000-00000000000a';
@@ -1655,7 +1655,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     const notice = await it.next();
     expect(notice.done).toBe(false);
     expect(notice.value).toMatchObject({
-      body: { t: 'notice', code: 'session_ended', message: `the terminal on box-a started a new conversation; this session ended and its history is kept. The pane's new conversation is ${observeSessionKey(a.machineId, newId)}` },
+      body: { t: 'notice', code: 'session_ended', message: "the terminal on box-a started a new conversation; this session ended and its history is kept. The pane's new conversation is followed as a session of its own" },
     });
     expect((await it.next()).done).toBe(true);
     expect(session.processLive()).toBe(false);

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ExecCmd, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
-import { observeSessionKey, RemoteError } from '../src/host.js';
+import { RemoteError } from '../src/host.js';
 import { placedAdapter } from '../src/feature.js';
 import { adoptObservedSession, chatAvailabilityOf } from '../src/observe.js';
 import type { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, hello, JID, newHost } from './helpers.js';
+import { adoptedSessionKey } from '../src/ids.js';
 
 /*
  * End-to-end host + observe-session lifecycle on terminal clear / conversation switch
@@ -80,8 +81,8 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const link = new FakeLink(h.host, machineId);
     const oldId = '01000000-0000-7000-8000-000000000001';
     const newId = '01000000-0000-7000-8000-000000000002';
-    const oldKey = observeSessionKey(machineId, oldId);
-    const newKey = observeSessionKey(machineId, newId);
+    const oldKey = adoptedSessionKey(undefined, machineId, oldId);
+    const newKey = adoptedSessionKey(undefined, machineId, newId);
 
     link.connect(hello({ observed: [mkObserved({ nativeId: oldId, bound: true })], observedRev: 1 }));
 
@@ -139,7 +140,8 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     await new Promise((r) => setTimeout(r, 30));
     expect(liveLanes.has(oldKey)).toBe(false);
 
-    // Old session row is marked ended, its history is kept, and its session_ended notice names `newKey`.
+    // Old session row is marked ended, its history is kept, and its session_ended notice says the terminal moved on
+    // (it names the session of the new conversation once one follows it; none does yet here).
     expect(h.host.observeRow(oldKey)?.ended_at).not.toBeNull();
     const oldLog = h.log.all(oldKey);
     expect(oldLog.some((e) => e.body.t === 'turn.started' && e.body.turnId === 'o:t1')).toBe(true);
@@ -147,7 +149,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     expect(endedNotice?.body).toMatchObject({
       t: 'notice',
       code: 'session_ended',
-      message: expect.stringContaining(newKey),
+      message: "the terminal on box-a started a new conversation; this session ended and its history is kept. The pane's new conversation is followed as a session of its own",
     });
     // No duplicate raw `other` close notice in the log.
     expect(oldLog.filter((e) => e.body.t === 'notice' && e.body.code === 'other')).toEqual([]);
@@ -183,7 +185,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const { machineId } = await enrolled(h.host, 'box-a');
     const link = new FakeLink(h.host, machineId);
     const oldId = '01000000-0000-7000-8000-000000000011';
-    const oldKey = observeSessionKey(machineId, oldId);
+    const oldKey = adoptedSessionKey(undefined, machineId, oldId);
 
     link.connect(hello({ observed: [mkObserved({ nativeId: oldId, bound: true })], observedRev: 1 }));
 
@@ -276,7 +278,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const { machineId: m1 } = await enrolled(h1.host, 'box-s1');
     const link1 = new FakeLink(h1.host, m1);
     const id1 = '01000000-0000-7000-8000-000000000021';
-    const key1 = observeSessionKey(m1, id1);
+    const key1 = adoptedSessionKey(undefined, m1, id1);
     link1.connect(hello({ observed: [mkObserved({ nativeId: id1, bound: true })], observedRev: 1 }));
     const adapterRef1: { current: RemoteHarness | undefined } = { current: undefined };
     const k1 = makeKernel(h1, adapterRef1);
@@ -305,7 +307,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const { machineId: m2 } = await enrolled(h2.host, 'box-s2');
     const link2 = new FakeLink(h2.host, m2);
     const id2 = '01000000-0000-7000-8000-000000000022';
-    const key2 = observeSessionKey(m2, id2);
+    const key2 = adoptedSessionKey(undefined, m2, id2);
     link2.connect(hello({ observed: [mkObserved({ nativeId: id2, bound: true })], observedRev: 1 }));
     const adapterRef2: { current: RemoteHarness | undefined } = { current: undefined };
     const k2 = makeKernel(h2, adapterRef2);
@@ -344,7 +346,7 @@ describe('observed session lifecycle on clear / conversation switch (host side)'
     const { machineId: m3 } = await enrolled(h3.host, 'box-s3');
     const link3 = new FakeLink(h3.host, m3);
     const id3 = '01000000-0000-7000-8000-000000000023';
-    const key3 = observeSessionKey(m3, id3);
+    const key3 = adoptedSessionKey(undefined, m3, id3);
     link3.connect(hello({ observed: [mkObserved({ nativeId: id3, bound: true })], observedRev: 1 }));
     const adapterRef3: { current: RemoteHarness | undefined } = { current: undefined };
     const k3 = makeKernel(h3, adapterRef3);

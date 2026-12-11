@@ -22,7 +22,7 @@ import {
   type ExecInventoryEntry,
 } from '@agents-io/protocol';
 import { filterExecutorEph, filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
 /*
@@ -647,6 +647,18 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.wake();
   }
 
+  /**
+   * What a session whose terminal started another conversation says when it ends (decision 68): the
+   * session that follows that conversation (every bound terminal is followed as soon as it is
+   * listed, under its own key), or that one will.
+   */
+  private switchedMessage(nativeId: string): string {
+    const ended = `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`;
+    if (!VALID_NATIVE_ID.test(nativeId)) return ended;
+    const next = this.host.observeSessionForNative(this.machine.machine_id, nativeId);
+    return `${ended}. The pane's new conversation is ${next ?? 'followed as a session of its own'}`;
+  }
+
   /** A notice the host writes itself (not the executor's: it passes no filter). */
   private hostNotice(code: 'continuity' | 'session_ended', message: string): HarnessEvent {
     return { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code, message } };
@@ -764,14 +776,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
           this.host.droppedX(this.bid, ev.x);
           drainDropped();
           this.host.observeEnded(this.sessionKey, 'ended');
-          const newSessionKey = VALID_NATIVE_ID.test(fx.nativeId) ? observeSessionKey(this.machine.machine_id, fx.nativeId) : undefined;
           try {
-            yield this.hostNotice(
-              'session_ended',
-              newSessionKey
-                ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
-                : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
-            );
+            yield this.hostNotice('session_ended', this.switchedMessage(fx.nativeId));
           } finally {
             drainDropped();
             void this.close(switchedKnown ? 'switched conversation' : 'native id owned by another session');
@@ -860,13 +866,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         const cause = endCause;
         this.host.observeEnded(this.sessionKey, 'ended');
         if (cause?.kind === 'switched') {
-          const newSessionKey = VALID_NATIVE_ID.test(cause.newNativeId) ? observeSessionKey(this.machine.machine_id, cause.newNativeId) : undefined;
-          yield this.hostNotice(
-            'session_ended',
-            newSessionKey
-              ? `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept. The pane's new conversation is ${newSessionKey}`
-              : `the terminal on ${this.machine.name} started a new conversation; this session ended and its history is kept`,
-          );
+          yield this.hostNotice('session_ended', this.switchedMessage(cause.newNativeId));
         } else if (cause?.kind === 'unbound') {
           const cleanNote = sanitizeObserveNote(cause.note);
           yield this.hostNotice(

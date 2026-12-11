@@ -141,7 +141,7 @@ Decisions in one screen:
 | Codex shared app-server socket, `thread/list`, `thread/loaded/list`, `turn/start` | `native-dispatch/src/codex.ts:69-72`, `:318-319`, `:528` | Codex status and native input (§3.1, §5.2) |
 | Codex measurements: TUI threads on the shared server (C1), embedded mode with `-c`/`--enable` (C2), steer (C4), approvals after resume (C5), broadcasts without subscribing (C6) | `docs/design/native-attach/README.md:29-35` | §3.1, §5.2 |
 | Claude measurements: inbox token only in the TUI's children (K1, K3) | `native-attach/README.md:41-45` | §5.6 |
-| Waits on observed children `observe:<machineId>/<native>`; blocked, stalled and exit as wait events from the executor's own reading | `docs/design/waited-on/README.md:193-198`, `:206-222`, `:666-691` | session key (§2.3); Follow = a person wait (§8.2); §6, §7, §3.4 feed them |
+| Waits on observed children (by session key); blocked, stalled and exit as wait events from the executor's own reading | `docs/design/waited-on/README.md:193-198`, `:206-222`, `:666-691` | session key (§2.3); Follow = a person wait (§8.2); §6, §7, §3.4 feed them |
 | Lanes opened by a module: `KernelContext.lanes.open(sessionKey, agent, opts)` | `packages/protocol/src/module.ts:941`, `packages/kernel/src/modules.ts:1203`; `RemoteSession` reads `resume` as `<machineId>/<native>` (`harness/remote/src/session.ts:115-129`) | adoption opens the lane through it with an additive `opts.resume` (§2.3) |
 | Turn mirror to a route | `packages/session/src/lane.ts:452` (`mirror`) | lark-bot Follow (§8.2) |
 | `aio attach`, `aio sessions`, `aio tui` | `packages/daemon/src/cli.ts:36-41`; `attach.ts:23-34` | §8.1 |
@@ -167,8 +167,8 @@ What the local files showed (field names and enum values only, 2026-12-04):
 │ observe/discover  ps + registry + locks + herdr + tmux   │        │ feature "executors"                      │
 │     │ every 4 s, metadata only                           │observed│   observed lists per machine  ──► aio observe,
 │     ▼                                                    ├───────►│   /terminals, Follow card                │
-│ observe/bind      explicit id → unique candidate → none  │        │   adopt: lanes.open(observe:<m>/<native>,│
-│     │ claims (exclusive)                                 │  open  │     agent "observe", {resume})           │
+│ observe/bind      explicit id → unique candidate → none  │        │   adopt: lanes.open(s:<agent>:<id>,      │
+│     │ claims (exclusive)                                 │  open  │     agent, {resume, place})              │
 │     ▼                                                    │◄───────┤   on a remote instance (machine, obs-x)  │
 │ ObserveSession (HarnessSession) per adopted session      │        │                                          │
 │   tail + parse-claude | parse-codex  → SessionEvents     │  ev    │ RemoteSession → filter (§6.7 + `o:`)     │
@@ -229,17 +229,25 @@ line: the same boundary for what the host may see as for what it may run.
 
 ### 2.3 Host side
 
-- **The session.** Adopting opens (idempotently) the session `observe:<machineId>/<nativeId>` (the
-  key waited-on §3.2 already names) through the existing seam `KernelContext.lanes.open(sessionKey,
-  agent, opts)`, with `agent` the placed adapter of the machine's observe instance,
-  `@<machine>/observe-claude` (as built since 2026-12-11; decisions 56 and 68): the same adapter a
-  session created on that target would run on, resolved by the kernel through the `executors`
-  feature's placement provider. No profile, no instructions and no tools are ever used, control is
-  the host's owners (`Policy.control`). The first `open` needs its `resume`: `lanes.open` gains an
-  additive `opts.resume` (`<machineId>/<nativeId>`, the form `RemoteSession` already reads). What
-  makes it a session that follows a terminal is its adoption record (`module_executors_observe`),
-  read per session (the open's ended/forgotten refusal, no turn adopted at restart, typed through its
-  pane, the native-id switch); its name, version, caps and place are any placed session's.
+- **The session.** Adopting opens (idempotently) a placed session (as built since 2026-12-11;
+  decisions 56 and 68) through the existing seam `KernelContext.lanes.open(sessionKey, agent, opts)`:
+  `opts.place` is the placed instance of the machine's observe instance, `@<machine>/observe-claude`,
+  kept as a created session's place (`place:<key>`), the same adapter a session created on that
+  target would run on, resolved by the kernel through the `executors` feature's placement provider;
+  `agent` is the configured agent that runs that harness kind on that machine, else the default
+  agent (`KernelContext.agents.placed`), recorded as any session's; the key is one of that agent's,
+  `s:<agent>:<id>` from the machine and the conversation (a created session's scheme). Sessions
+  adopted before keep their keys, `observe:<machineId>/<nativeId>` (the key waited-on §3.2 named),
+  as opaque ids: reopening them at start records their place and agent the same way, nothing moves.
+  Control is the host's owners (`Policy.control`). The first `open` needs its `resume`: `lanes.open`
+  gains an additive `opts.resume` (`<machineId>/<nativeId>`, the form `RemoteSession` already reads).
+  What makes it a session that follows a terminal is, on the host, its binding's `observe`
+  declaration without `origin: "pane"` (the session index's, also for a session the host started
+  that a person resumed by hand; never its key), and in the `executors` feature its
+  adoption record (`module_executors_observe`, read per session: the open's ended/forgotten refusal,
+  the native-id switch); both are used only where that physical limit applies (typed through its
+  pane, the person's screen, the terminal's turn). Its agent, name, version, caps, place, listing,
+  routing and rules are any placed session's: `aio rules --agent`, `aio appoint --agent` select it.
 - **The host owns it** exactly like a driven remote session: log, `seq`, queue, admission, requests,
   waits, mirror routes. The executor owns the native session, the transcript and the claims.
 - **One host session per conversation the person has.** A `/clear` in the same terminal (new native
@@ -1032,7 +1040,7 @@ On the host:
 | `aio observe takeover <session>` | §10.6 |
 | `aio observe enable\|disable` | the local observe-only child on or off (`observe.local`, §8.4) |
 | `aio sessions` | observed sessions carry `observed · input pane\|native\|none · <where>` |
-| `aio attach --session observe:…` | as for any session; typed text is admitted or rejected per §5.5 with the reason printed; `/interrupt` and `/choose` per §5.7 and §6 |
+| `aio attach --session <key>` | as for any session; typed text is admitted or rejected per §5.5 with the reason printed; `/interrupt` and `/choose` per §5.7 and §6 |
 
 List numbers are never trusted alone: `n` resolves against the `rev` the caller was last shown
 (kept per terminal by the CLI, per chat by lark-bot); if the entry at `n` now has a different `ref`,
@@ -1233,8 +1241,9 @@ machine (no display, no node, no hub), `aio-exec observe` lists a `claude` start
 session gets the choiceless request, which a wait reports as `needs_you` (waited-on §3.1).
 
 **As built (1b)**, where it differs from the text above (superseded on 2026-12-11: an adopted
-terminal now runs on `@<machine>/<observe-instance>`, see §2.3; bindings pinned as `(session,
-"observe")` move there at the feature's start, their esid and native id kept):
+terminal is now a placed session of a configured agent on `@<machine>/<observe-instance>`, see §2.3;
+bindings pinned as `(session, "observe")` move there at the feature's start, their esid and native id
+kept):
 - Host: one adapter for the agent `observe` on every machine (not one synthetic instance per
   `(machine, observe-x)` pair): it is a `remote` adapter whose launch comes per session from the
   adoption's row (`module_executors_observe`, which also keeps `harness` and `ended_at` /
@@ -1657,7 +1666,7 @@ step, while keeping OV-8 ("content crosses the link only because someone asked",
 A session the host started and one it follows from a terminal a person opened are one kind of
 session. The host follows every observed entry that is bound to a readable transcript, on a trusted
 machine that is live, and that a person has not forgotten, as soon as it is listed, in a multiplexer
-or not (`where.mux` does not matter): it opens `observe:<machineId>/<nativeId>` without anyone
+or not (`where.mux` does not matter): it opens a placed session for it (§2.3) without anyone
 clicking it open, so the terminal has a session key, a log, attention state and notices from then
 on, and agents can read and tell it by key. There is no policy: the former `executors.observe.adopt`
 (`"ask"` / `"mux"` / `"all"`) is accepted and ignored with one warning at start.

@@ -7,10 +7,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EXEC_FEATURES, type ExecInventoryEntry, type ExecObserved, type HarnessCaps, type KernelContext, type KernelOutcome } from '@agents-io/protocol';
 import { executorsInstance, executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
 import { LocalChild } from '../src/local.js';
-import { ExecutorHost, observeSessionKey } from '../src/host.js';
+import { ExecutorHost } from '../src/host.js';
 import { adoptObservedSession } from '../src/observe.js';
 import { RemoteHarness } from '../src/session.js';
-import { enrolled, FakeLink, FakeLog, hello, newHost } from './helpers.js';
+import { enrolled, FakeLink, FakeLog, hello, newHost, observeSessionKey } from './helpers.js';
+import { adoptedSessionKey } from '../src/ids.js';
 
 /*
  * Where a session runs, on the host's side of its executors (feature `session.placement`,
@@ -72,13 +73,13 @@ describe('session placement on the executors side', () => {
       head: () => 0,
       appendNative: () => {},
       stopping: () => false,
-      agents: { provide: (name: string) => void provided.push(name) },
+      agents: { provide: (name: string) => void provided.push(name), placed: (instance: string) => (instance === '@m1/observe-claude' ? 'coder' : 'main') },
       lanes: { has: (key: string) => opened.some((o) => o.key === key), open: async (key: string, agent: string, opts: unknown) => void opened.push({ key, agent, opts }) },
     } as unknown as KernelContext;
     return { k, db, provided, opened };
   };
 
-  it('an adopted terminal runs on the placed adapter of its machine\'s observe instance: its lane\'s agent is @<machine>/<observe-instance> and no agent observe is provided; its name, version and place are any placed session\'s (decisions 56, 68) #PL-1', async () => {
+  it('an adopted terminal is a placed session on its machine\'s observe instance under the agent that runs that harness there: no agent observe is provided; its name, version and place are any placed session\'s (decisions 56, 68) #PL-1', async () => {
     const { k, db, provided, opened } = adoptKernel();
     const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
@@ -90,10 +91,10 @@ describe('session placement on the executors side', () => {
       hello({ inventory: [{ ...inv('observe-claude', 'claude-code', 'observe'), version: 'observe-1' }], defaults: { cwd: '~' }, exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [entry], observedRev: 1 }),
     );
     const r = await adoptObservedSession(k, host, { machine: 'm1', ref: 'd_aaaaaaaaaa', waitForBound: false });
-    const key = observeSessionKey(machineId, NATIVE);
+    const key = adoptedSessionKey('coder', machineId, NATIVE);
     expect(r).toMatchObject({ ok: true, value: { sessionKey: key } });
-    // (a) The lane opens on `@m1/observe-claude`, as a session created on that target would; nothing is provided.
-    expect(opened).toEqual([{ key, agent: '@m1/observe-claude', opts: { eager: true, resume: `${machineId}/${NATIVE}` } }]);
+    // (a) The lane opens under its agent, placed on `@m1/observe-claude` as a session created on that target would be; nothing is provided.
+    expect(opened).toEqual([{ key, agent: 'coder', opts: { eager: true, resume: `${machineId}/${NATIVE}`, place: { instance: '@m1/observe-claude' } } }]);
     expect(provided).toEqual([]);
     // The kernel resolves that name through the module's placement provider, as for a created session.
     const a = inst.placement.adapterFor('m1', 'observe-claude', { cwdOf: () => undefined });
@@ -127,7 +128,8 @@ describe('session placement on the executors side', () => {
 
     expect(host.bindingOf(key, 'observe')).toBeUndefined();
     expect(host.bindingOf(key, '@m1/observe-claude')).toMatchObject({ bid: old.bid, esid: ESID, native_id: NATIVE });
-    await vi.waitFor(() => expect(opened).toEqual([{ key, agent: '@m1/observe-claude', opts: { eager: true, resume: `${machineId}/${NATIVE}` } }]));
+    // It keeps its key and reopens as a placed session of the agent that runs that harness there.
+    await vi.waitFor(() => expect(opened).toEqual([{ key, agent: 'coder', opts: { eager: true, resume: `${machineId}/${NATIVE}`, place: { instance: '@m1/observe-claude' } } }]));
     expect(provided).toEqual([]);
     // The adoption record stays what it was.
     expect(host.observeRow(key)).toMatchObject({ machine_id: machineId, harness: 'observe-claude', ended_at: null, forgotten_at: null });

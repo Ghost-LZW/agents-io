@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { observeSessionKey } from '../src/host.js';
-import { enrolled, newHost } from './helpers.js';
+import { enrolled, newHost, observeSessionKey } from './helpers.js';
 
 /**
  * Native-id ownership invariant for `module_executors_observe`.

@@ -2861,7 +2861,9 @@ export class Gateway {
       record: (e) => gw().router.record(e),
       hasLane: (key) => gw().lanes.has(key),
       provideAgent: (name, adapter) => gw().provideAgent(name, adapter),
+      placedAgent: (instance, kind) => gw().placedAgent(instance, kind),
       openLane: async (key, agent, opts) => {
+        if (opts?.place !== undefined) gw().recordPlace(key, opts.place.instance);
         if (opts?.resume !== undefined) gw().moduleResume.set(key, opts.resume);
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         if (opts?.env) gw().setSessionEnv(key, opts.env);
@@ -3947,10 +3949,7 @@ export class Gateway {
         const agent =
           info.sessionKind === 'subagent'
             ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
-            : (this.laneInfo.get(info.sessionKey)?.agent.name ??
-              (this.moduleReopens(info.sessionKey, row)
-                ? this.providedOf(info.sessionKey)?.agent.name
-                : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent)));
+            : (this.agentOfSession(info.sessionKey) ?? this.providedOf(info.sessionKey)?.agent.name ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
         return {
           ...info,
           ...(agent !== undefined ? { agent } : {}),
@@ -4094,6 +4093,52 @@ export class Gateway {
     });
     const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
     return new InstanceHarness(inst, inner);
+  }
+
+  /**
+   * `lanes.open`'s `place`: where a session a module opens on another machine's instance runs
+   * (`@<machine>/<target>`), kept as a created session's is (`place:<key>`) when it has none, so its
+   * turns run on that machine's placed adapter under its agent like any placed session's.
+   */
+  private recordPlace(sessionKey: string, instance: string): void {
+    if (this.placeRecord(sessionKey) !== undefined) return;
+    const placed = parsePlacedInstance(instance);
+    if (!placed) throw Object.assign(new Error(`lanes.open: place ${JSON.stringify(instance)} is not @<machine>/<target>`), { code: 'bad_request' });
+    const place: PlaceRecord = { machine: placed.machine, instance, target: placed.target };
+    this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
+  }
+
+  /**
+   * The agent of a session placed on `instance` (`@<machine>/<target>`) whose harness is of `kind`
+   * (`KernelContext.agents.placed`): the configured interactive agent that runs that kind on that
+   * machine (the default agent first, then in config order), else the default agent (none when there is none).
+   */
+  placedAgent(instance: string, kind: string | undefined): string | undefined {
+    const c = this.o.config;
+    const machine = parsePlacedInstance(instance)?.machine;
+    const want = canonicalHarnessKind(kind);
+    if (machine !== undefined && want !== undefined) {
+      // The machine's targets as its provider says them, also while it starts (it reopens what it follows then).
+      let targets: { target: string; kind: string }[] | undefined;
+      const kindOf = (a: AgentConfig): string | undefined => {
+        const launch = remoteLaunchOf(this.o.config.harnesses[a.harness]);
+        if (!launch) return this.agentKind(a);
+        targets ??= this.modules.placementProvider()?.machines().find((m) => m.name === machine)?.instances ?? this.targetsOf(machine);
+        return targets.find((t) => t.target === launch.target)?.kind ?? this.agentKind(a);
+      };
+      const runs = (a: AgentConfig | undefined): a is AgentConfig =>
+        a !== undefined && a.mode === 'interactive' && this.agentMachine(a) === machine && canonicalHarnessKind(kindOf(a)) === want;
+      const def = c.defaultAgent !== undefined ? c.agents[c.defaultAgent] : undefined;
+      if (runs(def)) return def.name;
+      const found = Object.values(c.agents).find(runs);
+      if (found) return found.name;
+    }
+    return c.defaultAgent;
+  }
+
+  /** The machine an agent's sessions run on: its instance's place, a `remote` instance's machine, else this one. */
+  private agentMachine(agent: AgentConfig): string {
+    return this.placeFor(`s:${agent.name}:`, agent.harness)?.machine ?? remoteLaunchOf(this.o.config.harnesses[agent.harness])?.machine ?? LOCAL_MACHINE;
   }
 
   /**
@@ -4814,12 +4859,9 @@ export class Gateway {
         if (parsePlacedInstance(name)) return withRunSettings(name, run, placedAdapter(name));
         return withRunSettings(name, run, !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run));
       },
-      // For a module's lane (an adopted terminal), an explicit `lanes.open(..., { resume })` is authoritative
-      // over any stale `session.bound` recorded during a prior ended life of that session.
-      resumeFor: (id) =>
-        provided && provided.agent === agent
-          ? this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id)
-          : this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
+      // An explicit `lanes.open(..., { resume })` (a module following a terminal's conversation) is authoritative
+      // over any stale `session.bound` recorded during a prior ended life of that session; it follows later binds.
+      resumeFor: (id) => this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
@@ -4842,9 +4884,7 @@ export class Gateway {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
         if (e.body.t === 'session.bound' && !e.body.nativeId.startsWith('pending:')) {
           this.topics.setNativeId(sessionKey, e.body.nativeId);
-          if (this.moduleReopens(sessionKey) && this.moduleResume.has(sessionKey)) {
-            this.moduleResume.set(sessionKey, e.body.nativeId);
-          }
+          if (this.moduleResume.has(sessionKey)) this.moduleResume.set(sessionKey, e.body.nativeId);
         }
         this.o.onHarnessEvent?.(sessionKey, e);
       },
@@ -13227,12 +13267,15 @@ ${a.summary}` }],
     if (!S) {
       return { ok: false, code: 'bad_request', message: 'witnessed session RPC requires a non-empty session', retryable: false };
     }
+    // The process proves itself (`as`) on its machine: a session of a module's agent, or one placed there that a
+    // terminal a person opened holds (its binding's declaration).
     const provided = this.providedOf(S);
-    if (!provided) {
+    const instance = provided ? provided.adapter.id : this.heldByTerminal(S) ? this.placeRecord(S)?.instance : undefined;
+    if (instance === undefined) {
       return {
         ok: false,
         code: 'forbidden',
-        message: `session ${S} is not a module-provided observed session`,
+        message: `session ${S} is neither a module agent's nor one a terminal holds on a machine`,
         retryable: false,
       };
     }
@@ -13242,16 +13285,10 @@ ${a.summary}` }],
     if (!this.isExecutorMachineApproved(ctx.machineId)) {
       return { ok: false, code: 'unauthorized', message: `machine ${ctx.machineId} is not approved`, retryable: false };
     }
-    const place = this.placeFor(S, provided.adapter.id, provided);
-    if (place?.machineId !== undefined) {
-      if (place.machineId !== ctx.machineId) {
-        return { ok: false, code: 'unauthorized', message: `session ${S} does not belong to machine ${ctx.machineId}`, retryable: false };
-      }
-    } else {
-      const prefix = `${provided.agent.name}:${ctx.machineId}/`;
-      if (!S.startsWith(prefix) || S.length === prefix.length) {
-        return { ok: false, code: 'unauthorized', message: `session ${S} does not belong to machine ${ctx.machineId}`, retryable: false };
-      }
+    const place = this.placeFor(S, instance, provided);
+    const prefix = provided ? `${provided.agent.name}:${ctx.machineId}/` : undefined;
+    if (place?.machineId !== undefined ? place.machineId !== ctx.machineId : prefix === undefined || !S.startsWith(prefix) || S.length === prefix.length) {
+      return { ok: false, code: 'unauthorized', message: `session ${S} does not belong to machine ${ctx.machineId}`, retryable: false };
     }
     if (this.isSessionEnded(S)) {
       return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
@@ -13261,7 +13298,7 @@ ${a.summary}` }],
       ok: true,
       caller: {
         session: S,
-        agent: provided.agent.name,
+        agent: this.agentOfSession(S) ?? provided?.agent.name,
         isolated,
         machineId: ctx.machineId,
         via: 'process',
@@ -15465,8 +15502,8 @@ ${a.summary}` }],
 
   /**
    * An agent that is not in the config, by name: one a module provided (`agents.provide`), or a placed
-   * instance `@<machine>/<target>` a module opens a lane on directly (an adopted terminal agent runs on
-   * its machine's observe instance): that instance's adapter, with no profile, instructions or tools.
+   * instance `@<machine>/<target>` a module opens a lane on directly: that instance's adapter, with no
+   * profile, instructions or tools.
    */
   private moduleAgent(name: string | undefined): { agent: AgentConfig; adapter: HarnessAdapter } | undefined {
     if (name === undefined) return undefined;
@@ -16155,7 +16192,7 @@ ${a.summary}` }],
     if (named !== undefined && (typeof named !== 'string' || !named || named.startsWith('run:'))) return refusal('invalid_frame', `${JSON.stringify(named)} is not a key a session is created under (run:… keys are task runs', run.start makes them)`, { sessionKey: named });
     const agent = this.createAgent(args.agent);
     if (!agent.ok) return agent;
-    // CK-3: scoped client keys may not pre-claim reserved or cross-prefix session keys (e.g. local:main, observe:*, channel routes).
+    // CK-3: scoped client keys may not pre-claim reserved or cross-prefix session keys (e.g. local:main, another agent's, channel routes).
     const createClientId = clientKeyIdOfOrigin(origin);
     if (createClientId !== undefined && named !== undefined) {
       const prefix = `s:${agent.agent.name}:`;

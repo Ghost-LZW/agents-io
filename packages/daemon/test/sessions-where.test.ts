@@ -31,8 +31,8 @@ const info = (w: { gw: { sessions(): SessionInfo[] } }, key: string) => w.gw.ses
  * session there, the `observed` entries its executor last pushed (`observed: undefined`: it sends no
  * list at all), and a counted `query` so a test can prove a listing asks it nothing. `adopt`: it also
  * provides a module agent, so a session of it can be an adopted terminal agent (`observed: true`).
- * `adoptOn`: it provides none and opens that session's lane on its observe instance's placed adapter
- * by name, as the executors module adopts a terminal.
+ * `adoptOn`: it provides none and opens that session as a placed session on its observe instance,
+ * under the agent `agents.placed` names, as the executors module adopts a terminal.
  */
 function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; adopt?: boolean; adoptOn?: string } = {}) {
   const queries: string[] = [];
@@ -71,7 +71,7 @@ function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; ado
         // A module agent is provided once the kernel is up (it cannot be during setup), as the executors module adopts terminals.
         start: async () => {
           if (o.adopt) k.agents.provide('watched', adapter('box-a', 'observe-claude', { cwdOf: () => '~/src/app' }));
-          if (o.adoptOn !== undefined) await k.lanes.open(o.adoptOn, '@box-a/observe-claude');
+          if (o.adoptOn !== undefined) await k.lanes.open(o.adoptOn, k.agents.placed!('@box-a/observe-claude', 'claude-code'), { place: { instance: '@box-a/observe-claude' } });
         },
         placement: {
           machines: () => [machine],
@@ -220,21 +220,22 @@ describe('whether a harness process holds the session (session.running)', () => 
     expect(info(w, 'watched:one').placement!).not.toHaveProperty('running');
   });
 
-  it('an adopted terminal opened on its machine\'s observe instance by name runs on that placed adapter with no provided agent: observed, in a terminal, its agent and harness that instance, also after a restart (decisions 56, 68) #PL-1', async () => {
+  it('an adopted terminal placed on its machine\'s observe instance runs on that placed adapter under a configured agent: observed, in a terminal, its harness that instance, its agent the default one (no agent runs claude-code on box-a), placed and listed so after a restart (decisions 56, 68) #PL-1', async () => {
     const box = boxA({ adoptOn: 'adopted:one' });
     const w = await withBox(box);
     const c = await w.client();
     await c.input('adopted:one', 'hi');
     await settled(w, 'adopted:one');
     expect(info(w, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: '@box-a/observe-claude', target: 'observe-claude' } });
-    expect(w.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: '@box-a/observe-claude' });
-    // Its turn ran there, never on the default agent's harness.
+    expect(w.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: 'coder' });
+    // Its turn ran there, never on the agent's own harness.
     expect(w.gw.hub.log.read('adopted:one', 0).find((e) => e.body.t === 'turn.started')?.body).toMatchObject({ run: { harness: '@box-a/observe-claude' } });
     await w.stop();
-    // Restarted, with no lane open: the session is still the terminal's, found by the instance its log was bound to.
+    // Restarted, with no lane open: still placed on that machine's observe instance under its agent; a terminal holds it
+    // again once its module follows it again (as for any session a person resumed by hand, decision 68).
     const again = await withBox(boxA(), w.dir);
-    expect(info(again, 'adopted:one').placement).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true, harness: { instance: '@box-a/observe-claude' } });
-    expect(again.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: '@box-a/observe-claude' });
+    expect(info(again, 'adopted:one').placement).toMatchObject({ machine: 'box-a', harness: { instance: '@box-a/observe-claude' } });
+    expect(again.gw.adminSessions().sessions.find((s) => s.sessionKey === 'adopted:one')).toMatchObject({ agent: 'coder' });
     await again.stop();
   });
 

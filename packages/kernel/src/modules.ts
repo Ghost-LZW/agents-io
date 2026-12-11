@@ -1346,10 +1346,13 @@ export interface KernelBackend {
       eager?: boolean;
       reset?: boolean;
       resume?: string;
+      place?: { instance: string };
     },
   ): Promise<{ workerPid?: number } | void>;
   /** A module's agent outside the config (`KernelContext.agents.provide`). */
   provideAgent?(name: string, adapter: HarnessAdapter): void;
+  /** `KernelContext.agents.placed`. */
+  placedAgent?(instance: string, kind: string | undefined): string | undefined;
   laneWorkerPid?(sessionKey: string): number | undefined;
   closeLane?(sessionKey: string, reason?: string): Promise<void>;
   setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
@@ -2205,6 +2208,11 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const fn = live().provideAgent;
         if (!fn) throw Object.assign(new Error('agents provided by a module are not supported by this kernel'), { code: 'unsupported' });
         fn(text(name, 'agents.provide: name'), adapter);
+      },
+      placed: (instance, kind) => {
+        const fn = live().placedAgent;
+        if (!fn) throw Object.assign(new Error('agents.placed is not supported by this kernel'), { code: 'unsupported' });
+        return fn(text(instance, 'agents.placed: instance'), kind);
       },
       list: async (origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: agents.list takes the caller's origin`);
