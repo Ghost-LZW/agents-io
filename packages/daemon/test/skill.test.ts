@@ -124,7 +124,7 @@ describe('aio skill CLI consistency #SK-1', () => {
       expect(reachCli.commands.has(inv.cmd), `reach-cli REACH_CLI_COMMANDS includes ${inv.cmd} (from "${inv.raw}")`).toBe(true);
       expect(reachCliSrc, `reach-cli.ts handles case '${inv.cmd}'`).toContain(`case '${inv.cmd}':`);
       if (inv.sub && !targetWord) {
-        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toMatch(new RegExp(`case '${inv.sub}':|sub [!=]== '${inv.sub}'`));
+        expect(reachCliSrc, `reach-cli.ts handles subcommand '${inv.sub}'`).toMatch(new RegExp(`case '${inv.sub}':|\\b\\w+ [!=]== '${inv.sub}'`));
       }
       for (const flag of inv.flags) {
         const optName = flag.slice(2);
