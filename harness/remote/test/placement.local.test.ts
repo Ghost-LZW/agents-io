@@ -73,14 +73,14 @@ describe('session placement on the executors side', () => {
       appendNative: () => {},
       stopping: () => false,
       agents: { provide: (name: string) => void provided.push(name) },
-      lanes: { has: () => false, open: async (key: string, agent: string, opts: unknown) => void opened.push({ key, agent, opts }) },
+      lanes: { has: (key: string) => opened.some((o) => o.key === key), open: async (key: string, agent: string, opts: unknown) => void opened.push({ key, agent, opts }) },
     } as unknown as KernelContext;
     return { k, db, provided, opened };
   };
 
   it('an adopted terminal runs on the placed adapter of its machine\'s observe instance: its lane\'s agent is @<machine>/<observe-instance> and no agent observe is provided; its name, version and place are any placed session\'s (decisions 56, 68) #PL-1', async () => {
     const { k, db, provided, opened } = adoptKernel();
-    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
     const host = ExecutorHost.of(db);
@@ -121,7 +121,7 @@ describe('session placement on the executors side', () => {
     const old = host.pin(key, 'observe', host.machine('m1')!);
     host.setBinding(old.bid, { esid: ESID, nativeId: NATIVE });
 
-    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 

@@ -103,8 +103,6 @@ export interface LocalPaneSection {
   startupPolicy?: PaneStartupPolicy;
 }
 
-export type ObserveAdoptMode = 'ask' | 'mux' | 'all';
-
 /** `executors` as written. */
 export interface ExecutorsSection {
   enabled?: boolean;
@@ -118,12 +116,11 @@ export interface ExecutorsSection {
    */
   local?: boolean | { pane?: LocalPaneSection; observe?: boolean };
   /**
-   * Host-side observation policy (docs/design/observe-only §15.3): automatic adoption per machine.
-   * Off by default (`"ask"`). `"mux"` adopts every bound terminal agent running in a multiplexer on
-   * that machine; `"all"` adopts every bound terminal agent; a map sets it per machine name.
+   * Deprecated and ignored (decision 68): every bound terminal agent is followed as soon as it is
+   * listed. `observe.adopt` is still accepted, with one warning at start, so configs that set it load.
    */
   observe?: {
-    adopt?: ObserveAdoptMode | Record<string, ObserveAdoptMode>;
+    adopt?: unknown;
   };
   /** Executor self-update policy and bundle/mirror source (§2.2, §2.4). */
   update?: {
@@ -139,8 +136,8 @@ export interface ExecutorsConfig {
   publicUrl?: string;
   /** `executors.local` resolved: the child's directory, its pane-only instances and `pane` section. */
   local?: LocalChildConfig;
-  /** Resolved automatic adoption policy (`default`: `"ask"`, plus per-machine overrides). */
-  observeAdopt: { default: ObserveAdoptMode; perMachine: Record<string, ObserveAdoptMode> };
+  /** Keys the config sets that no longer do anything; each is warned about once at start. */
+  ignored?: string[];
   /** Resolved executor update policy and bundle/mirror settings. */
   update?: {
     policy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> };
@@ -201,18 +198,11 @@ const Keys = {
       ),
     ]),
   ),
-  /** Host-side observation policy (docs/design/observe-only §15.3): automatic adoption per machine (off by default: "ask"). */
+  /** Deprecated and ignored (decision 68): every bound terminal agent is followed as soon as it is listed; `adopt` is accepted with a warning. */
   observe: Type.Optional(
     Type.Object(
       {
-        adopt: Type.Optional(
-          Type.Union([
-            Type.Literal('ask'),
-            Type.Literal('mux'),
-            Type.Literal('all'),
-            Type.Record(Type.String({ minLength: 1, maxLength: 128 }), Type.Union([Type.Literal('ask'), Type.Literal('mux'), Type.Literal('all')])),
-          ]),
-        ),
+        adopt: Type.Optional(Type.Unknown()),
       },
       { additionalProperties: false },
     ),
@@ -394,13 +384,7 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         }
       }
       const local = s.local ? localChildConfig(s.local === true ? {} : s.local, ctx) : undefined;
-      const rawAdopt = s.observe?.adopt;
-      const observeAdopt: ExecutorsConfig['observeAdopt'] =
-        typeof rawAdopt === 'string'
-          ? { default: rawAdopt, perMachine: {} }
-          : rawAdopt && typeof rawAdopt === 'object'
-            ? { default: rawAdopt['*'] ?? 'ask', perMachine: Object.fromEntries(Object.entries(rawAdopt).filter(([k]) => k !== '*')) }
-            : { default: 'ask', perMachine: {} };
+      const ignored = s.observe?.adopt !== undefined ? [`${ctx.where}.observe.adopt`] : [];
       let update: ExecutorsConfig['update'];
       if (s.update !== undefined) {
         const rawPolicy = s.update.policy;
@@ -444,7 +428,7 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         },
         ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}),
         ...(local ? { local } : {}),
-        observeAdopt,
+        ...(ignored.length ? { ignored } : {}),
         ...(update ? { update } : {}),
       };
     },
@@ -620,7 +604,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let observeReady = false;
   const reconcile = (machineId?: string) => {
     if (!host || !observeReady || kernel.stopping()) return;
-    reconcileAutoAdopt(kernel, host, cfg.observeAdopt, machineId);
+    reconcileAutoAdopt(kernel, host, machineId);
   };
   const cards = new ApproveCards(kernel, () => host);
   /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
@@ -656,6 +640,9 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       onAction: { prefix: EXECUTORS_ACTION_PREFIX, handle: (a: { actionId: string; origin: Origin }) => cards.click(a, act) },
     },
     start: async () => {
+      for (const key of cfg.ignored ?? []) {
+        kernel.log('warn', `${key} is ignored: every bound terminal agent is followed as soon as it is listed (decision 68); remove it from the config`);
+      }
       host = ExecutorHost.of(kernel.db, {
         events: (k: string, from: number) => kernel.events(k, from),
         ...(kernel.internalBlobs ? { internalBlobs: kernel.internalBlobs } : {}),

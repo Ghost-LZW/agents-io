@@ -175,7 +175,7 @@ All additions are strictly additive and gated on `EXEC_FEATURES.update = 'update
 
 ### 2.4 Per-Executor Policy, Multi-Host Probation, Step-Back, Quarantine & `--wait`/`--all`
 
-Configured in one place in `aio.config.json` (matching `executors.observe.adopt`):
+Configured in one place in `aio.config.json` (a scalar or a per-machine map, the shape the former `executors.observe.adopt` had):
 
 ```json
 {

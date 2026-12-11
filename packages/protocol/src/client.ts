@@ -942,11 +942,12 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), force: Type.Optional(Type.Boolean()) }),
   /**
-   * Adopt a hand-opened terminal agent on demand (feature `session.adopt`, docs/design/observe-only
-   * §15.2): opens (idempotently) the host session that projects its transcript (history first page,
-   * then live) so content crosses the executor link only when asked (OV-8). Targets by `ref`,
-   * `(machine, pane)`, or `(machine?, nativeId)`; `ref` or `pane` with a `nativeId` among the
-   * entry's `chat.candidates` is a person's choice: that terminal is bound to it first. Value:
+   * Open a hand-opened terminal agent's host session now (feature `session.adopt`, docs/design/
+   * observe-only §15.2), idempotently: the host already follows every bound terminal as soon as it is
+   * listed (decision 68, OV-8), so this re-opens a conversation a person forgot (`aio observe forget`),
+   * binds a person's choice among an unbound terminal's `chat.candidates` (`ref` or `pane` with one
+   * `nativeId`, OV-2), or answers the key of one already followed. It does not decide whether content
+   * crosses the executor link. Targets by `ref`, `(machine, pane)`, or `(machine?, nativeId)`. Value:
    * `SessionAdoptAnswer`.
    */
   Type.Object({
@@ -1182,8 +1183,11 @@ export type SessionCaps = Static<typeof SessionCaps>;
 
 /**
  * Whether a chat view is available for an agent (feature `session.adopt`, docs/design/observe-only
- * §15.5): `adopted` (a host session projects it now), `adoptable` (bound to a readable transcript on
- * a ready machine; `session.adopt` opens its chat), or `not_readable` (`reason` + `message` say why).
+ * §15.5): `adopted` (a host session projects it now), `adoptable` (bound and readable but not
+ * followed: a person forgot it (`aio observe forget`), or it is being opened now; `session.adopt`
+ * opens it), or `not_readable` (`reason` + `message` say why). A bound terminal is followed as soon
+ * as it is listed (decision 68), so `adoptable` is brief or chosen; the literal stays so older
+ * clients parse.
  */
 export const ChatAvailability = Type.Object(
   {

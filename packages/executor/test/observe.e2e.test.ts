@@ -158,8 +158,8 @@ afterAll(async () => {
   db?.close();
 });
 
-describe('a terminal agent adopted into the host (observe-only 1b)', () => {
-  it('aio observe lists it; aio observe adopt 1 brings its turn, tools and answer into the host session; typed input is refused read only #OV-8', async () => {
+describe('a terminal agent followed by the host (observe-only 1b, decision 68)', () => {
+  it('aio observe lists it; the host follows it at once, its turn, tools and answer in the host session; aio observe adopt 1 is idempotent; typed input is refused read only #OV-8', async () => {
     const before = await cli([CLI, 'observe', '--socket', socket], dir);
     expect(before.code, before.out).toBe(0);
     expect(before.out).toMatch(/no terminal agents seen/);
@@ -179,15 +179,16 @@ describe('a terminal agent adopted into the host (observe-only 1b)', () => {
       return /\b1\s+box-o\s+d_/.test(r.out) && r;
     }, 30_000, logs);
     expect(listed.out).toMatch(/claude/);
-    // Metadata only before adoption: nothing of the conversation crossed (OV-8).
+    // The list itself is metadata only: no title, nothing of the conversation (OV-8).
     expect(listed.out).not.toMatch(/Run the tests|generated title/);
-    expect(events(key)).toEqual([]);
 
+    // Followed as soon as it is listed, with nobody adopting it (decision 68): its turn is in the host log.
+    await waitFor('the plan item in the host log', () => bodiesOf(key, 'item.started').some((b) => b.item.itemId === 'toolu_todo1'), 30_000, logs);
+
+    // `aio observe adopt 1` stays idempotent: the same key, no second session.
     const adopt = await cli([CLI, 'observe', 'adopt', '1', '--socket', socket], dir);
     expect(adopt.code, adopt.out + logs()).toBe(0);
     expect(adopt.out).toContain(key);
-
-    await waitFor('the plan item in the host log', () => bodiesOf(key, 'item.started').some((b) => b.item.itemId === 'toolu_todo1'), 30_000, logs);
     expect(bodiesOf(key, 'session.bound')[0]).toMatchObject({ nativeId: `${m.machineId}/${SESSION}`, observe: { input: 'none', where: 'iTerm2' } });
     expect(bodiesOf(key, 'turn.started')).toEqual([expect.objectContaining({ turnId: 'o:p-0001', initiator: 'foreign' })]);
     expect(bodiesOf(key, 'item.completed').some((b) => b.item.type === 'user_message')).toBe(true);

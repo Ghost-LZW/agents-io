@@ -256,8 +256,10 @@ line: the same boundary for what the host may see as for what it may run.
   capped at 4 KiB.
 - **Lane admission** (§5.5): refuses typed input with a reason when the session declares
   `input:"none"`, and accepts it only from an owner.
-- **Adoption policy is the host's.** `observe.adopt` (§13) is host config, per machine; the
-  executor only lists.
+- **Following is unconditional (decision 68).** The host follows every bound, trusted, live terminal
+  entry that a person has not forgotten as soon as it is listed, in a multiplexer or not, exactly as a
+  session it started is recorded from its first event; the executor only lists. There is no adoption
+  policy (`executors.observe.adopt` is accepted and ignored with a warning).
 - **Never schedules, keeps no memory.** Observing starts nothing, picks no machine and stores only
   the session log (R17). Whether a person is told about a new terminal agent is the waits design's
   business.
@@ -266,14 +268,13 @@ Host config (`aio serve`), every key optional:
 
 ```jsonc
 "observe": {
-  "local": true,          // default true: start the local observe-only executor child (§8.4)
-  "adopt": "ask"          // "ask" (default: follow/Follow adopts) | "all" (adopt every listed bound session); per machine: {"<machine>": "all"}
+  "local": true           // default true: start the local observe-only executor child (§8.4)
 }
 ```
 
-The policy decides only conversations that no session owns yet. A conversation a non-forgotten
-session already owns on that machine (driven or adopted, even one whose terminal exited) is followed
-again by that same session whatever the policy, as the resume row of §3.4 says; a forgotten one never is.
+A conversation a non-forgotten session already owns on that machine (driven or adopted, even one
+whose terminal exited) is followed again by that same session, as the resume row of §3.4 says; a
+forgotten one is not, until a person opens it again (`session.adopt`).
 
 ### 2.4 Fit with the HX invariants, and the new OV group
 
@@ -443,7 +444,7 @@ Kernel, lane and CLI seams (generic, no executor knowledge):
 - No lane change for "blocked": a blocked agent with no readable menu opens a choiceless request
   (§6), which the lane, the attention fold and the waits already handle; the lane keeps dropping a
   harness `session.state` other than `stalled`/`error` (`lane.ts:1792-1797`).
-- Host config `observe.local`, `observe.adopt` (§2.3); CLI `aio observe …` (§8.1) incl.
+- Host config `observe.local` (§2.3); CLI `aio observe …` (§8.1) incl.
   `aio observe enable|disable` (writes `observe.local`).
 
 ---
@@ -1518,7 +1519,9 @@ and a credentials file asserts they are never opened, through an fs spy).
 
 ## 13. Decisions (taken under the ease-of-use direction; each is a config switch)
 
-1. **Decided: adoption is one tap, not automatic.** Discovery lists terminal agents; content flows
+1. **Superseded by decision 68 (2026-12-11): every bound terminal is followed as soon as it is
+   listed** (§15.3); `follow`/Follow attaches, and re-opens a forgotten one. Originally decided:
+   adoption is one tap, not automatic. Discovery lists terminal agents; content flows
    only after `follow`/Follow. Recommended: transcripts of hand-started sessions are copied into the
    host's log only when the owner asks, and no card arrives every time someone types `claude`.
    Alternative: host config `observe.adopt:"all"`, per machine, for owners who want every terminal
@@ -1601,7 +1604,7 @@ How Persona gives every multiplexer agent a chat view, compared with agents-io's
 | Dimension | Persona (`server/internal/node`, `transcript/`) | agents-io (`observe/`) |
 |---|---|---|
 | **What it reads** | **Claude Code**: `~/.claude/projects/<slug>/<id>.jsonl`, `sessions/<pid>.json`, `<id>/subagents/agent-*.jsonl` + `.meta.json`. **Codex**: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (continuation segments matched by `session_meta.payload.id`), `session_index.jsonl`, shared `app-server-control.sock`. **agy**: `.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` with rendered-field hashes. **Multiplexers**: `herdr`, `herdr-core` (`hc`), Orca. | **Claude Code**: `<config>/projects/<slug>/<id>.jsonl`, `sessions/<pid>.json`. **Codex**: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` (subagents excluded by `session_meta`). **Multiplexers**: machine's `herdr` directly (`observe/herdr.ts`, OV-9), never via a display's node. Never reads credentials, key files, or process env (OV-1). |
-| **When it reads** | Continuous discovery (herdr `events.subscribe` + periodic snapshots; `sessions/<pid>.json` & rollout dir scans every 5 s / 60 s) produces metadata rows. Full transcript history is loaded **on demand** when a client opens a session page (`session.history`) and attaches a watch (`session.watch`). | Continuous metadata-only discovery on the executor (4 s scan, no titles, OV-8). Transcript bytes cross the executor link **only when adopted** — either on demand (`session.adopt` when a person opens the chat view) or on machines where the owner enabled `executors.observe.adopt`. |
+| **When it reads** | Continuous discovery (herdr `events.subscribe` + periodic snapshots; `sessions/<pid>.json` & rollout dir scans every 5 s / 60 s) produces metadata rows. Full transcript history is loaded **on demand** when a client opens a session page (`session.history`) and attaches a watch (`session.watch`). | Continuous metadata-only discovery on the executor (4 s scan, no titles, OV-8). Every bound, trusted, live, non-forgotten terminal is followed as soon as it is listed (decision 68), so its transcript crosses the executor link into its host session from then on; `session.adopt` re-opens a forgotten one or binds a person's choice among candidates. |
 | **How it stays live** | Shared `watchPump` ticks every 250 ms over active `watches[id]` (`stat` + incremental `f.Refresh()`), pushing delta `proto.Item`s; a pending waiter polls with backoff for not-yet-written transcripts. Claude hooks over a local Unix socket (`nodeclient.SocketPath()`) and herdr `events.subscribe` push status/dialogs; Codex joins the shared app-server via `thread/resume`. | `fs.watch` + incremental `JsonlTail` polling (250 ms while a turn runs, 1 s idle) emits `SessionEvent`s into the executor's journal (`ObsCursor` per event, OV-6), streamed over the executor link into the host's `SessionLog` and fanned out to all subscribers. No hooks installed in hand-opened sessions (OV-3); herdr `agent_status` + screen reads detect `blocked` menus and running state. |
 | **Tools & folding** | Normalized into `KindToolUse` + `KindToolResult` (light copies on pages: output ≤4 KiB, full text on demand). `FoldWork` / `FoldWorkLatest` collapses runs of ≥3 work items (or ≥4 KiB) between prompt and final answer into a single `KindFold` summary; Codex `commentary` stays visible while running and folds once `final_answer` arrives. | Deterministic `item.started` / `item.completed` (`command`, `file_change`, `mcp_tool`, `web_search`, `subagent`, `tool`, `compaction`, `reasoning`) with bounded `result.preview`; `plan.updated` for task lists. Displays fold consecutive tool/work items identically to hosted sessions. |
 | **Subagents** | Claude `<id>/subagents/agent-*.jsonl` + `.meta.json` exposed as watchable sub-sessions `<parent>@<agentId>` (capped at 16 concurrent watches); Codex subagent rollouts linked by `session_id` / `parent_thread_id`, plus `SubAgentActivity` / `CollabAgentToolCall` as folded tool items; agy subagents linked by parent UUID. | Main-transcript `Agent`/`Task` (Claude) and `SubAgentActivity`/`CollabAgentToolCall` (Codex) emitted as `type: "subagent"` items with summary & result preview. Opening Claude's separate `subagents/agent-*.jsonl` files remains gated on an explicit OV-1 amendment. |
@@ -1642,19 +1645,15 @@ step, while keeping OV-8 ("content crosses the link only because someone asked",
      `JsonlTail` polling. Reopening from a journaled `ObsCursor` continues from the exact cursor with
      no duplicates (OV-6).
 
-### 15.3 Adopt automatically (per-machine host setting, off by default)
+### 15.3 Follow every listed terminal (decision 68)
 
-Host config under `executors.observe.adopt` (default `"ask"` — off in the repository):
-
-```jsonc
-"executors": {
-  "observe": {
-    // "ask" (default: on-demand only) | "mux" (every bound agent in a multiplexer) | "all" (every bound agent)
-    // Or per-machine map: { "local": "mux", "workstation": "all" }
-    "adopt": "ask"
-  }
-}
-```
+A session the host started and one it follows from a terminal a person opened are one kind of
+session. The host follows every observed entry that is bound to a readable transcript, on a trusted
+machine that is live, and that a person has not forgotten, as soon as it is listed, in a multiplexer
+or not (`where.mux` does not matter): it opens `observe:<machineId>/<nativeId>` without anyone
+clicking it open, so the terminal has a session key, a log, attention state and notices from then
+on, and agents can read and tell it by key. There is no policy: the former `executors.observe.adopt`
+(`"ask"` / `"mux"` / `"all"`) is accepted and ignored with one warning at start.
 
 - Evaluated as a state-converging reconciler (`reconcileAutoAdopt`) over the host's stored observed
   lists at start (for live machines), whenever a machine's link becomes live (`hello` / reconnect,
@@ -1664,9 +1663,8 @@ Host config under `executors.observe.adopt` (default `"ask"` — off in the repo
 - Bounded concurrency (`AUTO_ADOPT_MAX_CONCURRENT = 4` adoptions in flight at once across the host;
   additional eligible entries queue deduplicated by `<machineId>/<nativeId>` and drain cleanly) and
   idempotent across repeated evaluations.
-- `"mux"` adopts every bound entry with `where.mux !== "none"` (covers `herdr`, `tmux`, `zellij`, `wezterm`, and `kitty`); `"all"` adopts every bound entry.
 - **Forgotten sessions stay forgotten**: if the owner ran `aio observe forget <session>`, the row's
-  `forgotten_at` prevents automatic re-adoption of that native id until explicitly adopted again.
+  `forgotten_at` prevents following that native id again until a person opens it (`session.adopt`).
 - Failures during background auto-adopt are logged once (and recorded as `adoptError` until the
   machine reconnects or the entry leaves/rebinds) and do not disrupt discovery or other entries.
 

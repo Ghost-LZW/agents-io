@@ -217,7 +217,6 @@ beforeAll(async () => {
     executors: {
       listen: { host: '127.0.0.1', port },
       publicUrl: `http://127.0.0.1:${port}`,
-      observe: { adopt: 'mux' },
     },
   };
   configFile = join(dir, 'aio.config.json');

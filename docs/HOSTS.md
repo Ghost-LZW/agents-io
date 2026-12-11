@@ -694,7 +694,7 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 | 命令 | 做什么 |
 |---|---|
 | `aio observe [--machine <m>]` | 各台机器最近的清单，编号；离线的机器显示「last seen」；收进来的标出它的会话 |
-| `aio observe adopt <#\|ref>` | 收进来：会话 `observe:<machineId>/<nativeId>`（跑在该机器 observe 实例的 placed adapter `@<machine>/observe-claude` 上），出现在 `aio sessions` |
+| `aio observe adopt <#\|ref>` | 已绑定的终端一列出就被跟上（决定 68），这里答它的会话键（幂等）；被忘掉的重新打开：会话 `observe:<machineId>/<nativeId>`（跑在该机器 observe 实例的 placed adapter `@<machine>/observe-claude` 上），出现在 `aio sessions` |
 | `aio observe follow <#\|ref>` | 收进来，然后 `aio attach` 到它 |
 | `aio observe forget <session>` | 不再跟：宿主写 `session_ended`，关掉绑定；日志留着 |
 
@@ -1234,7 +1234,7 @@ $ aio exec models clear      # 去掉
 ```
 
 - **幂等与合并**：已被收编且 lane 活跃的条目直接答 `alreadyAdopted: true`；并发收编同一个终端共享一次打开。首次收编时从原生记录导入第一页历史（最多 20 轮、窗口上限 2 MiB，至少 1 轮），再无缝接实时。
-- **自动收编策略（`executors.observe.adopt`）**：默认 `"ask"`（独立仓库保持按需）；可设为 `"mux"`（自动收编复用器 `herdr` / `tmux` / `zellij` / `wezterm` / `kitty` 即 `where.mux !== "none"` 里的每个已绑定 agent）、`"all"`，或按机器映射 `{ "local": "mux", "box-a": "all" }`。被 `aio observe forget` 忘掉的原生会话不会自动再收编。已属于某个会话的对话（驱动的或收编的，哪怕它的终端已经退出）在新终端里出现时，不论策略如何都会被同一个会话重新跟上；策略只决定还没有会话的对话。`aio observe [--machine <m>] --json` 以 `{ entries, warnings }` 输出完整列表及可收编谓词各字段。
+- **一列出就跟上（决定 68）**：宿主启动的会话和它从人开的终端里跟着的会话是同一种会话，一样记录、列出、路由、通知。可信、在线机器上每个已绑定、没被忘掉的终端 agent（在复用器里或不在，`where.mux` 不论）一出现在观察清单里，宿主就为它开 `observe:<machineId>/<nativeId>` 会话，不用谁点开：它的轮次进宿主日志，列在 `sessions` 里（`chat.status: "adopted"`），有 needs-you、完成、失败通知，agent 能按键读它、告诉它。已属于某个会话的对话（驱动的或收编的，哪怕它的终端已经退出）在新终端里出现时由同一个会话重新跟上。被 `aio observe forget` 忘掉的原生会话不会自动再跟上，直到有人 `session.adopt` 它；`session.adopt` 另外用于在未绑定终端的几段对话里挑一段（OV-2）。同时打开的至多 `AUTO_ADOPT_MAX_CONCURRENT`（4）个，多出的排队。旧配置键 `executors.observe.adopt` 仍被接受，启动时记一条警告后忽略。`aio observe [--machine <m>] --json` 以 `{ entries, warnings }` 输出完整列表及可收编谓词各字段。
 - **几段对话里挑一段（执行端 feature `observe.choose`）**：终端 agent 因同目录有几段对话分不清而不绑定时（OV-2），它的条目带 `candidates`（原生 id 与按分钟取整的最后写入时间，最后写入的在前，至多 8 个，不带标题，OV-8），`chat` 也带同样的 `candidates`（只在它的执行端列出 `observe.choose` 时）；`session.adopt` 以它的 `ref`（或 `pane`）加其中一个 `nativeId` 调用，宿主先向那台执行端发查询 `observe.choose` `{ ref, nativeId }`，执行端把这个终端绑到它（像猜出来的绑定一样：文件在就留着，跟随更新的对话），再照常收编打开。不是它的候选的 `nativeId` 答 `not_found`；执行端拒绝（`held`：别的终端正拿着；`not_a_choice`；`not_bound`）照原码返回，什么都不打开。标题由调用者另用 `sessions.past` 取（PL-10）。
 - **列表字段**：每条 `PlacementObserved` 带 `hosting: "terminal"` 与 `chat: { status: "adopted" | "adoptable" | "not_readable", reason?, message?, candidates? }`；每条 `Placement` 与 `PastSession` 同样带 `chat`（往期未运行原生会话为 `not_readable` / `not_running`）。
 - **原生事件投影**：`ItemSummary.media` 按引用列出图片（`{ kind: "image", mime?, path?, source, bytes? }`，从不传原始字节）；较长或多行终端用户输入在 `user_message` 的 `inputSummary` 保留全文。另一个 agent 发来的消息（Claude Code 的 cross-session message，排队时的 `queued_command` 也算；agents-io 的 peer message 戳记、唤醒输入与唤醒行，`peerMessageOf`）也是 `user_message`，带 `from: { kind: "agent", name?, nativeId?, session? }`（`nativeId`：发送进程在本机还在跑、观察列表里有它时的 Claude Code 会话 id），标题与 `inputSummary` 是它的原话，不含 harness 的前言、说明与外壳；简报里它的说话人是 `agent`。

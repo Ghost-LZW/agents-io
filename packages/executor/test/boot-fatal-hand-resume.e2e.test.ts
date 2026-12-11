@@ -181,7 +181,6 @@ beforeAll(async () => {
     executors: {
       listen: { host: '127.0.0.1', port },
       publicUrl: `http://127.0.0.1:${port}`,
-      observe: { adopt: 'mux' },
       local: {
         observe: true,
         pane: { startTimeoutMs: 10_000 },
