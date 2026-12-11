@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { classifyRequestRisk, execCid, type ExecEv } from '@agents-io/protocol';
+import { classifyRequestRisk, execCid, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
 import { type RunningExecutor } from '../src/executor.js';
 import { Journal } from '../src/journal.js';
 import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
@@ -18,8 +18,9 @@ import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observ
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
 import { readMenu } from '../src/observe/screen.js';
-import { launchAutoPolicy, paneWhere, type PaneDeps } from '../src/pane/session.js';
+import { launchAutoPolicy, PANE_OPTION, PaneHarness, paneWhere, type PaneDeps } from '../src/pane/session.js';
 import { paneDriverFor } from '../src/pane/drivers.js';
+import type { Instance } from '../src/config.js';
 
 /*
  * Agents in herdr tabs, step 1a (docs/design/session-placement §5.2, §5.3, §5.5; PL-9): the
@@ -393,7 +394,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(t.herdr.lines).toHaveLength(1);
   });
 
-  it('the launched process is never offered as a hand-started agent: by its pid with its argv id (--session-id) or registry id, at a startup screen and after /clear; a resume typed by hand elsewhere is the person', () => {
+  it('the launched process is not offered as a hand-started agent while it holds the launched conversation (by its pid with its argv id --session-id or registry id, at a startup screen); after /clear or /resume it is listed bound to its new conversation (decision 68); a resume typed by hand elsewhere is the person', () => {
     const files: BindFiles = { find: () => '/t/u.jsonl', exists: () => true, candidates: () => [] };
     const launched = [{ id: 'claude-code:u-1', pid: 7 }];
     const hidden = { owner: 'pid:7:100', listed: false, reason: 'agents-io started it in a pane' };
@@ -402,9 +403,18 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     // A startup screen: no registry file yet, only the argv names the id.
     const starting: BindProc = { owner: 'pid:7:100', kind: 'claude-code', startSec: 100, argvId: 'u-1', note: 'no registry file' };
     expect(new Binder().round([starting], files, [], launched).get('pid:7:100')).toEqual(hidden);
-    // After /clear: the registry names a new conversation; still the pane's process.
+    // After /clear or /resume: the registry names a new conversation: listed as any terminal is, bound to it (its binding ended; the observer follows it).
     const cleared: BindProc = { ...proc, explicitId: 'u-2' };
-    expect(new Binder().round([cleared], files, [], launched).get('pid:7:100')).toEqual(hidden);
+    expect(new Binder().round([cleared], files, [], launched).get('pid:7:100')).toMatchObject({ listed: true, bound: true, nativeId: 'u-2' });
+    // The same with the launch's start time: its explicit id decides, not the process.
+    const byStart = [{ id: 'claude-code:u-1', pid: 7, startSec: 100 }];
+    expect(new Binder().round([cleared], files, [], byStart).get('pid:7:100')).toMatchObject({ listed: true, bound: true, nativeId: 'u-2' });
+    expect(new Binder().round([proc], files, [], byStart).get('pid:7:100')).toEqual(hidden);
+    const { argvId: _argv, ...bare } = starting;
+    expect(new Binder().round([bare], files, [], byStart).get('pid:7:100')).toEqual(hidden);
+    // The launched id stays excluded: never a candidate for another process.
+    const other: BindProc = { owner: 'pid:8:200', kind: 'claude-code', startSec: 200, cwd: '/w', explicitId: 'u-1' };
+    expect(new Binder().round([cleared, other], files, [], byStart).get('pid:8:200')).toMatchObject({ listed: false, reason: 'agents-io drives this session' });
     // Without it, the same process would be listed bound (a person's own).
     expect(new Binder().round([proc], files).get('pid:7:100')).toMatchObject({ listed: true, bound: true });
     // `claude --resume u-1` typed by hand in another terminal (another pid) once the pane's agent exited: the person's.
@@ -770,6 +780,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
       ...(o.config ? { config: o.config } : {}),
       ...(o.receiptMs !== undefined ? { receiptMs: o.receiptMs } : {}),
       ...(o.hostFeatures ? { hostFeatures: o.hostFeatures } : {}),
+      ...(o.kill ? { kill: o.kill } : {}),
     });
     await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     await t.host.cmd(turn(2, 'turn_1', 'hi'));
@@ -822,6 +833,52 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(await t.host.cmd(again)).toMatchObject({ ok: true, value: { state: 'accepted' } });
     expect(t.herdr.tabs).toHaveLength(2);
     expect(t.herdr.lines).toHaveLength(2);
+  }, 20_000);
+
+  it('a /clear or /resume in its tab (decision 68): once its registry names conversation B the session ends as a followed terminal\'s does: what A held is read, its open turn ends interrupted conversation_cleared, a pending typed input ends cleared, the close names B; nothing of B is read; its tab and process are B\'s now: a later close signals and closes nothing; the next message starts A again with --resume in one new tab #PL-9', async () => {
+    const kills: unknown[] = [];
+    const t = await up({ receiptMs: 10_000, kill: (pid, sig) => void kills.push([pid, sig]) });
+    const rt = t.exec.runtimes.get(HOST_ID)!;
+    const transcriptA = join(t.st.env.CLAUDE_CONFIG_DIR!, 'projects', t.st.cwd.replace(/[^A-Za-z0-9-]/g, '-'), `${t.uuid}.jsonl`);
+    // A turn typed in its terminal, still running.
+    appendFileSync(transcriptA, JSON.stringify({ type: 'user', message: { role: 'user', content: 'by hand' }, uuid: 'u-h', promptId: `p-${t.uuid.slice(0, 8)}-h`, timestamp: new Date().toISOString(), sessionId: t.uuid, cwd: t.st.cwd, isSidechain: false, entrypoint: 'cli' }) + '\n');
+    await t.host.waitFor(() => bodies(t.host).filter((b) => b.t === 'turn.started').length === 2);
+    const open = bodies(t.host).filter((b) => b.t === 'turn.started').at(-1) as { turnId: string };
+    // A message typed from here whose receipt has not come yet.
+    t.herdr.onEnter = () => undefined;
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => t.herdr.keys.length === 1);
+    // /clear: the registry names B, which starts its own transcript.
+    const other = randomUUID();
+    writeRegistry(t.st.env.CLAUDE_CONFIG_DIR!, process.pid, other, t.st.cwd);
+    writeTurn(t.st.env.CLAUDE_CONFIG_DIR!, t.st.cwd, other, 'on B', 'echo: on B');
+    const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(closed.e.body).toEqual({ t: 'notice', code: 'other', message: `switched to conversation ${other}: this session ended and its history is kept` });
+    expect(closed.closed).toEqual({ reason: `switched to conversation ${other}: this session ended and its history is kept` });
+    const evs = bodies(t.host);
+    expect(evs).toContainEqual(expect.objectContaining({ t: 'turn.completed', turnId: open.turnId, status: 'interrupted', error: expect.objectContaining({ code: 'conversation_cleared' }) }));
+    expect(evs).toContainEqual(expect.objectContaining({ t: 'turn.completed', turnId: 'turn_2', status: 'ambiguous', error: expect.objectContaining({ code: 'conversation_cleared' }) }));
+    expect(evs.filter((b) => b.t === 'turn.completed' && b.turnId === 'turn_2')).toHaveLength(1);
+    expect(evs.filter((b) => b.t === 'notice' && /exited/.test((b as { message: string }).message))).toEqual([]);
+    expect(JSON.stringify(evs)).not.toContain('echo: on B');
+    // Its tab is B's now: forgotten by this binding, never followed again.
+    expect([...rt.journal.tabs.values()]).toEqual([]);
+    expect(rt.journal.panes.get(B)).toMatchObject({ left: true });
+    // A later archive of this session signals nothing and closes no pane.
+    const n = t.host.evs(B).length;
+    appendFileSync(transcriptA, JSON.stringify({ type: 'user', message: { role: 'user', content: 'late' }, uuid: 'u-late', promptId: 'p-late', timestamp: new Date().toISOString(), sessionId: t.uuid, cwd: t.st.cwd, isSidechain: false, entrypoint: 'cli' }) + '\n');
+    expect(await t.host.cmd({ cid: execCid.paneClose('c1'), n: 4, op: 'paneClose' as const, bid: B, gen: 1, he: 1, why: 'archive' as const, by: 'me' })).toMatchObject({ ok: true, value: { state: 'not_running' } });
+    expect(kills).toEqual([]);
+    expect(t.herdr.closed).toEqual([]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(t.host.evs(B).length).toBe(n);
+    // The next message starts A again: --resume in exactly one new tab, after the held check.
+    writeRegistry(t.st.env.CLAUDE_CONFIG_DIR!, process.pid, t.uuid, t.st.cwd);
+    expect(await t.host.cmd({ ...paneOpen(5, 2, { resume: t.uuid }), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebuilt', nativeId: t.uuid, paneStart: { state: 'pending' } } });
+    expect(await t.host.cmd({ ...turn(6, 'turn_3', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    expect(t.herdr.starts[1]!.argv.slice(0, 3)).toEqual([t.claude, '--resume', t.uuid]);
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_3'));
   }, 20_000);
 
   it('launch material in a pane (PL-12): the first launch carries the file after the session, with LAUNCH_MATERIAL_REV; a deferred reopen asks nothing; the start again asks once and carries it; never in a frame, a herdr line or the journal #PL-12', async () => {
@@ -1785,4 +1842,67 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(t.herdr.keys).toHaveLength(keysBefore);
     expect(bodies(t.host).filter((b) => b.t === 'notice')).toHaveLength(noticesBefore);
   }, 20_000);
+});
+
+describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
+  it('herdr reports another rollout for its pane (/new, /resume): the session ends as a followed terminal\'s does: its open turn interrupted conversation_cleared, the end notice names the new conversation, ended switched; nothing of the new rollout is read', async () => {
+    const home = tmp('aio-pane-codex-');
+    const dir = join(home, 'sessions', '2026', '12', '11');
+    mkdirSync(dir, { recursive: true });
+    const rollout = (id: string) => {
+      const path = join(dir, `rollout-2026-12-11T00-00-00-${id}.jsonl`);
+      writeFileSync(path, JSON.stringify({ timestamp: new Date().toISOString(), type: 'session_meta', payload: { id, cwd: home, originator: 'codex_cli_rs', cli_version: '0.174.0' } }) + '\n');
+      return path;
+    };
+    const a = randomUUID();
+    const b = randomUUID();
+    const pathA = rollout(a);
+    let current = pathA;
+    const f = fakeHerdr({ agents: () => [{ pane_id: 'w1:p2', agent: 'codex', agent_status: 'working', agent_session: { kind: 'path', value: current, agent: 'codex' } }] });
+    const ended: unknown[] = [];
+    const harness = new PaneHarness('pane:codex', {
+      settings: { herdr: 'auto', kinds: ['codex'], startTimeoutMs: 1000, default: 'headless', codexHomes: [home], closeExitedMs: false, closeWaitMs: 1000, closeIdleMs: false, maxOpenTabs: false },
+      herdr: new PaneHerdr({ exec: f.exec }),
+      launcher: {} as LaunchServer,
+      self: [],
+      env: {},
+      alive: () => true,
+      held: async () => [],
+      pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
+    });
+    cleanup.push(() => harness.dispose());
+    const instance = { name: 'codex', kind: 'codex', env: {}, profiles: {}, options: {}, run: {}, launch: { codexHome: home }, module: {} as never, adapter: () => harness } as unknown as Instance;
+    const s = await harness.open({
+      sessionKey: 'b_codexswitch',
+      generation: 1,
+      cwd: home,
+      run: { harness: 'codex', model: '', profile: 'default' },
+      options: { [PANE_OPTION]: { pane: { start: 'turn' }, instance, hooks: { tab: () => undefined, tabDone: () => undefined, launch: () => undefined, ended: (how: string, info: unknown) => void ended.push([how, info]) }, follow: { nativeId: a, pid: process.pid, startSec: 100, server: 'default', pane: 'w1:p2' } } },
+    });
+    const got: HarnessEvent['body'][] = [];
+    const reading = (async () => {
+      for await (const e of s.events) got.push(e.body);
+    })();
+    const until = async (ok: () => unknown, ms = 5000) => {
+      const end = Date.now() + ms;
+      while (!ok()) {
+        if (Date.now() > end) throw new Error(`timed out: ${JSON.stringify(got)}`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    await until(() => got.find((x) => x.t === 'session.bound'));
+    // A turn starts in A and is still running.
+    const ts = new Date().toISOString();
+    appendFileSync(pathA, [{ timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: 'cx_1', turn_attribution: { turn_trigger: 'user' } } }, { timestamp: ts, type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx_1', item: { type: 'UserMessage', id: 'u_1', content: [{ type: 'text', text: 'by hand' }] } } }].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    await until(() => got.find((x) => x.t === 'turn.started'));
+    // /new: herdr reports the pane's new rollout B, which holds its own turn.
+    const pathB = rollout(b);
+    appendFileSync(pathB, JSON.stringify({ timestamp: ts, type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx_9', item: { type: 'AgentMessage', id: 'a_9', phase: 'final_answer', content: [{ type: 'text', text: 'on B' }] } } }) + '\n');
+    current = pathB;
+    await reading;
+    expect(got).toContainEqual(expect.objectContaining({ t: 'turn.completed', status: 'interrupted', error: expect.objectContaining({ code: 'conversation_cleared' }) }));
+    expect(got.at(-1)).toEqual({ t: 'notice', code: 'other', message: `switched to conversation ${b}: this session ended and its history is kept` });
+    expect(ended).toEqual([['switched', { newNativeId: b }]]);
+    expect(JSON.stringify(got)).not.toContain('on B');
+  });
 });

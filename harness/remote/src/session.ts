@@ -820,8 +820,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
           this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
         }
       }
+      // A terminal's session, observed or in a pane agents-io opened (decision 68: one kind): how it ended, in its notice.
+      const followsTerminal = this.adopted || this.pane;
       const observeCloseNotice =
-        this.adopted && out.event?.body.t === 'notice' && out.event.body.code === 'other'
+        followsTerminal && out.event?.body.t === 'notice' && out.event.body.code === 'other'
           ? parseObserveCloseNotice(out.event.body.message)
           : undefined;
       if (observeCloseNotice && !ev.closed && (observeCloseNotice.kind === 'switched' || observeCloseNotice.kind === 'unbound')) {
@@ -830,10 +832,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
       // What ends an observed session for good (decision 68): it left its conversation (switched, unbound), or its
       // conversation is gone. Any other end (its terminal agent exited, the tab it was started again in closed) leaves
       // it startable again, as a pane session whose terminal UI exited: the next message opens it again.
-      const endCause = ev.closed && this.adopted ? (observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice)) : undefined;
+      const endCause = ev.closed && followsTerminal ? (observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice)) : undefined;
       const endsObserved = endCause !== undefined && endCause.kind !== 'exited';
       const redundantObserveExit =
-        this.adopted &&
+        followsTerminal &&
         out.event?.body.t === 'notice' &&
         out.event.body.code === 'other' &&
         (ev.closed ? endsObserved && observeCloseNotice !== undefined : observeCloseNotice?.kind === 'switched' || observeCloseNotice?.kind === 'unbound');

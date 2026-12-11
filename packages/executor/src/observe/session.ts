@@ -21,6 +21,7 @@ import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { ScreenWatch } from './watch.js';
+import { ConversationCheck, endConversation, type ConversationLook } from './conversation.js';
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from './parse-codex.js';
@@ -553,8 +554,8 @@ export class ObserveSession implements HarnessSession {
   private switchedTo: string | undefined;
   private unboundNote: string | undefined;
   private forceScan = false;
-  private hadBound = false;
-  private unbindMisses = 0;
+  /** Which conversation its terminal holds (`conversation.ts`). */
+  private readonly conversation: ConversationCheck;
   private checkedWithoutOwner = false;
   /** The model last reported while reading lines (matches replay cursor `n` on reopen). */
   private reportedModel: string | undefined;
@@ -567,7 +568,7 @@ export class ObserveSession implements HarnessSession {
     this.native = o.nativeId;
     this.path = o.path;
     this.target = o.target;
-    this.hadBound = o.target !== undefined || o.cursor !== undefined || o.reopen === true;
+    this.conversation = new ConversationCheck(o.target !== undefined || o.cursor !== undefined || o.reopen === true);
     this.fileKey = fileKeyOf(this.native, this.path);
     this.parser = this.newParser();
     this.subagents = new SubagentWatch({
@@ -1205,51 +1206,23 @@ export class ObserveSession implements HarnessSession {
           if (this.o.attachments) this.o.attachments.store.cleanupSessionAttachments(this.o.attachments.dir);
           break;
         }
-        if (now.entry.nativeId && now.entry.nativeId !== this.native && (now.entry.bound || now.entry.note?.startsWith('starting:'))) {
-          // Switched to another proved conversation: drain old transcript, end this session cleanly (never mutate `this.native`).
-          this.target = now;
-          this.awaiting = undefined;
-          this.switchedTo = now.entry.nativeId;
-          this.drain();
-          this.watch.resolve();
-          this.cards?.drop();
-          this.signal(this.parser.end('conversation_cleared'));
-          this.input?.cleared(whereLine(now.entry.where), `switched to conversation ${now.entry.nativeId}`);
-          this.signal([notice(`switched to conversation ${now.entry.nativeId}: this session ended and its history is kept`)]);
-          break;
-        }
-        if (!now.entry.bound) {
-          if (this.o.observer.failed || now.evidenceUnavailable === true || isTransientHerdrUnbind(now) || (now.entry.nativeId === this.native && now.entry.note?.startsWith('starting:'))) {
-            this.unbindMisses = 0;
-            this.target = { ...now };
-            this.awaiting = undefined;
-            await this.pause();
-            continue;
-          }
-          if (this.hadBound && isMuxMissingUnbind(now) && (!now.entry.nativeId || now.entry.nativeId === this.native)) {
-            this.unbindMisses += 1;
-            if (this.unbindMisses < UNBIND_CONFIRM_SCANS) {
-              this.target = { ...now };
-              this.awaiting = undefined;
-              await this.pause();
-              continue;
-            }
-          }
-          // Confirmed unbind: terminal left this conversation without proving the new one yet.
+        // Which conversation the terminal holds (one rule for every followed terminal, decision 68).
+        const held = this.conversation.look(this.native, this.lookOf(now));
+        if (held === 'wait') {
           this.target = { ...now };
           this.awaiting = undefined;
-          const why = now.entry.note ?? 'no active conversation proved';
-          this.unboundNote = why;
-          this.drain();
-          this.watch.resolve();
-          this.cards?.drop();
-          this.signal(this.parser.end('conversation_cleared'));
-          this.input?.cleared(whereLine(now.entry.where), 'left this conversation');
-          this.signal([notice(`left conversation without proving a new one (${why}): this session ended and its history is kept`)]);
+          await this.pause();
+          continue;
+        }
+        if (held !== 'held') {
+          // Switched, or left unbound: the old transcript drained, this session ends cleanly (never mutate `this.native`).
+          this.target = now;
+          this.awaiting = undefined;
+          if (held.kind === 'switched') this.switchedTo = held.nativeId;
+          else this.unboundNote = held.note;
+          endConversation({ drain: () => this.drain(), watch: this.watch, ...(this.cards ? { cards: this.cards } : {}), parser: this.parser, ...(this.input ? { input: this.input } : {}), signal: (e) => this.signal(e), where: whereLine(now.entry.where) }, held);
           break;
         }
-        this.unbindMisses = 0;
-        this.hadBound = true;
         this.target = now;
         this.awaiting = undefined;
         // A pane move, or herdr answering again: the declaration changed.
@@ -1265,6 +1238,19 @@ export class ObserveSession implements HarnessSession {
       await this.pause();
     }
     if (!this.closing) this.finish();
+  }
+
+  /** What one listing says of the conversation its terminal holds (`ConversationCheck`). */
+  private lookOf(now: ObservedLocal): ConversationLook {
+    const note = now.entry.note;
+    return {
+      ...(now.entry.nativeId ? { nativeId: now.entry.nativeId } : {}),
+      bound: now.entry.bound === true,
+      starting: note?.startsWith('starting:') === true,
+      transient: this.o.observer.failed || isTransientHerdrUnbind(now),
+      muxMissing: isMuxMissingUnbind(now),
+      ...(note !== undefined ? { note } : {}),
+    };
   }
 
   private async pause(): Promise<void> {
@@ -1316,8 +1302,6 @@ export class ObserveSession implements HarnessSession {
   }
 
 }
-
-const UNBIND_CONFIRM_SCANS = 3;
 
 function isTransientHerdrUnbind(now: ObservedLocal): boolean {
   if (now.evidenceUnavailable === true) return true;

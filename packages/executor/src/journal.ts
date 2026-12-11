@@ -36,7 +36,8 @@ import type { OpenBody } from './open-args.js';
  * the command's `cid`: a command with a journaled key is never run again), and closing what it
  * opened (docs/design/session-placement §5.7): `tab.moved` (the tab's terminal found again under a
  * new id), `close` (fsynced before the first signal or herdr write of a close), `close.sig` (fsynced
- * right before each signal), `close.done`, `tab.gone` (herdr removed it by itself). `Journal.tabs`
+ * right before each signal), `close.done`, `tab.gone` (herdr removed it by itself, or `left`: its
+ * process left the binding's conversation). `Journal.tabs`
  * keeps every tab a pane start opened (not only a binding's last), across `forget`, until a close
  * ends it or it is found gone. `Journal.read` scans without writing (a dry run's).
  *
@@ -95,8 +96,11 @@ export type JournalRecord =
   /**
    * §5.7: the tab of that start is gone by itself (herdr lists no pane under its terminal id and no
    * process of ours runs): forgotten, so the clean-up stops asking herdr about it. Nothing is closed.
+   * `left`: its process left the binding's conversation instead (a `/clear`, a `/resume`; decision
+   * 68): it runs on as another conversation's, so the binding forgets the tab the same way and never
+   * follows that process again (a reopen starts its conversation again, step 1c).
    */
-  | { k: 'tab.gone'; bid: string; cid: string }
+  | { k: 'tab.gone'; bid: string; cid: string; left?: true }
   /**
    * §5.7: a close of the tab of start `tab` (its `tab.done` cid), under the close's own `cid` (the
    * `paneClose` command's, or `e:<tab cid>` for an exit's): fsynced after every refusal passed and
@@ -191,6 +195,8 @@ export interface PaneRecord {
   hand?: HandPaneRecord;
   /** The launched tab (`cid`) already emitted its terminal `closed` event; never re-emitted on restart. */
   ended?: true;
+  /** Its process left this binding's conversation (`tab.gone` `left`): never followed again. */
+  left?: true;
 }
 
 /** A tab a pane start opened (§5.7): what proves it this executor's own. */
@@ -1674,9 +1680,12 @@ export class Journal {
         }
         return;
       }
-      case 'tab.gone':
+      case 'tab.gone': {
         this.tabs.delete(tabKey(rec.bid, rec.cid));
+        const p = this.panes.get(rec.bid);
+        if (rec.left && p && p.cid === rec.cid) p.left = true;
         return;
+      }
       case 'close':
         this.closes.set(rec.cid, { ...rec });
         return;

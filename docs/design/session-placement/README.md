@@ -1999,9 +1999,9 @@ with it (its shell `exec`'d into the agent). The host session stays (this is the
 an observed child): `hosting` stays `pane` (how it next starts), `caps.readOnly` is false (the next
 input starts it), and no `session_ended` is written, so a wait on a turn ends with that turn and a
 wait for the session to finish is not ended by the exit. One notice: "your next message starts it
-again in a new tab". The next input runs the held check, then starts it with `--resume <current id>`
-(the id the registry last showed for that process, which after a `/clear` is not the minted uuid) and
-that input as the prompt, in a **new** tab (steps 1-7).
+again in a new tab". The next input runs the held check, then starts it with `--resume <its id>`
+(the session's own conversation: a `/clear` or `/resume` in the tab ended this session instead, see
+below) and that input as the prompt, in a **new** tab (steps 1-7).
 
 **What the person does in the pane.** It is their terminal too; nothing they do is refused:
 
@@ -2018,12 +2018,17 @@ that input as the prompt, in a **new** tab (steps 1-7).
   `config.changed { model: "id:<id>", modelSource: "id", by: "terminal" }` (§1.2). `modelId` follows
   main-thread assistant lines only (`isSidechain` false), so a fallback model, a subagent's lines or
   a plan mode's model never count as a switch;
-- `/clear`: a new native id in the same process, the same host session, a `continuity` notice
-  (observe-only §3.4); later resumes use the new id;
-- `/resume` of another conversation in the same process: when that id is another host session's
-  (`session_index`), this binding closes with a notice ("herdr w1:p3 now shows s:coder:…; this
-  session no longer follows it") and that conversation's turns are written into neither session;
-  otherwise it is treated as `/clear` (a `continuity` notice, the new id);
+- `/clear`, or `/resume` of another conversation in the same process: one rule with a terminal the
+  host follows (decision 68; `observe/conversation.ts` decides for both). Once the process proves
+  another conversation (its registry, its session hook, herdr's report: `proveProcess` says the id it
+  holds now), the session reads what the old transcript holds, ends an open turn `interrupted
+  conversation_cleared` and a pending typed input `conversation_cleared`, and ends; the host writes
+  `session_ended` naming the pane's new conversation's session key. The binding forgets the tab
+  (`tab.gone` with `left`): the process and its tab are the new conversation's, so an archive or
+  close of the old session ends nothing, and the old session's next message starts it again with
+  `--resume` in one new tab (step 1c, after the PL-7 held check). The observe list shows the process
+  under its new id like any terminal (it is hidden only while it holds the launched id, or none
+  yet), so the new conversation is followed when adopted, typed into through its pane;
 - exiting or closing the tab: as above.
 
 agents-io sends bytes into the pane only for a host-dispatched input, a card answer or an interrupt,
@@ -2190,9 +2195,9 @@ With a fake `herdr` binary (as observe-only §12's herdr row) and a fake termina
   adoptable.
 - Session: a first message as the initial prompt is the host turn (receipt) and answers the sender's
   route; a turn typed in the pane is a foreign `o:` turn; a `/model` command line writes
-  `config.changed by terminal`, a fallback or sidechain model line does not; `/clear` stays in the
-  session and the next start after an exit resumes the new id; `/resume` of another host session's id
-  closes the binding with its notice and writes neither session; an exit writes `session.placed
+  `config.changed by terminal`, a fallback or sidechain model line does not; `/clear` or `/resume`
+  ends the session as a followed terminal's does (decision 68), the new conversation listed and
+  followed like any terminal; an exit writes `session.placed
   pane:null` and the next input opens a new tab with `--resume`; a `pane move` writes
   `session.placed` with the new pane id and keeps the binding; the process is listed bound with its
   session key, never as a new terminal agent.
@@ -2300,12 +2305,13 @@ differences and the choices the design left open:
   after a daemon restart (`observable`, from the `place:` record's `pane`), so typed input is refused
   `read_only: type in herdr w1:p3; input from here comes next` before it reaches the machine; the
   executor answers any later `startTurn` `input_unavailable`.
-- **The observed list** never offers the launched process: discovery hides it (`launched`, from the
-  journals' `launch` records: the uuid and the pid it runs as, the tab's shell pid, which the
-  launcher and the terminal UI keep) when a process of that pid names the uuid by its argv
-  (`--session-id`, there from the start, so also at a startup screen before any registry file and
-  after a `/clear` whose registry names a new id) or by its registry file. This holds across an
-  executor restart. Another process holding the uuid (a `claude --resume <uuid>` typed by hand once
+- **The observed list** does not offer the launched process while it holds the launched
+  conversation: discovery hides it (`launched`, from the journals' `launch` records: the uuid and
+  the pid it runs as, the tab's shell pid, which the launcher and the terminal UI keep) when a
+  process of that pid names the uuid by its argv (`--session-id`, there from the start, so also at a
+  startup screen before any registry file) or by its explicit id, and while it has no explicit id
+  yet. This holds across an executor restart. Once its explicit id names another conversation (a
+  `/clear`, a `/resume`) it is listed as any process is (decision 68). Another process holding the uuid (a `claude --resume <uuid>` typed by hand once
   the pane's agent exited) is the person's, as for any excluded id. It is hidden instead of listed
   bound with its session key (that listing comes with `machines[].pane`, step 1b).
 - **A failed start.** The first message must be text (a turn whose input has an image, a file or
@@ -2438,16 +2444,11 @@ with these differences and the choices the design left open:
   `session.placed` (the index reads the pane from `session.bound`, as observe-only 1c's moves do).
   The journal keeps the first pane id (closing notices name it); a moved pane's later notices may
   name the old id. `pane list` joins herdr's allowed verbs (read only).
-- **Not built in 1b** (open points): `/model`, `/clear` and `/resume` typed in the pane. Writing
+- **Not built in 1b** (open points): `/model` typed in the pane (`/clear` and `/resume` were built
+  later, decision 68: see "What the person does in the pane"). Writing
   `config.changed { by: "terminal" }` on a `/model` command line needs the `config.changed` event
   of §3 (run config), which another increment is building, so it is left to that increment
-  (`modelId` already follows the transcript's main-thread model through `session.ready`). The pane
-  session reads only the transcript of the uuid it minted: after a `/clear` or a `/resume` in the
-  pane the new conversation's turns do not reach the host yet (following the registry's current id,
-  with the `continuity` notice, and the `/resume`-of-another-session close, need the registry
-  watch observe-only's binder has; with step 1c, which also starts again with `--resume <current
-  id>`). The observed list still hides the launched process instead of listing it bound with its
-  session key.
+  (`modelId` already follows the transcript's main-thread model through `session.ready`).
 
 **As built (step 2, input only, 2026-12-05).** docs/HOSTS.md §4.21 "第 2 步"; INVARIANTS OV-4,
 PL-9; observe-only §11 "As built (4)", the same code (`observe/input.ts`). Differences and choices:
@@ -2555,8 +2556,8 @@ choices:
   --resume <id>` in that tab, which the next message follows, or open the session again); a start
   again that did not launch is closed, holding no harness slot. The count is in memory: an executor
   restart is a new open. A start that never wrote a transcript (its launch failed) still cannot start again
-  (`input_unavailable` / `pane_start_failed`, "create a new one"). The "current id" is the binding's
-  native id (the minted uuid until `/clear` is followed, which is not built).
+  (`input_unavailable` / `pane_start_failed`, "create a new one"). The id is the binding's native
+  id (a session is one conversation: a `/clear` or `/resume` in the tab ends it, decision 68).
 - **The held check.** Before the new tab (at the `open`, and again right before the tab at the
   `startTurn`): the observer's scan, or a `Discovery` of its own where observing is off, lists every
   live process holding the id by its live registry file or argv (`--resume`, `--session-id`), listed

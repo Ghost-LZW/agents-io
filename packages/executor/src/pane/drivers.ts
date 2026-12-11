@@ -89,6 +89,13 @@ export interface PaneDriver {
     cwd?: string,
     overrides?: { env?: Readonly<Record<string, string | undefined>>; unsetEnv?: readonly string[] },
   ): { ok: true; file: string } | { ok: false; reason: string };
+  /**
+   * The conversation the process proves it holds now (its registry, herdr's report, its open
+   * rollout), also when that is not the one the session follows (a `/clear`, a `/resume`: the
+   * session's switch rule decides, `observe/conversation.ts`). `knownNativeId` only breaks a tie
+   * (several open rollouts). Undefined `nativeId`: no proof now (a registry file being rewritten, not
+   * written yet), never a switch.
+   */
   proveProcess(ctx: {
     pid: number;
     startSec?: number;
@@ -194,7 +201,7 @@ const claudeDriver: PaneDriver = {
     const configured = (inst.launch as { claudePath?: string } | undefined)?.claudePath ?? 'claude';
     return checkConfiguredExecutable(configured, inst.name, merged.PATH, cwd);
   },
-  async proveProcess({ pid, startSec, knownNativeId, dirs }) {
+  async proveProcess({ pid, startSec, dirs }) {
     for (const dir of dirs) {
       let raw: Record<string, unknown>;
       try {
@@ -207,7 +214,7 @@ const claudeDriver: PaneDriver = {
       }
       const sessionId = typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined;
       if (!sessionId) continue;
-      if (knownNativeId !== undefined && sessionId !== knownNativeId) return undefined;
+      // The id it holds now, whatever the session follows (a `/clear`, a `/resume`: the caller's switch rule decides).
       const status = raw.status === 'busy' || raw.status === 'idle' ? raw.status : undefined;
       return { nativeId: sessionId, ...(status ? { status } : {}) };
     }
@@ -277,10 +284,10 @@ const codexDriver: PaneDriver = {
     if (session && (!session.agent || session.agent === 'codex')) {
       if (session.kind === 'path') {
         const meta = codexRolloutMeta(session.value);
-        if (meta?.id && !meta.subagent && SESSION_ID_RE.test(meta.id) && (knownNativeId === undefined || meta.id === knownNativeId)) {
+        if (meta?.id && !meta.subagent && SESSION_ID_RE.test(meta.id)) {
           return { nativeId: meta.id, transcriptPath: session.value, ...(status ? { status } : {}) };
         }
-      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value) && (knownNativeId === undefined || session.value === knownNativeId)) {
+      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value)) {
         const t = findCodexRolloutInDirs(dirs, session.value);
         return { nativeId: session.value, ...(t ? { transcriptPath: t } : {}), ...(status ? { status } : {}) };
       }
@@ -294,10 +301,11 @@ const codexDriver: PaneDriver = {
         if (!meta?.id || meta.subagent || !SESSION_ID_RE.test(meta.id)) continue;
         if (!found.has(meta.id)) found.set(meta.id, f);
       }
+      // Several open rollouts: the known one breaks the tie; one alone is the one it holds now.
       if (knownNativeId !== undefined && found.has(knownNativeId)) {
         return { nativeId: knownNativeId, transcriptPath: found.get(knownNativeId)!, ...(status ? { status } : {}) };
       }
-      if (knownNativeId === undefined && found.size === 1) {
+      if (found.size === 1) {
         const [id, path] = [...found.entries()][0]!;
         return { nativeId: id, transcriptPath: path, ...(status ? { status } : {}) };
       }
@@ -373,10 +381,10 @@ const acpDriver: PaneDriver = {
     if (session && (!session.agent || session.agent === 'agy')) {
       if (session.kind === 'path') {
         const id = agySessionIdFromPath(dirs, session.value);
-        if (id && (knownNativeId === undefined || id === knownNativeId)) {
+        if (id) {
           return { nativeId: id, transcriptPath: session.value, ...(status ? { status } : {}) };
         }
-      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value) && (knownNativeId === undefined || session.value === knownNativeId)) {
+      } else if (session.kind === 'id' && SESSION_ID_RE.test(session.value)) {
         const t = findAgyTranscriptInDirs(dirs, session.value);
         return { nativeId: session.value, ...(t ? { transcriptPath: t } : {}), ...(status ? { status } : {}) };
       }

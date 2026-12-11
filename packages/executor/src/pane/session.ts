@@ -41,6 +41,7 @@ import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, SCRE
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
+import { ConversationCheck, endConversation, type ConversationEnd } from '../observe/conversation.js';
 import { claudeInputLine, onceKey } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, resolveReopenStart, type InputOption, type ObsCursor } from '../observe/session.js';
 import { findOpening, JsonlTail, type TailLine } from '../observe/tail.js';
@@ -68,6 +69,12 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  * inputs go through `PaneInput` (staging attachments by copy `0600` into `<attachmentsDir>`), and
  * pre-turn `model` / `effort` / `mode` changes are typed as `driver.controlCommands` by the same
  * `PaneInput` (`applyRun`), as for an observed terminal: whoever started it, the terminal is one kind.
+ *
+ * A session is one conversation, as a followed terminal's is (decision 68): `driver.proveProcess`
+ * says the id the process holds now, and `observe/conversation.ts` decides and ends for both kinds.
+ * Once the tab's process proves another conversation (a `/clear`, a `/resume`), this session reads
+ * what the old transcript holds and ends (`PaneHooks.ended` `switched`); the process and its tab are
+ * the new conversation's from then on.
  */
 
 /** The executor-internal open option of a pane open (the host cannot send `options`). */
@@ -95,9 +102,16 @@ export interface PaneHooks {
   started?(): void;
   /** §5.7: the tab's terminal found under another pane or terminal id (a move, a herdr restart): journaled as `tab.moved`. */
   moved?(pane: string, terminal: string | undefined): void;
-  /** §5.7: how the session ended by itself: `exited` once it was up (its process gone), `failed` before (its tab keeps the reason). */
-  ended?(how: 'exited' | 'failed', info?: { transcriptPath?: string; hadOpenTurn?: boolean }): void;
+  /**
+   * §5.7: how the session ended by itself: `exited` once it was up (its process gone), `failed` before
+   * (its tab keeps the reason); `switched` / `unbound` its terminal left this conversation (a `/clear`,
+   * a `/resume`; decision 68, `observe/conversation.ts`): the process runs on, another conversation's.
+   */
+  ended?(how: PaneEndHow, info?: { transcriptPath?: string; hadOpenTurn?: boolean; newNativeId?: string }): void;
 }
+
+/** How a pane session ended by itself (`PaneHooks.ended`). */
+export type PaneEndHow = 'exited' | 'failed' | ConversationEnd['kind'];
 
 /** A terminal UI to follow again (step 1c): no tab, no launch. */
 export interface PaneFollow {
@@ -679,6 +693,8 @@ export class PaneSession implements HarnessSession {
   private readFrom: number | 'end' = 0;
   private humanTyped = false;
   private lastActivityAt = Date.now();
+  /** Which conversation its terminal holds (`observe/conversation.ts`, one rule with a followed terminal's). */
+  private readonly conversation = new ConversationCheck(true);
 
   constructor(private readonly o: SessionOptions) {
     this.driver = o.driver;
@@ -812,11 +828,14 @@ export class PaneSession implements HarnessSession {
       server: this.server,
       paneId: this.paneId,
     });
-    if (proof?.status) this.lastStatus = proof.status;
-    if (proof?.transcriptPath) this.provedTranscriptPath = proof.transcriptPath;
     if (this.uuid === undefined && proof?.nativeId !== undefined) {
       this.uuid = proof.nativeId;
       this.o.opt.hooks.nativeId?.(proof.nativeId);
+    }
+    // What another conversation's proof says (its status, its transcript) is not this session's: the loop's switch rule acts on it.
+    if (proof?.nativeId === undefined || proof.nativeId === this.uuid) {
+      if (proof?.status) this.lastStatus = proof.status;
+      if (proof?.transcriptPath) this.provedTranscriptPath = proof.transcriptPath;
     }
     return proof;
   }
@@ -1603,7 +1622,14 @@ export class PaneSession implements HarnessSession {
       }
       const dueHerdr = Date.now() - lastHerdr >= pace.herdrMs;
       if (this.uuid === undefined || this.driver.preassignsId || dueHerdr) {
-        await this.refreshProof().catch(() => undefined);
+        const proof = await this.refreshProof().catch(() => undefined);
+        if (this.closing || this.done) break;
+        // Which conversation it holds (decision 68: the rule a followed terminal's session follows): a proved other one ends this session.
+        const held = this.uuid === undefined ? 'wait' : this.conversation.look(this.uuid, { ...(proof?.nativeId !== undefined ? { nativeId: proof.nativeId } : {}), bound: proof?.nativeId !== undefined, transient: proof?.nativeId === undefined });
+        if (held !== 'held' && held !== 'wait') {
+          this.conversationEnded(held);
+          break;
+        }
         if (this.uuid !== undefined && !this.tail) {
           this.openTail();
           this.drain();
@@ -1745,11 +1771,19 @@ export class PaneSession implements HarnessSession {
   }
 
   /** The host's turn never reached the transcript: it ends here, so the host is not left waiting. */
-  private endHostTurn(): void {
+  private endHostTurn(code = 'process_exited', why = 'exited'): void {
     const h = this.hostTurn;
     if (!h || h.done || h.mapped !== undefined) return;
     h.done = true;
-    this.signal([{ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'ambiguous', error: { code: 'process_exited', retryable: false, message: `the agent in ${this.where} exited before it took the message` } } }]);
+    this.signal([{ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'ambiguous', error: { code, retryable: false, message: `the agent in ${this.where} ${why} before it took the message` } } }]);
+  }
+
+  /** Its terminal left this conversation (`observe/conversation.ts`): this session ends as a followed terminal's does; the process runs on, not ours to end. */
+  private conversationEnded(end: ConversationEnd): void {
+    endConversation({ drain: () => this.drain(), watch: this.watch, cards: this.cards, ...(this.parser ? { parser: this.parser } : {}), input: this.input, signal: (e) => this.signal(e), where: this.where }, end);
+    this.endHostTurn('conversation_cleared', end.kind === 'switched' ? `switched to conversation ${end.nativeId}` : 'left this conversation');
+    this.o.opt.hooks.ended?.(end.kind, end.kind === 'switched' ? { newNativeId: end.nativeId } : {});
+    this.o.deps.log?.('info', `pane ${this.where}: ${end.kind === 'switched' ? `switched to conversation ${end.nativeId}` : `left conversation ${this.uuid}`}; this session ended`);
   }
 
   /** Gone before it was ready: `pane_start_failed exited`, on the host's turn when there is one. */

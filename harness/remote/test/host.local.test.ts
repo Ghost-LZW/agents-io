@@ -1627,4 +1627,37 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(ended.done).toBe(true);
     expect(session.processLive()).toBe(false);
   });
+
+  it('a session in a tab agents-io opened whose terminal switched conversation (/clear, /resume) ends as a followed terminal does: session_ended naming the new conversation\'s session key, never a claim that it exited (decision 68) #PL-9', async () => {
+    const a = await machine(newHost(), 'box-a', 'chat:switch-1');
+    const esid = `e_${'4'.repeat(26)}`;
+    const oldId = '01000000-0000-7000-8000-00000000000a';
+    const newId = '01000000-0000-7000-8000-00000000000b';
+    const harness = new RemoteHarness({
+      name: '@box-a/claude',
+      launch: { machine: 'box-a', target: 'claude-a' },
+      placed: { cwdOf: () => '/work/proj', paneOf: () => ({ label: 'proj' }) },
+      kernel: { db: a.db, events: a.log.events } as never,
+      log: () => {},
+    });
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.2.0', features: [EXEC_FEATURES.pane] } }));
+    const openP = harness.open({ sessionKey: 'chat:switch-1', generation: 1, cwd: '/work/proj', run: { harness: '@box-a/claude', model: 'sonnet', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.answer(a.link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', hosting: 'pane', esid, nativeId: oldId, paneStart: { state: 'started' } } });
+    const session = (await openP) as RemoteSession;
+    const it = session.events[Symbol.asyncIterator]();
+    a.host.event(a.link, { t: 'ev', bid: openCmd.bid, esid, gen: 1, x: 1, e: { ts: 100, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: oldId, observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', origin: 'pane', where: 'herdr w1:p2', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } } } } });
+    expect((await it.next()).value).toMatchObject({ body: { t: 'session.bound', nativeId: oldId } });
+    // The executor's close: the end notice is its reason (as an observed terminal's is).
+    const message = `switched to conversation ${newId}: this session ended and its history is kept`;
+    a.host.event(a.link, { t: 'ev', bid: openCmd.bid, esid, gen: 1, x: 2, e: { ts: 101, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } }, closed: { reason: message } });
+    const notice = await it.next();
+    expect(notice.done).toBe(false);
+    expect(notice.value).toMatchObject({
+      body: { t: 'notice', code: 'session_ended', message: `the terminal on box-a started a new conversation; this session ended and its history is kept. The pane's new conversation is ${observeSessionKey(a.machineId, newId)}` },
+    });
+    expect((await it.next()).done).toBe(true);
+    expect(session.processLive()).toBe(false);
+  });
 });
