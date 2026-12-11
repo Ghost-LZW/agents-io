@@ -11,12 +11,14 @@ import type { SessionSnapshot } from './log.js';
 
 type RequestReason = Extract<AttentionReason, { kind: 'request' }>;
 type FailedReason = Extract<AttentionReason, { kind: 'failed' }>;
+type BlockedReason = Extract<AttentionReason, { kind: 'blocked' }>;
 type StalledReason = Extract<AttentionReason, { kind: 'stalled' }>;
 type QueuedReason = Extract<AttentionReason, { kind: 'queued' }>;
 
 /** An attention taken apart; `compose` puts it together in the one order the wire has. */
 interface Parts {
   requests: RequestReason[];
+  blocked?: BlockedReason;
   failed?: FailedReason;
   stalled?: StalledReason;
   queued?: QueuedReason;
@@ -32,6 +34,7 @@ function partsOf(a: Attention): Parts {
   const p: Parts = { requests: [] };
   for (const r of a.reasons) {
     if (r.kind === 'request') p.requests.push(r);
+    else if (r.kind === 'blocked') p.blocked = r;
     else if (r.kind === 'failed') p.failed = r;
     else if (r.kind === 'stalled') p.stalled = r;
     else p.queued = r;
@@ -40,15 +43,16 @@ function partsOf(a: Attention): Parts {
   return p;
 }
 
-/** A person is asked > something runs or waits > the last turn failed > nothing. */
+/** A person is asked > something runs or waits > the last turn was blocked > it failed > nothing. */
 function stateOf(p: Parts): AttentionState {
   if (p.requests.length) return 'needs_you';
   if (p.turnId !== undefined || p.queued || p.stalled) return 'working';
+  if (p.blocked) return 'needs_you';
   return p.failed ? 'failed' : 'idle';
 }
 
 function reasonsOf(p: Parts): AttentionReason[] {
-  return [...p.requests, ...(p.failed ? [p.failed] : []), ...(p.stalled ? [p.stalled] : []), ...(p.queued ? [p.queued] : [])];
+  return [...p.requests, ...(p.blocked ? [p.blocked] : []), ...(p.failed ? [p.failed] : []), ...(p.stalled ? [p.stalled] : []), ...(p.queued ? [p.queued] : [])];
 }
 
 /** Plain JSON values (what an attention is made of) compared by value. */
@@ -94,16 +98,33 @@ function dropInputs(p: Parts, ids: readonly string[]): void {
  *   late or repeated report): the requests and `stalled` end (as the snapshot's), `failed` stays as
  *   it was. A `turn.completed` of another turn while one runs changes nothing.
  * - `session.state` `stalled`: `stalled`; any other state ends it.
+ * - `notice` `blocked` (feature `notice.blocked`; not one the harness went on after by itself,
+ *   `blocked.wentOn`): `blocked` (its `by`, its turn). A step the agent starts after it in the same
+ *   turn (`item.started` of a tool, not a subagent's, not a message) ends it: the turn did not end on
+ *   the block. The next `turn.started` / `turn.adopted` ends it; the turn's own `turn.completed`
+ *   keeps it. Any other notice changes nothing.
  *
- * `state` follows from the reasons (`needs_you` > `working` > `failed` > `idle`); `since` is the
+ * `state` follows from the reasons (a request > `working` > `blocked` (`needs_you`) > `failed` > `idle`); `since` is the
  * `ts` of the event that moved it to its `state`; `seq` the seq of the event that last changed it.
  */
-export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' | 'body' | 'visibility'>): Attention {
+export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' | 'body' | 'visibility'> & { turnId?: string; parentItemId?: string }): Attention {
   const b = e.body;
   // Every event of the log comes through here (deltas too): the others are done with at once.
   if (!FOLDED.has(b.t)) return a;
   const p = partsOf(a);
   switch (b.t) {
+    case 'notice': {
+      const blocked = b.code === 'blocked' ? b.blocked : undefined;
+      if (!blocked || blocked.wentOn === true) return a;
+      const turnId = p.turnId ?? e.turnId;
+      p.blocked = { kind: 'blocked', by: typeof blocked.by === 'string' ? blocked.by : 'harness', ...(turnId !== undefined ? { turnId } : {}), since: e.ts };
+      break;
+    }
+    case 'item.started':
+      // The agent went on past the block (another step of its own, not a subagent's): the turn did not end on it.
+      if (!p.blocked || p.turnId === undefined || e.parentItemId !== undefined || WORDS.has(b.item.type)) return a;
+      delete p.blocked;
+      break;
     case 'session.state':
       if (b.state === 'stalled') p.stalled ??= { kind: 'stalled', since: e.ts };
       else delete p.stalled;
@@ -123,6 +144,7 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
       p.turnId = b.turnId;
       dropInputs(p, b.inputIds);
       delete p.failed;
+      delete p.blocked;
       delete p.stalled;
       break;
     case 'turn.completed':
@@ -155,8 +177,13 @@ export function foldAttention(a: Attention, e: Pick<SessionEvent, 'seq' | 'ts' |
   return settle(a, p, e);
 }
 
+/** Items that are words, not steps: starting one is not going on past a block. */
+const WORDS: ReadonlySet<string> = new Set(['user_message', 'agent_message', 'reasoning']);
+
 /** The event kinds the fold reads; every other leaves the attention as it is. */
 const FOLDED: ReadonlySet<SessionEvent['body']['t']> = new Set<SessionEvent['body']['t']>([
+  'notice',
+  'item.started',
   'session.state',
   'input.admitted',
   'input.consumed',

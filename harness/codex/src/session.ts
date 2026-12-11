@@ -17,7 +17,8 @@ import type {
   SteerResult,
   TurnEnd,
 } from '@agents-io/protocol';
-import { PrefaceMemo } from '@agents-io/protocol';
+import { blockedNotice, PrefaceMemo } from '@agents-io/protocol';
+import { codexOutputBlock, codexSandboxed } from './blocked.js';
 import type { RequestId } from './generated/RequestId.js';
 import type { CollaborationMode } from './generated/CollaborationMode.js';
 import type { ThreadStatus } from './generated/v2/ThreadStatus.js';
@@ -212,6 +213,8 @@ export class CodexSession implements HarnessSession {
   /** What the model was already shown in input prefaces; reset when it may have lost it. */
   private memo = new PrefaceMemo();
   private state: BodyOf<'session.state'>['state'] | undefined;
+  /** The thread's commands run in a sandbox (the last permissions sent): only then is an EPERM the sandbox's. */
+  private sandboxed: boolean | undefined;
   private closed = false;
   private finishedCodexTurns = new Set<string>();
   /** File paths of fileChange items, for approval previews. */
@@ -748,6 +751,11 @@ export class CodexSession implements HarnessSession {
       this.emit({ t: 'notice', code: 'auto_review', message: `auto review: ${title}` }, { ...extra, level: 'detail' });
       return;
     }
+    // Its auto review denied the call (feature `notice.blocked`): a block by the harness, the call never runs.
+    if (p.review.status === 'denied') {
+      this.emit(blockedNotice({ by: 'harness', what: 'tool', kind: 'auto review', ...(p.targetItemId ? { itemId: p.targetItemId } : {}), title, ...(p.review.rationale ? { reason: p.review.rationale } : {}) }), extra);
+      return;
+    }
     const why = p.review.rationale ? ` (${p.review.rationale})` : '';
     this.emit({ t: 'notice', code: 'auto_review', message: `auto review ${p.review.status}: ${title}${why}` }, extra);
   }
@@ -807,6 +815,13 @@ export class CodexSession implements HarnessSession {
     }
     t.openItems.delete(item.id);
     this.emit({ t: 'item.completed', item: asCompleted(m.summary) }, extra);
+    // Codex's side blocked the call (its exec policy, a tool's safety policy, the sandbox; its auto review says so
+    // itself, `onAutoReview`): feature `notice.blocked`.
+    if (m.summary.status === 'failed' && (item.type === 'commandExecution' || item.type === 'mcpToolCall')) {
+      const out = item.type === 'commandExecution' ? (item.aggregatedOutput ?? '') : JSON.stringify(item.error ?? item.result ?? '');
+      const block = codexOutputBlock(out, { sandboxed: item.type === 'commandExecution' && this.sandboxed === true });
+      if (block && block.kind !== 'auto review') this.emit(blockedNotice({ ...block, what: 'tool', itemId: item.id, title: m.summary.title }), { turnId: t.turnId, itemId: item.id });
+    }
     if (item.type === 'fileChange' && m.summary.status === 'completed' && this.itemDiffListeners.size > 0) {
       const files = extractCodexFilePatches(item.changes);
       const captured: CapturedItemDiff = {
@@ -871,6 +886,10 @@ export class CodexSession implements HarnessSession {
     if (t.codexTurnId) {
       this.finishedCodexTurns.add(t.codexTurnId);
       if (this.finishedCodexTurns.size > 64) this.finishedCodexTurns.delete(this.finishedCodexTurns.values().next().value!);
+    }
+    // The model's provider refused (Codex's policy errors, `turnEnd` `declined`): feature `notice.blocked`.
+    if (end?.reason === 'declined' && error) {
+      this.emit(blockedNotice({ by: 'policy', what: 'reply', kind: error.code, ...(error.message ? { reason: error.message } : {}), stopped: true }), { turnId: t.turnId });
     }
     const body: BodyOf<'turn.completed'> = { t: 'turn.completed', turnId: t.turnId, status };
     if (t.usage !== undefined) body.usage = t.usage;
@@ -1141,6 +1160,7 @@ export class CodexSession implements HarnessSession {
       o.approvalPolicy = (typeof own.approval_policy === 'string' ? (own.approval_policy as TurnStartParams['approvalPolicy']) : undefined) ?? p.approvalPolicy ?? FALLBACK_PROFILE.approvalPolicy!;
       o.approvalsReviewer = p.approvalsReviewer ?? 'user';
       o.sandboxPolicy = (typeof own.sandbox_mode === 'string' ? sandboxPolicyOf({ sandbox: own.sandbox_mode as SandboxMode }) : undefined) ?? sandboxPolicyOf(p) ?? sandboxPolicyOf(FALLBACK_PROFILE)!;
+      this.sandboxed = codexSandboxed(o.sandboxPolicy?.type);
     }
     return o;
   }

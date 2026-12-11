@@ -1207,6 +1207,7 @@ export const FEATURES = [
   'sessions.filtered',
   'turn.end',
   'turn.not_started',
+  'notice.blocked',
   'client.keys',
 ];
 

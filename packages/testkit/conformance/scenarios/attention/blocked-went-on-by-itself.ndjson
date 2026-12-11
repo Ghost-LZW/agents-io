@@ -1,0 +1,6 @@
+{"scenario":"blocked-went-on-by-itself","description":"A block the harness went on after by itself (wentOn: another model answered) asks nothing.","invariants":["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"body":{"t":"input.admitted","inputId":"i1","disposition":"new_turn"}}}}
+{"emit":{"end":"log","event":{"ts":1001,"body":{"t":"turn.started","turnId":"t1","inputIds":["i1"],"replyRoute":null}}}}
+{"emit":{"end":"log","event":{"ts":1500,"turnId":"t1","body":{"t":"notice","code":"blocked","message":"the reply blocked by the model's usage policy","blocked":{"by":"policy","what":"reply","remedy":"none","wentOn":true}}}}}
+{"emit":{"end":"log","event":{"ts":2000,"body":{"t":"turn.completed","turnId":"t1","status":"completed"}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"idle","reasons":[],"since":2000,"seq":4}}}

@@ -4,6 +4,7 @@ import { countLineDiff } from '@agents-io/harness-claude-code';
 import { observedEnd } from './end.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 import {
+  blockedNotice,
   clipCompactionSummary,
   parseModelContextWindow,
   peerMessageOf,
@@ -64,6 +65,13 @@ const INTERRUPTED_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?:\s+pl
 const TIMESTAMP_HEADER_RE = /^(?:Created At: [^\r\n]*\r?\n)(?:Completed At: [^\r\n]*\r?\n)?(?:Output:\r?\n)?/;
 const TRUNCATION_RE = /\n?<truncated \d+ bytes>\n?/;
 const MCP_TOOL_RE = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
+/** The model's provider blocked a response (feature `notice.blocked`): "response was blocked by content safety filters: …". */
+const CONTENT_SAFETY_RE = /blocked by content safety filters?/i;
+const RETRIES_RE = /Retries remaining:\s*(\d+)/i;
+/** agy's sandbox stopped a command: "There were sandbox errors that may or may not be related to the failure. …". */
+const SANDBOX_ERRORS_RE = /There were sandbox errors that may or may not be related to the failure\.[^\n]*/;
+/** A content-safety error's own words, without agy's instructions to the model after them. */
+const safetyReason = (s: string): string => s.replace(/^(?:A response attempt was |response was )/i, 'The response was ').split('\n')[0]!.replace(/\s*\[send feedback\][\s\S]*$/, '').replace(/\s*If you think this was an error,?\s*$/, '').trim();
 
 const oneLine = (s: string, max: number): string => {
   const t = s.replace(/\s+/g, ' ').trim();
@@ -657,6 +665,8 @@ function parseAgyAskAnswers(
 
 interface AgyTurn {
   turnId: string;
+  /** The provider blocked a response and agy retries it: told once it is known whether it went on (`safety`). */
+  safety?: { reason: string; told?: boolean };
   openStep: number;
   hadPlanner: boolean;
   /** Last emitted text per planner step (`stepIdx` → text), to deduplicate RUNNING → DONE updates without accumulating across steps. */
@@ -915,9 +925,16 @@ export class AgyTranscriptParser {
 
     if (failed) {
       const errText = (typeof v.error === 'string' && v.error.trim()) || text || 'planner error';
+      // The provider's content safety filters blocked the response: agy tries again (its ERROR_MESSAGE says how often).
+      if (CONTENT_SAFETY_RE.test(errText)) {
+        if (!turn.safety) turn.safety = { reason: safetyReason(errText) };
+        return;
+      }
       this.complete('failed', { code: 'api_error', retryable: false, message: oneLine(errText, 300) });
       return;
     }
+    // A response after a blocked one: agy went on by itself.
+    if (turn.safety && !turn.safety.told) this.safety(turn, 'wentOn');
 
     if (calls.length > 0) {
       // Emit this step's interim text before its tool calls (never accumulated across earlier steps).
@@ -1048,6 +1065,9 @@ export class AgyTranscriptParser {
       ...(p.truncated || TRUNCATION_RE.test(previewSource) ? { full: { ...(baseItem.full ?? {}), result: Buffer.byteLength(previewSource, 'utf8') } } : {}),
     };
     this.emit({ t: 'item.completed', item: completedItem }, finalId);
+    // agy's sandbox stopped the command (feature `notice.blocked`); it says so in the result.
+    const sandbox = !cancelled ? SANDBOX_ERRORS_RE.exec(rawContent) : null;
+    if (sandbox) this.emit(blockedNotice({ by: 'sandbox', what: 'tool', itemId: finalId, title: completedItem.title, reason: sandbox[0].trim() }), finalId);
     if (!isError && !cancelled && open?.askQuestions?.length) {
       const answers = parseAgyAskAnswers(rawContent, open.askQuestions);
       if (answers) {
@@ -1095,6 +1115,14 @@ export class AgyTranscriptParser {
 
   private onErrorMessage(v: Line): void {
     const errText = (typeof v.error === 'string' && v.error.trim()) || (typeof v.content === 'string' && v.content.trim()) || 'Error';
+    if (this.turn && CONTENT_SAFETY_RE.test(errText)) {
+      const retries = RETRIES_RE.exec(errText);
+      if (!this.turn.safety) this.turn.safety = { reason: safetyReason(errText) };
+      // agy tries again: what comes next says whether it went on.
+      if (retries && Number(retries[1]) > 0) return;
+      this.complete('failed', { code: 'refusal', retryable: false, message: oneLine(this.turn.safety.reason, 300) });
+      return;
+    }
     if (isAgyCancelledStatus(v.status) || INTERRUPTED_RE.test(errText)) {
       if (this.turn) this.complete('interrupted');
       return;
@@ -1207,9 +1235,20 @@ export class AgyTranscriptParser {
     }
   }
 
+  /** The turn's blocked response, told once with how it ended: agy went on by itself, or the turn stopped on it. */
+  private safety(t: AgyTurn, how: 'wentOn' | 'stopped'): void {
+    if (!t.safety || t.safety.told) return;
+    t.safety.told = true;
+    this.emit(blockedNotice({ by: 'policy', what: 'reply', kind: 'content safety', reason: t.safety.reason, ...(how === 'wentOn' ? { remedy: 'none' as const, wentOn: true as const } : { stopped: true as const }) }));
+  }
+
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }): void {
     const t = this.turn;
     if (!t) return;
+    if (t.safety && !t.safety.told) {
+      this.safety(t, 'stopped');
+      if (status === 'completed') (status = 'failed'), (error = { code: 'refusal', retryable: false, message: oneLine(t.safety.reason, 300) });
+    }
     for (const [id, open] of this.tools) this.emit({ t: 'item.completed', item: { ...open.item, status: 'skipped' } }, id);
     this.tools.clear();
     this.expectedTools.clear();

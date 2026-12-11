@@ -4684,7 +4684,7 @@ export function sessionLine(s: SessionInfo): string {
  * pending, e.g. `attention needs_you (request r1, 2 queued)`; a daemon without the feature: no column.
  */
 export function attentionColumn(a: Attention): string {
-  const what = a.reasons.map((r) => (r.kind === 'request' ? `request ${r.requestId}` : r.kind === 'failed' ? `failed${r.code !== undefined ? ` ${r.code}` : ''}` : r.kind === 'stalled' ? 'stalled' : `${r.inputIds.length} queued`));
+  const what = a.reasons.map((r) => (r.kind === 'request' ? `request ${r.requestId}` : r.kind === 'failed' ? `failed${r.code !== undefined ? ` ${r.code}` : ''}` : r.kind === 'stalled' ? 'stalled' : r.kind === 'blocked' ? `blocked by ${r.by}` : `${r.inputIds.length} queued`));
   return `attention ${a.state}${what.length ? ` (${what.join(', ')})` : ''}`;
 }
 

@@ -725,7 +725,7 @@ describe('approvals', () => {
     fake.notify('item/autoApprovalReview/completed', { ...base, startedAtMs: 1, completedAtMs: 2, decisionSource: 'agent', review: { status, riskLevel: 'high', userAuthorization: null, rationale } });
   };
 
-  it('reports Codex auto reviews as notices, never as requests a resolver could answer #RQ-1', async () => {
+  it('reports Codex auto reviews as notices, a denial as a block (notice.blocked), never as requests a resolver could answer #RQ-1', async () => {
     const { fake, harness } = setup();
     const s = await open(harness);
     const c = collector(s);
@@ -738,12 +738,17 @@ describe('approvals', () => {
     await c.until(isCompleted);
     expect(c.of('request.opened')).toEqual([]);
     expect(c.of('request.resolved')).toEqual([]);
-    expect(c.of('notice').filter((n) => n.code === 'auto_review').map((n) => n.message)).toEqual([
-      'auto review: Run: curl example.com',
-      'auto review denied: Run: curl example.com (exfiltration)',
+    expect(c.of('notice').filter((n) => n.code === 'auto_review').map((n) => n.message)).toEqual(['auto review: Run: curl example.com']);
+    expect(c.of('notice').filter((n) => n.code === 'blocked')).toEqual([
+      {
+        t: 'notice',
+        code: 'blocked',
+        message: "Run: curl example.com blocked by the harness's permission check: exfiltration",
+        blocked: { by: 'harness', what: 'tool', kind: 'auto review', itemId: 'c1', title: 'Run: curl example.com', reason: 'exfiltration', remedy: 'allow' },
+      },
     ]);
-    const done = c.events.find((e) => e.body.t === 'notice' && /denied/.test((e.body as any).message))!;
-    expect(done).toMatchObject({ turnId: 'T1', level: 'primary', native: { method: 'item/autoApprovalReview/completed' } });
+    const done = c.events.find((e) => e.body.t === 'notice' && (e.body as any).code === 'blocked')!;
+    expect(done).toMatchObject({ turnId: 'T1', itemId: 'c1', level: 'primary', native: { method: 'item/autoApprovalReview/completed' } });
     assertConformingStream(c.events);
   });
 

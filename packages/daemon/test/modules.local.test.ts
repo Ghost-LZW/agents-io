@@ -379,7 +379,7 @@ const KERNEL_HELLO = [
   'session.files', 'dispatches', 'session.item.diff', 'session.item.full', 'session.item.children',
   'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed',
   'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
-  'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+  'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'notice.blocked', 'client.keys',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -402,7 +402,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'session.item.children', 'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting',
       'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond',
       'agent.rpc', 'timers.wake', 'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
-      'turn.not_started', 'client.keys',
+      'turn.not_started', 'notice.blocked', 'client.keys',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);

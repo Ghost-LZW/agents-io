@@ -13,7 +13,8 @@ import type {
   SteerResult,
   TurnEnd,
 } from '@agents-io/protocol';
-import { clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
+import { blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
+import { claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock } from './blocked.js';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
 import { resultEnd } from './end.js';
@@ -71,6 +72,10 @@ type Written = { inputIds: string[]; message: SDKUserMessage };
 
 interface ActiveTurn {
   turnId: string;
+  /** A refusal of this turn was told (`notice` `blocked`): Claude Code's retry of it, and its giving up, are the same. */
+  refusalTold?: boolean;
+  /** A refusal of this turn whose outcome is not known yet (it goes on once, falls back, or gives up): `refusal`. */
+  refused?: { kind?: string; reason?: string };
   run: RunSpec;
   /** uuid → inputIds of messages written to the CLI and not yet seen in `user_message_uuids`. */
   pending: Map<string, string[]>;
@@ -1326,6 +1331,15 @@ export class ClaudeCodeSession implements HarnessSession {
       default: {
         // HC-5: Claude Code switched models itself within the turn (an error, or a refusal).
         const sub = m.subtype as string;
+        // A refusal's outcome (feature `notice.blocked`): another model answers (the harness went on), or it gave up.
+        const refused = sub.startsWith('model_refusal_') ? claudeRefusalSystem(m as unknown as Record<string, unknown>) : undefined;
+        if (refused && this.turn) {
+          const more = { ...(refused.kind ? { kind: refused.kind } : {}), ...(refused.reason ? { reason: refused.reason } : {}) };
+          // Gave up with nothing to say: its synthetic error message, next, says it (or the turn's end does).
+          if (refused.wentOn !== true && !refused.reason) {
+            if (!this.turn.refusalTold) this.turn.refused = { ...this.turn.refused, ...more };
+          } else this.refusal(this.turn, refused.wentOn === true ? 'wentOn' : 'stopped', more);
+        }
         if (sub === 'model_fallback' || sub === 'model_refusal_fallback') {
           const f = m as { fallback_model?: unknown; scope?: unknown };
           if (typeof f.fallback_model === 'string' && f.fallback_model) {
@@ -1371,6 +1385,17 @@ export class ClaudeCodeSession implements HarnessSession {
       );
     }
     const content = (m.message?.content ?? []) as unknown as { type: string; [k: string]: unknown }[];
+    // The model's provider refused this message (feature `notice.blocked`): once per turn, whatever Claude Code does
+    // next (goes on once, falls back to another model, or gives up with its synthetic error).
+    const stop = (m.message as { stop_reason?: unknown } | undefined)?.stop_reason;
+    if (!parentItemId && this.turn && !this.turn.refusalTold) {
+      if (stop === 'refusal' && apiError) {
+        // Claude Code gave up on the refused message (its synthetic "API Error: … safeguards flagged this message").
+        const said = content.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text as string).join('\n').split('\n\n')[0];
+        this.refusal(this.turn, 'stopped', said ? { reason: said } : {});
+      } else if (stop === 'refusal') this.turn.refused ??= claudeRefusalDetails(m.message);
+      else if (this.turn.refused && m.message?.model !== '<synthetic>') this.refusal(this.turn, 'wentOn');
+    }
     if (apiError) {
       const text = content
         .filter((b) => b.type === 'text' && typeof b.text === 'string')
@@ -1510,7 +1535,12 @@ export class ClaudeCodeSession implements HarnessSession {
     const text = resultPreviewText(name, known?.input, content, structured, isError, cwd);
     const max = this.init.options.previewChars ?? 400;
     const p = preview(text, max);
-    const status: ItemSummary['status'] = isError ? (this.declined.has(id) ? 'declined' : 'failed') : 'completed';
+    // Claude Code's side blocked the call (a deny rule, its safety check, auto mode, a hook, the sandbox), not this
+    // session's own answer to its permission request (`declined`, already that request's).
+    const raw = typeof content === 'string' ? content : Array.isArray(content) ? (content as { type?: unknown; text?: unknown }[]).filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string).join('\n') : '';
+    const rec = m as unknown as Record<string, unknown>;
+    const block = isError && !this.declined.has(id) ? claudeToolBlock({ text: raw, isError, denialKind: rec.toolDenialKind ?? rec.tool_denial_kind, decision: rec.permissionDecision ?? rec.permission_decision }) : undefined;
+    const status: ItemSummary['status'] = isError ? (this.declined.has(id) || (block && block.by !== 'sandbox') ? 'declined' : 'failed') : 'completed';
     this.declined.delete(id);
     const detail = itemDetail(name, known?.input, structured, cwd, !isError) ?? claudeSubagentDetail(name, known?.input, structured, text, isError);
     const full = claudeFullSizes(name, known?.input, known?.item.inputSummary, { text, cut: p.truncated });
@@ -1537,6 +1567,7 @@ export class ClaudeCodeSession implements HarnessSession {
         native: structured,
       },
     );
+    if (block && !known?.parentItemId) this.emit(blockedNotice({ ...block, what: 'tool', itemId: id, title: item.title }), { itemId: id, ...(sameTurn || turnId === undefined ? {} : { turnId: undefined }) });
     // The turn's files and their +/- lines, as Codex reports them (counts only: never the file).
     if (!isError && item.type === 'file_change' && this.itemDiffListeners.size > 0) {
       const patch = extractClaudeFilePatch(name, known?.input, structured);
@@ -1707,8 +1738,18 @@ export class ClaudeCodeSession implements HarnessSession {
     this.finish(t, status, error);
   }
 
+  /** The turn's refusal, told once with how it ended (feature `notice.blocked`): Claude Code went on by itself, or the turn stopped on it. */
+  private refusal(t: ActiveTurn, how: 'wentOn' | 'stopped', more: { kind?: string; reason?: string } = {}): void {
+    if (t.refusalTold) return;
+    t.refusalTold = true;
+    const was = t.refused ?? {};
+    t.refused = undefined;
+    this.emit(blockedNotice({ by: 'policy', what: 'reply', ...was, ...more, ...(how === 'wentOn' ? { remedy: 'none' as const, wentOn: true as const } : { stopped: true as const }) }), { turnId: t.turnId });
+  }
+
   private finish(t: ActiveTurn, status: Status, error?: TurnError): void {
     if (this.turn !== t) return;
+    if (t.refused) this.refusal(t, 'stopped');
     if (t.withdrawing) {
       t.finishLater = { status, error };
       return;

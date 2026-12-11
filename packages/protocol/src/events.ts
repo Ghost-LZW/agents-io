@@ -266,6 +266,60 @@ export const TurnEnd = Type.Object({
 export type TurnEnd = Static<typeof TurnEnd>;
 
 /**
+ * Who stopped something the agent was doing, when it was the harness's side and not a person's answer
+ * (`notice` code `blocked`, feature `notice.blocked`): `policy` the model's provider (a refusal, a
+ * usage policy, Codex's cyber or bio policy); `harness` the harness's own permission checks (Claude
+ * Code's auto-mode classifier, a deny rule, its own safety check; Codex's auto review; agy's);
+ * `hook` a hook the person configured (a PreToolUse deny, a blocking Stop or prompt hook); `sandbox`
+ * the operating system's sandbox the harness runs commands in. A reader treats a value it does not
+ * know as `harness`.
+ */
+export const BlockedBy = Type.Union([Type.Literal('policy'), Type.Literal('harness'), Type.Literal('hook'), Type.Literal('sandbox')]);
+export type BlockedBy = Static<typeof BlockedBy>;
+
+/**
+ * What a person can do about a block (`NoticeBlocked.remedy`), as a code a display words:
+ * `rephrase` (ask differently, or use another model), `allow` (approve it where the harness asks,
+ * or loosen its permission mode or rules), `change_hook` (the hook decides: change it or its
+ * settings), `outside_sandbox` (let it run outside the sandbox, or widen the sandbox), `none`
+ * (nothing: the harness went on by itself, e.g. another model answered).
+ */
+export const BlockedRemedy = Type.Union([Type.Literal('rephrase'), Type.Literal('allow'), Type.Literal('change_hook'), Type.Literal('outside_sandbox'), Type.Literal('none')]);
+export type BlockedRemedy = Static<typeof BlockedRemedy>;
+
+/**
+ * A block, as every harness reports it (`notice` code `blocked`, feature `notice.blocked`), for hosted
+ * and followed sessions alike: what the harness refused to let the agent do, by its own decision.
+ * A person's own "no" to a request is not one (that is `request.resolved`). `what` is `reply` (the
+ * model's answer itself was refused), `tool` (a tool call: `itemId` names its item, `title` the call),
+ * `prompt` (the prompt never reached the model, e.g. a prompt hook) or `stop` (a hook kept the turn
+ * from ending). `reason` is the harness's (or hook's) own words, bounded. `stopped`: the turn is
+ * known to end because of it (a refusal); `wentOn`: the harness went on by itself (another model
+ * answered), so nothing waits for a person. The attention fold puts a `blocked` reason on the session
+ * for any other: when its turn ends with no step started after it, the session `needs_you` until the
+ * next turn starts (LN-11).
+ */
+export const NoticeBlocked = Type.Object(
+  {
+    by: BlockedBy,
+    what: Type.Union([Type.Literal('reply'), Type.Literal('tool'), Type.Literal('prompt'), Type.Literal('stop')]),
+    /** The blocked tool call's item (`what: "tool"`). */
+    itemId: Type.Optional(Type.String({ maxLength: 256 })),
+    /** The tool call as its item's title says it (`Bash: rm -rf build`), or the hook's name. */
+    title: Type.Optional(Type.String({ maxLength: 300 })),
+    /** The harness's own words for it, at most 2000 characters. */
+    reason: Type.Optional(Type.String({ maxLength: 2000 })),
+    /** The harness's own name for the kind of block (`auto-mode classifier`, `permission-rule`, `cyberPolicy`, `PreToolUse`…). */
+    kind: Type.Optional(Type.String({ maxLength: 120 })),
+    remedy: Type.Optional(BlockedRemedy),
+    stopped: Type.Optional(Type.Literal(true)),
+    wentOn: Type.Optional(Type.Literal(true)),
+  },
+  { additionalProperties: true },
+);
+export type NoticeBlocked = Static<typeof NoticeBlocked>;
+
+/**
  * The pane an observed session runs in, in the multiplexer's own names (`server`: the herdr session
  * name, or the tmux socket; `id`: the pane id), so a display joins its own live terminal of that pane
  * to this session by `(server, id)` (observe-only §2.5, §9).
@@ -865,9 +919,13 @@ export const Body = Type.Union([
       Type.Literal('request_appointed_escalated'),
       /** An owner overturned or recorded a post-hoc correction for an appointed-agent decision (`RQ-8`). */
       Type.Literal('request_overturned'),
+      /** The harness's side stopped something the agent did (feature `notice.blocked`): `blocked` says what and why. */
+      Type.Literal('blocked'),
       Type.Literal('other'),
     ]),
     message: Type.String(),
+    /** With `code: "blocked"`: the block (`NoticeBlocked`). */
+    blocked: Type.Optional(NoticeBlocked),
     /**
      * The sender to tell as well (`executor_away`: the first input queued in the away period): a
      * renderer that owns the route sends `message` there once, as it does for `input.rejected`.

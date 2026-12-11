@@ -1,0 +1,7 @@
+{"scenario":"blocked-agent-went-on","description":"A tool call blocked, then the agent started another step: the turn did not end on the block, so it ends idle.","invariants":["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"body":{"t":"input.admitted","inputId":"i1","disposition":"new_turn"}}}}
+{"emit":{"end":"log","event":{"ts":1001,"body":{"t":"turn.started","turnId":"t1","inputIds":["i1"],"replyRoute":null}}}}
+{"emit":{"end":"log","event":{"ts":1500,"turnId":"t1","itemId":"toolu_1","body":{"t":"notice","code":"blocked","message":"Bash: rm -rf build blocked by the harness's permission check","blocked":{"by":"harness","what":"tool","itemId":"toolu_1","title":"Bash: rm -rf build","remedy":"allow"}}}}}
+{"emit":{"end":"log","event":{"ts":1600,"turnId":"t1","itemId":"toolu_2","body":{"t":"item.started","item":{"itemId":"toolu_2","type":"command","title":"ls build","status":"running"}}}}}
+{"emit":{"end":"log","event":{"ts":2000,"body":{"t":"turn.completed","turnId":"t1","status":"completed"}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"idle","reasons":[],"since":2000,"seq":5}}}

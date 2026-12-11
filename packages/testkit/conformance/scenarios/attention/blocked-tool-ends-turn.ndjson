@@ -1,0 +1,8 @@
+{"scenario":"blocked-tool-ends-turn","description":"A tool call blocked and the turn ended with no step after it (a subagent's step and the agent's words do not count): needs_you with the blocked reason.","invariants":["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"body":{"t":"input.admitted","inputId":"i1","disposition":"new_turn"}}}}
+{"emit":{"end":"log","event":{"ts":1001,"body":{"t":"turn.started","turnId":"t1","inputIds":["i1"],"replyRoute":null}}}}
+{"emit":{"end":"log","event":{"ts":1500,"turnId":"t1","itemId":"toolu_1","body":{"t":"notice","code":"blocked","message":"Bash: git push blocked by a hook: pushing is not allowed","blocked":{"by":"hook","what":"tool","itemId":"toolu_1","title":"Bash: git push","reason":"pushing is not allowed","kind":"PreToolUse","remedy":"change_hook"}}}}}
+{"emit":{"end":"log","event":{"ts":1600,"turnId":"t1","itemId":"sub_1","parentItemId":"toolu_0","body":{"t":"item.started","item":{"itemId":"sub_1","type":"command","title":"ls","status":"running"}}}}}
+{"emit":{"end":"log","event":{"ts":1700,"turnId":"t1","itemId":"msg_1","body":{"t":"item.started","item":{"itemId":"msg_1","type":"agent_message","title":"I could not push","status":"running"}}}}}
+{"emit":{"end":"log","event":{"ts":2000,"body":{"t":"turn.completed","turnId":"t1","status":"completed"}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"needs_you","reasons":[{"kind":"blocked","by":"hook","turnId":"t1","since":1500}],"since":2000,"seq":6}}}
