@@ -61,6 +61,7 @@ export function claudeToolBlock(r: ClaudeToolBlockInput): Pick<NoticeBlocked, 'b
   const denial = typeof r.denialKind === 'string' ? r.denialKind : undefined;
   const d = recOf(r.decision);
   const source = str(d?.source);
+  const decision = str(d?.decision);
   if (denial === 'user-rejected' || denial === 'interrupted' || denial === 'cancelled') return undefined;
   const hook = HOOK_ERROR.exec(text);
   if (source === 'hook' || hook) {
@@ -71,6 +72,15 @@ export function claudeToolBlock(r: ClaudeToolBlockInput): Pick<NoticeBlocked, 'b
     return { by: 'sandbox', ...(str(d?.reasonCode) ? { kind: str(d?.reasonCode) } : {}), ...(text ? { reason: firstSentence(text) } : {}) };
   }
   if (source === 'user_reject') return undefined;
+  // An explicit accept/allow means the harness let the call run. A non-zero exit or a tool
+  // error after it (a failing test suite, signal 139, …) is the tool's own failure, not a
+  // permission block. Claude Code 2.1 stamps every bypass-mode result — successes and
+  // failures alike — with `{decision:'accept', source:'config', reasonType:'mode'}`, so keying
+  // off `source === 'config'` alone turned ordinary command failures into false "permission
+  // rule" cards (and their long ids into the bad-ev poison frames). Explicit denial markers
+  // still win over an accept-shaped record.
+  const accepted = decision === 'accept' || decision === 'allow' || decision === 'allowed';
+  if (accepted && denial === undefined && !HARNESS_DENIED.test(text) && !SAFETY_CHECK.test(text)) return undefined;
   const auto = (denial !== undefined && denial.startsWith('automode')) || source === 'classifier' || source === 'mode' || (source === undefined && AUTO_MODE.test(text.slice(0, 200)) && HARNESS_DENIED.test(text));
   const safety = str(d?.reasonType) === 'safetyCheck' || SAFETY_CHECK.test(text);
   if (source === 'config' || source === 'classifier' || source === 'mode' || auto || safety || HARNESS_DENIED.test(text)) {
