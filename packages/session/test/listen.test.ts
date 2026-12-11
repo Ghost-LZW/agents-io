@@ -584,7 +584,7 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
       db: log.db,
       now: () => now,
       limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 2 },
-      isHostedTarget: (target) => target === 's:hosted',
+      mayDeliverDirect: (target) => target === 's:hosted',
       onDeliver: (_listener, items) => {
         listenerDelivered.push(...items.map((i) => `${i.target}:${i.kind}:${i.summary}`));
         return 'delivered';
@@ -622,7 +622,7 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     const t3 = mgr.addTimer({ target: 's:hosted', delayMs: 1000, note: 'w3', madeBy: 'session:s:hosted' });
     expect(t1.ok && t2.ok && t3.ok).toBe(true);
 
-    // Also arm a timer on an observed target (`isHostedTarget === false`): must NOT use `onDeliverTimer`, stays pullable!
+    // Also arm a timer on an observed target (`mayDeliverDirect` refuses): must NOT use `onDeliverTimer`, stays pullable!
     const obsT = mgr.addTimer({ target: 's:observed', delayMs: 1000, note: 'obs note', madeBy: 'local:owner' });
     expect(obsT.ok).toBe(true);
 
@@ -672,7 +672,7 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
       db: log.db,
       now: () => now,
       limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 2 },
-      isHostedTarget: (target) => target === 's:crashc' || target === 's:race',
+      mayDeliverDirect: (target) => target === 's:crashc' || target === 's:race',
       onDeliver: (_listener, items, markDelivered) => {
         hub.batch(() => {
           hub.append(items[0]!.target, {
@@ -753,7 +753,7 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     expect(mgr.getTimer(tr2.ok ? tr2.timer.id : '')).toMatchObject({ state: 'paused', pauseReason: 'self_wake_limit' });
     expect(trips.find((x) => x.target === 's:race')).toEqual({ target: 's:race', count: 2, pausedCount: 2 });
 
-    // 3. Observed target (`isHostedTarget === false`) with echo-consented `line` listener also enforces maxConsecutiveSelfWakes across simultaneous batch!
+    // 3. Observed target (`mayDeliverDirect` refuses) with echo-consented `line` listener also enforces maxConsecutiveSelfWakes across simultaneous batch!
     mgr.addListener({ target: 's:obs-cap', channel: { via: 'line' }, kinds: ['timer'], madeBy: 'local:owner' });
     for (let i = 0; i < 4; i++) {
       expect(mgr.addTimer({ target: 's:obs-cap', delayMs: 1000, note: `obs-${i}`, madeBy: 'session:s:obs-cap' }).ok).toBe(true);
@@ -775,8 +775,7 @@ describe('Rule items to a terminal the host follows (decision 68)', () => {
   it('leaves answer-standing rule items of a followed terminal for listen.next, while a hosted session takes them as input #RF-17', async () => {
     const direct: string[] = [];
     const mgr = new ListenManager({
-      isHostedTarget: (t) => t === 's:hosted',
-      isObservedTarget: (t) => t.startsWith('observe:'),
+      mayDeliverDirect: (t) => !t.startsWith('observe:'),
       onDeliverRuleItem: async (item) => {
         direct.push(item.target);
         return 'deferred';

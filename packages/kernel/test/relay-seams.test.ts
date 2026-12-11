@@ -220,7 +220,7 @@ describe('Seam B1: ListenManager post-commit onTimerChange & rollback safety', (
       db: log.db,
       now: () => clock,
       limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 2 },
-      isHostedTarget: (target) => target === 's:hosted' || target === 's:drop' || target === 's:limit',
+      mayDeliverDirect: (target) => target === 's:hosted' || target === 's:drop' || target === 's:limit',
       onDeliverTimer: (_item, timer, markDelivered) => {
         if (timer.target === 's:drop') {
           return { settled: 'dropped', reason: 'session_ended' };
@@ -372,7 +372,7 @@ describe('Seam B1: ListenManager post-commit onTimerChange & rollback safety', (
       db: log2.db,
       now: () => clock2,
       limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 1 },
-      isHostedTarget: () => true,
+      mayDeliverDirect: () => true,
       onDeliverTimer: (_item, _timer, markDelivered) => {
         // Bump streak to limit right before markDelivered() inside Hub.batch so markDelivered throws SelfWakeLimitError!
         try {
@@ -412,7 +412,7 @@ describe('Seam B1: ListenManager post-commit onTimerChange & rollback safety', (
       db: log.db,
       now: () => clock,
       limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 5 },
-      isHostedTarget: (target) => target === 's:pre-commit' || target === 's:pre-drop',
+      mayDeliverDirect: (target) => target === 's:pre-commit' || target === 's:pre-drop',
       onDeliverTimer: (_item, timer, markDelivered) => {
         if (timer.target === 's:pre-drop') {
           return { settled: 'dropped', reason: 'session_ended' };

@@ -81,10 +81,6 @@ export interface KernelListenDeps {
   knownTarget(target: string): boolean;
   isSharedSession(target: string): boolean;
   targetInfo(target: string): TargetInfo | undefined;
-  /** Whether `target` is a hosted session eligible for direct self-wake timer delivery (false for hand-opened observed terminals). */
-  isHostedTarget?(target: string): boolean;
-  /** Whether `target` is a hand-opened observed terminal (`RF-17`). */
-  isObservedTarget?(target: string): boolean;
   /**
    * Check whether agent session `sessionKey` is allowed to write a letter to the owner
    * (`aio tell owner`, IR-7): refuses guest, stranger, restricted turns, isolated/shared sessions,
@@ -200,8 +196,7 @@ export class KernelListen {
       ...(d.limits ? { limits: d.limits } : {}),
       log: (l, m) => d.log(l, m),
       ...(d.onRestoreFailure ? { onRestoreFailure: d.onRestoreFailure } : {}),
-      ...(d.isHostedTarget ? { isHostedTarget: (target) => d.isHostedTarget!(target) } : {}),
-      ...(d.isObservedTarget ? { isObservedTarget: (target) => d.isObservedTarget!(target) } : {}),
+      mayDeliverDirect: (target, item) => this.mayDeliverDirect(target, item),
       onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),
       ...(d.deliverTimerInput ? { onDeliverTimer: (item, timer, markDelivered) => this.handleDeliverTimer(item, timer, markDelivered) } : {}),
       ...(d.deliverRuleItem ? { onDeliverRuleItem: (item, meta, markDelivered) => d.deliverRuleItem!(item.target, item, meta, markDelivered) } : {}),
@@ -966,10 +961,25 @@ export class KernelListen {
 
   // ---- Internal delivery & wait integration -------------------------------
 
+  /**
+   * Decision 27 + 68: whether `item` may be typed into `target` now without a push listener. Every
+   * session takes it the same way, whoever opened its terminal; the one physical difference is a
+   * terminal the host did not start, which takes only what it consented to from inside: a timer it
+   * armed for itself, and only while its lane is open on a live machine (a harness is never started
+   * for it). Anything else for such a terminal waits for an echo-consented line listener or `listen.next`.
+   */
+  private mayDeliverDirect(target: string, item: ListenItem): boolean {
+    const info = this.d.targetInfo(target);
+    if (info?.observed !== true) return true;
+    if (item.kind !== 'timer' || !item.timerId) return false;
+    if (this.manager.getTimer(item.timerId)?.madeBy !== `session:${target}`) return false;
+    if ((info.projected ?? false) === false) return false;
+    return this.d.isMachineLive ? this.d.isMachineLive(info.machine) : true;
+  }
+
   private handleTimerFired(item: ListenItem, timer: ListenTimer): void {
-    // Decision 27 + Decision 40: for observed hand-opened targets, keep owner feed quiet while alive;
-    // settle `'dropped'` and emit ONE WN-9 `timer.undeliverable` notice only if permanently ended.
-    if (this.d.isHostedTarget && this.d.isHostedTarget(timer.target)) return;
+    // Decision 40 + WN-9: a timer for a session that has permanently ended settles `'dropped'` with
+    // ONE `timer.undeliverable` notice, whatever kind of session it was; a live one stays quiet.
     const info = this.d.targetInfo(timer.target);
     if (info?.ended) {
       this.manager.settleTimerDropped(item.id, timer.id, 'session_ended');
@@ -989,9 +999,9 @@ export class KernelListen {
   ): Promise<TimerDeliveryOutcome> {
     const target = timer.target;
     const info = this.d.targetInfo(target);
-    // Defense-in-depth: NEVER push directly into an observed hand-opened terminal; return `'deferred'`
-    // (never `'dropped'`) so the item stays pullable via `listen.next` or echo-consented pane delivery.
-    if (info?.observed === true) return 'deferred';
+    // Defense-in-depth (decision 27): re-check at delivery time; a refusal is `'deferred'` (never
+    // `'dropped'`) so the item stays pullable via `listen.next` or echo-consented pane delivery.
+    if (!this.mayDeliverDirect(target, item)) return 'deferred';
     if (!info && !this.d.knownTarget(target)) {
       this.emitUndeliverableNotice(timer, 'not_found');
       return { settled: 'dropped', reason: 'not_found' };
