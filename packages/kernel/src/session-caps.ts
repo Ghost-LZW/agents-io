@@ -122,7 +122,7 @@ export function capsColumn(c: SessionCaps): string {
   const can = [
     c.steer !== undefined && c.steer !== 'none' ? 'steer' : undefined,
     c.interrupt ? 'stop' : undefined,
-    c.input === 'full' ? 'queue' : c.input === 'limited' ? 'owner input' : undefined,
+    c.input === 'full' ? 'queue' : c.input === 'limited' ? 'typed input' : undefined,
   ].filter((x): x is string => x !== undefined);
   return `can ${can.length ? can.join(',') : 'nothing'}${c.available === 'away' ? ' (away)' : ''}`;
 }
@@ -136,7 +136,7 @@ export function capsLine(c: SessionCaps, note?: string): string {
   if (c.readOnly) return note ? (note.startsWith('read only') ? note : `read only: ${note}`) : 'read only: this session takes no input from here';
   const can: string[] = [];
   const cannot: string[] = [];
-  if (c.input === 'limited') can.push('input typed into its terminal (owner only)');
+  if (c.input === 'limited') can.push('input typed into its terminal');
   if (c.steer === 'native') can.push('steer mid-turn');
   else if (c.steer === 'tool_boundary') can.push('steer at tool boundaries');
   else if (c.steer === 'none') cannot.push('steer (queued instead)');

@@ -50,7 +50,12 @@ describe('session caps derivation', () => {
     // As an observe instance probes it: nothing to steer (the probe says so; the derivation passes it on).
     const pane = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'none', interrupt: 'none' }) });
     expect(pane).toMatchObject({ input: 'limited', readOnly: false, observed: true, steer: 'none', interrupt: false, approvals: false, questions: false, cancelQueued: true });
-    expect(capsColumn(pane)).toBe('can owner input');
+    expect(capsColumn(pane)).toBe('can typed input');
+    // Decision 68: typed input is admitted as for any session, whoever started the terminal; nothing says owner only.
+    expect(capsLine(pane)).toBe('can: input typed into its terminal; cannot: steer (queued instead), stop');
+    const hosted = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', origin: 'pane', answers: 'none', interrupt: 'none' }) });
+    expect(capsLine(hosted)).not.toContain('owner only');
+    expect(capsColumn(hosted)).toBe(capsColumn(pane));
 
     const native = deriveSessionCaps({ probed, observe: decl({ input: 'native', answers: 'native', interrupt: 'native' }) });
     expect(native).toMatchObject({ input: 'full', readOnly: false, observed: true, interrupt: true, approvals: true, questions: true });

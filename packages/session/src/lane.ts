@@ -2125,8 +2125,8 @@ export class Lane {
     if (this.isKnownInput(input.inputId)) return { ok: true, disposition: 'duplicate' };
     this.known.add(input.inputId);
     this.notePerson(input);
-    // An observed terminal agent (docs/design/observe-only §5.5): typed input only where it takes any, and only from an owner.
-    const refused = await this.observedRefusal(input);
+    // A terminal that takes no input (docs/design/observe-only §5.5); anything else is admitted as for any session.
+    const refused = this.readOnlyRefusal();
     if (refused !== undefined) {
       const r = { ok: false, reason: refused } as const;
       this.decide({ body: { t: 'input.rejected', inputIds: [input.inputId], reason: refused, ...(input.replyRoute ? { replyRoute: input.replyRoute } : {}) } }, r, decided);
@@ -2200,27 +2200,15 @@ export class Lane {
   }
 
   /**
-   * Why typed input to an observed terminal agent is refused (observe-only §5.5): `read_only: <note>`
-   * while it takes none (`input: "none"`), `terminal_owner_only` for anyone but an owner (an observed
-   * session is someone's own terminal) or the session itself through a timer it armed. Host-opened tabs (`origin: 'pane'`) authorize inputs via
-   * `policy.admit` and never apply `terminal_owner_only`. Undefined: admitted as for any session.
+   * Why typed input to a session typed into a terminal is refused (observe-only §5.5): `read_only: <note>`
+   * while it takes none (`input: "none"`), the one physical limit. A terminal that takes input admits
+   * what `policy.admit` admits, as any session, whoever started that terminal (decision 68).
+   * Undefined: admitted as for any session.
    */
-  private async observedRefusal(input: InputRecord): Promise<string | undefined> {
+  private readOnlyRefusal(): string | undefined {
     const o = this.observeDeclaration();
-    if (!o) return undefined;
-    if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
-    if (o.origin === 'pane') return undefined;
-    // Decision 27 + 68: a timer this session armed for itself from inside is its own consent to be typed into.
-    if (input.origin.kind === 'system' && input.origin.adapter === 'timer' && input.channelContext?.madeBy === `session:${this.sessionKey}`) return undefined;
-    let owner = false;
-    try {
-      // Without a turn, `control` allows exactly the owners.
-      owner = (await this.policy.control({ sessionKey: this.sessionKey, op: 'interrupt', origin: input.origin })) === 'allow';
-    } catch {
-      owner = false;
-    }
-    if (owner) return undefined;
-    return 'terminal_owner_only';
+    if (o?.input !== 'none') return undefined;
+    return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
   }
 
   /**

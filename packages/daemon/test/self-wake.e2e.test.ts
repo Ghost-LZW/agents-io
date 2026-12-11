@@ -285,7 +285,7 @@ describe('Self-Wake Timers E2E (Part A)', () => {
 
     // Zero `input.rejected` events for the trusted system wakes on the hosted pane!
     expect(of(w.gw.hub.log.read('s:pane', 0), 'input.rejected')).toEqual([]);
-    // Hosted pane (`origin: 'pane'`) delegates input authorization to `policy.admit` (no `terminal_owner_only`), while a hand-opened terminal enforces `terminal_owner_only`.
+    // A terminal that takes input admits what `policy.admit` admits, host-started or hand-opened alike (decision 68).
     const guestRes = await w.gw.command(
       { type: 'input', sessionKey: 's:pane', mode: 'queue', input: { content: [{ type: 'text', text: 'admitted guest' }] } },
       { kind: 'human', principal: { id: 'fake:guest', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
@@ -686,12 +686,13 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     expect(pulled.items).toHaveLength(1);
     expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: others.id, summary: 'pull me' });
 
-    // The terminal still refuses anyone else's typing (`terminal_owner_only` stays for others).
+    // Anyone `policy.admit` lets through types into it, as into any session (decision 68).
     const guest = await w.gw.command(
       { type: 'input', sessionKey: self, mode: 'queue', input: { content: [{ type: 'text', text: 'guest' }] } },
       { kind: 'human', principal: { id: 'fake:guest', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
     );
-    expect(guest).toMatchObject({ ok: false, code: 'terminal_owner_only' });
+    expect(guest).toMatchObject({ ok: true });
+    expect(of(w.gw.hub.log.read(self, 0), 'input.rejected')).toEqual([]);
   });
 
   it('enforces runaway-loop limits (timerLimit=16, timerMinSeconds=60, maxConsecutiveSelfWakes=5 across simultaneous batch, restart, agent schedules, no reset on agent tell/ask, reset on human/owner resume) #RF-16 #SC-3 #WN-9', async () => {

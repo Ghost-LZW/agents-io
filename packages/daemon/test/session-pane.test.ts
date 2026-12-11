@@ -309,7 +309,7 @@ const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', la
 const READY: PlacementPane = { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] };
 
 describe('session.pane: who types into a pane-hosted session from a client', () => {
-  it('host-opened tabs (origin: pane) authorize inputs via policy.admit without terminal_owner_only, even for non-creators or after owner/foreign turns #PL-9', async () => {
+  it('host-opened tabs (origin: pane) authorize inputs via policy.admit, even for non-creators or after owner/foreign turns #PL-9', async () => {
     const box = boxA({ mode: 'input' });
     const raw2 = { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], panes: true } } } };
     const w = await daemon({ raw: raw2, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
@@ -321,7 +321,7 @@ describe('session.pane: who types into a pane-hosted session from a client', () 
     await box.kernel().lanes.open('display:p', 'coder');
     expect(await send('display:p', 'first', 'external:display')).toMatchObject({ ok: true });
     await until(() => turns('display:p') >= 1);
-    // Any policy-admitted principal (creator or another peer) types into a host-opened pane without terminal_owner_only.
+    // Any policy-admitted principal (creator or another peer) types into a host-opened pane.
     expect(await send('display:p', 'second', 'external:display')).toMatchObject({ ok: true });
     await until(() => turns('display:p') >= 2);
     expect(await send('display:p', 'other', 'external:other')).toMatchObject({ ok: true });
@@ -547,7 +547,7 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
 });
 
 describe('pane-kinds part 3: event-started pane.default, paneCaps, pending sentinel, reset close', () => {
-  it('event-started sessions (inbound channel, non-owner Turn 2+, timer wake, io.rules agent target, agent tell) follow pane.default === pane, while hand-opened terminals still enforce terminal_owner_only #PL-9', async () => {
+  it('event-started sessions (inbound channel, non-owner Turn 2+, timer wake, io.rules agent target, agent tell) follow pane.default === pane, and a hand-opened terminal admits a non-owner as they do (decision 68) #PL-9', async () => {
     const box = boxA({ mode: 'input', pane: { ...READY, default: 'pane' } });
     const rawRemote = {
       ...raw(),
@@ -601,12 +601,12 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(w.gw.placement(chanKey)).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE });
     expect(box.opened.some((o) => o.args.sessionKey === chanKey && o.pane?.label === 'coder')).toBe(true);
 
-    // Non-owner channel user Turn 2+ into the event-started pane session succeeds (no terminal_owner_only).
+    // Non-owner channel user Turn 2+ into the event-started pane session succeeds.
     await w.chat.inject({ sender: bob, text: 'bob follow-up', conversation: { id: 'c-chan', kind: 'group' } });
     await until(() => w.gw.hub.log.read(chanKey, 0).filter((e) => e.body.t === 'turn.completed').length >= 2);
     expect(w.gw.hub.log.read(chanKey, 0).some((e) => e.body.t === 'input.rejected')).toBe(false);
 
-    // Hand-opened observed terminal session (origin !== 'pane') still refuses non-owner with terminal_owner_only.
+    // A hand-opened terminal session (no `origin`) admits the same non-owner (decision 68).
     const handAdapter: HarnessAdapter = {
       id: 'obs-hand',
       probe: async () => box.fake.probe(),
@@ -625,7 +625,8 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       { type: 'input', sessionKey: obsKey, mode: 'queue', input: { content: [{ type: 'text', text: 'guest' }] } },
       { kind: 'human', principal: { id: 'fake:bob', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
     );
-    expect(obsGuestRes).toMatchObject({ ok: false, code: 'terminal_owner_only' });
+    expect(obsGuestRes).toMatchObject({ ok: true });
+    expect(w.gw.hub.log.read(obsKey, 0).some((e) => e.body.t === 'input.rejected')).toBe(false);
 
     // 2. Timer wake on a brand-new session opens in a pane.
     const c = await w.client();

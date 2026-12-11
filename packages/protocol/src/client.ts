@@ -1137,7 +1137,7 @@ const SwitchCap = Type.Union([Type.Literal('turn'), Type.Literal('reopen'), Type
  * `forbidden` at the action). Fields are added only once the daemon honours them.
  */
 export const SessionCaps = Type.Object({
-  /** `full`; `limited`: typed into an observed agent's terminal pane, owner only; `none`: read only. */
+  /** `full`; `limited`: typed into its terminal pane (admitted as for any session); `none`: read only. */
   input: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('limited'), Type.Literal('none')])),
   /** `input` is `none`. */
   readOnly: Type.Optional(Type.Boolean()),
