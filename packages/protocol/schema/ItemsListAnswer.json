@@ -611,6 +611,37 @@
           }
         }
       }
+    },
+    "accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "channel",
+          "account",
+          "at"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "at": {
+            "type": "number"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "avatarUrl": {
+            "type": "string"
+          },
+          "userId": {
+            "type": "string"
+          }
+        }
+      }
     }
   }
 }

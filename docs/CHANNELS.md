@@ -234,6 +234,7 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 - **降级**：流式更新失败时退到整卡替换，再失败退到普通消息编辑。失败记录按会话保留 30 分钟，权限类错误对整个应用生效。
 - **宿主的进度消息**：宿主 `deliver` 一条带 `progress` 的消息时和一轮的回复卡片一样渲染。`status` 还在 `running` / `requires_action` 时开思考气泡，之后用 `deliver.update` 更新、`final: true` 收尾（气泡结束，回答太长时余下的接着发成几条卡片）。发出时已经是完成状态的，不开气泡（之后不会再有人收尾），过程放在卡片的折叠面板里，回答太长的部分同样接着发出。
 - **建群**（`createConversation`，宿主的 `conversation.create`）：`POST /im/v1/chats` 建私有群，机器人为管理员，`owner`、`members` 按 id 前缀认作 union_id（`on_`）、open_id（`ou_`）或 user_id，混用时拒绝。请求带由 operationId 算出的 `uuid`，一小时内同一个只建一个群。需要 `im:chat:create`（或 `im:chat`）权限，缺权限时把飞书的错误码原样报给宿主。
+- **机器人自己是谁**（`profile`）：`GET /open-apis/bot/v3/info` 读应用的名字、头像和 open_id。守护进程在通道启动后读一次、之后每十分钟读一次，记下最后一次的结果（重启后立刻可用，读失败时保留旧的），`rules.list`、`items.list` 的 `accounts` 和 `status` 的 `profile` 都带上它，客户端据此显示「Lark · <机器人名字>」和头像；配置里的 `account` 仍是 id，也是没读到时的显示。在开放平台改了名，下一次读到就更新。
 - **发送结果**：飞书的发送、回复接口返回 `thread_id`（消息在话题里，包括 `reply_in_thread` 刚开出的话题）时，`SendResult` 带 `providerThreadId`，宿主 `deliver` 的结果里也有（HOSTS §4）。
 
 ### 对话里的命令（主人）
