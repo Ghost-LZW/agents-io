@@ -168,8 +168,6 @@ export interface PaneDeps {
   settings: PaneSettings;
   herdr: PaneHerdr;
   launcher: LaunchServer;
-  /** This program as a command line (`node … main.js`, or the binary). */
-  self: string[];
   /** The executor's environment (what the headless adapter starts from). */
   env: Readonly<Record<string, string | undefined>>;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
@@ -1077,7 +1075,7 @@ export class PaneSession implements HarnessSession {
         done,
       }),
     );
-    if (!(await d.herdr.paneRun(server, tab.pane, launchLine(d.self, d.launcher.path, launchId)))) {
+    if (!(await d.herdr.paneRun(server, tab.pane, launchLine(d.launcher.script, launchId)))) {
       d.launcher.cancel(launchId, 'herdr did not take the launch line');
       fail(`herdr did not take the launch line in ${this.where}`);
     }

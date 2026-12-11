@@ -11,7 +11,7 @@ import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
 import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
 import { cleanPanes } from '../src/pane/clean.js';
 import { endProcess, type CloseDeps } from '../src/pane/close.js';
-import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
+import { LaunchServer, isLauncherCommand, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
 import { sessionTokenPath } from '../src/paths.js';
 import { FakeHost, startExecutor, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
@@ -125,14 +125,18 @@ describe('the launcher and its socket #PL-9', () => {
       accept: (r) => (r.pane === 'w1:p3' ? { ok: true, plan: { argv: ['/bin/claude', '--session-id', 'u-1'], env: { PATH: '/bin', ANTHROPIC_API_KEY: SECRET, CLAUDE_CODE_SESSION_ID: 'parent' }, unset: ['CLAUDE_CODE_SESSION_ID'], cwd: '/w' } } : { ok: false, reason: 'another pane' }),
       done: (o) => outcomes.push(o),
     });
-    const line = launchLine(['/usr/bin/node', '/opt/aio-exec/main.js'], s.path, 'l_one');
-    expect(line).toBe(` exec '/usr/bin/node' '/opt/aio-exec/main.js' 'pane-launch' '--socket' '${s.path}' l_one`);
+    const line = launchLine('/home/u/.local/state/aio-exec/aio-launch', 'l_one');
+    expect(line).toBe(' exec /home/u/.local/state/aio-exec/aio-launch l_one');
+    expect(launchLine("/home/u/my state/aio-launch", 'l_one')).toBe(" exec '/home/u/my state/aio-launch' l_one");
     expect(line).not.toContain(SECRET);
     let got: { file: string; argv: string[]; env: Record<string, string> } | undefined;
     let cwd = '';
     const paneEnv = { HERDR_PANE_ID: 'w1:p3', HERDR_TAB_ID: 'w1:t3', TERM: 'xterm-256color', COLORTERM: 'truecolor', LANG: 'C.UTF-8', LC_CTYPE: 'UTF-8', ANTHROPIC_MODEL: 'rc', CLAUDE_CONFIG_DIR: '/rc', HTTPS_PROXY: 'http://rc' };
-    const code = await paneLaunch({ socket: s.path, id: 'l_one', env: paneEnv, chdir: (d) => (cwd = d), execve: (file, argv, env) => (got = { file, argv, env }) });
+    const term = sink();
+    const code = await paneLaunch({ socket: s.path, id: 'l_one', env: paneEnv, chdir: (d) => (cwd = d), execve: (file, argv, env) => (got = { file, argv, env }), out: term.stream });
     expect(code).toBe(0);
+    // Right before its exec: the tab titled with the harness's name and the screen cleared (the typed line gone), nothing else.
+    expect(term.out.join('')).toBe('\x1b]2;claude\x07\x1b[H\x1b[2J\x1b[3J');
     expect(got!.file).toBe('/bin/claude');
     expect(got!.argv).toEqual(['/bin/claude', '--session-id', 'u-1']);
     expect(cwd).toBe('/w');
@@ -189,6 +193,39 @@ describe('the launcher and its socket #PL-9', () => {
     expect(answer).toContain('"t":"go"');
     expect(late).toEqual([{ ok: false, reason: 'the launcher did not start the agent within 1 s' }]);
     expect(closed).toBe(true);
+  });
+
+  it('the launch line runs the state directory script, which execs the launcher in the same process: the pane never shows node, and the pid stays the shell pid', async () => {
+    const dir = realpathSync(tmp('aio-pane-script-'));
+    // A stand-in launcher: says its pid and its arguments, then execs a "harness" that says its pid too.
+    const fake = join(dir, 'fake-launcher.mjs');
+    writeFileSync(fake, "process.stdout.write(`launcher ${process.pid} ${process.argv.slice(2).join(' ')}\\n`); process.execve('/bin/sh', ['sh', '-c', 'echo harness $$'], {});\n");
+    const s = new LaunchServer(join(dir, 'pane.sock'), undefined, { stateDir: dir, self: [process.execPath, fake] });
+    await s.start();
+    cleanup.push(() => s.stop());
+    expect(s.script).toBe(join(dir, 'aio-launch'));
+    expect(statSync(s.script).mode & 0o777).toBe(0o700);
+    const line = launchLine(s.script, 'l_abc');
+    expect(line).toBe(` exec ${s.script} l_abc`);
+    const { spawnSync } = await import('node:child_process');
+    const r = spawnSync('/bin/sh', ['-c', `echo shell $$;${line}`], { encoding: 'utf8' });
+    const [shell, launcher, harness] = r.stdout.trim().split('\n');
+    const pid = shell!.split(' ')[1];
+    expect(launcher).toBe(`launcher ${pid} pane-launch --socket ${s.path} l_abc`);
+    expect(harness).toBe(`harness ${pid}`);
+    // While the script runs (before its exec) the process is the launcher, never a shell a person uses.
+    expect(isLauncherCommand(`/bin/sh ${s.script} l_abc`)).toBe(true);
+    expect(isLauncherCommand(`${process.execPath} /opt/aio-exec/main.js pane-launch --socket /s l_abc`)).toBe(true);
+    expect(isLauncherCommand('-zsh')).toBe(false);
+    // A program that is gone: said in the tab, then the tab waits for Enter.
+    const other = join(dir, 'other');
+    mkdirSync(other);
+    const gone = new LaunchServer(join(other, 'pane.sock'), undefined, { stateDir: other, self: [join(dir, 'no-node'), fake] });
+    await gone.start();
+    cleanup.push(() => gone.stop());
+    const g = spawnSync('/bin/sh', ['-c', launchLine(gone.script, 'l_x')], { encoding: 'utf8', input: '\n' });
+    expect(g.status).toBe(127);
+    expect(g.stdout).toMatch(/could not start the agent in this tab: .*no-node is gone\nPress Enter/);
   });
 
   it('the harness environment: the executor own and the plan, the pane only for TERM, COLORTERM, LANG, LC_*, HERDR_*; unset last', () => {
@@ -292,7 +329,8 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(accepted).toMatchObject({ ok: true, value: { state: 'accepted' } });
     // One launch line: a leading space, exec, this program, the socket and the id; nothing of the settings.
     expect(t.herdr.lines).toHaveLength(1);
-    expect(t.herdr.lines[0]!.line).toMatch(/^ exec '\/usr\/bin\/node' '\/opt\/aio-exec\/main\.js' 'pane-launch' '--socket' '[^']+' l_[a-z2-7]{26}$/);
+    expect(t.herdr.lines[0]!.line).toMatch(/^ exec \S+\/aio-launch l_[a-z2-7]{26}$/);
+    expect(t.herdr.lines[0]!.line).not.toMatch(/node|main\.js|socket/);
     expect(t.herdr.lines[0]!.line).not.toContain(SECRET);
     // What runs: the instance's claude, the executor's uuid, the model, the prompt; the environment the executor's.
     const st = t.herdr.starts[0]!;
@@ -1921,7 +1959,6 @@ describe('a conversation switch in a Codex tab (decision 68) #PL-9', () => {
       settings: { herdr: 'auto', kinds: ['codex'], startTimeoutMs: 1000, default: 'headless', codexHomes: [home], closeExitedMs: false, closeWaitMs: 1000, closeIdleMs: false, maxOpenTabs: false },
       herdr: new PaneHerdr({ exec: f.exec }),
       launcher: {} as LaunchServer,
-      self: [],
       env: {},
       alive: () => true,
       held: async () => [],

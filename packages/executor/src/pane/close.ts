@@ -1,5 +1,6 @@
 import type { TabRecord } from '../journal.js';
 import type { PaneHerdr, PaneServer } from './herdr.js';
+import { isLauncherCommand } from './launch.js';
 
 /*
  * Closing what agents-io opened (docs/design/session-placement §5.7, PL-9 as amended): the own
@@ -77,7 +78,7 @@ export async function liveOurs(d: CloseDeps, t: CloseTarget): Promise<boolean> {
 
 /** The journaled process is agents-io's launcher (`pane-launch`, before its `exec`): no agent runs there yet. */
 export async function launcherRuns(d: CloseDeps, t: TabRecord): Promise<boolean> {
-  return t.pid !== undefined && /(^|\s)pane-launch(\s|$)/.test((await d.proc(t.pid))?.command ?? '');
+  return t.pid !== undefined && isLauncherCommand((await d.proc(t.pid))?.command ?? '');
 }
 
 /** The own check (above), on a fresh `pane list`. */

@@ -1932,7 +1932,7 @@ answers `pane_unsupported`.
    uuid, pane, terminal id and launch id (fsync); from that record on the uuid is in the bindings'
    exclusion set (observe-only §3.5), so the observe scan never offers the new process as a
    hand-started agent and an `open` resuming that uuid is refused `native_in_use` by the executor.
-   Then `herdr pane run <pane> " exec '<node>' '<aio-exec>' pane-launch <launchId>"` (the leading space
+   Then `herdr pane run <pane> " exec <state>/aio-launch <launchId>"` (the leading space
    keeps it out of a shell's history where `ignorespace` is on; `exec` replaces the shell, so the tab
    ends when the agent ends and no plain shell is left behind). The launcher connects to the
    executor's local socket (0600, in its state dir), presents the id, reports its pid, start time,
@@ -2282,13 +2282,20 @@ differences and the choices the design left open:
   startup screen) and after (the choiceless request, as observe-only 1c). The owner key and the
   terminal id are journaled only as far as `tab.done` / `launch` say (the pid's start, for restarts,
   comes with step 1c).
-- **The launch line** carries the launcher, its socket's path and the id: ` exec '<node>' [<node
-  flags>] '<aio-exec>' 'pane-launch' '--socket' '<path>' <id>` (a compiled binary: itself alone). The
-  socket path is in it because the launcher runs in the pane's environment, which need not name
-  the executor's state directory; it is not a setting (PL-2 holds). The socket is `<state>/pane.sock`
-  (0600), or one in a private temporary directory when that path is too long for a socket. The
-  launcher `exec`s with `process.execve` (Node ≥ 24), after telling the executor `exec` on the
-  socket; the socket closing with the old image is the bind's success.
+- **The launch line** carries the launcher's script and the id: ` exec <state>/aio-launch <id>`
+  (quoted only when the path needs it). `aio-launch` is a sh script (0700) the executor writes into
+  its state directory at each start: it `exec`s ` '<node>' [<node flags>] '<aio-exec>' 'pane-launch'
+  '--socket' '<path>' "$@"` (a compiled binary: itself alone), or, when that program is gone, says so
+  in the tab and waits for Enter. So the typed line a person sees, and the title a shell makes of it,
+  never name node or a release's paths. The socket path is in the script because the launcher runs
+  in the pane's environment, which need not name the executor's state directory; it is not a
+  setting (PL-2 holds). The socket is `<state>/pane.sock` (0600), or one in a private temporary
+  directory when that path is too long for a socket. The launcher `exec`s with `process.execve`
+  (Node ≥ 24, where it always exists on POSIX), after telling the executor `exec` on the socket;
+  the socket closing with the old image is the bind's success. Right before the `exec` it titles the
+  terminal (OSC 2) with the harness's name (`claude`, `codex`, `agy`) and clears the screen and its
+  scrollback: the tab shows the agent from its first frame, also for a terminal UI that sets no title
+  of its own (a shell left its title as the typed line).
 - **The command line.** `claude --session-id <uuid> [--model <id>] --permission-mode <m>
   [--disallowedTools …] [--append-system-prompt <instructions>] [-- <first message>]`: the model is
   `run.model` as the executor reads it for the headless adapter (the host's, else the instance's
@@ -2636,7 +2643,7 @@ snapshot (`pane/close.ts`):
 - `live`: the journaled pid is alive and not a zombie (`ps` state `Z` has ended), has the
   journaled start time (±1 s), runs the harness (Claude Code by its command line or the
   instance's executable, or the registry file of that pid with the same start) or agents-io's
-  launcher (`pane-launch`), never a shell (an `exec` that failed leaves an interactive shell at its
+  launcher (`pane-launch`, or the `aio-launch` script before its `exec`), never a shell (an `exec` that failed leaves an interactive shell at its
   prompt, with the same pid and start, that a person may be using), and is the root process
   (`shell_pid`) of the pane herdr lists under the journaled terminal id, or, when herdr renumbered,
   of a pane listed under another terminal id (journaled as `tab.moved`);
