@@ -50,6 +50,7 @@ import {
   ListenTimerResumeFields,
   SessionAskFields,
   SessionTellFields,
+  SessionRetireFields,
 } from './reach.js';
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
@@ -982,6 +983,12 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('session.tell'), id: Type.String(), ...SessionTellFields }),
   /**
+   * Retire a session whose work is done, wrapped up or handed off (feature `session.retire`,
+   * docs/design/retire; INVARIANTS PL-13): settle the handoff (the direct upstream, or `to`), then
+   * archive the session and close its agents-io-opened tab. Value: `SessionRetireAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.retire'), id: Type.String(), ...SessionRetireFields }),
+  /**
    * Send a request (`expect: "reply"`) to another session (feature `reach.tell`, RF-16). Requires
    * a waiter (`no_waiter` otherwise). Value: `SessionAskResult`.
    */
@@ -1755,6 +1762,38 @@ export const SessionArchiveAnswer = Type.Object(
   { additionalProperties: true },
 );
 export type SessionArchiveAnswer = Static<typeof SessionArchiveAnswer>;
+
+/**
+ * `session.retire`'s answer (feature `session.retire`, INVARIANTS PL-13). `state`: `retired` (the
+ * handoff is settled and the session is put away) or `handing_off` (a session was given the
+ * handoff and has not taken it yet: the session retires when it does, within `timeoutMs`; if it
+ * does not, the handoff is taken back and goes to the owner's inbox, and the session stays open).
+ * `handoff.delivery`: `inbox` (a letter in the owner's inbox), `delivered` (the session took it),
+ * `queued` (not taken yet), `none` (the owner retired it and is its upstream: nothing to send).
+ * `close`: what happened to its herdr tab (`pending` with a message: it closes when the running
+ * turn ends).
+ */
+export const SessionRetireAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    state: Type.Union([Type.Literal('retired'), Type.Literal('handing_off')]),
+    handoff: Type.Object(
+      {
+        to: Type.String(),
+        basis: Type.Union([Type.Literal('to'), Type.Literal('upstream'), Type.Literal('no_upstream')]),
+        delivery: Type.Union([Type.Literal('inbox'), Type.Literal('delivered'), Type.Literal('queued'), Type.Literal('none')]),
+        itemId: Type.Optional(Type.String()),
+        pointer: Type.Optional(Type.String()),
+      },
+      { additionalProperties: true },
+    ),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    archivedAt: Type.Optional(Type.Number()),
+    close: Type.Optional(SessionArchiveClose),
+  },
+  { additionalProperties: true },
+);
+export type SessionRetireAnswer = Static<typeof SessionRetireAnswer>;
 
 /** Where a hosted session's title came from (`SessionInfo.titleSource`, `SessionRenameAnswer.titleSource`, feature `session.rename`). */
 export const SessionTitleSource = Type.Union([Type.Literal('explicit'), Type.Literal('topic'), Type.Literal('session'), Type.Literal('first_message')]);

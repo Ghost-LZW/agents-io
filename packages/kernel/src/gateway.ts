@@ -53,6 +53,8 @@ import {
   ScheduleDraft,
   SessionAskRequest,
   SessionTellRequest,
+  SessionRetireRequest,
+  LISTEN_LIMITS,
   WaitAddRequest,
   watchSourceKind,
   authoritativeConversationId,
@@ -227,6 +229,7 @@ import {
   type PastSession,
   type SessionsPastAnswer,
   type SessionArchiveAnswer,
+  type SessionRetireAnswer,
   type SessionArchiveClose,
   type SessionRenameAnswer,
   type SessionTitleSource,
@@ -1265,6 +1268,10 @@ export class Gateway {
   private readonly recentWakeTurnFailures = new Map<string, { code?: string; message?: string; at: number }>();
   /** Latest failed/ambiguous turn error per session (fallback when `turn.started` predated this daemon process). */
   private readonly recentSessionTurnErrors = new Map<string, { code?: string; message?: string; at: number }>();
+  /** Feature `session.retire` (PL-13): sessions handing off to a session that has not taken the handoff yet. */
+  private readonly retiring = new Map<string, { itemId: string; to: string; line: string; pointer?: string; timer: ReturnType<typeof setInterval> }>();
+  /** Feature `session.retire` (PL-13): sessions retired from inside their own turn, whose tab closes when that turn ends. */
+  private readonly closeAfterTurn = new Set<string>();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Event-loop delay histogram sampled across health probes (TS-6). */
@@ -2294,6 +2301,7 @@ export class Gateway {
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
+      if (b.t === 'turn.completed' && this.closeAfterTurn.delete(e.sessionKey)) this.closeRetired(e.sessionKey);
       if (b.t === 'turn.started') {
         this.recentSessionTurnErrors.delete(e.sessionKey);
         for (const id of b.inputIds) this.recentWakeTurnFailures.delete(`${e.sessionKey}\0${id}`);
@@ -9905,6 +9913,152 @@ ${a.summary}` }],
     return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}) }, origin);
   }
 
+  /** What retiring a session acts as when the session itself asked (PL-13): the daemon, on the session's word. */
+  private retireOrigin(key: string): Origin {
+    return { kind: 'system', principal: { id: `retire:${key}`, labels: ['host'] }, evidence: 'device_only', via: `retire:${key}`, adapter: 'host' };
+  }
+
+  /**
+   * Feature `session.retire` (docs/design/retire; INVARIANTS PL-13): a session whose work is done,
+   * wrapped up or handed off retires. The handoff is settled first: to `to`, else the session's
+   * direct upstream (`resolveSessionUpstream`). The owner: a letter in the owner's inbox (with no
+   * upstream only when a `handoff` pointer says where the handoff is written). A session: a tell
+   * that session must take (its listener takes it) within `timeoutMs`; until then the answer is
+   * `handing_off`, and if it is not taken the tell is withdrawn and the handoff goes to the owner's
+   * inbox instead, the session staying open. Then the session is archived (`archiveSession`) and its
+   * agents-io-opened tab closed (`closeSession`), after the running turn when it retires itself from
+   * inside one. `self`: the caller is the session (forced `sessionKey`); otherwise as `archiveSession`.
+   */
+  async retireSession(args: SessionRetireRequest, caller: { origin: Origin; self?: string }): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const key = caller.self ?? args.sessionKey;
+    if (!key) return refusal('bad_request', 'sessionKey is required (a session retires only itself; the owner names the session)');
+    if (caller.self !== undefined && args.sessionKey !== undefined && args.sessionKey !== caller.self)
+      return refusal('forbidden', `session ${caller.self} may retire only itself, not ${args.sessionKey}`, { sessionKey: args.sessionKey });
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run ends by itself`, { sessionKey: key });
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    if (caller.self === undefined) {
+      const owners = this.ownerPrincipals();
+      const principal = caller.origin.principal?.id;
+      if (!this.ownerOrHost(caller.origin, owners) && (principal === undefined || this.sessionHolder(key, owners) !== principal))
+        return refusal('forbidden', `retiring ${key} is not allowed for ${principal ?? 'this caller'}: only the session itself, the owner, a host, or the one principal that holds it`, { sessionKey: key });
+    }
+    const line = cleanOneLine(args.line, Number.MAX_SAFE_INTEGER);
+    if (!line) return refusal('bad_request', 'the retire line must say what was done and what is left');
+    if (line.length > LISTEN_LIMITS.letterLineMaxChars)
+      return refusal('bad_request', `the retire line exceeds ${LISTEN_LIMITS.letterLineMaxChars} characters (${line.length}); write the details in a handoff file and pass --handoff <pointer>`);
+    const pointer = args.handoff !== undefined ? cleanOneLine(args.handoff, 512) || undefined : undefined;
+    if (this.retiring.has(key)) return refusal('already_retiring', `${key} is already handing off to ${this.retiring.get(key)!.to}; it retires when that session takes it`, { sessionKey: key });
+    if (this.index.archivedAt(key) !== undefined) return refusal('archived', `${key} is already put away`, { sessionKey: key });
+    const children = this.waits.dispatcher.registry.list({ waiter: key, state: 'active' }).map((w) => w.child.sessionKey);
+    if (children.length)
+      return refusal('children_running', `${key} still waits on ${children.join(', ')}; hand them off or end those waits (aio wait) before retiring`, { sessionKey: key, children });
+
+    let to: string;
+    let basis: 'to' | 'upstream' | 'no_upstream';
+    if (args.to !== undefined) {
+      if (args.to === key) return refusal('bad_request', `${key} cannot hand off to itself`, { sessionKey: key });
+      to = args.to;
+      basis = 'to';
+    } else {
+      const up = this.resolveSessionUpstream(key, { ignoreCallerWaiting: true });
+      if (up.kind === 'agent') [to, basis] = [up.sessionKey, 'upstream'];
+      else if (up.kind === 'owner') [to, basis] = ['owner', 'upstream'];
+      else {
+        if (pointer === undefined)
+          return refusal('handoff_required', `${key} has no upstream to hand off to: write the handoff (a workstream handoff file) and pass --handoff <path or repo:path@commit>, or name who takes it with --to <session>`, { sessionKey: key });
+        [to, basis] = ['owner', 'no_upstream'];
+      }
+    }
+    const answer = (state: SessionRetireAnswer['state'], delivery: SessionRetireAnswer['handoff']['delivery'], itemId?: string, extra: Partial<SessionRetireAnswer> = {}): SessionRetireAnswer => ({
+      sessionKey: key,
+      state,
+      handoff: { to, basis, delivery, ...(itemId !== undefined ? { itemId } : {}), ...(pointer !== undefined ? { pointer } : {}) },
+      ...extra,
+    });
+
+    if (to === 'owner') {
+      // The owner retiring a session the owner is upstream of: nothing to hand anyone.
+      if (caller.self === undefined && this.ownerOrHost(caller.origin, this.ownerPrincipals())) {
+        return { ok: true, value: { ...answer('retired', 'none'), ...(await this.retireNow(key, caller)) } };
+      }
+      const letter = this.retireLetter(key, `Retired: ${line}${pointer !== undefined ? ` (handoff: ${pointer})` : ''}`);
+      if (!letter) return refusal('no_owner_feed', `no owner inbox to hand ${key} off to; it stays open`, { sessionKey: key });
+      return { ok: true, value: { ...answer('retired', 'inbox', letter), ...(await this.retireNow(key, caller)) } };
+    }
+
+    const origin = caller.self !== undefined ? agentOrigin(key, this.agentOfSession(key)) : caller.origin;
+    const told = await this.listen.tell(origin, { target: to, line, ...(pointer !== undefined ? { body: `handoff: ${pointer}` } : {}) });
+    if (!told.ok) return told;
+    const t = told.value as { delivery: string; itemId?: string; reason?: string };
+    if (t.delivery === 'unknown_recipient' || t.itemId === undefined) return refusal('unknown_recipient', `cannot hand off to ${to}: ${t.reason ?? 'unknown session'}; ${key} stays open`, { sessionKey: key, to });
+    if (t.delivery === 'delivered') return { ok: true, value: { ...answer('retired', 'delivered', t.itemId), ...(await this.retireNow(key, caller)) } };
+    const timeoutMs = args.timeoutMs ?? 120_000;
+    const itemId = t.itemId;
+    const deadline = Date.now() + timeoutMs;
+    const timer = setInterval(() => {
+      const state = this.listen.itemState(itemId);
+      const taken = state === 'delivered';
+      if (!taken && Date.now() < deadline && state !== undefined && !this.stopped) return;
+      clearInterval(timer);
+      this.retiring.delete(key);
+      if (this.stopped) return;
+      if (taken || (!this.listen.dropPendingItem(itemId) && this.listen.itemState(itemId) === 'delivered')) {
+        void this.retireNow(key, caller).catch((e: unknown) => this.log('warn', `retire ${key}: ${(e as Error)?.message ?? String(e)}`));
+        return;
+      }
+      this.retireLetter(key, `Handoff from ${key} to ${to} was not taken in ${Math.round(timeoutMs / 1000)} s; ${key} stays open. ${line}${pointer !== undefined ? ` (handoff: ${pointer})` : ''}`);
+    }, 500);
+    timer.unref?.();
+    this.retiring.set(key, { itemId, to, line, ...(pointer !== undefined ? { pointer } : {}), timer });
+    return { ok: true, value: answer('handing_off', 'queued', itemId, { timeoutMs }) };
+  }
+
+  /** A letter in the owner's inbox about a retiring session (`code: "tell"`, routed by the owner's IO rules as a letter); its id, or undefined without an owner feed. */
+  private retireLetter(key: string, text: string): string | undefined {
+    if (!this.waits.hasOwnerFeed()) return undefined;
+    const id = `retire:${key}:${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.waits.addOwnerNotice(id, { code: 'tell', text: text.slice(0, 2000), target: key.slice(0, 512) }, key);
+    return this.waits.hasOwnerNotice(id) ? id : undefined;
+  }
+
+  /** Put a retiring session away and close its tab (now, or when its running turn ends). */
+  private async retireNow(key: string, caller: { origin: Origin; self?: string }): Promise<Pick<SessionRetireAnswer, 'archivedAt' | 'close'>> {
+    const by = caller.self !== undefined ? this.retireOrigin(key) : caller.origin;
+    const r = this.archiveSession(key, true, by);
+    if (!r.ok) {
+      this.log('warn', `retire ${key}: archive refused: ${r.message}`);
+      return {};
+    }
+    const archivedAt = (r.value as SessionArchiveAnswer).archivedAt;
+    const at = archivedAt !== undefined ? { archivedAt } : {};
+    const place = this.placeRecord(key);
+    if (!place?.pane || !parsePlacedInstance(place.instance)) return at;
+    if (this.liveTurns.has(key)) {
+      this.closeAfterTurn.add(key);
+      return { ...at, close: { state: 'pending', message: 'the tab closes when the running turn ends' } };
+    }
+    const c = await this.withArchiveClose(r, key, true, by, {});
+    const close = (c.value as SessionArchiveAnswer).close;
+    return { ...at, ...(close ? { close } : {}) };
+  }
+
+  /** The turn a session retired from has ended: close its tab, unless a message has put it back meanwhile. */
+  private closeRetired(key: string): void {
+    if (this.stopped || this.index.archivedAt(key) === undefined) return;
+    void this.closeSession(key, { why: 'archive' }, this.retireOrigin(key)).then(
+      (c) => {
+        if (!c.ok) this.log('warn', `retire ${key}: tab not closed: ${c.code}: ${c.message}`);
+      },
+      (e: unknown) => this.log('warn', `retire ${key}: tab not closed: ${(e as Error)?.message ?? String(e)}`),
+    );
+  }
+
+  /** The `session.retire` frame (LocalHost): the owner or a host retiring a session by key. */
+  sessionRetire(args: SessionRetireRequest, origin: Origin): Promise<Outcome> {
+    return this.retireSession(args, { origin });
+  }
+
   /**
    * Feature `session.adopt` (observe-only §15.2): adopt a hand-opened terminal agent on demand so
    * its transcript is projected (history first page, then live). Content crosses the executor link
@@ -13170,6 +13324,10 @@ ${a.summary}` }],
       case 'session.tell': {
         if (!check(SessionTellRequest, raw)) return badSchema(SessionTellRequest, raw);
         return nonRetryable(await this.listen.tell(origin, raw));
+      }
+      case 'session.retire': {
+        if (!check(SessionRetireRequest, raw)) return badSchema(SessionRetireRequest, raw);
+        return nonRetryable(await this.retireSession(raw, { origin, self: S }));
       }
       case 'session.ask': {
         if (!check(SessionAskRequest, raw)) return badSchema(SessionAskRequest, raw);

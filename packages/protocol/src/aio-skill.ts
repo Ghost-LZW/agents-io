@@ -25,12 +25,13 @@ In your shell; \`--json\` for JSON. \`aio --help\` lists everything else.
 - \`aio tell <session> <line>\`: one line, no answer expected.
 - \`aio tell owner <line>\`: a one-line letter to the owner (<=200 chars).
 - \`aio tell owner --kind problem <line>\`: tell the owner what is wrong with your task or environment.
-- \`aio ask <session> <line> --waiter me\`: a question (or listen for \`answer\` first).
+- \`aio ask <session> <line> --waiter me\`: a question.
 - \`aio session read <session>\`: a session's prompts and answers.
-- \`aio listen add --for tell,ask,session,answer --ttl 2h\`: be told (nothing comes before).
-- \`aio listen --once --wait --timeout 5m\`: the next item (blocks), naming its sender.
+- \`aio listen add --for tell,ask,session,answer --ttl 2h\`: be told.
+- \`aio listen --once --wait --timeout 5m\`: the next item, naming its sender.
 - \`aio listen status|stop <id>\`: your listeners.
 - \`aio timer set <delay> <note>\`: wake later.
+- \`aio retire <line>\`: work done or handed off: hand it on, retire.
 - \`aio rules list\`, \`aio rules add\`, \`aio rules remove <id>\`, \`aio rules test\`: rules for your own session.
 - \`aio machine down <m> --why <text> [--until 2h]\` before you take it down; \`aio machine up <m>\` after.
 

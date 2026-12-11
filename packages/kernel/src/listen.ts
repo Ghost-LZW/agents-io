@@ -252,6 +252,12 @@ export class KernelListen {
     return this.manager.enqueueRuleItem(input);
   }
 
+  /** The state of one listen item (`pending`, `delivered`, …); undefined when there is no such item. */
+  itemState(itemId: string): string | undefined {
+    const row = this.manager.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(itemId) as { state: string } | undefined;
+    return row?.state;
+  }
+
   /** Drop a pending listen item if not yet delivered or claimed in-flight. */
   dropPendingItem(itemId: string): boolean {
     return this.manager.dropPendingItem(itemId);

@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HarnessSettingsSchema, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -293,6 +293,15 @@ local ends (as the local principal)
   aio sessions  [--archived | --all] [--include-children] [--json]   (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is;
                                                                        archived ones are left out: --archived lists only them, --all every one)
+  aio retire    <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]
+                                                                      (a session whose work is done, wrapped up or handed off retires: the line
+                                                                       (<=200 chars, what was done and what is left) goes to --to, else its direct
+                                                                       upstream; a session must take it (its listener) within --timeout (2m) or it
+                                                                       goes to the owner's inbox and the session stays open; no upstream: write a
+                                                                       handoff file and pass --handoff <path or repo:path@commit>; then the session
+                                                                       is archived and its tab closed (after this turn); nothing is deleted;
+                                                                       --session: the owner retires a session by key; exit 0 retired or handing
+                                                                       off, 65 handoff_required/children_running/unknown_recipient, 77 forbidden)
   aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session agents-io started in a herdr tab: its agent ends and that tab
@@ -486,6 +495,7 @@ const EXAMPLES: Record<string, string[]> = {
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
   timers: ['aio timers', 'aio timers --session main --json', 'aio timers pause lt_1', 'aio timers resume standup --kind schedule'],
+  retire: ['aio retire "README switched to pnpm; nothing left"', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "round done" --handoff xm-entry:handoffs/agents-io.md@e594b28'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
@@ -718,6 +728,8 @@ export function parseCli(argv: string[]): CliArgs {
         target: { type: 'string' },
         via: { type: 'string' },
         body: { type: 'string' },
+        to: { type: 'string' },
+        handoff: { type: 'string' },
         ttl: { type: 'string' },
         note: { type: 'string' },
         max: { type: 'string' },
@@ -5246,7 +5258,12 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
       e.code === 'wait_cycle' ||
       e.code === 'not_answerable' ||
       e.code === 'pane_required' ||
-      e.code === 'unbound'
+      e.code === 'unbound' ||
+      e.code === 'handoff_required' ||
+      e.code === 'children_running' ||
+      e.code === 'unknown_recipient' ||
+      e.code === 'already_retiring' ||
+      e.code === 'archived'
     ) {
       return 65;
     }
@@ -5306,6 +5323,51 @@ async function tellCmd(a: CliArgs): Promise<number> {
   } finally {
     client.close();
   }
+}
+
+/**
+ * `aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]`
+ * (feature `session.retire`, INVARIANTS PL-13): settle the handoff, then archive the session and close its tab.
+ */
+async function retireCmd(a: CliArgs): Promise<number> {
+  const line = a.rest.join(' ').trim();
+  if (!line) throw new ConfigError('usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]');
+  const timeout = str(a, 'timeout');
+  const timeoutMs = timeout !== undefined ? parseDuration(timeout) : undefined;
+  let client: LocalClient;
+  try {
+    client = await connectReach(a);
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
+  try {
+    const r = await client.retire({
+      line,
+      ...(str(a, 'session') !== undefined ? { sessionKey: str(a, 'session')! } : {}),
+      ...(str(a, 'to') !== undefined ? { to: str(a, 'to')! } : {}),
+      ...(str(a, 'handoff') !== undefined ? { handoff: str(a, 'handoff')! } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+    if (a.values.json) print(r);
+    else console.log(retireLine(r));
+    return 0;
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
+/** One line saying what `aio retire` did. */
+export function retireLine(r: SessionRetireAnswer): string {
+  const to = r.handoff.to === 'owner' ? "the owner's inbox" : r.handoff.to;
+  if (r.state === 'handing_off')
+    return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
+  const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
+  const close = r.close ? `; tab ${r.close.state}${r.close.message ? ` (${r.close.message})` : ''}` : '';
+  return `retired ${r.sessionKey}: ${handed}; archived${close}`;
 }
 
 /**
@@ -7559,7 +7621,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionRetireAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "state",
+    "handoff"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "retired",
+          "type": "string"
+        },
+        {
+          "const": "handing_off",
+          "type": "string"
+        }
+      ]
+    },
+    "handoff": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "to",
+        "basis",
+        "delivery"
+      ],
+      "properties": {
+        "to": {
+          "type": "string"
+        },
+        "basis": {
+          "anyOf": [
+            {
+              "const": "to",
+              "type": "string"
+            },
+            {
+              "const": "upstream",
+              "type": "string"
+            },
+            {
+              "const": "no_upstream",
+              "type": "string"
+            }
+          ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "const": "inbox",
+              "type": "string"
+            },
+            {
+              "const": "delivered",
+              "type": "string"
+            },
+            {
+              "const": "queued",
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "type": "string"
+            }
+          ]
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "pointer": {
+          "type": "string"
+        }
+      }
+    },
+    "timeoutMs": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "archivedAt": {
+      "type": "number"
+    },
+    "close": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "const": "closed",
+              "type": "string"
+            },
+            {
+              "const": "not_running",
+              "type": "string"
+            },
+            {
+              "const": "closing",
+              "type": "string"
+            },
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "const": "skipped",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "type": "string"
+            }
+          ]
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

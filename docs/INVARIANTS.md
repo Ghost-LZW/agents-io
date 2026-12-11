@@ -1723,6 +1723,13 @@
   4. 守护进程本机的窗格由本机执行端子进程启动：它的配置由守护进程每次启动时按自己的这一段写（`file` 的 `~/` 在那里展开），手改子进程的配置会被覆盖。
   5. 编号：并行的另一份设计说明也可能要新不变量编号，合并时定。
 
+### PL-13 会话只在做完、收尾完或交接出去之后退休：先把交接落到一个持久的地方，再收起、关标签页；交接没人接就不退休，交到主人收件箱
+
+- **承诺**（feature `session.retire`，`docs/design/retire/`，2026-12-11 主人裁定）：`session.retire`（会话自己经 pass 或执行端 reach socket 调，或主人、宿主按键调）先结算交接，再收起会话（`archiveSession`，PL-11）并关掉 agents-io 为它开的 herdr 标签页（`closeSession`，PL-9；从它自己正在跑的一轮里退休时，在那一轮 `turn.completed` 之后关，期间有输入把它放回去就不关）。交给谁：`to`，否则会话的直接上游（`resolveSessionUpstream`）。主人（上游是主人或 `to: "owner"`）：主人收件箱里一封信（`code: "tell"`，按主人的 IO 规则送），写进去就算结算；没有上游时必须带 `handoff` 指针（交接文件），否则 `handoff_required`、什么都不做。一个会话：一条 tell（`body` 带指针），那个会话的监听拿走它（`listen_items.state = 'delivered'`）才算结算，答复 `handing_off`；`timeoutMs`（缺省 2 分钟，5 秒到 15 分钟）内没拿走就撤回那条 tell（交接不会同时在两处）、给主人收件箱写一封说明没人接的信，会话**不收起、不关**。会话只能退休自己（别的键 `forbidden`）；还在等它派出去的会话时 `children_running`；正在交接时 `already_retiring`；已收起 `archived`。从不删除任何东西。
+- **实现**：`packages/kernel/src/gateway.ts` `retireSession`、`retireLetter`、`retireNow`、`closeRetired`、`retireOrigin`、`retiring`、`closeAfterTurn`、`serveSessionRpc`（`session.retire`）、`sessionRetire`；`packages/kernel/src/listen.ts` `itemState`；`packages/protocol/src/reach.ts` `SessionRetireFields`；`packages/protocol/src/client.ts` `SessionRetireAnswer`；`packages/kernel/src/client-methods.ts`、`packages/kernel/src/client.ts` `retire`；`packages/daemon/src/cli.ts` `retireCmd`；`packages/executor/src/reach-cli.ts` `retire`。
+- **测试**：标签 `#PL-13`；`packages/daemon/test/session-retire.test.ts`（上游是主人：信进收件箱、收起；只能退休自己；行超长；还在等派出去的会话时拒绝；没有上游时要指针；交给会话：答 `handing_off`、再来一次 `already_retiring`、对方拿走之后收起；没人接：到时撤回、主人收到信、会话仍开着、对方队列里不剩；主人按键退休、已收起、不存在、没给键）。
+- **状态**：部分覆盖。退休后关标签页（含「这一轮结束后再关」）只经已有的 `closeSession` 路径，没有用带窗格的执行端测；正在交接与「这一轮之后再关」只在内存里，守护进程重启会忘掉（会话保持开着，交出去的 tell 仍在对方那里）。
+
 ## 13. 机密与本地边界（SE）
 
 ### HC-8 Claude Code 一轮中途的空闲期限：没有副作用时换模型接着跑，有副作用时如实结束（原编号 HC-3b）

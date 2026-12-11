@@ -132,6 +132,8 @@ import type {
   SessionConfigSet,
   SessionsPastAnswer,
   SessionArchiveAnswer,
+  SessionRetireAnswer,
+  SessionRetireRequest,
   SessionCloseAnswer,
   ArchivedFilter,
   SessionsPastQuery,
@@ -719,6 +721,17 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}), ...(o.close !== undefined ? { close: o.close } : {}), ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionArchiveAnswer;
+  }
+
+  /**
+   * Retire a session (`session.retire`, feature `session.retire`, PL-13): settle its handoff, then
+   * archive it and close its tab. From a session's own connection it retires that session; the owner
+   * names one (`sessionKey`). A refusal throws a `CommandError` with its code and `detail`.
+   */
+  async retire(req: SessionRetireRequest): Promise<SessionRetireAnswer> {
+    const r = (await this.request({ type: 'session.retire', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionRetireAnswer;
   }
 
   /**
