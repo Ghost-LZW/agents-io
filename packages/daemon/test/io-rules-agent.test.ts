@@ -791,7 +791,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     await until(() => chatChannel.sent[0]!.edits.length === 1, 3000);
   }, 15_000);
 
-  it('Safety & refusal matrix: RQ-6 high-risk/permissions, secret blocking & observe redaction, self-answer, allow_session/native, observed screen, forbidden targets, unavailable target, and listen.next puller protection #IR-3 #IR-4 #RQ-6 #RQ-8 #RF-16 #ID-10', async () => {
+  it('Safety & refusal matrix: RQ-6 high-risk/permissions, secret blocking & observe redaction, self-answer, allow_session/native, forbidden targets, unavailable target, and listen.next puller protection #IR-3 #IR-4 #RQ-6 #RQ-8 #RF-16 #ID-10', async () => {
     const helperSeenPrompts: string[] = [];
     const observerSeenTexts: string[] = [];
     let helperClient!: LocalClient;
@@ -936,7 +936,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
             id: 'wide-helper',
             on: ['request'],
             when: {
-              sessions: ['s:worker-high', 's:observed-screen', 's:worker-guards'],
+              sessions: ['s:worker-high', 's:worker-guards'],
               kinds: ['tool_approval', 'file_change', 'question', 'elicitation'],
               maxRisk: 'medium',
             },
@@ -989,7 +989,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     ({ client: helperClient, token: helperToken } = await connectSessionClient(w, 's:helper', 'helper-agent'));
     ({ client: selfClient, token: selfToken } = await connectSessionClient(w, 's:worker-self', 'worker-agent'));
 
-    // 1) `rules.add` validation refuses `maxRisk: 'high'`, `kinds: ['permissions']`, and forbidden targets (`run:*`, observed, shared, isolated)
+    // 1) `rules.add` validation refuses `maxRisk: 'high'`, `kinds: ['permissions']`, and forbidden targets (`run:*`, shared, isolated)
     await expect(
       owner.rulesAdd({
         on: ['request'],
@@ -1052,17 +1052,15 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
 
-    // Observed screen card stays human-only and cannot be targeted for `standing: 'answer'`.
+    // A followed terminal is not a forbidden target (decision 68): `standing: 'answer'` to it is taken.
     await owner.input('s:observed-screen', 'open observed');
     await until(() => w.gw.hub.snapshot('s:observed-screen').pendingRequests.length === 1, 3000);
-    expect(w.gw.hub.snapshot('s:observed-screen').pendingRequests[0]!.resolver?.kind).toBe('human');
-    await expect(
-      owner.rulesAdd({
-        on: ['request'],
-        when: { agents: ['worker-agent'] },
-        steps: [{ target: { kind: 'agent', sessionKey: 's:observed-screen' }, standing: 'answer' }],
-      }),
-    ).rejects.toMatchObject({ code: 'bad_request' });
+    const obsTarget = await owner.rulesAdd({
+      on: ['request'],
+      when: { sessions: ['s:nobody'] },
+      steps: [{ target: { kind: 'agent', sessionKey: 's:observed-screen' }, standing: 'answer' }],
+    });
+    await owner.rulesRemove(obsTarget.rule.id);
 
     // 2) High-risk, permissions, and `secret: true` questions stay human-only on `answer`, while `secret: true` on `observe` is redacted!
     await owner.input('s:worker-high', 'run high risk + secret');
@@ -1123,7 +1121,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     expect(w.gw.hub.snapshot('s:worker-iso-del').pendingRequests[0]!.resolver?.kind).toBe('human');
     expect(w.gw.hub.log.read('s:deliv-isolated', 0).some((e) => e.body.t === 'input.admitted')).toBe(false);
 
-    // Before `s:worker-guards` fires, verify `helperSeenPrompts` is still empty (high-risk, secret, observed, self never woke helper).
+    // Before `s:worker-guards` fires, verify `helperSeenPrompts` is still empty (high-risk, secret, self never woke helper).
     expect(helperSeenPrompts).toEqual([]);
 
     // 5) `allow_session` and `native` decisions refused (`decision_not_allowed`, CLI `--always` exits 65)
@@ -2229,5 +2227,147 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
       { byOverride: { kind: 'agent', id: 'agent:helper-agent', where: 'rule:rule-adopt', ruleId: 'rule-adopt' }, expectedTurnKey: 'wrong-turn-key' },
     );
     expect(wrongTurnRes).toMatchObject({ ok: false, reason: 'grant_expired' });
+  });
+
+  it('A followed terminal and a pane session take agent answers as any session does: the answer is pressed in the pane, a hand-opened terminal may answer, high-risk stays human (decision 68) #IR-3 #RQ-6 #RQ-8', async () => {
+    const TERM_OBSERVE = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript' } as const;
+    const decisions = new Map<string, Decision>();
+    const termDelPrompts: string[] = [];
+    const helperPrompts: string[] = [];
+
+    const script: FakeTurnScript = async (t) => {
+      const sk = sessionKeyOf(t);
+      const text = promptTextOf(t);
+      // A terminal a person opened (no `origin: 'pane'`) and one the host opened in a pane (`origin: 'pane'`).
+      if (sk === 's:term' || sk === 's:term-del') t.emit({ t: 'session.bound', nativeId: `nat-${sk}`, observe: TERM_OBSERVE });
+      if (sk === 's:pane') t.emit({ t: 'session.bound', nativeId: 'nat-pane', observe: { ...TERM_OBSERVE, origin: 'pane' } });
+
+      const ask = async (shapes: Array<BodyOf<'request.opened'>>) => {
+        for (const b of shapes) t.emit(b);
+        await Promise.all(shapes.map(async (b) => decisions.set(b.requestId, await t.waitDecision(b.requestId))));
+      };
+      const question = (requestId: string): BodyOf<'request.opened'> => ({
+        t: 'request.opened',
+        requestId,
+        kind: 'question',
+        title: `Pick a ring (${requestId})`,
+        risk: {},
+        questions: [{ id: 'ring', text: 'Which ring?', options: [{ label: 'canary' }, { label: 'staging' }] }],
+        allowedDecisions: ['answer', 'deny'],
+        allowAlways: false,
+        defaultDeny: false,
+      });
+
+      if (sk === 's:term' && text.includes('ask low')) return ask([question('term-q-1')]);
+      if (sk === 's:term' && text.includes('ask high')) {
+        return ask([
+          { t: 'request.opened', requestId: 'term-hr-elev', kind: 'file_change', title: 'Elevated edit', risk: { writes: true, elevated: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: false },
+          { t: 'request.opened', requestId: 'term-hr-perm', kind: 'permissions', title: 'Network perm', risk: { elevated: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true },
+        ]);
+      }
+      if (sk === 's:pane' && text.includes('ask low')) return ask([question('pane-q-1')]);
+      if (sk === 's:term-del' && !text.includes('boot')) {
+        termDelPrompts.push(text);
+        await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
+        return;
+      }
+      if (sk === 's:helper') {
+        helperPrompts.push(text);
+        await new Promise<void>((r) => t.signal.addEventListener('abort', () => r(), { once: true }));
+        return;
+      }
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    };
+
+    const w = await daemon({
+      script,
+      policy: {
+        resolve: async () => ({ kind: 'human', principals: ['fake:alice', 'local:me'], routes: [] }),
+      },
+      raw: {
+        policy: { owners: ['fake:alice', 'local:me'] },
+        agents: { 'worker-agent': { harness: 'claude-code' }, 'helper-agent': { harness: 'claude-code' } },
+        defaultAgent: 'worker-agent',
+        rules: [
+          {
+            id: 'pane-helper',
+            on: ['question'],
+            when: { sessions: ['s:pane'] },
+            steps: [{ after: '0s', target: { kind: 'agent', sessionKey: 's:helper' }, standing: 'answer', timeout: '30s' }],
+          },
+        ],
+      },
+    });
+    const owner = await w.client();
+    for (const [sk, ag] of [
+      ['s:term', 'worker-agent'],
+      ['s:pane', 'worker-agent'],
+      ['s:term-del', 'helper-agent'],
+      ['s:helper', 'helper-agent'],
+    ] as const) {
+      await owner.createSession({ sessionKey: sk, agent: ag });
+    }
+    const { client: termDelClient } = await connectSessionClient(w, 's:term-del', 'helper-agent');
+    const { client: helperClient } = await connectSessionClient(w, 's:helper', 'helper-agent');
+
+    // The answering agent is a terminal a person opened: it follows it, and `rules.add` takes it.
+    await owner.input('s:term-del', 'boot');
+    await until(() => w.gw.hub.log.read('s:term-del', 0).some((e) => e.body.t === 'turn.completed'), 3000);
+    const added = await owner.rulesAdd({
+      id: 'term-answers-term',
+      on: ['request'],
+      when: { sessions: ['s:term'], kinds: ['question', 'file_change'], maxRisk: 'medium' },
+      steps: [{ target: { kind: 'agent', sessionKey: 's:term-del' }, standing: 'answer', timeout: '30s' }],
+    });
+    expect(added.rule.id).toBe('term-answers-term');
+
+    const resolvedBody = (sk: string, requestId: string) =>
+      w.gw.hub.log
+        .read(sk, 0)
+        .find((e) => e.body.t === 'request.resolved' && (e.body as BodyOf<'request.resolved'>).requestId === requestId)
+        ?.body as BodyOf<'request.resolved'> | undefined;
+
+    // (a) A low-risk screen card of the hand-opened terminal goes to the agent the rule names; that agent
+    // (itself a hand-opened terminal) is typed the request, and its answer is pressed in the asking pane.
+    await owner.input('s:term', 'ask low');
+    await until(() => w.gw.hub.snapshot('s:term').pendingRequests.some((r) => r.requestId === 'term-q-1'), 3000);
+    expect(w.gw.hub.snapshot('s:term').pendingRequests.find((r) => r.requestId === 'term-q-1')!.resolver?.kind).toBe('agent');
+    await until(() => termDelPrompts.some((p) => p.includes('Pick a ring (term-q-1)')), 3000);
+    await termDelClient.command({
+      type: 'resolve',
+      sessionKey: 's:term',
+      requestId: 'term-q-1',
+      decision: { kind: 'answer', answers: { ring: 'canary' } },
+    } as ClientCommand);
+    await until(() => decisions.has('term-q-1'), 3000);
+    expect(decisions.get('term-q-1')).toEqual({ kind: 'answer', answers: { ring: 'canary' } });
+    expect(resolvedBody('s:term', 'term-q-1')?.by).toMatchObject({ kind: 'agent' });
+
+    // (a) The same for a pane the host opened, answered by a hosted agent.
+    await owner.input('s:pane', 'ask low');
+    await until(() => helperPrompts.some((p) => p.includes('Pick a ring (pane-q-1)')), 3000);
+    await helperClient.command({
+      type: 'resolve',
+      sessionKey: 's:pane',
+      requestId: 'pane-q-1',
+      decision: { kind: 'answer', answers: { ring: 'staging' } },
+    } as ClientCommand);
+    await until(() => decisions.has('pane-q-1'), 3000);
+    expect(decisions.get('pane-q-1')).toEqual({ kind: 'answer', answers: { ring: 'staging' } });
+    expect(resolvedBody('s:pane', 'pane-q-1')?.by).toMatchObject({ kind: 'agent' });
+
+    // (c) High-risk and permissions cards of the same terminal stay with a person.
+    const promptsBefore = termDelPrompts.length;
+    await owner.input('s:term', 'ask high');
+    await until(() => w.gw.hub.snapshot('s:term').pendingRequests.length === 2, 3000);
+    for (const r of w.gw.hub.snapshot('s:term').pendingRequests) {
+      expect(r.resolver?.kind, `${r.requestId} must stay human-only`).toBe('human');
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    expect(termDelPrompts.length).toBe(promptsBefore);
+    for (const id of ['term-hr-elev', 'term-hr-perm']) {
+      await owner.command({ type: 'resolve', sessionKey: 's:term', requestId: id, decision: { kind: 'deny' } });
+    }
+    await until(() => decisions.has('term-hr-elev') && decisions.has('term-hr-perm'), 3000);
   });
 });
