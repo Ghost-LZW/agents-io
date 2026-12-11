@@ -2337,11 +2337,13 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
         ?.body as BodyOf<'request.resolved'> | undefined;
 
     // (a) A low-risk screen card of the hand-opened terminal goes to the agent the rule names; that agent
-    // (itself a hand-opened terminal) is typed the request, and its answer is pressed in the asking pane.
+    // (itself a terminal the host follows) receives the request as it takes any item, by `listen.next`
+    // (`aio answer` from a terminal, RF-17), and its answer is pressed in the asking pane.
     await owner.input('s:term', 'ask low');
     await until(() => w.gw.hub.snapshot('s:term').pendingRequests.some((r) => r.requestId === 'term-q-1'), 3000);
     expect(w.gw.hub.snapshot('s:term').pendingRequests.find((r) => r.requestId === 'term-q-1')!.resolver?.kind).toBe('agent');
-    await until(() => termDelPrompts.some((p) => p.includes('Pick a ring (term-q-1)')), 3000);
+    const pulled = await termDelClient.listenNext({ target: 's:term-del', waitMs: 3000, once: true });
+    expect(pulled.items.map((i) => `${i.summary}\n${i.body ?? ''}`).join('\n')).toContain('term-q-1');
     await termDelClient.command({
       type: 'resolve',
       sessionKey: 's:term',
@@ -2374,6 +2376,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     }
     await new Promise((r) => setTimeout(r, 100));
     expect(termDelPrompts.length).toBe(promptsBefore);
+    expect((await termDelClient.listenNext({ target: 's:term-del', waitMs: 0, once: true })).items).toEqual([]);
     for (const id of ['term-hr-elev', 'term-hr-perm']) {
       await owner.command({ type: 'resolve', sessionKey: 's:term', requestId: id, decision: { kind: 'deny' } });
     }
