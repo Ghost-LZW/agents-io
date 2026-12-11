@@ -93,10 +93,13 @@ describe('live-state preflight snapshot', () => {
       log.close();
     }
 
-    // Nobody has it open (no sidecars): nothing to pin, SQLite's copy of the quiet file.
-    expect(existsSync(`${live}-wal`)).toBe(false);
-    const quiet = await snapshotSqliteFile(live, join(dir, 'preflight', 'quiet', 'log.sqlite'));
+    // Nobody has it open (no sidecars): nothing to pin, SQLite's copy of the quiet file, and no sidecar made.
+    const quietPath = join(dir, 'quiet.sqlite');
+    new SqliteSessionLog({ path: quietPath }).close();
+    expect(existsSync(`${quietPath}-wal`)).toBe(false);
+    const quiet = await snapshotSqliteFile(quietPath, join(dir, 'preflight', 'quiet', 'log.sqlite'));
     expect(quiet.method).toBe('backup');
-    expect(existsSync(`${live}-wal`)).toBe(false);
+    expect(existsSync(`${quietPath}-wal`)).toBe(false);
+    expect(existsSync(`${quietPath}-shm`)).toBe(false);
   }, 30_000);
 });
