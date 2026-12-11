@@ -23,7 +23,7 @@ export const KERNEL_COMMANDS: readonly KernelCommand[] = [
   { names: ['status'], help: '/status — this conversation: session, agent, harness, model, what runs, what waits' },
   { names: ['stop'], help: '/stop [--clear] — stop the running turn (--clear also drops what is queued)' },
   { names: ['steer'], help: '/steer <text> — add to the running turn instead of queueing' },
-  { names: ['answer'], help: '/answer <question-code> <answer> — answer a native Codex / Claude Code question' },
+  { names: ['answer'], help: '/answer <question-code> <answer> — answer a harness’s native question' },
   { names: ['new'], help: '/new [@agent] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--pane | --pane-required | --headless] [title] — a new topic (with @agent: talk to that agent from now on; --on alone lists the machines; --pane: its own terminal UI in a new herdr tab there)' },
   { names: ['topics', 'switch'], help: '/topics, /switch <n> — list topics, go back to one' },
   { names: ['tui'], help: '/tui — how to open this session in the harness’s own terminal UI' },

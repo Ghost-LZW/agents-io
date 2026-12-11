@@ -571,13 +571,22 @@ describe('session.create aliases (feature session.create.aliases)', () => {
 
 
 describe('session.create settings (features harness.settings, settings.defaults, session.create.settings)', () => {
+  it('a kind known by an instance here (its kind or ACP flavor, on any machine) publishes no schema; a name no instance has is no harness kind here, whatever the name #HS-1', async () => {
+    const box = boxA();
+    box.machine.instances = [...(box.machine.instances ?? []), { target: 'synth', kind: 'acp', flavor: 'synth-acp' }];
+    const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    expect((await frame(c, { type: 'harness.settings', kind: 'synth-acp' })).value).toEqual({ kind: 'synth-acp', none: 'synth-acp publishes no schema of its settings; a session sets any of its keys by name' });
+    expect((await frame(c, { type: 'harness.settings', kind: 'agy' })).value).toEqual({ kind: 'agy', none: 'no harness kind agy here' });
+    expect((await frame(c, { type: 'harness.settings', kind: 'gemini' })).value).toEqual({ kind: 'gemini', none: 'no harness kind gemini here' });
+  });
+
   it('a harness\'s settings from its own schema; defaults saved at three scopes and the session\'s own merged into every turn\'s run, the most specific winning; a key set nowhere is not written #session.create.settings #settings.defaults #HS-1', async () => {
     const w = await daemon({ raw: raw(), harnessRegistry: builtinHarnesses });
     const c = await w.client();
     const schema = await frame(c, { type: 'harness.settings', kind: 'claude-code' });
     expect(schema.ok).toBe(true);
     expect((schema.value as { schema: { settings: { key: string }[] } }).schema.settings.some((s) => s.key === 'permissions.defaultMode')).toBe(true);
-    expect((await frame(c, { type: 'harness.settings', kind: 'agy' })).value).toMatchObject({ kind: 'agy', none: expect.stringContaining('publishes no schema') });
     expect((await frame(c, { type: 'settings.defaults' })).value).toEqual({ defaults: {} });
     const save = async (scope: Record<string, string>, where: string, key: string, value?: unknown) => {
       const r = await frame(c, { type: 'settings.defaults.set', scope, kind: 'claude-code', in: where, key, ...(value !== undefined ? { value } : {}) });
