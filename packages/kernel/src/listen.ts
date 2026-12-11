@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   roleAddress,
+  ROLE_ADDRESS_PREFIX,
   roleOfAddress,
   LISTEN_KINDS,
   LETTER_KINDS,
@@ -347,6 +348,7 @@ export class KernelListen {
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
     // A role address (SI-12): the session holding the role now; none: held for the role until one does.
     const label = f.target !== 'owner' ? roleOfAddress(f.target) : undefined;
+    if (label === undefined && f.target.startsWith(ROLE_ADDRESS_PREFIX)) return ok({ delivery: 'unknown_recipient', reason: `target ${JSON.stringify(f.target)} names no role (write role:<label>)` } satisfies SessionTellResult);
     if (label !== undefined) {
       const r = this.d.resolveRole?.(label);
       if (!r) return ok({ delivery: 'unknown_recipient', reason: `${f.target} names no role (a role is a label of 1 to 40 characters)` } satisfies SessionTellResult);
@@ -565,6 +567,9 @@ export class KernelListen {
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
     const label = roleOfAddress(f.target);
+    if (label === undefined && f.target.startsWith(ROLE_ADDRESS_PREFIX)) {
+      return ok({ delivery: 'unknown_recipient', requestId: f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`, reason: `target ${JSON.stringify(f.target)} names no role (write role:<label>)` } satisfies SessionAskResult);
+    }
     if (label !== undefined) {
       const r = this.d.resolveRole?.(label);
       const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
