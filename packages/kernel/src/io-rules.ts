@@ -250,6 +250,12 @@ function overriddenEnabled(own: boolean, row: StoredIoRuleRow | undefined): bool
   return row.enabled === 1;
 }
 
+/** The machine state a machine notice's code names (`machine.maintenance` -> `maintenance`), if any. */
+function machineStateOfCode(code: string): MachineStateKind | undefined {
+  const s = code.startsWith('machine.') ? code.slice('machine.'.length) : '';
+  return s === 'maintenance' || s === 'ready' ? s : undefined;
+}
+
 function isRuleActive(rule: IoRule, now: number): boolean {
   if (!rule.enabled) return false;
   if (rule.revokedAt !== undefined) return false;
@@ -2380,11 +2386,14 @@ export class IoRuleEngine implements RequestScheduleDriver {
     }
 
     const letterKind = args.notice.block.event === 'notice' ? args.notice.block.letterKind : undefined;
+    // A machine's notice says the state it went into in its code (`machine.maintenance`, `machine.ready`).
+    const machineState = args.category === 'machine' && noticeCode !== undefined ? machineStateOfCode(noticeCode) : undefined;
     const { channelSteps } = this.planNotice({
       category: args.category,
       sessionKey: args.sessionKey,
       ...(noticeCode !== undefined ? { noticeCode } : {}),
       ...(letterKind !== undefined ? { letterKind } : {}),
+      ...(machineState !== undefined ? { machineState } : {}),
       critical: args.critical,
       ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
       ...(args.notice.wait !== null ? { fromWait: true } : {}),

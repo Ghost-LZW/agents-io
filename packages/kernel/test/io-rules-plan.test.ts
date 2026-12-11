@@ -1994,7 +1994,7 @@ describe('io-rules-plan', () => {
     const ok = validateRuleDraft({
       on: ['machine'],
       when: { kinds: ['ready'] },
-      steps: [{ target: { kind: 'affected' } }, { target: { kind: 'channel', channel: 'fake' } }],
+      steps: [{ target: { kind: 'affected' } }, { target: { kind: 'inbox' } }],
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value.steps[0]).toEqual({ after: 0, target: { kind: 'affected' }, standing: 'observe' });

@@ -12028,7 +12028,8 @@ ${a.summary}` }],
     const code = `machine.${state}`;
     const ts = Date.now();
     const eventId = `machine:${machine}:${state}:${ts}`;
-    const affected = this.machineAffectedSessions(machine);
+    // The session that set it knows: it is not told what it did itself.
+    const affected = this.machineAffectedSessions(machine).filter((k) => k !== by);
     const planned = this.ioRuleEngine.planNotice({
       category: 'machine',
       noticeCode: code,
