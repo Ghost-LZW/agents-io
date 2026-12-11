@@ -2346,6 +2346,13 @@
 - **测试**：标签 `#EU-5`；`packages/protocol/test/exec-wire.test.ts`; `harness/remote/test/executor-update.e2e.test.ts`.
 - **状态**：已覆盖。
 
+### EU-6 A slow machine is not a failed update
+
+- **承诺**：How long staging or checking a release takes is not a verdict on it. While a keeper control command runs, the keeper sends a `working` progress frame every 10 s (`KEEPER_HEARTBEAT_MS`), so a client's idle deadline measures a silent keeper, never a slow step; the steps themselves are bounded only against hanging (probe 60 s, check 120 s, unpack 10 min). A check killed at its deadline answers `check_timeout` and does not quarantine the version. When the executor's update connection to the keeper goes silent or drops anyway (a keeper that predates heartbeats), it follows the keeper's state (`HostSlotsStatus.op`, the active slot's version, `failed[]`) to the outcome within a budget sized to the bundle, and keeps telling the host it is staging meanwhile. A retry resumes: the executor keeps the verified bundle until the keeper has taken it, and `stageSlot` reuses a slot already staged from the same archive digest instead of unpacking again.
+- **实现**：`packages/keeper/src/control.ts` (`KEEPER_HEARTBEAT_MS`); `packages/keeper/src/stage.ts` (`reusableStagedSlot`, `DEFAULT_CHECK_TIMEOUT_MS`); `packages/keeper/src/supervisor.ts` (`getStatus().op`, no quarantine on `check_timeout`); `packages/executor/src/update-client.ts` (`applyThroughKeeper`, `awaitKeeperOutcome`).
+- **测试**：标签 `#EU-6`；`packages/keeper/test/control.test.ts`; `packages/keeper/test/stage.test.ts`; `packages/executor/test/update-client.test.ts`.
+- **状态**：已覆盖。
+
 ---
 
 ## 14c. Credential Proxy & Named-Secret Store（CP）

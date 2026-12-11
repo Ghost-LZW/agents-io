@@ -112,7 +112,7 @@ export interface StageSlotOptions {
   runCommand?: CommandRunner;
   /** Injectable fetch implementation for tests. */
   fetch?: FetchFn;
-  /** Timeout for probing version (default 15_000 ms). */
+  /** Timeout for probing version (default `DEFAULT_PROBE_TIMEOUT_MS`). */
   probeTimeoutMs?: number;
   /** Maximum archive download size in bytes (default 128 MiB). */
   maxBytes?: number;
@@ -191,6 +191,15 @@ export type SeedSlotResult =
       seedVersion: string;
       reason: 'current_is_same_or_newer';
     };
+
+/*
+ * Deadlines for the steps of staging and checking a release. A freshly unpacked release is cold: on a
+ * loaded machine with an on-access scanner, the first run of its entry point can take most of a minute.
+ * These bound a step that hangs, not a slow one; callers see progress while they run.
+ */
+export const DEFAULT_PROBE_TIMEOUT_MS = 60_000;
+export const DEFAULT_CHECK_TIMEOUT_MS = 120_000;
+export const DEFAULT_EXTRACT_TIMEOUT_MS = 600_000;
 
 export function defaultCommandRunner(
   command: string,
@@ -404,7 +413,7 @@ export async function probeSlotVersion(
   try {
     res = await run(command, [...prefixArgs, ...versionArgs], {
       cwd: resolvedRoot,
-      timeoutMs: opts.timeoutMs ?? 15_000,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
       env: { ...process.env, ...opts.env, AIO_SLOT_DIR: resolvedRoot },
     });
   } catch (err) {
@@ -1146,7 +1155,7 @@ async function extractTarballSafely(
 
   // 2. Extract into isolated temp directory.
   mkdirSync(destDir, { recursive: true, mode: 0o700 });
-  const extractRes = await run('tar', ['-xzf', tarballPath, '-C', destDir], { timeoutMs: 60_000 });
+  const extractRes = await run('tar', ['-xzf', tarballPath, '-C', destDir], { timeoutMs: DEFAULT_EXTRACT_TIMEOUT_MS });
   if (extractRes.exitCode !== 0) {
     throw new StageError(
       'invalid_source',
@@ -1582,6 +1591,31 @@ function swapDirectoryIntoSlot(slotsDir: string, slot: SlotId, stagedDir: string
 }
 
 /**
+ * The metadata of `slot` when it already holds a complete staging of the archive with `sha256` (the swap
+ * into the slot happens only after `slot.json` is written, so a slot with matching metadata is whole).
+ * A retry after a slow or interrupted update resumes from it instead of unpacking again.
+ */
+function reusableStagedSlot(
+  slotsDir: string,
+  slot: SlotId,
+  sha256: string,
+  profile: SlotProgramProfile,
+  manifestVersion: string | undefined,
+): SlotMetadata | null {
+  const meta = readSlotMeta(slotsDir, slot);
+  if (!meta || meta.sha256 !== sha256) return null;
+  if (manifestVersion && meta.version !== manifestVersion) return null;
+  try {
+    const dir = slotDir(slotsDir, slot);
+    verifyExtractedTree(dir);
+    if (resolveSlotEntry(dir, profile.entryCandidates) !== meta.entry) return null;
+  } catch {
+    return null;
+  }
+  return meta;
+}
+
+/**
  * Stage `<source>` (local dir, `.tar.gz`/`.tgz` file/URL, or manifest `.json` file/URL)
  * into `<slotsDir>/<targetSlot>/` without touching the other slot, and write `slot.json`.
  */
@@ -1623,13 +1657,26 @@ export async function stageSlot(
     }
   }
 
+  const resumeFrom = (sha: string): SlotMetadata | null => {
+    const staged = reusableStagedSlot(slotsDir, targetSlot, sha, profile, manifestVersion);
+    if (!staged) return null;
+    const meta: SlotMetadata = { ...staged, source, stagedAt: nowFn() };
+    writeSlotMeta(slotsDir, targetSlot, meta);
+    return meta;
+  };
+  const isArchive = isRemoteUrl(effectiveSource) || isTarballPath(effectiveSource);
+  if (isArchive && expectedSha) {
+    const resumed = resumeFrom(expectedSha);
+    if (resumed) return resumed;
+  }
+
   const workDir = join(slotsDir, `.stage.${targetSlot}.${process.pid}.${randomBytes(4).toString('hex')}`);
   let computedSha: string | undefined;
 
   try {
     let contentDir: string;
 
-    if (isRemoteUrl(effectiveSource) || isTarballPath(effectiveSource)) {
+    if (isArchive) {
       mkdirSync(workDir, { recursive: true, mode: 0o700 });
       let tarballPath: string;
       if (isRemoteUrl(effectiveSource)) {
@@ -1655,6 +1702,8 @@ export async function stageSlot(
           2,
         );
       }
+      const resumed = resumeFrom(computedSha);
+      if (resumed) return resumed;
 
       const extractDir = join(workDir, 'unpacked');
       // Always use real `tar` command for safe extraction; probeSlotVersion uses `run`.
@@ -1826,7 +1875,7 @@ export async function runPreflightCheck(
   try {
     res = await run(command, args, {
       cwd: dir,
-      timeoutMs: opts.timeoutMs ?? 30_000,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS,
       env: { ...process.env, ...opts.env, AIO_SLOT_DIR: dir },
     });
   } catch (err) {
@@ -1839,6 +1888,16 @@ export async function runPreflightCheck(
   }
 
   const parsed = parseJsonObject(res.stdout) ?? parseJsonObject(res.stderr);
+  if (res.exitCode === 124 && !parsed) {
+    // Killed at the deadline: says the machine was slow, not that the release is bad.
+    return {
+      ok: false,
+      exitCode: 124,
+      code: 'check_timeout',
+      reason: `pre-flight check did not finish within ${Math.round((opts.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS) / 1000)}s`,
+      version: meta?.version,
+    };
+  }
   const parsedMinReader =
     parsed && typeof parsed.minReaderVersion === 'number' ? parsed.minReaderVersion : meta?.minReaderVersion;
   const parsedSchema =

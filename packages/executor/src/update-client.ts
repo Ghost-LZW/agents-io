@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path';
 import {
   downloadToFile,
   KeeperControlClient,
+  KeeperControlError,
   sha256File,
 } from '@agents-io/keeper';
 import {
@@ -59,7 +60,30 @@ export interface ExecutorUpdateClientOptions {
   readonly fetchFn?: typeof fetch;
   /** Override per-chunk inactivity timeout for tests (defaults to `EXEC_UPDATE_LIMITS.chunkTimeoutMs`). */
   readonly chunkTimeoutMs?: number;
+  /** How long the keeper may stay silent on the update connection (default `KEEPER_IDLE_TIMEOUT_MS`). */
+  readonly keeperIdleTimeoutMs?: number;
+  /** How often to read the keeper's state after losing the update connection (default 2 s). */
+  readonly keeperPollMs?: number;
+  /** How long to wait on the keeper's state after losing the update connection (default sized to the bundle). */
+  readonly keeperWaitMs?: number;
 }
+
+/** A keeper sends a heartbeat every 10 s while it works; this much silence means it is not answering. */
+export const KEEPER_IDLE_TIMEOUT_MS = 60_000;
+
+/**
+ * How long to wait for a keeper that went silent (one that predates heartbeats, or a dropped
+ * connection) to finish an update, read from its state: ten minutes plus a minute per 4 MiB of bundle,
+ * which unpacks to several times its size and is scanned file by file on a loaded machine.
+ */
+export function keeperWaitBudgetMs(bundleBytes: number): number {
+  return 10 * 60_000 + Math.ceil(bundleBytes / (4 * 1024 * 1024)) * 60_000;
+}
+
+type KeeperOutcome =
+  | { ok: true; status?: HostSlotsStatus }
+  | { ok: false; message: string; status?: HostSlotsStatus }
+  | { draining: true };
 
 function isRegularFile(p: string): boolean {
   try {
@@ -85,8 +109,8 @@ export class ExecutorUpdateClient {
     });
   }
 
-  /** Remove stale `.part` and `.tar.gz` artifacts under `<stateDir>/updates/`. */
-  pruneStale(keepPath?: string): void {
+  /** Remove stale `.part` and `.tar.gz` artifacts under `<stateDir>/updates/`, except `keep`. */
+  pruneStale(...keep: string[]): void {
     if (!existsSync(this.updatesDir)) return;
     let entries: string[];
     try {
@@ -97,7 +121,7 @@ export class ExecutorUpdateClient {
     for (const name of entries) {
       if (!name.endsWith('.part') && !name.endsWith('.tar.gz')) continue;
       const p = join(this.updatesDir, name);
-      if (keepPath && resolve(p) === resolve(keepPath)) continue;
+      if (keep.some((k) => resolve(p) === resolve(k))) continue;
       try {
         rmSync(p, { force: true });
       } catch {
@@ -392,97 +416,36 @@ export class ExecutorUpdateClient {
 
     try {
       ensurePrivateDir(this.updatesDir, 'executor updates directory');
-      this.pruneStale(partPath);
+      this.pruneStale(partPath, archivePath);
 
-      let downloaded = false;
-      let httpsStalledDetail: string | undefined;
-      if (release.url) {
-        try {
-          await downloadToFile(release.url, partPath, this.o.fetchFn ?? fetch, {
-            allowInsecureHttp: false,
-            maxBytes: release.size,
-            idleTimeoutMs: EXEC_UPDATE_LIMITS.httpsIdleTimeoutMs,
-            onProgress: ({ bytesDone, bytesTotal, bytesPerSec }) => {
-              reportTransferProgress(bytesDone, bytesTotal ?? release.size, bytesPerSec);
-            },
-          });
-          if (statSync(partPath).size === release.size && sha256File(partPath) === release.sha256) {
-            downloaded = true;
-          } else {
-            rmSync(partPath, { force: true });
-          }
-        } catch (err) {
-          const tlsErr = describeTlsError(err, release.url);
-          const detail = tlsErr ? tlsErr.message : (err as Error).message;
-          if (/timed out/i.test(detail)) {
-            httpsStalledDetail = detail;
-          }
-          this.o.log(tlsErr ? 'warn' : 'info', `update: direct HTTPS fetch failed (${detail}); falling back to WebSocket transfer`);
-          rmSync(partPath, { force: true });
-        }
+      // A retry resumes: the bundle verified by an earlier attempt is still here.
+      const haveArchive =
+        isRegularFile(archivePath) &&
+        statSync(archivePath).size === release.size &&
+        sha256File(archivePath) === release.sha256;
+      if (!haveArchive) await this.fetchBundle(dialer, release, partPath, archivePath, reportTransferProgress);
+      else this.o.log('info', `update v${release.version}: reusing the bundle already downloaded`);
+
+      const outcome = await this.applyThroughKeeper(release, archivePath, opts);
+      if ('draining' in outcome) {
+        this.activeUpdate = undefined;
+        return;
       }
-
-      if (!downloaded) {
-        try {
-          await this.pullOverWs(dialer, release, partPath, reportTransferProgress);
-        } catch (wsErr) {
-          if (
-            httpsStalledDetail &&
-            !(wsErr instanceof UpdateTransferStalledError) &&
-            /disconnected|closed mid-transfer|link stopping/i.test((wsErr as Error).message)
-          ) {
-            throw new UpdateTransferStalledError(`update_transfer_stalled: ${httpsStalledDetail}`);
-          }
-          throw wsErr;
-        }
-      }
-
-      const finalSize = statSync(partPath).size;
-      if (finalSize !== release.size) {
-        rmSync(partPath, { force: true });
-        throw new Error(`downloaded bundle size mismatch (${finalSize} !== ${release.size})`);
-      }
-      const actualSha = sha256File(partPath);
-      if (actualSha !== release.sha256) {
-        rmSync(partPath, { force: true });
-        throw new Error(`downloaded bundle SHA-256 mismatch (${actualSha} !== ${release.sha256})`);
-      }
-
-      renameSync(partPath, archivePath);
-      try {
-        chmodSync(archivePath, 0o600);
-      } catch {
-        // Ignore on unsupported filesystems.
-      }
-
-      const client = new KeeperControlClient(this.o.keeper.socketPath, { commandHintPrefix: 'aio exec' });
-      const resp = await client.update(
-        {
-          source: archivePath,
-          sha256: release.sha256,
-          retry: opts.retry,
-          force: opts.force,
-          wait: false,
-        },
-        { timeoutMs: 60_000 },
-      );
-
-      rmSync(archivePath, { force: true });
-      if (!resp.ok) {
-        const msg = resp.error ?? 'keeper rejected update';
-        this.lastError = { version: release.version, message: msg };
+      if (!outcome.ok) {
+        this.o.log('warn', `update to v${release.version} failed: ${outcome.message}`);
+        this.lastError = { version: release.version, message: outcome.message };
         if (release.policy === 'automatic') this.autoFailedVersions.add(release.version);
         this.activeUpdate = undefined;
-        await this.emitCurrentStatus(resp.status);
+        await this.emitCurrentStatus(outcome.status);
         return;
       }
 
+      rmSync(archivePath, { force: true });
       this.activeUpdate = undefined;
       if (!this.draining) {
-        await this.emitCurrentStatus(resp.status);
+        await this.emitCurrentStatus(outcome.status);
       }
     } catch (err) {
-      rmSync(archivePath, { force: true });
       if (this.draining) {
         // Handover drain closed keeper.sock mid-call; do not misreport as failed.
         this.activeUpdate = undefined;
@@ -504,6 +467,172 @@ export class ExecutorUpdateClient {
       if (release.policy === 'automatic') this.autoFailedVersions.add(release.version);
       this.activeUpdate = undefined;
       await this.emitCurrentStatus();
+    }
+  }
+
+  /** Download and verify the bundle into `archivePath` (HTTPS first when offered, then the link). */
+  private async fetchBundle(
+    dialer: Dialer,
+    release: ExecReleaseOffer,
+    partPath: string,
+    archivePath: string,
+    reportTransferProgress: (bytesDone: number, bytesTotal: number, bytesPerSec: number) => void,
+  ): Promise<void> {
+    let downloaded = false;
+    let httpsStalledDetail: string | undefined;
+    if (release.url) {
+      try {
+        await downloadToFile(release.url, partPath, this.o.fetchFn ?? fetch, {
+          allowInsecureHttp: false,
+          maxBytes: release.size,
+          idleTimeoutMs: EXEC_UPDATE_LIMITS.httpsIdleTimeoutMs,
+          onProgress: ({ bytesDone, bytesTotal, bytesPerSec }) => {
+            reportTransferProgress(bytesDone, bytesTotal ?? release.size, bytesPerSec);
+          },
+        });
+        if (statSync(partPath).size === release.size && sha256File(partPath) === release.sha256) {
+          downloaded = true;
+        } else {
+          rmSync(partPath, { force: true });
+        }
+      } catch (err) {
+        const tlsErr = describeTlsError(err, release.url);
+        const detail = tlsErr ? tlsErr.message : (err as Error).message;
+        if (/timed out/i.test(detail)) {
+          httpsStalledDetail = detail;
+        }
+        this.o.log(tlsErr ? 'warn' : 'info', `update: direct HTTPS fetch failed (${detail}); falling back to WebSocket transfer`);
+        rmSync(partPath, { force: true });
+      }
+    }
+
+    if (!downloaded) {
+      try {
+        await this.pullOverWs(dialer, release, partPath, reportTransferProgress);
+      } catch (wsErr) {
+        if (
+          httpsStalledDetail &&
+          !(wsErr instanceof UpdateTransferStalledError) &&
+          /disconnected|closed mid-transfer|link stopping/i.test((wsErr as Error).message)
+        ) {
+          throw new UpdateTransferStalledError(`update_transfer_stalled: ${httpsStalledDetail}`);
+        }
+        throw wsErr;
+      }
+    }
+
+    const finalSize = statSync(partPath).size;
+    if (finalSize !== release.size) {
+      rmSync(partPath, { force: true });
+      throw new Error(`downloaded bundle size mismatch (${finalSize} !== ${release.size})`);
+    }
+    const actualSha = sha256File(partPath);
+    if (actualSha !== release.sha256) {
+      rmSync(partPath, { force: true });
+      throw new Error(`downloaded bundle SHA-256 mismatch (${actualSha} !== ${release.sha256})`);
+    }
+
+    renameSync(partPath, archivePath);
+    try {
+      chmodSync(archivePath, 0o600);
+    } catch {
+      // Ignore on unsupported filesystems.
+    }
+  }
+
+  /** Tell the host the update is still moving (the host's wait is an idle deadline too). */
+  private lastKeeperPulseAt = 0;
+  private pulseStaging(): void {
+    if (!this.activeUpdate || this.draining) return;
+    const now = Date.now();
+    if (now - this.lastKeeperPulseAt < 5_000) return;
+    this.lastKeeperPulseAt = now;
+    const status = this.o.keeper?.status();
+    const activeSlot = status?.activeSlot ?? undefined;
+    this.broadcastStatus({
+      managed: true,
+      state: this.activeUpdate.state,
+      targetVersion: this.activeUpdate.targetVersion,
+      ...(activeSlot ? { activeSlot } : {}),
+      ...(status?.keeperRestartNeeded !== undefined ? { keeperRestartNeeded: status.keeperRestartNeeded } : {}),
+      ...(this.activeUpdate.progress ? { progress: this.activeUpdate.progress } : {}),
+    });
+  }
+
+  /**
+   * Hand the verified bundle to the keeper and follow it to an outcome. The keeper streams progress
+   * while it stages and checks, however long that takes on a slow machine; when the connection goes
+   * silent or drops anyway (a keeper that predates heartbeats), the outcome is read from its state.
+   */
+  private async applyThroughKeeper(
+    release: ExecReleaseOffer,
+    archivePath: string,
+    opts: { retry: boolean; force: boolean },
+  ): Promise<KeeperOutcome> {
+    const keeper = this.o.keeper!;
+    const startedAt = Date.now();
+    const client = new KeeperControlClient(keeper.socketPath, { commandHintPrefix: 'aio exec' });
+    try {
+      const resp = await client.update(
+        {
+          source: archivePath,
+          sha256: release.sha256,
+          retry: opts.retry,
+          force: opts.force,
+          wait: false,
+        },
+        {
+          timeoutMs: this.o.keeperIdleTimeoutMs ?? KEEPER_IDLE_TIMEOUT_MS,
+          onProgress: (ev) => {
+            if (ev.event !== 'working') this.o.log('info', `update v${release.version}: ${ev.event}${ev.message ? `: ${ev.message}` : ''}`);
+            this.pulseStaging();
+          },
+        },
+      );
+      if (this.draining) return { draining: true };
+      if (!resp.ok) return { ok: false, message: resp.error ?? 'keeper rejected update', ...(resp.status ? { status: resp.status } : {}) };
+      return { ok: true, ...(resp.status ? { status: resp.status } : {}) };
+    } catch (err) {
+      if (this.draining) return { draining: true };
+      const lost = err instanceof KeeperControlError && (err.code === 'timeout' || err.code === 'connection_closed');
+      if (!lost) throw err;
+      this.o.log('info', `update v${release.version}: ${(err as Error).message}; following the keeper's state instead`);
+      return this.awaitKeeperOutcome(release.version, startedAt, this.o.keeperWaitMs ?? keeperWaitBudgetMs(release.size));
+    }
+  }
+
+  private async awaitKeeperOutcome(version: string, startedAt: number, waitMs: number): Promise<KeeperOutcome> {
+    const deadline = Date.now() + waitMs;
+    const pollMs = this.o.keeperPollMs ?? 2_000;
+    let last: HostSlotsStatus | undefined;
+    for (;;) {
+      if (this.draining) return { draining: true };
+      const status = await this.queryKeeperStatus();
+      if (status) {
+        last = status;
+        const failed = status.failed.find((f) => f.version === version && f.at >= startedAt);
+        if (failed) return { ok: false, message: `${failed.stage}: ${failed.reason}`, status };
+        const active = status.activeSlot ? status.slots[status.activeSlot] : undefined;
+        if (active?.version === version) return { ok: true, status };
+        const working = status.state !== 'steady' && status.state !== 'degraded';
+        // `op` is absent from keepers that predate it: those are followed until the deadline.
+        if (!working && status.op === null) {
+          return {
+            ok: false,
+            message: `the keeper finished the update to v${version} without applying it (see the keeper log)`,
+            status,
+          };
+        }
+      }
+      if (Date.now() >= deadline) {
+        return {
+          ok: false,
+          message: `the keeper did not finish the update to v${version} within ${Math.round(waitMs / 1000)}s`,
+          ...(last ? { status: last } : {}),
+        };
+      }
+      this.pulseStaging();
+      await new Promise((r) => setTimeout(r, pollMs));
     }
   }
 
