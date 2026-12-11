@@ -5940,6 +5940,4748 @@
       "type": "object",
       "required": [
         "t",
+        "bid",
+        "esid",
+        "gen",
+        "e"
+      ],
+      "properties": {
+        "t": {
+          "const": "eph",
+          "type": "string"
+        },
+        "bid": {
+          "pattern": "^b_[a-z2-7]{26}$",
+          "type": "string"
+        },
+        "esid": {
+          "pattern": "^e_[a-z2-7]{26}$",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "e": {
+          "type": "object",
+          "required": [
+            "ts",
+            "level",
+            "audience",
+            "durability",
+            "body"
+          ],
+          "properties": {
+            "ts": {
+              "type": "number"
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "parentItemId": {
+              "type": "string"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "const": "primary",
+                  "type": "string"
+                },
+                {
+                  "const": "detail",
+                  "type": "string"
+                },
+                {
+                  "const": "debug",
+                  "type": "string"
+                }
+              ]
+            },
+            "audience": {
+              "anyOf": [
+                {
+                  "const": "answer",
+                  "type": "string"
+                },
+                {
+                  "const": "commentary",
+                  "type": "string"
+                },
+                {
+                  "const": "status",
+                  "type": "string"
+                },
+                {
+                  "const": "approval",
+                  "type": "string"
+                },
+                {
+                  "const": "internal",
+                  "type": "string"
+                }
+              ]
+            },
+            "durability": {
+              "anyOf": [
+                {
+                  "const": "durable",
+                  "type": "string"
+                },
+                {
+                  "const": "ephemeral",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "state"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.state",
+                      "type": "string"
+                    },
+                    "state": {
+                      "anyOf": [
+                        {
+                          "const": "idle",
+                          "type": "string"
+                        },
+                        {
+                          "const": "running",
+                          "type": "string"
+                        },
+                        {
+                          "const": "requires_action",
+                          "type": "string"
+                        },
+                        {
+                          "const": "stalled",
+                          "type": "string"
+                        },
+                        {
+                          "const": "error",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "inputId",
+                    "disposition"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "input.admitted",
+                      "type": "string"
+                    },
+                    "inputId": {
+                      "type": "string"
+                    },
+                    "disposition": {
+                      "anyOf": [
+                        {
+                          "const": "new_turn",
+                          "type": "string"
+                        },
+                        {
+                          "const": "steer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "queued",
+                          "type": "string"
+                        },
+                        {
+                          "const": "observe_only",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "principalId": {
+                      "type": "string"
+                    },
+                    "input": {
+                      "type": "object",
+                      "required": [
+                        "inputId",
+                        "origin",
+                        "content",
+                        "replyRoute",
+                        "channelContext"
+                      ],
+                      "properties": {
+                        "inputId": {
+                          "type": "string"
+                        },
+                        "origin": {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "principal",
+                            "evidence",
+                            "via",
+                            "adapter"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "anyOf": [
+                                {
+                                  "const": "human",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "agent",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "channel_event",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "system",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "peer",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "principal": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "id",
+                                    "labels"
+                                  ],
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "labels": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "evidence": {
+                              "anyOf": [
+                                {
+                                  "const": "platform_signed",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "dkim_pass",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "device_only",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "daemon",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "declared": {
+                              "type": "string"
+                            },
+                            "by": {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "properties": {
+                                "tenant": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "user": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "workspace": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "via": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "self": {
+                              "type": "boolean"
+                            },
+                            "via": {
+                              "type": "string"
+                            },
+                            "adapter": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "content": {
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "text",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "ref",
+                                  "mime"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "image",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "file",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "audio",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  },
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "quote",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "fromMessageId": {
+                                    "type": "string"
+                                  },
+                                  "declared": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text",
+                                  "startMs",
+                                  "endMs",
+                                  "stable"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "transcript",
+                                    "type": "string"
+                                  },
+                                  "speaker": {
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "startMs": {
+                                    "type": "number"
+                                  },
+                                  "endMs": {
+                                    "type": "number"
+                                  },
+                                  "stable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "name",
+                                  "data"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "event",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "data": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                      "^(.*)$": {}
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "uri"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "ref",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "replyRoute": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "required": [
+                                "channel",
+                                "account",
+                                "conversationId"
+                              ],
+                              "properties": {
+                                "channel": {
+                                  "type": "string"
+                                },
+                                "account": {
+                                  "type": "string"
+                                },
+                                "conversationId": {
+                                  "type": "string"
+                                },
+                                "threadId": {
+                                  "type": "string"
+                                },
+                                "replyToMessageId": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "channelRef": {
+                          "type": "string"
+                        },
+                        "cause": {
+                          "type": "object",
+                          "required": [
+                            "peer",
+                            "basis"
+                          ],
+                          "properties": {
+                            "peer": {
+                              "type": "string"
+                            },
+                            "basis": {
+                              "anyOf": [
+                                {
+                                  "const": "internal",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "recovered",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "declared",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "hop": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "chain": {
+                              "type": "string"
+                            },
+                            "from": {
+                              "type": "object",
+                              "required": [
+                                "sessionKey",
+                                "turnId"
+                              ],
+                              "properties": {
+                                "sessionKey": {
+                                  "type": "string"
+                                },
+                                "turnId": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "rootPrincipal": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "carried": {
+                              "type": "object",
+                              "required": [
+                                "external",
+                                "watched",
+                                "group"
+                              ],
+                              "properties": {
+                                "external": {
+                                  "type": "boolean"
+                                },
+                                "watched": {
+                                  "type": "boolean"
+                                },
+                                "group": {
+                                  "type": "boolean"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "correlation": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "anyOf": [
+                                {
+                                  "const": "owner_device",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "owner_voice",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "channel",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "a2a",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "agent_send",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "conversation_relay",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "task_handoff",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "inbox_wake",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "pr_event",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "extension_event",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "agents_api",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "webhook",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "timer",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "unknown",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "conversationId": {
+                              "type": "string"
+                            },
+                            "title": {
+                              "type": "string"
+                            },
+                            "manager": {
+                              "type": "string"
+                            },
+                            "machineId": {
+                              "type": "string"
+                            },
+                            "channel": {
+                              "type": "object",
+                              "required": [
+                                "id",
+                                "kind"
+                              ],
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "replyTo": {
+                              "type": "string"
+                            },
+                            "chainId": {
+                              "type": "string"
+                            },
+                            "hop": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "provider": {
+                              "type": "string"
+                            },
+                            "webhook": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "delegationChain": {
+                          "type": "array",
+                          "items": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "wakeStanding": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "anyOf": [
+                                {
+                                  "const": "owner",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "self",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "other",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "profile": {
+                              "minLength": 1,
+                              "maxLength": 256,
+                              "type": "string"
+                            },
+                            "timerId": {
+                              "minLength": 1,
+                              "maxLength": 128,
+                              "type": "string"
+                            },
+                            "scheduleId": {
+                              "minLength": 1,
+                              "maxLength": 128,
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "channelContext": {
+                          "type": "object",
+                          "patternProperties": {
+                            "^(.*)$": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "number"
+                                },
+                                {
+                                  "type": "boolean"
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "inputIds",
+                    "turnId"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "input.consumed",
+                      "type": "string"
+                    },
+                    "inputIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "turnId": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "inputIds",
+                    "reason"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "input.cancelled",
+                      "type": "string"
+                    },
+                    "inputIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "inputIds",
+                    "reason"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "input.rejected",
+                      "type": "string"
+                    },
+                    "inputIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "replyRoute": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "turnId",
+                    "inputIds",
+                    "replyRoute"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "turn.started",
+                      "type": "string"
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "inputIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "replyRoute": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "channel",
+                            "account",
+                            "conversationId"
+                          ],
+                          "properties": {
+                            "channel": {
+                              "type": "string"
+                            },
+                            "account": {
+                              "type": "string"
+                            },
+                            "conversationId": {
+                              "type": "string"
+                            },
+                            "threadId": {
+                              "type": "string"
+                            },
+                            "replyToMessageId": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "initiator": {
+                      "anyOf": [
+                        {
+                          "const": "host",
+                          "type": "string"
+                        },
+                        {
+                          "const": "harness",
+                          "type": "string"
+                        },
+                        {
+                          "const": "foreign",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "nativeTurnId": {
+                      "type": "string"
+                    },
+                    "run": {
+                      "type": "object",
+                      "required": [
+                        "harness",
+                        "model",
+                        "profile"
+                      ],
+                      "properties": {
+                        "harness": {
+                          "type": "string"
+                        },
+                        "model": {
+                          "type": "string"
+                        },
+                        "effort": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "anyOf": [
+                            {
+                              "const": "default",
+                              "type": "string"
+                            },
+                            {
+                              "const": "plan",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "profile": {
+                          "type": "string"
+                        },
+                        "aliases": {
+                          "maxProperties": 8,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[a-z][a-z0-9]{0,31}$": {
+                              "minLength": 1,
+                              "maxLength": 256,
+                              "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "settings": {
+                          "maxProperties": 256,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[A-Za-z0-9_$@][A-Za-z0-9_$@-]*(\\.[A-Za-z0-9_$@-]+)*$": {}
+                          }
+                        },
+                        "env": {
+                          "maxProperties": 256,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[A-Za-z_][A-Za-z0-9_]{0,127}$": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 32768,
+                                  "type": "string"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "type": "object",
+                                  "required": [
+                                    "secret"
+                                  ],
+                                  "properties": {
+                                    "secret": {
+                                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "provider": {
+                          "minLength": 1,
+                          "maxLength": 1024,
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "owner": {
+                      "type": "string"
+                    },
+                    "checked": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "turnId",
+                    "inputIds"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "turn.adopted",
+                      "type": "string"
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "nativeTurnId": {
+                      "type": "string"
+                    },
+                    "inputIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "run": {
+                      "type": "object",
+                      "required": [
+                        "harness",
+                        "model",
+                        "profile"
+                      ],
+                      "properties": {
+                        "harness": {
+                          "type": "string"
+                        },
+                        "model": {
+                          "type": "string"
+                        },
+                        "effort": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "anyOf": [
+                            {
+                              "const": "default",
+                              "type": "string"
+                            },
+                            {
+                              "const": "plan",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "profile": {
+                          "type": "string"
+                        },
+                        "aliases": {
+                          "maxProperties": 8,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[a-z][a-z0-9]{0,31}$": {
+                              "minLength": 1,
+                              "maxLength": 256,
+                              "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "settings": {
+                          "maxProperties": 256,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[A-Za-z0-9_$@][A-Za-z0-9_$@-]*(\\.[A-Za-z0-9_$@-]+)*$": {}
+                          }
+                        },
+                        "env": {
+                          "maxProperties": 256,
+                          "additionalProperties": false,
+                          "type": "object",
+                          "patternProperties": {
+                            "^[A-Za-z_][A-Za-z0-9_]{0,127}$": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 32768,
+                                  "type": "string"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "type": "object",
+                                  "required": [
+                                    "secret"
+                                  ],
+                                  "properties": {
+                                    "secret": {
+                                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "provider": {
+                          "minLength": 1,
+                          "maxLength": 1024,
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "checked": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "turnId",
+                    "route",
+                    "reason"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "turn.delivery_added",
+                      "type": "string"
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "route": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "reason": {
+                      "anyOf": [
+                        {
+                          "const": "steer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "mirror",
+                          "type": "string"
+                        },
+                        {
+                          "const": "approval",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "checked": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "turnId",
+                    "status"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "turn.completed",
+                      "type": "string"
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "anyOf": [
+                        {
+                          "const": "completed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "interrupted",
+                          "type": "string"
+                        },
+                        {
+                          "const": "failed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "ambiguous",
+                          "type": "string"
+                        },
+                        {
+                          "const": "not_started",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "usage": {},
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "end": {
+                      "type": "object",
+                      "required": [
+                        "reason"
+                      ],
+                      "properties": {
+                        "reason": {
+                          "anyOf": [
+                            {
+                              "const": "finished",
+                              "type": "string"
+                            },
+                            {
+                              "const": "limit",
+                              "type": "string"
+                            },
+                            {
+                              "const": "declined",
+                              "type": "string"
+                            },
+                            {
+                              "const": "interrupted",
+                              "type": "string"
+                            },
+                            {
+                              "const": "failed",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "limit": {
+                          "anyOf": [
+                            {
+                              "const": "context",
+                              "type": "string"
+                            },
+                            {
+                              "const": "output",
+                              "type": "string"
+                            },
+                            {
+                              "const": "turns",
+                              "type": "string"
+                            },
+                            {
+                              "const": "budget",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "by": {
+                          "anyOf": [
+                            {
+                              "const": "person",
+                              "type": "string"
+                            },
+                            {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            {
+                              "const": "host",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "delta",
+                    "stream"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "text.delta",
+                      "type": "string"
+                    },
+                    "delta": {
+                      "type": "string"
+                    },
+                    "stream": {
+                      "anyOf": [
+                        {
+                          "const": "answer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "reasoning",
+                          "type": "string"
+                        },
+                        {
+                          "const": "command_output",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "text",
+                    "final"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "text.snapshot",
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "final": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "item"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "item.started",
+                      "type": "string"
+                    },
+                    "item": {
+                      "type": "object",
+                      "required": [
+                        "itemId",
+                        "type",
+                        "title",
+                        "status"
+                      ],
+                      "properties": {
+                        "itemId": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "const": "command",
+                              "type": "string"
+                            },
+                            {
+                              "const": "file_change",
+                              "type": "string"
+                            },
+                            {
+                              "const": "mcp_tool",
+                              "type": "string"
+                            },
+                            {
+                              "const": "tool",
+                              "type": "string"
+                            },
+                            {
+                              "const": "subagent",
+                              "type": "string"
+                            },
+                            {
+                              "const": "web_search",
+                              "type": "string"
+                            },
+                            {
+                              "const": "hook",
+                              "type": "string"
+                            },
+                            {
+                              "const": "compaction",
+                              "type": "string"
+                            },
+                            {
+                              "const": "user_message",
+                              "type": "string"
+                            },
+                            {
+                              "const": "agent_message",
+                              "type": "string"
+                            },
+                            {
+                              "const": "reasoning",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "anyOf": [
+                            {
+                              "const": "running",
+                              "type": "string"
+                            },
+                            {
+                              "const": "completed",
+                              "type": "string"
+                            },
+                            {
+                              "const": "failed",
+                              "type": "string"
+                            },
+                            {
+                              "const": "declined",
+                              "type": "string"
+                            },
+                            {
+                              "const": "skipped",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "inputSummary": {
+                          "type": "string"
+                        },
+                        "result": {
+                          "type": "object",
+                          "required": [
+                            "preview",
+                            "truncated",
+                            "isError"
+                          ],
+                          "properties": {
+                            "preview": {
+                              "type": "string"
+                            },
+                            "truncated": {
+                              "anyOf": [
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "isError": {
+                              "type": "boolean"
+                            }
+                          }
+                        },
+                        "media": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind",
+                              "source"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              "mime": {
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "anyOf": [
+                                  {
+                                    "const": "user",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "read",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "tool",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "bytes": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        },
+                        "tool": {
+                          "type": "object",
+                          "required": [
+                            "server",
+                            "name"
+                          ],
+                          "properties": {
+                            "server": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "detail": {
+                          "additionalProperties": true,
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "file",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "create",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "edit",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "delete",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "move",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      },
+                                      "to": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "added": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      },
+                                      "removed": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "read",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "read",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "list",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "search",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "subagent",
+                                  "type": "string"
+                                },
+                                "agentType": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "agentId": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "description": {
+                                  "maxLength": 1000,
+                                  "type": "string"
+                                },
+                                "prompt": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "report": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "model": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "background": {
+                                  "const": true,
+                                  "type": "boolean"
+                                },
+                                "run": {
+                                  "anyOf": [
+                                    {
+                                      "const": "running",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "completed",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "failed",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                "stats": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "properties": {
+                                    "durationMs": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "tokens": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "toolUses": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "full": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "result": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "input": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "text": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "from": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "name": {
+                              "maxLength": 200,
+                              "type": "string"
+                            },
+                            "nativeId": {
+                              "maxLength": 256,
+                              "type": "string"
+                            },
+                            "session": {
+                              "maxLength": 512,
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "item"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "item.completed",
+                      "type": "string"
+                    },
+                    "item": {
+                      "type": "object",
+                      "required": [
+                        "itemId",
+                        "type",
+                        "title",
+                        "status"
+                      ],
+                      "properties": {
+                        "itemId": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "anyOf": [
+                            {
+                              "const": "command",
+                              "type": "string"
+                            },
+                            {
+                              "const": "file_change",
+                              "type": "string"
+                            },
+                            {
+                              "const": "mcp_tool",
+                              "type": "string"
+                            },
+                            {
+                              "const": "tool",
+                              "type": "string"
+                            },
+                            {
+                              "const": "subagent",
+                              "type": "string"
+                            },
+                            {
+                              "const": "web_search",
+                              "type": "string"
+                            },
+                            {
+                              "const": "hook",
+                              "type": "string"
+                            },
+                            {
+                              "const": "compaction",
+                              "type": "string"
+                            },
+                            {
+                              "const": "user_message",
+                              "type": "string"
+                            },
+                            {
+                              "const": "agent_message",
+                              "type": "string"
+                            },
+                            {
+                              "const": "reasoning",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "anyOf": [
+                            {
+                              "const": "running",
+                              "type": "string"
+                            },
+                            {
+                              "const": "completed",
+                              "type": "string"
+                            },
+                            {
+                              "const": "failed",
+                              "type": "string"
+                            },
+                            {
+                              "const": "declined",
+                              "type": "string"
+                            },
+                            {
+                              "const": "skipped",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "inputSummary": {
+                          "type": "string"
+                        },
+                        "result": {
+                          "type": "object",
+                          "required": [
+                            "preview",
+                            "truncated",
+                            "isError"
+                          ],
+                          "properties": {
+                            "preview": {
+                              "type": "string"
+                            },
+                            "truncated": {
+                              "anyOf": [
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "isError": {
+                              "type": "boolean"
+                            }
+                          }
+                        },
+                        "media": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind",
+                              "source"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              "mime": {
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "anyOf": [
+                                  {
+                                    "const": "user",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "read",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "tool",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "bytes": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        },
+                        "tool": {
+                          "type": "object",
+                          "required": [
+                            "server",
+                            "name"
+                          ],
+                          "properties": {
+                            "server": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "detail": {
+                          "additionalProperties": true,
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "file",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "create",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "edit",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "delete",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "move",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      },
+                                      "to": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "added": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      },
+                                      "removed": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "read",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "read",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "list",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "search",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "subagent",
+                                  "type": "string"
+                                },
+                                "agentType": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "agentId": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "description": {
+                                  "maxLength": 1000,
+                                  "type": "string"
+                                },
+                                "prompt": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "report": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "model": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "background": {
+                                  "const": true,
+                                  "type": "boolean"
+                                },
+                                "run": {
+                                  "anyOf": [
+                                    {
+                                      "const": "running",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "completed",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "failed",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                "stats": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "properties": {
+                                    "durationMs": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "tokens": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "toolUses": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "full": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "result": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "input": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "text": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "from": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "name": {
+                              "maxLength": 200,
+                              "type": "string"
+                            },
+                            "nativeId": {
+                              "maxLength": 256,
+                              "type": "string"
+                            },
+                            "session": {
+                              "maxLength": 512,
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "truncated": {
+                      "const": true,
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "itemId"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "item.progress",
+                      "type": "string"
+                    },
+                    "itemId": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "elapsedMs": {
+                      "type": "number"
+                    },
+                    "steps": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "steps"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "plan.updated",
+                      "type": "string"
+                    },
+                    "steps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "text",
+                          "status"
+                        ],
+                        "properties": {
+                          "text": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "anyOf": [
+                              {
+                                "const": "pending",
+                                "type": "string"
+                              },
+                              {
+                                "const": "in_progress",
+                                "type": "string"
+                              },
+                              {
+                                "const": "completed",
+                                "type": "string"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "files"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "diff.updated",
+                      "type": "string"
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "path",
+                          "added",
+                          "removed"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "added": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "removed": {
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "nativeId"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.bound",
+                      "type": "string"
+                    },
+                    "nativeId": {
+                      "type": "string"
+                    },
+                    "observe": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "input",
+                        "answers",
+                        "interrupt",
+                        "fidelity"
+                      ],
+                      "properties": {
+                        "input": {
+                          "type": "string"
+                        },
+                        "answers": {
+                          "type": "string"
+                        },
+                        "interrupt": {
+                          "type": "string"
+                        },
+                        "fidelity": {
+                          "type": "string"
+                        },
+                        "where": {
+                          "type": "string"
+                        },
+                        "pane": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "required": [
+                            "mux",
+                            "id"
+                          ],
+                          "properties": {
+                            "mux": {
+                              "type": "string"
+                            },
+                            "server": {
+                              "type": "string"
+                            },
+                            "id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "note": {
+                          "type": "string"
+                        },
+                        "origin": {
+                          "type": "string"
+                        },
+                        "starting": {
+                          "type": "boolean"
+                        },
+                        "typeAhead": {
+                          "type": "boolean"
+                        },
+                        "parent": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sessionKind": {
+                          "const": "subagent",
+                          "type": "string"
+                        },
+                        "attachments": {
+                          "type": "array",
+                          "items": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "paneCaps": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "modelSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "effortSwitch": {
+                              "anyOf": [
+                                {
+                                  "const": "turn",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "none",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "efforts": {
+                              "type": "array",
+                              "items": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "compact": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "plan": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "machine"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.placed",
+                      "type": "string"
+                    },
+                    "agent": {
+                      "type": "string"
+                    },
+                    "machine": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "instance": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "model",
+                    "modelId",
+                    "effort",
+                    "mode",
+                    "preset",
+                    "applies",
+                    "by"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "config.changed",
+                      "type": "string"
+                    },
+                    "model": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "modelSource": {
+                      "type": "string"
+                    },
+                    "profile": {
+                      "type": "string"
+                    },
+                    "modelId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "effort": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "mode": {
+                      "anyOf": [
+                        {
+                          "const": "default",
+                          "type": "string"
+                        },
+                        {
+                          "const": "plan",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "preset": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "applies": {
+                      "anyOf": [
+                        {
+                          "const": "next_turn",
+                          "type": "string"
+                        },
+                        {
+                          "const": "next_turn_reopen",
+                          "type": "string"
+                        },
+                        {
+                          "const": "next_turn_new_context",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "by": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "archived",
+                    "by"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.archived",
+                      "type": "string"
+                    },
+                    "archived": {
+                      "type": "boolean"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "inputId": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "title",
+                    "by"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.titled",
+                      "type": "string"
+                    },
+                    "title": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "titleSource": {
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "machine",
+                    "hosting"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.started",
+                      "type": "string"
+                    },
+                    "machine": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "instance": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "versionFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "probe",
+                          "type": "string"
+                        },
+                        {
+                          "const": "transcript",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "client": {
+                      "type": "string"
+                    },
+                    "hosting": {
+                      "anyOf": [
+                        {
+                          "const": "headless",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pane",
+                          "type": "string"
+                        },
+                        {
+                          "const": "terminal",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "adopted": {
+                      "type": "boolean"
+                    },
+                    "tab": {
+                      "type": "object",
+                      "required": [
+                        "mux",
+                        "server",
+                        "id"
+                      ],
+                      "properties": {
+                        "mux": {
+                          "const": "herdr",
+                          "type": "string"
+                        },
+                        "server": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "pane": {
+                          "type": "string"
+                        },
+                        "workspaceId": {
+                          "type": "string"
+                        },
+                        "workspaceLabel": {
+                          "type": "string"
+                        },
+                        "label": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "modelName": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "modelFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "asked",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "effort": {
+                      "type": "string"
+                    },
+                    "effortFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "asked",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "nativeStartedAt": {
+                      "type": "number"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "agent": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "modelSource": {
+                      "type": "string"
+                    },
+                    "profile": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "permissionMode": {
+                      "type": "string"
+                    },
+                    "flags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "envKeys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "catalog": {
+                      "type": "object",
+                      "required": [
+                        "model"
+                      ],
+                      "properties": {
+                        "model": {
+                          "type": "string"
+                        },
+                        "rev": {
+                          "type": "string"
+                        },
+                        "profile": {
+                          "type": "string"
+                        },
+                        "profileRev": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "launchMaterial": {
+                      "type": "object",
+                      "required": [
+                        "v",
+                        "rev"
+                      ],
+                      "properties": {
+                        "v": {
+                          "type": "number"
+                        },
+                        "rev": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "restart": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "why",
+                    "transcript"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.closing",
+                      "type": "string"
+                    },
+                    "why": {
+                      "anyOf": [
+                        {
+                          "const": "archive",
+                          "type": "string"
+                        },
+                        {
+                          "const": "close",
+                          "type": "string"
+                        },
+                        {
+                          "const": "clean",
+                          "type": "string"
+                        },
+                        {
+                          "const": "exited",
+                          "type": "string"
+                        },
+                        {
+                          "const": "idle",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "transcript": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "properties": {
+                        "machine": {
+                          "type": "string"
+                        },
+                        "instance": {
+                          "type": "string"
+                        },
+                        "nativeId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "pane": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "mux",
+                        "id"
+                      ],
+                      "properties": {
+                        "mux": {
+                          "type": "string"
+                        },
+                        "server": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "state",
+                    "source"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "launch.material",
+                      "type": "string"
+                    },
+                    "state": {
+                      "anyOf": [
+                        {
+                          "const": "applied",
+                          "type": "string"
+                        },
+                        {
+                          "const": "skipped",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "const": "command",
+                          "type": "string"
+                        },
+                        {
+                          "const": "file",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "rev": {
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "bytes": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ignored": {
+                      "maxItems": 16,
+                      "type": "array",
+                      "items": {
+                        "maxLength": 64,
+                        "type": "string"
+                      }
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "maxLength": 300,
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.ready",
+                      "type": "string"
+                    },
+                    "nativeId": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "from",
+                    "to",
+                    "trigger"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "model.fallback",
+                      "type": "string"
+                    },
+                    "from": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    },
+                    "trigger": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "type": "string"
+                    },
+                    "timeoutMs": {
+                      "type": "number"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "mode",
+                    "previous",
+                    "model",
+                    "trigger"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "permission.mode",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "previous": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "trigger": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "scope",
+                    "status"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.compacted",
+                      "type": "string"
+                    },
+                    "scope": {
+                      "const": "context",
+                      "type": "string"
+                    },
+                    "status": {
+                      "anyOf": [
+                        {
+                          "const": "running",
+                          "type": "string"
+                        },
+                        {
+                          "const": "completed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "failed",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "compactionId": {
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "trigger": {
+                      "anyOf": [
+                        {
+                          "const": "auto",
+                          "type": "string"
+                        },
+                        {
+                          "const": "manual",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "preTokens": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "postTokens": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "summary": {
+                      "maxLength": 24000,
+                      "type": "string"
+                    },
+                    "summaryTruncated": {
+                      "type": "boolean"
+                    },
+                    "summaryChars": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "durationMs": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "compactedTurns": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "error": {
+                      "maxLength": 300,
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "reason",
+                    "chars"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "observe.typed",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "anyOf": [
+                        {
+                          "const": "listen.line",
+                          "type": "string"
+                        },
+                        {
+                          "const": "input",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "chars": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pane": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "mux",
+                        "id"
+                      ],
+                      "properties": {
+                        "mux": {
+                          "type": "string"
+                        },
+                        "server": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "itemIds": {
+                      "maxItems": 50,
+                      "type": "array",
+                      "items": {
+                        "maxLength": 128,
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "snapshot"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.snapshot",
+                      "type": "string"
+                    },
+                    "snapshot": {}
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "text"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "headline",
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "requestId",
+                    "kind",
+                    "title",
+                    "risk",
+                    "allowedDecisions",
+                    "allowAlways",
+                    "defaultDeny"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "request.opened",
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "tool_approval",
+                          "type": "string"
+                        },
+                        {
+                          "const": "file_change",
+                          "type": "string"
+                        },
+                        {
+                          "const": "permissions",
+                          "type": "string"
+                        },
+                        {
+                          "const": "question",
+                          "type": "string"
+                        },
+                        {
+                          "const": "elicitation",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "risk": {
+                      "type": "object",
+                      "properties": {
+                        "writes": {
+                          "type": "boolean"
+                        },
+                        "network": {
+                          "type": "boolean"
+                        },
+                        "elevated": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    "detailRef": {
+                      "type": "string"
+                    },
+                    "inputPreview": {
+                      "type": "string"
+                    },
+                    "heldOptions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "label",
+                          "why"
+                        ],
+                        "properties": {
+                          "label": {
+                            "type": "string"
+                          },
+                          "why": {
+                            "anyOf": [
+                              {
+                                "const": "kept_beyond_session",
+                                "type": "string"
+                              },
+                              {
+                                "const": "free_text",
+                                "type": "string"
+                              },
+                              {
+                                "const": "permission_mode",
+                                "type": "string"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "questions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "text"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "header": {
+                            "type": "string"
+                          },
+                          "options": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "label"
+                              ],
+                              "properties": {
+                                "label": {
+                                  "type": "string"
+                                },
+                                "description": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          },
+                          "multiSelect": {
+                            "type": "boolean"
+                          },
+                          "secret": {
+                            "type": "boolean"
+                          },
+                          "defaultAnswer": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "suggestions": {},
+                    "allowedDecisions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "allowAlways": {
+                      "type": "boolean"
+                    },
+                    "defaultDeny": {
+                      "type": "boolean"
+                    },
+                    "expiresAt": {
+                      "type": "number"
+                    },
+                    "defaultAfterMs": {
+                      "minimum": 1000,
+                      "type": "integer"
+                    },
+                    "requireHuman": {
+                      "type": "boolean"
+                    },
+                    "riskLevel": {
+                      "anyOf": [
+                        {
+                          "const": "low",
+                          "type": "string"
+                        },
+                        {
+                          "const": "medium",
+                          "type": "string"
+                        },
+                        {
+                          "const": "high",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "resolver": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "decision"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "auto",
+                              "type": "string"
+                            },
+                            "decision": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "allow_once",
+                                      "type": "string"
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "allow_session",
+                                      "type": "string"
+                                    },
+                                    "updatedPermissions": {}
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "deny",
+                                      "type": "string"
+                                    },
+                                    "message": {
+                                      "type": "string"
+                                    },
+                                    "interruptTurn": {
+                                      "type": "boolean"
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind",
+                                    "answers"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "answer",
+                                      "type": "string"
+                                    },
+                                    "answers": {
+                                      "type": "object",
+                                      "patternProperties": {
+                                        "^(.*)$": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "array",
+                                              "items": {
+                                                "type": "string"
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind",
+                                    "payload"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "native",
+                                      "type": "string"
+                                    },
+                                    "payload": {}
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "model"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            "model": {
+                              "type": "string"
+                            },
+                            "prompt": {
+                              "type": "string"
+                            },
+                            "escalate": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind",
+                                    "decision"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "auto",
+                                      "type": "string"
+                                    },
+                                    "decision": {
+                                      "anyOf": [
+                                        {
+                                          "type": "object",
+                                          "required": [
+                                            "kind"
+                                          ],
+                                          "properties": {
+                                            "kind": {
+                                              "const": "allow_once",
+                                              "type": "string"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "required": [
+                                            "kind"
+                                          ],
+                                          "properties": {
+                                            "kind": {
+                                              "const": "allow_session",
+                                              "type": "string"
+                                            },
+                                            "updatedPermissions": {}
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "required": [
+                                            "kind"
+                                          ],
+                                          "properties": {
+                                            "kind": {
+                                              "const": "deny",
+                                              "type": "string"
+                                            },
+                                            "message": {
+                                              "type": "string"
+                                            },
+                                            "interruptTurn": {
+                                              "type": "boolean"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "required": [
+                                            "kind",
+                                            "answers"
+                                          ],
+                                          "properties": {
+                                            "kind": {
+                                              "const": "answer",
+                                              "type": "string"
+                                            },
+                                            "answers": {
+                                              "type": "object",
+                                              "patternProperties": {
+                                                "^(.*)$": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "string"
+                                                    },
+                                                    {
+                                                      "type": "array",
+                                                      "items": {
+                                                        "type": "string"
+                                                      }
+                                                    }
+                                                  ]
+                                                }
+                                              }
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "type": "object",
+                                          "required": [
+                                            "kind",
+                                            "payload"
+                                          ],
+                                          "properties": {
+                                            "kind": {
+                                              "const": "native",
+                                              "type": "string"
+                                            },
+                                            "payload": {}
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                },
+                                {
+                                  "type": "object",
+                                  "required": [
+                                    "kind",
+                                    "principals",
+                                    "routes"
+                                  ],
+                                  "properties": {
+                                    "kind": {
+                                      "const": "human",
+                                      "type": "string"
+                                    },
+                                    "principals": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "routes": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "timeoutMs": {
+                                      "minimum": 1000,
+                                      "type": "integer"
+                                    },
+                                    "note": {
+                                      "maxLength": 500,
+                                      "type": "string"
+                                    },
+                                    "heading": {
+                                      "minLength": 1,
+                                      "maxLength": 40,
+                                      "type": "string"
+                                    },
+                                    "allowSessionAs": {
+                                      "const": "allow_once",
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "sessionKey",
+                            "appointedBy",
+                            "appointmentId",
+                            "timeoutMs",
+                            "kinds",
+                            "maxRisk"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "sessionKey": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointedBy": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointmentId": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "ruleId": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "stepIndex": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "timeoutMs": {
+                              "minimum": 5000,
+                              "maximum": 900000,
+                              "type": "integer"
+                            },
+                            "kinds": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "const": "tool_approval",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "file_change",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "permissions",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "question",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "elicitation",
+                                    "type": "string"
+                                  }
+                                ]
+                              }
+                            },
+                            "maxRisk": {
+                              "anyOf": [
+                                {
+                                  "const": "low",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "medium",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chain": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "escalate": {
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "principals",
+                                "routes"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "human",
+                                  "type": "string"
+                                },
+                                "principals": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "timeoutMs": {
+                                  "minimum": 1000,
+                                  "type": "integer"
+                                },
+                                "note": {
+                                  "maxLength": 500,
+                                  "type": "string"
+                                },
+                                "heading": {
+                                  "minLength": 1,
+                                  "maxLength": 40,
+                                  "type": "string"
+                                },
+                                "allowSessionAs": {
+                                  "const": "allow_once",
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "principals",
+                            "routes"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "human",
+                              "type": "string"
+                            },
+                            "principals": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "routes": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "timeoutMs": {
+                              "minimum": 1000,
+                              "type": "integer"
+                            },
+                            "note": {
+                              "maxLength": 500,
+                              "type": "string"
+                            },
+                            "heading": {
+                              "minLength": 1,
+                              "maxLength": 40,
+                              "type": "string"
+                            },
+                            "allowSessionAs": {
+                              "const": "allow_once",
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "host",
+                              "type": "string"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "requestId",
+                    "decision",
+                    "by"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "request.resolved",
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    },
+                    "decision": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "allow_once",
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "allow_session",
+                                  "type": "string"
+                                },
+                                "updatedPermissions": {}
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "deny",
+                                  "type": "string"
+                                },
+                                "message": {
+                                  "type": "string"
+                                },
+                                "interruptTurn": {
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "answers"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "answer",
+                                  "type": "string"
+                                },
+                                "answers": {
+                                  "type": "object",
+                                  "patternProperties": {
+                                    "^(.*)$": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "string"
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "payload"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "native",
+                                  "type": "string"
+                                },
+                                "payload": {}
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "by": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "anyOf": [
+                                {
+                                  "const": "auto",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "model",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "human",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "host",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "harness",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "default",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "agent",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "id": {
+                              "type": "string"
+                            },
+                            "via": {
+                              "type": "string"
+                            },
+                            "where": {
+                              "minLength": 1,
+                              "maxLength": 64,
+                              "type": "string"
+                            },
+                            "appointedBy": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointmentId": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "ruleId": {
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "const": "timeout",
+                          "type": "string"
+                        },
+                        {
+                          "const": "runtime_cancelled",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "usage"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "usage",
+                      "type": "string"
+                    },
+                    "usage": {},
+                    "context": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "used"
+                      ],
+                      "properties": {
+                        "used": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "limit": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "limitSource": {
+                          "anyOf": [
+                            {
+                              "const": "harness",
+                              "type": "string"
+                            },
+                            {
+                              "const": "learned",
+                              "type": "string"
+                            },
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "config",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        "updatedAt": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "notice",
+                      "type": "string"
+                    },
+                    "code": {
+                      "anyOf": [
+                        {
+                          "const": "compacting",
+                          "type": "string"
+                        },
+                        {
+                          "const": "api_retry",
+                          "type": "string"
+                        },
+                        {
+                          "const": "rate_limited",
+                          "type": "string"
+                        },
+                        {
+                          "const": "runtime_restart",
+                          "type": "string"
+                        },
+                        {
+                          "const": "auto_review",
+                          "type": "string"
+                        },
+                        {
+                          "const": "continuity",
+                          "type": "string"
+                        },
+                        {
+                          "const": "loop_guard",
+                          "type": "string"
+                        },
+                        {
+                          "const": "live_profile",
+                          "type": "string"
+                        },
+                        {
+                          "const": "run_timeout",
+                          "type": "string"
+                        },
+                        {
+                          "const": "run_stopping",
+                          "type": "string"
+                        },
+                        {
+                          "const": "session_ended",
+                          "type": "string"
+                        },
+                        {
+                          "const": "executor_away",
+                          "type": "string"
+                        },
+                        {
+                          "const": "model_warn",
+                          "type": "string"
+                        },
+                        {
+                          "const": "launch_material",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_expired_parked",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_default_assumed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_appointed_escalated",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_overturned",
+                          "type": "string"
+                        },
+                        {
+                          "const": "other",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "replyRoute": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "operationId",
+                    "route",
+                    "result"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "delivery.settled",
+                      "type": "string"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    },
+                    "route": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "result": {
+                      "anyOf": [
+                        {
+                          "const": "delivered",
+                          "type": "string"
+                        },
+                        {
+                          "const": "rejected",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        },
+                        {
+                          "const": "held",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "providerMessageId": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "denied": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "route",
+                    "turnId",
+                    "providerMessageId"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "render.anchor",
+                      "type": "string"
+                    },
+                    "route": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "turnId": {
+                      "type": "string"
+                    },
+                    "providerMessageId": {
+                      "type": "string"
+                    },
+                    "leaseUntil": {
+                      "type": "number"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "conversation",
+                    "to",
+                    "reason"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "topic.changed",
+                      "type": "string"
+                    },
+                    "conversation": {
+                      "type": "string"
+                    },
+                    "from": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "anyOf": [
+                        {
+                          "const": "user",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent",
+                          "type": "string"
+                        },
+                        {
+                          "const": "system",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "check": {
+                      "anyOf": [
+                        {
+                          "const": "allowed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "held",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "liveId",
+                    "title",
+                    "route",
+                    "controlRoute"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "live.started",
+                      "type": "string"
+                    },
+                    "liveId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "route": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "controlRoute": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "channel",
+                            "account",
+                            "conversationId"
+                          ],
+                          "properties": {
+                            "channel": {
+                              "type": "string"
+                            },
+                            "account": {
+                              "type": "string"
+                            },
+                            "conversationId": {
+                              "type": "string"
+                            },
+                            "threadId": {
+                              "type": "string"
+                            },
+                            "replyToMessageId": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "startedBy": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "liveId",
+                    "role",
+                    "text"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "live.transcript",
+                      "type": "string"
+                    },
+                    "liveId": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "anyOf": [
+                        {
+                          "const": "user",
+                          "type": "string"
+                        },
+                        {
+                          "const": "assistant",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "liveId",
+                    "inputId",
+                    "text"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "live.handoff",
+                      "type": "string"
+                    },
+                    "liveId": {
+                      "type": "string"
+                    },
+                    "inputId": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "liveId",
+                    "reason"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "live.ended",
+                      "type": "string"
+                    },
+                    "liveId": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
+                    "name"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "native",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            },
+            "native": {},
+            "src": {
+              "type": "string"
+            }
+          }
+        },
+        "lossy": {
+          "const": true,
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "cid",
         "ok"
       ],
