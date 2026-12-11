@@ -4265,32 +4265,7 @@ export class Lane {
     if (resolver.kind === 'model' && !this.o.modelReviewer) resolver = resolver.escalate ?? (await this.escalate(b, ctx));
 
     const riskLevel = classifyRequestRisk(b);
-    if (resolver.kind === 'agent') {
-      // Passive defense-in-depth guards (`RQ-6`, `RQ-8`): Lane never orchestrates agent reviews,
-      // but never leaves an obviously high-risk or self-targeted request in `pending_agent`.
-      let refusalCode: string | undefined;
-      let refusalDetail: string | undefined;
-      if (riskLevel === 'high' || b.kind === 'permissions' || b.requireHuman === true) {
-        refusalCode = 'high_risk_human_only';
-        refusalDetail = `high-risk request "${b.title}" (${b.kind}) cannot be delegated to an agent`;
-      } else if (resolver.sessionKey === this.sessionKey) {
-        refusalCode = 'self_resolution_forbidden';
-        refusalDetail = `session ${this.sessionKey} cannot resolve its own request "${b.title}"`;
-      }
-      if (refusalCode !== undefined) {
-        this.emit({
-          ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}),
-          level: 'primary',
-          audience: 'status',
-          body: {
-            t: 'notice',
-            code: 'request_appointed_escalated',
-            message: `${refusalCode}: ${refusalDetail}`,
-          },
-        });
-        resolver = await this.resolveEscalatedFromAgent(b, ctx, resolver.escalate, owner);
-      }
-    }
+    if (resolver.kind === 'agent') resolver = await this.guardAgentResolver(b, resolver, ctx, reqTurnId, owner);
 
     if (b.kind === 'question' && resolver.kind === 'auto' && !decisionAllowed(b, resolver.decision)) {
       resolver = { kind: 'auto', decision: { kind: 'deny', message: 'Question resolver returned no answer.' } };
@@ -4318,11 +4293,6 @@ export class Lane {
     const expiresAt = this.computeEffectiveExpireAt(b, waitingSince, waitPolicy);
     const defaultAt = this.computeDefaultAt(b, waitingSince, declaredDefaults, waitPolicy, expiresAt);
     const agentResolver = resolver.kind === 'agent' ? resolver : undefined;
-    const agentDeadlineAt = agentResolver
-      ? b.expiresAt !== undefined && Number.isFinite(b.expiresAt)
-        ? Math.min(now + agentResolver.timeoutMs, b.expiresAt)
-        : now + agentResolver.timeoutMs
-      : undefined;
     const p: PendingRequest = {
       body: b,
       resolver,
@@ -4339,19 +4309,7 @@ export class Lane {
       ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
       ...(defaultAt !== undefined ? { defaultAt } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
-      ...(agentResolver
-        ? {
-            nextAction: 'agent_timeout' as const,
-            nextActionAt: agentDeadlineAt,
-            agentSessionKey: agentResolver.sessionKey,
-            appointmentId: agentResolver.appointmentId,
-            appointedBy: agentResolver.appointedBy,
-            agentDeadlineAt,
-            waitTracked: true,
-            ctx,
-            gen,
-          }
-        : {}),
+      ...(agentResolver ? this.pendingAgentFields(b, agentResolver, ctx, gen, now) : {}),
       waitPolicy,
     };
     this.expiredByRequest.delete(b.requestId);
@@ -4387,21 +4345,24 @@ export class Lane {
 
   /**
    * A card of a terminal agent's pane (observe-only §6, increment 5; `RQ-8` §5.6): the policy says
-   * who is asked (its `human` or `host` resolver as it is); an automatic, model, or appointed `agent`
-   * answer is never pressed in a terminal, so then it waits for a person (the turn's owner, and any
-   * owner: `canAnswerScreen`), with the declaration's note. No expiry deadline (the menu waits in
-   * the terminal; the executor closes the card when it is answered or changes there), though
-   * reminders may still fire if configured.
+   * who is asked (its `human`, `host` or appointed `agent` resolver as it is, the agent under the same
+   * guards as any request, decision 68); whoever answers, the answer is pressed as keys in the pane
+   * (`settle`). An automatic or model answer is not taken here, so then it waits for a person (the
+   * turn's owner, and any owner: `canAnswerScreen`), with the declaration's note. No expiry deadline
+   * (the menu waits in the terminal; the executor closes the card when it is answered or changes
+   * there), though reminders may still fire if configured.
    */
   private async openScreenCard(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
     const ctx = this.context(e.turnId);
+    const turnId = e.turnId ?? this.turn?.turnId;
     let resolver: Resolver;
     try {
       resolver = await this.policy.resolve(b, ctx, e.native !== undefined ? { native: e.native } : undefined);
     } catch {
       resolver = { kind: 'auto', decision: { kind: 'deny' } };
     }
-    if (resolver.kind !== 'human' && resolver.kind !== 'host') {
+    if (resolver.kind === 'agent') resolver = await this.guardAgentResolver(b, resolver, ctx, turnId, this.turn?.owner ?? null);
+    if (resolver.kind !== 'human' && resolver.kind !== 'host' && resolver.kind !== 'agent') {
       const owners = this.o.ownerPrincipals?.() ?? [];
       const turnOwner = ctx.owner ?? ctx.inputs.find((i) => i.origin.kind === 'human' && i.origin.principal)?.origin.principal?.id;
       const principals =
@@ -4421,22 +4382,30 @@ export class Lane {
     const p: PendingRequest = {
       body: b,
       resolver,
-      turnId: e.turnId ?? this.turn?.turnId,
+      turnId,
       audience: audienceFor(resolver, e.audience),
       screen: true,
       confirmed: true,
       openedAt,
       waitingSince: now,
       riskLevel: classifyRequestRisk(b),
-      waitState: 'open',
+      waitState: resolver.kind === 'agent' ? 'pending_agent' : 'open',
       reminderStage: 0,
       remindedAt: [],
       waitPolicy,
       ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+      ...(resolver.kind === 'agent' ? this.pendingAgentFields(b, resolver, ctx, gen, now) : {}),
     };
     this.expiredByRequest.delete(b.requestId);
     this.nonExpiredResolvedIds.delete(b.requestId);
     this.requests.set(b.requestId, p);
+    if (resolver.kind === 'agent') {
+      // Passive `resolver.kind === 'agent'` marker, as for any request: IO Rules drive delivery, grant, timeout, and pass-on.
+      this.notifyWaitState(p, { updated: false });
+      this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
+      this.refreshState();
+      return;
+    }
     const trackWait =
       resolver.kind === 'host' ||
       (resolver.kind === 'human' &&
@@ -4449,6 +4418,57 @@ export class Lane {
       await this.arm(b.requestId, p, { initial: true, preNotified });
     }
     this.refreshState();
+  }
+
+  /**
+   * Passive defense-in-depth guards on an appointed `agent` resolver (`RQ-6`, `RQ-8`): Lane never
+   * orchestrates agent reviews, but never leaves an obviously high-risk or self-targeted request in
+   * `pending_agent`; such a request is escalated to its people instead.
+   */
+  private async guardAgentResolver(
+    b: BodyOf<'request.opened'>,
+    resolver: Extract<Resolver, { kind: 'agent' }>,
+    ctx: TurnContext,
+    turnId: string | undefined,
+    owner: string | null,
+  ): Promise<Resolver> {
+    let refusal: string | undefined;
+    if (classifyRequestRisk(b) === 'high' || b.kind === 'permissions' || b.requireHuman === true) {
+      refusal = `high_risk_human_only: high-risk request "${b.title}" (${b.kind}) cannot be delegated to an agent`;
+    } else if (resolver.sessionKey === this.sessionKey) {
+      refusal = `self_resolution_forbidden: session ${this.sessionKey} cannot resolve its own request "${b.title}"`;
+    }
+    if (refusal === undefined) return resolver;
+    this.emit({
+      ...(turnId !== undefined ? { turnId } : {}),
+      level: 'primary',
+      audience: 'status',
+      body: { t: 'notice', code: 'request_appointed_escalated', message: refusal },
+    });
+    return this.resolveEscalatedFromAgent(b, ctx, resolver.escalate, owner);
+  }
+
+  /** The `pending_agent` part of a request an appointed agent answers: its deadline and grant. */
+  private pendingAgentFields(
+    b: BodyOf<'request.opened'>,
+    resolver: Extract<Resolver, { kind: 'agent' }>,
+    ctx: TurnContext,
+    gen: number,
+    now: number,
+  ): Partial<PendingRequest> {
+    const agentDeadlineAt =
+      b.expiresAt !== undefined && Number.isFinite(b.expiresAt) ? Math.min(now + resolver.timeoutMs, b.expiresAt) : now + resolver.timeoutMs;
+    return {
+      nextAction: 'agent_timeout',
+      nextActionAt: agentDeadlineAt,
+      agentSessionKey: resolver.sessionKey,
+      appointmentId: resolver.appointmentId,
+      appointedBy: resolver.appointedBy,
+      agentDeadlineAt,
+      waitTracked: true,
+      ctx,
+      gen,
+    };
   }
 
   /** Whoever may type into an observed terminal (an owner, `Policy.control`) may answer its card too (observe-only §5.5, §6). */
@@ -5400,9 +5420,11 @@ export class Lane {
     // The host keeps "always" itself (human resolver `allowSessionAs`): the harness gets a plain allow.
     const allowSessionAs = p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
     const toHarness: Decision = decision.kind === 'allow_session' && allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
-    // A pane's card gets keys only from a person (or the host on a named one's behalf):
-    // cancelled, timed-out, `default`, and `agent` resolutions never press screen keystrokes (`RQ-8`).
-    const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
+    // A pane's card gets keys from whoever answers it: a person, the host on a named one's behalf, or the
+    // agent a rule appointed (decision 68; already held to `allow_once`/`deny`/`answer` above). Cancelled,
+    // timed-out and `default` resolutions never press screen keystrokes.
+    const pressed =
+      !p.screen || (typeof by === 'object' && (by.kind === 'human' || by.kind === 'agent' || (by.kind === 'host' && by.id !== undefined)));
     const s = this.session;
     const settledAt = Date.now();
     const settledState: RequestWaitState =
@@ -5501,7 +5523,6 @@ export class Lane {
     const whereObj = whereRaw ? { where: whereRaw } : {};
     if (byOverride !== undefined) {
       if (typeof byOverride === 'object' && byOverride.kind === 'agent') {
-        if (p.screen) return { ok: false, reason: 'not_eligible' };
         if (p.resolver.kind !== 'agent') {
           return { ok: false, reason: 'grant_expired' };
         }

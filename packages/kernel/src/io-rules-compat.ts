@@ -320,7 +320,6 @@ export async function requestAppointedReply(
 }
 
 export interface HostAgentResolverCheckDeps {
-  isObservedSession: (sessionKey: string) => boolean;
   agentOfSession: (sessionKey: string) => string | undefined;
   bindingOfSession?: (sessionKey: string, ctx?: TurnContext) => string | undefined;
   hasPendingAgentPath: (delegateKey: string, askingKey: string) => boolean;
@@ -352,9 +351,6 @@ export function validateHostAgentResolver(
   ctx: TurnContext,
 ): { ok: true; resolver: AgentResolver } | { ok: false; reason: string } {
   const now = deps.now ? deps.now() : Date.now();
-  if (deps.isObservedSession(ctx.sessionKey)) {
-    return { ok: false, reason: 'observed_session_human_only' };
-  }
   if (
     req.kind === 'permissions' ||
     req.questions?.some((q) => q.secret === true) ||

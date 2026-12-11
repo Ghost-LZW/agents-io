@@ -1427,7 +1427,6 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     const hostCheckHigh = validateHostAgentResolver(
       w.gw.ioRules,
       {
-        isObservedSession: () => false,
         agentOfSession: (sk) => w.gw.records.agentOf(sk),
         hasPendingAgentPath: (d, a) => w.gw.requestWait.hasPendingAgentPath(d, a),
       },

@@ -1512,7 +1512,6 @@ export class Gateway {
               const checked = compatValidateHostAgentResolver(
                 this.ioRules,
                 {
-                  isObservedSession: (key) => this.hasObservedTerminal(key),
                   agentOfSession: (key) => this.agentOfSession(key),
                   bindingOfSession: (key, c) => this.bindingOfSessionForRules(key, c),
                   hasPendingAgentPath: (delegateKey, askingKey) =>
@@ -15315,9 +15314,8 @@ ${a.summary}` }],
   /**
    * Whether `sessionKey` is currently backed by a hand-opened or hand-resumed terminal (either a
    * pure observed session or a host-driven session temporarily following an unowned terminal
-   * without `origin: 'pane'`). Used by RQ-6/RQ-8 delegation safety gates so neither pure observed
-   * sessions nor hand-resumed terminals can act as autonomous `standing: 'answer'` delegates or
-   * have their observed screen prompts delegated away from the owner.
+   * without `origin: 'pane'`). Such a terminal is typed into only through its pane: a rule item for it (`answer`
+   * or `observe`) waits for pull or echo consent (`RF-17`), and its cards are answered on screen (decision 68).
    */
   private hasObservedTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
     return this.isObservedSession(sessionKey, row) || (row?.observe !== undefined && row.observe.origin !== 'pane');
