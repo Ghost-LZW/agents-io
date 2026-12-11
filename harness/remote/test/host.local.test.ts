@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
-import { EXEC_BLOB_LIMITS, EXEC_CLOSE, EXEC_FEATURES, EXEC_HOST_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
+import { EXEC_BLOB_LIMITS, EXEC_CLOSE, EXEC_FEATURES, EXEC_HOST_FEATURES, execCid, execSrc, type ExecEv, type HostSlotsStatus } from '@agents-io/protocol';
+import { nextReleaseOf } from '../src/feature.js';
 import { ExecutorHost } from '../src/host.js';
 import { HostLink } from '../src/link.js';
 import { RemoteHarness, RemoteSession } from '../src/session.js';
@@ -1659,5 +1662,86 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     });
     expect((await it.next()).done).toBe(true);
     expect(session.processLive()).toBe(false);
+  });
+});
+
+describe('the release the host is handing over to, staged ahead (EU-7)', () => {
+  const status = (o: Partial<HostSlotsStatus> = {}): HostSlotsStatus => ({
+    keeperVersion: '0.1.0',
+    keeperProtocol: 1,
+    keeperPid: 1,
+    keeperRestartNeeded: false,
+    state: 'prewarming',
+    op: 'update',
+    activeSlot: 'a',
+    currentSymlink: 'a',
+    dbMinReaderVersion: 1,
+    slots: {
+      a: { version: '0.1.0', schemaVersion: 1, minReaderVersion: 1, stagedAt: 1 },
+      b: { version: '0.2.0', schemaVersion: 1, minReaderVersion: 1, stagedAt: 2 },
+    },
+    failed: [],
+    ...o,
+  });
+
+  it('is read from the keeper status: an update past staging whose spare slot holds a newer release, beside this one', () => {
+    expect(nextReleaseOf(status(), '/srv/aio/slots/a')).toEqual({ releaseRoot: '/srv/aio/slots/b', version: '0.2.0' });
+    expect(nextReleaseOf(status({ state: 'handing_over' }), '/srv/aio/slots/a')?.version).toBe('0.2.0');
+    expect(nextReleaseOf(status({ state: 'steady' }), '/srv/aio/slots/a')).toBeUndefined();
+    expect(nextReleaseOf(status({ op: 'reload' }), '/srv/aio/slots/a')).toBeUndefined();
+    expect(nextReleaseOf(status({ op: undefined }), '/srv/aio/slots/a')).toBeUndefined();
+    expect(nextReleaseOf(status({ failed: [{ version: '0.2.0', at: 1, stage: 'check', reason: 'x' }] }), '/srv/aio/slots/a')).toBeUndefined();
+    // After a rollback the spare holds the older release: nothing to stage.
+    expect(nextReleaseOf(status({ activeSlot: 'b' }), '/srv/aio/slots/b')).toBeUndefined();
+    // Not running from a slot (a dev checkout): no sibling to read.
+    expect(nextReleaseOf(status(), '/home/me/agents-io')).toBeUndefined();
+    expect(nextReleaseOf(undefined, '/srv/aio/slots/a')).toBeUndefined();
+  });
+
+  it('offers its prebuilt bundle to the live executors that stage ahead, now and when one comes live, and serves its chunks beside its own', async () => {
+    const h = newHost();
+    const dir = tmp();
+    const own = join(dir, 'own.tar.gz');
+    writeFileSync(own, 'the running release bundle');
+    const nextRoot = join(dir, 'slots', 'b');
+    mkdirSync(join(nextRoot, 'executor-bundle'), { recursive: true });
+    const nextBytes = Buffer.from('the next release bundle');
+    writeFileSync(join(nextRoot, 'executor-bundle', 'aio-exec-portable.tar.gz'), nextBytes);
+    const nextSha = createHash('sha256').update(nextBytes).digest('hex');
+    h.host.configureUpdate({ version: '0.1.0', explicitBundle: own });
+
+    const live = async (name: string, nonce: string, features: string[]) => {
+      const { machineId } = await enrolled(h.host, name, nonce);
+      const link = new FakeLink(h.host, machineId);
+      Object.assign(link, { features });
+      link.connect(hello());
+      h.host.becameLive(link);
+      return link;
+    };
+    const stages = await live('box-a', 'a'.repeat(22), [EXEC_FEATURES.update, EXEC_FEATURES.updatePrestage]);
+    const older = await live('box-b', 'b'.repeat(22), [EXEC_FEATURES.update]);
+    expect(stages.frames('update.prestage')).toEqual([]);
+
+    h.host.setNextRelease({ releaseRoot: nextRoot, version: '0.2.0' });
+    expect(stages.frames('update.prestage')).toEqual([
+      { t: 'update.prestage', release: { version: '0.2.0', format: 'portable-js', sha256: nextSha, size: nextBytes.length, policy: 'offered' } },
+    ]);
+    expect(older.frames('update.prestage')).toEqual([]);
+    // Told once per release, not on every keeper status.
+    h.host.setNextRelease({ releaseRoot: nextRoot, version: '0.2.0' });
+    expect(stages.frames('update.prestage').length).toBe(1);
+    // One that comes live meanwhile is told too.
+    const late = await live('box-c', 'c'.repeat(22), [EXEC_FEATURES.update, EXEC_FEATURES.updatePrestage]);
+    expect(late.frames('update.prestage').map((f) => f.release.sha256)).toEqual([nextSha]);
+
+    const chunk = (sha256: string) =>
+      h.host.serveUpdateChunk({ t: 'update.chunk.get', id: 'c1', sha256, offset: 0, length: 1024 }, async () => true);
+    expect(await chunk(nextSha)).toMatchObject({ ok: true, base64: nextBytes.toString('base64'), eof: true });
+    const ownSha = createHash('sha256').update('the running release bundle').digest('hex');
+    expect(await chunk(ownSha)).toMatchObject({ ok: true, eof: true });
+
+    // The hand-over is over (or failed): the next release's chunks are no longer served.
+    h.host.setNextRelease(undefined);
+    expect(await chunk(nextSha)).toMatchObject({ ok: false, error: { code: 'bundle_changed' } });
   });
 });

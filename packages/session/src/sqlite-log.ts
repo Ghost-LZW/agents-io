@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { copyFile as copyFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, backup as sqliteBackup, type StatementSync } from 'node:sqlite';
@@ -565,26 +566,40 @@ function isSystemTempDir(dir: string): boolean {
   return candidates.has(norm);
 }
 
+/** How `snapshotSqliteFile` took its copy: a file clone under a pinned read, or SQLite's page-by-page backup. */
+export type SqliteSnapshotMethod = 'clone' | 'backup';
+
+export interface SqliteSnapshotResult {
+  bytes: number;
+  durationMs: number;
+  method: SqliteSnapshotMethod;
+  /** Why the clone was not used, when `method` is `backup` on a live (WAL) database. */
+  cloneError?: string;
+}
+
 /**
- * Durable log on `node:sqlite` (built into Node 22.5+/24). Only durable events are
- * written; ephemeral ones stay in the in-memory ring. `compact()` folds old events
- * into a stored snapshot so readers behind the floor get a snapshot instead.
- */
-/**
- * Take a consistent online SQLite snapshot of `srcPath` into `destPath` using a read-only
- * connection (`node:sqlite` `backup()` with `rate: 0x7fffffff`, i.e., max positive 32-bit int
- * pages per step so SQLite copies the entire DB under a single MVCC read snapshot on WAL-mode
- * DBs without blocking concurrent writers or restarting, while satisfying Node 24's positive-int
- * validation on `options.rate`).
+ * Take a consistent online SQLite snapshot of `srcPath` into `destPath` without writing to `srcPath`.
  *
- * When no `-wal` / `-shm` sidecar files exist, opens via `file:...?mode=ro&immutable=1` so
- * SQLite never creates `-wal`/`-shm` sidecar files in the live directory. Leaves `srcPath`'s
- * bytes and mtime untouched and atomically renames the `0600` temp file into `destPath`.
+ * On a live WAL database (a `-wal` / `-shm` sidecar exists) it first tries a file clone: a read-only
+ * connection pins a read transaction, and the main file and its `-wal` are copied with
+ * `copyFile(COPYFILE_FICLONE)` (a reflink where the filesystem has them, `copy_file_range` otherwise,
+ * which NFS 4.2 runs on the server) while it is held. Pinned, no checkpoint can move past the pinned
+ * frame and the WAL cannot restart under it, so every page the main file could change during the copy
+ * is also in the copied WAL; SQLite's own WAL recovery on the copy keeps exactly the complete commits
+ * (the pinned state, or a later one). The copy is then opened, its WAL folded in, and its schema
+ * metadata compared with what the pinned read saw; anything unexpected falls back to the backup.
+ *
+ * Otherwise (no sidecar: nobody has the database open, or the clone failed) it uses `node:sqlite`
+ * `backup()` with `rate: 0x7fffffff` (the whole database in one step under one read snapshot), opening
+ * a database without sidecars via `file:...?mode=ro&immutable=1` so SQLite never creates sidecars in
+ * the live directory. Leaves `srcPath`'s bytes and mtime untouched and atomically renames the `0600`
+ * temp file into `destPath`.
  */
 export async function snapshotSqliteFile(
   srcPath: string,
   destPath: string,
-): Promise<{ bytes: number; durationMs: number }> {
+  opts: { method?: 'auto' | 'backup' } = {},
+): Promise<SqliteSnapshotResult> {
   if (typeof destPath !== 'string' || destPath.trim().length === 0) {
     throw new RangeError('snapshot destination path must be a non-empty string');
   }
@@ -608,9 +623,88 @@ export async function snapshotSqliteFile(
     }
   }
   const hasWalSidecars = existsSync(`${src}-wal`) || existsSync(`${src}-shm`);
-  const openTarget = hasWalSidecars ? src : `${pathToFileURL(src).href}?mode=ro&immutable=1`;
-  const tmpTarget = join(parentDir, `.aio-snap-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.tmp`);
   const startedAt = Date.now();
+  let cloneError: string | undefined;
+  if (hasWalSidecars && opts.method !== 'backup') {
+    try {
+      await cloneSqliteSnapshot(src, target, parentDir);
+      const bytes = statSync(target).size;
+      return { bytes, durationMs: Math.max(0, Date.now() - startedAt), method: 'clone' };
+    } catch (err) {
+      cloneError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  await backupSqliteSnapshot(src, target, parentDir, hasWalSidecars);
+  const bytes = statSync(target).size;
+  return {
+    bytes,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    method: 'backup',
+    ...(cloneError !== undefined ? { cloneError } : {}),
+  };
+}
+
+function snapshotTempBase(parentDir: string): string {
+  return join(parentDir, `.aio-snap-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`);
+}
+
+function removeQuietly(...paths: string[]): void {
+  for (const p of paths) {
+    try {
+      rmSync(p, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+async function cloneSqliteSnapshot(src: string, target: string, parentDir: string): Promise<void> {
+  const tmpDb = `${snapshotTempBase(parentDir)}.sqlite`;
+  const sidecars = [`${tmpDb}-wal`, `${tmpDb}-shm`, `${tmpDb}-journal`];
+  let pinnedMeta: SchemaMeta | null;
+  try {
+    const live = new DatabaseSync(src, { readOnly: true });
+    try {
+      live.exec('PRAGMA busy_timeout = 5000;');
+      live.exec('BEGIN');
+      // The first read takes the WAL read lock: from here no checkpoint moves past this snapshot.
+      pinnedMeta = readMetaFromDb(live);
+      await copyFileAsync(src, tmpDb, fsConstants.COPYFILE_FICLONE);
+      if (existsSync(`${src}-wal`)) await copyFileAsync(`${src}-wal`, `${tmpDb}-wal`, fsConstants.COPYFILE_FICLONE);
+    } finally {
+      try {
+        live.exec('ROLLBACK');
+      } catch {
+        // no transaction left to end
+      }
+      live.close();
+    }
+    for (const p of [tmpDb, `${tmpDb}-wal`]) {
+      if (existsSync(p)) chmodSync(p, 0o600);
+    }
+    // Recover the copy (its own WAL, never the live one) and fold the WAL in: one self-contained file.
+    const copy = new DatabaseSync(tmpDb);
+    try {
+      copy.exec('PRAGMA busy_timeout = 5000;');
+      copy.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      const copiedMeta = readMetaFromDb(copy);
+      if (JSON.stringify(copiedMeta) !== JSON.stringify(pinnedMeta)) {
+        throw new Error('the cloned copy does not read as the live database did');
+      }
+    } finally {
+      copy.close();
+    }
+    removeQuietly(...sidecars);
+    renameSync(tmpDb, target);
+  } catch (err) {
+    removeQuietly(tmpDb, ...sidecars);
+    throw err;
+  }
+}
+
+async function backupSqliteSnapshot(src: string, target: string, parentDir: string, hasWalSidecars: boolean): Promise<void> {
+  const openTarget = hasWalSidecars ? src : `${pathToFileURL(src).href}?mode=ro&immutable=1`;
+  const tmpTarget = `${snapshotTempBase(parentDir)}.tmp`;
   const db = new DatabaseSync(openTarget, { readOnly: true });
   try {
     if (hasWalSidecars) {
@@ -619,14 +713,8 @@ export async function snapshotSqliteFile(
     await sqliteBackup(db, tmpTarget, { rate: 0x7fffffff });
     chmodSync(tmpTarget, 0o600);
     renameSync(tmpTarget, target);
-    const bytes = statSync(target).size;
-    return { bytes, durationMs: Math.max(0, Date.now() - startedAt) };
   } catch (err) {
-    try {
-      rmSync(tmpTarget, { force: true });
-    } catch {
-      // ignore cleanup failure
-    }
+    removeQuietly(tmpTarget);
     throw err;
   } finally {
     try {
@@ -637,6 +725,11 @@ export async function snapshotSqliteFile(
   }
 }
 
+/**
+ * Durable log on `node:sqlite` (built into Node 22.5+/24). Only durable events are
+ * written; ephemeral ones stay in the in-memory ring. `compact()` folds old events
+ * into a stored snapshot so readers behind the floor get a snapshot instead.
+ */
 export class SqliteSessionLog extends BaseSessionLog {
   readonly db: DatabaseSync;
   readonly schemaVersion: number;

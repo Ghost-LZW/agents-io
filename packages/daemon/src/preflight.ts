@@ -391,11 +391,16 @@ export async function runLocalPreflight(opts: LocalPreflightOptions = {}): Promi
     checkDeadline();
     const snapStart = Date.now();
     let copiedBytes = 0;
+    let method: 'clone' | 'backup' | undefined;
     for (const job of snapshotJobs) {
       checkDeadline();
       const r = await withDeadline(snapshotSqliteFile(job.src, job.dst));
       copiedBytes += r.bytes;
-      appendLog(`[aio] snapshot ${job.label}: ${formatBytes(r.bytes)} in ${r.durationMs}ms`);
+      // One file copied page by page makes the whole snapshot a backup.
+      method = method === 'backup' ? 'backup' : r.method;
+      appendLog(
+        `[aio] snapshot ${job.label}: ${formatBytes(r.bytes)} in ${r.durationMs}ms (${r.method}${r.cloneError ? `; clone failed: ${r.cloneError}` : ''})`,
+      );
     }
     snapshotReport = {
       bytes: copiedBytes,
@@ -403,6 +408,7 @@ export async function runLocalPreflight(opts: LocalPreflightOptions = {}): Promi
       files: snapshotJobs.length,
       limitBytes: maxSnapshotBytes,
       existed: snapshotJobs.length > 0,
+      ...(method ? { method } : {}),
     };
 
     // 6. Run full `Gateway.start({ restoreOnly: true })` against the snapshot copy (host + enabled tenants).
@@ -589,7 +595,7 @@ export function formatPreflightHuman(res: HostPreflightResult): string {
     if (res.snapshot) {
       parts.push(
         res.snapshot.existed
-          ? `snapshot ${formatBytes(res.snapshot.bytes)} in ${res.snapshot.durationMs}ms`
+          ? `snapshot ${formatBytes(res.snapshot.bytes)} in ${res.snapshot.durationMs}ms${res.snapshot.method ? ` (${res.snapshot.method})` : ''}`
           : `fresh state (0 B)`,
       );
     }

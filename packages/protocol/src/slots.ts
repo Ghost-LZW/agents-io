@@ -244,6 +244,8 @@ export const HostPreflightSnapshotReport = Type.Object({
   files: NonNegInt,
   limitBytes: NonNegInt,
   existed: Type.Boolean(),
+  /** `clone`: the live files cloned under a pinned read (reflink / server-side copy); `backup`: SQLite's page copy. */
+  method: Type.Optional(Type.Union([Type.Literal('clone'), Type.Literal('backup')])),
 });
 export type HostPreflightSnapshotReport = Static<typeof HostPreflightSnapshotReport>;
 

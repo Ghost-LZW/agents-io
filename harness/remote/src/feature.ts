@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import { createConnection } from 'node:net';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
   authoritativeConversationId,
@@ -25,6 +25,7 @@ import {
   type ExecutorVersionRelation,
   type ExecAgentTools,
   formatAgentTools,
+  type HostSlotsStatus,
   type KernelContext,
   type KernelOutcome,
   type ListenerTlsConfig,
@@ -594,6 +595,29 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
   };
 }
 
+/**
+ * The release this host's keeper is handing over to, read from its status (EU-7): an `update` past staging
+ * (`prewarming` or `handing_over`) whose spare slot holds a newer, unquarantined version. The keeper's
+ * layout puts the slots side by side (`<slotsDir>/a`, `<slotsDir>/b`), so the spare's root is the sibling
+ * of this release's own root; `undefined` when this release does not run from a slot.
+ */
+export function nextReleaseOf(
+  status: HostSlotsStatus | undefined,
+  ownRoot: string | undefined,
+): { releaseRoot: string; version: string } | undefined {
+  if (!status || !ownRoot || status.op !== 'update') return undefined;
+  if (status.state !== 'prewarming' && status.state !== 'handing_over') return undefined;
+  const active = status.activeSlot;
+  if (!active || basename(ownRoot) !== active) return undefined;
+  const spare = active === 'a' ? 'b' : 'a';
+  const next = status.slots[spare];
+  const own = status.slots[active];
+  if (!next || !own || !parseSemver(next.version) || !parseSemver(own.version)) return undefined;
+  if (compareSemver(next.version, own.version) <= 0) return undefined;
+  if (status.failed.some((f) => f.version === next.version)) return undefined;
+  return { releaseRoot: join(dirname(ownRoot), spare), version: next.version };
+}
+
 /** The module's instance; `listener` options for tests; `local`: how to start `aio-exec` here (`executors.local`). */
 export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o: Partial<ListenerOptions> = {}, localOptions?: LocalChildOptions) {
   let host: ExecutorHost | undefined;
@@ -602,6 +626,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let local: LocalChild | undefined;
   let localListen: { url: string } | { host: string; port: number; tls?: boolean } | undefined;
   let observeReady = false;
+  let unfollowSlots: (() => void) | undefined;
   const reconcile = (machineId?: string) => {
     if (!host || !observeReady || kernel.stopping()) return;
     reconcileAutoAdopt(kernel, host, machineId);
@@ -680,6 +705,11 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         ...(cfg.update?.policy ? { policy: cfg.update.policy } : {}),
       });
       host.joinWaiting = (j) => void cards.send(j);
+      // The release the keeper is handing over to is staged by the executors meanwhile (EU-7).
+      const followNext = (status: HostSlotsStatus | undefined) => host?.setNextRelease(nextReleaseOf(status, kernel.release?.root));
+      unfollowSlots?.();
+      unfollowSlots = kernel.slots?.onChange(followNext);
+      followNext(kernel.slots?.status());
       running.set(kernel, {
         act,
         list: () => listMachines(host!),
@@ -748,6 +778,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     },
     stop: async (o?: ModuleStopOptions) => {
       observeReady = false;
+      unfollowSlots?.();
+      unfollowSlots = undefined;
       clearAutoAdopt(kernel);
       running.delete(kernel);
       await local?.stop();

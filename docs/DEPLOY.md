@@ -361,6 +361,7 @@ aio host check /path/to/release-0.2.0 \
 
 - Proves the new release boots, migrates, and restores live state (`RS-10`) on an isolated SQLite snapshot without touching the live database or interrupting the running daemon.
 - Does not prove live channel connections, remote executors, or post-handover traffic.
+- The snapshot of a serving database is a file clone under a pinned read transaction (a reflink, or `copy_file_range`, which NFS 4.2 runs on the server), not a page-by-page copy: about 1.4 s instead of 14 s for a 1.1 GB database on NFS. `preflight.log` and `--json` (`snapshot.method`) say which was used.
 
 ```bash
 # Run preflight standalone against a tarball, directory, or slot (a|b)
@@ -564,6 +565,7 @@ Configure per-machine policy and optional bundle/HTTPS mirror paths in `aio.conf
 ```
 
 - **Policies**: `offered` (default — displays `behind`, waits for operator), `automatic` (stages, switches, and confirms automatically; never auto-downgrades and skips quarantined versions), `pinned` (skipped by `--all`, requires `--force`).
+- **Staged ahead of the host's switch** (`EU-7`): while the host's keeper updates it, the running host sends the next release's bundle (`update.prestage`) to the executors that support it; each downloads it and stages it into its spare slot without switching, so the update after the host's switch only checks and hands over.
 - **Bundle resolution order**: explicit `executors.update.bundle` -> `<releaseRoot>/executor-bundle/aio-exec-portable.tar.gz` -> on-demand cached build `<dataDir>/exec-bundles/aio-exec-portable-<version>.tar.gz` (dev/monorepo) -> omitted (`no_bundle`).
 - **Air-gapped transfer**: If `url` (`https://`) is unreachable or unset, the executor pulls bounded 256 KiB chunks (`update.chunk.get` / `update.chunk`) directly over the authenticated WebSocket link (`1` in-flight chunk per link, max `4` concurrent host reads, `ws.bufferedAmount <= 1 MiB` backpressure).
 - **CLI & Console**:

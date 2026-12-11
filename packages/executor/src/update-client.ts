@@ -101,6 +101,9 @@ export class ExecutorUpdateClient {
   private readonly autoFailedVersions = new Set<string>();
   private draining = false;
   private unsubSlots: (() => void) | undefined;
+  /** The release being staged ahead of the host's switch (EU-7), and those staged so in this process. */
+  private prestaging: { sha256: string; done: Promise<void> } | undefined;
+  private readonly prestaged = new Set<string>();
 
   constructor(private readonly o: ExecutorUpdateClientOptions) {
     this.updatesDir = join(resolve(o.stateDir), 'updates');
@@ -319,6 +322,65 @@ export class ExecutorUpdateClient {
     await this.evaluateOffers();
   }
 
+  /**
+   * The host is updating to `release` (`update.prestage`, EU-7): fetch it and have the keeper stage it into
+   * the spare slot now, so the update that follows the host's switch only checks and hands over. Switches
+   * nothing and reports nothing as an update: a failure here only means the update does the work itself.
+   */
+  async onPrestage(dialer: Dialer, release: ExecReleaseOffer): Promise<void> {
+    if (!this.o.keeper || this.draining || this.activeUpdate || this.prestaging) return;
+    if (compareSemver(release.version, this.o.activeVersion) <= 0) return;
+    if (this.prestaged.has(release.sha256)) return;
+    if (
+      !/^[a-f0-9]{64}$/.test(release.sha256) ||
+      !Number.isInteger(release.size) ||
+      release.size <= 0 ||
+      release.size > EXEC_UPDATE_LIMITS.maxBundleBytes
+    ) {
+      return;
+    }
+    const done = this.runPrestage(dialer, release);
+    this.prestaging = { sha256: release.sha256, done };
+    try {
+      await done;
+    } finally {
+      if (this.prestaging?.done === done) this.prestaging = undefined;
+    }
+  }
+
+  private async runPrestage(dialer: Dialer, release: ExecReleaseOffer): Promise<void> {
+    const keeper = this.o.keeper!;
+    const startedAt = Date.now();
+    const partPath = join(this.updatesDir, `${release.sha256}.part`);
+    const archivePath = join(this.updatesDir, `${release.sha256}.tar.gz`);
+    try {
+      ensurePrivateDir(this.updatesDir, 'executor updates directory');
+      this.pruneStale(partPath, archivePath);
+      const haveArchive =
+        isRegularFile(archivePath) &&
+        statSync(archivePath).size === release.size &&
+        sha256File(archivePath) === release.sha256;
+      if (!haveArchive) await this.fetchBundle(dialer, release, partPath, archivePath, () => undefined);
+      const client = new KeeperControlClient(keeper.socketPath, { commandHintPrefix: 'aio exec' });
+      const resp = await client.stage(
+        { source: archivePath, sha256: release.sha256 },
+        { timeoutMs: this.o.keeperIdleTimeoutMs ?? KEEPER_IDLE_TIMEOUT_MS },
+      );
+      if (resp.ok) {
+        this.prestaged.add(release.sha256);
+        this.o.log('info', `update v${release.version}: staged ahead of the host's switch in ${Date.now() - startedAt} ms; it switches when updated`);
+      } else if (resp.code === 'invalid_request') {
+        this.o.log('info', `update v${release.version}: downloaded ahead of the host's switch (this keeper predates staging ahead)`);
+      } else {
+        this.o.log('info', `update v${release.version}: not staged ahead (${resp.error ?? resp.code ?? 'refused'}); the update stages it`);
+      }
+    } catch (err) {
+      if (!this.draining) {
+        this.o.log('info', `update v${release.version}: not staged ahead (${(err as Error).message}); the update stages it`);
+      }
+    }
+  }
+
   async onApply(dialer: Dialer, frame: ExecUpdateApply): Promise<void> {
     if (this.draining) return;
     if (!this.o.keeper) {
@@ -387,6 +449,8 @@ export class ExecutorUpdateClient {
     this.lastError = undefined;
     this.activeUpdate = { state: 'staging', targetVersion: release.version };
     await this.emitCurrentStatus();
+    // Staging ahead (EU-7) still running: let it finish, then take up what it staged.
+    if (this.prestaging) await this.prestaging.done.catch(() => undefined);
 
     const partPath = join(this.updatesDir, `${release.sha256}.part`);
     const archivePath = join(this.updatesDir, `${release.sha256}.tar.gz`);

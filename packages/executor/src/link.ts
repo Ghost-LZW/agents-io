@@ -23,6 +23,7 @@ import {
   ExecUpdateApply,
   ExecUpdateChunk,
   ExecUpdateOffer,
+  ExecUpdatePrestage,
   ExecWelcome,
   parseExecRpcResult,
   type ExecBlobChunkGet,
@@ -91,6 +92,8 @@ export interface DialerOptions {
   onLive?: (dialer: Dialer, release?: ExecReleaseOffer) => void;
   /** Called asynchronously off the serial inbox chain when `update.offer` arrives. */
   onUpdateOffer?: (dialer: Dialer, release: ExecReleaseOffer) => void;
+  /** Called asynchronously off the serial inbox chain when `update.prestage` arrives (EU-7). */
+  onUpdatePrestage?: (dialer: Dialer, release: ExecReleaseOffer) => void;
   /** Called asynchronously off the serial inbox chain when `update.apply` arrives. */
   onUpdateApply?: (dialer: Dialer, apply: ExecUpdateApply) => void;
   /** Tests: shorter timers. */
@@ -509,6 +512,11 @@ export class Dialer {
       }
       return;
     }
+    if (t === 'update.prestage') {
+      if (this.state !== 'live' || !check(ExecUpdatePrestage, f)) return;
+      void Promise.resolve().then(() => this.o.onUpdatePrestage?.(this, f.release));
+      return;
+    }
     if (t === 'update.apply') {
       if (this.state !== 'live' || !check(ExecUpdateApply, f)) return;
       void Promise.resolve().then(() => this.o.onUpdateApply?.(this, f));
@@ -659,7 +667,7 @@ export class Dialer {
         this.onBlobPutAck(ws, f);
         return;
       }
-      if (frameType === 'update.chunk' || frameType === 'update.offer' || frameType === 'update.apply') {
+      if (frameType === 'update.chunk' || frameType === 'update.offer' || frameType === 'update.prestage' || frameType === 'update.apply') {
         // Dispatch off the serial `inbox` chain so downloads and keeper IPC never block `cmd`/`ack`/`ping`/`rpc.res`.
         this.onUpdateFrame(ws, f);
         return;

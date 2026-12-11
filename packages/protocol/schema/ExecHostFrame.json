@@ -1702,6 +1702,69 @@
       "type": "object",
       "required": [
         "t",
+        "release"
+      ],
+      "properties": {
+        "t": {
+          "const": "update.prestage",
+          "type": "string"
+        },
+        "release": {
+          "type": "object",
+          "required": [
+            "version",
+            "format",
+            "sha256",
+            "size",
+            "policy"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "format": {
+              "const": "portable-js",
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "size": {
+              "minimum": 1,
+              "maximum": 67108864,
+              "type": "integer"
+            },
+            "url": {
+              "pattern": "^https://[^\\s]+$",
+              "type": "string"
+            },
+            "policy": {
+              "anyOf": [
+                {
+                  "const": "automatic",
+                  "type": "string"
+                },
+                {
+                  "const": "offered",
+                  "type": "string"
+                },
+                {
+                  "const": "pinned",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "id",
         "release"
       ],

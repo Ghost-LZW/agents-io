@@ -784,3 +784,126 @@ describe('an update on a slow machine', () => {
     expect(fetches.n).toBe(1);
   });
 });
+
+describe('a release staged ahead of the host switch (EU-7)', () => {
+  /** A keeper that records its commands: `stage` (unless `old`, which predates it) and an `update` that switches to 0.2.0. */
+  async function startKeeper(o: { old?: boolean } = {}) {
+    const cmds: Array<{ cmd: string; source?: string; sha256?: string }> = [];
+    let active = { slot: 'a' as 'a' | 'b', version: '0.1.0' };
+    const status = (): HostSlotsStatus => ({
+      keeperVersion: '0.1.0',
+      keeperProtocol: 1,
+      keeperPid: process.pid,
+      keeperRestartNeeded: false,
+      state: 'steady',
+      op: null,
+      activeSlot: active.slot,
+      currentSymlink: active.slot,
+      dbMinReaderVersion: 1,
+      slots: { [active.slot]: { version: active.version, schemaVersion: 1, minReaderVersion: 1, stagedAt: 1 } },
+      failed: [],
+    });
+    const dir = mkdtempSync('/tmp/aio-pk-');
+    tmpDirs.push(dir);
+    const socketPath = join(dir, 'keeper.sock');
+    const server = createServer((sock) => {
+      sock.on('error', () => undefined);
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { cmd: string; source?: string; sha256?: string };
+        if (req.cmd !== 'status') cmds.push(req);
+        const answer = (body: Record<string, unknown>) => sock.end(JSON.stringify({ t: 'response', ...body }) + '\n');
+        if (req.cmd === 'stage' && o.old) return answer({ ok: false, code: 'invalid_request', error: 'unknown or malformed keeper control command', exitCode: 2 });
+        if (req.cmd === 'stage') return answer({ ok: true, exitCode: 0, status: status(), data: { slot: 'b', version: '0.2.0' } });
+        if (req.cmd === 'update') active = { slot: 'b', version: '0.2.0' };
+        return answer({ ok: true, exitCode: 0, status: status() });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    return { socketPath, status, cmds };
+  }
+
+  function setup(keeper: Awaited<ReturnType<typeof startKeeper>>) {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-upd-pre-'));
+    tmpDirs.push(dir);
+    const bytes = Buffer.from('the next release of the executor, as far as this test is concerned');
+    const release: ExecReleaseOffer = {
+      version: '0.2.0',
+      format: 'portable-js',
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      size: bytes.length,
+      url: 'https://bundles.example/aio-exec-0.2.0.tar.gz',
+      policy: 'offered',
+    };
+    const reports: ExecUpdateReport[] = [];
+    const fetches = { n: 0 };
+    const logs: string[] = [];
+    const dialer = { hostId: 'h_aaaaaaaaaaaaaaaa', sendUpdateStatus: (r: ExecUpdateReport) => reports.push(r) } as unknown as Dialer;
+    const client = new ExecutorUpdateClient({
+      stateDir: dir,
+      log: (_l, m) => logs.push(m),
+      activeVersion: '0.1.0',
+      keeper: { slotsDir: join(dir, 'slots'), socketPath: keeper.socketPath, status: keeper.status },
+      dialers: new Map([['h_aaaaaaaaaaaaaaaa', dialer]]),
+      fetchFn: (async () => {
+        fetches.n++;
+        return new Response(bytes, { status: 200, headers: { 'content-length': String(bytes.length) } });
+      }) as typeof fetch,
+      keeperIdleTimeoutMs: 2_000,
+    });
+    return { client, dialer, release, reports, fetches, logs };
+  }
+
+  it('fetches and stages the release once, switches nothing and reports no update; the update after takes it up without fetching #EU-7', async () => {
+    const keeper = await startKeeper();
+    const { client, dialer, release, reports, fetches, logs } = setup(keeper);
+
+    await client.onPrestage(dialer, release);
+    expect(fetches.n).toBe(1);
+    expect(keeper.cmds.map((c) => c.cmd)).toEqual(['stage']);
+    expect(keeper.cmds[0]).toMatchObject({ sha256: release.sha256 });
+    expect(keeper.status().activeSlot).toBe('a');
+    expect(reports).toEqual([]);
+    expect(logs.some((l) => l.includes('staged ahead'))).toBe(true);
+
+    // Staged already: told again (a reconnect), nothing happens.
+    await client.onPrestage(dialer, release);
+    expect(keeper.cmds.length).toBe(1);
+
+    await client.onApply(dialer, { t: 'update.apply', id: 'u_1', release });
+    expect(fetches.n).toBe(1);
+    expect(keeper.cmds.map((c) => c.cmd)).toEqual(['stage', 'update']);
+    expect(keeper.cmds[1]!.source).toBe(keeper.cmds[0]!.source);
+    expect(reports.filter((r) => r.state === 'failed')).toEqual([]);
+
+    // An update asked while staging ahead still runs waits for it, then takes up what it staged.
+    const k2 = await startKeeper();
+    const second = setup(k2);
+    const ahead = second.client.onPrestage(second.dialer, second.release);
+    const apply = second.client.onApply(second.dialer, { t: 'update.apply', id: 'u_2', release: second.release });
+    await Promise.all([ahead, apply]);
+    expect(second.fetches.n).toBe(1);
+    expect(k2.cmds.map((c) => c.cmd)).toEqual(['stage', 'update']);
+  });
+
+  it('a release no newer than its own is not staged; a keeper that predates staging only gets the bundle downloaded, and nothing fails #EU-7', async () => {
+    const keeper = await startKeeper({ old: true });
+    const { client, dialer, release, reports, fetches } = setup(keeper);
+
+    await client.onPrestage(dialer, { ...release, version: '0.1.0' });
+    expect(fetches.n).toBe(0);
+
+    await client.onPrestage(dialer, release);
+    expect(fetches.n).toBe(1);
+    expect(keeper.cmds.map((c) => c.cmd)).toEqual(['stage']);
+    expect(reports).toEqual([]);
+
+    await client.onApply(dialer, { t: 'update.apply', id: 'u_1', release });
+    expect(fetches.n).toBe(1);
+    expect(reports.filter((r) => r.state === 'failed')).toEqual([]);
+  });
+});

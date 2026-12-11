@@ -40,6 +40,7 @@ import {
   type ExecUpdateApply,
   type ExecUpdateChunk,
   type ExecUpdateChunkGet,
+  type ExecUpdatePrestage,
   type ExecUpdateReport,
   type ExecUpdateStatus,
   type ExecutorUpdatePolicy,
@@ -338,6 +339,9 @@ export class ExecutorHost {
   private readonly activeHarnessesByMachine = new Map<string, number>();
   private readonly chunkServer = new ExecutorChunkServer();
   private readonly bundleResolver = new ExecutorBundleResolver();
+  /** The release this host's keeper is handing over to (EU-7), offered to stage ahead. */
+  private nextRelease: { releaseRoot: string; version: string } | undefined;
+  private readonly nextBundleResolver = new ExecutorBundleResolver();
   private updatePolicy: { default: ExecutorUpdatePolicy; perMachine: Record<string, ExecutorUpdatePolicy> } = { default: 'offered', perMachine: {} };
   private updateBundleOpts: { version?: string; releaseRoot?: string; dataDir?: string; explicitBundle?: string; url?: string } = {};
   private readonly updateReports = new Map<string, { report: ExecUpdateReport; updatedAt: number }>();
@@ -579,6 +583,7 @@ export class ExecutorHost {
     this.liveGen.set(link.machineId, (this.liveGen.get(link.machineId) ?? 0) + 1);
     this.clearMachineAdoptErrors(link.machineId);
     this.tell(link.machineId, 'ready');
+    this.sendPrestage(link);
     try {
       this.onBecameLive?.(link.machineId);
     } catch (e) {
@@ -1280,6 +1285,44 @@ export class ExecutorHost {
     }
   }
 
+  /**
+   * The release this host's keeper is handing over to, or `undefined` once there is none (EU-7). Its
+   * prebuilt executor bundle (`<releaseRoot>/executor-bundle/aio-exec-portable.tar.gz`, never built here)
+   * is sent as `update.prestage` to every live executor that advertises the feature and is not `pinned`,
+   * now and when one comes live meanwhile; this host serves its chunks beside its own bundle's.
+   */
+  setNextRelease(next: { releaseRoot: string; version: string } | undefined): void {
+    const same =
+      next?.releaseRoot === this.nextRelease?.releaseRoot && next?.version === this.nextRelease?.version;
+    this.nextRelease = next;
+    if (same || !next) return;
+    for (const link of this.links.values()) this.sendPrestage(link);
+  }
+
+  /** The next release's bundle, when there is one and it is not the one this host offers already. */
+  nextBundle(): ResolvedExecutorBundle | undefined {
+    const next = this.nextRelease;
+    if (!next) return undefined;
+    const bundle = this.nextBundleResolver.resolve({ releaseRoot: next.releaseRoot, version: next.version, log: this.log });
+    if (!bundle || bundle.sha256 === this.resolveBundle()?.sha256) return undefined;
+    return bundle;
+  }
+
+  private sendPrestage(link: LinkHandle): void {
+    if (!this.nextRelease || !link.live || !link.features?.includes(EXEC_FEATURES.updatePrestage)) return;
+    const m = this.enroll.machineById(link.machineId);
+    if (!m) return;
+    const policy = this.policyFor(m.name);
+    if (policy === 'pinned') return;
+    const bundle = this.nextBundle();
+    if (!bundle) return;
+    const frame: ExecUpdatePrestage = {
+      t: 'update.prestage',
+      release: { version: bundle.version, format: 'portable-js', sha256: bundle.sha256, size: bundle.size, policy },
+    };
+    link.send(frame);
+  }
+
   /** Send `update.apply` to a live machine advertising `'update'`. */
   sendUpdateApply(machineId: string, frame: ExecUpdateApply): boolean {
     const link = this.links.get(machineId);
@@ -1352,7 +1395,9 @@ export class ExecutorHost {
 
   /** Serve a bounded pull-based `update.chunk.get` request. */
   serveUpdateChunk(req: ExecUpdateChunkGet, waitBackpressure: () => Promise<boolean>): Promise<ExecUpdateChunk | undefined> {
-    return this.chunkServer.handleChunkGet(req, this.resolveBundle(), waitBackpressure);
+    const own = this.resolveBundle();
+    const bundle = own?.sha256 === req.sha256 ? own : (this.nextBundle() ?? own);
+    return this.chunkServer.handleChunkGet(req, bundle, waitBackpressure);
   }
 
   /** A link authenticated as `machineId`: it supersedes an older one; answers its `welcome`. */
