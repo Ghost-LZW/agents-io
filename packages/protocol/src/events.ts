@@ -311,8 +311,9 @@ export const NoticeBlocked = Type.Object(
   {
     by: BlockedBy,
     what: Type.Union([Type.Literal('reply'), Type.Literal('tool'), Type.Literal('prompt'), Type.Literal('stop')]),
-    /** The blocked tool call's item (`what: "tool"`). */
-    itemId: Type.Optional(Type.String({ maxLength: 256 })),
+    /** The blocked tool call's item (`what: "tool"`). Opaque ids are unbounded here, as on the
+     * event envelope: some harnesses/proxies (e.g. a signed tool id) emit ids longer than 256. */
+    itemId: Type.Optional(Type.String()),
     /** The tool call as its item's title says it (`Bash: rm -rf build`), or the hook's name. */
     title: Type.Optional(Type.String({ maxLength: 300 })),
     /** The harness's own words for it, at most 2000 characters. */
