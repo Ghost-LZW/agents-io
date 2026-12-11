@@ -93,6 +93,10 @@
                       "type": "string"
                     },
                     {
+                      "const": "affected",
+                      "type": "string"
+                    },
+                    {
                       "const": "default_answer",
                       "type": "string"
                     },
@@ -262,6 +266,19 @@
                       },
                       "sessionKey": {
                         "minLength": 1,
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "affected",
                         "type": "string"
                       }
                     }
@@ -481,6 +498,19 @@
                     ],
                     "properties": {
                       "kind": {
+                        "const": "affected",
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
                         "const": "default_answer",
                         "type": "string"
                       }
@@ -676,6 +706,19 @@
                       },
                       "sessionKey": {
                         "minLength": 1,
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "affected",
                         "type": "string"
                       }
                     }
@@ -893,6 +936,19 @@
                   ],
                   "properties": {
                     "kind": {
+                      "const": "affected",
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
                       "const": "default_answer",
                       "type": "string"
                     }
@@ -1085,6 +1141,19 @@
                     },
                     "sessionKey": {
                       "minLength": 1,
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "affected",
                       "type": "string"
                     }
                   }
@@ -1303,6 +1372,19 @@
                     ],
                     "properties": {
                       "kind": {
+                        "const": "affected",
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
                         "const": "default_answer",
                         "type": "string"
                       }
@@ -1465,6 +1547,19 @@
                       },
                       "sessionKey": {
                         "minLength": 1,
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "additionalProperties": false,
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "affected",
                         "type": "string"
                       }
                     }

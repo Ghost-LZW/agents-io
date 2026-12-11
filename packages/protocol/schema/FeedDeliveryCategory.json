@@ -29,6 +29,10 @@
     {
       "const": "notice",
       "type": "string"
+    },
+    {
+      "const": "machine",
+      "type": "string"
     }
   ]
 }

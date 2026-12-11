@@ -441,7 +441,7 @@ export class LogTurns {
       case 'item.completed': {
         if (b.item.type !== 'user_message') return;
         const t = e.turnId !== undefined ? this.byId.get(e.turnId) : this.open;
-        if (t) this.typed(t, b.item.title);
+        if (t) this.typed(t, b.item.title, b.item.from !== undefined);
         return;
       }
       case 'text.snapshot': {
@@ -491,7 +491,7 @@ export class LogTurns {
     t.turn.prompts.push({ speaker: speakerOfOrigin(i.origin), content: i.content as BriefBlock[] });
   }
 
-  private typed(t: OpenTurn, title: string): void {
+  private typed(t: OpenTurn, title: string, fromAgent = false): void {
     if (!title || title === '(empty)') return;
     // Whoever wrote the title cut it at their own length (120, 200): a title ending in `…` before its image count is cut.
     const text = TITLE.exec(title)![1]!;
@@ -508,7 +508,8 @@ export class LogTurns {
         return;
       }
     }
-    t.turn.prompts.push({ speaker: t.initiator === 'harness' ? 'agent' : 'owner', content: [{ type: 'text', text: title }], ...(cut ? { cut: true as const } : {}) });
+    // Another agent's message (`from`) is an agent's, in whatever turn it came.
+    t.turn.prompts.push({ speaker: fromAgent || t.initiator === 'harness' ? 'agent' : 'owner', content: [{ type: 'text', text: title }], ...(cut ? { cut: true as const } : {}) });
   }
 }
 

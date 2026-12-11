@@ -5,6 +5,7 @@ import { observedEnd } from './end.js';
 import {
   clipCompactionSummary,
   parseModelContextWindow,
+  peerMessageOf,
   type Body,
   type BodyOf,
   type ContextUsage,
@@ -802,15 +803,18 @@ export class AgyTranscriptParser {
       return;
     }
     this.openTurn(stepIdx, initiator);
-    if (initiator === 'harness') {
+    // A message from another agent (agents-io's stamp or wake line): its words, and who, whatever started its turn.
+    const peer = peerMessageOf(text);
+    if (initiator === 'harness' && !peer) {
       // System / background-task / subagent wakes are not user prompts: emit a quiet detail notice.
       const msg = oneLine(text, TITLE_MAX) || 'a system prompt';
       this.emitNotice(msg);
       return;
     }
+    const words = peer ? peer.body : text;
     const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
-    const title = [oneLine(text, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
-    const fullText = text && text !== title ? (text.length > FULL_PROMPT_MAX ? text.slice(0, FULL_PROMPT_MAX) : text) : undefined;
+    const title = [oneLine(words, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
+    const fullText = words && words !== title ? (words.length > FULL_PROMPT_MAX ? words.slice(0, FULL_PROMPT_MAX) : words) : undefined;
     const itemId = `user:${this.o.fileKey}:s${stepIdx}`;
     this.emit(
       {
@@ -822,6 +826,7 @@ export class AgyTranscriptParser {
           status: 'completed',
           ...(fullText ? { inputSummary: fullText } : {}),
           ...(media.length ? { media } : {}),
+          ...(peer ? { from: { kind: 'agent' as const, ...(peer.name ? { name: peer.name } : {}) } } : {}),
         },
       },
       itemId,

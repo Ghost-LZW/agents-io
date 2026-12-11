@@ -644,6 +644,55 @@
       }
     },
     {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "machine",
+        "state"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "machine.state.set",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "maintenance",
+              "type": "string"
+            },
+            {
+              "const": "ready",
+              "type": "string"
+            }
+          ]
+        },
+        "why": {
+          "minLength": 1,
+          "maxLength": 500,
+          "type": "string"
+        },
+        "until": {
+          "type": "number"
+        }
+      }
+    },
+    {
       "type": "object",
       "required": [
         "v",
@@ -1911,6 +1960,106 @@
         "type",
         "id",
         "sessionKey",
+        "itemId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.item.full",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "itemId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "part": {
+          "anyOf": [
+            {
+              "const": "result",
+              "type": "string"
+            },
+            {
+              "const": "input",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "type": "string"
+            }
+          ]
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxChars": {
+          "minimum": 1,
+          "maximum": 524288,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "itemId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.item.children",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "itemId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
         "path"
       ],
       "properties": {
@@ -2591,6 +2740,10 @@
                   {
                     "const": "notice",
                     "type": "string"
+                  },
+                  {
+                    "const": "machine",
+                    "type": "string"
                   }
                 ]
               }
@@ -2677,6 +2830,18 @@
                       {
                         "const": "problem",
                         "type": "string"
+                      },
+                      {
+                        "anyOf": [
+                          {
+                            "const": "maintenance",
+                            "type": "string"
+                          },
+                          {
+                            "const": "ready",
+                            "type": "string"
+                          }
+                        ]
                       }
                     ]
                   }
@@ -2826,6 +2991,19 @@
                         ],
                         "properties": {
                           "kind": {
+                            "const": "affected",
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "additionalProperties": false,
+                        "type": "object",
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
                             "const": "default_answer",
                             "type": "string"
                           }
@@ -2943,6 +3121,39 @@
         "v",
         "type",
         "id",
+        "ruleId",
+        "enabled"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "rules.setEnabled",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ruleId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?:(?:default|legacy|session):[A-Za-z0-9][A-Za-z0-9._:-]{0,119}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
         "sample"
       ],
       "properties": {
@@ -2996,6 +3207,10 @@
                 },
                 {
                   "const": "notice",
+                  "type": "string"
+                },
+                {
+                  "const": "machine",
                   "type": "string"
                 }
               ]
@@ -3209,6 +3424,29 @@
             "durationMs": {
               "minimum": 0,
               "type": "integer"
+            },
+            "machine": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "machineState": {
+              "anyOf": [
+                {
+                  "const": "maintenance",
+                  "type": "string"
+                },
+                {
+                  "const": "ready",
+                  "type": "string"
+                }
+              ]
+            },
+            "affected": {
+              "type": "array",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              }
             },
             "delegationChain": {
               "type": "array",

@@ -127,6 +127,22 @@ export const ItemDetail = Type.Union(
 );
 export type ItemDetail = Static<typeof ItemDetail>;
 
+/**
+ * Who sent a `user_message` that another agent wrote (`ItemSummary.from`): a message from another
+ * agent session reaching this one (Claude Code's cross-session messages, agents-io's letters and
+ * peer messages, `peerMessageOf`). Each field only when known; none of them is proof of who it was.
+ */
+export const ItemSender = Type.Object({
+  kind: Type.Literal('agent'),
+  /** Its name as the message gives it (Claude Code's session name, agents-io's sender). */
+  name: Type.Optional(Type.String({ maxLength: 200 })),
+  /** Its harness's own session id (Claude Code's session uuid), when the sending process is known on this machine. */
+  nativeId: Type.Optional(Type.String({ maxLength: 256 })),
+  /** Its agents-io session key, when it is one of this deployment's sessions. */
+  session: Type.Optional(Type.String({ maxLength: 512 })),
+});
+export type ItemSender = Static<typeof ItemSender>;
+
 export const ItemSummary = Type.Object({
   itemId: Type.String(),
   type: Type.Union([
@@ -179,6 +195,11 @@ export const ItemSummary = Type.Object({
    * each with `session.item.full`.
    */
   full: Type.Optional(ItemFullSizes),
+  /**
+   * A `user_message` another agent sent (not a person's prompt): who sent it. Its `title` and
+   * `inputSummary` are then the words it sent, without the harness's wrapper or note.
+   */
+  from: Type.Optional(ItemSender),
 });
 export type ItemSummary = Static<typeof ItemSummary>;
 

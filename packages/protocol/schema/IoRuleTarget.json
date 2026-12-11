@@ -84,6 +84,19 @@
       ],
       "properties": {
         "kind": {
+          "const": "affected",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
           "const": "default_answer",
           "type": "string"
         }

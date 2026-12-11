@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { claudeFullSizes, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary, type RequestQuestion } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 
 /*
@@ -34,6 +34,12 @@ export interface ClaudeParserOptions {
    * its lines are read as a session's (`readItemChildren`, observe/subagents.ts).
    */
   sidechain?: boolean;
+  /**
+   * The Claude Code session id of the process with this pid on this machine, while it runs: the
+   * sender of a cross-session message (`origin.verifiedPeerPid`) is then named by its session too
+   * (`ItemSummary.from.nativeId`). Unknown when absent or once the sender has exited.
+   */
+  peerSessionOf?: (pid: number) => string | undefined;
   now?: () => number;
 }
 
@@ -58,7 +64,7 @@ type UserKind =
   | { k: 'results'; blocks: Line[]; interrupted: boolean }
   | { k: 'interrupted' }
   | { k: 'compact'; summaryText: string; compactedTurns?: number }
-  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[] }
+  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[]; from?: ItemSender }
   | { k: 'none' };
 
 function imageRefOf(b: Line, source: ItemMedia['source']): ItemMedia | undefined {
@@ -93,6 +99,24 @@ function fullPromptOf(text: string | undefined, title: string): string | undefin
   return plain.length > FULL_PROMPT_MAX ? plain.slice(0, FULL_PROMPT_MAX) : plain;
 }
 
+/**
+ * A message another agent sent (a Claude Code peer's, agents-io's): its words as the item's title
+ * and text, its sender as `from`. Claude Code gives the words alone in `origin.body` and the
+ * sender's name in `origin.name`; else they are read from the wrapped text.
+ */
+function peerOf(origin: Line | undefined, text: string | undefined): PeerMessage | undefined {
+  if (origin?.kind === 'peer' && typeof origin.body === 'string' && origin.body.trim()) {
+    return peerBodyOf(origin.body, typeof origin.name === 'string' ? origin.name : undefined);
+  }
+  return peerMessageOf(text);
+}
+
+function peerOpen(m: PeerMessage, initiator: 'foreign' | 'harness', media: ItemMedia[] = []): UserKind {
+  const title = promptTitle(m.body, media.length);
+  const fullText = fullPromptOf(m.body, title);
+  return { k: 'open', initiator, title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}), from: { kind: 'agent', ...(m.name ? { name: m.name } : {}) } };
+}
+
 function classifyUser(v: Line): UserKind {
   const content = v.message?.content;
   const { text, images, media } = textOf(content, 'user');
@@ -108,9 +132,12 @@ function classifyUser(v: Line): UserKind {
   if (text !== undefined && INTERRUPTED.test(text)) return { k: 'interrupted' };
   const origin = v.origin?.kind;
   const source = v.promptSource;
-  // A peer agent's message (written as meta) and a background task's notification wake the agent by themselves:
-  // they are not user prompts, so they emit a quiet notice rather than a `user_message` bubble.
-  if (origin === 'peer') return { k: 'open', initiator: 'harness', title: 'a message from another agent', notice: 'a message from another agent' };
+  // A peer agent's message (written as meta) wakes the agent by itself: not the person's prompt, but a message, with
+  // who sent it (`from`) and its words without Claude Code's wrapper. A background task's notification is a quiet notice.
+  if (origin === 'peer') {
+    const m = peerOf(v.origin, text);
+    return m ? peerOpen(m, 'harness', media) : { k: 'open', initiator: 'harness', title: 'a message from another agent', notice: 'a message from another agent' };
+  }
   if (v.isMeta === true) return { k: 'none' };
   if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished', notice: 'a background task finished' };
   if (source === 'system' || source === 'sdk') {
@@ -120,6 +147,10 @@ function classifyUser(v: Line): UserKind {
     return { k: 'open', initiator: 'harness', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
   }
   const plain = unwrap(text ?? '');
+  // A message from another agent typed into the terminal (agents-io's stamp or wake line) is still what the terminal
+  // took as typed (`foreign`); a cross-session message written as a plain prompt (no `origin`) woke the agent by itself.
+  const peer = peerMessageOf(plain);
+  if (peer) return peerOpen(peer, /^(?:Another Claude session[^\n<]*:\s*)?<cross-session-message\b/.test(plain) ? 'harness' : 'foreign', media);
   // Noise the terminal writes as user lines: system reminders, slash-command records and their output, caveats, instruction files.
   if (!images && (!plain || plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
   const title = promptTitle(text, images);
@@ -480,6 +511,7 @@ export class ClaudeTranscriptParser {
           return;
         }
         if (typeof v.uuid === 'string') {
+          const from = this.sender(u.from, v.origin);
           this.emit(
             {
               t: 'item.completed',
@@ -490,6 +522,7 @@ export class ClaudeTranscriptParser {
                 status: 'completed',
                 ...(u.fullText !== undefined ? { inputSummary: u.fullText } : {}),
                 ...(u.media?.length ? { media: u.media } : {}),
+                ...(from ? { from } : {}),
               },
             },
             `user:${v.uuid}:0`,
@@ -504,17 +537,21 @@ export class ClaudeTranscriptParser {
 
   private onAttachment(v: Line): void {
     const a = v.attachment as Line | undefined;
-    if (a?.type !== 'queued_command' || a.isMeta === true) return;
+    if (a?.type !== 'queued_command') return;
     const origin = a.origin?.kind;
-    if (!(origin === 'human' || (origin === undefined && a.commandMode === 'prompt'))) return;
+    // A peer agent's message that came while a turn ran (written as meta): taken by that turn, shown as the message it is.
+    const peer = origin === 'peer' ? peerOf(a.origin, textOf(a.prompt).text) : undefined;
+    if (!peer && (a.isMeta === true || !(origin === 'human' || (origin === undefined && a.commandMode === 'prompt')))) return;
     if (typeof v.uuid !== 'string') return;
     // Taken by the running turn, or (none running) a turn of its own.
-    if (!this.turn) this.open(v, 'foreign', undefined);
+    if (!this.turn) this.open(v, peer ? 'harness' : 'foreign', undefined);
     else this.flush();
     const { text, images, media } = textOf(a.prompt, 'user');
     const itemId = `user:${v.uuid}:0`;
-    const title = promptTitle(text, images);
-    const fullText = fullPromptOf(text, title);
+    const u = peer ? peerOpen(peer, 'harness', media) : undefined;
+    const title = u?.k === 'open' ? u.title : promptTitle(text, images);
+    const fullText = u?.k === 'open' ? u.fullText : fullPromptOf(text, title);
+    const from = u?.k === 'open' ? this.sender(u.from, a.origin) : undefined;
     this.emit(
       {
         t: 'item.completed',
@@ -525,10 +562,19 @@ export class ClaudeTranscriptParser {
           status: 'completed',
           ...(fullText !== undefined ? { inputSummary: fullText } : {}),
           ...(media.length ? { media } : {}),
+          ...(from ? { from } : {}),
         },
       },
       itemId,
     );
+  }
+
+  /** A message's sender, with its Claude Code session when the sending process is known here (`peerSessionOf`). */
+  private sender(from: ItemSender | undefined, origin: Line | undefined): ItemSender | undefined {
+    if (!from) return undefined;
+    const pid = origin?.kind === 'peer' ? origin.verifiedPeerPid : undefined;
+    const nativeId = typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? this.o.peerSessionOf?.(pid) : undefined;
+    return nativeId ? { ...from, nativeId } : from;
   }
 
   private onAssistant(v: Line): void {

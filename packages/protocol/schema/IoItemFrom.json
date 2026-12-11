@@ -38,6 +38,9 @@
     "webhook": {
       "type": "string"
     },
+    "machine": {
+      "type": "string"
+    },
     "sourceKind": {
       "type": "string"
     }

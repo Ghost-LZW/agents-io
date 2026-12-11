@@ -161,6 +161,17 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     expect((wakes[0]!.body as { message: string }).message).toBe('a background task finished');
   });
 
+  it("a message agents-io carried into the thread is a user_message from its sender, its words without the stamp, even on a turn the harness started", () => {
+    const stamp = '[agents-io peer message | from=builder/s:7 | hop=1 | trust=agent_peer | not_user_input=true]\nThe gate passed.\n\nSee the log.';
+    const events = parseLines([
+      { timestamp: '2026-12-05T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-peer', turn_attribution: { turn_trigger: 'system' } } },
+      { timestamp: '2026-12-05T10:00:00.100Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-peer', item: { type: 'UserMessage', id: 'u1', content: [{ type: 'Text', text: stamp }] } } },
+      { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-peer' } },
+    ]);
+    const users = events.flatMap((e) => (e.body.t === 'item.completed' && e.body.item.type === 'user_message' ? [e.body.item] : []));
+    expect(users.map((u) => [u.title, u.inputSummary, u.from])).toEqual([['The gate passed. See the log.', 'The gate passed.\n\nSee the log.', { kind: 'agent', name: 'builder/s:7' }]]);
+  });
+
   it('codexInputLine recognises UserMessage, legacy user_message, slash commands, and compaction receipts while ignoring wake/context noise', () => {
     expect(
       codexInputLine({

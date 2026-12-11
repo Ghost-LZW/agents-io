@@ -58,3 +58,4 @@ export * from './restore.js';
 export * from './startup-policy-cli.js';
 export * from './title-line.js';
 export * from './machine-state-text.js';
+export * from './peer-message.js';
