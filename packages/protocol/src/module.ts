@@ -1739,6 +1739,14 @@ export interface KernelContext {
    * undefined when the session's lane does not know the turn (none open, or an unknown turn id).
    */
   causeOf(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined;
+  /**
+   * The outbound index (agent-messaging §4.3.3): the session whose turn delivered platform message
+   * `providerMessageId` on `channel` (any account of it). Only a turn's own sends answer; a host
+   * `deliver` or a system reply is nobody's. Undefined when no turn here sent it, or its record was
+   * pruned with the outbox. Read only (the triage module: a reply to a session's message is that
+   * session's, TR-4).
+   */
+  sentBy?(channel: string, providerMessageId: string): { sessionKey: string; turnId: string } | undefined;
   /** `aio explain`: a routing record, a side effect by operationId, or (`chain`) an agent input's chain. */
   explain(inputId: string, chain?: boolean): KernelOutcome;
   /** The connected host (the local socket's host role). */

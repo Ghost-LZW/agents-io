@@ -1875,7 +1875,12 @@ online, or the owner. Design: `docs/design/triage/`.
   "agent": "judge",                                   // an interactive agent; a cheap model is enough
   "match": [{ "channel": "open-wechat", "account": "primary", "conversation": "<id>" }],
   "sessions": ["s:xm:*"],                             // optional: which sessions may be picked (exact or prefix*)
-  "timeoutMs": 120000                                 // optional: then the owner
+  "timeoutMs": 120000,                                // optional: then the owner
+  "guide": "triage-guide.md"                          // optional: the owner's routing preferences, read at each decision
+},
+"agents": {
+  // the judge: a cheap model; list the two lookups in `tools` to let it read more when unsure
+  "judge": { "harness": "<instance>", "tools": ["triage_session_brief", "triage_conversation_history"] }
 }
 ```
 
@@ -1883,15 +1888,32 @@ online, or the owner. Design: `docs/design/triage/`.
   the deployment, on a `match` entry (all given fields equal). Rules come first: a conversation a
   binding dispatches is never triaged; to triage one, take it out of the table.
 - **The decision**: one turn of `agent` in the module's session `triage:judge`, reset before each
-  decision, no MCP tools, input from the peer `module:triage`. The prompt lists the candidates
-  (key, title, agent, machine, directory, state) and the message as data; the first line of the
-  answer is `<session key | owner> — <why>`.
+  decision, input from the peer `module:triage`. The first line of the answer is
+  `<session key | owner> — <why>`.
+- **What the judge is told** (TR-4), all computed without a model and bounded:
+  - each candidate: key, title, the owner's role (`aio role set`), agent, machine, directory,
+    state, and `lately:` its last finished turn in one line (the brief's reduction, 200 chars);
+  - the owner's guide (`guide`, read fresh at each decision, at most 8 KB; unreadable: logged,
+    noted, decided without it; TR-5);
+  - where this conversation's last triaged message went, and whether that session is offered now;
+  - the conversation's earlier messages: the channel's `history` (thread or chat) when it gives
+    any, else the matched messages the module saw itself since it started; the newest 10, 3000
+    chars;
+  - the message, as data.
+- **A reply goes to its sender session without a model call**: a message whose `parentMessageId`
+  (else `rootMessageId`) an offered session's turn sent (the outbound index) goes to that session,
+  why "reply to its message".
+- **Looking closer** (TR-5): the module's read-only tools `triage_session_brief { key }` and
+  `triage_conversation_history { limit }`, offered to the judge only when its agent's `tools` names
+  them, answer only in `triage:judge`, only for offered sessions, at most 6 calls a decision.
 - **Where it goes**: a candidate gets it by `redispatch` (`by: "triage"`, `note`: the why): the
   message as it arrived, so that session answers the sender and runs the sender's profile.
   `owner`, an answer that names no candidate, a judge that fails or does not answer in
   `timeoutMs`, a refused delivery and a delivered turn that cannot start (`start_failed`) all go
   to the owner: one message in the owner's chat quoting it and why. Every decision is a row of
-  `daemon_triage` (candidates offered, answer, outcome).
+  `daemon_triage` (candidates offered, answer, outcome, conversation, and `context`: what it had,
+  never content). A delivery's `aio explain` shows `redispatchOf.note` = the why, then
+  `[<context summary>; triage #<row>]`.
 - **What the candidates say about themselves**: their title. A session sets it with
   `aio rename me <title…>` (`session.rename` over reach, own session only, SI-2); the module (owner
   view) also sees a person's title, a topic's and a first line.
