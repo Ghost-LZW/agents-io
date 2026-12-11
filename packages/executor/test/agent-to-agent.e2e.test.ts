@@ -390,6 +390,14 @@ const machinesList = async () => {
   return r.ok ? (r.value as { name: string; state: string; live: boolean; machineId: string }[]) : [];
 };
 
+/** The session the host follows a terminal agent's conversation as (decisions 56, 68: a placed session of a configured agent, its key one of that agent's), from the owner's list of the machine's terminal agents. */
+async function followedKey(machine: string, nativeId: string): Promise<string> {
+  return waitFor(`the session following ${nativeId} on ${machine}`, async () => {
+    const ms = await withOwnerClient((c) => c.machines());
+    return ms.find((m) => m.name === machine)?.observed?.find((o) => o.nativeId === nativeId)?.sessionKey;
+  }, 30_000);
+}
+
 async function withOwnerClient<T>(
   fn: (c: InstanceType<(typeof import('../../kernel/src/index.js'))['LocalClient']>) => Promise<T>,
 ): Promise<T> {
@@ -593,10 +601,11 @@ afterAll(async () => {
 describe('real two-process E2E: agent-to-agent discovery, messaging, supervision, and loop guard', () => {
   it('hand-opened and hosted agents discover via aio agents, tell/ask/reply both ways, supervise via --child, hit loop_guard, and the hand-opened one reads the hosted one #RF-16 #RF-18 #RF-19 #RF-20 #RF-21 #RF-22 #RF-23', async () => {
     const rEnv = { AIO_EXEC_STATE: stateDir };
-    const handKey = `observe:${boxAMachineId}/${HAND_SID}`;
+    const handKey = await followedKey('box-a', HAND_SID);
 
     // 1. Before hand-opened agent runs `listen add`:
-    //    - hosted sees ONLY itself (`you: true`), NOT hand-opened (unadopted + not listening).
+    //    - hosted sees itself (`you: true`) and the hand-opened one, a recorded session like any, listener or not
+    //      (decision 68: followed as soon as it is listed, and listed like a hosted one).
     //    - hand-opened sees hosted (`can: ['tell', 'ask']`) and itself (`you: true`, `can: []`).
     //    - Neither sees `Confidential Hosted Title`.
     const hostedWho = await runInCtl(hostedCtl, aioLink, ['whoami', '--json']);
@@ -611,7 +620,7 @@ describe('real two-process E2E: agent-to-agent discovery, messaging, supervision
       you: true,
       can: [],
     });
-    expect(hostedBeforeAns.agents.some((a) => a.session === handKey)).toBe(false);
+    expect(hostedBeforeAns.agents.find((a) => a.session === handKey)).toMatchObject({ session: handKey, machine: 'box-a', listening: [], can: expect.arrayContaining(['tell']) });
 
     const handAgentsJson = await runInCtl(remoteCtl, aioLink, ['agents', '--json'], rEnv);
     expect(handAgentsJson.code, handAgentsJson.err).toBe(0);
@@ -638,7 +647,7 @@ describe('real two-process E2E: agent-to-agent discovery, messaging, supervision
     expect(youLine).toBeDefined();
     expect(youLine).toMatch(/\tyou$/);
 
-    // 2. Hand-opened attaches listener (`aio listen add`), after which hosted DOES see hand-opened (`can: ['tell']`).
+    // 2. Hand-opened attaches listener (`aio listen add`), after which hosted sees what it listens for.
     const lAdd = await runInCtl(remoteCtl, aioLink, ['listen', 'add', '--for', 'tell,ask,session,answer', '--json'], rEnv);
     expect(lAdd.code, lAdd.err).toBe(0);
 
@@ -650,7 +659,7 @@ describe('real two-process E2E: agent-to-agent discovery, messaging, supervision
       machine: 'box-a',
       harness: 'claude-code',
       listening: ['answer', 'ask', 'session', 'tell'],
-      can: ['tell'],
+      can: expect.arrayContaining(['tell']),
     });
     expect(hostedAfter.out).not.toContain('Confidential Hosted Title');
 
