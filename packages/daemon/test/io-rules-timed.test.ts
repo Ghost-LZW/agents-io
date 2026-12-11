@@ -1210,7 +1210,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c.close();
   });
 
-  it('routes followed (observed) session failures like hosted ones (decision 68), honors when.origin and when.watched (including completing waits), and folds notice bursts generically #IR-1 #IR-2 #FD-1', async () => {
+  it('routes failures of followed (observed) sessions like hosted ones, drops when.origin, honors when.watched (including completing waits), and folds notice bursts generically #IR-1 #IR-2 #FD-1', async () => {
     const chatChannel = new FakeChannel('chat-channel', DM_TEXT_CAPS);
     const script: FakeTurnScript = async (t) => {
       t.emit({ t: 'error', code: 'boom', message: 'simulated failure', retryable: false });
@@ -1244,7 +1244,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
             id: 'watched-failures',
             label: 'chat-channel',
             on: ['failed'],
-            when: { origin: ['hosted'], watched: true },
+            when: { watched: true },
             steps: [
               { after: '0s', target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-watched' }, standing: 'observe' },
             ],
@@ -1255,13 +1255,12 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
 
     const c = await w.client();
 
-    // 1. Dry-run `rules.test`: an observed failure gets the same inbox and channel steps as a hosted one; `when.origin`/`when.watched` still scope rules
+    // 1. Dry-run `rules.test`: an observed session's failure reaches the inbox and the channel like a hosted one's
     const dryObs = await c.rulesTest({ event: 'failed', sessionKey: 'observe:term-1' });
     expect(dryObs.plan.inbox).toBe(true);
     expect(dryObs.plan.channelSteps.map((s) => s.ruleId)).toEqual(['owner-failures']);
-    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
 
-    // SQLite round-trip of `when.origin`, `when.watched`, and `step.burst` via `rules.add` -> `rules.list`
+    // SQLite round-trip of `when.watched` and `step.burst` via `rules.add` -> `rules.list`; `when.origin` is dropped
     await c.rulesAdd({
       id: 'roundtrip-e',
       on: ['letter'],
@@ -1276,7 +1275,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
       ],
     });
     const rtRule = (await c.rulesList()).rules.find((r) => r.id === 'roundtrip-e');
-    expect(rtRule?.when).toEqual({ origin: ['hosted'], watched: true });
+    expect(rtRule?.when).toEqual({ watched: true });
     expect(rtRule?.steps[0]?.burst).toEqual({ maxPerWindow: 4, window: 30_000 });
     await c.rulesRemove('roundtrip-e');
 
@@ -1317,33 +1316,11 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-1')).toBe(true);
     expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-adopted')).toBe(true);
 
-    // Pane-hosted session (`observe.origin === 'pane'`) is treated as `hosted` and DOES push!
+    // A pane-hosted session plans the same channel step.
     const dryPane = await c.rulesTest({ event: 'failed', sessionKey: 'pane-hosted:1' });
-    expect(dryPane.plan.channelSteps).toHaveLength(1);
-    expect(dryPane.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
+    expect(dryPane.plan.channelSteps.map((s) => s.ruleId)).toEqual(['owner-failures']);
 
-    // 3. A rule with `when.origin: ['observed']` adds its own channel for observed failures
-    await c.rulesAdd({
-      id: 'opt-in-observed-fail',
-      on: ['failed'],
-      when: { origin: ['observed'] },
-      steps: [
-        {
-          after: '0s',
-          target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-obs-optin' },
-          standing: 'observe',
-        },
-      ],
-    });
-    w.gw.waits.addOwnerNotice(
-      'obs-fail-2',
-      { code: 'turn.failed', text: 'Observed terminal turn failed after opt-in' },
-      'observe:term-1',
-    );
-    await until(() => chatChannel.sent.some((m) => m.route.conversationId === 'dm-obs-optin'), 3000);
-    await c.rulesRemove('opt-in-observed-fail');
-
-    // 4. Live one-shot wait (`until: 'turn'`): when the watched turn fails, `WaitRegistry.deliver()`
+    // 3. Live one-shot wait (`until: 'turn'`): when the watched turn fails, `WaitRegistry.deliver()`
     // transitions the wait to `'done'` BEFORE calling `onOwnerNotice`, yet `when: { watched: true }`
     // MUST still match and push to `dm-watched`!
     await c.waitAdd({
@@ -1359,7 +1336,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     });
     await until(() => chatChannel.sent.some((m) => m.route.conversationId === 'dm-watched'), 4000);
 
-    // 5. Generic channel-agnostic notice burst folding on a real indexed session (with agent name):
+    // 4. Generic channel-agnostic notice burst folding on a real indexed session (with agent name):
     // Emit 6 hosted `failed` notices on `s:watched-turn` (which has agent `worker-agent` in the index)
     // inside a fresh window on a dedicated destination so counts are isolated:
     await c.rulesAdd({
@@ -1419,7 +1396,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
       expect(inboxAll.notices.some((n) => n.eventId === `burst-note-${i}`)).toBe(true);
     }
 
-    // 6. Critical recovery notices (`delivery_uncertain`) are NEVER folded even inside a saturated burst window,
+    // 5. Critical recovery notices (`delivery_uncertain`) are NEVER folded even inside a saturated burst window,
     // and graceful `stop()` flushes pending folded summaries before shutdown!
     w.gw.waits.addOwnerNotice('burst-w2-1', { code: 'custom.note', text: 'W2 #1' }, 's:watched-turn');
     w.gw.waits.addOwnerNotice('burst-w2-2', { code: 'custom.note', text: 'W2 #2' }, 's:watched-turn');

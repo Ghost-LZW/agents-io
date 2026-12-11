@@ -61,8 +61,6 @@ export const MAX_SESSION_RULE_STEPS = 4;
 /** Minimum delay before a session-authored rule may push a request to a channel (`IR-6`). */
 export const MIN_SESSION_CHANNEL_AFTER_MS = 10_000;
 
-const VALID_SESSION_ORIGINS = new Set<string>(['hosted', 'observed']);
-
 const USER_RULE_ID_RE = new RegExp(USER_RULE_ID_PATTERN);
 const STORED_RULE_ID_RE = new RegExp(STORED_RULE_ID_PATTERN);
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -370,20 +368,8 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       return bad((err as Error).message);
     }
 
-    if (w.origin !== undefined) {
-      if (!Array.isArray(w.origin) || w.origin.length === 0) {
-        return bad('when.origin must be a non-empty array ("hosted" | "observed")');
-      }
-      const origins: IoSessionOrigin[] = [];
-      for (const orig of w.origin) {
-        if (typeof orig !== 'string' || !VALID_SESSION_ORIGINS.has(orig)) {
-          return bad(`invalid when.origin ${JSON.stringify(orig)} (must be "hosted" or "observed")`);
-        }
-        if (!origins.includes(orig as IoSessionOrigin)) origins.push(orig as IoSessionOrigin);
-      }
-      out.origin = origins;
-    }
-
+    // `when.origin` ("hosted" | "observed") is no longer a condition (a session the host started and one
+    // it follows are one kind of session). A stored or sent rule that still carries it loads with the field dropped.
     if (w.watched !== undefined) {
       if (typeof w.watched !== 'boolean') {
         return bad('when.watched must be a boolean');
@@ -1328,7 +1314,6 @@ function matchCondition(
   rule: LegacyLoweredIoRule,
   sample: IoRuleTestSample,
   effectiveRisk: RequestRiskLevel | undefined,
-  effectiveOrigin: IoSessionOrigin,
 ): { matched: true; specificity: number } | { matched: false } {
   const w = rule.when;
   if (!w) return { matched: true, specificity: 0 };
@@ -1357,9 +1342,6 @@ function matchCondition(
     }
   }
 
-  if (w.origin !== undefined && !w.origin.includes(effectiveOrigin)) {
-    return { matched: false };
-  }
   if (w.watched !== undefined && Boolean(sample.watched) !== w.watched) {
     return { matched: false };
   }
@@ -1513,7 +1495,7 @@ export function planIoEvent(
     if (!ownerEligible && rule.source !== 'default') continue;
     if (runtimeChecks.now !== undefined && rule.expiresAt !== undefined && rule.expiresAt <= runtimeChecks.now) continue;
     if (!eventMatchesRule(rule, sample, runtimeChecks.noticeCode)) continue;
-    const cond = matchCondition(rule, sample, effectiveRisk, effectiveOrigin);
+    const cond = matchCondition(rule, sample, effectiveRisk);
     if (!cond.matched) continue;
     matchedEntries.push({ rule, specificity: cond.specificity, index: i });
   }

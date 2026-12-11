@@ -1075,8 +1075,8 @@ describe('io-rules-plan', () => {
     expect(planned.plan.skipped.some((s) => s.ruleId === 'rule-default' && s.code === 'duplicate_channel_step')).toBe(true);
   });
 
-  it('validates and plans when.origin, when.watched, observed-failure inbox default, and channel step.burst #IR-1 #IR-2 #FD-1', () => {
-    // 1. Validation of when.origin, when.watched, and step.burst
+  it('validates and plans when.watched, observed failures like hosted ones, and channel step.burst #IR-1 #IR-2 #FD-1', () => {
+    // 1. Validation of when.watched and step.burst (`when.origin` is accepted and dropped)
     const valid = validateRuleDraft({
       id: 'hosted-failures',
       on: ['failed'],
@@ -1092,23 +1092,14 @@ describe('io-rules-plan', () => {
       ],
     });
     expect(valid.ok).toBe(true);
+    if (valid.ok) expect(valid.value.when).toEqual({ watched: true });
 
-    expect(
-      validateRuleDraft({
-        id: 'bad-origin',
-        on: ['failed'],
-        when: { origin: ['invalid' as unknown as 'hosted'] },
-        steps: [{ target: { kind: 'inbox' } }],
-      }).ok,
-    ).toBe(false);
-    expect(
-      validateRuleDraft({
-        id: 'empty-origin',
-        on: ['failed'],
-        when: { origin: [] },
-        steps: [{ target: { kind: 'inbox' } }],
-      }).ok,
-    ).toBe(false);
+    // Whatever an old rule carried in `when.origin` is dropped, never rejected.
+    for (const origin of [['invalid' as unknown as 'hosted'], [] as Array<'hosted'>]) {
+      const dropped = validateRuleDraft({ id: 'old-origin', on: ['failed'], when: { origin }, steps: [{ target: { kind: 'inbox' } }] });
+      expect(dropped.ok).toBe(true);
+      if (dropped.ok) expect(dropped.value.when).toBeUndefined();
+    }
     expect(
       validateRuleDraft({
         id: 'bad-watched',
@@ -1266,41 +1257,13 @@ describe('io-rules-plan', () => {
     );
     expect(obsCritical.plan.channelSteps).toHaveLength(2);
 
-    // `when.origin: ['observed']` stays a condition the owner can choose; it adds to the general rules.
-    const optInObserved: LegacyLoweredIoRule = {
-      id: 'opt-in-obs-fail',
-      enabled: true,
-      priority: 20,
-      on: ['failed'],
-      when: { origin: ['observed'] },
-      steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-obs' }, standing: 'observe' }],
-      source: 'config',
-      createdBy: 'owner:alice',
-      createdAt: 0,
-    };
-    const obsOptInPlan = planIoEvent([optInObserved, ...rules], {
-      event: 'failed',
-      sessionKey: 'observe:terminal-1',
-      origin: 'observed',
-      isOwner: true,
-    });
-    expect(obsOptInPlan.plan.channelSteps.map((s) => s.ruleId)).toContain('opt-in-obs-fail');
-    expect(obsOptInPlan.plan.channelSteps).toHaveLength(3);
-    const hostedOptInPlan = planIoEvent([optInObserved, ...rules], {
-      event: 'failed',
-      sessionKey: 'worker:1',
-      origin: 'hosted',
-      isOwner: true,
-    });
-    expect(hostedOptInPlan.plan.channelSteps.map((s) => s.ruleId)).not.toContain('opt-in-obs-fail');
-
-    // 3. `when.origin` and `when.watched` filtering
+    // 3. `when.watched` filtering
     const watchedOnly: LegacyLoweredIoRule = {
       id: 'watched-hosted',
       enabled: true,
       priority: 15,
       on: ['failed'],
-      when: { origin: ['hosted'], watched: true },
+      when: { watched: true },
       steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-watch' }, standing: 'observe' }],
       source: 'config',
       createdBy: 'owner:alice',
@@ -1320,7 +1283,35 @@ describe('io-rules-plan', () => {
     expect(
       planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'observe:1', origin: 'observed', watched: true, isOwner: true }).plan
         .channelSteps,
-    ).toHaveLength(0);
+    ).toHaveLength(1);
+  });
+
+  it('routes a turn failure of a followed (observed) session to channels exactly like a hosted one #IR-1', () => {
+    const failChan: LegacyLoweredIoRule = {
+      id: 'fail-chan',
+      enabled: true,
+      priority: 10,
+      on: ['failed'],
+      steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel', conversationId: 'c-fail' }, standing: 'observe' }],
+      source: 'config',
+      createdBy: 'owner:alice',
+      createdAt: 0,
+    };
+    const observed = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', origin: 'observed', isOwner: true });
+    const hosted = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', origin: 'hosted', isOwner: true });
+    for (const r of [observed, hosted]) {
+      expect(r.plan.channelSteps.map((s) => s.ruleId)).toEqual(['fail-chan']);
+      expect(r.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
+    }
+    expect(observed.plan.channelSteps).toEqual(hosted.plan.channelSteps);
+
+    const old = validateRuleDraft({
+      id: 'hosted-only',
+      on: ['failed'],
+      steps: [{ after: '0s', target: { kind: 'channel', channel: 'chat-channel' }, standing: 'observe' }],
+    });
+    expect(old.ok).toBe(true);
+    if (old.ok) expect(old.value.when?.origin).toBeUndefined();
   });
 
   it('direct-upstream target { kind: "upstream" } validates, routes to owner/agent/nobody, blocks self-target, and respects legacy/non-owner gates #IR-1 #ID-10', () => {
@@ -1481,7 +1472,6 @@ describe('io-rules-plan', () => {
       enabled: true,
       priority: 50,
       on: ['failed'],
-      when: { origin: ['hosted'] },
       steps: [
         { after: '0s', target: { kind: 'channel', channel: 'chat-channel', account: 'default', conversationId: 'dm-owner' }, standing: 'observe' },
       ],
@@ -1857,7 +1847,7 @@ describe('io-rules-plan', () => {
       { requireId: true },
     );
     expect(validFalse.ok).toBe(true);
-    if (validFalse.ok) expect(validFalse.value.when).toEqual({ origin: ['hosted'], hasWaiter: false });
+    if (validFalse.ok) expect(validFalse.value.when).toEqual({ hasWaiter: false });
 
     const validTrue = validateRuleDraft(
       {
@@ -1887,7 +1877,7 @@ describe('io-rules-plan', () => {
       enabled: true,
       priority: 0,
       on: ['failed'],
-      when: { origin: ['hosted'], hasWaiter: false },
+      when: { hasWaiter: false },
       steps: [
         { after: 0, target: { kind: 'inbox' }, standing: 'observe' },
         { after: 0, target: { kind: 'channel', channel: 'chat-a' }, standing: 'observe' },
@@ -1901,7 +1891,6 @@ describe('io-rules-plan', () => {
       enabled: true,
       priority: 0,
       on: ['failed'],
-      when: { origin: ['hosted'] },
       steps: [{ after: 0, target: { kind: 'channel', channel: 'chat-b' }, standing: 'observe' }],
       source: 'config',
       createdBy: 'config',

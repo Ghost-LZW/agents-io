@@ -64,7 +64,6 @@ describe('Live waiting caller IO-rule suppression', () => {
             id: 'owner-hosted-failed',
             label: 'owner-hosted-failed',
             on: ['failed'],
-            when: { origin: ['hosted'] },
             steps: [
               {
                 after: '0s',
@@ -195,7 +194,6 @@ describe('Live waiting caller IO-rule suppression', () => {
           {
             id: 'owner-hosted-failed',
             on: ['failed'],
-            when: { origin: ['hosted'] },
             steps: [
               {
                 after: '0s',
@@ -374,7 +372,6 @@ describe('Live waiting caller IO-rule suppression', () => {
           {
             id: 'owner-hosted-failed',
             on: ['failed'],
-            when: { origin: ['hosted'] },
             steps: [
               {
                 after: '0s',

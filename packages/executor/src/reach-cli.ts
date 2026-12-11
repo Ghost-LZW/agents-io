@@ -174,7 +174,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   request: `usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
   reply to a delegated review with its single-use token (the review's prompt gives the token and its deadline)`,
   rules: `usage: aio rules list [--all] [--json]
-       aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
+       aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
        aio rules remove <ruleId> [--json]
        aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
   manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
@@ -781,7 +781,6 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.sessions?.length) whenParts.push(`sessions=${rule.when.sessions.join(',')}`);
     if (rule.when?.agents?.length) whenParts.push(`agents=${rule.when.agents.join(',')}`);
     if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
-    if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
     if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
     if (rule.when?.hasWaiter !== undefined) whenParts.push(`hasWaiter=${rule.when.hasWaiter}`);
     if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
@@ -1600,16 +1599,12 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               if (agents.length > 0) when.agents = agents;
               const bindings = (values.binding ?? []).map((b) => requireNonEmpty(b, '--binding'));
               if (bindings.length > 0) when.bindings = bindings;
-              const originsRaw = splitMulti(values.origin, '--origin');
-              if (originsRaw.length > 0) {
-                const origins: Array<'hosted' | 'observed'> = [];
-                for (const o of originsRaw) {
-                  if (o !== 'hosted' && o !== 'observed') {
-                    throw new ReachCliError('usage', `aio rules add: invalid --origin ${JSON.stringify(o)}`, 2);
-                  }
-                  if (!origins.includes(o)) origins.push(o);
-                }
-                when.origin = origins;
+              if (values.origin !== undefined) {
+                throw new ReachCliError(
+                  'usage',
+                  'aio rules add: --origin is not an option: rules match sessions the host started and sessions it follows alike',
+                  2,
+                );
               }
               if (values.watched === true && values.unwatched === true) {
                 throw new ReachCliError('usage', 'aio rules add: specify either --watched or --unwatched, not both', 2);

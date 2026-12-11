@@ -3215,7 +3215,6 @@ function formatRuleLines(r: RulesListResult): string[] {
     if (rule.when?.sessions?.length) whenParts.push(`sessions=${rule.when.sessions.join(',')}`);
     if (rule.when?.agents?.length) whenParts.push(`agents=${rule.when.agents.join(',')}`);
     if (rule.when?.bindings?.length) whenParts.push(`bindings=${rule.when.bindings.join(',')}`);
-    if (rule.when?.origin?.length) whenParts.push(`origin=${rule.when.origin.join(',')}`);
     if (rule.when?.watched !== undefined) whenParts.push(`watched=${rule.when.watched}`);
     if (rule.when?.hasWaiter !== undefined) whenParts.push(`hasWaiter=${rule.when.hasWaiter}`);
     if (rule.when?.kinds?.length) whenParts.push(`kinds=${rule.when.kinds.join(',')}`);
@@ -3344,7 +3343,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     'usage:\n' +
     '  aio rules [list] [--all] [--json]\n' +
     '  aio rules add --file <json|-> [--json]\n' +
-    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
+    '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
     '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
@@ -3491,16 +3490,10 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         if (agents.length > 0) when.agents = agents;
         const bindings = nonEmptyList(values.binding, '--binding');
         if (bindings.length > 0) when.bindings = bindings;
-        const originsRaw = splitMulti(values.origin, '--origin');
-        if (originsRaw.length > 0) {
-          const origins: Array<'hosted' | 'observed'> = [];
-          for (const o of originsRaw) {
-            if (o !== 'hosted' && o !== 'observed') {
-              throw new ConfigError(`aio rules add: invalid --origin ${JSON.stringify(o)} (must be "hosted" or "observed")`);
-            }
-            if (!origins.includes(o)) origins.push(o);
-          }
-          when.origin = origins;
+        if (values.origin !== undefined) {
+          throw new ConfigError(
+            'aio rules add: --origin is not an option: rules match sessions the host started and sessions it follows alike',
+          );
         }
         if (values.watched === true && values.unwatched === true) {
           throw new ConfigError('aio rules add: specify either --watched or --unwatched, not both');
