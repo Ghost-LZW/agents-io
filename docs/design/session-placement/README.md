@@ -853,7 +853,7 @@ $ aio models --on box-a
   whatever runs there with no `models` of its own takes it, followed live (an executor run with another
   `--config`, the one `aio serve` starts for its own machine, the daemon's own sessions there). A
   machine with no executor config yet gets a file with that section alone (`join` adds the rest), so a
-  tool that sets up machines (the xm node) has one command on every machine, whoever runs its executor.
+  tool that sets up machines has one command on every machine, whoever runs its executor.
 - Chat (`/new`, `packages/session/src/ingress.ts:882`): `/new @coder --on box-a --cwd ~/src/app
   [--harness claude] --model fast [--pane | --headless] Fix the README` starts a new topic of this conversation placed so
   (the topic's session gets the launch; later topics inherit it, session-launch §5.5). The flags are
