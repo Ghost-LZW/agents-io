@@ -855,6 +855,36 @@ describe('a terminal that takes input while it works (observe-only §5.8) #IN-11
     expect(typeableBox('claude-code', screen({}))).toEqual({ kind: 'idle', box: '' });
   });
 
+  it('a recorded Claude Code screen running a foreground shell command (2026-12-12, a hand-opened pane) takes a message at once; with a permission prompt instead of its box it does not #IN-11', () => {
+    // As \`herdr pane read --source visible\` showed it (its words replaced): a tool in the foreground, the spinner,
+    // a tip and an update notice between it and the box, the box empty, the footer saying it can be interrupted.
+    const RULE = '────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────';
+    const head = [
+      '⏺ Looking at the release notes.',
+      '',
+      '  Ran 6 shell commands',
+      '',
+      '⏺ Running the whole build now; it takes a few minutes.',
+      '',
+      '  Building the release · 3m 58s',
+      '  ⎿  $ pnpm build && pnpm test',
+      '     (ctrl+b to run in background)',
+      '',
+      '✢ Bootstrapping… (5m 6s · ↓ 26.7k tokens)',
+      "  ⎿ \u00a0Tip: Use /btw to ask a quick side question without interrupting Claude's current work",
+      `${' '.repeat(100)}Update available! Run: brew upgrade claude-code@latest`,
+    ];
+    const working = [...head, RULE, '❯\u00a0', RULE, '  ⏵⏵ bypass permissions on · 1 monitor · esc to interrupt · ← 2 agents · ↓ to manage', ''].join('\n');
+    expect(readClaudeScreen(working)).toEqual({ kind: 'working' });
+    expect(typeableBox('claude-code', working)).toEqual({ kind: 'idle', box: '' });
+    // What the owner may have left half typed there is not ours to type over (\`checkPaneIdleEmpty\` refuses a box that holds text).
+    expect(typeableBox('claude-code', working.replace('❯\u00a0', '❯ half a thought'))).toEqual({ kind: 'idle', box: 'half a thought' });
+    const asking = [...head.slice(0, 8), '', RULE, ' Bash command', '', '   pnpm build && pnpm test', '', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', '', ' Esc to cancel', ''].join('\n');
+    expect(typeableBox('claude-code', asking)).toBeUndefined();
+    // Codex and agy declare no type-ahead: their working screen takes nothing.
+    expect(typeableBox('codex', working)).toBeUndefined();
+  });
+
   it('a busy Claude Code pane types at once: pasted and entered under its spinner; its terminal queuing it, or taking it into the running turn, is the receipt and ends the host turn #IN-11', async () => {
     const f = fake({ working: true, status: 'working', onEnter: () => (f.s.box = '') });
     await f.input.start('turn_2', [msg('in_2', 'also check the docs')], 1000);

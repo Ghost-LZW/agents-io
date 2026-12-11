@@ -12,6 +12,7 @@ import {
   type CapturedItemDiff,
   type Command,
   type Decision,
+  type QueuedWhy,
   type HarnessAdapter,
   type HarnessAvailability,
   type HarnessCaps,
@@ -2162,9 +2163,12 @@ export class Lane {
     this.indexCause(input);
     if (trip?.wouldLimit) this.observedLoopGuard(input, trip);
 
+    // Why it waits if it is queued behind a running turn (`input.admitted.queuedWhy`): asked for, or the steer that fell back.
+    let why: QueuedWhy | undefined = mode === 'queue' ? 'asked' : undefined;
     if (mode === 'steer') {
       const r = await this.trySteer(input, expectedTurnId, decided);
-      if (r) return r;
+      if (typeof r === 'object') return r;
+      why = r;
     } else if (mode === 'interrupt' && this.turn && !this.stoppable()) {
       // CL-1: a harness that cannot be stopped from here: the input waits its turn, as a steer that cannot be is queued.
       this.emit({ turnId: this.turn.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt degraded to queue: unsupported' } });
@@ -2184,7 +2188,7 @@ export class Lane {
         return { ok: true, disposition: 'queued' };
       }
     }
-    return this.enqueue(input, decided);
+    return this.enqueue(input, decided, why);
   }
 
   /**
@@ -2285,17 +2289,20 @@ export class Lane {
     }
   }
 
-  private async enqueue(input: InputRecord, decided?: CommandHooks['decided']): Promise<CommandResult> {
+  private async enqueue(input: InputRecord, decided?: CommandHooks['decided'], hint?: QueuedWhy): Promise<CommandResult> {
     // A terminal that takes input while it works (IN-11): typed at once, into the turn that runs there.
+    let typed: boolean | undefined;
     if (this.turn && this.queue.length === 0 && this.canTypeAhead([input])) {
       const r = await this.typeAhead([input], decided);
       if (r) return r;
+      typed = false;
     }
     // Held for a busy agent (IN-10): it waits like behind a turn.
     const idle = !this.turn && this.queue.length === 0 && !this.blockedHold && !this.ahead;
     const disposition = idle ? 'new_turn' : 'queued';
+    const queuedWhy = idle ? undefined : this.queuedWhy(input, typed === false ? 'profile' : hint);
     // Queued once its admission is written (with `decided`, it may roll back).
-    this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input } }, { ok: true, disposition }, decided));
+    this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input, ...(queuedWhy ? { queuedWhy } : {}) } }, { ok: true, disposition }, decided));
     this.queue.push({ input, attempts: 0, at: Date.now() });
     if (idle || (!this.turn && this.dangling)) await this.pump();
     else if (this.turn && !this.closed) {
@@ -2304,6 +2311,31 @@ export class Lane {
       if (av && av.state() === 'away') this.waitWhileAway(av);
     }
     return { ok: true, disposition };
+  }
+
+  /**
+   * Why `input`, admitted now, waits in the queue instead of going into the running turn
+   * (`input.admitted.queuedWhy`): what holds it here, else `hint` (the mode asked for, or why a steer
+   * fell back), else what the session's terminal or harness cannot do.
+   */
+  private queuedWhy(input: InputRecord, hint: QueuedWhy | undefined): QueuedWhy {
+    const t = this.turn;
+    if (!t) return this.blockedHold ? 'blocked' : 'behind';
+    if (this.typesAhead()) {
+      // A terminal typed into while it works (IN-11): what `canTypeAhead` found, in its order.
+      if (this.aheadHeld || this.blockedHold) return 'blocked';
+      if (this.queue.length || this.ahead) return 'behind';
+      if (isNativeCommand(input)) return 'command';
+      const av = this.availabilityOf(this.adapter);
+      if (!this.session || this.detached || (av && av.state() === 'away')) return 'away';
+      if (t.starting || t.interruptRequested) return 'starting';
+      return hint === 'profile' ? 'profile' : 'other';
+    }
+    const o = this.observeDeclaration();
+    // A terminal whose kind takes nothing typed while it works (Codex, agy), or a harness that takes nothing mid-turn.
+    if (o?.input === 'pane' || !this.caps || this.caps.steer === 'none') return 'harness';
+    if (this.queue.length) return 'behind';
+    return hint ?? 'other';
   }
 
   /** The session's terminal takes a message typed while the agent works (`ObserveDeclaration.typeAhead`, IN-11). */
@@ -2458,7 +2490,7 @@ export class Lane {
       this.aheadHeld = true;
       const now = Date.now();
       this.queue.unshift(...a.inputs.map((input) => ({ input, attempts: 0, at: now })));
-      for (const i of a.inputs) this.emit({ body: { t: 'input.admitted', inputId: i.inputId, disposition: 'queued', ...pid(i), input: i } });
+      for (const i of a.inputs) this.emit({ body: { t: 'input.admitted', inputId: i.inputId, disposition: 'queued', ...pid(i), input: i, queuedWhy: 'blocked' } });
       return;
     }
     const reason = b.error ? `${b.error.code}: ${b.error.message ?? b.status}` : b.status;
@@ -2466,15 +2498,15 @@ export class Lane {
   }
 
   /**
-   * Returns a result when steered (or rejected: `policy.plan` threw, `hookFailed`); undefined to fall
-   * back to queue. Only the policy hook's throw is a rejection: once the harness has the input, a
+   * Returns a result when steered (or rejected: `policy.plan` threw, `hookFailed`); else falls back to
+   * the queue, with why it did when it tried (`input.admitted.queuedWhy`), undefined when it did not. Only the policy hook's throw is a rejection: once the harness has the input, a
    * failure to keep its answer (`decided`) does not make it one.
    */
-  private async trySteer(input: InputRecord, expectedTurnId?: string, decided?: CommandHooks['decided']): Promise<CommandResult | undefined> {
+  private async trySteer(input: InputRecord, expectedTurnId?: string, decided?: CommandHooks['decided']): Promise<CommandResult | QueuedWhy | undefined> {
     const t = this.turn;
-    const degrade = (why: string) => {
+    const degrade = (why: string): QueuedWhy => {
       if (t) this.emit({ turnId: t.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: `steer degraded to queue: ${why}` } });
-      return undefined;
+      return STEER_DEGRADED[why] ?? 'other';
     };
     if (!t) return undefined;
     // A terminal that takes input while it works: typed into it instead, by `enqueue` (IN-11).
@@ -3286,7 +3318,8 @@ export class Lane {
     if (this.awaitingAvail?.av !== av) {
       this.stopWaitingAway();
       const off = av.on((state) => {
-        if (state === 'ready') void this.serial(() => this.pump()).catch(() => undefined);
+        // Back: the queue moves; behind a turn in a terminal that takes input while it works (IN-11), its head is typed in now.
+        if (state === 'ready') void this.serial(() => (this.turn ? this.typeAheadQueued() : this.pump())).catch(() => undefined);
       });
       this.awaitingAvail = { av, off };
     }
@@ -3571,7 +3604,12 @@ export class Lane {
     const b = e.body;
     const t = this.turn;
     // A binding without a declaration before anything was read: the log, read when first needed, has it.
-    if (b.t === 'session.bound' && (b.observe !== undefined || this.observeDecl !== undefined)) this.foldBound(gen, b.observe);
+    if (b.t === 'session.bound' && (b.observe !== undefined || this.observeDecl !== undefined)) {
+      this.foldBound(gen, b.observe);
+      // Bound again (its executor restarted or reconnected, or the host did) while a turn runs: what waited
+      // for the terminal meanwhile is typed in now, where it takes input while it works (IN-11).
+      if (this.turn && this.queue.length && this.typesAhead()) void this.serial(() => this.typeAheadQueued()).catch(() => undefined);
+    }
     // A message typed in while a turn ran there (IN-11): its events are settled apart from that turn's.
     const of = 'turnId' in b && typeof b.turnId === 'string' ? b.turnId : e.turnId;
     if (this.ahead && of === this.ahead.id) return this.onAheadEvent(e, gen);
@@ -4095,7 +4133,7 @@ export class Lane {
       const reason = status === 'completed' || status === 'failed' ? 'not_consumed' : status;
       this.emit({ body: { t: 'input.rejected', inputIds: rejected, reason } });
     }
-    for (const q of requeue) this.emit({ body: { t: 'input.admitted', inputId: q.input.inputId, disposition: 'queued', ...pid(q.input), input: q.input } });
+    for (const q of requeue) this.emit({ body: { t: 'input.admitted', inputId: q.input.inputId, disposition: 'queued', ...pid(q.input), input: q.input, ...(notStarted ? { queuedWhy: 'blocked' as const } : {}) } });
     if (!this.preserveQueue) this.queue.unshift(...requeue);
 
     this.turn = undefined;
@@ -5700,6 +5738,17 @@ export const STALL_REQUEUE_CODE = 'idle_timeout';
 
 /** A terminal agent's pane refused typed input (observe-only §5.3): the input waits for its next idle signal. */
 export const AGENT_BLOCKED = 'agent_blocked';
+
+/** The reason a steer fell back to the queue (`trySteer`, its notice), as `input.admitted.queuedWhy`. */
+const STEER_DEGRADED: Readonly<Record<string, QueuedWhy>> = {
+  unsupported: 'harness',
+  not_steerable: 'harness',
+  not_turn_owner: 'not_owner',
+  turn_starting: 'starting',
+  stale: 'turn_changed',
+  no_active_turn: 'turn_changed',
+  profile_change: 'profile',
+};
 /** How long a pane-hosted session keeps trying a refused input (session-placement §5.2). */
 export const BLOCKED_RETRY_MS = 10 * 60_000;
 /** Grace window (ms) after local adopting harness reopen before withdrawing unconfirmed hydrated requests. */

@@ -743,6 +743,54 @@
                   }
                 }
               }
+            },
+            "queuedWhy": {
+              "anyOf": [
+                {
+                  "const": "harness",
+                  "type": "string"
+                },
+                {
+                  "const": "asked",
+                  "type": "string"
+                },
+                {
+                  "const": "blocked",
+                  "type": "string"
+                },
+                {
+                  "const": "away",
+                  "type": "string"
+                },
+                {
+                  "const": "behind",
+                  "type": "string"
+                },
+                {
+                  "const": "command",
+                  "type": "string"
+                },
+                {
+                  "const": "starting",
+                  "type": "string"
+                },
+                {
+                  "const": "not_owner",
+                  "type": "string"
+                },
+                {
+                  "const": "turn_changed",
+                  "type": "string"
+                },
+                {
+                  "const": "profile",
+                  "type": "string"
+                },
+                {
+                  "const": "other",
+                  "type": "string"
+                }
+              ]
             }
           }
         },

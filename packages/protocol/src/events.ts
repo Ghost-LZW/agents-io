@@ -472,6 +472,38 @@ export const ContextUsage = Type.Object(
 );
 export type ContextUsage = Static<typeof ContextUsage>;
 
+/**
+ * Why an input is admitted `queued` (`input.admitted.queuedWhy`), instead of going into the running turn at once:
+ *
+ * - `harness`: its harness takes a message only between turns (`caps.steer` `none`, and no `caps.typeAhead`).
+ * - `asked`: the sender asked for the queue (`mode: "queue"`) on a harness that could take it into the turn.
+ * - `blocked`: its terminal shows a menu, a permission prompt or a question; it goes in once that is answered.
+ * - `away`: its machine is not connected; it goes in when it is back.
+ * - `behind`: another input waits or is being typed ahead of it; it goes in after that one.
+ * - `command`: a command (`/…`), which waits for the turn's end.
+ * - `starting`: the turn was still starting (or stopping).
+ * - `not_owner`: the running turn is not the sender's (one typed in the terminal, or another principal's).
+ * - `turn_changed`: the turn it was sent into ended or changed as it was sent.
+ * - `profile`: it needs other permissions than the running turn's (permissions are never borrowed).
+ * - `other`: anything else.
+ *
+ * A client that does not know a value treats it as `other`.
+ */
+export const QueuedWhy = Type.Union([
+  Type.Literal('harness'),
+  Type.Literal('asked'),
+  Type.Literal('blocked'),
+  Type.Literal('away'),
+  Type.Literal('behind'),
+  Type.Literal('command'),
+  Type.Literal('starting'),
+  Type.Literal('not_owner'),
+  Type.Literal('turn_changed'),
+  Type.Literal('profile'),
+  Type.Literal('other'),
+]);
+export type QueuedWhy = Static<typeof QueuedWhy>;
+
 /** Event bodies. Unknown harness events go through `native` (full tier only). */
 export const Body = Type.Union([
   T('session.state', {
@@ -494,6 +526,11 @@ export const Body = Type.Union([
     principalId: Type.Optional(Type.String()),
     /** The admitted input itself, so a log replay can rebuild the queue. */
     input: Type.Optional(InputRecord),
+    /**
+     * With `queued`: why it waits instead of going into the running turn now (`QueuedWhy`), for a
+     * client to say in its own words. Absent: not said (an older host, or nothing runs ahead of it).
+     */
+    queuedWhy: Type.Optional(QueuedWhy),
   }),
   /** Reconciled from the harness (Claude user_message_uuids / Codex userMessage.clientId). */
   T('input.consumed', { inputIds: Type.Array(Type.String()), turnId: Type.String() }),

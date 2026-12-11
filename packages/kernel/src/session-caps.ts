@@ -84,6 +84,8 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
     ...(readOnly !== undefined ? { readOnly } : {}),
     // The lane steers only on a harness that says it can (it queues instead); nothing on a read-only one.
     steer: readOnly === true ? 'none' : p.steer,
+    // A terminal typed into: whether it takes a message while the agent works (IN-11), as its executor declares it.
+    ...(o?.input === 'pane' ? { typeAhead: o.typeAhead === true } : {}),
     interrupt: p.interrupt && (!o || o.interrupt !== 'none'),
     // The daemon's own queue: whatever was queued can be cancelled, unless nothing can be queued.
     ...(readOnly !== undefined ? { cancelQueued: !readOnly } : {}),
@@ -166,10 +168,12 @@ export function capsLine(c: SessionCaps, note?: string): string {
   if (c.readOnly) return note ? (note.startsWith('read only') ? note : `read only: ${note}`) : 'read only: this session takes no input from here';
   const can: string[] = [];
   const cannot: string[] = [];
-  if (c.input === 'limited') can.push('input typed into its terminal');
+  if (c.input === 'limited') can.push(c.typeAhead === true ? 'input typed into its terminal, also while it works' : 'input typed into its terminal');
   if (c.steer === 'native') can.push('steer mid-turn');
   else if (c.steer === 'tool_boundary') can.push('steer at tool boundaries');
-  else if (c.steer === 'none') cannot.push('steer (queued instead)');
+  else if (c.typeAhead === true) {
+    // Typed in while it works (IN-11): a message sent mid-turn goes in at once, nothing to say it cannot.
+  } else if (c.steer === 'none') cannot.push(c.typeAhead === false ? 'input while it works (queued until it is free)' : 'steer (queued instead)');
   if (c.interrupt === true) can.push('stop');
   else if (c.interrupt === false) cannot.push('stop');
   if (c.approvals === true) can.push('approvals');

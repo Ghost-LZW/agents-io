@@ -52,10 +52,23 @@ describe('session caps derivation', () => {
     expect(pane).toMatchObject({ input: 'limited', readOnly: false, steer: 'none', interrupt: false, approvals: false, questions: false, cancelQueued: true });
     expect(capsColumn(pane)).toBe('can typed input');
     // Decision 68: typed input is admitted as for any session, whoever started the terminal; nothing says owner only.
-    expect(capsLine(pane)).toBe('can: input typed into its terminal; cannot: steer (queued instead), stop');
+    expect(capsLine(pane)).toBe('can: input typed into its terminal; cannot: input while it works (queued until it is free), stop');
     const hosted = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', origin: 'pane', answers: 'none', interrupt: 'none' }) });
     expect(capsLine(hosted)).not.toContain('owner only');
     expect(capsColumn(hosted)).toBe(capsColumn(pane));
+
+    // A terminal typed into says whether it takes a message while the agent works (IN-11): Claude Code yes, Codex and agy no.
+    expect(pane).toMatchObject({ typeAhead: false });
+    const claude = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', typeAhead: true }) });
+    expect(claude).toMatchObject({ input: 'limited', steer: 'none', typeAhead: true });
+    expect(errors(SessionCaps, claude)).toEqual([]);
+    expect(capsLine(claude)).toBe('can: input typed into its terminal, also while it works; cannot: stop');
+    const codex = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys' }) });
+    expect(codex).toMatchObject({ input: 'limited', steer: 'none', typeAhead: false });
+    expect(capsLine(codex)).toBe('can: input typed into its terminal; cannot: input while it works (queued until it is free), stop');
+    // Read only, or not a terminal: nothing said.
+    expect(none).not.toHaveProperty('typeAhead');
+    expect(deriveSessionCaps({ probed })).not.toHaveProperty('typeAhead');
 
     const native = deriveSessionCaps({ probed, observe: decl({ input: 'native', answers: 'native', interrupt: 'native' }) });
     expect(native).toMatchObject({ input: 'full', readOnly: false, interrupt: true, approvals: true, questions: true });

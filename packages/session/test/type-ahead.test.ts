@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { HarnessOpenArgs, InputRecord, RunSpec } from '@agents-io/protocol';
-import { ManualHarness, ManualSession, bodies, draft, input, setup, until } from './helpers.js';
+import type { BodyOf, HarnessAvailability, HarnessOpenArgs, InputRecord, RunSpec, SessionEvent } from '@agents-io/protocol';
+import { Hub, Lane, MemorySessionLog } from '../src/index.js';
+import { ManualHarness, ManualSession, bodies, draft, input, policy, setup, until } from './helpers.js';
 
 /*
  * IN-11: a terminal that takes a message typed while the agent works (`ObserveDeclaration.typeAhead`,
@@ -148,5 +149,169 @@ describe('a terminal that takes input while it works gets a message at once (IN-
     s.push({ t: 'turn.completed', turnId: running, status: 'completed' }, { turnId: running });
     await until(() => s.starts.length === 2);
     expect(s.starts[1]!.inputs.map((x) => x.inputId)).toEqual([i.inputId]);
+  });
+});
+
+/** A pane harness whose machine the test takes away and brings back (`HarnessAdapter.availabilityOf`). */
+class AwayPaneHarness extends PaneHarness {
+  st: 'ready' | 'away' = 'ready';
+  private sinceAt = 1;
+  private readonly listeners = new Set<(s: 'ready' | 'away') => void>();
+  readonly availability: HarnessAvailability = {
+    state: () => this.st,
+    since: () => (this.st === 'away' ? this.sinceAt : undefined),
+    on: (cb) => {
+      this.listeners.add(cb);
+      return () => this.listeners.delete(cb);
+    },
+    noticeAt: () => Date.now() + 60_000,
+    awayNotice: () => 'bob is offline',
+  };
+  /** `quiet`: the state changes without telling anyone (only the next `session.bound` says it is back). */
+  set(s: 'ready' | 'away', quiet = false): void {
+    if (s === 'away' && this.st !== 'away') this.sinceAt++;
+    this.st = s;
+    if (!quiet) for (const l of [...this.listeners]) l(s);
+  }
+  availabilityOf(): HarnessAvailability {
+    return this.availability;
+  }
+}
+
+/** The admission of `id` written last, as the log has it. */
+const admitted = (evs: SessionEvent[], id: string) =>
+  (bodies(evs, 'input.admitted') as BodyOf<'input.admitted'>[]).filter((b) => b.inputId === id).at(-1);
+
+describe('a message held while the terminal could not take it goes in once it can, not at the turn\'s end (IN-11)', () => {
+  it('its machine away while a turn runs (2026-12-12: the host restarted mid-turn): queued `away`, typed in the moment it is back #IN-11', async () => {
+    const harness = new AwayPaneHarness();
+    const env = setup({ harness, observable: true });
+    env.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) }));
+    await env.lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' });
+    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
+    const s = harness.session!;
+    const running = s.starts[0]!.turnId;
+    s.push({ t: 'turn.started', turnId: running, inputIds: [], replyRoute: null, initiator: 'host' }, { turnId: running });
+    await until(() => bodies(env.events(), 'turn.started').length === 1);
+    harness.set('away');
+    const i = input('Leader skill 放 muster 里面吗？');
+    expect(await env.lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'steer' })).toEqual({ ok: true, disposition: 'queued' });
+    expect(admitted(env.events(), i.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'away' });
+    await sleep(30);
+    expect(s.starts).toHaveLength(1);
+    // Back, the turn still running: typed in now.
+    harness.set('ready');
+    await until(() => s.starts.length === 2);
+    expect(s.starts[1]!.inputs.map((x) => x.inputId)).toEqual([i.inputId]);
+    expect(admitted(env.events(), i.inputId)).toMatchObject({ disposition: 'steer' });
+    expect(bodies(env.events(), 'turn.completed')).toEqual([]);
+    expect(env.lane.queued()).toEqual([]);
+  });
+
+  it('bound again while a turn runs (its executor restarted): what waited is typed in at the new `session.bound` #IN-11', async () => {
+    const harness = new AwayPaneHarness();
+    const env = setup({ harness, observable: true });
+    env.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) }));
+    await env.lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' });
+    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
+    const s = harness.session!;
+    const running = s.starts[0]!.turnId;
+    s.push({ t: 'turn.started', turnId: running, inputIds: [], replyRoute: null, initiator: 'host' }, { turnId: running });
+    await until(() => bodies(env.events(), 'turn.started').length === 1);
+    harness.set('away');
+    const i = input('while it rebinds');
+    await env.lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' });
+    harness.set('ready', true);
+    await sleep(20);
+    expect(s.starts).toHaveLength(1);
+    s.push({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) } as never);
+    await until(() => s.starts.length === 2);
+    expect(s.starts[1]!.inputs.map((x) => x.inputId)).toEqual([i.inputId]);
+  });
+
+  it('the host restarted mid-turn: a message before the terminal is bound again waits (`away`), and goes in at the bound, into the turn the agent runs by itself #IN-11', async () => {
+    // The log the previous host left: a terminal that types ahead, running a turn the agent began by itself.
+    const hub = new Hub(new MemorySessionLog());
+    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) }));
+    hub.append('s1', draft({ t: 'turn.started', turnId: 'o:bg', inputIds: [], replyRoute: null, initiator: 'harness' }, { turnId: 'o:bg' }));
+    const harness = new PaneHarness();
+    const lane = new Lane({ sessionKey: 's1', harness, hub, policy: policy(), thinkingHeadline: null, observable: true });
+    const events = () => hub.log.read('s1', 0);
+    const i = input('sent at 07:10');
+    expect(await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'steer' })).toEqual({ ok: true, disposition: 'queued' });
+    expect(admitted(events(), i.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'away' });
+    await lane.open();
+    const s = harness.session!;
+    expect(s.starts).toHaveLength(0);
+    s.push({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) } as never);
+    await until(() => s.starts.length === 1);
+    expect(s.starts[0]!.inputs.map((x) => x.inputId)).toEqual([i.inputId]);
+    expect(events().find((e) => e.body.t === 'input.admitted' && e.body.inputId === i.inputId && e.body.disposition === 'steer')).toMatchObject({ turnId: 'o:bg' });
+    await lane.close();
+  });
+});
+
+describe('why a message waits is said in `input.admitted.queuedWhy`', () => {
+  it('a dialog in the terminal: re-admitted `blocked`, and what comes meanwhile too #IN-11', async () => {
+    const { lane, s, events } = await busy(true);
+    const i = input('also this');
+    await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' });
+    await until(() => s.starts.length === 2);
+    s.push({ t: 'turn.completed', turnId: s.starts[1]!.turnId, status: 'failed', error: refusal }, { turnId: s.starts[1]!.turnId });
+    await until(() => lane.queued().length === 1);
+    expect(admitted(events(), i.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'blocked' });
+    const j = input('and this');
+    await lane.command({ type: 'input', sessionKey: 's1', input: j, mode: 'steer' });
+    expect(admitted(events(), j.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'blocked' });
+  });
+
+  it('a terminal whose kind takes nothing while it works (Codex, agy): `harness` #IN-10', async () => {
+    const { lane, events } = await busy(false);
+    const i = input('while it works');
+    await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'steer' });
+    expect(admitted(events(), i.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'harness' });
+  });
+
+  it('a command waits for the turn\'s end: `command`; one behind it: `behind` #IN-11', async () => {
+    const { lane, events } = await busy(true);
+    const c = input('/compact');
+    c.channelContext = { ...c.channelContext, nativeCommand: true };
+    await lane.command({ type: 'input', sessionKey: 's1', input: c, mode: 'queue' });
+    expect(admitted(events(), c.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'command' });
+    const j = input('after the compact');
+    await lane.command({ type: 'input', sessionKey: 's1', input: j, mode: 'queue' });
+    expect(admitted(events(), j.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'behind' });
+  });
+
+  it('a harness that steers: queued on request is `asked`; a steer it could not take says why, as its notice does #IN-11', async () => {
+    const harness = new ManualHarness({ ...(await new ManualHarness().probe()).caps, steer: 'native' });
+    const { lane, events } = setup({ harness });
+    await lane.command({ type: 'input', sessionKey: 's1', input: input('first', { principal: 'fake:alice' }), mode: 'queue' });
+    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
+    const q = input('later');
+    await lane.command({ type: 'input', sessionKey: 's1', input: q, mode: 'queue' });
+    expect(admitted(events(), q.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'asked' });
+    const behind = input('after that one');
+    await lane.command({ type: 'input', sessionKey: 's1', input: behind, mode: 'steer' });
+    expect(admitted(events(), behind.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'behind' });
+    harness.session!.complete(harness.session!.starts[0]!.turnId, []);
+    await until(() => harness.session!.starts.length === 2);
+    // Another principal's turn: not theirs to steer.
+    const other = input('from bob', { principal: 'fake:bob' });
+    harness.session!.complete(harness.session!.starts[1]!.turnId, []);
+    await until(() => harness.session!.starts.length === 3);
+    await lane.command({ type: 'input', sessionKey: 's1', input: other, mode: 'steer' });
+    expect(admitted(events(), other.inputId)).toMatchObject({ disposition: 'queued', queuedWhy: 'not_owner' });
+    expect((bodies(events(), 'notice') as BodyOf<'notice'>[]).some((n) => n.message === 'steer degraded to queue: not_turn_owner')).toBe(true);
+  });
+
+  it('a new turn says nothing #IN-11', async () => {
+    const harness = new PaneHarness();
+    const { lane, events, hub } = setup({ harness, observable: true });
+    hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/u1', observe: decl(true) }));
+    const i = input('hello');
+    await lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'steer' });
+    expect(admitted(events(), i.inputId)).toMatchObject({ disposition: 'new_turn' });
+    expect(admitted(events(), i.inputId)!.queuedWhy).toBeUndefined();
   });
 });

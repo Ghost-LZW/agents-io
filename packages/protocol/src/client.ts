@@ -1204,6 +1204,13 @@ export const SessionCaps = Type.Object({
   readOnly: Type.Optional(Type.Boolean()),
   /** `native`: into the running turn; `tool_boundary`: between its tool calls; `none`: a steer is queued instead. */
   steer: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('tool_boundary'), Type.Literal('none')])),
+  /**
+   * A terminal agents-io types into (`input` `limited`): true where it takes a message typed while the agent
+   * works (Claude Code, `ObserveDeclaration.typeAhead`, INVARIANTS IN-11), so a message sent mid-turn goes in at
+   * once, whatever `steer` says, unless the terminal shows a menu, a permission prompt or a question; false where
+   * it does not (Codex, agy: a message waits for the agent to be free). Absent: not a terminal typed into.
+   */
+  typeAhead: Type.Optional(Type.Boolean()),
   /** The running turn can be stopped from here; false: an interrupt is answered `unsupported`. */
   interrupt: Type.Optional(Type.Boolean()),
   /** Inputs waiting in the session's queue can be cancelled (the daemon's queue: unless read only). */

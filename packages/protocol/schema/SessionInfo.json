@@ -294,6 +294,9 @@
             }
           ]
         },
+        "typeAhead": {
+          "type": "boolean"
+        },
         "interrupt": {
           "type": "boolean"
         },
