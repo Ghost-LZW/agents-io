@@ -664,6 +664,22 @@ function parseAgyAskAnswers(
   return Object.keys(answers).length ? answers : undefined;
 }
 
+/**
+ * A `PLANNER_RESPONSE.content` agy's own transcript cut (`truncated_fields` naming `content`, or its
+ * inline `<truncated N bytes>` marker): the item id `item-full.ts`'s `res` reader already resolves,
+ * reading `transcript_full.jsonl` beside the cut transcript when there is one (docs/HOSTS.md §4.53).
+ * Giving a cut reply this id, rather than none, is what lets a client fetch the whole through
+ * `session.item.full` instead of only ever seeing the cut text (unlike a tool result, a reply has no
+ * `item.started`/`item.completed` of its own to carry `full` sizes on, so the id on the snapshot event
+ * itself is the only way to say "there is more").
+ */
+function agyReplyFullItemId(fileKey: string, stepIdx: number, v: Line): string | undefined {
+  const marked = Array.isArray(v.truncated_fields) && v.truncated_fields.includes('content');
+  const content = typeof v.content === 'string' ? v.content : '';
+  if (!marked && !TRUNCATION_RE.test(content)) return undefined;
+  return `ag:${fileKey}:s${stepIdx}:res`;
+}
+
 interface AgyTurn {
   turnId: string;
   /** The provider blocked a response and agy retries it: told once it is known whether it went on (`safety`). */
@@ -673,6 +689,8 @@ interface AgyTurn {
   /** Last emitted text per planner step (`stepIdx` → text), to deduplicate RUNNING → DONE updates without accumulating across steps. */
   emittedText: Map<number, string>;
   lastWords?: string;
+  /** `agyReplyFullItemId` of the step that set `lastWords`, if agy cut it (for `complete`'s own final `text.snapshot`). */
+  lastWordsItemId?: string;
   finalEmitted: boolean;
   emittedThinking: Set<number>;
   emittedTools: Set<number>;
@@ -913,12 +931,14 @@ export class AgyTranscriptParser {
     const text = typeof v.content === 'string' ? v.content.trim() : '';
     const running = isAgyRunningStatus(v.status);
     const failed = !cancelled && isAgyFailedStatus(v.status);
+    const replyItemId = agyReplyFullItemId(this.o.fileKey, stepIdx, v);
 
     if (cancelled) {
       if (text && turn.emittedText.get(stepIdx) !== text) {
         turn.emittedText.set(stepIdx, text);
         turn.lastWords = text;
-        this.emit({ t: 'text.snapshot', text, final: false });
+        turn.lastWordsItemId = replyItemId;
+        this.emit({ t: 'text.snapshot', text, final: false }, replyItemId);
       }
       this.complete('interrupted');
       return;
@@ -941,7 +961,7 @@ export class AgyTranscriptParser {
       // Emit this step's interim text before its tool calls (never accumulated across earlier steps).
       if (text && turn.emittedText.get(stepIdx) !== text) {
         turn.emittedText.set(stepIdx, text);
-        this.emit({ t: 'text.snapshot', text, final: false });
+        this.emit({ t: 'text.snapshot', text, final: false }, replyItemId);
       }
       if (!turn.emittedTools.has(stepIdx)) {
         turn.emittedTools.add(stepIdx);
@@ -976,21 +996,23 @@ export class AgyTranscriptParser {
         }
       }
       turn.lastWords = undefined;
+      turn.lastWordsItemId = undefined;
       return;
     }
 
     if (text) {
       turn.lastWords = text;
+      turn.lastWordsItemId = replyItemId;
       if (!running) {
         turn.emittedText.set(stepIdx, text);
-        this.emit({ t: 'text.snapshot', text, final: true });
+        this.emit({ t: 'text.snapshot', text, final: true }, replyItemId);
         turn.finalEmitted = true;
         this.complete('completed');
         return;
       }
       if (turn.emittedText.get(stepIdx) !== text) {
         turn.emittedText.set(stepIdx, text);
-        this.emit({ t: 'text.snapshot', text, final: false });
+        this.emit({ t: 'text.snapshot', text, final: false }, replyItemId);
       }
       return;
     }
@@ -1255,7 +1277,7 @@ export class AgyTranscriptParser {
     this.expectedTools.clear();
     this.pendingQueue = [];
     if (t.lastWords && !t.finalEmitted && status !== 'ambiguous') {
-      this.emit({ t: 'text.snapshot', text: t.lastWords, final: true });
+      this.emit({ t: 'text.snapshot', text: t.lastWords, final: true }, t.lastWordsItemId);
       t.finalEmitted = true;
     }
     const usage = sumUsage(t.usageByStep);

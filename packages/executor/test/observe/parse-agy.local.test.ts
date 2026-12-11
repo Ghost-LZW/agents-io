@@ -523,4 +523,26 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
       by: { kind: 'human', where: 'terminal' },
     });
   });
+
+  it('a reply agy cut carries the item id session.item.full resolves against transcript_full.jsonl (#aio-agy-full-reply)', () => {
+    const cutContent = 'Here is the fix:\n```ts\nexport const answer = 1;\n<truncated 4096 bytes>';
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nFix it\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-alpha', content: cutContent, truncated_fields: ['content'] },
+    ]);
+    const snap = events.find((e) => e.body.t === 'text.snapshot')!;
+    expect(snap.body).toMatchObject({ t: 'text.snapshot', final: true, text: cutContent });
+    // Named so a client can fetch the whole through `session.item.full` (`item-full.ts`'s `res` reader).
+    expect(snap.itemId).toBe('ag:ag123456:s1:res');
+  });
+
+  it('a reply agy did not cut carries no item id (replies agy did not cut are unchanged)', () => {
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nSay hi\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-alpha', content: 'Hi there.' },
+    ]);
+    const snap = events.find((e) => e.body.t === 'text.snapshot')!;
+    expect(snap.body).toEqual({ t: 'text.snapshot', final: true, text: 'Hi there.', model: 'agy-model-alpha' });
+    expect(snap.itemId).toBeUndefined();
+  });
 });

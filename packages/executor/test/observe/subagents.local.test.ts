@@ -192,6 +192,29 @@ describe('session.item.full: the whole of an item from its transcript', () => {
     expect((await readAgyItemFullFile(agy, { itemId: 'ag:fk:s1:think' })).text).toBe(LONG_THINKING);
     expect((await readAgyItemFullFile(agy, { itemId: 'user:fk:s0' })).input).toBe('List the files');
   });
+
+  it('a reply cut in the transcript reads whole from transcript_full.jsonl beside it, by the id the observer names it (#aio-agy-full-reply)', async () => {
+    const dir = tmp();
+    const cutReply = 'Here is the change:\n```ts\nexport const answer = 1;\n<truncated 4096 bytes>';
+    const fullReply = 'Here is the change:\n```ts\nexport const answer = 1;\nexport const explanation = "the rest of the reply, past where the cut transcript stopped it.";\n```\n';
+    writeFileSync(
+      join(dir, 'transcript.jsonl'),
+      jsonl([
+        { step_index: 0, type: 'USER_INPUT', content: 'Add the constant' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: cutReply, truncated_fields: ['content'] },
+      ]),
+    );
+    writeFileSync(
+      join(dir, 'transcript_full.jsonl'),
+      jsonl([
+        { step_index: 0, type: 'USER_INPUT', content: 'Add the constant' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: fullReply },
+      ]),
+    );
+    const cutPath = join(dir, 'transcript.jsonl');
+    // The observer names the reply by its `res` id when the transcript cut it (`agyReplyFullItemId`).
+    expect(await readAgyItemFullFile(cutPath, { itemId: 'ag:fk:s1:res' })).toEqual({ found: true, result: fullReply });
+  });
 });
 
 describe('session.item.children: a subagent own conversation', () => {
