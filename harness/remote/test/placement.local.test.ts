@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -600,6 +600,31 @@ describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9',
     vi.advanceTimersByTime(120_000);
     expect(children).toHaveLength(4);
     expect(lines.some((l) => l.includes('another aio-exec (pid 77) already runs'))).toBe(true);
+    await c.stop();
+  });
+
+  it('the local child of a daemon kept by `aio host keep` runs: it never inherits the keeper control its parent has (no IPC channel to it)', async () => {
+    // The daemon's own environment under `aio host keep` (keeper supervisor.ts spawnSlotChild).
+    const keeperEnv = { AIO_KEEPER_CONTROL: '1', AIO_PREWARM: '0', AIO_KEEPER_GEN: '3', AIO_SLOT: 'b', AIO_SLOTS_DIR: '/k/slots', AIO_SLOT_VERSION: '9.9.9', AIO_SLOT_DIR: '/k/slots/b' };
+    for (const [k, v] of Object.entries(keeperEnv)) vi.stubEnv(k, v);
+    cleanup.push(() => vi.unstubAllEnvs());
+    const dir = mkdtempSync(join(tmpdir(), 'aio-local-child-kept-'));
+    // As `aio-exec run` decides (executor main.ts): keeper control without an IPC channel ends it at once.
+    const program = join(dir, 'fake-exec.mjs');
+    writeFileSync(program, [
+      "if (process.env.AIO_KEEPER_CONTROL === '1') { if (typeof process.send !== 'function') { process.stderr.write('aio exec (local): AIO_KEEPER_CONTROL=1 requires a Node IPC channel\\n'); process.exit(1); } }",
+      "process.stderr.write('running ' + JSON.stringify({ gen: process.env.AIO_KEEPER_GEN ?? null, slotsDir: process.env.AIO_SLOTS_DIR ?? null, slotDir: process.env.AIO_SLOT_DIR ?? null }) + '\\n');",
+      "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
+    ].join('\n'));
+    const lines: string[] = [];
+    const host = { hostId: 'h_aaaaaaaaaaaaaaaa', enroll: { localMachine: () => ({ machineId: 'm_x', token: 'aiom_x' }) } } as never;
+    const c = new LocalChild({ dir, instances: {} }, { program: () => ({ command: process.execPath, args: [program] }), restartMs: 60_000 }, (_l, m) => lines.push(m));
+    cleanup.push(() => c.stop());
+    expect(c.start(host, { host: '127.0.0.1', port: 1 })).toBe(true);
+    await vi.waitFor(() => expect(lines.some((l) => l.includes('local executor: running') || l.includes('ended'))).toBe(true), { timeout: 10_000 });
+    expect(lines.filter((l) => l.includes('ended') || l.includes('IPC channel'))).toEqual([]);
+    // The keeper's control is gone; the release it comes from (the daemon's slot) stays.
+    expect(lines.find((l) => l.includes('local executor: running'))).toContain(JSON.stringify({ gen: null, slotsDir: null, slotDir: '/k/slots/b' }));
     await c.stop();
   });
 });
