@@ -19,6 +19,29 @@ describe('claudeToolBlock', () => {
     expect(claudeToolBlock({ text: 'Exit code 1\nnpm ERR! missing script', isError: true })).toBeUndefined();
     expect(claudeToolBlock({ text: 'PreToolUse:Bash hook error: x', isError: false })).toBeUndefined();
   });
+
+  it('does not call an accepted-but-failed command a permission block (bypass mode stamps accept/config/mode)', () => {
+    // Claude Code 2.1 writes this permissionDecision on every bypass-mode Bash result,
+    // including non-zero exits (failing pytest, signal 139). Keying on source === 'config'
+    // alone turned ordinary test failures into false "permission rule" cards.
+    const acceptedMode = { decision: 'accept', source: 'config', reasonType: 'mode' };
+    expect(
+      claudeToolBlock({ text: 'Exit code 2\n============================= test session starts =============================', isError: true, decision: acceptedMode }),
+    ).toBeUndefined();
+    expect(
+      claudeToolBlock({ text: 'Exit code 139\nSegmentation fault', isError: true, decision: acceptedMode }),
+    ).toBeUndefined();
+    expect(
+      claudeToolBlock({ text: 'Exit code 1\nFAILED tests/test_x.py', isError: true, denialKind: undefined, decision: acceptedMode }),
+    ).toBeUndefined();
+    // A genuine config deny still classifies, whether it reports reject or omits decision.
+    expect(
+      claudeToolBlock({ text: 'Permission to use Bash with command rm -rf / has been denied.', isError: true, denialKind: 'permission-rule', decision: { decision: 'reject', source: 'config' } }),
+    ).toMatchObject({ by: 'harness', kind: 'permission rule' });
+    expect(
+      claudeToolBlock({ text: 'Permission for this command was denied by a deny rule.', isError: true, decision: { decision: 'deny', source: 'config', reasonType: 'rule' } }),
+    ).toMatchObject({ by: 'harness', kind: 'permission rule' });
+  });
 });
 
 describe('claudeRefusalSystem', () => {
