@@ -108,6 +108,7 @@ import type {
   RulesListArgs,
   RulesListResult,
   RulesRemoveResult,
+  RulesSetEnabledResult,
   RulesTestResult,
   ModelsAnswer,
   ModelsQuery,
@@ -1243,6 +1244,7 @@ export interface KernelBackend {
   rulesAdd?(origin: Origin, draft: IoRuleDraft): Promise<{ ok: true; value: RulesAddResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   rulesRemove?(origin: Origin, ruleId: string): Promise<{ ok: true; value: RulesRemoveResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   rulesTest?(origin: Origin, sample: IoRuleTestSample): Promise<{ ok: true; value: RulesTestResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  rulesSetEnabled?(origin: Origin, ruleId: string, enabled: boolean): Promise<{ ok: true; value: RulesSetEnabledResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
   onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
   /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
@@ -1779,6 +1781,19 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const fn = live().rulesTest;
         if (!fn) return { ok: false, code: 'unsupported', message: 'rules.test is not supported' };
         return fn(origin, sample as IoRuleTestSample);
+      },
+      setEnabled: async (origin, ruleId, enabled) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: rules.setEnabled takes the caller's origin`);
+        const rid = text(ruleId, 'rules.setEnabled: ruleId');
+        if (typeof enabled !== 'boolean') throw new Error(`module ${id}: rules.setEnabled takes enabled: boolean`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: rules.setEnabled refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: rules.setEnabled requires an owner origin`);
+        }
+        const fn = live().rulesSetEnabled;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'rules.setEnabled is not supported' };
+        return fn(origin, rid, enabled);
       },
     },
     attention: {

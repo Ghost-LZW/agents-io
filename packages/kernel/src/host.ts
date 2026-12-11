@@ -1199,6 +1199,8 @@ export const FEATURES = [
   'agent.rpc',
   'timers.wake',
   'io.rules',
+  'io.rules.pause',
+  'machine.state',
   'agents.list',
   'io.items',
   'sessions.filtered',

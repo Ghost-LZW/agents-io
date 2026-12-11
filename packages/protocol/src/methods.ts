@@ -40,6 +40,7 @@ export const METHODS = [
   { name: 'client.features', access: r, audience: client },
   { name: 'sessions', access: r, audience: owner, scope: 'sessions:read' },
   { name: 'machines', access: r, audience: owner, scope: 'machines:read' },
+  { name: 'machine.state.set', access: w, audience: owner },
   { name: 'agents.list', access: r, audience: owner },
   { name: 'models', access: r, audience: client, scope: 'models:read' },
   { name: 'harness.settings', access: r, audience: client, scope: 'models:read' },
@@ -83,6 +84,7 @@ export const METHODS = [
   { name: 'rules.list', access: r, audience: owner },
   { name: 'rules.add', access: w, audience: owner },
   { name: 'rules.remove', access: w, audience: owner },
+  { name: 'rules.setEnabled', access: w, audience: owner },
   { name: 'rules.test', access: r, audience: owner },
   // `session.tell` takes the scope only with `target: "owner"` (the gate's one parameter rule).
   { name: 'session.tell', access: w, audience: client, scope: 'tell:owner' },

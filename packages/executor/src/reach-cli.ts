@@ -20,7 +20,9 @@ import {
   formatRuleDuration,
   formatWhoamiLine,
   itemsFrameLine,
+  maintenanceText,
   parseRuleDuration,
+  parseUntil,
   proveByChild,
   reachSocketPathFor,
 } from '@agents-io/protocol/lite';
@@ -58,6 +60,8 @@ import type {
   SessionAskResult,
   SessionReadAnswer,
   SessionTellResult,
+  MachineStateSetAnswer,
+  PlacementMachine,
   Wait,
   WaitEvent,
   Waiter,
@@ -65,7 +69,7 @@ import type {
 import { defaultStateDir } from './paths.js';
 
 const WAIT_EVENT_SET = new Set<string>(['needs_you', 'turn', 'finished']);
-const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const VALID_IO_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice', 'machine']);
 const VALID_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
 const VALID_RISK_LEVELS = new Set<RequestRiskLevel>(['low', 'medium', 'high']);
 
@@ -85,6 +89,8 @@ export const REACH_CLI_COMMANDS = new Set([
   'session',
   'items',
   'rules',
+  'machine',
+  'machines',
 ]);
 
 /** Exit codes every reach command shares (the daemon's `aio` uses the same). */
@@ -106,6 +112,8 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   session    session read: another session's brief, a page or one turn (only one aio agents lets you tell)
   items      your own session's item record (what it was sent, sent, and who read it)
   rules      list, add, remove and test IO rules scoped to your own session
+  machine    put a machine into maintenance before taking it down (down), and out of it after (up)
+  machines   the machines and their state (maintenance: why and until when)
 common: --socket <path> (default $AIO_SOCKET), --json
 ${REACH_EXIT_CODES}`;
 
@@ -168,6 +176,13 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
        aio rules remove <ruleId> [--json]
        aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
   manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
+  machine: `usage: aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>] [--json]
+       aio machine up <machine> [--json]
+  before you take a machine down (a restart, an upgrade): it goes into maintenance; the sessions on it, those
+  waiting on them and the owner are told (the owner's rules decide), and a later use of it is refused with the why
+  and until when. up ends it; it also ends once the machine is back after --until. Your session is named as who set it.`,
+  machines: `usage: aio machines [--json]
+  the machines of your owner's deployment and their state: ready, away, or maintenance with why and until when`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
@@ -709,6 +724,7 @@ export const REACH_CLI_OPTIONS = {
   'caller-waiting': { type: 'boolean' },
   'no-caller-waiting': { type: 'boolean' },
   'req-kind': { type: 'string' },
+  why: { type: 'string' },
   risk: { type: 'string' },
   'duration-ms': { type: 'string' },
   secret: { type: 'boolean' },
@@ -728,6 +744,8 @@ function formatRuleTargetBrief(target: IoRuleTarget): string {
       return 'inbox';
     case 'upstream':
       return 'upstream';
+    case 'affected':
+      return 'affected';
     case 'default_answer':
       return 'default_answer';
     case 'expire':
@@ -1814,6 +1832,41 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           default:
             throw new ReachCliError('usage', `unknown rules subcommand ${JSON.stringify(sub)} (list, add, remove, test)`, 2);
         }
+      }
+
+      case 'machine': {
+        const [verb, machine, ...more] = rest;
+        const usage = 'usage: aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>] | aio machine up <machine>';
+        if ((verb !== 'down' && verb !== 'up') || !machine?.trim() || more.length) throw new ReachCliError('usage', usage, 2);
+        const why = typeof values.why === 'string' ? values.why.trim() : undefined;
+        const untilRaw = typeof values.until === 'string' ? values.until : undefined;
+        if (verb === 'up' && (why !== undefined || untilRaw !== undefined)) throw new ReachCliError('usage', `aio machine up takes no --why or --until (${usage})`, 2);
+        if (verb === 'down' && !why) throw new ReachCliError('usage', `aio machine down needs --why "<what is being done>" (${usage})`, 2);
+        const until = untilRaw !== undefined ? parseUntil(untilRaw, Date.now()) : undefined;
+        if (untilRaw !== undefined && until === undefined) throw new ReachCliError('usage', `--until ${JSON.stringify(untilRaw)} is not a time (30m, 2h, 1d, an ISO time or epoch ms)`, 2);
+        const r = await client.call<MachineStateSetAnswer>('machine.state.set', {
+          machine: machine.trim(),
+          state: verb === 'down' ? 'maintenance' : 'ready',
+          ...(why ? { why } : {}),
+          ...(until !== undefined ? { until } : {}),
+        });
+        if (jsonOut) print(r);
+        else if (r.maintenance) process.stdout.write(`${maintenanceText(r.machine, r.maintenance)}${r.changed ? '' : ' (already so)'}\n`);
+        else process.stdout.write(`${r.machine} is ${r.state}${r.changed ? ' (maintenance ended)' : ' (it was not in maintenance)'}\n`);
+        return 0;
+      }
+
+      case 'machines': {
+        if (rest.length) throw new ReachCliError('usage', 'usage: aio machines [--json]', 2);
+        const r = await client.call<{ machines: PlacementMachine[] }>('machines', {});
+        if (jsonOut) print(r);
+        else {
+          for (const m of r.machines) {
+            const state = m.maintenance ? `maintenance: ${maintenanceText(m.name, m.maintenance)}` : m.state;
+            process.stdout.write(`${m.name}  ${state}\n`);
+          }
+        }
+        return 0;
       }
 
       default:

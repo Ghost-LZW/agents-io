@@ -24,6 +24,7 @@ import {
   type IoRuleTestSample,
   type IoSessionOrigin,
   type LetterKind,
+  type MachineStateKind,
   type RequestKind,
   type RequestRiskLevel,
 } from '@agents-io/protocol';
@@ -68,12 +69,25 @@ const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f]/;
 
-const ALL_EVENT_KINDS = new Set<string>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice']);
+const ALL_EVENT_KINDS = new Set<string>(['request', 'approval', 'question', 'failed', 'finished', 'letter', 'stalled', 'notice', 'machine']);
 const REQUEST_EVENTS = new Set<IoEventKind>(['request', 'approval', 'question']);
 const APPROVAL_REQUEST_KINDS = new Set<RequestKind>(['tool_approval', 'file_change', 'permissions']);
 const QUESTION_REQUEST_KINDS = new Set<RequestKind>(['question', 'elicitation']);
 const ALL_REQUEST_KINDS = new Set<string>(['tool_approval', 'file_change', 'permissions', 'question', 'elicitation']);
 const ALL_LETTER_KINDS = new Set<string>(['problem']);
+const ALL_MACHINE_STATE_KINDS = new Set<string>(['maintenance', 'ready']);
+
+/** The machine states `when.kinds` names. */
+export function machineStateKindsOf(kinds: readonly IoRuleKind[]): MachineStateKind[] {
+  return kinds.filter((k): k is MachineStateKind => ALL_MACHINE_STATE_KINDS.has(k));
+}
+
+/** Whether `when.kinds` lets a machine event into `state` through: a rule naming no machine state takes every one. */
+export function machineStateAllowed(kinds: readonly IoRuleKind[] | undefined, state: MachineStateKind | undefined): boolean {
+  if (!kinds) return true;
+  const wanted = machineStateKindsOf(kinds);
+  return wanted.length === 0 || (state !== undefined && wanted.includes(state));
+}
 
 /** The request kinds `when.kinds` names (it may also name letter kinds). */
 export function requestKindsOf(kinds: readonly IoRuleKind[]): RequestKind[] {
@@ -390,11 +404,14 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
       }
       const kinds: IoRuleKind[] = [];
       for (const k of w.kinds) {
-        if (typeof k !== 'string' || (!ALL_REQUEST_KINDS.has(k) && !ALL_LETTER_KINDS.has(k))) {
-          return bad(`invalid kind ${JSON.stringify(k)} in when.kinds (a request kind, or a letter kind: problem)`);
+        if (typeof k !== 'string' || (!ALL_REQUEST_KINDS.has(k) && !ALL_LETTER_KINDS.has(k) && !ALL_MACHINE_STATE_KINDS.has(k))) {
+          return bad(`invalid kind ${JSON.stringify(k)} in when.kinds (a request kind, a letter kind: problem, or a machine state: maintenance, ready)`);
         }
         if (ALL_LETTER_KINDS.has(k) && !on.includes('letter')) {
           return bad(`when.kinds ${JSON.stringify(k)} is a letter kind: rule.on must include "letter"`);
+        }
+        if (ALL_MACHINE_STATE_KINDS.has(k) && !on.includes('machine')) {
+          return bad(`when.kinds ${JSON.stringify(k)} is a machine state: rule.on must include "machine"`);
         }
         if (!kinds.includes(k as IoRuleKind)) kinds.push(k as IoRuleKind);
       }
@@ -492,6 +509,17 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
         target: { kind: 'upstream' },
         standing: 'observe',
       });
+      continue;
+    }
+
+    if (target.kind === 'affected') {
+      if (rawStep.timeout !== undefined) return bad(`${where}.timeout is only allowed on agent answer steps`);
+      if (!hasNoticeEvent) return bad(`${where}: affected target requires at least one notice event in rule.on`);
+      if (afterMs > 0) return bad(`${where}.after must be 0 for affected target`);
+      if (rawStep.standing !== undefined && rawStep.standing !== 'observe') {
+        return bad(`${where}.standing must be "observe" for affected target`);
+      }
+      normalizedSteps.push({ after: 0, target: { kind: 'affected' }, standing: 'observe' });
       continue;
     }
 
@@ -800,7 +828,7 @@ export function validateSessionRuleDraft(
     if (kind === 'expire') {
       return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules cannot use expire (would suppress owner rule steps)` };
     }
-    if (kind === 'upstream') {
+    if (kind === 'upstream' || kind === 'affected') {
       return { ok: false, code: 'forbidden', message: `steps[${i}]: session rules may only target inbox or an owner-named channel destination` };
     }
     if (kind !== 'inbox' && kind !== 'channel') {
@@ -909,7 +937,7 @@ export interface BuildDefaultRulesOptions {
 }
 
 /**
- * Build the two built-in default rules (`default:request-lifecycle` and `default:notice-upstream`).
+ * Build the built-in default rules (`default:request-lifecycle`, `default:notice-upstream`, `default:machine-maintenance`).
  * Guaranteed to never trigger headless default-deny upgrades (`source: 'default'`).
  */
 export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[] {
@@ -947,7 +975,25 @@ export function buildDefaultRules(opts: BuildDefaultRulesOptions = {}): IoRule[]
     createdAt: 0,
   };
 
-  return [requestLifecycle, noticeUpstream];
+  // A machine set into maintenance (`aio machine down`): the sessions it concerns and the owner are told; everyone
+  // else learns it when they use the machine (its refusal says why and until when). Pausable like any rule.
+  const machineMaintenance: IoRule = {
+    id: 'default:machine-maintenance',
+    label: 'Machine maintenance: affected sessions and the owner',
+    enabled: true,
+    priority: 0,
+    on: ['machine'],
+    when: { kinds: ['maintenance'] },
+    steps: [
+      { after: 0, target: { kind: 'affected' }, standing: 'observe' },
+      { after: 0, target: { kind: 'inbox' }, standing: 'observe' },
+    ],
+    source: 'default',
+    createdBy: 'system:default',
+    createdAt: 0,
+  };
+
+  return [requestLifecycle, noticeUpstream, machineMaintenance];
 }
 
 /** Minimal config slice accepted by `lowerLegacyRules` (full `Config` satisfies this directly). */
@@ -1323,6 +1369,7 @@ function matchCondition(
 
   const isRequest = REQUEST_EVENTS.has(sample.event);
   if (sample.event === 'letter' && !letterKindAllowed(w.kinds, sample.letterKind)) return { matched: false };
+  if (sample.event === 'machine' && !machineStateAllowed(w.kinds, sample.machineState)) return { matched: false };
   const requestKinds = w.kinds !== undefined ? requestKindsOf(w.kinds) : [];
   if (isRequest) {
     if (requestKinds.length > 0) {
@@ -2048,6 +2095,46 @@ export function planIoEvent(
           'no_upstream',
           `no direct upstream addressee (${effectiveUpstream.reason ?? 'no_upstream'})`,
         );
+        continue;
+      }
+
+      if (step.target.kind === 'affected') {
+        if (rule.source === 'session') {
+          recordSkip(rule.id, idx, step.target, 'observe', 'forbidden_session_target', 'session rules cannot use affected target');
+          continue;
+        }
+        if (isRequest) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'notice_only_target', 'affected target applies only to notice events');
+          continue;
+        }
+        if (afterMs > 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
+          continue;
+        }
+        const affected = sample.affected ?? [];
+        if (affected.length === 0) {
+          recordSkip(rule.id, idx, step.target, 'observe', 'no_affected', 'the event concerns no session');
+          continue;
+        }
+        for (const key of affected) {
+          if (sample.sessionKey && key === sample.sessionKey) continue;
+          const delegateCheck = runtimeChecks.checkDelegateSession?.(key, 'observe');
+          if (delegateCheck) {
+            recordSkip(rule.id, idx, { kind: 'agent', sessionKey: key }, 'observe', delegateCheck.code, delegateCheck.reason);
+            continue;
+          }
+          if (!agentObserveBySession.has(key)) {
+            agentObserveBySession.set(key, {
+              ruleId: rule.id,
+              ruleSource: rule.source,
+              stepIndex: idx,
+              stepKey: `affected:${key}`,
+              afterMs: 0,
+              target: { kind: 'agent', sessionKey: key },
+              standing: 'observe',
+            });
+          }
+        }
         continue;
       }
 

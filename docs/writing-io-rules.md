@@ -14,13 +14,15 @@ Each rule in `rules[]` has:
 - **`on`**: one or more event kinds:
   - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
   - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
-- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds` (request kinds, and the letter kind `problem` for `on: ["letter"]`: each event is filtered by the kinds of its own family, so a rule naming no letter kind takes every letter), `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+  - Machines: `machine` — a machine's state was set (`aio machine down <machine> --why … [--until …]` puts it into `maintenance`, `aio machine up <machine>` makes it `ready` again; `when.kinds` filters by the state).
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds` (request kinds, the letter kind `problem` for `on: ["letter"]`, and the machine states `maintenance` / `ready` for `on: ["machine"]`: each event is filtered by the kinds of its own family, so a rule naming no letter kind takes every letter), `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
 - **`steps`**: ordered list of 1–16 timed steps:
   - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
   - `target`:
     - `{ "kind": "inbox" }` — owner's durable inbox (`aio requests`, `aio notify`, display clients).
     - `{ "kind": "channel", "channel": "<channel-id>", "account?": "...", "conversationId?": "...", "threadId?": "..." }` — any configured channel (`env:VAR` supported in config).
     - `{ "kind": "agent", "sessionKey": "<session-key>" }` — another agent session (delivered via `listen_items` + `WN-3`).
+    - `{ "kind": "affected" }` — the sessions the event concerns (notice events, `standing: "observe"`): for a `machine` event, the sessions running on that machine and the sessions waiting on or asking them.
     - `{ "kind": "default_answer" }` — assume validated declared defaults on eligible non-high-risk questions.
     - `{ "kind": "expire" }` — expire an unanswered request and park its turn cleanly (never synthesizes `deny`).
   - `standing`: `"observe"` or `"answer"` (required on `agent` targets; defaults to `"answer"` for requests and `"observe"` for notices on `inbox` / `channel`; omitted on `default_answer` / `expire`).
@@ -114,6 +116,7 @@ Full rule management is **owner-only** (`ID-10`), while an agent running inside 
 aio rules list [--all] [--json]
 
 # Dry-run an event without mutating state or sending anything
+aio rules test --event machine --machine box-a --machine-state maintenance --json
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk low --json
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk high --json
 aio rules test --event failed --origin observed --json
@@ -154,10 +157,14 @@ Constraints enforced by the host:
 
 ## Built-In Defaults & Migrating Legacy Config
 
-When `rules` is omitted, two built-in rules keep requests intact and route session notices to their direct upstream:
+Three built-in rules keep requests intact, route session notices to their direct upstream, and tell who a machine's maintenance concerns:
 
 - `default:request-lifecycle`: `0s` inbox (`answer`), `10m` `default_answer` (eligible non-high-risk questions with declared defaults), `24h` `expire`.
 - `default:notice-upstream`: `0s` `upstream` (`observe`) — routes each session notice (`failed`, `stalled`, `notice`, and `finished` when `waits.turnNoticeAfterMs > 0`) to its direct upstream (owner inbox only when the owner is that upstream, upstream agent session when an agent dispatched or spawned it, or nobody when none exists — still recorded in `aio items`). `letter` notices (`tell` to owner) and host operational notices still route to the owner's inbox.
+
+- `default:machine-maintenance`: on `machine` with `when.kinds: ["maintenance"]`, `0s` `affected` (`observe`) and `0s` `inbox` (`observe`): the sessions on the machine, those waiting on or asking them, and the owner are told why and until when; nobody else. Anyone who later uses the machine (a new session there, a read of it) is refused with the same why and until.
+
+Any rule, a built-in one too, can be paused and resumed (`rules.setEnabled { ruleId, enabled }`, feature `io.rules.pause`; the Rules view's Pause); a built-in one is never removed. To change one, pause it and add your own.
 
 Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requests`), and `policy.appointments` remain supported throughout `v1.x` as `source: "legacy"` lowered rules (deprecated; removal no earlier than `v2.0`):
 

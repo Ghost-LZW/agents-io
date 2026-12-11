@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import { classifyClientKeyFrame } from './client-key-gate.js';
@@ -144,6 +144,10 @@ export interface LocalHost {
   rulesRemove?(origin: Origin, ruleId: string): Outcome | Promise<Outcome>;
   /** Feature `io.rules`: read-only dry-run simulation against active IO rules (owner/host only). */
   rulesTest?(origin: Origin, sample: IoRuleTestSample): Outcome;
+  /** Feature `io.rules.pause`: pause or resume a rule, built-in ones too (owner/host only). */
+  rulesSetEnabled?(origin: Origin, ruleId: string, enabled: boolean): Outcome | Promise<Outcome>;
+  /** Feature `machine.state`: put a machine into maintenance or take it out (owner/host only, never through a link). */
+  machineStateSet?(origin: Origin, req: MachineStateSetRequest): Outcome;
   /** Feature `session.git` (SI-10): live working-tree git status. */
   sessionGitStatusQuery?(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.git` (SI-10): live uncommitted git diff for one file. */

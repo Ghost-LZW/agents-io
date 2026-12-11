@@ -377,7 +377,7 @@ const KERNEL_HELLO = [
   'session.files', 'dispatches', 'session.item.diff', 'session.item.full', 'session.item.children',
   'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting', 'requests.appointed',
   'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
-  'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
+  'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end', 'turn.not_started', 'client.keys',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -399,7 +399,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.item.full',
       'session.item.children', 'item.subagent', 'session.diff.outside', 'requests.list', 'requests.waiting',
       'requests.appointed', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond',
-      'agent.rpc', 'timers.wake', 'io.rules', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
+      'agent.rpc', 'timers.wake', 'io.rules', 'io.rules.pause', 'machine.state', 'agents.list', 'io.items', 'sessions.filtered', 'turn.end',
       'turn.not_started', 'client.keys',
     ]);
     const w = await daemon(new ModuleRegistry([]));
