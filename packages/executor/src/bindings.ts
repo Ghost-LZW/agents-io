@@ -87,6 +87,7 @@ import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecor
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, withProvider, type OpenBody } from './open-args.js';
 import { readExecutorVersion, sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
+import { conformExecEv } from './wire-conform.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { findProviders, providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
@@ -4504,7 +4505,12 @@ function ephItem(e: Pick<HarnessEvent, 'body' | 'itemId'>): string | undefined {
 
 /** A journaled event as this link's host takes it (`hostFeatures`: what its `welcome` listed). */
 export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv {
-  return { t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: forHost(e.e, hostFeatures), ...(e.closed ? { closed: e.closed } : {}) };
+  const frame: ExecEv = {
+    t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: forHost(e.e, hostFeatures),
+    ...(e.closed ? { closed: e.closed } : {}),
+  };
+  // Never send a frame the host would reject with 4400: the journal would replay it forever.
+  return conformExecEv(frame).frame as ExecEv;
 }
 
 /**

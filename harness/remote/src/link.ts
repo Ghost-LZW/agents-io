@@ -1,6 +1,7 @@
 import type WebSocket from 'ws';
 import {
   check,
+  errors,
   EXEC_CLOSE,
   EXEC_LIMITS,
   EXEC_RPC_LIMITS,
@@ -164,7 +165,17 @@ export class HostLink implements LinkHandle {
         return;
       }
       case 'ev':
-        if (!this.live || !check(ExecEv, f)) return this.close(EXEC_CLOSE.protocol, 'bad ev');
+        if (!this.live || !check(ExecEv, f)) {
+          if (this.live) {
+            const detail = errors(ExecEv, f).slice(0, 5).join('; ') || 'schema mismatch';
+            const bad = f as { bid?: unknown; x?: unknown };
+            this.host.log(
+              'warn',
+              `machine ${this.machineId}: closing executor link on bad ev (bid=${String(bad?.bid ?? '?')}, x=${String(bad?.x ?? '?')}): ${detail}`,
+            );
+          }
+          return this.close(EXEC_CLOSE.protocol, 'bad ev');
+        }
         return this.host.event(this, f);
       case 'eph': {
         // A passing event (§5.4): lossy by design, so one over the rate, before the link is live, or that fails its schema (a newer body) is dropped, never fatal.
