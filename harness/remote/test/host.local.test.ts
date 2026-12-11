@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { EXEC_BLOB_LIMITS, EXEC_CLOSE, EXEC_FEATURES, EXEC_HOST_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
-import { ExecutorHost } from '../src/host.js';
+import { ExecutorHost, observeSessionKey } from '../src/host.js';
 import { HostLink } from '../src/link.js';
 import { RemoteHarness, RemoteSession } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
@@ -438,6 +438,47 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     const revoked = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
     expect(revoked).toContainEqual({ t: 'request.resolved', requestId: 'r_rev', decision: null, by: 'runtime_cancelled', reason: 'executor_revoked' });
     expect(revoked).toContainEqual({ t: 'request.resolved', requestId: 'r_screen_card', decision: null, by: 'runtime_cancelled', reason: 'executor_revoked' });
+  });
+
+  it('withdraws an observed session\'s open cards on reset and revoke like any session\'s; a rebind answered `followed` keeps its screen cards (decision 68) #HX-11 #RS-7', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const nat = '01000000-0000-7000-8000-0000000000aa';
+    const key = observeSessionKey(machineId, nat);
+    const { bid } = h.host.pin(key, 'observe', h.host.machine('box-a')!);
+    h.host.adoptObserved({ sessionKey: key, machineId, harness: 'observe-claude', nativeId: nat, by: 'test' });
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello());
+    const route = h.host.route(bid)!;
+    const card = (requestId: string) =>
+      h.log.append(key, {
+        ts: 1,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: { t: 'request.opened', requestId, kind: 'tool_approval', title: `Menu ${requestId}`, risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true },
+      });
+    const withdrawn = (requestId: string, reason: string) => ({ t: 'request.resolved', requestId, decision: null, by: 'runtime_cancelled', reason });
+    const drained = () => route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+
+    // The terminal followed again: the executor's answer says so, and the card on its screen stays the session's.
+    card('r_menu');
+    h.host.enqueue(bid, 'open', 'o:obs-1', { gen: 2, harness: 'observe-claude', resume: nat });
+    h.host.pump();
+    await Promise.resolve();
+    h.host.answer(link, { t: 'res', cid: 'o:obs-1', ok: true, value: { mode: 'rebound', esid: `e_${'4'.repeat(26)}`, nativeId: nat, openRequests: [], followed: true } });
+    expect(drained()).toEqual([]);
+
+    // The executor's journal wiped: the card can no longer be answered there, so it is withdrawn.
+    link.close(1006, 'dropped');
+    new FakeLink(h.host, machineId).connect(hello({ jid: JID2 }));
+    expect(drained()).toContainEqual(withdrawn('r_menu', 'executor_restarted'));
+    h.log.append(key, { ts: 2, level: 'detail', audience: 'approval', durability: 'durable', body: withdrawn('r_menu', 'executor_restarted') as never });
+
+    // The machine revoked: withdrawn too.
+    card('r_menu_2');
+    h.host.revoke('box-a', 'owner');
+    expect(drained()).toContainEqual(withdrawn('r_menu_2', 'executor_revoked'));
   });
 
   it('advances appliedX and ack via droppedX when a remote executor re-offers an already-open request #HX-11 #RS-7', async () => {

@@ -2970,14 +2970,13 @@ export class HostRuntime {
             }
           : undefined;
       const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
-      // Feature `respond.driven` (host-executor §5.3, §7.2): on a driven headless rebind (and for
-      // proxy-owned requests on pane rebinds), re-emit every still-pending request before the `open` answer.
-      const drivenRebind = !paneLive && !this.isObserve(b.harness);
-      const reofferReqs = drivenRebind
-        ? [...live.openRequests.values()]
-        : paneLive
-          ? [...live.openRequests.values()].filter((ev) => ev.body.t === 'request.opened' && ev.body.requireHuman === true)
-          : [];
+      // Feature `respond.driven` (host-executor §5.3, §7.2): re-emit every still-pending request this
+      // executor holds before the `open` answer. A followed terminal (a pane, or one a person opened)
+      // holds only its `requireHuman` ones: the requests on its screen are its session's own (`followed`).
+      const followed = paneLive || this.isObserve(b.harness);
+      const reofferReqs = followed
+        ? [...live.openRequests.values()].filter((ev) => ev.body.t === 'request.opened' && ev.body.requireHuman === true)
+        : [...live.openRequests.values()];
       for (const reqEv of reofferReqs) {
         this.emit(b, reqEv);
       }
@@ -2988,13 +2987,15 @@ export class HostRuntime {
           mode: 'rebound',
           ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
           ...pane,
-          ...(drivenRebind || paneLive
-            ? { openRequests: reofferReqs.map((ev) => (ev.body as { requestId: string }).requestId) }
-            : {}),
+          openRequests: reofferReqs.map((ev) => (ev.body as { requestId: string }).requestId),
+          ...(followed ? { followed: true } : {}),
         },
       });
     }
     const isObs = plan.value.instance.mode === 'observe';
+    // The terminal this observe binding followed, followed again from its cursor: rebound like a pane
+    // followed again (the requests on its screen stay its session's own), never rebuilt.
+    const refollow = isObs && b?.nativeId !== undefined && b.nativeId === plan.value.args.resume;
     const needsSlot = !isObs && (!b || b.ended === true);
     if (needsSlot && this.cfg.maxBindings !== undefined && this.liveBindingCount() >= this.cfg.maxBindings)
       return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live non-observe bindings per host; raise or remove limits.maxBindings in ${this.cfg.path}`));
@@ -3080,9 +3081,10 @@ export class HostRuntime {
         ok: true,
         value: {
           esid,
-          mode: b ? 'rebuilt' : 'opened',
+          mode: refollow ? 'rebound' : b ? 'rebuilt' : 'opened',
           ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
           ...(safeStarted ? { started: safeStarted } : {}),
+          ...(refollow ? { openRequests: [], followed: true } : {}),
         },
       });
     } finally {
@@ -3153,7 +3155,7 @@ export class HostRuntime {
             : {}),
           cwd: shortenHome(args.cwd),
           paneStart: { state: r.how === 'again' ? 'pending' : 'started' },
-          ...(r.how === 'follow' ? { openRequests: [] } : {}),
+          ...(r.how === 'follow' ? { openRequests: [], followed: true } : {}),
         },
       });
     }

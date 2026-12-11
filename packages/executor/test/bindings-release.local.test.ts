@@ -426,6 +426,43 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     expect(rt.journal.bindings.size).toBe(0);
   });
 
+  it('answers an open that follows an observe binding\'s terminal again `rebound` and `followed`, holding no requests, as a pane followed again; a driven binding not live is rebuilt (decision 68)', async () => {
+    const dir = tmp('aio-bind-refollow-');
+    const ob = bid('r');
+    const db = bid('s');
+    const j0 = Journal.open(dir);
+    for (const [id, harness, nativeId] of [
+      [ob, 'observe-claude', 'nat-r'],
+      [db, 'drive-claude', 'nat-s'],
+    ] as const) {
+      j0.append({ k: 'bind', bid: id, esid: `e_${id.slice(-1).repeat(26)}`, gen: 1, he: 1, harness, open: { harness, run, resume: nativeId }, nativeId });
+      j0.append({ k: 'res', bid: id, cid: execCid.open(id, 1, 1), n: 1, ok: true });
+      j0.append({ k: 'rack', bid: id, n: 1 });
+    }
+    j0.close();
+    // A new executor process on that journal: neither binding is live here.
+    const { rt } = makeRuntime({ journalDir: dir });
+    const link = await connect(rt);
+
+    const again: ExecCmd = { ...openCmd(ob, 2, 'observe-claude', { resume: 'nat-r' }), cid: execCid.open(ob, 1, 2), gen: 2 };
+    rt.command(again);
+    const res = await waitFor(() => link.res(again.cid));
+    expect(res).toMatchObject({ ok: true, value: { mode: 'rebound', nativeId: 'nat-r', openRequests: [], followed: true } });
+
+    // Live now: a rebind of it says the same.
+    const esid = (res.value as { esid: string }).esid;
+    const rebind: ExecCmd = { ...openCmd(ob, 3, 'observe-claude', { resume: 'nat-r', esid }), cid: execCid.open(ob, 1, 3), gen: 3 };
+    rt.command(rebind);
+    expect(await waitFor(() => link.res(rebind.cid))).toMatchObject({ ok: true, value: { mode: 'rebound', esid, openRequests: [], followed: true } });
+
+    // A driven binding has no terminal of its own to follow: rebuilt, its requests gone with its process.
+    const driven: ExecCmd = { ...openCmd(db, 2, 'drive-claude', { resume: 'nat-s' }), cid: execCid.open(db, 1, 2), gen: 2 };
+    rt.command(driven);
+    const dres = await waitFor(() => link.res(driven.cid));
+    expect(dres).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
+    expect((dres.value as { followed?: unknown }).followed).toBeUndefined();
+  });
+
   it('never discards unacked offline ended observe bindings, and bounds settled ended non-observe bindings to max((maxBindings ?? 64) * 2, 128)', async () => {
     const dir = tmp('aio-bind-cap-');
     const j0 = Journal.open(dir);
