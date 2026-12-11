@@ -156,12 +156,12 @@ describe('one kind of session (decisions 56 and 68)', () => {
     const upstreams = [A, B, C].map((k) => w.gw.resolveSessionUpstream(k));
     expect(upstreams.map((u) => u.kind)).toEqual(['owner', 'owner', 'owner']);
 
-    // Listed as what holds each now: only C is in a terminal a person opened.
+    // Listed as what holds each now, the physical fact (#308): only C runs a terminal UI, in its pane; who started each
+    // is said for display alone (startedBy), and no listing says where a session came from (no `observed`).
     const listed = new Map(w.gw.sessions().map((s) => [s.sessionKey, s]));
-    expect(listed.get(A)?.placement?.observed).toBe(false);
-    expect(listed.get(B)?.placement?.observed).toBe(false);
-    expect(listed.get(C)?.placement?.observed).toBe(true);
-    expect(listed.get(C)?.placement?.hosting).toBe('terminal');
+    for (const k of [A, B, C]) expect(listed.get(k)?.placement, k).not.toHaveProperty('observed');
+    expect([A, B, C].map((k) => listed.get(k)?.placement?.startedBy)).toEqual(['host', 'host', 'person']);
+    expect([A, B, C].map((k) => listed.get(k)?.placement?.hosting)).toEqual(['headless', 'headless', 'pane']);
 
     // A timer for C is taken like one for A.
     for (const target of [A, C]) {

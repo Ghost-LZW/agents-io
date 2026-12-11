@@ -31,7 +31,8 @@ function extractSkillCliRefs(markdown: string): { invocations: ExtractedInvocati
     const flags = rest.filter((t) => t.startsWith('--')).map((t) => t.split('=')[0]!);
     const firstArg = rest[0];
     const sub = firstArg && !firstArg.startsWith('-') && !firstArg.startsWith('<') && !firstArg.startsWith('"') ? firstArg : undefined;
-    invocations.push({ raw: span, cmd, ...(sub ? { sub } : {}), flags });
+    // `status|stop`: alternatives, each a subcommand of its own.
+    for (const one of sub ? sub.split('|') : [undefined]) invocations.push({ raw: span, cmd, ...(one ? { sub: one } : {}), flags });
   }
 
   return { invocations, standaloneFlags };
