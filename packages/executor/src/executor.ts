@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { ensurePrivateDir, EXEC_HOST_FEATURES, sessionFilesDir, type StartupProgress } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { ensurePrivateDirectory, ExecutorBlobClient } from './blobs.js';
@@ -24,6 +24,7 @@ import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
 import { defaultAgyHomes, defaultClaudeConfigDirs, defaultCodexHomes, Discovery, type DiscoverOptions } from './observe/discover.js';
 import { whereLine } from './observe/session.js';
+import { ExecutorSkillSets } from './skill-sets.js';
 import { agentToolsNow, executorHerdrIntegrations, keepAgentTools, logHerdrHomes, logSessionHookHomes } from './agent-tools.js';
 import { herdrHomesOfProviders } from './herdr-integration.js';
 import { sessionHookHomesOfProviders, SessionHooks } from './session-hooks.js';
@@ -151,6 +152,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const herdrIntegrations = executorHerdrIntegrations({ configPath: o.configPath, env });
   // agents-io's session hook in the same homes: each harness says which session its process runs (the observer reads it).
   const sessionHooks = new SessionHooks({ stateDir: o.stateDir });
+  // The hosts' skill sets (feature `skills`): installed where the aio skill goes, again at each start.
+  const skillSets = new ExecutorSkillSets({ stateDir: o.stateDir, log: o.log, home: resolve(env.HOME?.trim() || homedir()) });
   const agentTools = keepAgentTools({
     stateDir: o.stateDir,
     configPath: o.configPath,
@@ -158,6 +161,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     log: o.log,
     herdr: herdrIntegrations,
     sessionHooks,
+    skillSets,
     ...(o.keeper ? { slotsDir: o.keeper.slotsDir } : {}),
   });
   const witnessHosts = new Map<string, ReachServerWitnessHost>();
@@ -380,6 +384,11 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         onUpdateOffer: (d, rel) => void updateClient.onOffer(d, rel),
         onUpdatePrestage: (d, rel) => void updateClient.onPrestage(d, rel),
         onUpdateApply: (d, req) => void updateClient.onApply(d, req),
+        // The host's skill set: installed, and what became of it said back.
+        onSkillSet: (d, set) =>
+          void skillSets.apply(h.hostId, set).then((report) => {
+            if (runtimeRefs.get(h.hostId)?.hasHostFeature(EXEC_HOST_FEATURES.skills)) d.sendSkillsStatus(report);
+          }),
         ...(o.timers ? { timers: o.timers } : {}),
       });
       dialers.set(h.hostId, dialer);
@@ -483,6 +492,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           const hooks = sessionHooks.report();
           return agentToolsNow({ ...r, ...(herdr ? { herdr } : {}), ...(hooks ? { sessionHooks: hooks } : {}) });
         },
+        getSkillSet: () => skillSets.reportFor(h.hostId),
         waitObserverReady: () => initialObserverReady,
         ...(pane ? { pane } : {}),
         ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}),
@@ -525,6 +535,15 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     if (first) void first.providers().list().catch((e: unknown) => o.log('warn', `asking this machine's providers: ${e instanceof Error ? e.message : String(e)}`));
     for (const [hostId, dialer] of dialers.entries()) {
       dialer.attachRuntime(runtimes.get(hostId)!);
+    }
+    // Each host's kept skill set, installed again into the folders found at this start; its host is told when the link is live.
+    for (const [hostId, dialer] of dialers.entries()) {
+      void skillSets
+        .reinstall(hostId)
+        .then((report) => {
+          if (report && runtimes.get(hostId)?.hasHostFeature(EXEC_HOST_FEATURES.skills)) dialer.sendSkillsStatus(report);
+        })
+        .catch((e: unknown) => o.log('warn', `skill set of host ${hostId}: ${e instanceof Error ? e.message : String(e)}`));
     }
   } catch (e) {
     markObserverReady();

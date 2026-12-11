@@ -53,7 +53,9 @@ describe('aio skill specification #SK-1', () => {
     // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
     expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: your session\'s rules.');
     expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a letter to the owner (<=200 chars)');
-    expect(AIO_SKILL_TEXT).toContain('`aio --help` lists everything else.');
+    expect(AIO_SKILL_TEXT).toContain('`aio --help` for the rest.');
+    // The host's skill set (SK-2): named for agents, not backticked (a host's command, not the executor's `aio`).
+    expect(AIO_SKILL_TEXT).toContain('Skills everywhere: aio skills publish <dir> (host).');
     // A problem is a letter of its own kind (`aio tell owner --kind problem`), and #207's read of another session.
     expect(AIO_SKILL_TEXT).toContain('`--kind problem`: what is wrong with your task.');
     expect(AIO_SKILL_TEXT).toContain('- `aio session read <session>`:');

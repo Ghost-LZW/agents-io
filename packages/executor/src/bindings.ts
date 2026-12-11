@@ -52,6 +52,7 @@ import {
   type ExecStartTurnCmd,
   type ExecUpdateReport,
   type ExecAgentTools,
+  type ExecSkillSetReport,
   type ExecWelcome,
   type HarnessDeclares,
   type HarnessEvent,
@@ -241,6 +242,8 @@ export interface HostRuntimeOptions {
   getUpdateReport?: () => Promise<ExecUpdateReport> | ExecUpdateReport;
   /** What the executor keeps for the agents on its machine (`keepAgentTools`), sent in `hello.agentTools`. */
   getAgentTools?: () => Promise<ExecAgentTools>;
+  /** Feature `skills`: the host's skill set as this machine has it (`ExecutorSkillSets.reportFor`), sent in `hello.skills`; absent: the feature is not listed. */
+  getSkillSet?: () => ExecSkillSetReport | undefined;
   /** The executor's terminal agents (observe-only), when observing is on. */
   observer?: Observer;
   /** Feature `pane`: what a pane open needs (herdr, the launcher's socket, this program); the settings are the config's. */
@@ -381,6 +384,7 @@ export class HostRuntime {
   private readonly reachRefusedWarned = new Set<string>();
   private readonly getUpdateReport: (() => Promise<ExecUpdateReport> | ExecUpdateReport) | undefined;
   private readonly getAgentTools: (() => Promise<ExecAgentTools>) | undefined;
+  private readonly getSkillSet: (() => ExecSkillSetReport | undefined) | undefined;
   private readonly waitObserverReady: (() => Promise<void>) | undefined;
   private reopenInFlight: Promise<void> | undefined;
   private reopenAgain = false;
@@ -424,6 +428,7 @@ export class HostRuntime {
     this.reachSocket = o.reachSocket;
     this.getUpdateReport = o.getUpdateReport;
     this.getAgentTools = o.getAgentTools;
+    this.getSkillSet = o.getSkillSet;
     this.waitObserverReady = o.waitObserverReady;
   }
 
@@ -2857,6 +2862,12 @@ export class HostRuntime {
         : undefined;
     const activeHarnesses = this.harnessCount();
     this.lastSentActiveHarnesses = activeHarnesses;
+    let skills: ExecSkillSetReport | undefined;
+    try {
+      skills = this.getSkillSet?.();
+    } catch {
+      skills = undefined;
+    }
     return {
       t: 'hello',
       jid: this.journal.jid,
@@ -2903,6 +2914,8 @@ export class HostRuntime {
           // `providers.candidates`: the files and homes here that could be added as providers, described as providers.
           EXEC_FEATURES.providerCandidates,
           EXEC_FEATURES.provider,
+          // `skills`: it installs the host's skill set (`skills.set`) where it installs the aio skill, and says what became of it.
+          ...(this.getSkillSet ? [EXEC_FEATURES.skills] : []),
         ],
       },
       inventory: await this.inventory(),
@@ -2913,6 +2926,7 @@ export class HostRuntime {
       ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
       update: this.getUpdateReport ? await this.getUpdateReport() : { managed: false, state: 'unmanaged' },
       ...(this.getAgentTools ? { agentTools: await this.getAgentTools() } : {}),
+      ...(skills ? { skills } : {}),
       ...(limits ? { limits } : {}),
       activeHarnesses,
     };

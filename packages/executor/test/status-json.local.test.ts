@@ -65,6 +65,8 @@ describe('aio exec status --json', () => {
       aio: { path: null, target: null, kind: 'none', reachesExecutor: false, reason: 'no aio found on PATH' },
       // Where the aio skill is for the agents here, per target (read only).
       skill: { targets: expect.arrayContaining([{ path: join(process.env.HOME!, '.agents', 'skills', 'aio', 'SKILL.md'), state: expect.any(String) }]) },
+      // Each host's skill set as installed here (feature `skills`): none kept yet.
+      skillSets: [],
     });
     mkdirSync(join(state, 'hosts', HOST_ID), { recursive: true });
     writeFileSync(tokenPath(state, HOST_ID), 'x');
@@ -72,6 +74,14 @@ describe('aio exec status --json', () => {
     const t = await capture(() => main(['status', '--config', config, '--state', state]));
     expect(t.out.startsWith(`${HOST_ID}  ws://127.0.0.1:1/executor  token: yes\nharnesses: claude\naio skill: `)).toBe(true);
     expect(t.out).toContain(` ${join(process.env.HOME!, '.agents', 'skills', 'aio', 'SKILL.md')}\n`);
+    // A host's skill set kept here: its version, its skills and what became of them, the ones left named.
+    const version = 'a'.repeat(64);
+    const report = { version, at: 1, state: 'refused', counts: { installed: 1, conflict: 1 }, targets: [{ skill: 'mine', path: '/h/.claude/skills/mine', state: 'conflict', note: 'left as is' }] };
+    mkdirSync(join(state, 'agent-tools', 'skill-sets'), { recursive: true });
+    writeFileSync(join(state, 'agent-tools', 'skill-sets', `${HOST_ID}.json`), JSON.stringify({ version, skills: [{ name: 'deploy', files: [{ path: 'SKILL.md', text: 'x' }] }], report }));
+    expect(JSON.parse((await capture(() => main(['status', '--json', '--config', config, '--state', state]))).out).skillSets).toEqual([{ host: HOST_ID, version, skills: ['deploy'], report }]);
+    const s = await capture(() => main(['status', '--config', config, '--state', state]));
+    expect(s.out).toContain(`skill set of ${HOST_ID}: aaaaaaaaaaaa (1 skill) refused: 1 installed, 1 conflict\n  conflict  /h/.claude/skills/mine (left as is)\n`);
   });
 
   it('pane default --json and models --json return clean JSON on stdout with no stderr noise', async () => {

@@ -28,6 +28,7 @@ import {
   type HostSlotsStatus,
   type KernelContext,
   type KernelOutcome,
+  SkillSetContent,
   type ListenerTlsConfig,
   type ModuleActionResult,
   type ModuleCliArgs,
@@ -51,6 +52,7 @@ import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { placedAdapterId } from './ids.js';
 import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, clearAutoAdopt, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
+import { formatMachineSkillSet, machineSkillSet, publishSkills, skillsCli, skillsConnect, skillSetView, SKILLS_USAGE, type SkillSetMachineView, type SkillsCommand } from './skills-cli.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
 /*
@@ -257,6 +259,8 @@ export type MachineListEntry = MachineView & {
   agentTools?: ExecAgentTools;
   limits?: PlacementMachineLimits;
   activeHarnesses?: number;
+  /** Feature `skills`: which version of the host's skill set its executor has (`aio skills list` has the detail). */
+  skills?: SkillSetMachineView;
 };
 
 /** One per-machine result item from `aio executor update` / `POST /api/executors/[:machine]/update`. */
@@ -280,6 +284,9 @@ const running = new WeakMap<
     act(op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown;
     list(): unknown;
     update(name: string | undefined, opts: { all?: boolean; force?: boolean; retry?: boolean; wait?: boolean; timeoutMs?: number }): Promise<{ ok: boolean; exitCode: number; code?: string; message?: string; items?: UpdateMachineOutcome[]; item?: UpdateMachineOutcome }>;
+    /** Feature `skills`: the host's skill set and each machine's version (`aio skills list`); publish one. */
+    skills(): unknown;
+    publishSkills(raw: unknown, by: string): KernelOutcome;
   }
 >();
 
@@ -300,6 +307,21 @@ const UpdateBody = Type.Optional(
 /** The console's part (`ModuleManifest.admin`): the machines, and the owner's approve/reject/revoke/update controls. */
 const consoleRoutes: AdminRoute[] = [
   { method: 'GET', path: '/api/executors', status: 200, response: Machines, handle: (_req, ctx) => withRunning(ctx, (m) => m.list()) },
+  // Feature `skills`: the host's skill set, and the owner publishing one (`{ skills: [{ name, files: [{ path, text }] }] }`, as `aio skills publish` reads a folder).
+  { method: 'GET', path: '/api/executors/skills', status: 200, response: Answer, handle: (_req, ctx) => withRunning(ctx, (m) => m.skills()) },
+  {
+    method: 'POST',
+    path: '/api/executors/skills',
+    status: 200,
+    body: SkillSetContent,
+    response: Answer,
+    handle: (req, ctx) => {
+      const m = ctx.kernel ? running.get(ctx.kernel) : undefined;
+      if (!m) return { status: 503, body: { error: { code: 'unavailable', message: 'the executors module is not running' } } };
+      const r = m.publishSkills(req.body, 'owner (console)');
+      return r.ok ? { status: 200, body: r.value } : { status: 400, body: { error: { code: r.code, message: r.message } } };
+    },
+  },
   ...(['approve', 'reject', 'revoke'] as const).map(
     (op): AdminRoute => ({ method: 'POST', path: `/api/executors/:machine/${op}`, status: 200, response: Answer, handle: (req, ctx) => withRunning(ctx, (m) => m.act(op, req.params.machine ?? '', 'owner (console)')) }),
   ),
@@ -439,6 +461,11 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
       usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json] | update <machine>|--all [--force] [--retry] [--wait] [--timeout <dur>] [--json]   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
       options: { approved: 'boolean', json: 'boolean', all: 'boolean', force: 'boolean', retry: 'boolean', wait: 'boolean', timeout: 'string' },
       run: (a) => executorCli(a),
+    },
+    skills: {
+      usage: `${SKILLS_USAGE.replace(/^usage: aio skills /, '')}   (the skill set of this host: every executor installs it where it installs the aio skill, keeps it current and removes what leaves it)`,
+      options: { json: 'boolean' },
+      run: (a) => skillsCli(a, (socket, cmd) => ask(socket, cmd)),
     },
     panes: {
       usage: 'clean [--on <machine>] [--dry-run] [--unknown] [--force] [--json]   (the herdr tabs agents-io opened on the executors\' machines: close those whose agent ended or whose session is archived)',
@@ -714,6 +741,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         act,
         list: () => listMachines(host!),
         update: (name, opts) => updateCommand(host!, name, opts),
+        skills: () => skillSetView(host!),
+        publishSkills: (raw, by) => publishSkills(host!, raw, by),
       });
       // The module's log, also when a remote harness's open created the host first.
       host.log = (l, m, d) => kernel.log(l, m, d);
@@ -845,6 +874,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
             ...(typeof c.timeoutMs === 'number' && Number.isFinite(c.timeoutMs) ? { timeoutMs: c.timeoutMs } : {}),
           }).then((res): KernelOutcome => ({ ok: true, value: res }));
         }
+        const skills = skillsConnect(host, hello);
+        if (skills) return skills;
         return { ok: true, value: command(host, hello, act) };
       } catch (e) {
         return refused(e);
@@ -1104,6 +1135,7 @@ export function listMachines(host: ExecutorHost): MachineListEntry[] {
       ...(info?.agentTools ? { agentTools: info.agentTools } : {}),
       ...(limits ? { limits: { ...limits } } : {}),
       ...(activeHarnesses !== undefined ? { activeHarnesses } : {}),
+      ...(m.state === 'approved' ? { skills: machineSkillSet(host, m) } : {}),
     };
   });
 }
@@ -1842,7 +1874,8 @@ function render(cmd: ExecutorCommand, v: unknown): string {
           const endpoint = m.wsUrl ? `\t${m.wsUrl}` : '';
           // What its executor keeps for the agents there: `aio skill: 3 in place, 1 refused (<path>: unsafe, <why>); aio: unchanged (symlink)`.
           const tools = m.agentTools ? `\t${formatAgentTools(m.agentTools)}` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${cap}${ver}${endpoint}${tools}${waits}`;
+          const skillSet = m.skills ? formatMachineSkillSet(m.skills) : '';
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${cap}${ver}${endpoint}${tools}${skillSet ? `\t${skillSet}` : ''}${waits}`;
         })
         .join('\n')
         .concat('\n');
@@ -1946,7 +1979,7 @@ export function askMachines(socket: string): Promise<{ ok: true; value: unknown 
 }
 
 /** Send one command over the daemon's socket and read the answer. */
-export function ask(socket: string, cmd: ExecutorCommand | ObserveCommand): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
+export function ask(socket: string, cmd: ExecutorCommand | ObserveCommand | SkillsCommand): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
   return askFrame(socket, { v: PROTOCOL_VERSION, type: 'module.connect', id: 'executor', module: EXECUTORS_MODULE_ID, hello: cmd });
 }
 

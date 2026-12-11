@@ -2068,6 +2068,64 @@
       "type": "object",
       "required": [
         "t",
+        "version",
+        "skills"
+      ],
+      "properties": {
+        "t": {
+          "const": "skills.set",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "skills": {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "files"
+            ],
+            "properties": {
+              "name": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                "type": "string"
+              },
+              "files": {
+                "minItems": 1,
+                "maxItems": 64,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "text"
+                  ],
+                  "properties": {
+                    "path": {
+                      "minLength": 1,
+                      "maxLength": 255,
+                      "type": "string"
+                    },
+                    "text": {
+                      "maxLength": 262144,
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "ts"
       ],
       "properties": {

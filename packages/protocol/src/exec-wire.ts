@@ -8,6 +8,7 @@ import { Decision } from './requests.js';
 import { StartupStage } from './slots.js';
 import { check, errors } from './validate.js';
 import { ExecAgentTools } from './agent-tools.js';
+import { SKILL_SET_LIMITS, SkillSetSkill } from './skill-set.js';
 
 /*
  * The executor link (docs/design/host-executor §3, §5): a session host and an executor, the
@@ -678,6 +679,46 @@ export const ExecCapacity = Type.Object({
 });
 export type ExecCapacity = Static<typeof ExecCapacity>;
 
+/**
+ * Feature `skills`: what became of one skill of the host's set at one place (`ExecSkillSetReport.targets[]`):
+ * the skill, its folder, and `state`: `installed`, `updated`, `unchanged`, `removed` (it left the set),
+ * `conflict` (a folder of that name this executor did not install, or another host's: left as is),
+ * `modified` (installed here but edited since: left as is), `unsafe` (a folder it may not write),
+ * `failed` (`note` says why).
+ */
+export const ExecSkillSetTarget = Type.Object(
+  {
+    skill: Type.String({ maxLength: SKILL_SET_LIMITS.nameChars }),
+    path: Type.String({ maxLength: SKILL_SET_LIMITS.pathReportChars }),
+    state: Type.String({ maxLength: 32 }),
+    note: Type.Optional(Type.String({ maxLength: SKILL_SET_LIMITS.noteChars })),
+  },
+  { additionalProperties: true },
+);
+export type ExecSkillSetTarget = Static<typeof ExecSkillSetTarget>;
+
+/**
+ * Feature `skills`: the host's skill set as an executor has it, in `hello.skills` and `skills.status`:
+ * `version` the set it has (absent: none of this host's yet), `at` when it last installed it,
+ * `state` `ok` (every skill in place at every place), `refused` (some left: `conflict`, `modified`,
+ * `unsafe`) or `failed` (`error`, or a place that failed); `counts` per target state; `targets` the
+ * places, those left first (at most `SKILL_SET_LIMITS.maxReportTargets`); `home` the machine's home (paths read as `~/…`).
+ */
+export const ExecSkillSetReport = Type.Object(
+  {
+    version: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
+    at: Count,
+    state: Type.String({ maxLength: 32 }),
+    counts: Type.Record(Type.String({ maxLength: 32 }), Count),
+    targets: Type.Array(ExecSkillSetTarget, { maxItems: SKILL_SET_LIMITS.maxReportTargets }),
+    error: Type.Optional(Type.String({ maxLength: SKILL_SET_LIMITS.noteChars })),
+    /** The machine's home directory, so a reader can write the paths as `~/…`. */
+    home: Type.Optional(Type.String({ maxLength: SKILL_SET_LIMITS.pathReportChars })),
+  },
+  { additionalProperties: true },
+);
+export type ExecSkillSetReport = Static<typeof ExecSkillSetReport>;
+
 /** Executor → host, first frame after `welcome`. */
 export const ExecHello = Type.Object({
   t: Type.Literal('hello'),
@@ -707,6 +748,8 @@ export const ExecHello = Type.Object({
   update: Type.Optional(ExecUpdateReport),
   /** What it keeps for the agents on its machine (`ExecAgentTools`); absent from an older executor. */
   agentTools: Type.Optional(ExecAgentTools),
+  /** Feature `skills` (`ExecSkillSetReport`): the host's skill set as this machine has it; absent: it has none of this host's yet. */
+  skills: Type.Optional(ExecSkillSetReport),
   /** Configured concurrency limits (`limits.maxConcurrentHarnesses`, `limits.maxBindings`); absent from older executors or when unconfigured. */
   limits: Type.Optional(ExecLimitsInfo),
   /** Number of active headless harnesses running on this executor at connect time; absent from older executors. */
@@ -1328,7 +1371,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host tells whether any terminal UI there runs from that list alone; an older executor's list has
  * only the ones it did not start.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 'pane.startupPolicy', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', itemFull: 'item.full', workspace: 'workspace', agentRpc: 'agent.rpc', update: 'update', updatePrestage: 'update.prestage', observeReliable: 'observe.reliable', observeChoose: 'observe.choose', observePanes: 'observe.panes', aliases: 'run.aliases', settings: 'run.settings', providers: 'providers', providerCandidates: 'providers.candidates', provider: 'run.provider', skills: 'skills' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1348,7 +1391,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `blob.put`: the host takes blobs the executor pushes (`ExecBlobPut`: an image in a prompt typed in a
  * terminal, HX-13) into its store; an executor pushes none to a host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph', skills: 'skills' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1712,17 +1755,40 @@ export const ExecBlobPutAck = Type.Object({
 });
 export type ExecBlobPutAck = Static<typeof ExecBlobPutAck>;
 
+// ---- The host's skill set (feature `skills`) -----------------------------
+
+/**
+ * Host -> executor (both list `skills`): the host's whole skill set (`SkillSetContent`, at most
+ * `SKILL_SET_LIMITS`) and its `version` (`skillSetVersion`), sent when the executor comes live with
+ * another version (`hello.skills.version`) and to every live one when an operator publishes. The
+ * executor checks it (schema, `skillSetProblem`, the version is the content's), keeps it in its state
+ * directory, installs it where it installs the aio skill, and answers `skills.status`.
+ */
+export const ExecSkillsSet = Type.Object({
+  t: Type.Literal('skills.set'),
+  version: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+  skills: Type.Array(SkillSetSkill, { maxItems: SKILL_SET_LIMITS.maxSkills }),
+});
+export type ExecSkillsSet = Static<typeof ExecSkillsSet>;
+
+/** Executor -> host (one that lists `skills`): what became of the set, after each install (`ExecSkillSetReport`). */
+export const ExecSkillsStatus = Type.Object({
+  t: Type.Literal('skills.status'),
+  report: ExecSkillSetReport,
+});
+export type ExecSkillsStatus = Static<typeof ExecSkillsStatus>;
+
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'skills.set', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'skills.status', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdatePrestage, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecBlobPutAck, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdatePrestage, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecBlobPutAck, ExecSkillsSet, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecBlobPut, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecBlobPut, ExecSkillsStatus, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

@@ -10,6 +10,7 @@ import {
   EXEC_AGENT_TOOLS_LIMITS,
   harnessMatchesInstance,
   installSkill,
+  resolveSkillTargets,
   ModelSourceSection,
   planSkillProfiles,
   recheckSkillProfiles,
@@ -26,6 +27,7 @@ import type { ExecLog } from './bindings.js';
 import { loadExecutorHarnessModules } from './config.js';
 import { herdrHomesOfPlans, HerdrIntegrations, locateHerdr, type HerdrRun } from './herdr-integration.js';
 import { sessionHookHomesOfPlans, type SessionHooks } from './session-hooks.js';
+import type { ExecutorSkillSets } from './skill-sets.js';
 import { defaultConfigPath } from './paths.js';
 import { readLoginShellPath } from './shell-path.js';
 
@@ -151,6 +153,8 @@ export interface KeepAgentToolsOptions {
   herdr?: HerdrIntegrations;
   /** agents-io's session hook, put in the same homes as the skill (absent: left alone). */
   sessionHooks?: SessionHooks;
+  /** The hosts' skill sets (feature `skills`): told the skills folders the aio skill went into, where they go too. */
+  skillSets?: ExecutorSkillSets;
 }
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -178,7 +182,10 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     plans = await planExecutorSkillProfiles({ configPath: o.configPath, env, paths: [env.PATH, loginPath] });
     // Every harness + profile's dir that takes it (the shared one among them), and the ones `aio skill` by hand finds.
     const byHand = await collectExecutorSkillOptions({ configPath: o.configPath, env, stateDir: o.stateDir });
-    installed = installSkill({ ...byHand, extraDirs: [...(byHand.extraDirs ?? []), ...plans.filter((p) => p.install).map((p) => p.skillDir)] });
+    const opts = { ...byHand, extraDirs: [...(byHand.extraDirs ?? []), ...plans.filter((p) => p.install).map((p) => p.skillDir)] };
+    installed = installSkill(opts);
+    // The hosts' skill sets go into the same folders.
+    o.skillSets?.setBases(resolveSkillTargets(opts));
     const { targets, record } = installed;
     report.skill.targets = targets.slice(0, L.maxTargets).map((t) => ({
       path: cut(t.path, L.pathChars),
@@ -188,6 +195,8 @@ export async function keepAgentTools(o: KeepAgentToolsOptions): Promise<ExecAgen
     if (record) report.skill.record = recordReport(record);
   } catch (e) {
     report.skill.error = cut(messageOf(e), L.textChars);
+    // No folder found: the skill sets are not installed either (their report says so), and nothing waits on it.
+    if (o.skillSets && !o.skillSets.hasBases()) o.skillSets.setBases([]);
   }
   if (plans.length) {
     report.skill.profiles = skillProfilesReport(plans, {

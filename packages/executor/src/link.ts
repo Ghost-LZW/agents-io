@@ -21,6 +21,7 @@ import {
   ExecResume,
   ExecStarting,
   ExecUpdateApply,
+  ExecSkillsSet,
   ExecUpdateChunk,
   ExecUpdateOffer,
   ExecUpdatePrestage,
@@ -37,6 +38,7 @@ import {
   type ExecSessionToken,
   type ExecUpdateChunkGet,
   type ExecUpdateReport,
+  type ExecSkillSetReport,
   type StartupProgress,
   type StartupStage,
 } from '@agents-io/protocol';
@@ -96,6 +98,8 @@ export interface DialerOptions {
   onUpdatePrestage?: (dialer: Dialer, release: ExecReleaseOffer) => void;
   /** Called asynchronously off the serial inbox chain when `update.apply` arrives. */
   onUpdateApply?: (dialer: Dialer, apply: ExecUpdateApply) => void;
+  /** Feature `skills`: called asynchronously (after the frames before it) when the host sends its skill set (`skills.set`) on a live link. */
+  onSkillSet?: (dialer: Dialer, set: ExecSkillsSet) => void;
   /** Tests: shorter timers. */
   timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number; handoverScheduleMs: readonly number[] }>;
 }
@@ -366,6 +370,19 @@ export class Dialer {
         resolve(fail('link_dropped', e instanceof Error ? e.message : String(e)));
       }
     });
+  }
+
+  /** Feature `skills`: send a `skills.status` frame over this link if live (to a host that lists `skills`: the caller checks). */
+  sendSkillsStatus(report: ExecSkillSetReport): boolean {
+    const ws = this.ws;
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify({ t: 'skills.status', report }));
+    return true;
+  }
+
+  /** Whether the link is live now. */
+  isLive(): boolean {
+    return this.state === 'live';
   }
 
   /** Send an `update.status` frame over this link if live. */
@@ -834,6 +851,10 @@ export class Dialer {
         );
         return;
       }
+      case 'skills.set':
+        // Feature `skills`: installed off the inbox chain (it writes files); one that fails its schema is ignored.
+        if (this.state === 'live' && check(ExecSkillsSet, f)) void Promise.resolve().then(() => this.o.onSkillSet?.(this, f));
+        return;
       case 'ping':
         if (check(ExecPing, f)) port.send({ t: 'pong', ts: f.ts });
         return;

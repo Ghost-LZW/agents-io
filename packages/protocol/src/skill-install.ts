@@ -712,6 +712,15 @@ function ensureSafeDir(dir: string, label: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Make sure `base` (a skills folder: `~/.claude/skills`) can take a skill: created when missing
+ * (mode 755), and it, its parent and any link to it ours and not writable by others. Why not, or
+ * undefined. The skill set (`installSkillSet`) puts its folders under the same rule as the aio skill.
+ */
+export function prepareSkillBase(base: string): string | undefined {
+  return ensureSafeDir(base, 'base dir');
+}
+
 function writeSkillFileAtomic(base: string, skillDir: string, skillFile: string): string | undefined {
   const baseProblem = ensureSafeDir(base, 'base dir');
   if (baseProblem) return baseProblem;

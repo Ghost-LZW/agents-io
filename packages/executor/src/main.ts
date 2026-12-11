@@ -425,6 +425,23 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     const cfg = hasConfig ? readConfigFile(effectiveConfigPath) : undefined;
     const hosts = cfg ? Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(effectiveStateDir, id)) })) : [];
     const harnesses = cfg ? Object.keys(cfg.harnesses) : [];
+    // Each host's skill set as installed here (feature `skills`; the executor installs it at each start and when the host sends another).
+    const { readCachedSkillSet } = await import('./skill-sets.js');
+    const { formatSkillSetReport, shortSkillSetVersion } = await import('@agents-io/protocol');
+    const skillSets = hosts.flatMap((h) => {
+      const c = readCachedSkillSet(effectiveStateDir, h.id);
+      return c ? [{ host: h.id, version: c.version, skills: c.skills.map((x) => x.name), ...(c.report ? { report: c.report } : {}) }] : [];
+    });
+    const skillSetLines = skillSets
+      .map(
+        (x) =>
+          `skill set of ${x.host}: ${shortSkillSetVersion(x.version)} (${x.skills.length} skill${x.skills.length === 1 ? '' : 's'}) ${x.report ? formatSkillSetReport(x.report) : 'not installed yet'}\n` +
+          (x.report?.targets ?? [])
+            .filter((t) => t.state === 'conflict' || t.state === 'modified' || t.state === 'unsafe' || t.state === 'failed')
+            .map((t) => `  ${t.state}  ${t.path}${t.note ? ` (${t.note})` : ''}\n`)
+            .join(''),
+      )
+      .join('');
 
     if (keeperRes.ok) {
       if (values.json) {
@@ -435,6 +452,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
               ...(hasConfig ? { config: effectiveConfigPath, joined: true, hosts, harnesses } : {}),
               aio,
               skill,
+              skillSets,
             },
             null,
             2,
@@ -450,7 +468,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       const aioReachNote = aio.reachesExecutor
         ? 'reaches this executor'
         : `does not reach this executor${aio.reason ? `: ${aio.reason}` : ''}`;
-      process.stdout.write(`aio: ${aio.path ?? 'none'} (${aio.kind}, ${aioReachNote})\n${skillLine}`);
+      process.stdout.write(`aio: ${aio.path ?? 'none'} (${aio.kind}, ${aioReachNote})\n${skillLine}${skillSetLines}`);
       return 0;
     }
 
@@ -461,11 +479,11 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       return 1;
     }
     if (values.json) {
-      process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: true, hosts, harnesses, aio, skill }) + '\n');
+      process.stdout.write(JSON.stringify({ config: effectiveConfigPath, joined: true, hosts, harnesses, aio, skill, skillSets }) + '\n');
       return 0;
     }
     for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
-    process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n${skillLine}`);
+    process.stdout.write(`harnesses: ${harnesses.join(', ') || 'none'}\n${skillLine}${skillSetLines}`);
     return 0;
   }
   process.stderr.write(USAGE + '\n');

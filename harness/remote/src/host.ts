@@ -36,6 +36,7 @@ import {
   type ExecRes,
   type ExecResume,
   type ExecRpc,
+  type ExecSkillsStatus,
   type ExecStarting,
   type ExecUpdateApply,
   type ExecUpdateChunk,
@@ -54,6 +55,7 @@ import {
   type KernelStatement,
   type PlacementMachineUpdate,
   type ReplayProgress,
+  type SkillSetContent,
   type SessionEvent,
   type StartupProgress,
 } from '@agents-io/protocol';
@@ -61,6 +63,7 @@ import { Enrollment, type WaitingJoin } from './enroll.js';
 import { ephKey, LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
 import { ensureTables, statements, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
+import { HostSkillSets } from './skill-sets.js';
 import { ExecutorBundleResolver, ExecutorChunkServer, type ResolvedExecutorBundle } from './update-bundle.js';
 
 /*
@@ -349,6 +352,8 @@ export class ExecutorHost {
   private updateSeq = 0;
   private readonly updateSeqs = new Map<string, number>();
   private readonly updateWaiters = new Set<() => void>();
+  /** The host's skill set (feature `skills`) and what each machine said of it. */
+  readonly skillSets: HostSkillSets;
 
   /** Drop the cached observed placement scan (rows, adoption links, adopt errors or live flags changed). */
   private invalidateObserved(): void {
@@ -384,6 +389,7 @@ export class ExecutorHost {
     this.internalBlobs = o.internalBlobs;
     this.putBlob = o.putBlob;
     ensureTables(db);
+    this.skillSets = new HostSkillSets(db);
     this.rehydrateBlobGrants();
     this.hostId = this.hostIdentity();
     this.hostEpoch = this.raiseEpoch();
@@ -584,6 +590,7 @@ export class ExecutorHost {
     this.clearMachineAdoptErrors(link.machineId);
     this.tell(link.machineId, 'ready');
     this.sendPrestage(link);
+    this.sendSkillSet(link);
     try {
       this.onBecameLive?.(link.machineId);
     } catch (e) {
@@ -1400,6 +1407,39 @@ export class ExecutorHost {
     return this.chunkServer.handleChunkGet(req, bundle, waitBackpressure);
   }
 
+  // ---- skill set (feature `skills`) ---------------------------------------------------
+
+  /** Send the host's skill set to `link` when its executor takes sets and has another version than the host's (`always`: whatever it has). */
+  private sendSkillSet(link: LinkHandle, always = false): void {
+    if (!link.live || !link.features?.includes(EXEC_FEATURES.skills)) return;
+    const cur = this.skillSets.current();
+    if (!always && this.skillSets.reportOf(link.machineId)?.report.version === cur.version) return;
+    link.send({ t: 'skills.set', version: cur.version, skills: cur.skills });
+  }
+
+  /** An executor's `skills.status`: what became of the set there. */
+  skillsStatus(link: LinkHandle, f: ExecSkillsStatus): void {
+    this.skillSets.record(link.machineId, f.report);
+  }
+
+  /**
+   * Replace the host's skill set (`aio skills publish`; `SkillSetError` when `set` is not one) and
+   * send it to every live executor that takes sets; one away gets it when it comes back.
+   */
+  publishSkillSet(set: SkillSetContent, by: string): { version: string; previous: string; changed: boolean; sent: string[] } {
+    const r = this.skillSets.publish(set, by);
+    this.audit('', 'skills.published', { version: r.version, previous: r.previous, by });
+    const sent: string[] = [];
+    for (const [machineId, link] of this.links) {
+      if (!link.live || !link.features?.includes(EXEC_FEATURES.skills)) continue;
+      // Also to one that says it has this version: it may be installing another one published meanwhile.
+      this.sendSkillSet(link, true);
+      const m = this.enroll.machineById(machineId);
+      if (m) sent.push(m.name);
+    }
+    return { ...r, sent };
+  }
+
   /** A link authenticated as `machineId`: it supersedes an older one; answers its `welcome`. */
   register(link: LinkHandle): ExecHostFrame {
     const old = this.links.get(link.machineId);
@@ -1435,6 +1475,7 @@ export class ExecutorHost {
         ...(this.putBlob ? [EXEC_HOST_FEATURES.blobPut] : []),
         EXEC_HOST_FEATURES.closingIdle,
         EXEC_HOST_FEATURES.eph,
+        EXEC_HOST_FEATURES.skills,
       ],
       ...(release ? { release } : {}),
     };
@@ -1558,6 +1599,8 @@ export class ExecutorHost {
     } else {
       this.recordUpdateReport(machineId, { managed: false, state: 'unsupported' });
     }
+    // Feature `skills`: the host's set as the machine has it (none: it is sent the set once live).
+    if (hello.exec.features.includes(EXEC_FEATURES.skills)) this.skillSets.record(machineId, hello.skills);
     // An executor that has not listed its terminal agents yet (its first scan has not succeeded) says
     // so: the machine's last list stays, marked stale, never replaced by an empty one it did not scan.
     // One that observes nothing (off, or older) has no terminal agents: its last list goes.

@@ -2456,6 +2456,13 @@
 - **测试**：标签 `#SK-1`；`packages/protocol/test/aio-skill.test.ts`、`packages/daemon/test/skill.test.ts`、`packages/daemon/test/skill.local.test.ts`、`packages/executor/test/skill.local.test.ts`.
 - **状态**：已覆盖。
 
+### SK-2 A host's skill set reaches every executor's harness homes and never touches a skill it did not install
+
+- **承诺**：A host holds one skill set (`aio skills publish <dir>`: each folder of `<dir>` a skill with `SKILL.md`, text only, within `SKILL_SET_LIMITS`, names `aio`/`aio-reach` refused; `aio skills clear` the empty set; console `POST /api/executors/skills`), replaced whole in one row write, versioned by the sha256 of its canonical content (`skillSetVersion`). Both ends list feature `skills`; the host sends `skills.set` to a live executor whose `hello.skills` / `skills.status` version differs, and to every live one at each publish; an away machine gets it when it comes back. The executor checks it (schema, `skillSetProblem`, version = content hash; else refused and the set before kept), keeps it per host in its state directory, and installs it at each start and on each `skills.set` into the same skills folders as the aio skill (`resolveSkillTargets` of `keepAgentTools`). Per skill folder its install record (`<state>/agent-tools/skill-sets.json`) names the owning host and each file's hash: a folder of that name it did not write for that host is `conflict` and never touched; one it wrote and nobody edited is replaced whole (`updated`) or deleted when the skill left the set (`removed`); one edited since is `modified` and left. `aio skills list` (and `aio executor list`) shows the set and each machine's version (`current`, `behind`, `none`, `unsupported`, `unknown`) with what it left.
+- **实现**：`packages/protocol/src/skill-set.ts` (`SKILL_SET_LIMITS`, `SkillSetContent`, `skillSetProblem`, `skillSetVersion`, `readSkillSetDir`); `packages/protocol/src/skill-set-install.ts` (`installSkillSet`, `skillSetReport`); `packages/protocol/src/exec-wire.ts` (`ExecSkillsSet`, `ExecSkillsStatus`, `ExecSkillSetReport`, `hello.skills`, features `skills`); `harness/remote/src/skill-sets.ts` (`HostSkillSets`); `harness/remote/src/host.ts` (`publishSkillSet`, `sendSkillSet`, `skillsStatus`); `harness/remote/src/skills-cli.ts` (`aio skills`, `skillSetView`); `packages/executor/src/skill-sets.ts` (`ExecutorSkillSets`); `packages/executor/src/agent-tools.ts` (`keepAgentTools` bases); `packages/executor/src/executor.ts`.
+- **测试**：标签 `#SK-2`；`packages/protocol/test/skill-set.test.ts`、`harness/remote/test/skill-sets.test.ts`、`harness/remote/test/skill-sets.local.test.ts`、`packages/executor/test/skill-sets.local.test.ts`.
+- **状态**：已覆盖。
+
 ---
 
 ## 14i. Scoped Client Keys (CK)

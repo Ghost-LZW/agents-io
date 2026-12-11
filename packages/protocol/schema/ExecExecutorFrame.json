@@ -1145,6 +1145,78 @@
             }
           }
         },
+        "skills": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "at",
+            "state",
+            "counts",
+            "targets"
+          ],
+          "properties": {
+            "version": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "at": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "maxLength": 32,
+              "type": "string"
+            },
+            "counts": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "targets": {
+              "maxItems": 256,
+              "type": "array",
+              "items": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "skill",
+                  "path",
+                  "state"
+                ],
+                "properties": {
+                  "skill": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "state": {
+                    "maxLength": 32,
+                    "type": "string"
+                  },
+                  "note": {
+                    "maxLength": 512,
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "error": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "home": {
+              "maxLength": 4096,
+              "type": "string"
+            }
+          }
+        },
         "limits": {
           "additionalProperties": true,
           "type": "object",
@@ -12354,6 +12426,91 @@
         },
         "eof": {
           "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "report"
+      ],
+      "properties": {
+        "t": {
+          "const": "skills.status",
+          "type": "string"
+        },
+        "report": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "at",
+            "state",
+            "counts",
+            "targets"
+          ],
+          "properties": {
+            "version": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "at": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "maxLength": 32,
+              "type": "string"
+            },
+            "counts": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "targets": {
+              "maxItems": 256,
+              "type": "array",
+              "items": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "skill",
+                  "path",
+                  "state"
+                ],
+                "properties": {
+                  "skill": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "state": {
+                    "maxLength": 32,
+                    "type": "string"
+                  },
+                  "note": {
+                    "maxLength": 512,
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "error": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "home": {
+              "maxLength": 4096,
+              "type": "string"
+            }
+          }
         }
       }
     },

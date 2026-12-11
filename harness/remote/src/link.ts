@@ -7,6 +7,7 @@ import {
   EXEC_RPC_LIMITS,
   EXEC_UPDATE_LIMITS,
   ExecBlobChunkGet,
+  ExecSkillsStatus,
   ExecBlobPut,
   ExecBye,
   ExecCapacity,
@@ -251,6 +252,9 @@ export class HostLink implements LinkHandle {
         if (this.live && check(ExecUpdateStatus, f)) {
           this.host.updateStatus(this, f);
         }
+        return;
+      case 'skills.status':
+        if (this.live && check(ExecSkillsStatus, f)) this.host.skillsStatus(this, f);
         return;
       case 'blob.chunk.get':
         if (this.live && check(ExecBlobChunkGet, f)) {

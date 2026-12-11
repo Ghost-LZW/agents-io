@@ -20,6 +20,10 @@ import type { KernelDatabase, KernelStatement } from '@agents-io/protocol';
  * terminal left the conversation, or the conversation is gone; an exit alone leaves it startable
  * again, decision 68) or was forgotten.
  *
+ * Skill sets (feature `skills`): `module_executors_skill_set` holds the host's one set (replaced whole,
+ * one row, by `aio skills publish`), `module_executors_skill_reports` what each machine's executor last
+ * said of it (`hello.skills`, `skills.status`).
+ *
  * Session placement (docs/design/session-placement §1.2.3): a machine's row keeps what its last
  * `hello` said of the executor (`exec_json`: its default directory and features), so the host can
  * say where a session runs while the machine is away.
@@ -76,6 +80,11 @@ CREATE TABLE IF NOT EXISTS module_executors_observe (
   tenant TEXT NOT NULL, session_key TEXT NOT NULL, machine_id TEXT NOT NULL, harness TEXT NOT NULL, native_ids TEXT NOT NULL,
   adopted_by TEXT, adopted_at INTEGER NOT NULL, ended_at INTEGER, forgotten_at INTEGER,
   PRIMARY KEY (tenant, session_key));
+CREATE TABLE IF NOT EXISTS module_executors_skill_set (
+  tenant TEXT PRIMARY KEY, version TEXT NOT NULL, skills_json TEXT NOT NULL, published_at INTEGER NOT NULL, published_by TEXT);
+CREATE TABLE IF NOT EXISTS module_executors_skill_reports (
+  tenant TEXT NOT NULL, machine_id TEXT NOT NULL, report_json TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, machine_id));
 `;
 
 const created = new WeakSet<KernelDatabase>();

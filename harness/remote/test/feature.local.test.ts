@@ -50,8 +50,8 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.config!.defaultEnabled).toBe(false);
     expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
     expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
-    expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'panes', 'observe']);
-    expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke', 'POST /api/executors/update', 'POST /api/executors/:machine/update']);
+    expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'skills', 'panes', 'observe']);
+    expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'GET /api/executors/skills', 'POST /api/executors/skills', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke', 'POST /api/executors/update', 'POST /api/executors/:machine/update']);
   });
 
   it('resolves executors.listen.tls paths, enforces https:// publicUrl with tls, and surfaces wss:// from one source', () => {
