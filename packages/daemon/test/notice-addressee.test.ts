@@ -298,6 +298,96 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     });
   });
 
+  it('a hosted session that reports stalled is told to its upstream like a followed terminal, and a waiter covering needs_you gets needs_you alone (decision 68) #WN-2 #IR-1', async () => {
+    const w = await daemon({
+      raw: { agents: { chat: { harness: 'claude-code' }, worker: { harness: 'claude-code' } }, defaultAgent: 'chat' },
+    });
+    const c = await w.client();
+    const stall = (sessionKey: string) =>
+      w.gw.hub.append(sessionKey, {
+        ts: Date.now() + 10,
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        visibility: 'participants',
+        body: { t: 'session.state', state: 'stalled' },
+      });
+    const stalledItems = async (sessionKey: string) =>
+      (await c.itemsList({ sessionKey, kind: 'notice' })).items.filter((i) => i.code === 'session.stalled');
+    const ruleInputsAbout = (parent: string, child: string) =>
+      w.gw.hub.log
+        .read(parent, 0)
+        .filter(
+          (ev) =>
+            ev.body.t === 'input.admitted' &&
+            ev.body.input?.origin?.adapter !== 'local' &&
+            ev.body.input?.content.some((b) => b.type === 'text' && b.text.includes(child)),
+        );
+
+    // Owner upstream: a hosted session the owner started.
+    await c.input('chat:hosted-stall', 'hello');
+    await asyncUntil(async () => w.gw.sessionExists('chat:hosted-stall'));
+    expect(w.gw.resolveSessionUpstream('chat:hosted-stall')).toEqual({ kind: 'owner', basis: 'starter' });
+    stall('chat:hosted-stall');
+    const ownerItems = await asyncUntil(async () => {
+      const items = await stalledItems('chat:hosted-stall');
+      return items.length > 0 ? items : undefined;
+    });
+    expect(ownerItems).toHaveLength(1);
+    expect(ownerItems[0]!.upstream?.kind).toBe('owner');
+    expect(ownerItems[0]!.wentToNobody).toBe(false);
+    expect(ownerItems[0]!.destinations.some((d) => d.kind === 'inbox')).toBe(true);
+    await asyncUntil(async () =>
+      (await c.noticesRead({ all: true })).notices.some(
+        (n) => n.child === 'chat:hosted-stall' && n.block.event === 'notice' && n.block.code === 'session.stalled',
+      ),
+    );
+
+    // Agent upstream: a hosted child an agent dispatched.
+    await c.input('chat:parent', 'hello parent');
+    await asyncUntil(async () => w.gw.sessionExists('chat:parent'));
+    w.gw.dispatches.record({ kind: 'session', by: { sessionKey: 'chat:parent' }, target: { sessionKey: 'worker:stall-child' }, waiter: { session: 'chat:parent' } });
+    await c.input('worker:stall-child', 'hello child');
+    await asyncUntil(async () => w.gw.sessionExists('worker:stall-child'));
+    stall('worker:stall-child');
+    const agentItems = await asyncUntil(async () => {
+      const items = await stalledItems('worker:stall-child');
+      return items.length > 0 ? items : undefined;
+    });
+    expect(agentItems).toHaveLength(1);
+    expect(agentItems[0]!.destinations.some((d) => d.kind === 'agent' && d.sessionKey === 'chat:parent')).toBe(true);
+    expect(agentItems[0]!.destinations.some((d) => d.kind === 'inbox')).toBe(false);
+    await asyncUntil(async () => ruleInputsAbout('chat:parent', 'worker:stall-child').length > 0);
+
+    // An owner waiter covering needs_you: its needs_you, and no second inbox notice.
+    await c.input('chat:hosted-waited', 'hello');
+    await asyncUntil(async () => w.gw.sessionExists('chat:hosted-waited'));
+    await c.waitAdd({ child: { sessionKey: 'chat:hosted-waited' }, events: ['needs_you'], until: 'end' });
+    stall('chat:hosted-waited');
+    const waited = await asyncUntil(async () => {
+      const mine = (await c.noticesRead({ all: true })).notices.filter((n) => n.child === 'chat:hosted-waited');
+      return mine.length > 0 ? mine : undefined;
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const waitedAll = (await c.noticesRead({ all: true })).notices.filter((n) => n.child === 'chat:hosted-waited');
+    expect(waited[0]!.block).toEqual(expect.objectContaining({ event: 'agent.needs_you', request: null, state: 'stalled' }));
+    expect(waitedAll).toHaveLength(1);
+    expect(await stalledItems('chat:hosted-waited')).toEqual([]);
+
+    // An agent waiter covering needs_you: its needs_you comes through its wait, and no session.stalled notice.
+    await c.input('worker:stall-waited', 'hello child');
+    await asyncUntil(async () => w.gw.sessionExists('worker:stall-waited'));
+    await c.waitAdd({ child: { sessionKey: 'worker:stall-waited' }, waiter: { session: 'chat:parent' }, events: ['needs_you'], until: 'end' });
+    stall('worker:stall-waited');
+    const waitedItem = await asyncUntil(async () =>
+      (await c.itemsList({ sessionKey: 'worker:stall-waited', kind: 'notice' })).items.find((i) => i.code === 'needs_you'),
+    );
+    expect(waitedItem.destinations).toEqual([expect.objectContaining({ kind: 'agent', sessionKey: 'chat:parent', mode: 'wait' })]);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(await stalledItems('worker:stall-waited')).toEqual([]);
+    expect((await c.noticesRead({ all: true })).notices.some((n) => n.child === 'worker:stall-waited')).toBe(false);
+  });
+
   it('Item 2: burst of 20 failing harness-spawned subagents reaches ONLY their parent (zero owner inbox/channel) and ALL 20 are recorded & pageable in items.list; untracked subagent goes to nobody #EX-9 #IR-1', async () => {
     const w = await daemon({
       raw: {

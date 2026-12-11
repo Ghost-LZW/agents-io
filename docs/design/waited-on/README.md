@@ -151,7 +151,7 @@ used on every surface: frames, config, CLI flags, chat commands.
 
 | Wait event | Derived from | Event id (deterministic) |
 |---|---|---|
-| `needs_you` | `request.opened` whose resolver is `human` (the attention rule, `attention.ts:21-33`; an observed child that is blocked with no card opens a choiceless request, so it is this rule too, §3.2); on an observed child also `session.state` `stalled` (§3.2) | `needs_you:<child>:<requestId>`; observed stall: `needs_you:<child>:stalled:<seq>` |
+| `needs_you` | `request.opened` whose resolver is `human` (the attention rule, `attention.ts:21-33`; an observed child that is blocked with no card opens a choiceless request, so it is this rule too, §3.2); on any child also `session.state` `stalled` (§3.2; any origin since 2026-12-11, decision 68) | `needs_you:<child>:<requestId>`; stall: `needs_you:<child>:stalled:<seq>` |
 | `turn` | `turn.completed` of a covered turn; **never for a `run:` child** (its one turn is its end) | `turn:<child>:<turnId>` |
 | `finished` | new `notice {code:"session_ended"}` the kernel appends when a session ends (a run's end, `gateway.ts:5018`; `endSession`, `:4999`, which nothing calls today; an observed child's binding closing for good: its terminal agent exited, or `aio observe forget`, observe-only §2.5, §3.4) **before** any cleanup | `ended:<child>:<seq>` |
 
@@ -993,7 +993,7 @@ half of the walkthrough in `docs/CHANNELS.md` §2 ("Dispatch and be told, lark o
 | What | Where |
 |---|---|
 | `WaitNoticeBlock.request` / `state` / `message`, `waitActionId`, `parseWaitActionId` | `packages/protocol/src/wait.ts` |
-| `needs_you` (`request.opened` with a `human` resolver; an observed child's `stalled`), `WaitChannel` (mirror once, end line once, digest past the rate), table `wait_rates`, `waitNoticeLine` | `packages/session/src/wait.ts` |
+| `needs_you` (`request.opened` with a `human` resolver; any child's `stalled`), `WaitChannel` (mirror once, end line once, digest past the rate), table `wait_rates`, `waitNoticeLine` | `packages/session/src/wait.ts` |
 | Route resolution (`waits.person.route`), the resolver step, `/waits` and the `wait:` buttons, a wait added mid-turn covering that turn | `packages/kernel/src/waits.ts` |
 | The run's mirror route (`registerRun` answers `route`, `Runs.start` mirrors it), `/run`, `mirrorForWait`, `sendWaitLine`, the lanes' `routeOf`, `onAction` for `wait:`, command replies with buttons | `packages/kernel/src/runs.ts`, `gateway.ts`, `commands.ts` |
 | Config section `waits` (`person.route`, `rate.perChild`) | `packages/kernel/src/config.ts` |

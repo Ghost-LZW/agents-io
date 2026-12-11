@@ -359,7 +359,7 @@ describe('wait dispatcher: needs_you (increment 2)', () => {
     expect(w.feed().filter((n) => n.wait === 'wt_reuse' && n.event === 'needs_you').map((n) => n.eventId)).toEqual(['needs_you:s:t4:q1']);
   });
 
-  it('a run child\'s question is needs_you, then its end is finished; only an observed child\'s stall is needs_you with no request #WN-2', async () => {
+  it('a run child\'s question is needs_you, then its end is finished; any child\'s stall, observed or hosted, is needs_you with no request #WN-2', async () => {
     const w = world({ ended: () => ({ status: 'completed', exitCode: 0 }) });
     w.waits.start();
     w.person('wt_run_r', { child: 'run:r', until: 'end' });
@@ -384,10 +384,15 @@ describe('wait dispatcher: needs_you (increment 2)', () => {
     const stalled = w.feed().filter((n) => n.child === obs);
     expect(stalled).toEqual([expect.objectContaining({ event: 'needs_you', final: false, block: expect.objectContaining({ request: null, state: 'stalled', message: 'no visible progress for 12 min' }) })]);
     expect(stalled[0]!.eventId).toMatch(/^needs_you:observe:m1\/abc:stalled:\d+$/);
-    expect(w.feed().filter((n) => n.child === 'p')).toEqual([]);
-    // Read again: the claim holds.
+    // A hosted child's stall is the same `needs_you` (decision 68: one kind of session).
+    const hosted = w.feed().filter((n) => n.child === 'p');
+    expect(hosted).toEqual([expect.objectContaining({ event: 'needs_you', final: false, block: expect.objectContaining({ request: null, state: 'stalled' }) })]);
+    expect(hosted[0]!.eventId).toMatch(/^needs_you:p:stalled:\d+$/);
+    // Read again: the claims hold.
     w.waits.pumpChild(obs);
+    w.waits.pumpChild('p');
     expect(w.feed().filter((n) => n.child === obs)).toHaveLength(1);
+    expect(w.feed().filter((n) => n.child === 'p')).toHaveLength(1);
   });
 });
 

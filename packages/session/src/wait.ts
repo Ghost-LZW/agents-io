@@ -611,8 +611,6 @@ export interface WaitDispatcherOptions {
 export type RegisterResult = { ok: true; wait: Wait; created: boolean } | { ok: false; code: 'limit'; message: string };
 
 const isRunKey = (key: string) => key.startsWith('run:');
-/** An agent someone started in a terminal, followed by an executor's observe mode. */
-const isObservedKey = (key: string) => key.startsWith('observe:');
 
 export class WaitDispatcher {
   readonly registry: WaitRegistry;
@@ -967,8 +965,8 @@ export class WaitDispatcher {
           break;
         }
         case 'session.state': {
-          // An observed child that shows no progress (observe-only §7): `needs_you`, with no request.
-          if (b.state !== 'stalled' || !isObservedKey(child)) break;
+          // A child whose harness reports it stalled, whatever its origin: `needs_you`, with no request.
+          if (b.state !== 'stalled') break;
           const block: WaitNoticeBlock = {
             event: 'agent.needs_you',
             wait: w.id,
