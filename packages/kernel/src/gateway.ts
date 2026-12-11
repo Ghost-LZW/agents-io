@@ -11269,6 +11269,11 @@ ${a.summary}` }],
       if (this.moduleSessionIsolated.get(key) === true) {
         return { code: 'delegate_ineligible', reason: `isolated module session ${key} cannot be granted answer standing` };
       }
+      // The one physical limit (decision 68): the review item must reach the delegate. A session the host follows
+      // from a terminal is appointed like one it started, as long as it takes input from here (`input: "pane"`).
+      if (this.observeBound(key)?.observe.input === 'none') {
+        return { code: 'delegate_ineligible', reason: `the host has no input path to session ${key} (it takes no input from here), so it cannot be sent a review item` };
+      }
     } else {
       if (this.isSharedListenSession(key)) {
         return { code: 'delegate_ineligible', reason: `shared or group conversation ${key} cannot be targeted by agent observe rule (RF-16)` };

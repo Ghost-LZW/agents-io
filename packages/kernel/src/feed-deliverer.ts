@@ -2522,13 +2522,14 @@ export class FeedDeliverer {
     const baseNote = passUpNote ?? (req.resolver?.kind === 'human' ? req.resolver.note : undefined);
     let reminderNote: string | undefined;
     if (reminder) {
-      if (reminder.screen) {
-        reminderNote = 'Answer here or in its terminal.';
-      } else if (reminder.defaultAt !== undefined && reminder.defaultAt > reminder.now) {
-        reminderNote = `Will assume declared default in ${formatShortDuration(reminder.defaultAt - reminder.now)} unless answered.`;
+      const parts: string[] = [];
+      if (reminder.screen) parts.push('Answer here or in its terminal.');
+      if (reminder.defaultAt !== undefined && reminder.defaultAt > reminder.now) {
+        parts.push(`Will assume declared default in ${formatShortDuration(reminder.defaultAt - reminder.now)} unless answered.`);
       } else if (reminder.expiresAt !== undefined && reminder.expiresAt > reminder.now) {
-        reminderNote = `Turn will park in ${formatShortDuration(reminder.expiresAt - reminder.now)} if unanswered.`;
+        parts.push(`Turn will park in ${formatShortDuration(reminder.expiresAt - reminder.now)} if unanswered.`);
       }
+      reminderNote = parts.join(' ') || undefined;
     }
     const note = [baseNote, reminderNote].filter((s): s is string => !!s).join('\n') || undefined;
     const reqRef = { sessionKey, requestId: req.requestId, turnId, turnKey };

@@ -284,7 +284,13 @@ export const IoRuleTestSample = Type.Object(
     letterKind: Type.Optional(LetterKind),
     riskLevel: Type.Optional(RequestRiskLevel),
     hasSecretQuestion: Type.Optional(Type.Boolean()),
+    /** Still accepted from older clients and ignored: a pane card is answered as any request is (decision 68). */
     isObservedScreenCard: Type.Optional(Type.Boolean()),
+    /**
+     * The request is answered in its terminal only: the session declares `answers: "none"`, or a pane card has no
+     * choices to press. `expire`, `default_answer` and an agent's answer are skipped (`answered_in_terminal`).
+     */
+    answeredInTerminal: Type.Optional(Type.Boolean()),
     hasDeclaredDefaults: Type.Optional(Type.Boolean()),
     durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
     /** A `machine` event's machine and the state it went into (matched by `when.kinds`). */

@@ -150,7 +150,8 @@ export interface IoRuleStoreDeps {
   hostBindings?: () => readonly Pick<Binding, 'id' | 'requests'>[];
   /**
    * Static/runtime delegate session validation for `rules.add`:
-   * - `answer`: forbids `run:*`, shared, isolated sessions (a session the host follows from a terminal is a session like any other).
+   * - `answer`: forbids `run:*`, shared, isolated sessions, and one the host has no input path to (its observe
+   *   declaration says `input: "none"`); a session the host follows from a terminal is a session like any other (decision 68).
    * - `observe`: forbids shared and isolated sessions (`RF-16`).
    */
   validateDelegateSession?: (
@@ -1580,7 +1581,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       requestKind: query.request.kind,
       riskLevel: query.riskLevel,
       hasSecretQuestion,
-      isObservedScreenCard: query.screen === true,
+      ...(query.inTerminal === true ? { answeredInTerminal: true } : {}),
       hasDeclaredDefaults: query.declaredDefaults !== undefined,
       isOwner: true,
     };
@@ -1609,7 +1610,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const ruleById = this.buildRuleLookup(candidateRules, hostBindings);
 
     let effectiveExpireAt: number | undefined;
-    if (!query.screen) {
+    if (!query.inTerminal) {
       const ruleExpireAt = plan.expire ? query.waitingSince + plan.expire.afterMs : undefined;
       if (ruleExpireAt !== undefined && query.expireCapAt !== undefined) {
         effectiveExpireAt = Math.min(ruleExpireAt, query.expireCapAt);
@@ -1620,7 +1621,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
     let defaultAt: number | undefined;
     if (
-      !query.screen &&
+      !query.inTerminal &&
       query.declaredDefaults !== undefined &&
       effectiveExpireAt !== undefined &&
       query.riskLevel !== 'high' &&
@@ -1821,7 +1822,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const remaining = this.filterRemainingSteps(sched.steps, executedSet, priorStage);
 
     // 1. Overdue expire_park (highest precedence — 0 channel pushes)
-    if (!query.screen && effectiveExpireAt !== undefined && query.now >= effectiveExpireAt) {
+    if (!query.inTerminal && effectiveExpireAt !== undefined && query.now >= effectiveExpireAt) {
       return {
         action: 'expire_park',
         at: effectiveExpireAt,
@@ -1835,7 +1836,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     }
 
     // 2. Overdue default_assume (second precedence — 0 channel pushes)
-    if (!query.screen && defaultAt !== undefined && query.now >= defaultAt) {
+    if (!query.inTerminal && defaultAt !== undefined && query.now >= defaultAt) {
       return {
         action: 'default_assume',
         at: defaultAt,
@@ -1907,10 +1908,10 @@ export class IoRuleEngine implements RequestScheduleDriver {
     if (existingWait && existingWait.state !== 'open' && existingWait.state !== 'reminded') {
       return { delivered: false };
     }
-    if (!args.screen && effectiveExpireAt !== undefined && args.now >= effectiveExpireAt) {
+    if (!args.inTerminal && effectiveExpireAt !== undefined && args.now >= effectiveExpireAt) {
       return { delivered: false };
     }
-    if (!args.screen && defaultAt !== undefined && args.now >= defaultAt) {
+    if (!args.inTerminal && defaultAt !== undefined && args.now >= defaultAt) {
       return { delivered: false };
     }
 

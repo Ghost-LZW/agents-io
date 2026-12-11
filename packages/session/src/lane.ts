@@ -90,6 +90,8 @@ export interface PendingRequestSnapshot {
   riskLevel: RequestRiskLevel;
   waitState: RequestWaitState;
   screen?: boolean;
+  /** Answered in its terminal only (`answers: "none"`, or a pane card without choices): no deadline, no default, nobody here answers it. */
+  inTerminal?: boolean;
   confirmed?: boolean;
   agentSessionKey?: string;
   appointmentId?: string;
@@ -210,6 +212,8 @@ export interface RequestMilestoneEvent {
   declaredDefaults?: Record<string, string | string[]>;
   expiresAt?: number;
   screen?: boolean;
+  /** Answered in its terminal only (`answers: "none"`, or a pane card without choices): no deadline, no default, nobody here answers it. */
+  inTerminal?: boolean;
 }
 
 /** Next scheduled milestone returned by `RequestScheduleDriver.nextMilestone` (docs/design/io-rules §2.3). */
@@ -240,6 +244,8 @@ export interface RequestMilestoneQuery {
   now: number;
   riskLevel: RequestRiskLevel;
   screen?: boolean;
+  /** Answered in its terminal only (`answers: "none"`, or a pane card without choices): no deadline, no default, nobody here answers it. */
+  inTerminal?: boolean;
   declaredDefaults?: Record<string, string | string[]>;
   /** Effective expiry ceiling from harness `req.expiresAt` / host `HumanResolver.timeoutMs` / `LaneOptions.requestTimeoutMs`. */
   expireCapAt?: number;
@@ -655,11 +661,17 @@ interface PendingRequest {
   timer?: ReturnType<typeof setTimeout>;
   abort?: AbortController;
   /**
-   * A menu card of a terminal agent's pane (`session.bound.observe.answers: "screen"`, observe-only §6):
-   * its answer is pressed as keys in someone's terminal, so only a person's answer reaches it (an owner
-   * may answer, as an owner may type there), never an automatic, model or timeout decision.
+   * A request of a terminal agent's pane or terminal (`session.bound.observe.answers` `"screen"` or
+   * `"none"`, observe-only §6): a settling decision is pressed as keys in the pane (OV-5), whoever
+   * gives it (decision 68); any owner may answer it, as an owner may type there.
    */
   screen?: boolean;
+  /**
+   * Answered in its terminal only, the one physical limit (decision 68): the session takes no answers
+   * from here (`answers: "none"`), or the pane card has no choices to press. Nobody here answers it;
+   * no deadline, no default.
+   */
+  inTerminal?: boolean;
   /**
    * Hydrated from `SessionSnapshot.pendingRequests` across a restart (`RS-7`): `false` until the
    * adopting harness re-offers / confirms `requestId`. Milestone timers are deferred while `false`.
@@ -683,7 +695,7 @@ interface PendingRequest {
   defaultAt?: number;
   /** Validated declared defaults keyed by question id, if eligible. */
   declaredDefaults?: Record<string, string | string[]>;
-  /** Effective expiry/park deadline (epoch ms); always `undefined` on observed screen cards. */
+  /** Effective expiry/park deadline (epoch ms); always `undefined` on a request answered in its terminal only (`inTerminal`). */
   expiresAt?: number;
   /** Next scheduled milestone action. */
   nextAction?: RequestNextAction;
@@ -736,6 +748,8 @@ interface ReplayableResolved {
   reason?: string;
   allowSessionAs?: 'allow_once';
   secret?: boolean;
+  /** Settled as `runtime_cancelled` (a pane card's keys are not pressed for it). */
+  cancelled?: boolean;
   fingerprint: RequestFingerprint;
   /** Rebuilt from the pre-restart durable log (delivery to the harness was not confirmed before crash). */
   fromLog: boolean;
@@ -1009,6 +1023,7 @@ export class Lane {
         ...(r.reason !== null ? { reason: r.reason } : {}),
         ...(r.allowSessionAs ? { allowSessionAs: r.allowSessionAs } : {}),
         ...(r.secret ? { secret: true } : {}),
+        ...(r.by === 'runtime_cancelled' ? { cancelled: true } : {}),
         fingerprint: JSON.parse(r.fingerprintJson) as RequestFingerprint,
         fromLog: true,
       });
@@ -1558,14 +1573,13 @@ export class Lane {
     if (this.closed) return [];
     const snap = this.o.hub.snapshot(this.sessionKey);
     if (!snap.pendingRequests.length) return [];
-    const observed = this.observeDeclaration();
     const hydrated: string[] = [];
     for (const req of snap.pendingRequests) {
       if (this.requests.has(req.requestId)) continue;
       const resolver = req.resolver;
       if (!resolver) continue;
       const meta = snap.pendingMeta?.[req.requestId];
-      const screen = req.requireHuman !== true && (observed?.answers === 'none' || observed?.answers === 'screen');
+      const path = this.answerPath(req);
       const openedAt = meta?.openedAt ?? Date.now();
       const turnId = meta?.turnId;
       const tKey = requestTurnKey(turnId, openedAt);
@@ -1580,9 +1594,9 @@ export class Lane {
       const remindedAt = init?.remindedAt ? [...init.remindedAt] : [];
       const riskLevel = classifyRequestRisk(req);
       const waitPolicy = this.resolveWaitPolicy(req, this.context(turnId), resolver);
-      const declaredDefaults = !screen ? validateDeclaredDefaults(req) : undefined;
-      const expiresAt = screen ? undefined : (init?.expiresAt ?? this.computeEffectiveExpireAt(req, waitingSince, waitPolicy));
-      const defaultAt = screen
+      const declaredDefaults = !path.inTerminal ? validateDeclaredDefaults(req) : undefined;
+      const expiresAt = path.inTerminal ? undefined : (init?.expiresAt ?? this.computeEffectiveExpireAt(req, waitingSince, waitPolicy));
+      const defaultAt = path.inTerminal
         ? undefined
         : (init?.defaultAt ?? this.computeDefaultAt(req, waitingSince, declaredDefaults, waitPolicy, expiresAt));
       const isAgent = resolver.kind === 'agent';
@@ -1600,7 +1614,7 @@ export class Lane {
         openedAt,
         waitingSince,
         ...(meta?.itemId !== undefined ? { itemId: meta.itemId } : {}),
-        ...(screen ? { screen: true } : {}),
+        ...path,
         riskLevel,
         waitState,
         reminderStage,
@@ -1666,7 +1680,7 @@ export class Lane {
    * Resolve a pending request inside `Lane.serial()`, with optional `byOverride` (used by `Gateway`
    * when an authorized session caller resolves a rule-delegated request with `by.kind = 'agent'`).
    * `Lane.settle()` still enforces `RQ-6` high-risk refusal, `allow_session`/`native` refusal, and
-   * observed screen-card human-only refusal.
+   * the human-only refusal of a request answered in its terminal only.
    */
   resolveRequest(
     requestId: string,
@@ -1715,6 +1729,7 @@ export class Lane {
       riskLevel: p.riskLevel,
       waitState: p.waitState,
       ...(p.screen ? { screen: true } : {}),
+      ...(p.inTerminal ? { inTerminal: true } : {}),
       ...(p.confirmed !== undefined ? { confirmed: p.confirmed } : {}),
       ...(p.agentSessionKey !== undefined ? { agentSessionKey: p.agentSessionKey } : {}),
       ...(p.appointmentId !== undefined ? { appointmentId: p.appointmentId } : {}),
@@ -2189,6 +2204,19 @@ export class Lane {
 
   private isDurableBinding(): boolean {
     return this.adapter.dispatch === 'durable' || this.session?.prepareRespond !== undefined;
+  }
+
+  /**
+   * How a request of this session is answered (decision 68: a session the host started and one it follows are one
+   * kind; only what the harness physically allows differs). `screen`: a terminal agent's pane or terminal, where a
+   * settling decision is pressed as keys (OV-5). `inTerminal`: nothing here can answer it, as the session takes no
+   * answers from here (`answers: "none"`) or the pane card has no choices to press. A `requireHuman` request is
+   * neither: it goes to the policy as on any session.
+   */
+  private answerPath(b: BodyOf<'request.opened'>): { screen?: true; inTerminal?: true } {
+    const o = this.observeDeclaration();
+    if (!o || b.requireHuman === true || (o.answers !== 'none' && o.answers !== 'screen')) return {};
+    return o.answers === 'none' || b.allowedDecisions.length === 0 ? { screen: true, inTerminal: true } : { screen: true };
   }
 
   private observeDeclaration(): ObserveDeclaration | null {
@@ -2766,6 +2794,7 @@ export class Lane {
             ...(b.reason !== undefined ? { reason: b.reason } : {}),
             ...(meta.allowSessionAs ? { allowSessionAs: meta.allowSessionAs } : {}),
             ...(meta.secret ? { secret: true } : {}),
+            ...(b.by === 'runtime_cancelled' ? { cancelled: true } : {}),
             fingerprint: meta.fingerprint,
             fromLog: true,
           });
@@ -4007,7 +4036,7 @@ export class Lane {
   // ---- requests -----------------------------------------------------------
 
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
-    const observed = this.observeDeclaration();
+    const path = this.answerPath(b);
     const reqTurnId = e.turnId ?? this.turn?.turnId;
     const fp = fingerprintOf(b, e.itemId);
     const key = turnReqKey(reqTurnId, b.requestId);
@@ -4028,7 +4057,9 @@ export class Lane {
     if (canReplay) {
       if (already.replayedGen === gen) return;
       already.replayedGen = gen;
-      if (observed && (observed.answers === 'none' || observed.answers === 'screen') && b.requireHuman !== true) return;
+      // Replayed as `settle` delivered it: nothing is pressed for a request answered in its terminal only, nor
+      // for a cancelled pane card (its keys would land in a person's terminal); everything else as on any session.
+      if (path.inTerminal || (path.screen && already.cancelled === true)) return;
       // Mid-expiry SIGKILL safety (RQ-7, RS-7): NEVER replay `{ kind: 'deny' }` on an expired-parked request.
       // Instead mark `parkReason` and interrupt the turn cleanly so the model never sees a fake refusal.
       if (already.reason === 'expired_parked' || already.reason === 'expired_unparkable') {
@@ -4105,7 +4136,7 @@ export class Lane {
             if (init.reminderStage !== undefined) existing.reminderStage = Math.max(0, Math.floor(init.reminderStage));
             if (init.remindedAt !== undefined) existing.remindedAt = [...init.remindedAt];
             if (init.state !== undefined) existing.waitState = init.state;
-            if (!existing.screen) {
+            if (!existing.inTerminal) {
               if (init.expiresAt !== undefined) existing.expiresAt = init.expiresAt;
               if (init.defaultAt !== undefined) existing.defaultAt = init.defaultAt;
             }
@@ -4167,9 +4198,9 @@ export class Lane {
               existing.remindedAt = [];
               existing.waitState = 'open';
               existing.waitPolicy = this.resolveWaitPolicy(existing.body, ctx, next);
-              existing.declaredDefaults = !existing.screen ? validateDeclaredDefaults(existing.body) : undefined;
-              existing.expiresAt = existing.screen ? undefined : this.computeEffectiveExpireAt(existing.body, escalatedAt, existing.waitPolicy);
-              existing.defaultAt = existing.screen
+              existing.declaredDefaults = !existing.inTerminal ? validateDeclaredDefaults(existing.body) : undefined;
+              existing.expiresAt = existing.inTerminal ? undefined : this.computeEffectiveExpireAt(existing.body, escalatedAt, existing.waitPolicy);
+              existing.defaultAt = existing.inTerminal
                 ? undefined
                 : this.computeDefaultAt(existing.body, escalatedAt, existing.declaredDefaults, existing.waitPolicy, existing.expiresAt);
               const preNotified =
@@ -4189,20 +4220,10 @@ export class Lane {
             } else {
               this.startReview(b.requestId, existing, existing.resolver, ctx, owner, gen, e.native);
             }
-          } else if (
-            (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
-            !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed && existing.body.requireHuman !== true)
-          ) {
+          } else if ((existing.resolver.kind === 'human' || existing.resolver.kind === 'host') && !existing.inTerminal) {
             existing.waitTracked = true;
             await this.arm(b.requestId, existing);
-          } else if (
-            this.o.requestScheduler &&
-            existing.resolver.kind === 'human' &&
-            existing.resolver.principals.length === 0 &&
-            observed &&
-            existing.body.requireHuman !== true
-          ) {
-            existing.screen = true;
+          } else if (this.o.requestScheduler && existing.inTerminal) {
             if (this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(existing, Date.now())) !== undefined) {
               existing.waitTracked = true;
               await this.arm(b.requestId, existing);
@@ -4215,15 +4236,13 @@ export class Lane {
         return;
       }
     }
-    // An observed terminal agent that takes no answers from here (docs/design/observe-only §6, herdr's
-    // `blocked`): its request is answered in its terminal only. Not the policy's: it waits, shown as
-    // needing a person (nobody here can resolve it), with no deadline, until the harness resolves it
-    // or its turn ends; never denied for want of someone to ask.
-    // A pane's menu card (`answers: "screen"`) has choices; a request without any there (the executor's
-    // choiceless "waiting in its terminal") is answered in the terminal only, as with `none`.
-    if (b.requireHuman !== true && observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
-    if (b.requireHuman !== true && observed && (observed.answers === 'none' || observed.answers === 'screen')) {
-      const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
+    // A request answered in its terminal only (`answerPath`: a terminal agent that takes no answers from here,
+    // docs/design/observe-only §6, herdr's `blocked`; or a pane card with no choices, the executor's choiceless
+    // "waiting in its terminal"): the physical limit of decision 68. Not the policy's: it waits, shown as needing
+    // a person (nobody here can resolve it), with no deadline, until the harness resolves it or its turn ends;
+    // never denied for want of someone to ask.
+    if (path.inTerminal) {
+      const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (this.observeDeclaration()?.note ?? 'answer in its terminal').slice(0, 500) };
       const now = Date.now();
       const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;
       const p: PendingRequest = {
@@ -4231,7 +4250,7 @@ export class Lane {
         resolver,
         turnId: reqTurnId,
         audience: audienceFor(resolver, e.audience),
-        screen: true,
+        ...path,
         confirmed: true,
         openedAt,
         waitingSince: now,
@@ -4268,6 +4287,15 @@ export class Lane {
 
     const riskLevel = classifyRequestRisk(b);
     if (resolver.kind === 'agent') resolver = await this.guardAgentResolver(b, resolver, ctx, reqTurnId, owner);
+    // A pane card (observe-only §6, `RQ-8` §5.6) is answered as any request is (decision 68): the policy's
+    // resolver as it is, and whoever settles it, the decision is pressed as keys in the pane (`settle`, OV-5).
+    // Only when the policy has nobody to ask does it go to the people who may type there (`screenPeople`): a
+    // `human` that names nobody, or the automatic deny a policy gives for want of someone it may ask (a turn
+    // a person started in the terminal names nobody). A pane, unlike a headless session, always has the
+    // person at its terminal, so that refusal is never pressed into their terminal.
+    if (path.screen && ((resolver.kind === 'human' && resolver.principals.length === 0) || (resolver.kind === 'auto' && resolver.decision.kind === 'deny'))) {
+      resolver = this.screenPeople(resolver.kind === 'human' ? resolver : undefined, ctx);
+    }
 
     if (b.kind === 'question' && resolver.kind === 'auto' && !decisionAllowed(b, resolver.decision)) {
       resolver = { kind: 'auto', decision: { kind: 'deny', message: 'Question resolver returned no answer.' } };
@@ -4304,6 +4332,7 @@ export class Lane {
       openedAt,
       waitingSince,
       ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+      ...path,
       riskLevel,
       waitState: agentResolver ? 'pending_agent' : 'open',
       reminderStage: 0,
@@ -4346,80 +4375,28 @@ export class Lane {
   }
 
   /**
-   * A card of a terminal agent's pane (observe-only §6, increment 5; `RQ-8` §5.6): the policy says
-   * who is asked (its `human`, `host` or appointed `agent` resolver as it is, the agent under the same
-   * guards as any request, decision 68); whoever answers, the answer is pressed as keys in the pane
-   * (`settle`). An automatic or model answer is not taken here, so then it waits for a person (the
-   * turn's owner, and any owner: `canAnswerScreen`), with the declaration's note. No expiry deadline
-   * (the menu waits in the terminal; the executor closes the card when it is answered or changes
-   * there), though reminders may still fire if configured.
+   * The people of a pane card the policy has nobody to ask for (observe-only §6): the turn's owner and any owner,
+   * the ones who may type there (`canAnswerScreen`), on the turn's reply route, with the declaration's note.
    */
-  private async openScreenCard(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
-    const ctx = this.context(e.turnId);
-    const turnId = e.turnId ?? this.turn?.turnId;
-    let resolver: Resolver;
-    try {
-      resolver = await this.policy.resolve(b, ctx, e.native !== undefined ? { native: e.native } : undefined);
-    } catch {
-      resolver = { kind: 'auto', decision: { kind: 'deny' } };
-    }
-    if (resolver.kind === 'agent') resolver = await this.guardAgentResolver(b, resolver, ctx, turnId, this.turn?.owner ?? null);
-    if (resolver.kind !== 'human' && resolver.kind !== 'host' && resolver.kind !== 'agent') {
-      const owners = this.o.ownerPrincipals?.() ?? [];
-      const turnOwner = ctx.owner ?? ctx.inputs.find((i) => i.origin.kind === 'human' && i.origin.principal)?.origin.principal?.id;
-      const principals =
-        turnOwner && (owners.length === 0 || owners.includes(turnOwner))
-          ? [...new Set([turnOwner, ...owners])]
-          : owners.length > 0
-            ? [...owners]
-            : turnOwner
-              ? [turnOwner]
-              : [];
-      const route = ctx.replyRoute;
-      resolver = { kind: 'human', principals, routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
-    }
-    const now = Date.now();
-    const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;
-    const waitPolicy = this.resolveWaitPolicy(b, ctx, resolver);
-    const p: PendingRequest = {
-      body: b,
-      resolver,
-      turnId,
-      audience: audienceFor(resolver, e.audience),
-      screen: true,
-      confirmed: true,
-      openedAt,
-      waitingSince: now,
-      riskLevel: classifyRequestRisk(b),
-      waitState: resolver.kind === 'agent' ? 'pending_agent' : 'open',
-      reminderStage: 0,
-      remindedAt: [],
-      waitPolicy,
-      ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
-      ...(resolver.kind === 'agent' ? this.pendingAgentFields(b, resolver, ctx, gen, now) : {}),
+  private screenPeople(r: (Resolver & { kind: 'human' }) | undefined, ctx: TurnContext): Resolver & { kind: 'human' } {
+    const owners = this.o.ownerPrincipals?.() ?? [];
+    const turnOwner = ctx.owner ?? ctx.inputs.find((i) => i.origin.kind === 'human' && i.origin.principal)?.origin.principal?.id;
+    const principals =
+      turnOwner && (owners.length === 0 || owners.includes(turnOwner))
+        ? [...new Set([turnOwner, ...owners])]
+        : owners.length > 0
+          ? [...owners]
+          : turnOwner
+            ? [turnOwner]
+            : [];
+    const route = ctx.replyRoute;
+    return {
+      ...r,
+      kind: 'human',
+      principals,
+      routes: r !== undefined && r.routes.length > 0 ? r.routes : route ? [routeKey(route)] : [],
+      note: r?.note ?? (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500),
     };
-    this.expiredByRequest.delete(b.requestId);
-    this.nonExpiredResolvedIds.delete(b.requestId);
-    this.requests.set(b.requestId, p);
-    if (resolver.kind === 'agent') {
-      // Passive `resolver.kind === 'agent'` marker, as for any request: IO Rules drive delivery, grant, timeout, and pass-on.
-      this.notifyWaitState(p, { updated: false });
-      this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
-      this.refreshState();
-      return;
-    }
-    const trackWait =
-      resolver.kind === 'host' ||
-      (resolver.kind === 'human' &&
-        (resolver.principals.length > 0 ||
-          (this.o.requestScheduler !== undefined &&
-            this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now)) !== undefined)));
-    const preNotified = trackWait ? this.prepareInitialWaitState(p) : false;
-    this.emitHarness(e, gen, { body: { ...b, riskLevel: p.riskLevel, resolver }, audience: p.audience });
-    if (trackWait) {
-      await this.arm(b.requestId, p, { initial: true, preNotified });
-    }
-    this.refreshState();
   }
 
   /**
@@ -4508,9 +4485,9 @@ export class Lane {
             const next = given ?? r.escalate ?? (await this.escalate(p.body, ctx));
             const escalatedAt = Date.now();
             const waitPolicy = this.resolveWaitPolicy(p.body, ctx, next);
-            const declaredDefaults = !p.screen ? validateDeclaredDefaults(p.body) : undefined;
-            const expiresAt = p.screen ? undefined : this.computeEffectiveExpireAt(p.body, escalatedAt, waitPolicy);
-            const defaultAt = p.screen
+            const declaredDefaults = !p.inTerminal ? validateDeclaredDefaults(p.body) : undefined;
+            const expiresAt = p.inTerminal ? undefined : this.computeEffectiveExpireAt(p.body, escalatedAt, waitPolicy);
+            const defaultAt = p.inTerminal
               ? undefined
               : this.computeDefaultAt(p.body, escalatedAt, declaredDefaults, waitPolicy, expiresAt);
             const q: PendingRequest = {
@@ -4522,6 +4499,7 @@ export class Lane {
               openedAt: p.openedAt,
               waitingSince: escalatedAt,
               ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+              ...(p.screen ? { screen: true } : {}),
               riskLevel: p.riskLevel,
               waitState: 'open',
               reminderStage: 0,
@@ -4607,9 +4585,9 @@ export class Lane {
     }
 
     const waitPolicy = this.resolveWaitPolicy(p.body, ctx, next);
-    const declaredDefaults = !p.screen ? validateDeclaredDefaults(p.body) : undefined;
-    const expiresAt = p.screen ? undefined : this.computeEffectiveExpireAt(p.body, now, waitPolicy);
-    const defaultAt = p.screen
+    const declaredDefaults = !p.inTerminal ? validateDeclaredDefaults(p.body) : undefined;
+    const expiresAt = p.inTerminal ? undefined : this.computeEffectiveExpireAt(p.body, now, waitPolicy);
+    const defaultAt = p.inTerminal
       ? undefined
       : this.computeDefaultAt(p.body, now, declaredDefaults, waitPolicy, expiresAt);
     const nextAgent = next.kind === 'agent' ? next : undefined;
@@ -4630,6 +4608,7 @@ export class Lane {
       waitingSince: now,
       ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
       ...(p.screen ? { screen: true } : {}),
+      ...(p.inTerminal ? { inTerminal: true } : {}),
       riskLevel: p.riskLevel,
       waitState: nextAgent ? 'pending_agent' : 'open',
       reminderStage: 0,
@@ -4853,8 +4832,8 @@ export class Lane {
 
   /** Compute the earliest remaining milestone (`expire_park` > `default_assume` > `remind`). */
   private computeNextMilestone(p: PendingRequest): { action: RequestNextAction; at: number; reminderIndex?: number } | undefined {
-    const expiresAt = p.screen ? undefined : p.expiresAt;
-    const defaultAt = p.screen ? undefined : p.defaultAt;
+    const expiresAt = p.inTerminal ? undefined : p.expiresAt;
+    const defaultAt = p.inTerminal ? undefined : p.defaultAt;
     let best: { action: RequestNextAction; at: number; reminderIndex?: number } | undefined;
 
     const consider = (action: RequestNextAction, at: number, reminderIndex?: number) => {
@@ -4881,7 +4860,7 @@ export class Lane {
   }
 
   private computeExpireCapAt(p: PendingRequest): number | undefined {
-    if (p.screen) return undefined;
+    if (p.inTerminal) return undefined;
     let cap: number | undefined;
     const applyCap = (candidate: number | undefined): void => {
       if (candidate === undefined || !Number.isFinite(candidate)) return;
@@ -4912,6 +4891,7 @@ export class Lane {
       now,
       riskLevel: p.riskLevel,
       ...(p.screen ? { screen: true } : {}),
+      ...(p.inTerminal ? { inTerminal: true } : {}),
       ...(p.declaredDefaults !== undefined ? { declaredDefaults: p.declaredDefaults } : {}),
       ...(expireCapAt !== undefined ? { expireCapAt } : {}),
       reminderStage: p.reminderStage,
@@ -4942,10 +4922,10 @@ export class Lane {
     const now = Date.now();
     if (this.o.requestScheduler) {
       const next = this.o.requestScheduler.nextMilestone(this.buildMilestoneQuery(p, now));
-      p.expiresAt = p.screen ? undefined : next?.meta?.expiresAt;
-      p.defaultAt = p.screen ? undefined : next?.meta?.defaultAt;
+      p.expiresAt = p.inTerminal ? undefined : next?.meta?.expiresAt;
+      p.defaultAt = p.inTerminal ? undefined : next?.meta?.defaultAt;
       if (
-        !p.screen &&
+        !p.inTerminal &&
         next &&
         (next.action === 'expire_park' || next.action === 'default_assume') &&
         next.at <= now
@@ -4968,8 +4948,8 @@ export class Lane {
       this.notifyWaitState(p, { updated: opts?.updated ?? false });
       return true;
     }
-    const expiresAt = p.screen ? undefined : p.expiresAt;
-    const defaultAt = p.screen ? undefined : p.defaultAt;
+    const expiresAt = p.inTerminal ? undefined : p.expiresAt;
+    const defaultAt = p.inTerminal ? undefined : p.defaultAt;
     if ((expiresAt !== undefined && now >= expiresAt) || (defaultAt !== undefined && now >= defaultAt)) {
       return false;
     }
@@ -5042,17 +5022,17 @@ export class Lane {
           }
           return;
         }
-        p.expiresAt = p.screen ? undefined : next.meta?.expiresAt;
-        p.defaultAt = p.screen ? undefined : next.meta?.defaultAt;
+        p.expiresAt = p.inTerminal ? undefined : next.meta?.expiresAt;
+        p.defaultAt = p.inTerminal ? undefined : next.meta?.defaultAt;
 
         if (next.at <= now) {
           if (next.action === 'expire_park') {
-            if (p.screen) return;
+            if (p.inTerminal) return;
             await this.expireRequest(id);
             return;
           }
           if (next.action === 'default_assume') {
-            if (p.screen) return;
+            if (p.inTerminal) return;
             await this.assumeDefault(id);
             return;
           }
@@ -5109,8 +5089,8 @@ export class Lane {
     }
 
     const now = Date.now();
-    const expiresAt = p.screen ? undefined : p.expiresAt;
-    const defaultAt = p.screen ? undefined : p.defaultAt;
+    const expiresAt = p.inTerminal ? undefined : p.expiresAt;
+    const defaultAt = p.inTerminal ? undefined : p.defaultAt;
 
     if (expiresAt !== undefined && now >= expiresAt) {
       await this.expireRequest(id);
@@ -5165,6 +5145,7 @@ export class Lane {
             ...(p.declaredDefaults !== undefined ? { declaredDefaults: p.declaredDefaults } : {}),
             ...(expiresAt !== undefined ? { expiresAt } : {}),
             ...(p.screen ? { screen: true } : {}),
+            ...(p.inTerminal ? { inTerminal: true } : {}),
           });
         } catch {
           // Reminder delivery failures must not abort milestone scheduling, and must not advance durable stage.
@@ -5257,7 +5238,7 @@ export class Lane {
    */
   private async expireRequest(id: string): Promise<void> {
     const p = this.requests.get(id);
-    if (!p || this.closed || p.screen) return;
+    if (!p || this.closed || p.inTerminal) return;
     const now = Date.now();
     const t = p.turnId !== undefined && this.turn?.turnId === p.turnId ? this.turn : undefined;
     const isRun = this.sessionKey.startsWith('run:');
@@ -5352,7 +5333,7 @@ export class Lane {
     const p = this.requests.get(id);
     if (!p || this.closed) return;
     const answers = p.declaredDefaults ?? validateDeclaredDefaults(p.body);
-    if (!answers || p.screen || classifyRequestRisk(p.body) === 'high' || !decisionAllowed(p.body, { kind: 'answer', answers })) {
+    if (!answers || p.inTerminal || classifyRequestRisk(p.body) === 'high' || !decisionAllowed(p.body, { kind: 'answer', answers })) {
       p.defaultAt = undefined;
       p.declaredDefaults = undefined;
       await this.arm(id, p);
@@ -5422,11 +5403,11 @@ export class Lane {
     // The host keeps "always" itself (human resolver `allowSessionAs`): the harness gets a plain allow.
     const allowSessionAs = p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
     const toHarness: Decision = decision.kind === 'allow_session' && allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
-    // A pane's card gets keys from whoever answers it: a person, the host on a named one's behalf, or the
-    // agent a rule appointed (decision 68; already held to `allow_once`/`deny`/`answer` above). Cancelled,
-    // timed-out and `default` resolutions never press screen keystrokes.
-    const pressed =
-      !p.screen || (typeof by === 'object' && (by.kind === 'human' || by.kind === 'agent' || (by.kind === 'host' && by.id !== undefined)));
+    // Whoever settles a pane's card (a person, the host, the agent a rule appointed, a default, the policy's
+    // automatic or model answer), its decision is pressed as keys there through the checked procedure (OV-5),
+    // as a native request is answered natively (decision 68). Not pressed: a cancelled card (the keys would
+    // land in a person's terminal for nothing) and one answered in its terminal only (nothing to press).
+    const pressed = !p.screen || (!p.inTerminal && by !== 'runtime_cancelled');
     const s = this.session;
     const settledAt = Date.now();
     const settledState: RequestWaitState =
@@ -5557,10 +5538,7 @@ export class Lane {
       else return { ok: false, reason: 'not_awaiting_resolve' };
     } else if (p.resolver.kind === 'human') {
       const id = origin.principal?.id;
-      const answerableScreenCard =
-        p.screen === true &&
-        p.body.allowedDecisions.length > 0 &&
-        this.observeDeclaration()?.answers === 'screen';
+      const answerableScreenCard = p.screen === true && p.inTerminal !== true;
       if (!id || (!p.resolver.principals.includes(id) && !(answerableScreenCard && (await this.canAnswerScreen(origin))))) {
         return { ok: false, reason: 'not_eligible' };
       }
@@ -5574,8 +5552,6 @@ export class Lane {
       by = { kind: 'human', id, ...whereObj };
     } else if (p.resolver.kind === 'host') {
       if (origin.kind !== 'system') return { ok: false, reason: 'not_eligible' };
-      // A pane's card is pressed into someone's terminal: the host answers it only on a named person's behalf (`onBehalfOf`).
-      if (p.screen) return { ok: false, reason: 'not_eligible' };
       by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}), ...whereObj };
     } else return { ok: false, reason: 'not_awaiting_resolve' };
     if (!decisionAllowed(p.body, decision)) return { ok: false, reason: 'decision_not_allowed' };

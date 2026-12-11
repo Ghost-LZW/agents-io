@@ -83,9 +83,9 @@ describe('observed session admission (observe-only §5.5)', () => {
     expect(attention().reasons.some((r) => r.kind === 'request')).toBe(false);
   });
 
-  it('a menu card of a terminal that takes keys (answers: screen) is never answered automatically: no auto deny, no deadline; an owner answers it and only then does the decision reach the harness; a cancelled one presses nothing #OV-5', async () => {
+  it('a menu card of a terminal that takes keys (answers: screen) on a turn the person started there: the policy has nobody to ask, so no auto deny is pressed; it waits for a person; an owner answers it and the decision reaches the harness; a cancelled one presses nothing #OV-5', async () => {
     const harness = new ManualHarness();
-    const { lane, events } = setup({ harness, requestTimeoutMs: 50 });
+    const { lane, events } = setup({ harness });
     expect(await lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' })).toMatchObject({ ok: true });
     await until(() => harness.session !== undefined && harness.session.starts.length === 1);
     const s = harness.session!;
@@ -96,7 +96,7 @@ describe('observed session admission (observe-only §5.5)', () => {
     s.push(card as never, { turnId: 'o:p-1' });
     await until(() => bodies(events(), 'request.opened').length === 1);
     await new Promise((r) => setTimeout(r, 120));
-    // Under the default policy nobody the turn names could be asked: it waits for a person, past the deadline.
+    // Under the default policy nobody the turn names could be asked (its automatic deny): a person is at the terminal, so it waits for one (decision 68).
     expect(bodies(events(), 'request.resolved')).toEqual([]);
     expect(bodies(events(), 'request.opened')[0]).toMatchObject({ requestId: card.requestId, resolver: { kind: 'human', note: 'messages are typed into herdr w1:p1 as you' } });
     expect(s.responses).toEqual([]);

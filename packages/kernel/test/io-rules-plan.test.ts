@@ -531,8 +531,9 @@ describe('io-rules-plan', () => {
     expect(depthRes.plan.agentAnswerSteps).toEqual([]);
     expect(depthRes.plan.escalationNotice?.code).toBe('delegation_depth_exceeded');
 
-    // A screen card never arms expire or default_answer; its agent answer steps are those of any
-    // other request (decision 68: who answers is not a physical limit of the pane).
+    // A pane card plans as any request does (decision 68): its agent answer steps, `expire` and `default_answer`
+    // are those of the same request elsewhere (the old `isObservedScreenCard` is accepted and ignored). Only a
+    // request answered in its terminal only (`answeredInTerminal`) skips all three.
     const screenSample = {
       event: 'request' as const,
       sessionKey: 'worker:1',
@@ -545,10 +546,17 @@ describe('io-rules-plan', () => {
     const screenRes = planIoEvent([...rules, ...buildDefaultRules()], { ...screenSample, isObservedScreenCard: true });
     const plainRes = planIoEvent([...rules, ...buildDefaultRules()], screenSample);
     expect(plainRes.plan.agentAnswerSteps.length).toBeGreaterThan(0);
+    expect(plainRes.plan.expire).toBeDefined();
+    expect(plainRes.plan.defaultAnswer).toBeDefined();
     expect(screenRes.plan.agentAnswerSteps).toEqual(plainRes.plan.agentAnswerSteps);
-    expect(screenRes.plan.skipped.some((s) => s.code === 'observed_screen_card' && s.standing === 'answer')).toBe(false);
-    expect(screenRes.plan.expire).toBeUndefined();
-    expect(screenRes.plan.defaultAnswer).toBeUndefined();
+    expect(screenRes.plan.expire).toEqual(plainRes.plan.expire);
+    expect(screenRes.plan.defaultAnswer).toEqual(plainRes.plan.defaultAnswer);
+    expect(screenRes.plan.skipped.some((s) => s.code === 'observed_screen_card' || s.code === 'answered_in_terminal')).toBe(false);
+    const inTerminalRes = planIoEvent([...rules, ...buildDefaultRules()], { ...screenSample, answeredInTerminal: true });
+    expect(inTerminalRes.plan.agentAnswerSteps).toEqual([]);
+    expect(inTerminalRes.plan.expire).toBeUndefined();
+    expect(inTerminalRes.plan.defaultAnswer).toBeUndefined();
+    expect(inTerminalRes.plan.skipped.filter((s) => s.code === 'answered_in_terminal').length).toBeGreaterThanOrEqual(3);
 
     // Critical recovery notice matches `on: ['notice']` rules
     const noticeRule = mkRule({
@@ -1161,7 +1169,7 @@ describe('io-rules-plan', () => {
       isOwner: true,
     });
     expect(obsAgentPlan.plan.agentAnswerSteps).toHaveLength(1);
-    expect(obsAgentPlan.plan.skipped.some((s) => s.code === 'observed_screen_card')).toBe(false);
+    expect(obsAgentPlan.plan.skipped.some((s) => s.code === 'answered_in_terminal')).toBe(false);
 
     // 2. Failures of hosted and followed (observed) sessions route the same way (decision 68)
     const wildcardFail: LegacyLoweredIoRule = {

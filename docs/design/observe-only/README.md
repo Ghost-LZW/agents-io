@@ -1480,10 +1480,12 @@ terminal now runs on `@<machine>/<observe-instance>`, see §2.3; bindings pinned
    - Host: `RemoteSession.respond` sends the command only to an executor that lists `respond` and
      never waits for it (a refusal is said in the session by the executor). The executor applies it
      to a pane's cards only: a driven harness's own request is refused `decision_unavailable`
-     (host-executor §4.9's respond, with its transaction and re-send, is a later step). The lane never answers a
-     screen card automatically: the policy's `human` resolver as it is (a `host` one answers only on a
-     named person's behalf, `onBehalfOf`), else a person (the turn's owner, and any owner through
-     `Policy.control`), no deadline; a cancelled card presses nothing (the executor is not told: its
+     (host-executor §4.9's respond, with its transaction and re-send, is a later step). The lane answers a
+     screen card as any request (decision 68, 2026-12-11; before, it never answered one automatically):
+     the policy's resolver as it is (`auto`, `model`, `host`, an appointed `agent`, a person; a `human` that
+     names nobody becomes the turn's owner and any owner through `Policy.control`), `default_answer` and
+     `expire` armed, and whoever settles it, the decision is pressed (an expiry parks the turn through the
+     pane's Esc, as a headless turn is interrupted); a cancelled card presses nothing (the executor is not told: its
      card stays until the menu changes or the turn ends). A request with empty `allowedDecisions` (the
      choiceless one) is nobody's to answer, as with `answers: "none"`. The host's own "always"
      (`allowSessionAs`) does not answer later cards: each waits for a person.

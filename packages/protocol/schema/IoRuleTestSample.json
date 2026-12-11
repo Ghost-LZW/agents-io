@@ -239,6 +239,9 @@
     "isObservedScreenCard": {
       "type": "boolean"
     },
+    "answeredInTerminal": {
+      "type": "boolean"
+    },
     "hasDeclaredDefaults": {
       "type": "boolean"
     },
