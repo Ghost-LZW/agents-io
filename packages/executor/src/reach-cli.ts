@@ -153,8 +153,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   receive what is sent to you (tells, asks, answers, child session events, timers); <target> defaults
   to your session; next claims pending items (--wait or --timeout long-polls, exit 124 when nothing came);
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
-  listener lives (each listener's expiry: aio whoami --json); typing into a pane (line, observed input)
-  needs echo-proved consent from inside that pane`,
+  listener lives (each listener's expiry: aio whoami --json); typing into a hand-opened terminal's pane
+  (line, input) needs no consent for a listener the session adds for itself, else echo-proved consent
+  from inside that pane (aio listen consent)`,
   timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
        aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
   a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time),

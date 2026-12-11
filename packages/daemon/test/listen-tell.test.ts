@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FakeHarness } from '@agents-io/testkit';
 import { FEATURES, Gateway, LocalClient, resolveConfig } from '@agents-io/kernel';
+import type { Origin } from '@agents-io/protocol';
 import { cli } from './cli-helpers.js';
 import { builtinHarnesses, builtinModules } from '../src/bundle.js';
 
@@ -20,6 +21,11 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+/** The origin of session `sessionKey`'s own agent, as the host or executor witnessed it. */
+function sessionAgentOrigin(sessionKey: string): Origin {
+  return { kind: 'agent', principal: null, evidence: 'daemon', declared: `session:${sessionKey}`, via: 'agent:chat', adapter: 'agent' };
+}
 
 async function runCli(argv: string[]): Promise<{ code: number; out: string; err: string }> {
   const r = await cli(argv);
@@ -449,5 +455,70 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(t3).toMatchObject({ delivery: 'queued' });
     expect(typedLines).toHaveLength(2);
     await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+  });
+
+  it('lets a hand-opened terminal add a typing listener for itself without echo consent, typed in only while idle, while anyone else still needs consent (decision 68) #RF-17 #OV-4', async () => {
+    const typedLines: { target: string; line: string }[] = [];
+    let paneBusy = false;
+    const pane = { mux: 'herdr' as const, server: 'default', id: 'p-self' };
+    const w = await startWorld({
+      reachListen: {
+        targetInfo: (target) =>
+          target === 'observe:self'
+            ? { observed: true, projected: true, pane, machine: 'local', harnessKind: 'claude-code' }
+            : { observed: false, harnessKind: 'claude-code' },
+        deliverPaneLine: async (target, line, _items, markDelivered) => {
+          if (paneBusy) return 'deferred';
+          typedLines.push({ target, line });
+          markDelivered?.();
+          return 'delivered';
+        },
+      },
+    });
+    const c = await w.connect();
+    w.gw.hub.append('observe:self', {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      body: { t: 'notice', code: 'other', message: 'terminal followed' },
+    });
+
+    // Anyone else (here the owner) still needs echo-proved consent to have the pane typed into.
+    await expect(c.listenAdd({ target: 'observe:self', channel: { via: 'input' } })).rejects.toMatchObject({ code: 'consent_required' });
+    await expect(c.listenAdd({ target: 'observe:self', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+
+    // The session itself: its own listener is its consent from inside, no echo step.
+    const own = await w.gw.listen.add(sessionAgentOrigin('observe:self'), { target: 'observe:self', channel: { via: 'input' }, kinds: ['tell'] });
+    expect(own).toMatchObject({ ok: true, value: { channel: { via: 'input' }, madeBy: 'session:observe:self' } });
+    const ownLine = await w.gw.listen.add(sessionAgentOrigin('observe:self'), { target: 'observe:self', channel: { via: 'line' }, kinds: ['ask'] });
+    expect(ownLine).toMatchObject({ ok: true });
+    expect(w.gw.listen.manager.getConsent('observe:self').state).toBe('none');
+
+    // Typed in as one framed line through the pane path, which keeps its physical rules.
+    const t1 = await c.tell({ target: 'observe:self', line: 'ci passed', body: 'BODY_NOT_TYPED', from: 's:ci' });
+    expect(t1).toMatchObject({ delivery: 'delivered' });
+    expect(typedLines).toHaveLength(1);
+    expect(typedLines[0]!.line).toContain('ci passed');
+    expect(typedLines[0]!.line).not.toContain('BODY_NOT_TYPED');
+
+    // While the terminal is busy nothing is typed; going idle types it.
+    paneBusy = true;
+    const t2 = await c.tell({ target: 'observe:self', line: 'while busy', from: 's:ci' });
+    expect(t2).toMatchObject({ delivery: 'queued' });
+    expect(typedLines).toHaveLength(1);
+    paneBusy = false;
+    w.gw.hub.append('observe:self', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: { t: 'session.state', state: 'idle' },
+    });
+    await w.gw.listen.idle();
+    expect(typedLines).toHaveLength(2);
+    expect(typedLines[1]!.line).toContain('while busy');
   });
 });
