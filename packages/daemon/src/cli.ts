@@ -495,7 +495,7 @@ const EXAMPLES: Record<string, string[]> = {
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
   timers: ['aio timers', 'aio timers --session main --json', 'aio timers pause lt_1', 'aio timers resume standup --kind schedule'],
-  retire: ['aio retire "README switched to pnpm; nothing left"', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "round done" --handoff xm-entry:handoffs/agents-io.md@e594b28'],
+  retire: ['aio retire "README switched to pnpm; nothing left"', 'aio retire "tests green; release notes left" --to s:lead:k3q --json', 'aio retire "round done" --handoff handoffs:app.md@e594b28'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],

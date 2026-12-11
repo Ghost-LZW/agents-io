@@ -1813,9 +1813,9 @@ A subagent the agent launched is one item of `type: "subagent"` with `detail.kin
 
 ```jsonc
 // From inside the session (session pass, or an executor reach socket); the owner or a host adds "sessionKey"
-{ "v": 1, "type": "session.retire", "id": "r1", "line": "tests green; release notes left", "to": "s:lead:k3q", "handoff": "xm-entry:handoffs/release.md@e594b28" }
+{ "v": 1, "type": "session.retire", "id": "r1", "line": "tests green; release notes left", "to": "s:lead:k3q", "handoff": "handoffs:release.md@e594b28" }
 // → SessionRetireAnswer
-{ "sessionKey": "s:worker:a1", "state": "handing_off", "handoff": { "to": "s:lead:k3q", "basis": "to", "delivery": "queued", "itemId": "li_…", "pointer": "xm-entry:handoffs/release.md@e594b28" }, "timeoutMs": 120000 }
+{ "sessionKey": "s:worker:a1", "state": "handing_off", "handoff": { "to": "s:lead:k3q", "basis": "to", "delivery": "queued", "itemId": "li_…", "pointer": "handoffs:release.md@e594b28" }, "timeoutMs": 120000 }
 ```
 
 - **Who takes it**: `to`, else the direct upstream (§ notice addressing). The owner: an inbox letter (`code: "tell"`), settled at once. No upstream: `handoff` (a pointer to a workstream handoff file) is required (`handoff_required`), then an inbox letter with it. A session: a tell it must take (`listen_items` `delivered`) within `timeoutMs` (default 120 000, 5 000–900 000): `state: "handing_off"` until then, then the retiring session is archived; not taken: the tell is withdrawn, the owner gets a letter, the session stays open.

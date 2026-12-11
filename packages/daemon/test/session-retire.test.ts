@@ -44,13 +44,13 @@ describe('aio retire: a session retires only when its work is done or handed off
     await expect(alpha.retire({ line: 'done' })).rejects.toMatchObject({ code: 'children_running', detail: { children: ['s:beta'] } });
     await alpha.waitRemove(wait.id);
 
-    const r: SessionRetireAnswer = await alpha.retire({ line: 'README now uses pnpm; nothing left', handoff: 'xm-entry:handoffs/docs.md@e594b28' });
-    expect(r).toMatchObject({ sessionKey: 's:alpha', state: 'retired', handoff: { to: 'owner', basis: 'upstream', delivery: 'inbox', pointer: 'xm-entry:handoffs/docs.md@e594b28' } });
+    const r: SessionRetireAnswer = await alpha.retire({ line: 'README now uses pnpm; nothing left', handoff: 'handoffs:docs.md@e594b28' });
+    expect(r).toMatchObject({ sessionKey: 's:alpha', state: 'retired', handoff: { to: 'owner', basis: 'upstream', delivery: 'inbox', pointer: 'handoffs:docs.md@e594b28' } });
     expect(r.archivedAt).toBeTypeOf('number');
     expect(await archived(owner)).toEqual(['s:alpha']);
     const notices = (await owner.noticesRead({})).notices;
     expect(
-      notices.some((n) => n.wait === null && n.block.event === 'notice' && n.block.code === 'tell' && n.block.text === 'Retired: README now uses pnpm; nothing left (handoff: xm-entry:handoffs/docs.md@e594b28)'),
+      notices.some((n) => n.wait === null && n.block.event === 'notice' && n.block.code === 'tell' && n.block.text === 'Retired: README now uses pnpm; nothing left (handoff: handoffs:docs.md@e594b28)'),
     ).toBe(true);
   });
 
