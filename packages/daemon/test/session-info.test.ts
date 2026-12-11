@@ -304,6 +304,48 @@ describe('session.info, LaunchRecord and session.started (#SI-3, #SI-6)', () => 
     expect(statusText).toContain('Started: claude-code 2.4.1 · model demo-sonnet-2026 · effort high (asked) · headless');
   });
 
+  it('records who started a session the same way for one the host started and a terminal a person opened: a recorded principal reads as its kind, none falls back to whose session it is (decision 68) #SI-3', async () => {
+    const w = await startDaemon();
+    const status = { level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', generation: 1 } as const;
+    const seed = (key: string, o: { observed: boolean; by?: string }) => {
+      const ts = 1_765_200_000_000;
+      w.gw.hub.append(key, { ...status, ts, harness: 'claude-code', body: { t: 'session.placed', machine: 'local', kind: 'claude-code', cwd: '/tmp/demo' } });
+      w.gw.hub.append(key, {
+        ...status,
+        ts: ts + 1,
+        harness: 'claude-code',
+        body: { t: 'session.started', machine: 'local', kind: 'claude-code', hosting: o.observed ? 'terminal' : 'headless', adopted: o.observed, ...(o.by !== undefined ? { by: o.by } : {}) },
+      });
+      if (o.observed) {
+        w.gw.hub.append(key, {
+          ...status,
+          ts: ts + 2,
+          harness: 'observe',
+          body: { t: 'session.bound', nativeId: key.slice('observe:'.length), observe: { origin: 'terminal', input: 'pane', answers: 'none', interrupt: 'none' } },
+        });
+      }
+    };
+    // (a) A terminal a person opened, whose lane an input from the owner opened: its recorded principal, not `person`.
+    seed('observe:m1/by-owner', { observed: true, by: 'fake:alice' });
+    // (b) A terminal a person opened with nothing recorded: the owner's (it is on the owner's machine), inferred.
+    seed('observe:m1/by-none', { observed: true });
+    // (c) A session the host started, by the same owner: the same answer as (a).
+    seed('s:hosted-by-owner', { observed: false, by: 'fake:alice' });
+    // (d) Another principal's start reads as its kind for a terminal as for a hosted session.
+    seed('observe:m1/by-agent', { observed: true, by: 'agent:s:other' });
+
+    const a = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-owner' });
+    expect(a.launch.adopted).toBe(true);
+    expect([a.launch.by, a.launch.basis.by]).toEqual(['owner', 'recorded']);
+    const b = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-none' });
+    expect([b.launch.by, b.launch.basis.by]).toEqual(['owner', 'inferred']);
+    const c = await w.client.sessionInfo({ sessionKey: 's:hosted-by-owner' });
+    expect(c.launch.adopted).toBe(false);
+    expect([c.launch.by, c.launch.basis.by]).toEqual([a.launch.by, a.launch.basis.by]);
+    const d = await w.client.sessionInfo({ sessionKey: 'observe:m1/by-agent' });
+    expect([d.launch.by, d.launch.basis.by]).toEqual(['agent', 'recorded']);
+  });
+
   it('migrates pre-session.started logs cleanly (synthesizes unknown version/flags/launchMaterial without writing) and preserves origin across restart #SI-3 #PL-6', async () => {
     const dir = tmp('aio-info-mig-');
     // Pre-populate a SQLite log without any `session.started` event.

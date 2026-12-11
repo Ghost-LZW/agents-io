@@ -548,7 +548,7 @@ export const LaunchRecord = Type.Object(
   {
     /** When this start happened (epoch ms); for a native entry, its first line's time. */
     at: Type.Union([Type.Number(), Unknown]),
-    /** Who started it: the principal kind (`owner`, `host`, `holder`, `agent`, `external`, `person` for a terminal started by hand); unknown. */
+    /** Who started it: the principal kind (`owner`, `host`, `holder`, `agent`, `external`), reduced the same way for a session agents-io started and a terminal a person opened (decision 68; a terminal on the owner's machine with no recorded principal is `owner`, basis `inferred`); unknown. */
     by: Type.String(),
     /** The agent it runs as (hosted sessions). */
     agent: Type.Optional(Type.String()),
