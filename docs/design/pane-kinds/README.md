@@ -109,8 +109,8 @@ Each pane-capable harness kind registers a `PaneDriver` in `PANE_DRIVERS`. Core 
 - **Self-exit**: generalized to all pane kinds via `driver.exitedCleanly` (`pane.closeExitedMs`, default 10 s).
 - **Session reset**: `Gateway.openLane(..., { reset: true })` closes the old host-opened pane tab (`closeSession`, non-force) before resetting.
 - **Idle & open-tab bounds** (`ExecutorConfigSchema.pane` and `executors.local.pane`):
-  - `closeIdleMs`: default `900_000` (15 min; `10_000 .. 86_400_000` | `false`).
-  - `maxOpenTabs`: default `12` (`1 .. 100` | `false`), soft LRU eviction across all runtimes on the executor (if 0 tabs are eligible, logs warning and still opens the new tab).
+  - `closeIdleMs`: opt-in, default `false` (`10_000 .. 86_400_000` | `false`). Was `900_000` until 2026-12-11; the owner ruled that quiet is not a reason to retire a session: an idle tab is often waiting for the owner's reply.
+  - `maxOpenTabs`: opt-in, default `false` (`1 .. 100` | `false`; was `12` until 2026-12-11), soft LRU eviction across all runtimes on the executor (if 0 tabs are eligible, logs warning and still opens the new tab).
   - Runs strictly inside `HostRuntime.onChain(bid, ...)`, re-checking `lastActivityAt` (seeded to `Date.now()` on follow after restart), `humanTyped`, open turns/requests, and `closeRefusal(false, cid)`.
   - **`humanTyped` preservation**: set and journaled (`k: 'tab.human'`) ONLY when `PaneSession` sees an unmapped `initiator === 'foreign'` turn after restart-replay receipt matching (never on `initiator === 'harness'` or mapped host turns). Auto-close (`closeIdleMs` / `maxOpenTabs`) strictly skips `humanTyped: true` tabs and any tab with text in its input box / open dialog / running turn (`closeRefusal`). Explicit `aio close` / `aio archive` still works per §4.26.
   - `session.closing.why = 'idle'` is gated on `EXEC_HOST_FEATURES.closingIdle` and downgraded to `'clean'` in `forHost()` for older hosts.

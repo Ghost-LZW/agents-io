@@ -133,9 +133,14 @@ export const ExecutorConfigSchema = Type.Object(
           closeExitedMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0, maximum: 3_600_000 }), Type.Literal(false)])),
           /** How long a close waits for the agent to end after SIGTERM before it answers `closing` (§5.7; default and at most 60 s: the host waits 150 s for a close's answer). */
           closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
-          /** Auto-close idle host-opened tabs after this many ms (default 15 min; `false` to disable). */
+          /**
+           * Opt-in: auto-close idle host-opened tabs after this many ms. Off by default (`false`): a
+           * quiet tab is often an agent waiting for its owner's reply, and closing it silently makes the
+           * owner lose track of it. A session retires when it is done or handed off (it exits, or is
+           * closed or archived), never for being quiet (INVARIANTS PL-9).
+           */
           closeIdleMs: Type.Optional(Type.Union([Type.Integer({ minimum: 10_000, maximum: 86_400_000 }), Type.Literal(false)])),
-          /** Soft LRU bound on open host-opened tabs across the executor (default 12; `false` to disable). */
+          /** Opt-in: soft LRU bound on open host-opened tabs across the executor. Off by default (`false`), for the same reason as `closeIdleMs`. */
           maxOpenTabs: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 100 }), Type.Literal(false)])),
           /** Machine-level policy for startup prompts shown in pane-hosted sessions (default: auto-answer folder trust unless restricted). */
           startupPolicy: Type.Optional(PaneStartupPolicySchema),
@@ -496,8 +501,8 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
     ...(o.agyHomes ? { agyHomes: o.agyHomes.map(path) } : {}),
     closeExitedMs: p.closeExitedMs ?? 10_000,
     closeWaitMs: p.closeWaitMs ?? 60_000,
-    closeIdleMs: p.closeIdleMs ?? 900_000,
-    maxOpenTabs: p.maxOpenTabs ?? 12,
+    closeIdleMs: p.closeIdleMs ?? false,
+    maxOpenTabs: p.maxOpenTabs ?? false,
     ...(p.startupPolicy
       ? {
           startupPolicy: {
