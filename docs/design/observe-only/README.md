@@ -430,8 +430,8 @@ filter drops it).
 Kernel, lane and CLI seams (generic, no executor knowledge):
 
 - `KernelContext.lanes.open(sessionKey, agent, opts)` gains `opts.resume` (§2.3).
-- Lane admission reads the latest `session.bound.observe` (§5.5); refusal reasons `read_only: …`
-  and `terminal_owner_only`.
+- Lane admission reads the latest `session.bound.observe` (§5.5); refusal reason `read_only: …`
+  (`terminal_owner_only` is no longer produced: decision 68, §5.5).
 - `SessionInfo` (`aio sessions`, `/api/sessions`) gains `observed?: {machine, input, where, pane?}`
   (`pane` as in `session.bound.observe`, for the display join).
 - `onClosed` in `bindings.ts` takes a reason (the observe session passes "the terminal agent exited").
@@ -854,6 +854,11 @@ answer is in that turn.
   `input.rejected{reason:"terminal_owner_only"}`. An observed session is someone's own terminal;
   letting a channel bind other people into it is a later, explicit choice. No user step: owners
   already exist.
+  - **Superseded (owner decision of 2026-12-09, decision 68):** a session the host started and one it
+    follows from a terminal a person opened are one kind of session. Typed input to any terminal that
+    takes input (`input: "pane"`) is admitted as for every other session, through `policy.admit`
+    (owners, other agents, channel users, timer, listen and schedule wakes); the only refusal is
+    `input: "none"` → `read_only: …`. `terminal_owner_only` is no longer produced.
 - An `observe`-mode input (`aio run --observe`, the inbound `observe` action) behaves as everywhere:
   admitted `observe_only`, recorded in the log as context, never typed into the terminal.
 - Inputs that arrive while the machine is away wait in the host queue (phase 2 §9.3).
@@ -1729,7 +1734,11 @@ Every observed list entry (`PlacementObserved` in `machines[].observed[]`), ever
 
 ### 15.6 Owner standing through `ownerBy` (ID-10 amendment; no separate console grant)
 
-Hand-opened terminal input stays **owner-only** (`terminal_owner_only` for any non-owner). Rather
+> Superseded in part (owner decision of 2026-12-09, decision 68): hand-opened terminal input is no
+> longer owner-only; it is admitted through `policy.admit` as for any session (§5.5). The ID-10
+> amendment below stands.
+
+Hand-opened terminal input stayed **owner-only** (`terminal_owner_only` for any non-owner). Rather
 than adding a second per-channel/per-machine "console" switch, we amend kernel invariant **ID-10**:
 
 - **Amended ID-10**: a feature module / plugin may inject as the owner (`origin.kind: "human"`,

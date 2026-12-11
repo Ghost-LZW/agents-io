@@ -13674,8 +13674,7 @@ ${a.summary}` }],
       r.reason === 'not_found' ||
       r.reason === 'session_ended' ||
       r.reason === 'observe_gone' ||
-      r.reason === 'read_only' ||
-      r.reason === 'terminal_owner_only'
+      r.reason === 'read_only'
     ) {
       return failAnswer(r.reason);
     }

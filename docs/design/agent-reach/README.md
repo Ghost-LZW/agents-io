@@ -129,7 +129,7 @@ Decisions in one screen:
 | The executor's process scan | One `ps -U <own uid> -ww -o pid=,ppid=,tty=,lstart=,command=` every 4 s, no environment; agents matched to herdr panes by the pane shell's pid on the agent's ancestor chain | `packages/executor/src/observe/discover.ts`; OV-1, OV-9 |
 | The observed list | Per machine, metadata only: `ref`, `kind`, `nativeId`, `bound`, `live`, `cwd` (`~`), `where { mux, server, pane, terminal }`, `state`, `input`; no titles (OV-8) | `packages/protocol/src/exec-wire.ts` `ExecObserved` |
 | herdr's pane environment | `HERDR_PANE_ID`, `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID` in every pane; pane ids are per server | session-placement §5.1 |
-| Typing into a terminal | Only for a host-dispatched turn of an adopted or pane-hosted session, only from owners (`terminal_owner_only`), by the checked pane procedure | observe-only §5.3, §5.5; OV-4 |
+| Typing into a terminal | Only for a host-dispatched turn of an adopted or pane-hosted session, for any input `policy.admit` admits (decision 68; `terminal_owner_only` is gone), by the checked pane procedure | observe-only §5.3, §5.5; OV-4 |
 | The executor's `aio` | On a machine with only the executor, `aio` is a hard link to `aio-exec` that answers `aio exec …` (`invokedAsAio`, `aioLauncher`) | `packages/executor/src/main.ts`; `scripts/install-exec.sh` |
 | Harness config dirs | `HarnessModule.defaults.configDirEnv`: `CLAUDE_CONFIG_DIR` (claude-code instance `configDir`), `CODEX_HOME` (codex instance `home`); the claude-code instance's `skills` (`"all"` or names) and `settingSources` | `harness/claude-code/src/module.ts`; `harness/codex/src/module.ts` |
 | Skills in the harnesses | Claude Code: user skills in `<config dir>/skills/<name>/SKILL.md`, name and description listed, body read on use. Codex (checked against codex-cli 0.172.0's built-in skill docs): user skills in `$CODEX_HOME/skills/<name>/SKILL.md` (default `~/.codex/skills`), listed by name, description and path in a skills section, `SKILL.md` read when the model decides to use one | the harnesses |
@@ -545,7 +545,8 @@ stated.
 
 A hand-opened terminal agent takes input only from its terminal. If it is not adopted, agents-io
 does not touch it at all (OV-3). If it is adopted and in a pane, agents-io types into it only for a
-host-dispatched turn and only an owner's input (`terminal_owner_only`, observe-only §5.5; OV-4).
+host-dispatched turn, for any input `policy.admit` admits as for any session (decision 68,
+observe-only §5.5; OV-4).
 The references note answers an ask of a not-hosted session `not_hosted` ("read it instead").
 
 ### 5.2 Options
