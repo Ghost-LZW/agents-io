@@ -45,6 +45,9 @@ class AwayHarness extends ManualHarness {
   get watchers(): number {
     return this.listeners.size;
   }
+  availabilityOf(): HarnessAvailability {
+    return this.availability;
+  }
   override async open(args: HarnessOpenArgs) {
     this.opens++;
     return super.open(args);
@@ -60,7 +63,7 @@ function rig(h: AwayHarness, hub = new Hub(new MemorySessionLog())) {
 
 const notices = (evs: ReturnType<ReturnType<typeof rig>['events']>) => (bodies(evs, 'notice') as BodyOf<'notice'>[]).filter((b) => b.code === 'executor_away');
 
-describe('Lane: the away gate (HarnessAdapter.availability)', () => {
+describe('Lane: the away gate (HarnessAdapter.availabilityOf)', () => {
   it('keeps input queued while away: no open, no start, one notice to the first sender; runs it when ready #IN-1 #FC-2 #HX-9', async () => {
     const h = new AwayHarness('away');
     const r = rig(h);

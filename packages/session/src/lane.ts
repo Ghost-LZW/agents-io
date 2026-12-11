@@ -895,7 +895,7 @@ export class Lane {
   private readonly guard: LoopGuard | undefined;
   /** The chain of the last turn: an adopted turn (no inputs in memory) keeps it. */
   private lastCause: TurnCause | undefined;
-  /** The availability the queue waits on (`HarnessAdapter.availability`), and its unsubscribe. */
+  /** The availability the queue waits on (`HarnessAdapter.availabilityOf`), and its unsubscribe. */
   private awaitingAvail: { av: HarnessAvailability; off: () => void } | undefined;
   /** The away period (`HarnessAvailability.since`) the `executor_away` notice was recorded for. */
   private awayNoticed: number | undefined;
@@ -1346,9 +1346,14 @@ export class Lane {
     return this.caps?.interrupt !== false && this.observeDeclaration()?.interrupt !== 'none';
   }
 
-  /** Whether the harness of the open binding (or the last one, or the lane's first) takes a new turn now (`HarnessAdapter.availability`). */
+  /** Whether the harness of the open binding (or the last one, or the lane's first) takes this session's new turn now (`HarnessAdapter.availabilityOf`). */
   available(): 'ready' | 'away' {
-    return this.adapter.availability?.state() ?? 'ready';
+    return this.availabilityOf(this.adapter)?.state() ?? 'ready';
+  }
+
+  /** What `a` says of this session's machine (`HarnessAdapter.availabilityOf`); undefined: always ready. */
+  private availabilityOf(a: HarnessAdapter): HarnessAvailability | undefined {
+    return a.availabilityOf?.(this.sessionKey);
   }
 
   activeTurn(): { turnId: string; owner: string | null; inputIds: string[] } | undefined {
@@ -2249,7 +2254,7 @@ export class Lane {
     if (idle || (!this.turn && this.dangling)) await this.pump();
     else if (this.turn && !this.closed) {
       // Behind a turn whose machine went away: told and expired like a queue the gate holds (§9.3).
-      const av = this.adapter.availability;
+      const av = this.availabilityOf(this.adapter);
       if (av && av.state() === 'away') this.waitWhileAway(av);
     }
     return { ok: true, disposition };
@@ -2271,7 +2276,7 @@ export class Lane {
     if (!t || t.starting || t.interruptRequested || t.parkReason || !this.session || this.closed || this.detached) return false;
     if (this.ahead || this.aheadHeld || this.blockedHold || !this.typesAhead()) return false;
     if (inputs.some(isNativeCommand)) return false;
-    const av = this.adapter.availability;
+    const av = this.availabilityOf(this.adapter);
     return !(av && av.state() === 'away');
   }
 
@@ -3110,7 +3115,7 @@ export class Lane {
         // The away gate (docs/design/host-executor §9.3): the harness this turn would run on takes
         // no turn now (its machine is not connected): the batch goes back to the head of the queue
         // as it was, never opened, started or rejected; the queue starts again when it is ready.
-        const av = (this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness).availability;
+        const av = this.availabilityOf(this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness);
         if (av && av.state() === 'away') {
           this.turn = undefined;
           this.queue.unshift(...batch);
@@ -3222,7 +3227,7 @@ export class Lane {
   }
 
   /**
-   * The queue waits for an away harness (`HarnessAdapter.availability`): inputs queued longer than
+   * The queue waits for an away harness (`HarnessAdapter.availabilityOf`): inputs queued longer than
    * `expireAfterMs` are rejected `executor_away_expired` (with their reply route, IN-1); once in an
    * away period, not before its `noticeAt`, one `executor_away` notice is recorded, carrying the
    * reply route of the input at the head (the sender is told once); the lane looks again when the

@@ -1196,6 +1196,8 @@ export class Gateway {
   private readonly laneInfo = new Map<string, { agent: AgentConfig; cwd?: string }>();
   /** Per-session startup restore failures (cleared when a lane for that session opens cleanly). */
   private readonly restoreFailures = new Map<string, RestoreFailure>();
+  /** Sessions left by an earlier host whose adapter a module provides: recovered once the modules started (`recoverObservedSessions`). */
+  private readonly recoverAfterModules: string[] = [];
   /** Complete deduplicated list of all startup RS-10 restore failures (session and non-session). */
   private readonly allRestoreFailures: RestoreFailure[] = [];
   private readonly allRestoreFailureKeys = new Set<string>();
@@ -3181,13 +3183,13 @@ export class Gateway {
         );
       }
       if (o.restoreOnly) {
-        gw.settleObservedLeftoverInputs();
+        // The sessions a module's adapter runs are recovered once the modules started, which a preflight does not.
         gw.reopenPaneSessions();
         return gw;
       }
       // Step 8: recovery complete; release inbound traffic.
       gw.refusingInbound = false;
-      // Step 9: local socket, console, modules, observed leftover cleanup, catalog & panes.
+      // Step 9: local socket, console, modules, the sessions their adapters run, catalog & panes.
       if (o.listen !== false) {
         gw.server = new LocalServer(gw, o.config.socketPath);
         await gw.server.listen();
@@ -3200,7 +3202,8 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
-      gw.settleObservedLeftoverInputs();
+      // The sessions whose adapter a module provides (terminals people opened): recovered as every other one, now that it exists.
+      await gw.recoverObservedSessions();
       // Feature `session.context.limit` (SI-8): warm the local model catalog non-blocking on startup so `sessions` carries catalog windows before any `session.info` call.
       void gw.warmCatalog(LOCAL_MACHINE);
       // Feature `session.pane` (session-placement §5.6 step 1c): pane sessions follow their terminal UIs again (after the modules: their executors').
@@ -4452,19 +4455,18 @@ export class Gateway {
   }
 
   /**
-   * Whether a session left mid-turn on this instance is reopened at start so that its harness adopts
-   * the turn (`HarnessAdapter.adopts`), also while it is unavailable for now (`declaredUnavailable`):
-   * the reopen then fails and the turn stays open in the log, for a later start to adopt (RS-2).
+   * The adapter a session left by an earlier host ran on (`harnessId`, its snapshot's), for what it
+   * declares at start: whether a turn left running is reopened so the harness adopts it
+   * (`HarnessAdapter.adopts`), also while the instance is unavailable for now (`declaredUnavailable`:
+   * the reopen then fails and the turn stays open in the log, for a later start to adopt, RS-2), and
+   * whether it dispatches durably (`dispatch`). A module's agent's session: the adapter the module
+   * provided (`agents.provide`), when it is the one the session ran on.
    */
-  private adopts(harnessId: string | undefined): boolean {
-    const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
-    return a?.adopts === true;
-  }
-
-  /** Whether this instance dispatches commands durably (outbox-backed remote binding whose reconnect is async). */
-  private isDurableDispatch(harnessId: string | undefined): boolean {
-    const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
-    return a?.dispatch === 'durable';
+  private recoveryAdapter(sessionKey: string, harnessId: string | undefined): HarnessAdapter | undefined {
+    if (harnessId === undefined) return undefined;
+    const provided = this.providedOf(sessionKey)?.adapter;
+    if (provided?.id === harnessId) return provided;
+    return this.declared(harnessId) ?? this.declaredUnavailable(harnessId);
   }
 
   /**
@@ -7431,41 +7433,6 @@ ${a.summary}` }],
   }
 
   /**
-   * Observed (hand-opened) sessions are skipped during pre-module recovery so their module's
-   * observe adapter can rebind them in `modules.start()`. Any leftover `snapshot.queued` entries
-   * not restored into a live lane's queue are settled explicitly so no ghost IDs remain (RS-6).
-   */
-  private settleObservedLeftoverInputs(): void {
-    const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
-    restoreEach(
-      keys,
-      (key) => {
-        if (key.startsWith('run:') || !this.isObservedSession(key)) return;
-        const snap = this.hub.snapshot(key);
-        const inLane = new Set(this.lanes.get(key)?.queued() ?? []);
-        const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id) && !inLane.has(id));
-        if (!ids.length) return;
-        const reason = this.index.get(key)?.endedAt !== undefined ? 'session_ended' : HOST_RESTARTED;
-        this.hub.append(key, {
-          ts: Date.now(),
-          level: 'primary',
-          audience: 'status',
-          durability: 'durable',
-          body: { t: 'input.rejected', inputIds: ids, reason },
-        });
-        this.log('warn', `${key}: ${ids.length} observed session leftover input(s) settled (${reason})`);
-      },
-      {
-        kind: 'observed_session',
-        keyOf: (k) => k,
-        sessionKeyOf: (k) => k,
-        log: (level, msg) => this.log(level, msg),
-        onFailure: (f) => this.recordRestoreFailure(f),
-      },
-    );
-  }
-
-  /**
    * Idempotent startup repair for host-driven sessions whose `daemon_session_agents` pin was lost
    * (for example, deleted by an earlier release whose `healObservedAgents` misclassified a driven
    * pane session following a hand-resumed terminal). Restores the pin from durable placement
@@ -7551,17 +7518,29 @@ ${a.summary}` }],
    * Recover sessions left by a previous process: adopt or settle dangling turns (strictly gated
    * by `adoptionBarrier`), then restore leftover queued inputs for every interactive non-ended
    * session (RS-6). Explicitly settle leftovers on ended sessions (`session_ended`) and sessions
-   * whose configured agent was removed (`agent_unavailable`, FC-1).
+   * whose configured agent was removed (`agent_unavailable`, FC-1). A session followed in a
+   * terminal a person opened runs on the adapter its module provides (`agents.provide`), which
+   * exists once the modules started: it is recovered the same way then (`recoverObservedSessions`).
    */
   private async adoptRunningTurns(): Promise<void> {
     const keys = this.hub.log.activeSessions ? this.hub.log.activeSessions().map((a) => a.sessionKey) : this.hub.log.sessions();
+    const now: string[] = [];
+    for (const key of keys) {
+      if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
+      (this.isObservedSession(key) ? this.recoverAfterModules : now).push(key);
+    }
+    await this.recoverSessions(now);
+  }
+
+  /** `adoptRunningTurns` for the sessions it left to the adapter a module provides, once the modules started (decision 68). */
+  private async recoverObservedSessions(): Promise<void> {
+    await this.recoverSessions(this.recoverAfterModules.splice(0));
+  }
+
+  private async recoverSessions(keys: string[]): Promise<void> {
     await restoreEachAsync(
       keys,
       async (key) => {
-        if (key.startsWith('run:')) return; // runs are settled at start (Runs.settleAllDangling)
-        // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
-        // observe adapter once modules start; leftover queued inputs are settled after `modules.start()`.
-        if (this.isObservedSession(key)) return;
         const snap = this.hub.snapshot(key);
         if (this.index.get(key)?.endedAt !== undefined) {
           const withdrawn = withdrawLeftoverRequestsFromLog(this.hub, key, 'session_ended');
@@ -7572,8 +7551,9 @@ ${a.summary}` }],
         }
         const hasQueued = snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
         const hasPending = snap.pendingRequests.length > 0;
-        const reopen = this.adopts(snap.harness);
-        const durable = this.isDurableDispatch(snap.harness);
+        const adapter = this.recoveryAdapter(key, snap.harness);
+        const reopen = adapter?.adopts === true;
+        const durable = adapter?.dispatch === 'durable';
         const unavail = snap.harness ? this.o.config.harnesses[snap.harness]?.unavailable !== undefined : false;
         if (!snap.turn) {
           if (hasPending) {
@@ -15383,7 +15363,7 @@ ${a.summary}` }],
     let available: 'ready' | 'away' | undefined;
     if (run !== undefined && !provided) {
       const a = this.adapterOf(sessionKey, run.harness);
-      if (a) available = a.availability?.state() ?? 'ready';
+      if (a) available = a.availabilityOf?.(sessionKey)?.state() ?? 'ready';
     }
     const lane = this.lanes.get(sessionKey);
     if (lane) available = lane.available();
@@ -18705,9 +18685,9 @@ abstract class WrappedHarness {
     return this.inner.dispatch;
   }
 
-  /** The away gate reads through (`HarnessAdapter.availability`). */
-  get availability(): HarnessAvailability | undefined {
-    return this.inner.availability;
+  /** The away gate reads through (`HarnessAdapter.availabilityOf`). */
+  availabilityOf(sessionKey: string): HarnessAvailability | undefined {
+    return this.inner.availabilityOf?.(sessionKey);
   }
 
   get keepsQueue(): boolean {

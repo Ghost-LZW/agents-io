@@ -123,7 +123,7 @@ changelog (§4.5).
     "plan": false,              // HarnessAdapter.modes includes "plan"
     "tui": "takeover",          // join | takeover | none (HarnessAdapter.attach / nativeClient)
     "ids": "per_open",          // stable | per_open: item and turn ids survive a reopen of the session
-    "available": "ready"        // ready | away (HarnessAdapter.availability)
+    "available": "ready"        // ready | away (HarnessAdapter.availabilityOf)
   }
 }
 ```
@@ -145,7 +145,7 @@ How each field is derived, in one place (`Gateway.sessionCaps(sessionKey)`), nev
 | `steer`, `interrupt`, `approvals`, `questions`, `resume` | the caps the lane probed for this session (`lane.ts:1579`). The gateway keeps the last probed caps **per sessionKey** (new: one small map, filled where the lane probes), so a session whose lane closed still answers. A session never probed since the daemon started: the instance's value only where the probe does not depend on the session (not `remote`, not observed; a `probeAtStart` probe, `gateway.ts:1847-1857`); otherwise `caps` is omitted. For an observed session, narrowed by its declaration (`interrupt: none` → false, `answers: none` → approvals and questions false) |
 | `compact`, `plan`, `tui` | the instance's static declarations (`Gateway.declared`, `gateway.ts:1868`) |
 | `ids` | a new optional static declaration `HarnessAdapter.stableIds?: true`; absent → `per_open`. Conservative on purpose. See below for how it is declared without breaking older daemons |
-| `available` | `HarnessAdapter.availability.state()` when declared, else `ready` |
+| `available` | `HarnessAdapter.availabilityOf(sessionKey).state()` when declared, else `ready` |
 
 **Declaring `stableIds` safely.** A module descriptor whose `declares` has a key the daemon does not
 know fails to load (`packages/kernel/src/module-loader.ts:265`, against `HARNESS_DECLARATION_KEYS`,

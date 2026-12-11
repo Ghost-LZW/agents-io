@@ -477,9 +477,12 @@ export interface HarnessAdapter {
    * `executor_away`, `awayNotice`) per away period, the first input queued in it carrying its
    * reply route, and starts the queue again when `on` reports `ready`. A queued input waits at
    * most `expireAfterMs` (absent: forever), then it is rejected `executor_away_expired` with its
-   * reply route. A running turn is not touched. Absent: always ready.
+   * reply route. A running turn is not touched. Per session: one adapter may serve sessions on
+   * several machines (the sessions it follows in terminals people opened, each on its own
+   * machine); the same object for every call while that session's machine stays the same (the
+   * session layer subscribes to it once). Absent, or undefined for a session: always ready.
    */
-  readonly availability?: HarnessAvailability;
+  availabilityOf?(sessionKey: string): HarnessAvailability | undefined;
   /**
    * Static, like `adopts`: inputs queued for this adapter's sessions survive a host restart,
    * graceful (`detach`: the queue is not rejected) or not (the next host does not reject them
@@ -491,7 +494,7 @@ export interface HarnessAdapter {
   readonly keepsQueue?: boolean;
 }
 
-/** `HarnessAdapter.availability`: whether the harness takes a new turn now, and when that changes. */
+/** `HarnessAdapter.availabilityOf`: whether the harness takes a session's new turn now, and when that changes. */
 export interface HarnessAvailability {
   state(): 'ready' | 'away';
   /** When the current away period began (its identity: one notice per period); undefined while ready. */
