@@ -59,7 +59,9 @@ export type JournalRecord =
   /**
    * `paneAgain` (session-placement §5.6 step 1c): a pane binding opened to start again after its
    * terminal UI exited, with no session (its next `startTurn` opens one, and a tab): never followed
-   * at start; cleared by the next `tab` of that binding.
+   * at start; cleared by the next `tab` of that binding. A binding with no pane record yet (an
+   * observed terminal agent that exited, decision 68) gets one here, under the cid `again:<esid>`,
+   * with `hand` the pane it ran in when herdr answered for one.
    */
   | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true; hand?: HandPaneRecord }
   | { k: 'gen'; bid: string; gen: number; he: number }
@@ -232,6 +234,9 @@ export interface ObsRecordCursor {
   card?: { requestId: string; fp: string; turnId?: string };
   /** The model last reported via `session.ready` (`observe/session.ts` `ObsCursor`). */
   model?: string;
+  /** Where the terminal agent ran: its directory and herdr pane (`observe/session.ts` `ObsCursor`). */
+  cwd?: string;
+  pane?: { server: string; id: string; terminal?: string };
 }
 export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
 
@@ -1562,7 +1567,8 @@ export class Journal {
         return;
       }
       case 'bind': {
-        const p = this.panes.get(rec.bid);
+        let p = this.panes.get(rec.bid);
+        if (!p && rec.paneAgain) this.panes.set(rec.bid, (p = { bid: rec.bid, cid: `again:${rec.esid}`, step: 'tab' }));
         if (p) {
           if (rec.paneAgain) p.again = true;
           else delete p.again;

@@ -430,8 +430,9 @@ Kernel, lane and CLI seams (generic, no executor knowledge):
 - `SessionInfo` (`aio sessions`, `/api/sessions`) gains `observed?: {machine, input, where, pane?}`
   (`pane` as in `session.bound.observe`, for the display join).
 - `onClosed` in `bindings.ts` takes a reason (the observe session passes "the terminal agent exited").
-- **The host ends an observed child.** When an observe binding closes for good (the terminal agent
-  exited, `closed{reason}` from the executor; or `aio observe forget`), the `executors` feature
+- **The host ends an observed child.** When an observe binding closes for good (its terminal left
+  the conversation (`/clear`, a switch, an unbind) or its conversation is gone, `closed{reason}` from
+  the executor; or `aio observe forget`; an exit alone leaves it startable again, §3.4), the `executors` feature
   appends `notice{code:"session_ended"}` (the code waited-on §11.1 adds) to that session's log
   before any cleanup, so waits on it report `finished` (waited-on §3.1). A later resume that
   re-opens the same host session (§3.4) does not clear it: waits that ended stay ended.
@@ -600,7 +601,7 @@ entered last since the TUI started is the TUI's when no other TUI there could ha
 | pid reuse | the start time differs from the recorded start | treated as a new process |
 | Pane reuse (new process in the same pane) | the pane's process pid or program changes | `restart(owner)`: clear its binding, retire its claims, add their ids to `excluded` (an explicit id that names one again removes it) |
 | herdr pane moved (`pane move` to another workspace) | the same process (pid and start) and owner key under a new herdr pane id | not a restart: binding and claims stay; an adopted session gets `session.bound` with the new `observe.pane` (§2.5), and the `observed` list the new `where.pane` |
-| Process exits | gone from `ps` (1 s `kill(pid,0)` for adopted sessions), or found gone when the executor restarts | first drain the transcript to EOF and parse it; only a turn still open after that ends `ambiguous{process_exited}`; then the session's last event is `closed{reason:"the terminal agent exited"}`; the host session stays (log) and the host appends `notice{code:"session_ended"}` (§2.5 seams), so waits see `finished` (waited-on §3.1, §3.2); a later resume does not undo it (row "Resume in another process") |
+| Process exits | gone from `ps` (1 s `kill(pid,0)` for adopted sessions), or found gone when the executor restarts | first drain the transcript to EOF and parse it; only a turn still open after that ends `ambiguous{process_exited}`; then the session stays startable again, as a pane session whose terminal UI exited (decision 68: one kind of session): the executor makes its binding a pane binding of the same kind (`bind` with `paneAgain`, its bid, gen and esid kept, the directory it ran in, the home its conversation is kept in, the herdr pane it ran in), says so with a notice and `session.state idle`, and sends no `closed`; its next message resumes the conversation in one new herdr tab (`claude --resume`, `codex resume`, `agy --conversation`) and is typed there, and from then on it is a pane binding like any other. Refused (`input_unavailable`, said why and what to do) only where this machine cannot: no panes, no pane harness of that kind, a home no instance or provider starts from. A conversation that is gone ends it (`closed`, "the terminal agent exited and its conversation is gone"; the host appends `notice{code:"session_ended"}`, §2.5 seams) |
 | Transcript rewritten or truncated | size below the offset, or the file id changed | §4.1 |
 
 ### 3.5 Excluded

@@ -629,6 +629,52 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(h.host.observeRow(keyA)!.ended_at).not.toBeNull();
   });
 
+  it('a terminal agent that exited leaves its observed session startable again: not ended, opened again on its executor (decision 68); one whose conversation is gone ends', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello());
+    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const runSpec = { harness: 'observe', model: 'm', profile: 'default' };
+    const follow = async (nativeId: string, gen: number) => {
+      const sessionKey = observeSessionKey(machineId, nativeId);
+      const p = harness.open({ sessionKey, generation: gen, resume: `${machineId}/${nativeId}`, run: runSpec });
+      await Promise.resolve();
+      const cmd = link.frames('cmd').filter((c) => c.op === 'open').at(-1)!;
+      return { sessionKey, p, cmd };
+    };
+    const exitOf = async (nativeId: string, message: string) => {
+      const sessionKey = observeSessionKey(machineId, nativeId);
+      h.host.adoptObserved({ sessionKey, machineId, harness: 'observe-claude', nativeId, by: 'test' });
+      const { p, cmd } = await follow(nativeId, 1);
+      h.host.answer(link, { t: 'res', cid: cmd.cid, ok: true, value: { mode: 'opened', esid: ESID, nativeId } });
+      const session = await p;
+      const bid = h.host.bindingOf(sessionKey, 'observe')!.bid;
+      h.host.event(link, { t: 'ev', bid, esid: ESID, gen: 1, x: 1, e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } } as HarnessEvent, closed: { reason: message } });
+      const out: HarnessEvent[] = [];
+      for await (const e of session.events) out.push(e);
+      return { sessionKey, out };
+    };
+
+    // It exited: the session is not ended (no session_ended), the executor's notice is kept, and the next open goes to its executor.
+    const exited = await exitOf('native-exited', 'the terminal agent exited');
+    expect(h.host.observeRow(exited.sessionKey)!.ended_at).toBeNull();
+    expect(exited.out.some((e) => e.body.t === 'notice' && e.body.code === 'session_ended')).toBe(false);
+    expect(exited.out).toContainEqual(expect.objectContaining({ body: expect.objectContaining({ t: 'notice', code: 'other', message: 'the terminal agent exited' }) }));
+    const again = await follow('native-exited', 2);
+    expect(again.cmd).toMatchObject({ op: 'open', harness: 'observe-claude', resume: 'native-exited' });
+    h.host.answer(link, { t: 'res', cid: again.cmd.cid, ok: true, value: { mode: 'rebuilt', esid: ESID, nativeId: 'native-exited', hosting: 'pane', paneStart: { state: 'pending' } } });
+    const reopened = await again.p;
+    // Not running until its next message starts it again, as a pane session whose terminal UI exited.
+    expect(reopened.processLive?.()).toBe(false);
+
+    // Its conversation is gone: ended as before, and an open is refused.
+    const gone = await exitOf('native-gone', 'the terminal agent exited and its conversation is gone from this machine');
+    expect(h.host.observeRow(gone.sessionKey)!.ended_at).not.toBeNull();
+    expect(gone.out.at(-1)!.body).toMatchObject({ t: 'notice', code: 'session_ended' });
+    await expect(harness.open({ sessionKey: gone.sessionKey, generation: 2, resume: `${machineId}/native-gone`, run: runSpec })).rejects.toThrow(/conversation ended/);
+  });
+
   it('re-adopting an ended observed session clears stale DB and in-memory binding esid/nativeId so RemoteSession stream does not falsely reject', async () => {
     const h = newHost();
     const { machineId } = await enrolled(h.host, 'box-a');
