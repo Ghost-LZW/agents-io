@@ -87,6 +87,18 @@
         },
         "existed": {
           "type": "boolean"
+        },
+        "method": {
+          "anyOf": [
+            {
+              "const": "clone",
+              "type": "string"
+            },
+            {
+              "const": "backup",
+              "type": "string"
+            }
+          ]
         }
       }
     },
