@@ -101,6 +101,12 @@ export const ExecutorConfigSchema = Type.Object(
            * owners), under the exact-box rule (observe-only §5.3); `none`: read only everywhere.
            */
           input: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('none')])),
+          /**
+           * `store` (default): an image in a prompt typed in a terminal goes into the host's blob
+           * store and the prompt names it by ref, as a hosted input's image (HX-13); `reference`:
+           * it stays a reference (its mime, path and size), its bytes never leave this machine.
+           */
+          promptImages: Type.Optional(Type.Union([Type.Literal('store'), Type.Literal('reference')])),
         },
         { additionalProperties: false },
       ),
@@ -303,6 +309,8 @@ export interface ObserveSettings {
   herdrPath?: string;
   /** `observe.input` (default `pane`). */
   input: 'pane' | 'none';
+  /** `observe.promptImages` (absent: `store`). */
+  promptImages?: 'store' | 'reference';
 }
 
 /** Instance names starting so are the executor's own observe instances: a configured one is skipped. */
@@ -540,6 +548,7 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
     herdr: o.herdr ?? 'auto',
     ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
     input: o.input ?? 'pane',
+    promptImages: o.promptImages ?? 'store',
   };
 }
 

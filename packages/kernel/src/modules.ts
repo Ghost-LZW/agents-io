@@ -1,5 +1,5 @@
 import { isInternalStreamKey } from './stream-keys.js';
-import { METHODS, WaitAddRequest, methodEntry, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import { METHODS, WaitAddRequest, methodEntry, parseInputSource, SESSION_BLOB_CHUNK_MAX, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
   KernelMethodOutcome,
   SessionDiffFileAnswer,
@@ -1194,6 +1194,9 @@ export interface KernelBackend {
   /** Builtin-only stat and bounded range-read of a stored blob (`KernelContext.internalBlobs`). */
   statBlob?(ref: string): Promise<{ size: number; mime: string; name?: string } | undefined>;
   readBlobChunk?(ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
+  /** Stat and bounded range-read of a blob one session's log names (`KernelContext.sessionBlobs`, SE-8). */
+  statSessionBlob?(sessionKey: string, ref: string): Promise<{ size: number; mime: string; name?: string } | undefined>;
+  readSessionBlobChunk?(sessionKey: string, ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
   /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
   dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
@@ -1509,6 +1512,24 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
                 throw new Error(`module ${id}: internalBlobs.readChunk: length must be a positive integer`);
               }
               return live().readBlobChunk!(r, offset, length);
+            },
+          },
+        }
+      : {}),
+    ...(k.statSessionBlob && k.readSessionBlobChunk
+      ? {
+          sessionBlobs: {
+            stat: (sessionKey, ref) => live().statSessionBlob!(text(sessionKey, 'sessionBlobs.stat: sessionKey'), text(ref, 'sessionBlobs.stat: ref')),
+            readChunk: (sessionKey, ref, offset, length) => {
+              const key = text(sessionKey, 'sessionBlobs.readChunk: sessionKey');
+              const r = text(ref, 'sessionBlobs.readChunk: ref');
+              if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
+                throw new Error(`module ${id}: sessionBlobs.readChunk: offset must be a non-negative integer`);
+              }
+              if (typeof length !== 'number' || !Number.isInteger(length) || length < 1 || length > SESSION_BLOB_CHUNK_MAX) {
+                throw new Error(`module ${id}: sessionBlobs.readChunk: length must be an integer from 1 to ${SESSION_BLOB_CHUNK_MAX}`);
+              }
+              return live().readSessionBlobChunk!(key, r, offset, length);
             },
           },
         }

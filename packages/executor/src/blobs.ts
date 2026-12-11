@@ -26,6 +26,8 @@ import {
   type BlobAccess,
   type ExecBlobChunk,
   type ExecBlobChunkGet,
+  type ExecBlobPut,
+  type ExecBlobPutAck,
   type MediaBlock,
 } from '@agents-io/protocol';
 
@@ -41,6 +43,14 @@ export interface ExecutorBlobClientOptions {
   hasBlobsFeature: () => boolean;
   /** Send one `blob.chunk.get` request over the host link and await its `blob.chunk` response. */
   requestChunk: (req: ExecBlobChunkGet) => Promise<ExecBlobChunk>;
+  /** Whether the active host link advertised `EXEC_HOST_FEATURES.blobPut` (it takes pushed blobs, HX-13). */
+  hasPutFeature?: () => boolean;
+  /** Send one `blob.put` chunk over the host link and await its `blob.put.ack`. */
+  sendPut?: (frame: ExecBlobPut) => Promise<ExecBlobPutAck>;
+  /** Bytes waiting to be pushed at most (default 64 MiB); a blob past it stays a reference. */
+  maxPendingPutBytes?: number;
+  /** Delay before a push that failed for a passing reason (the link dropped, the host busy) is tried again (default 5 s). */
+  putRetryMs?: number;
   /** LRU cache cap in bytes (default 128 MiB). */
   maxCacheBytes?: number;
   /** A cached blob unused this long goes at the next eviction, and at start (default 14 days, as the host's store). */
@@ -381,6 +391,93 @@ export class ExecutorBlobClient implements BlobAccess {
       mime: effectiveMime,
       ...(effectiveName !== undefined ? { name: safeName } : {}),
     };
+  }
+
+  /**
+   * Put bytes read on this machine into the host's blob store (HX-13, exec-wire `blob.put`): the
+   * `sha256:` ref at once, the bytes pushed after, a chunk at a time, once per ref; a push the link
+   * dropped is tried again. Undefined when the host takes no pushes, or the bytes are too large or
+   * would overflow what may wait.
+   */
+  put(bytes: Uint8Array, mime: string): string | undefined {
+    if (!this.o.sendPut || !this.o.hasPutFeature?.()) return undefined;
+    if (bytes.byteLength === 0 || bytes.byteLength > EXEC_BLOB_LIMITS.maxPutBytes) return undefined;
+    const ref = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    if (this.pushed.has(ref) || this.queued.has(ref)) return ref;
+    if (this.queuedBytes + bytes.byteLength > (this.o.maxPendingPutBytes ?? 64 * 1024 * 1024)) return undefined;
+    this.queued.set(ref, { bytes, mime });
+    this.queuedBytes += bytes.byteLength;
+    void this.pump();
+    return ref;
+  }
+
+  private readonly queued = new Map<string, { bytes: Uint8Array; mime: string }>();
+  private queuedBytes = 0;
+  /** Refs pushed (the host has them): the most recent 1024. */
+  private readonly pushed = new Set<string>();
+  private pumping = false;
+  private retry: NodeJS.Timeout | undefined;
+
+  private async pump(): Promise<void> {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      for (;;) {
+        const next = this.queued.entries().next();
+        if (next.done) return;
+        const [ref, b] = next.value;
+        const outcome = await this.push(ref, b.bytes, b.mime);
+        if (outcome === 'later') {
+          if (!this.retry) {
+            this.retry = setTimeout(() => {
+              this.retry = undefined;
+              void this.pump();
+            }, this.o.putRetryMs ?? 5_000);
+            this.retry.unref?.();
+          }
+          return;
+        }
+        this.queued.delete(ref);
+        this.queuedBytes -= b.bytes.byteLength;
+        if (outcome === 'stored') {
+          this.pushed.add(ref);
+          for (const k of this.pushed) {
+            if (this.pushed.size <= 1024) break;
+            this.pushed.delete(k);
+          }
+        }
+      }
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  /** One blob, a chunk at a time: `stored`, `later` (a passing failure: tried again), or `dropped`. */
+  private async push(ref: string, bytes: Uint8Array, mime: string): Promise<'stored' | 'later' | 'dropped'> {
+    if (!this.o.hasPutFeature?.()) return 'later';
+    const reqId = randomUUID();
+    const step = EXEC_BLOB_LIMITS.maxChunkBytes;
+    for (let offset = 0; offset < bytes.byteLength || offset === 0; offset += step) {
+      const end = Math.min(bytes.byteLength, offset + step);
+      const ack = await this.o.sendPut!({
+        t: 'blob.put',
+        reqId,
+        ref,
+        offset,
+        totalSize: bytes.byteLength,
+        mime,
+        dataBase64: Buffer.from(bytes.buffer, bytes.byteOffset + offset, end - offset).toString('base64'),
+        eof: end >= bytes.byteLength,
+      });
+      if (ack.error) {
+        const passing = ack.error.code === 'link_dropped' || ack.error.code === 'timeout' || ack.error.code === 'busy';
+        if (!passing) this.o.log?.('warn', `blob push ${ref}: ${ack.error.code}: ${ack.error.message}`);
+        return passing ? 'later' : 'dropped';
+      }
+      if (ack.stored) return 'stored';
+      if (end >= bytes.byteLength) return 'stored';
+    }
+    return 'stored';
   }
 
   cleanupSessionAttachments(attachDir: string): void {

@@ -5,6 +5,7 @@ import {
   checkLaunchRecord,
   classifyRequestRisk,
   nextBoundDeclaration,
+  mediaBlocks,
   routeKey,
   type AgentResolver,
   type BodyOf,
@@ -861,6 +862,12 @@ export class Lane {
    */
   private replayableResolved = new Map<string, ReplayableResolved>();
   private known = new Set<string>();
+  /**
+   * Turns the session began with no input the lane gave (`turn.started` from the harness with no
+   * `inputIds`: typed in its terminal, or a message another agent wrote there): a prompt such a turn
+   * shows (`user_message`) is recorded as the input it is (HX-13). The most recent 256.
+   */
+  private readonly inputless = new Set<string>();
   private observedInputs = new Map<string, InputRecord>();
   private chain: Promise<unknown> = Promise.resolve();
   private idleWaiters: (() => void)[] = [];
@@ -2760,6 +2767,7 @@ export class Lane {
       if (b.t === 'turn.started' || b.t === 'turn.adopted') {
         activeTurnId = b.turnId;
         this.clearReplayableForTurn(undefined);
+        if (b.t === 'turn.started') this.noteInputless(b);
       } else if (b.t === 'turn.completed') {
         if (activeTurnId === b.turnId) activeTurnId = undefined;
         this.clearReplayableForTurn(b.turnId);
@@ -3584,6 +3592,7 @@ export class Lane {
         return;
       case 'turn.started': {
         this.clearReplayableForTurn(undefined);
+        this.noteInputless(b);
         // A turn the lane did not start (a delegation, the agent going on by itself, one typed in its terminal) holds the queue (IN-10).
         if (b.initiator === 'harness' || b.initiator === 'foreign') {
           // Another turn the agent runs by itself: an earlier one whose end was not seen is over.
@@ -3738,6 +3747,10 @@ export class Lane {
         if (r) this.emitHarness({ ...e, level: 'primary', audience: 'status', durability: 'durable', body: r }, gen);
         return;
       }
+      case 'item.completed':
+        if (b.item.type === 'user_message') this.typedInput(e, b.item);
+        this.emitHarness(e, gen);
+        return;
       case 'session.placed':
       case 'config.changed':
       case 'session.archived':
@@ -3834,6 +3847,48 @@ export class Lane {
       ...(d?.checked !== undefined ? { checked: d.checked } : {}),
       ...(d?.parkReason !== undefined ? { parkReason: d.parkReason } : {}),
     };
+  }
+
+  private noteInputless(b: BodyOf<'turn.started'>): void {
+    if ((b.initiator !== 'foreign' && b.initiator !== 'harness') || b.inputIds.length) return;
+    this.inputless.add(b.turnId);
+    for (const k of this.inputless) {
+      if (this.inputless.size <= 256) break;
+      this.inputless.delete(k);
+    }
+  }
+
+  /**
+   * HX-13 (decision 68): a prompt the session took that no input of the lane's carried (typed in its
+   * terminal, or a message another agent wrote there) is the input it is: `input.admitted` under the
+   * item's id, its words and its media blocks (`ItemSummary.content`) as content, taken by its turn
+   * (`input.consumed`), written before the item. A person at the terminal is a `human` origin the
+   * host cannot name (`principal: null`, `evidence: "none"`, adapter `terminal`); another agent's
+   * message an `agent` one whose chain is unknown (`cause.basis: "none"`). The `user_message` of a
+   * turn the lane gave inputs to is their typed form, and stays only that.
+   */
+  private typedInput(e: HarnessEvent, item: BodyOf<'item.completed'>['item']): void {
+    const turnId = e.turnId;
+    if (turnId === undefined || !this.inputless.has(turnId) || this.isKnownInput(item.itemId)) return;
+    const media = mediaBlocks(item.content);
+    const text = item.inputSummary ?? (media.length ? '' : item.title);
+    if (!text && !media.length) return;
+    const from = item.from;
+    const name = from?.name?.trim() || from?.nativeId?.trim();
+    const input: InputRecord = {
+      inputId: item.itemId,
+      origin: { kind: from ? 'agent' : 'human', principal: null, evidence: 'none', via: `terminal:${this.sessionKey}`, adapter: 'terminal' },
+      content: [...(text ? [{ type: 'text' as const, text }] : []), ...media],
+      replyRoute: null,
+      ...(from ? { cause: { peer: name || 'agent', basis: 'none' as const } } : {}),
+      channelContext: {
+        ...(from?.name ? { senderName: from.name } : {}),
+        ...(from?.nativeId ? { senderNativeId: from.nativeId } : {}),
+      },
+    };
+    this.known.add(input.inputId);
+    this.emit({ ts: e.ts, turnId, body: { t: 'input.admitted', inputId: input.inputId, disposition: 'new_turn', input } });
+    this.emit({ ts: e.ts, turnId, body: { t: 'input.consumed', inputIds: [input.inputId], turnId } });
   }
 
   /**

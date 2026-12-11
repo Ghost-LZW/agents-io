@@ -46,3 +46,6 @@ export const CLIENT_KEY_SCOPES = [
   'waits',
   'tell:owner',
 ] as const;
+
+/** The most bytes one `KernelContext.sessionBlobs.readChunk` answers (SE-8): a blob is read in such pieces. */
+export const SESSION_BLOB_CHUNK_MAX = 256 * 1024;

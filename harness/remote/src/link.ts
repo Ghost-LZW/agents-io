@@ -6,6 +6,7 @@ import {
   EXEC_RPC_LIMITS,
   EXEC_UPDATE_LIMITS,
   ExecBlobChunkGet,
+  ExecBlobPut,
   ExecBye,
   ExecCapacity,
   EXEC_EPH_LIMITS,
@@ -51,6 +52,7 @@ export class HostLink implements LinkHandle {
   private closed = false;
   private chunkInFlight = false;
   private blobChunksInFlight = 0;
+  private putChain: Promise<void> = Promise.resolve();
   private static readonly MAX_BLOB_CHUNKS_IN_FLIGHT = 2;
   private lastRecv = Date.now();
   private readonly timers: NodeJS.Timeout[] = [];
@@ -252,6 +254,15 @@ export class HostLink implements LinkHandle {
           }
           this.blobChunksInFlight += 1;
           void this.dispatchBlobChunk(f);
+        }
+        return;
+      case 'blob.put':
+        if (this.live && check(ExecBlobPut, f)) {
+          // One chunk at a time a push (the executor waits for each ack); answered in the order they came.
+          this.putChain = this.putChain.then(async () => {
+            const ack = await this.host.handleBlobPut(this.machineId, f);
+            if (!this.closed && this.ws.readyState === this.ws.OPEN) this.send(ack);
+          });
         }
         return;
       case 'ping':

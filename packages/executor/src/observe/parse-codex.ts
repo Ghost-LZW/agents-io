@@ -11,9 +11,11 @@ import {
   type ItemSender,
   type ItemSummary,
   type RequestQuestion,
+  type ContentBlock,
 } from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
 import { observedEnd } from './end.js';
+import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 
 /*
  * Codex rollout lines → session events, passively (docs/design/observe-only §4.4, §15.4).
@@ -31,6 +33,8 @@ export interface CodexParserOptions {
   /** Optional working directory for shortening paths inside cwd. */
   cwd?: string;
   previewChars?: number;
+  /** Puts an image a prompt carried into the host's blob store (HX-13; `ClaudeParserOptions.putBlob`). */
+  putBlob?: PutBlob;
   now?: () => number;
 }
 
@@ -412,13 +416,14 @@ interface CodexTurn {
 }
 
 type ParsedCodexUser =
-  | { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[]; from?: ItemSender }
+  | { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[]; images?: PromptImage[]; from?: ItemSender }
   | { kind: 'question_reply'; callId?: string; entries: CodexQuestionReplyEntry[]; media: ItemMedia[] };
 
 function parseUserMessage(item: Line): ParsedCodexUser {
   const texts: string[] = [];
   const rawTexts: string[] = [];
   const media: ItemMedia[] = [];
+  const images: PromptImage[] = [];
   if (typeof item.text === 'string') {
     const trimmed = item.text.trim();
     if (trimmed) rawTexts.push(trimmed);
@@ -437,6 +442,8 @@ function parseUserMessage(item: Line): ParsedCodexUser {
       const path = typeof part.path === 'string' && part.path ? part.path : typeof part.file_path === 'string' && part.file_path ? part.file_path : undefined;
       const mime = typeof part.mime_type === 'string' && part.mime_type ? part.mime_type : typeof part.media_type === 'string' && part.media_type ? part.media_type : undefined;
       media.push({ kind: 'image', source: 'user', ...(mime ? { mime } : {}), ...(path ? { path } : {}) });
+      const url = typeof part.image_url === 'string' && part.image_url.startsWith('data:') ? part.image_url : undefined;
+      images.push({ ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(url ? { data: url } : {}) });
     }
   }
   const plain = texts.join('\n').trim();
@@ -459,7 +466,7 @@ function parseUserMessage(item: Line): ParsedCodexUser {
   const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
   const title = [oneLine(words, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
   const fullText = words && words !== title ? (words.length > FULL_PROMPT_MAX ? words.slice(0, FULL_PROMPT_MAX) : words) : undefined;
-  return { kind: 'user', title, ...(fullText ? { fullText } : {}), media, ...(peer ? { from: { kind: 'agent', ...(peer.name ? { name: peer.name } : {}) } as ItemSender } : {}) };
+  return { kind: 'user', title, ...(fullText ? { fullText } : {}), media, images, ...(peer ? { from: { kind: 'agent', ...(peer.name ? { name: peer.name } : {}) } as ItemSender } : {}) };
 }
 
 function extractAgentText(item: Line): string {
@@ -603,7 +610,12 @@ export class CodexTranscriptParser {
             : typeof p.text === 'string' && p.text.trim()
               ? p.text
               : '';
-        const synthetic: Line = text ? { content: [{ type: 'text', text }] } : Array.isArray(p.content) ? { content: p.content } : { content: [] };
+        // Its images as Codex writes them beside the words: `images` (data URLs) and `local_images` (paths on this machine).
+        const pics: Line[] = [
+          ...(Array.isArray(p.images) ? (p.images as unknown[]).filter((u): u is string => typeof u === 'string' && u.length > 0).map((u) => ({ type: 'input_image', image_url: u })) : []),
+          ...(Array.isArray(p.local_images) ? (p.local_images as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0).map((path) => ({ type: 'local_image', path })) : []),
+        ];
+        const synthetic: Line = text ? { content: [{ type: 'text', text }, ...pics] } : Array.isArray(p.content) ? { content: p.content } : { content: pics };
         this.onItemCompleted({ type: 'UserMessage', id: typeof p.id === 'string' ? p.id : undefined, ...synthetic }, ord, typeof p.turn_id === 'string' ? p.turn_id : undefined);
         return;
       }
@@ -689,6 +701,14 @@ export class CodexTranscriptParser {
       durability: 'durable',
       body: { t: 'turn.started', turnId: t.turnId, inputIds: [], replyRoute: null, initiator: t.initiator },
     });
+  }
+
+  /** A prompt's images (HX-13): in the host's store as `content` blocks where `putBlob` takes them, else references (`media`). */
+  private promptMedia(media: ItemMedia[], images: PromptImage[] | undefined): { media?: ItemMedia[]; content?: ContentBlock[] } {
+    if (!media.length) return {};
+    if (!this.o.putBlob || !images?.length) return { media };
+    const p = promptImages(images, this.o.putBlob);
+    return { ...(p.content.length ? { content: p.content } : {}), ...(p.media.length ? { media: p.media } : {}) };
   }
 
   private ensureTurn(ord: string, initiator: 'foreign' | 'harness', rawTurnId?: string): CodexTurn {
@@ -797,7 +817,7 @@ export class CodexTranscriptParser {
               title: u.title,
               status: 'completed',
               ...(u.fullText ? { inputSummary: u.fullText } : {}),
-              ...(u.media.length ? { media: u.media } : {}),
+              ...this.promptMedia(u.media, u.images),
               ...(u.from ? { from: u.from } : {}),
             },
           },

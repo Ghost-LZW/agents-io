@@ -398,7 +398,7 @@ import {
   isExternalInput,
   isGroupInput,
 } from '@agents-io/session';
-import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type AnswerRequestResult, type TopicHandover } from '@agents-io/host-mcp';
+import { HostMcpServer, HostTools, SessionBlobRefs, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type AnswerRequestResult, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
@@ -1033,6 +1033,8 @@ export class Gateway {
   readonly schedules: ScheduleDispatcher;
   /** Inbound media (channels put, harnesses read). */
   readonly blobs: FsBlobStore;
+  /** SE-7 / SE-8: the blob refs each session's log names (a module's scoped read, `KernelContext.sessionBlobs`). */
+  readonly blobRefs = new SessionBlobRefs(() => this.hub.log);
   /** The blob store as harness adapters get it (`HarnessFactoryInit.blobs`, the built-in ones too): read-only, bound. */
   readonly harnessBlobs: BlobAccess;
   /** The session files root (`<dataDir>/session-files`, with a persistent log only) and this process's directory in it, which adapters get (`HarnessFactoryInit.sessionFiles`). */
@@ -1154,7 +1156,7 @@ export class Gateway {
   }>();
   /** Wake, listen, timers, tell/ask, and pane typing (docs/design/agent-reach §13–§14; decision 85). */
   readonly listen: KernelListen;
-  /** Host-minted, machine-bound session bearer tokens (`HX-3`, `HX-12`). */
+  /** Host-minted, machine-bound session bearer tokens (`HX-3`, `HX-13`). */
   readonly sessionTokens: SessionTokenStore;
   /** Topics of flat conversations (decision 6), in the log's database. */
   readonly topics: TopicRegistry;
@@ -2648,6 +2650,20 @@ export class Gateway {
         return s ? { size: s.size, mime: s.mime, ...(s.name ? { name: s.name } : {}) } : undefined;
       },
       readBlobChunk: (ref, offset, length) => gw().blobs.readChunk(ref, offset, length),
+      statSessionBlob: async (key, ref) => {
+        const saw = gw().blobRefs.saw(key, ref);
+        if (!saw) return undefined;
+        const s = await gw().blobs.stat(ref);
+        return s ? { size: s.size, mime: s.mime, ...(saw.name ? { name: saw.name } : {}) } : undefined;
+      },
+      readSessionBlobChunk: async (key, ref, offset, length) => {
+        const saw = gw().blobRefs.saw(key, ref);
+        if (!saw) return undefined;
+        const r = await gw().blobs.readChunk(ref, offset, length);
+        if (!r) return undefined;
+        const { name: _stored, ...rest } = r;
+        return { ...rest, ...(saw.name ? { name: saw.name } : {}) };
+      },
       appendNative: (key, e) => {
         gw().hub.append(key, { ts: Date.now(), level: e.level, audience: e.audience, durability: 'durable', visibility: e.visibility, body: { t: 'native', name: e.name }, native: e.native });
       },
@@ -13203,7 +13219,7 @@ ${a.summary}` }],
   /**
    * Single shared auth & scope enforcer for both local `session.hello` connections (`machineId: null`)
    * and remote executor `ExecRpc` calls (`machineId: 'm_...'`, bearer token or witnessed `as`).
-   * Enforces `HX-3`, `HX-12`, `SC-3`, `RF-16`, and `RF-19`.
+   * Enforces `HX-3`, `HX-13`, `SC-3`, `RF-16`, and `RF-19`.
    */
   async handleSessionRpc(
     auth: string | { token?: string; as?: { session: string; harness?: string } },

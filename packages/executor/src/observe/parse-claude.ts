@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { claudeFullSizes, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
+import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -40,6 +41,11 @@ export interface ClaudeParserOptions {
    * (`ItemSummary.from.nativeId`). Unknown when absent or once the sender has exited.
    */
   peerSessionOf?: (pid: number) => string | undefined;
+  /**
+   * Puts an image a prompt carried into the host's blob store (HX-13): the prompt's item then names it
+   * in `content` (an `image` block with its ref). Absent: prompt images stay references (`media`).
+   */
+  putBlob?: PutBlob;
   now?: () => number;
 }
 
@@ -64,7 +70,7 @@ type UserKind =
   | { k: 'results'; blocks: Line[]; interrupted: boolean }
   | { k: 'interrupted' }
   | { k: 'compact'; summaryText: string; compactedTurns?: number }
-  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[]; from?: ItemSender }
+  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[]; images?: PromptImage[]; from?: ItemSender }
   | { k: 'none' };
 
 function imageRefOf(b: Line, source: ItemMedia['source']): ItemMedia | undefined {
@@ -77,12 +83,23 @@ function imageRefOf(b: Line, source: ItemMedia['source']): ItemMedia | undefined
   return { kind: 'image', source, ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(bytes !== undefined ? { bytes } : {}) };
 }
 
-function textOf(content: unknown, source: ItemMedia['source'] = 'user'): { text?: string; images: number; media: ItemMedia[] } {
-  if (typeof content === 'string') return { text: content, images: 0, media: [] };
-  if (!Array.isArray(content)) return { images: 0, media: [] };
+/** An image block of a prompt as it is written (inline base64, or a path): what `promptImages` puts in the store. */
+function promptImageOf(b: Line): PromptImage | undefined {
+  if (b?.type !== 'image') return undefined;
+  const s = b.source as Line | undefined;
+  const mime = typeof s?.media_type === 'string' && s.media_type ? s.media_type : typeof b.mime_type === 'string' && b.mime_type ? b.mime_type : undefined;
+  const path = typeof s?.path === 'string' && s.path ? s.path : typeof b.path === 'string' && b.path ? b.path : undefined;
+  const data = typeof s?.data === 'string' && s.data ? s.data : undefined;
+  return { ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(data ? { data } : {}) };
+}
+
+function textOf(content: unknown, source: ItemMedia['source'] = 'user'): { text?: string; images: number; media: ItemMedia[]; raw: PromptImage[] } {
+  if (typeof content === 'string') return { text: content, images: 0, media: [], raw: [] };
+  if (!Array.isArray(content)) return { images: 0, media: [], raw: [] };
   const texts = content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string);
   const media = content.map((b) => imageRefOf(b, source)).filter((m): m is ItemMedia => m !== undefined);
-  return { ...(texts.length ? { text: texts.join('\n') } : {}), images: media.length, media };
+  const raw = source === 'user' ? content.map((b) => promptImageOf(b)).filter((m): m is PromptImage => m !== undefined) : [];
+  return { ...(texts.length ? { text: texts.join('\n') } : {}), images: media.length, media, raw };
 }
 
 const unwrap = (s: string) => s.replace(SYSTEM_REMINDER, '').replace(PASTED, '').trim();
@@ -111,15 +128,15 @@ function peerOf(origin: Line | undefined, text: string | undefined): PeerMessage
   return peerMessageOf(text);
 }
 
-function peerOpen(m: PeerMessage, initiator: 'foreign' | 'harness', media: ItemMedia[] = []): UserKind {
+function peerOpen(m: PeerMessage, initiator: 'foreign' | 'harness', media: ItemMedia[] = [], images: PromptImage[] = []): UserKind {
   const title = promptTitle(m.body, media.length);
   const fullText = fullPromptOf(m.body, title);
-  return { k: 'open', initiator, title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}), from: { kind: 'agent', ...(m.name ? { name: m.name } : {}) } };
+  return { k: 'open', initiator, title, ...(fullText ? { fullText } : {}), ...(media.length ? { media, images } : {}), from: { kind: 'agent', ...(m.name ? { name: m.name } : {}) } };
 }
 
 function classifyUser(v: Line): UserKind {
   const content = v.message?.content;
-  const { text, images, media } = textOf(content, 'user');
+  const { text, images, media, raw } = textOf(content, 'user');
   if (Array.isArray(content) && content.some((b) => b?.type === 'tool_result')) {
     return { k: 'results', blocks: content.filter((b) => b?.type === 'tool_result'), interrupted: !!text && INTERRUPTED.test(text) };
   }
@@ -136,7 +153,7 @@ function classifyUser(v: Line): UserKind {
   // who sent it (`from`) and its words without Claude Code's wrapper. A background task's notification is a quiet notice.
   if (origin === 'peer') {
     const m = peerOf(v.origin, text);
-    return m ? peerOpen(m, 'harness', media) : { k: 'open', initiator: 'harness', title: 'a message from another agent', notice: 'a message from another agent' };
+    return m ? peerOpen(m, 'harness', media, raw) : { k: 'open', initiator: 'harness', title: 'a message from another agent', notice: 'a message from another agent' };
   }
   if (v.isMeta === true) return { k: 'none' };
   if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished', notice: 'a background task finished' };
@@ -144,18 +161,18 @@ function classifyUser(v: Line): UserKind {
     if (source === 'system') return { k: 'open', initiator: 'harness', title: 'a system prompt', notice: 'a system prompt' };
     const title = promptTitle(text, images);
     const fullText = fullPromptOf(text, title);
-    return { k: 'open', initiator: 'harness', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
+    return { k: 'open', initiator: 'harness', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media, images: raw } : {}) };
   }
   const plain = unwrap(text ?? '');
   // A message from another agent typed into the terminal (agents-io's stamp or wake line) is still what the terminal
   // took as typed (`foreign`); a cross-session message written as a plain prompt (no `origin`) woke the agent by itself.
   const peer = peerMessageOf(plain);
-  if (peer) return peerOpen(peer, /^(?:Another Claude session[^\n<]*:\s*)?<cross-session-message\b/.test(plain) ? 'harness' : 'foreign', media);
+  if (peer) return peerOpen(peer, /^(?:Another Claude session[^\n<]*:\s*)?<cross-session-message\b/.test(plain) ? 'harness' : 'foreign', media, raw);
   // Noise the terminal writes as user lines: system reminders, slash-command records and their output, caveats, instruction files.
   if (!images && (!plain || plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
   const title = promptTitle(text, images);
   const fullText = fullPromptOf(text, title);
-  return { k: 'open', initiator: 'foreign', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
+  return { k: 'open', initiator: 'foreign', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media, images: raw } : {}) };
 }
 
 /** What a line says that typed input may have become (observe-only §5.3 step 6, the receipt). */
@@ -521,7 +538,7 @@ export class ClaudeTranscriptParser {
                 title: u.title,
                 status: 'completed',
                 ...(u.fullText !== undefined ? { inputSummary: u.fullText } : {}),
-                ...(u.media?.length ? { media: u.media } : {}),
+                ...this.promptMedia(u.media, u.images),
                 ...(from ? { from } : {}),
               },
             },
@@ -546,9 +563,9 @@ export class ClaudeTranscriptParser {
     // Taken by the running turn, or (none running) a turn of its own.
     if (!this.turn) this.open(v, peer ? 'harness' : 'foreign', undefined);
     else this.flush();
-    const { text, images, media } = textOf(a.prompt, 'user');
+    const { text, images, media, raw } = textOf(a.prompt, 'user');
     const itemId = `user:${v.uuid}:0`;
-    const u = peer ? peerOpen(peer, 'harness', media) : undefined;
+    const u = peer ? peerOpen(peer, 'harness', media, raw) : undefined;
     const title = u?.k === 'open' ? u.title : promptTitle(text, images);
     const fullText = u?.k === 'open' ? u.fullText : fullPromptOf(text, title);
     const from = u?.k === 'open' ? this.sender(u.from, a.origin) : undefined;
@@ -561,12 +578,20 @@ export class ClaudeTranscriptParser {
           title,
           status: 'completed',
           ...(fullText !== undefined ? { inputSummary: fullText } : {}),
-          ...(media.length ? { media } : {}),
+          ...this.promptMedia(media, raw),
           ...(from ? { from } : {}),
         },
       },
       itemId,
     );
+  }
+
+  /** A prompt's images (HX-13): in the host's store as `content` blocks where `putBlob` takes them, else references (`media`). */
+  private promptMedia(media: ItemMedia[] | undefined, images: PromptImage[] | undefined): { media?: ItemMedia[]; content?: ContentBlock[] } {
+    if (!media?.length) return {};
+    if (!this.o.putBlob || !images?.length) return { media };
+    const p = promptImages(images, this.o.putBlob);
+    return { ...(p.content.length ? { content: p.content } : {}), ...(p.media.length ? { media: p.media } : {}) };
   }
 
   /** A message's sender, with its Claude Code session when the sending process is known here (`peerSessionOf`). */

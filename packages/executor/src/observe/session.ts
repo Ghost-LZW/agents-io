@@ -21,6 +21,7 @@ import { attachDirOf, attachmentStager, ensureAttachDir, PaneInput, STAGED_KINDS
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { ScreenWatch } from './watch.js';
+import type { PutBlob } from './prompt-images.js';
 import { ConversationCheck, endConversation, type ConversationLook } from './conversation.js';
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
@@ -208,6 +209,11 @@ export interface ObserveHarnessOptions {
   cardsPace?: Partial<CardsPace>;
   /** The executor's session files directory: a binding's attachments are staged under `attachments/<bid>/` there. Absent: attachments are refused. */
   sessionFiles?: string;
+  /**
+   * `observe.promptImages`: `store` (default) puts an image a prompt carried into the host's blob store
+   * (HX-13) where the host takes them; `reference` keeps it a reference only (`ItemSummary.media`).
+   */
+  promptImages?: 'store' | 'reference';
 }
 
 export class ObserveHarness implements HarnessAdapter {
@@ -247,10 +253,12 @@ export class ObserveHarness implements HarnessAdapter {
     const input = isInputOption(inputRaw) ? inputRaw : undefined;
     const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : this.o.name === 'observe-agy' ? 'agy' : 'claude-code');
     const attachments = store && this.o.sessionFiles !== undefined ? { attachments: { store, dir: attachDirOf(this.o.sessionFiles, args.sessionKey) } } : {};
+    const put = store?.put && this.o.promptImages !== 'reference' ? store.put.bind(store) : undefined;
+    const extra = { ...attachments, ...(put ? { putBlob: put } : {}) };
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
-      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...attachments, run: args.run });
+      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(reopen ? { reopen: true } : {}), ...(input ? { input } : {}), ...extra, run: args.run });
     } else {
       // A reopen: its terminal agent is not listed and bound now. If discovery itself failed, ask the
       // caller to retry on the next scan instead of ending the session; otherwise drain what it wrote
@@ -261,7 +269,7 @@ export class ObserveHarness implements HarnessAdapter {
         throw coded('observe_unavailable', 'could not verify terminal agents right now (scan failed)');
       }
       if (!reopen || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
-      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}), ...attachments, run: args.run });
+      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId, path, ...(cursor ? { cursor } : {}), reopen: true, ...(input ? { input } : {}), ...extra, run: args.run });
     }
     this.sessions.add(s);
     this.o.observer.adopted.add(id);
@@ -313,6 +321,8 @@ interface SessionOptions {
   attachments?: { store: AttachmentStore; dir: string };
   /** The session's run when the host opened it: what its terminal runs is taken as it is, a change from it is typed (`PaneInput.followed`). */
   run?: Pick<RunSpec, 'model' | 'effort'>;
+  /** Puts an image a prompt carried into the host's blob store (HX-13): the parsers name it by ref. Absent: references only. */
+  putBlob?: PutBlob;
 }
 
 /** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`, `AgyTranscriptParser`). */
@@ -1010,9 +1020,10 @@ export class ObserveSession implements HarnessSession {
 
   private newParser(): TranscriptParser {
     const cwd = this.target?.cwd;
-    if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
-    if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
-    return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), peerSessionOf: (pid) => this.claudeSessionOfPid(pid) });
+    const put = this.o.putBlob ? { putBlob: this.o.putBlob } : {};
+    if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), ...put });
+    if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), ...put });
+    return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}), peerSessionOf: (pid) => this.claudeSessionOfPid(pid), ...put });
   }
 
   /** The Claude Code session the terminal agent with this pid has, in the observer's last list (a message's sender). */

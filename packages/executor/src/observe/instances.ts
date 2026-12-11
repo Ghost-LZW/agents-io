@@ -31,7 +31,7 @@ const observeModule: HarnessModule<undefined> = {
 export function observeInstance(
   kind: ObserveSettings['kinds'][number],
   observer: Observer,
-  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; sessionFiles?: string } = {},
+  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; sessionFiles?: string; promptImages?: 'store' | 'reference' } = {},
 ): Instance {
   const name = OBSERVE_INSTANCE[kind];
   let adapter: ObserveHarness | undefined;
@@ -56,6 +56,7 @@ export function observeInstance(
         ...(o.inputPace ? { inputPace: o.inputPace } : {}),
         ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}),
         ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}),
+        ...(o.promptImages ? { promptImages: o.promptImages } : {}),
       });
       // A host's blob client (one per host): its sessions' attachments are staged as a pane-hosted session's are.
       return isAttachmentStore(blobs) ? adapter.withAttachments(blobs) : adapter;
@@ -112,6 +113,6 @@ export function addObserveInstances(
     ...(o.hookRecords ? { hookRecords: o.hookRecords } : {}),
   });
   for (const kind of s.kinds)
-    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}), ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) }));
+    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}), ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}), ...(s.promptImages ? { promptImages: s.promptImages } : {}) }));
   return observer;
 }
