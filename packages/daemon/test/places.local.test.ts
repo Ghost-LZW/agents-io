@@ -83,9 +83,9 @@ describe('channel places learned by deliveries', () => {
 
 /** A channel that, like a Lark bot, says who its account is on the platform. */
 class ProfileChannel extends FakeChannel {
-  name = 'Porygon';
+  name = 'Beacon';
   async profile(_account: string) {
-    return { displayName: this.name, avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' };
+    return { displayName: this.name, avatarUrl: 'https://cdn.example/beacon.png', userId: 'ou_bot' };
   }
 }
 
@@ -100,10 +100,10 @@ describe('channel accounts as their platforms have them (`accounts`, ChannelAdap
       await new Promise((r) => setTimeout(r, 20));
       accounts = (await c.rulesList()).accounts ?? [];
     }
-    expect(accounts).toEqual([{ channel: 'bot', account: 'default', at: expect.any(Number), displayName: 'Porygon', avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' }]);
+    expect(accounts).toEqual([{ channel: 'bot', account: 'default', at: expect.any(Number), displayName: 'Beacon', avatarUrl: 'https://cdn.example/beacon.png', userId: 'ou_bot' }]);
     expect((await c.itemsList()).accounts).toEqual([]);
     const ch = w.gw.adminStatus().channels.find((x) => x.id === 'bot');
-    expect(ch?.profile).toEqual({ displayName: 'Porygon', avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' });
+    expect(ch?.profile).toEqual({ displayName: 'Beacon', avatarUrl: 'https://cdn.example/beacon.png', userId: 'ou_bot' });
     await w.stop();
 
     // After a restart the kept answer is there before the channel is read again (here it never answers).

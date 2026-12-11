@@ -22,22 +22,22 @@ describe('channel profiles (ChannelAdapter.profile, kept and refreshed)', () => 
   it('keeps the last answer, keeps it on a failure or an empty answer, and lists the accounts named', async () => {
     const store = new MemStore();
     const p = new ChannelProfiles({ store, log: () => {}, now: () => 7 });
-    let next: ChannelProfile | undefined | Error = { displayName: ' Porygon ', avatarUrl: 'https://cdn.example/a.png', userId: 'ou_bot' };
+    let next: ChannelProfile | undefined | Error = { displayName: ' Beacon ', avatarUrl: 'https://cdn.example/a.png', userId: 'ou_bot' };
     const a = adapter('lark-bot', async () => {
       if (next instanceof Error) throw next;
       return next;
     });
-    expect(await p.refresh(a, 'porygon')).toBe(true);
-    const want = { channel: 'lark-bot', account: 'porygon', at: 7, displayName: 'Porygon', avatarUrl: 'https://cdn.example/a.png', userId: 'ou_bot' };
-    expect(p.get('lark-bot', 'porygon')).toEqual(want);
+    expect(await p.refresh(a, 'beacon')).toBe(true);
+    const want = { channel: 'lark-bot', account: 'beacon', at: 7, displayName: 'Beacon', avatarUrl: 'https://cdn.example/a.png', userId: 'ou_bot' };
+    expect(p.get('lark-bot', 'beacon')).toEqual(want);
     next = new Error('token');
-    expect(await p.refresh(a, 'porygon')).toBe(false);
+    expect(await p.refresh(a, 'beacon')).toBe(false);
     next = undefined;
-    expect(await p.refresh(a, 'porygon')).toBe(true);
-    expect(p.get('lark-bot', 'porygon')).toEqual(want);
-    expect(p.list([{ channel: 'lark-bot', account: 'porygon' }, { channel: 'lark-bot' }, { channel: 'mail', account: 'x' }])).toEqual([want]);
+    expect(await p.refresh(a, 'beacon')).toBe(true);
+    expect(p.get('lark-bot', 'beacon')).toEqual(want);
+    expect(p.list([{ channel: 'lark-bot', account: 'beacon' }, { channel: 'lark-bot' }, { channel: 'mail', account: 'x' }])).toEqual([want]);
     // Kept in the store: a new instance has it at once.
-    expect(new ChannelProfiles({ store, log: () => {} }).get('lark-bot', 'porygon')).toEqual(want);
+    expect(new ChannelProfiles({ store, log: () => {} }).get('lark-bot', 'beacon')).toEqual(want);
     expect(await p.refresh(adapter('mail'), 'x')).toBe(false);
   });
 

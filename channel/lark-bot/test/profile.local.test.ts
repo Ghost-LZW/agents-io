@@ -8,10 +8,10 @@ describe('profile', () => {
   it('reads the app name, avatar and open_id from /bot/v3/info', async () => {
     const lark = new FakeLark();
     const adapter = new LarkBotAdapter(cfg, { deps: lark.deps });
-    expect(await adapter.profile('default')).toEqual({ displayName: 'Porygon', avatarUrl: 'https://cdn.example/avatar/porygon.png', userId: 'ou_bot' });
-    lark.botName = 'Porygon2';
+    expect(await adapter.profile('default')).toEqual({ displayName: 'Beacon', avatarUrl: 'https://cdn.example/avatar/beacon.png', userId: 'ou_bot' });
+    lark.botName = 'Beacon2';
     lark.botAvatar = undefined;
-    expect(await adapter.profile('default')).toEqual({ displayName: 'Porygon2', userId: 'ou_bot' });
+    expect(await adapter.profile('default')).toEqual({ displayName: 'Beacon2', userId: 'ou_bot' });
   });
 
   it('rejects when Lark answers an error, so the host keeps what it had', async () => {

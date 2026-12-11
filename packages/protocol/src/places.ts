@@ -47,7 +47,7 @@ export type ChannelPlace = Static<typeof ChannelPlace>;
 /**
  * A channel account as the platform has it (`accounts` of `rules.list` and `items.list`, the `channels` of `status`):
  * the deployment's own bot or person there, from the channel's last `ChannelAdapter.profile` answer, so a client shows
- * "Lark · Porygon" with its avatar rather than the config's account id. Listed only once a channel answered.
+ * "Lark · Beacon" with its avatar rather than the config's account id. Listed only once a channel answered.
  */
 export const ChannelAccountProfile = Type.Composite([
   Type.Object({

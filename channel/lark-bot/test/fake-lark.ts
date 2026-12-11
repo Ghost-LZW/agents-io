@@ -44,8 +44,8 @@ export class FakeLark {
   readonly log: string[] = [];
   botOpenId = 'ou_bot';
   /** The app's name and avatar `/bot/v3/info` answers. */
-  botName: string | undefined = 'Porygon';
-  botAvatar: string | undefined = 'https://cdn.example/avatar/porygon.png';
+  botName: string | undefined = 'Beacon';
+  botAvatar: string | undefined = 'https://cdn.example/avatar/beacon.png';
   /** Messages other users sent, as `message.get` returns them (including merged-forward children). */
   readonly foreign = new Map<string, LarkMessageItem | LarkMessageItem[]>();
   /** `${messageId}/${fileKey}` → resource bytes and headers (`messageResource.get`). */
