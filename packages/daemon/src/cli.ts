@@ -193,7 +193,7 @@ local ends (as the local principal)
                 timer add <target> <delay> <note…> [--id <id>] | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
-                                                                       pane typing (line/observed input) requires echo-proved consent from inside that pane)
+                                                                       pane typing (line/observed input): no consent for your own listener, else echo-proved from inside that pane)
   aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer> | --pass-on) [--note <text>] [--json]
                                                                       (answers an open request as owner, or as a delegated agent session under a rule grant;
                                                                        --always: owner-only allow for the rest of the session; --pass-on: delegated agent

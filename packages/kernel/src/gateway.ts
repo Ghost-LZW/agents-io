@@ -13625,7 +13625,7 @@ ${a.summary}` }],
     }
     if (this.hasObservedTerminal(target)) {
       // A terminal the host follows takes rule items, `answer` or `observe`, as it takes any item:
-      // pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
+      // pending for `listen.next` pull or a consenting pane listener (self-made or echo-proved) (`RF-17`).
       return 'deferred';
     }
     let lane: Lane;
@@ -14041,7 +14041,7 @@ ${a.summary}` }],
   }
 
   /**
-   * Deliver ONE framed single line (≤ 200 chars) to an echo-consented observed pane through the
+   * Deliver ONE framed single line (≤ 200 chars) to a consenting observed pane (a listener it added for itself, or echo-proved) through the
    * checked OV-4 pane input path (never raw keystrokes, never queued behind a running turn:
    * if busy/offline/blocked, returns `'deferred'` so items stay queued until the pane is idle).
    * Uses a deterministic `inputId`, atomic `CommandHooks.decided`, and `listenPaneLine: true`
