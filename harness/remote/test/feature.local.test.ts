@@ -990,4 +990,68 @@ describe('feature module executors (host-executor §4.1)', () => {
     await vi.waitFor(() => expect(reopenedDriven).toEqual([drivenKey, drivenKey]));
     expect(openedObserve).toEqual([]);
   });
+
+  it('re-follows an ended adopted session whose conversation is resumed in a new terminal under the default ask policy, on any mux #RS-10', async () => {
+    const { k } = kernel();
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          opened.push(sk);
+        },
+      },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-resume', 'r'.repeat(22));
+    // An adopted session whose terminal exited, and one the owner forgot.
+    const endedKey = `observe:${machineId}/nat-res-1`;
+    host.adoptObserved({ sessionKey: endedKey, machineId, harness: 'observe-claude', nativeId: 'nat-res-1', by: 'owner (cli)' });
+    host.observeEnded(endedKey, 'ended');
+    const forgotKey = `observe:${machineId}/nat-forgot-2`;
+    host.adoptObserved({ sessionKey: forgotKey, machineId, harness: 'observe-claude', nativeId: 'nat-forgot-2', by: 'owner (cli)' });
+    host.observeEnded(forgotKey, 'forgotten');
+    expect(host.observeRow(endedKey)?.ended_at).not.toBeNull();
+
+    const entry = (ref: string, nativeId: string, where: ExecObserved['where']): ExecObserved => ({
+      ref,
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      nativeId,
+      bound: true,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where,
+      state: 'idle',
+      input: 'pane',
+    });
+    const link = new FakeLink(host, machineId);
+    link.connect(
+      hello({
+        exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] },
+        observed: [
+          // Resumed in a plain terminal: no mux gate applies to a conversation that already has a session.
+          entry('d_res_1', 'nat-res-1', { mux: 'none', terminal: 'iTerm2' }),
+          entry('d_forgot_2', 'nat-forgot-2', { mux: 'herdr', server: 'default', pane: 'w1:p2' }),
+          entry('d_new_3', 'nat-new-3', { mux: 'herdr', server: 'default', pane: 'w1:p3' }),
+        ],
+        observedRev: 1,
+      }),
+    );
+    host.becameLive(link);
+
+    await vi.waitFor(() => expect(opened).toEqual([endedKey]));
+    expect(host.observeRow(endedKey)?.ended_at ?? null).toBeNull();
+    expect(host.observeRow(endedKey)?.adopted_by).toBe('auto (re-follow)');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toEqual([endedKey]);
+    expect(host.observeRow(forgotKey)?.forgotten_at).not.toBeNull();
+    expect(host.observeRow(`observe:${machineId}/nat-new-3`)).toBeUndefined();
+  });
 });
