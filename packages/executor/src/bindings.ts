@@ -99,7 +99,7 @@ import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { isConversationEndNotice } from './observe/conversation.js';
-import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
+import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type CloseTarget, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
 import { readObservedItemDiff } from './observe/item-diff.js';
@@ -1286,18 +1286,25 @@ export class HostRuntime {
   }
 
   /**
-   * Whether a live process of a tab's journaled pid runs what agents-io launched there (§5.7): its
-   * launcher (`pane-launch`), or the harness (Claude Code by its command line or the instance's
-   * executable, or the registry file of that pid with the same start). Never a shell.
+   * Whether a live process of a close target's pid runs the session's harness (§5.7): in a tab
+   * agents-io opened, its launcher (`pane-launch`) too; the harness by its command line or the
+   * instance's executable, or the registry file of that pid with the same start; a process a person
+   * started (`held`), else by what the driver proves it holds (`proveProcess`). Never a shell.
    */
-  private launchedIn(t: TabRecord, pid: number, command: string, startSec: number): boolean {
-    if (/(^|\s)pane-launch(\s|$)/.test(command)) return true;
+  private async launchedIn(t: CloseTarget, pid: number, command: string, startSec: number): Promise<boolean> {
+    if (!t.held && /(^|\s)pane-launch(\s|$)/.test(command)) return true;
     const b = this.journal.bindings.get(t.bid);
     const inst = b ? this.cfg.instances.get(b.harness) : undefined;
     const driver = this.driverForTab(t, inst);
     if (!driver) return harnessOf(command) !== undefined;
     const dirs = driver.dataDirs(inst, this.paneDeps!.env, this.paneDeps!.settings);
-    return driver.matchesLaunched(command, pid, startSec, dirs, inst);
+    if (driver.matchesLaunched(command, pid, startSec, dirs, inst)) return true;
+    if (!t.held || !inst) return false;
+    const server = t.pane ? await this.paneDeps!.herdr.check(t.server).catch(() => undefined) : undefined;
+    const proof = await driver
+      .proveProcess({ pid, startSec, dirs, inst, herdr: this.paneDeps!.herdr, ...(server?.ok ? { server: server.server, paneId: t.pane } : {}) })
+      .catch(() => undefined);
+    return proof?.nativeId !== undefined;
   }
 
   /** The live pane session of a binding, if this process follows one. */
@@ -1359,9 +1366,9 @@ export class HostRuntime {
     };
   }
 
-  /** `herdr w1:p3` of a tab, its server named when not the default. */
+  /** `herdr w1:p3` of a tab, its server named when not the default; a held terminal outside herdr: `its terminal`. */
   private static tabWhere(t: { server: string; pane: string }, pane = t.pane): string {
-    return `herdr ${t.server !== 'default' ? `${t.server} ` : ''}${pane}`;
+    return pane ? `herdr ${t.server !== 'default' ? `${t.server} ` : ''}${pane}` : 'its terminal';
   }
 
   /** The hook point (§5.7): `session.closing`, class A, before any signal; names only (PL-1). */
@@ -1372,22 +1379,25 @@ export class HostRuntime {
       level: 'detail',
       audience: 'status',
       durability: 'durable',
-      body: { t: 'session.closing', why, ...(by !== undefined ? { by } : {}), transcript: { instance: b.harness, ...(nativeId !== undefined ? { nativeId } : {}) }, pane: { mux: 'herdr', server: t.server, id: pane } },
+      body: { t: 'session.closing', why, ...(by !== undefined ? { by } : {}), transcript: { instance: b.harness, ...(nativeId !== undefined ? { nativeId } : {}) }, ...(pane ? { pane: { mux: 'herdr', server: t.server, id: pane } } : {}) },
     } as HarnessEvent);
     this.flushNow();
   }
 
   /** A close's answer from how it ended (a copy of the command after a restart gets it too). */
   private closeOutcome(c: CloseRecord, t?: { server: string; pane: string }): { ok: true; value: unknown } | { ok: false; error: ExecError } {
-    const at = t ?? this.journal.tabs.get(tabKey(c.bid, c.tab));
+    const at = t ?? c.held ?? this.journal.tabs.get(tabKey(c.bid, c.tab));
     const where = at ? HostRuntime.tabWhere(at) : 'its herdr tab';
-    const pane = at ? { pane: at.pane, server: at.server } : {};
+    const pane = at?.pane ? { pane: at.pane, server: at.server } : {};
+    // The tab step (decision 68): a terminal agents-io did not open is kept; its own is closed once the agent ended.
+    const tab = c.held ? { tab: 'kept' as const } : {};
     const d = c.done;
-    if (!d) return { ok: true, value: { state: 'closing', ...pane } };
+    if (!d) return { ok: true, value: { state: 'closing', ...pane, ...tab } };
     switch (d.result) {
       case 'closed':
       case 'gone':
-        return { ok: true, value: { state: 'closed', ...pane } };
+      case 'ended':
+        return { ok: true, value: { state: 'closed', ...pane, tab: c.held ? 'kept' : 'closed' } };
       case 'abandoned':
         return { ok: false, error: execError('unknown', `the executor restarted before this close ended the agent in ${where}; nothing was ended: close it again`) };
       case 'kept':
@@ -1400,24 +1410,31 @@ export class HostRuntime {
   }
 
   /**
-   * `paneClose` (§5.7): the own check, the refusals, `close` (fsync) and `session.closing`, the
-   * clean end, the pane close. Never a tab this executor did not open, never a process it did not
-   * launch; never the harness's transcript.
+   * `paneClose` (§5.7), in two steps each decided by a fact about what it acts on (decision 68):
+   * the agent, wherever it runs in a terminal (a tab this executor opened, a person's it follows, one
+   * it adopted: `heldTerminal`), under the same proof of its process, the same refusals, `close`
+   * (fsync) and `session.closing`, the same clean end; then the pane close, only of a tab this
+   * executor's journal proves it opened (the own check). Never a tab it did not open, never a
+   * process it did not prove the session's; never the harness's transcript.
    */
   private async paneClose(c: ExecPaneCloseCmd, b: BindingState | undefined): Promise<ExecRes> {
     const refuse = (error: ExecError): ExecRes => (b ? this.result(b, c, { ok: false, error }) : { t: 'res', cid: c.cid, ok: false, error });
+    const headless = 'its agent runs in no terminal on this machine (it runs headless); nothing was closed';
     if (!b) return refuse(execError('pane_unsupported', `no binding ${c.bid} on this machine; nothing was closed`, { reason: 'headless' }));
     const d = this.paneDeps;
-    if (!d || !b.open.pane) return refuse(execError('pane_unsupported', 'this session does not run in a herdr tab agents-io opened; nothing was closed', { reason: 'headless' }));
+    if (!d) return refuse(execError('pane_unsupported', `${headless} (this executor runs no herdr panes)`, { reason: 'headless' }));
     // A copy of a close an earlier process journaled: how it ended, never run again.
     const prior = this.journal.closes.get(c.cid);
     if (prior) return this.result(b, c, this.closeOutcome(prior));
+    // The agent runs in a terminal agents-io did not open: ended there, its tab kept. (A `tab` names one of agents-io's own starts.)
+    if (c.tab === undefined) {
+      const held = this.heldTerminal(b);
+      if (held === 'unknown') return refuse(execError('pane_unsupported', `the agent in ${this.paneWhere(b.bid)} runs in a terminal agents-io did not open, and which process it is was never journaled; nothing was ended: end it there`, { reason: 'unproven' }));
+      if (held) return this.closeHeld(c, b, held);
+    }
+    if (!b.open.pane) return refuse(execError('pane_unsupported', headless, { reason: 'headless' }));
     const p = this.journal.panes.get(b.bid);
     const tabCid = c.tab ?? p?.cid;
-    // The binding's terminal now was started there by another hand (a follow of a person's): never closed. (A `tab` names
-    // one of agents-io's own starts, in `journal.tabs`, which a hand's terminal never is; the own check below proves it.)
-    if (c.tab === undefined && this.isHandPane(b.bid))
-      return refuse(execError('pane_unsupported', `the agent in ${this.paneWhere(b.bid)} was started there by another hand; agents-io closes only the tabs it opened itself, nothing was closed`, { reason: 'not_ours' }));
     const t = tabCid !== undefined ? this.journal.tabs.get(tabKey(b.bid, tabCid)) : undefined;
     if (!t) {
       if (c.tab === undefined) this.deleteSessionToken(b.bid);
@@ -1449,15 +1466,103 @@ export class HostRuntime {
   }
 
   /**
+   * The terminal agents-io did not open where a binding's agent runs now (decision 68), as a `held`
+   * close target: the person's herdr pane a pane binding follows (its `hand` record: pid and start),
+   * or the terminal an observe binding adopted (its cursor's `owner` `pid:<pid>:<start>` and pane).
+   * Undefined: it runs in a tab this executor opened, or in none; `unknown`: it follows a person's
+   * pane whose process was never journaled (never guessed).
+   */
+  private heldTerminal(b: BindingState): CloseTarget | 'unknown' | undefined {
+    const p = this.journal.panes.get(b.bid);
+    const kind = this.cfg.instances.get(b.harness)?.kind;
+    const target = (pid: number, start: number | undefined, at: { server?: string; pane?: string; terminal?: string } | undefined): CloseTarget => ({
+      bid: b.bid,
+      cid: `held:${pid}:${start ?? ''}`,
+      server: at?.server ?? '',
+      pane: at?.pane ?? '',
+      ...(at?.terminal ? { terminal: at.terminal } : {}),
+      tab: '',
+      pid,
+      ...(start !== undefined ? { start } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      held: true,
+    });
+    if (p?.hand) return target(p.hand.pid, p.hand.start, p.hand);
+    if (this.isHandPane(b.bid)) return 'unknown';
+    if (!this.isObserve(b.harness) || b.ended) return undefined;
+    const owner = /^pid:(\d+):(\d+)$/.exec(b.obs?.owner ?? '');
+    if (!owner) return undefined;
+    const at = b.obs?.pane;
+    return target(Number(owner[1]), Number(owner[2]), at ? { server: at.server, pane: at.id, ...(at.terminal ? { terminal: at.terminal } : {}) } : undefined);
+  }
+
+  /**
+   * Step 1 alone (decision 68): end the agent in a terminal agents-io did not open, under the same
+   * proof of its process (`liveOurs`), the same refusals (its followed session's, else its registry
+   * and one read of its screen), `close` (fsync) with `held`, `session.closing`, and the same clean
+   * end (`endProcess`). Its tab is never closed: the person's shell holds it again (`tab: "kept"`).
+   */
+  private async closeHeld(c: ExecPaneCloseCmd, b: BindingState, t: CloseTarget): Promise<ExecRes> {
+    const refuse = (error: ExecError): ExecRes => this.result(b, c, { ok: false, error });
+    const where = HostRuntime.tabWhere(t);
+    const pane = t.pane ? { pane: t.pane } : {};
+    const pending = this.pendingClose(b.bid, t.cid);
+    if (pending) return this.result(b, c, this.closeOutcome(pending));
+    const deps = this.closeDeps();
+    if (!(await liveOurs(deps, t))) {
+      if (t.pid !== undefined && (await deps.alive(t.pid)))
+        return refuse(execError('pane_unsupported', `the process the agent in ${where} ran as (pid ${t.pid}) is not that agent any more; nothing was ended`, { reason: 'unproven', ...pane }));
+      return this.result(b, c, { ok: true, value: { state: 'not_running', ...(t.pane ? { pane: t.pane, server: t.server } : {}) } });
+    }
+    let own: Extract<Own, { ours: 'live' }> | undefined;
+    if (t.pane) {
+      const checked = await this.paneDeps!.herdr.check(t.server);
+      if (!checked.ok) return refuse(execError('herdr_unavailable', `${checked.message} on this machine; nothing was ended`, { reason: 'not_running' }));
+      own = { ours: 'live', server: checked.server, pane: t.pane, terminal: t.terminal ?? '', moved: false };
+    }
+    const session = this.journal.panes.get(b.bid)?.hand ? this.paneSessionOf(b.bid) : undefined;
+    const r = session ? await session.closeRefusal(c.force === true, c.cid) : await this.unfollowedRefusal(b, t, own, c.force === true);
+    if (r) return refuse(execError(r.code, r.message, pane));
+    const held = { server: t.server, pane: t.pane, ...(t.terminal ? { terminal: t.terminal } : {}), ...(t.kind !== undefined ? { kind: t.kind } : {}) };
+    this.journal.append({ k: 'close', bid: b.bid, cid: c.cid, tab: t.cid, why: c.why, ...(c.by !== undefined ? { by: c.by } : {}), pid: t.pid!, start: t.start!, ...(c.force ? { force: true as const } : {}), held }, true);
+    this.deleteSessionToken(b.bid);
+    this.emitClosing(b, t, t.pane, c.why, c.by);
+    return this.result(b, c, await this.runClose(this.journal.closes.get(c.cid)!, t, c.force === true));
+  }
+
+  /** The `held` close target of a journaled close (its process and terminal), for a restart that goes on with it. */
+  private static heldOf(rec: CloseRecord): CloseTarget | undefined {
+    if (!rec.held) return undefined;
+    const { server, pane, terminal, kind } = rec.held;
+    return { bid: rec.bid, cid: rec.tab, server, pane, ...(terminal ? { terminal } : {}), tab: '', ...(rec.pid !== undefined ? { pid: rec.pid } : {}), ...(rec.start !== undefined ? { start: rec.start } : {}), ...(kind !== undefined ? { kind } : {}), held: true };
+  }
+
+  /**
+   * The requested `held` close that ended (or is ending) the process a binding's terminal ran
+   * (decision 68): its session's end is that close, said so, not an exit. Matched by that process
+   * (pid and start), never one that ended nothing (`abandoned`, `step: "process"`).
+   */
+  private heldCloseOf(b: BindingState): CloseRecord | undefined {
+    const hand = this.journal.panes.get(b.bid)?.hand;
+    const owner = /^pid:(\d+):(\d+)$/.exec(b.obs?.owner ?? '');
+    const proc = hand ? { pid: hand.pid, start: hand.start } : owner ? { pid: Number(owner[1]), start: Number(owner[2]) } : undefined;
+    if (!proc) return undefined;
+    let last: CloseRecord | undefined;
+    for (const c of this.journal.closes.values())
+      if (c.bid === b.bid && c.held && c.pid === proc.pid && (proc.start === undefined || c.start === undefined || Math.abs(c.start - proc.start) <= 1) && c.done?.result !== 'abandoned' && c.done?.step !== 'process') last = c;
+    return last;
+  }
+
+  /**
    * A live agent of ours that this process does not follow (an earlier start's launcher, a binding
    * the host stopped following): its registry's `busy` and one read of its screen decide, as for a
    * followed one; a launcher (agents-io's own failure text) is not read. `force` passes.
    */
-  private async unfollowedRefusal(b: BindingState, t: TabRecord, own: Extract<Own, { ours: 'live' }>, force: boolean): Promise<{ code: 'session_busy' | 'input_pending'; message: string } | undefined> {
+  private async unfollowedRefusal(b: BindingState, t: CloseTarget, own: Extract<Own, { ours: 'live' }> | undefined, force: boolean): Promise<{ code: 'session_busy' | 'input_pending'; message: string } | undefined> {
     if (force || t.pid === undefined) return undefined;
     const stat = await this.closeDeps().proc(t.pid);
-    if (stat && /(^|\s)pane-launch(\s|$)/.test(stat.command)) return undefined;
-    const where = HostRuntime.tabWhere(t, own.pane);
+    if (!t.held && stat && /(^|\s)pane-launch(\s|$)/.test(stat.command)) return undefined;
+    const where = HostRuntime.tabWhere(t, own?.pane ?? t.pane);
     const inst = this.cfg.instances.get(b.harness);
     const driver = this.driverForTab(t, inst);
     if (inst && driver) {
@@ -1470,13 +1575,13 @@ export class HostRuntime {
           dirs: this.paneDirs(inst, driver),
           inst,
           herdr: this.paneDeps!.herdr,
-          server: own.server,
-          paneId: own.pane,
+          ...(own ? { server: own.server, paneId: own.pane } : {}),
         })
         .catch(() => undefined);
       if (proof?.status === 'busy') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
     }
-    const text = await this.paneDeps!.herdr.read(own.server, own.pane);
+    // A terminal outside herdr: its screen cannot be read here, so it may hold typed text.
+    const text = own ? await this.paneDeps!.herdr.read(own.server, own.pane) : undefined;
     const screenKind = driver ? driver.screenKind(inst) : 'claude-code';
     const sc = text === undefined ? undefined : readScreen(screenKind, text);
     if (sc?.kind === 'idle' && sc.box === '') return undefined;
@@ -1484,8 +1589,8 @@ export class HostRuntime {
     return { code: 'input_pending', message: `someone may be typing in ${where} (${sc?.kind === 'idle' ? 'there is text in its input box' : sc?.kind === 'dialog' ? 'a dialog is open there' : 'its screen could not be read'}); close with --force to discard it` };
   }
 
-  /** Steps 4-5 of a journaled close: end the process (SIGTERM, `close.sig` first), then close its pane. */
-  private async runClose(rec: CloseRecord, t: TabRecord, force: boolean): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
+  /** Steps 4-5 of a journaled close: end the process (SIGTERM, `close.sig` first), then close its pane (a `held` terminal's never). */
+  private async runClose(rec: CloseRecord, t: CloseTarget, force: boolean): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
     const deps = this.closeDeps();
     if (t.pid !== undefined && (await liveOurs(deps, t))) {
       const session = this.journal.panes.get(rec.bid)?.cid === t.cid ? this.paneSessionOf(rec.bid) : undefined;
@@ -1495,10 +1600,10 @@ export class HostRuntime {
         quiet: this.quietOf(t, session),
         sig: (sig) => this.journal.append({ k: 'close.sig', bid: rec.bid, cid: rec.cid, sig }, true),
       });
-      if (ended === 'not_ours') {
-        this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'kept', step: 'process', why: 'its process is not what agents-io launched any more' }, true);
-        this.closeNotice(rec.bid, `the close of ${HostRuntime.tabWhere(t)} ended nothing: its process is not what agents-io launched any more; the tab stays open`);
-        return { ok: false, error: execError('pane_unsupported', `${HostRuntime.tabWhere(t)} was opened by agents-io, but it cannot prove it its own now: its process is not what agents-io launched any more; nothing was ended`, { reason: 'unproven' }) };
+      if (ended === 'unproven') {
+        this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'kept', step: 'process', why: 'its process is not the session\'s agent any more' }, true);
+        this.closeNotice(rec.bid, `the close of ${HostRuntime.tabWhere(t)} ended nothing: its process is not the session's agent any more; the tab stays open`);
+        return { ok: false, error: execError('pane_unsupported', `${HostRuntime.tabWhere(t)}: agents-io cannot prove its process the session's agent now; nothing was ended`, { reason: 'unproven' }) };
       }
       if (ended === 'alive') {
         // Left to its end: the pane closes once it ended (watched here), the session ends as an exit does.
@@ -1509,8 +1614,12 @@ export class HostRuntime {
     return this.finishClose(rec, t);
   }
 
-  /** Step 5: the own check again and the pane close, then `close.done`. */
-  private async finishClose(rec: CloseRecord, t: TabRecord): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
+  /** Step 5: the own check again and the pane close, then `close.done`; a `held` terminal stays (`ended`). */
+  private async finishClose(rec: CloseRecord, t: CloseTarget): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
+    if (t.held) {
+      this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'ended' }, true);
+      return this.closeOutcome(this.journal.closes.get(rec.cid)!);
+    }
     const r = await closePane(this.closeDeps(), t);
     this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: r.result, ...(r.result === 'failed' ? { step: 'tab' as const } : {}), ...(r.why !== undefined ? { why: r.why } : {}) }, true);
     if (r.result === 'kept' || r.result === 'failed') this.log('warn', `close ${rec.cid}: ${HostRuntime.tabWhere(t, r.pane)} stayed open: ${r.why ?? r.result}`);
@@ -1518,7 +1627,7 @@ export class HostRuntime {
   }
 
   /** A close whose process outlived the wait (or an earlier process's, after its signal): its pane closes once it ended; given up after the wait again. */
-  private watchClose(rec: CloseRecord, t: TabRecord): void {
+  private watchClose(rec: CloseRecord, t: CloseTarget): void {
     const deps = this.closeDeps();
     const until = Date.now() + this.paneDeps!.settings.closeWaitMs;
     const tick = async () => {
@@ -1529,8 +1638,8 @@ export class HostRuntime {
       if (ours) {
         if (Date.now() < until) return void this.closeTimers.set(rec.cid, setTimeout(run, 1000).unref());
         this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'failed', step: 'process' }, true);
-        this.log('warn', `close ${rec.cid}: the agent in ${HostRuntime.tabWhere(t)} did not end; its tab stays`);
-        this.closeNotice(rec.bid, `the close of ${HostRuntime.tabWhere(t)} gave up: the agent did not end after it was asked to; it still runs there and its tab stays (close it again with --force, or end it there)`);
+        this.log('warn', `close ${rec.cid}: the agent in ${HostRuntime.tabWhere(t)} did not end; it stays`);
+        this.closeNotice(rec.bid, `the close of ${HostRuntime.tabWhere(t)} gave up: the agent did not end after it was asked to; it still runs there (close it again with --force, or end it there)`);
         return;
       }
       void this.finishClose(rec, t).catch((e: unknown) => this.log('error', `close ${rec.cid}: ${e instanceof Error ? e.message : String(e)}`));
@@ -1726,7 +1835,7 @@ export class HostRuntime {
         this.armExitClose(rec);
         continue;
       }
-      const t = this.journal.tabs.get(tabKey(rec.bid, rec.tab));
+      const t = HostRuntime.heldOf(rec) ?? this.journal.tabs.get(tabKey(rec.bid, rec.tab));
       if (!rec.sig || !t) {
         this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: rec.sig ? 'gone' : 'abandoned' }, true);
         // `aio exec panes clean`'s own closes (no session asked, nothing to end) say nothing to a session.
@@ -1878,16 +1987,16 @@ export class HostRuntime {
    * holds for the terminal is sent again), never `closed`; not yet, why, once, the binding kept for
    * its next try; no conversation to start again: false (the caller ends it).
    */
-  private observeExitedNow(b: BindingState): boolean {
+  private observeExitedNow(b: BindingState, said = 'the terminal agent exited'): boolean {
     const again = this.observedAgain(b);
     if (!again.ok && again.gone) return false;
     const note = (message: string) => this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });
     if (again.ok) {
-      note(`the terminal agent exited; the next message starts it again in a new herdr tab (${again.hint})`);
+      note(`${said}; the next message starts it again in a new herdr tab (${again.hint})`);
       this.emit(b, { ts: Date.now(), level: 'debug', audience: 'status', durability: 'durable', body: { t: 'session.state', state: 'idle' } });
     } else if (this.observeExited.get(b.bid) !== again.why) {
       this.observeExited.set(b.bid, again.why);
-      note(`the terminal agent exited; it cannot start again here yet: ${again.why}`);
+      note(`${said}; it cannot start again here yet: ${again.why}`);
     }
     return true;
   }
@@ -3808,15 +3917,20 @@ export class HostRuntime {
     // An observed terminal agent exited: its session drained the transcript and ended its own turn (§3.4).
     const pane = this.paneInstances.has(instance);
     const closed = pane ? this.closeOf(bid) : undefined;
+    // Its agent was ended by a close in a terminal agents-io did not open (decision 68): said so; that terminal stays.
+    const heldClose = !closed && (pane || this.isObserve(instance)) && live.closeMessage === undefined ? this.heldCloseOf(b) : undefined;
+    const heldSaid = heldClose ? `ended the agent in ${HostRuntime.tabWhere(heldClose.held!)} (asked ${heldClose.by ? `by ${heldClose.by}` : `by ${heldClose.why}`}); the terminal stays, it is yours` : undefined;
     const ended = this.paneEnded.get(bid);
     this.paneEnded.delete(bid);
     const reason = live.closeMessage ?? (this.isObserve(instance)
       ? 'the terminal agent exited'
       : closed
         ? `closed ${this.paneWhere(bid)} (asked ${closed.by ? `by ${closed.by}` : `by ${closed.why}`}); nothing is deleted: the next message starts it again in a new tab`
-        : pane
-          ? `the agent in ${this.paneWhere(bid)} ${this.paneHere.get(bid) ? 'exited' : 'did not start'}`
-          : undefined);
+        : heldSaid
+          ? `${heldSaid}; nothing is deleted: the next message starts it again in a new tab`
+          : pane
+            ? `the agent in ${this.paneWhere(bid)} ${this.paneHere.get(bid) ? 'exited' : 'did not start'}`
+            : undefined);
     // It exited by itself after it was up (§5.7): its tab closes after the grace, when it ended cleanly.
     if (pane && !closed && ended?.how === 'exited') this.exitClose(b, ended);
     // Its terminal left this conversation (decision 68): the process and its tab are the new conversation's now, never ended by this binding's close.
@@ -3845,7 +3959,7 @@ export class HostRuntime {
       });
     }
     // An observed terminal agent that exited (not one that left its conversation): startable again (decision 68), never closed.
-    if (this.isObserve(instance) && live.closeMessage === undefined && this.observeExitedNow(b)) return void this.wake(bid);
+    if (this.isObserve(instance) && live.closeMessage === undefined && this.observeExitedNow(b, heldSaid)) return void this.wake(bid);
     const ending = this.isObserve(instance) && live.closeMessage === undefined ? GONE_EXIT : reason;
     this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: ending ?? 'the harness session on this machine ended' } }, { reason: ending ?? 'harness exited' });
     this.wake(bid);

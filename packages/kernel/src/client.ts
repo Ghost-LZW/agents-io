@@ -935,8 +935,8 @@ export class LocalClient {
   }
 
   /**
-   * End the agent agents-io started in a herdr tab for a session and close that tab (`session.close`,
-   * feature `session.close`): `force` stops a running turn first and closes over typed text. A
+   * End a session's agent in the terminal it runs in, closing that tab only when agents-io opened it
+   * (`session.close`, feature `session.close`): `force` stops a running turn first and closes over typed text. A
    * refusal throws a `CommandError` with its code and `detail`.
    */
   async closeSession(sessionKey: string, o: { force?: boolean } = {}): Promise<SessionCloseAnswer> {

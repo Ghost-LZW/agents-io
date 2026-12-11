@@ -12,9 +12,9 @@
 /bypass [on|off|default] — show or set Codex permissions for owner turns
 /compact — compact the harness context (Claude Code)
 /past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)
-/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its herdr tab closes too unless --keep-open); your next message here brings it back
+/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its agent ends too, and a herdr tab agents-io opened closes, unless --keep-open); your next message here brings it back
 /rename <title> | --clear — set or clear this session’s title
-/close [--force] — end this topic’s agent that agents-io started in a herdr tab and close that tab (nothing deleted); your next message here starts it again in a new tab
+/close [--force] — end this topic’s agent in the terminal it runs in, closing that tab only if agents-io opened it (nothing deleted); your next message here starts it again in a new tab
 /tui — how to open this session in the harness’s own terminal UI
 /run <agent> <text> — start a task run; its card shows up here and you are told here when it ends
 /waits [stop|resume <id>] — the runs and sessions you wait on, your unread notices; stop or resume one

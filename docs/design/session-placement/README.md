@@ -2631,8 +2631,8 @@ snapshot (`pane/close.ts`):
   whose command ended) **(check what herdr 0.9.3 says: an exited flag in `pane list`, an id or pid
   and start in `session list`)**;
 - `gone`: not `live`, and herdr lists no pane under that terminal id: nothing to close;
-- `not_ours` with why: anything else (a shell or another process at the pane's root, another
-  server identity);
+- `no` with why: anything else (a shell or another process at the pane's root, another server
+  identity): `unproven`, never closed;
 - herdr not answering, or an answer that cannot be read: `herdr_unavailable`, never "no process".
 
 Only `pane close <pane>` is ever sent, with the pane id from the same snapshot; herdr closes a tab
@@ -2648,9 +2648,13 @@ Stop; a `startTurn` behind it waits, and one that comes while a close is pending
 (`input_unavailable`: "herdr w1:p3 is being closed"), so no second process starts on the native id
 while the old one ends.
 
-1. **Refusals, before anything is touched.** Not a pane binding: `pane_unsupported` (`detail.reason:
-   "headless"`). Started there by another hand, or not ours by the own check: `pane_unsupported`
-   (`not_ours`). herdr not answering: `herdr_unavailable` (no signal either). For a live harness of
+1. **Refusals, before anything is touched.** Its agent in no terminal: `pane_unsupported`
+   (`detail.reason: "headless"`). A tab the own check cannot prove its own, or a process it cannot
+   prove the session's harness: `pane_unsupported` (`unproven`). (Amended 2026-12-11, decision 68:
+   an agent in a terminal another hand opened, which the session follows or adopted, is ended the
+   same way, its process proven by its `hand` record or its cursor's `owner` (alive, the same start
+   time, running the session's harness); that terminal is never closed: the answer says `tab:
+   "kept"` and the person's shell returns.) herdr not answering: `herdr_unavailable` (no signal either). For a live harness of
    a session this process follows: a turn running (the transcript has one open, typed input under
    way (`intent` or `pasted` without its Enter), a card or the choiceless request open, the
    registry's `busy`) is `session_busy`; one read of the screen (the exact-box reader) that shows
@@ -2718,7 +2722,7 @@ answer `close.done` gives (`abandoned`: `unknown`).
   `pending`: the machine did not answer within 150 s (the link dropped, or the executor did not
   answer: it may still finish there; 150 s is above its worst case): the command is then never
   sent or resent (`abandoned` in the outbox), and `aio panes clean` shows what is left. Errors:
-  `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` | `unproven` |
+  `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless` | `unproven` |
   `executor_too_old`), `session_busy`, `input_pending`, `herdr_unavailable`, `close_failed`
   (`detail.step`), and `unreachable` for a machine away (refused, never queued: a tab closing later
   on someone's screen is a surprise), unknown, revoked, or an earlier enrolment of it (its executor
@@ -2817,8 +2821,9 @@ in one new tab, a copy of the command answered from the journal; `session_busy` 
 `input_pending` (text in the box, an unreadable screen) with nothing written or sent, `force` over
 typed text; `force` presses Escape on a working screen and SIGKILLs a stub that ignores SIGTERM
 only once its transcript is quiet; without force a stub that outlives the wait is `closing`, its
-pane closes once it ends, a message meanwhile is refused; a terminal another hand started is
-`not_ours`, a headless binding `headless`, nothing signalled; a clean exit closes after the grace,
+pane closes once it ends, a message meanwhile is refused; in a terminal another hand started its
+agent is ended and the tab kept (`tab: "kept"`, decision 68), typed text there is refused and a pid
+with another start time is never signalled; a headless binding is `headless`, nothing signalled; a clean exit closes after the grace,
 a crash keeps the tab, a terminal id given to another process on another server identity is never
 closed; a restart before the signal gives the close up (notice, nothing ended, copy `unknown`), one
 after it finishes once the agent ended with no second signal; `pane.tabs`; `aio exec panes clean`
@@ -2883,8 +2888,8 @@ one) a notice in the session says so; no new event type. (8) Taken: a close that
 `--dry-run` reads with `Journal.read` (nothing cut, created or appended). (10) Taken: a tab herdr no
 longer lists with nothing of ours running is forgotten (`tab.gone`) by `pane.tabs`, a close and
 the standalone clean-up. (11) Taken: the own check's refusal is `detail.reason: "unproven"`,
-`refused` in an archive's answer and said by the CLI and chat; `not_ours` stays for another hand's
-terminal (`skipped`). (12) Taken: `aio close` prints `<code>: <message>` on stderr. (13) **Not
+`refused` in an archive's answer and said by the CLI and chat; (amended 2026-12-11, decision 68)
+another hand's terminal is no refusal any more: its agent is ended and its tab kept. (12) Taken: `aio close` prints `<code>: <message>` on stderr. (13) **Not
 taken**: a close cannot meet a launch under way, because both run on the binding's command order
 (the close waits behind the open or message that launches); the cancel the first review asked
 for was unreachable and is gone, and `closeRefusal` answers `session_busy` should a launch ever be

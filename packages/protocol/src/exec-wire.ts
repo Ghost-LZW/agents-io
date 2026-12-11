@@ -75,9 +75,11 @@ import { ExecAgentTools } from './agent-tools.js';
  * feature `pane.close`, the command `paneClose` (cid `c:<id>`, answered `ExecPaneCloseValue`), the
  * query op `pane.tabs` (the tabs its journal says it opened, read only), the error codes
  * `session_busy`, `input_pending`, `close_failed`, `pane_unsupported` with `detail.reason`
- * `headless` | `not_ours` | `unproven`, and the durable event `session.closing` (the hook point:
- * a close began, before it ends the agent; a `notice` follows when it then ended nothing). An older
- * executor lists no `pane.close`: a host closes nothing there.
+ * `headless` | `unproven`, and the durable event `session.closing` (the hook point: a close began,
+ * before it ends the agent; a `notice` follows when it then ended nothing). An older executor lists
+ * no `pane.close`: a host closes nothing there. Newer (decision 68): `paneClose` also ends the agent
+ * in a terminal agents-io did not open (a person's a pane binding follows, or one an observe binding
+ * adopted) and keeps that tab; `ExecPaneCloseValue.tab` says which (`closed` | `kept`).
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -1114,20 +1116,26 @@ export const ExecRespondCmd = cmd('respond', { requestId: Type.String({ minLengt
 export type ExecRespondCmd = Static<typeof ExecRespondCmd>;
 
 /**
- * Feature `pane.close` (docs/design/session-placement §5.7, INVARIANTS PL-9): end the terminal UI
- * this executor launched in a herdr tab and close that tab, only after it proves the tab its own
- * (its journal's `tab.done` and `launch` records: terminal id, the pid with its start time running
- * the harness or its launcher), never a terminal it adopted or a process a person started. `why`:
- * what asked (`archive`, `close`, `clean`); `by`: who (a principal id, for the notice); `force`:
- * stop a running turn first and close over text in the input box; `tab`: one start's tab of the
- * binding (its journaled `cid`) for the clean-up, closed only with no live agent there (an exited
- * one's, or agents-io's launcher before its `exec`); a live agent there is refused `session_busy`
- * (only its session's close, without `tab`, ends it). Answered `ExecPaneCloseValue`, or refused
- * `pane_unsupported` (`detail.reason`: `headless` not in a tab agents-io opened; `not_ours` a
- * terminal another hand started; `unproven` a tab agents-io opened that its journal cannot prove
- * its own now, e.g. a shell or another process at its root), `herdr_unavailable`, `session_busy`,
- * `input_pending`, `close_failed` (`detail.step`: `process` | `tab`). Never deletes the harness's
- * transcript. Only to an executor whose `hello` lists `pane.close`.
+ * Feature `pane.close` (docs/design/session-placement §5.7, INVARIANTS PL-9): end the binding's
+ * agent in the terminal it runs in, then close that tab only if this executor opened it; each step
+ * decided by a fact about what it acts on (decision 68), never by where the session came from.
+ * The agent: the process the executor proved is the session's harness (alive, the same start time,
+ * running that harness): the one it launched in its own tab (its journal's `launch`), the one a
+ * pane binding follows in a terminal a person opened (its `hand` record), or the one an observe
+ * binding adopted (its cursor's `owner`); the same refusals and the same end (SIGTERM, a bounded
+ * SIGKILL only when forced and quiet) for each. The tab: closed only when its journal proves it
+ * opened it (`tab.done` and `launch`: terminal id, that pid with its start time); any other is
+ * kept with the person's shell in it (`ExecPaneCloseValue.tab`). `why`: what asked (`archive`,
+ * `close`, `clean`); `by`: who (a principal id, for the notice); `force`: stop a running turn first
+ * and close over text in the input box; `tab`: one start's tab of the binding (its journaled `cid`)
+ * for the clean-up, closed only with no live agent there (an exited one's, or agents-io's launcher
+ * before its `exec`); a live agent there is refused `session_busy` (only its session's close,
+ * without `tab`, ends it). Answered `ExecPaneCloseValue`, or refused `pane_unsupported`
+ * (`detail.reason`: `headless` its agent runs in no terminal here; `unproven` a process or a tab it
+ * cannot prove the session's now, e.g. a shell or another process at the root of a tab it opened,
+ * or a pid now running something else), `herdr_unavailable`, `session_busy`, `input_pending`,
+ * `close_failed` (`detail.step`: `process` | `tab`). Never deletes the harness's transcript. Only
+ * to an executor whose `hello` lists `pane.close`.
  */
 export const ExecPaneCloseCmd = cmd('paneClose', {
   why: Type.Union([Type.Literal('archive'), Type.Literal('close'), Type.Literal('clean')]),
@@ -1236,15 +1244,17 @@ export const ExecRespondValue = Type.Object({ state: Type.Union([Type.Literal('a
 export type ExecRespondValue = Static<typeof ExecRespondValue>;
 
 /**
- * `paneClose` answers this (feature `pane.close`): `closed` the agent ended and its pane is closed
- * (or herdr had removed it); `not_running` nothing of ours was left to close; `closing` the agent
- * was asked to end (SIGTERM) and has not yet: its pane closes when it ends. `pane`: herdr's pane id
- * it closed (or was in), `server` herdr's server.
+ * `paneClose` answers this (feature `pane.close`): `closed` the agent ended (and the pane of a tab
+ * it opened is closed, or herdr had removed it); `not_running` nothing of the session's was left to
+ * end; `closing` the agent was asked to end (SIGTERM) and has not yet: a tab it opened closes when it
+ * ends. `pane`: herdr's pane id it closed (or was in), `server` herdr's server. `tab`: `closed` a
+ * tab this executor opened, `kept` a terminal it did not open (a person's: their shell holds it again).
  */
 export const ExecPaneCloseValue = Type.Object({
   state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing')]),
   pane: Type.Optional(Type.String()),
   server: Type.Optional(Type.String()),
+  tab: Type.Optional(Type.Union([Type.Literal('closed'), Type.Literal('kept')])),
 });
 export type ExecPaneCloseValue = Static<typeof ExecPaneCloseValue>;
 

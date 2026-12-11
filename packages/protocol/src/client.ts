@@ -576,8 +576,8 @@ export const ClientFrame = Type.Union([
     opId: Type.Optional(OpId),
     /**
      * Feature `session.close` (docs/HOSTS.md §4.26; INVARIANTS PL-9): with `archived: true`, also end
-     * the agent agents-io started in a herdr tab for this session and close that tab (default
-     * `true`; `false` leaves it running). The archive is done first and never fails because of it:
+     * this session's agent in the terminal it runs in and close that tab when agents-io opened it
+     * (default `true`; `false` leaves it running). The archive is done first and never fails because of it:
      * the answer's `close` says what happened. Ignored when putting a session back.
      */
     close: Type.Optional(Type.Boolean()),
@@ -930,16 +930,21 @@ export const ClientFrame = Type.Union([
     { additionalProperties: false },
   ),
   /**
-   * End the agent agents-io started in a herdr tab for this session and close that tab, without
-   * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
-   * opened itself, proven by its machine's executor journal; never a terminal it adopted or a process
-   * a person started. Nothing is deleted: the session stays (and in `sessions.past`), and its next
-   * message starts the agent again with `--resume` in a new tab. Refused while a turn runs
-   * (`session_busy`) or the tab's input box holds text (`input_pending`) unless `force` (a running
-   * turn is stopped first). Value: `SessionCloseAnswer`. Who may: as `session.archive`. Errors:
-   * `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` |
-   * `executor_too_old`), `session_busy`, `input_pending`, `herdr_unavailable`, `close_failed`
-   * (`detail.step`: `process` | `tab`), `unreachable` (its machine is away: refused, never queued).
+   * End this session's agent in the terminal it runs in, without archiving (feature `session.close`,
+   * docs/HOSTS.md §4.26; INVARIANTS PL-9), in two steps, each decided by a fact about what it acts
+   * on, never by where the session came from (decision 68: one kind of session). The agent: in a
+   * herdr tab agents-io opened, in one a person opened that the session follows, or in a terminal it
+   * adopted, the same way, only once its machine's executor proved the process the session's
+   * harness (alive, the same start time, running that harness). The tab: closed only when that
+   * executor's journal proves it opened it; any other stays, with the person's shell in it
+   * (`SessionCloseAnswer.tab`: `closed` | `kept`). Nothing is deleted: the session stays (and in
+   * `sessions.past`), and its next message starts the agent again with `--resume` in a new tab.
+   * Refused while a turn runs (`session_busy`) or the input box holds text (`input_pending`) unless
+   * `force` (a running turn is stopped first). Value: `SessionCloseAnswer`. Who may: as
+   * `session.archive`. Errors: `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless`
+   * its agent runs in no terminal | `unproven` | `executor_too_old`), `session_busy`,
+   * `input_pending`, `herdr_unavailable`, `close_failed` (`detail.step`: `process` | `tab`),
+   * `unreachable` (its machine is away: refused, never queued).
    */
   Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), force: Type.Optional(Type.Boolean()) }),
   /**
@@ -1723,27 +1728,39 @@ export type SessionsPastAnswer = Static<typeof SessionsPastAnswer>;
  * answer in time (the link dropped, or its executor did not answer: it may still close there):
  * `aio panes clean` shows what is left. `pane`: the tab's pane.
  */
+/** What a close did to the tab its agent ran in (`SessionCloseAnswer.tab`, `ExecPaneCloseValue.tab`). */
+export const SessionCloseTab = Type.Union([Type.Literal('closed'), Type.Literal('kept')]);
+export type SessionCloseTab = Static<typeof SessionCloseTab>;
+
 export const SessionCloseAnswer = Type.Object(
   {
     sessionKey: Type.String(),
     state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing'), Type.Literal('pending')]),
     pane: Type.Optional(Type.Object({ mux: Type.String(), server: Type.Optional(Type.String()), id: Type.String() }, { additionalProperties: true })),
+    /**
+     * What became of the tab the agent ran in: `closed` (agents-io opened it, its journal proves it),
+     * `kept` (a terminal agents-io did not open: a person's, which their shell holds again). Absent
+     * from an older executor's answer, and when nothing ran.
+     */
+    tab: Type.Optional(SessionCloseTab),
   },
   { additionalProperties: true },
 );
 export type SessionCloseAnswer = Static<typeof SessionCloseAnswer>;
 
 /**
- * What an archive did to the session's tab (`SessionArchiveAnswer.close`, feature `session.close`):
- * a `SessionCloseAnswer`'s `state` and `pane`, or `skipped` (nothing to close: headless, or adopted
- * from another hand) or `refused` (`code` and `message` as `session.close` would refuse, also a tab
- * agents-io opened that it cannot prove its own now: `detail.reason` `unproven`). A replay of the
- * archive (`opId`) has no `close`: it closes nothing again.
+ * What an archive did to the session's agent and tab (`SessionArchiveAnswer.close`, feature
+ * `session.close`): a `SessionCloseAnswer`'s `state`, `pane` and `tab` (an adopted session's, or one
+ * following a terminal a person opened, ends its agent the same way: `tab: "kept"`), or `skipped`
+ * (nothing to end: its agent runs in no terminal, headless) or `refused` (`code` and `message` as
+ * `session.close` would refuse, also a process or tab it cannot prove the session's now:
+ * `detail.reason` `unproven`). A replay of the archive (`opId`) has no `close`: it closes nothing again.
  */
 export const SessionArchiveClose = Type.Object(
   {
     state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing'), Type.Literal('pending'), Type.Literal('skipped'), Type.Literal('refused')]),
     pane: Type.Optional(Type.Object({ mux: Type.String(), server: Type.Optional(Type.String()), id: Type.String() }, { additionalProperties: true })),
+    tab: Type.Optional(SessionCloseTab),
     code: Type.Optional(Type.String()),
     message: Type.Optional(Type.String()),
   },

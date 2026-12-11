@@ -1186,16 +1186,17 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
    * for it (a signal is recorded, never sent): SIGTERM ends it (herdr then says the pane exited)
    * unless `ignoreTerm`.
    */
-  async function up(o: StartOptions & { ignoreTerm?: boolean; registry?: 'idle' | 'busy'; reachToken?: string } = {}) {
+  async function up(o: StartOptions & { ignoreTerm?: boolean; registry?: 'idle' | 'busy'; reachToken?: string; procOf?: (pid: number) => { startSec: number; command: string } | undefined; onKill?: (pid: number) => void } = {}) {
     const p = { gone: false, start: 100 };
     const kills: [number, string][] = [];
     let f!: FakeHerdrState;
     const t = await start({
       ...o,
       alive: (pid) => (pid === process.pid ? !p.gone : (o.alive?.(pid) ?? false)),
-      proc: () => (p.gone ? undefined : { startSec: p.start, command: '/usr/local/bin/claude --session-id x' }),
+      proc: (pid) => o.procOf?.(pid) ?? (p.gone ? undefined : { startSec: p.start, command: '/usr/local/bin/claude --session-id x' }),
       kill: (pid, sig) => {
         kills.push([pid, sig]);
+        o.onKill?.(pid);
         if (o.ignoreTerm && sig === 'SIGTERM') return;
         p.gone = true;
         for (const pane of Object.values(f.terminals)) f.exited.add(pane);
@@ -1344,23 +1345,57 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(closed.e.body).toMatchObject({ message: expect.stringContaining('closed herdr w1:p2') });
   }, 20_000);
 
-  it('never a terminal it did not launch: one another hand started on its id is not_ours, nothing signalled or closed; a headless or adopted binding is pane_unsupported headless #PL-7', async () => {
+  it('a terminal another hand opened that the session follows is one kind of session (decision 68): its agent ends as in its own tab (SIGTERM to the proven pid, session.closing first, one notice) and the tab stays (tab kept); typed text refuses without force; a pid with another start time is never signalled; a headless binding is pane_unsupported headless #PL-9 #PL-7', async () => {
     const hand = process.pid + 7;
-    const t = await up({ alive: (pid) => pid === hand, held: async () => [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }] });
+    const h = { gone: false, start: 300 };
+    const t = await up({
+      alive: (pid) => pid === hand && !h.gone,
+      procOf: (pid) => (pid === hand && !h.gone ? { startSec: h.start, command: '/usr/local/bin/claude --resume x' } : undefined),
+      onKill: (pid) => {
+        if (pid === hand) h.gone = true;
+      },
+      held: async () => (h.gone ? [] : [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }]),
+    });
     t.p.gone = true;
     await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
-    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd);
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd, 'idle');
     t.herdr.terminals['term-hand'] = 'w2:p7';
     t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
     expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
-    expect(await t.host.cmd({ ...close(4, 'h1'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'not_ours' } } });
+    // The same refusals as in its own tab: text in the person's input box, without force.
+    t.herdr.boxes['w2:p7'] = 'half a thought';
+    expect(await t.host.cmd({ ...close(4, 'h0'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'input_pending', message: expect.stringContaining('herdr w2:p7') } });
+    t.herdr.boxes['w2:p7'] = '';
+    // The pid now has another start time: not the agent it followed, never signalled.
+    h.start = 900;
+    expect(await t.host.cmd({ ...close(5, 'h1'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'unproven' } } });
     expect(t.kills).toEqual([]);
+    expect(bodies(t.host).some((b) => b.t === 'session.closing')).toBe(false);
+    h.start = 300;
+    // Ended: SIGTERM to the person's agent, close.sig first; no herdr write, so the tab and its shell stay.
+    expect(await t.host.cmd({ ...close(6, 'h2'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w2:p7', server: 'default', tab: 'kept' } });
+    expect(t.kills).toEqual([[hand, 'SIGTERM']]);
     expect(herdrWrites(t.herdr)).toEqual([]);
-    // A headless binding.
+    expect(t.rt.journal.closes.get(execCid.paneClose('h2'))).toMatchObject({ why: 'archive', by: 'me', pid: hand, start: 300, sig: 'SIGTERM', held: { server: 'default', pane: 'w2:p7' }, done: { result: 'ended' } });
+    expect(bodies(t.host)).toContainEqual({ t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: t.uuid }, pane: { mux: 'herdr', server: 'default', id: 'w2:p7' } });
+    const closed = await t.host.waitFor(() => t.host.evs(B).filter((e) => e.closed).at(1));
+    expect(closed.e.body).toMatchObject({ t: 'notice', message: 'ended the agent in herdr w2:p7 (asked by me); the terminal stays, it is yours; nothing is deleted: the next message starts it again in a new tab' });
+    // A copy of the command: its stored answer, nothing signalled again.
+    expect(await t.host.cmd({ ...close(6, 'h2'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', tab: 'kept' } });
+    expect(t.kills).toHaveLength(1);
+    // The next message starts it again with --resume in one new agents-io tab, as after an exit.
+    t.p.gone = false;
+    t.p.start = 200;
+    expect(await t.host.cmd({ ...paneOpen(7, 3), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    expect(await t.host.cmd({ ...turn(8, 'turn_2', 'again'), gen: 3 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs.map((x) => x.pane)).toEqual(['w1:p2', 'w1:p3']);
+    expect(flag(t.herdr.starts[1]!.argv, '--resume')).toBe(t.uuid);
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    // A headless binding: no terminal, nothing to end.
     const H = bid('h');
     await t.host.cmd({ cid: execCid.open(H, 1, 1), n: 1, op: 'open', bid: H, gen: 1, he: 1, harness: 'fake', run });
-    expect(await t.host.cmd({ cid: execCid.paneClose('h2'), n: 2, op: 'paneClose', bid: H, gen: 1, he: 1, why: 'close' })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'headless' } } });
-  }, 20_000);
+    expect(await t.host.cmd({ cid: execCid.paneClose('h9'), n: 2, op: 'paneClose', bid: H, gen: 1, he: 1, why: 'close' })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'headless' } } });
+  }, 30_000);
 
   it('exit by itself: a clean exit closes its pane after the grace (session.closing exited); a crash (its registry left) keeps the tab; a tab whose terminal id now names another process is never closed', async () => {
     const t = await up();

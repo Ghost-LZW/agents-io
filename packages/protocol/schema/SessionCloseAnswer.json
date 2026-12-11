@@ -49,6 +49,18 @@
           "type": "string"
         }
       }
+    },
+    "tab": {
+      "anyOf": [
+        {
+          "const": "closed",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "type": "string"
+        }
+      ]
     }
   }
 }

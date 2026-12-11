@@ -25,6 +25,12 @@ import type { PaneHerdr, PaneServer } from './herdr.js';
  *
  * Only `pane close <pane>` is ever sent (herdr closes a tab with its last pane), with the pane id
  * from the same `pane list` the check read, one close at a time per herdr server.
+ *
+ * A session's agent in a terminal agents-io did not open (decision 68: a person's pane a binding
+ * follows, a terminal it adopted) is ended the same way, under the same check of its process
+ * (`liveOurs`: alive, the same start time, running the session's harness); that terminal is a
+ * `held` target, with no tab id, so the own check never takes it for agents-io's and no pane of it
+ * is ever closed: the person's shell holds it again.
  */
 
 export interface CloseDeps {
@@ -33,11 +39,21 @@ export interface CloseDeps {
   alive(pid: number): boolean | Promise<boolean>;
   /** `ps` of the pid: its start time (epoch seconds) and command line (asynchronous, as `alive`). */
   proc(pid: number): ProcStat | undefined | Promise<ProcStat | undefined>;
-  /** Whether `command` (the process `pid` with start `startSec`) is what agents-io launched in `t`: its harness, or its launcher. */
-  launched(t: TabRecord, pid: number, command: string, startSec: number): boolean;
+  /**
+   * Whether `command` (the process `pid` with start `startSec`) runs what the session runs in `t`:
+   * its harness, or (in a tab agents-io opened) its launcher.
+   */
+  launched(t: CloseTarget, pid: number, command: string, startSec: number): boolean | Promise<boolean>;
   kill(pid: number, sig: 'SIGTERM' | 'SIGKILL'): void;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
 }
+
+/**
+ * What a close acts on: a tab this executor opened (a journal `TabRecord`), or, `held`, the terminal
+ * a session's agent runs in that it did not open (a person's): its pid and start time, its herdr
+ * pane when it runs in one (`server` and `pane` empty when not), never a tab id.
+ */
+export type CloseTarget = TabRecord & { held?: true };
 
 export interface ProcStat {
   startSec: number;
@@ -51,8 +67,8 @@ export type Own =
   | { ours: 'no'; why: string; pane?: string }
   | { ours: 'unknown'; why: string };
 
-/** The journaled process, alive with its start time and running what agents-io launched (never a shell). */
-export async function liveOurs(d: CloseDeps, t: TabRecord): Promise<boolean> {
+/** The session's process: alive with its journaled start time and running its harness (or agents-io's launcher in its own tab; never a shell). */
+export async function liveOurs(d: CloseDeps, t: CloseTarget): Promise<boolean> {
   if (t.pid === undefined || t.start === undefined || !(await d.alive(t.pid))) return false;
   const stat = await d.proc(t.pid);
   if (!stat || Math.abs(stat.startSec - t.start) > 1) return false;
@@ -101,17 +117,17 @@ export async function ownCheck(d: CloseDeps, t: TabRecord): Promise<Own> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * End the launched process (§5.7 step 4): SIGTERM to the journaled pid while it is still ours (`sig`
+ * End the session's process (§5.7 step 4): SIGTERM to the journaled pid while it is still ours (`sig`
  * journals each signal first, fsynced), then wait while it lives, up to `waitMs`. `force`: SIGKILL
  * only once `quiet` (its transcript has not grown for 2 s, read from the file itself whether or not
  * a session follows it) said so within 10 s, under the same check, then up to 2 s; a transcript
  * still growing after that gets no SIGKILL (`alive`: PL-9). `gone` it ended, `alive` it did not
- * (yet), `not_ours` the check failed before a signal.
+ * (yet), `unproven` the check failed before a signal.
  */
-export async function endProcess(d: CloseDeps, t: TabRecord, o: { waitMs: number; pollMs?: number; force?: boolean; quiet: () => boolean; quietMs?: number; sig(sig: 'SIGTERM' | 'SIGKILL'): void }): Promise<'gone' | 'alive' | 'not_ours'> {
+export async function endProcess(d: CloseDeps, t: CloseTarget, o: { waitMs: number; pollMs?: number; force?: boolean; quiet: () => boolean; quietMs?: number; sig(sig: 'SIGTERM' | 'SIGKILL'): void }): Promise<'gone' | 'alive' | 'unproven'> {
   const pid = t.pid!;
   const poll = o.pollMs ?? 250;
-  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'not_ours' : 'gone';
+  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'unproven' : 'gone';
   o.sig('SIGTERM');
   try {
     d.kill(pid, 'SIGTERM');
@@ -132,7 +148,7 @@ export async function endProcess(d: CloseDeps, t: TabRecord, o: { waitMs: number
   }
   if (!(await d.alive(pid))) return 'gone';
   if (!quiet) return 'alive';
-  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'not_ours' : 'gone';
+  if (!(await liveOurs(d, t))) return (await d.alive(pid)) ? 'unproven' : 'gone';
   o.sig('SIGKILL');
   try {
     d.kill(pid, 'SIGKILL');
