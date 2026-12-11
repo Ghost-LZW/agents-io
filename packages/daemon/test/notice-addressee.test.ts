@@ -9,8 +9,8 @@ import { cleanups, daemon, tmp, until, type World } from './helpers.js';
 
 /*
  * Comprehensive E2E tests for `notice-addressee` (Decision 66; docs/design/notice-addressee/README.md):
- *  - Item 1: Direct-upstream notice addressing (hosted owner, merely-followed observed -> nobody,
- *            watched observed -> owner, agent-dispatched -> parent agent, orphaned -> nobody,
+ *  - Item 1: Direct-upstream notice addressing (hosted owner, followed terminal -> owner like hosted
+ *            (decision 68), watched observed -> owner, agent-dispatched -> parent agent, orphaned -> nobody,
  *            explicit operator inbox rule, requests & tell-to-owner untouched).
  *  - Item 2: Harness-started subagents / side-chains via generic parent/sessionKind signals +
  *            burst of 20 failing subagent conversations reaching ONLY their parent and all recorded.
@@ -98,7 +98,7 @@ function appendObservedTurnFailure(
 }
 
 describe('notice-addressee (Items 1-4 & 6)', () => {
-  it('Item 1: routes notices strictly to direct upstream (owner hosted, observed->nobody, watched->owner, agent-dispatched->parent, orphaned->nobody, explicit inbox rule, tell & requests untouched) #IR-1 #WN-9', async () => {
+  it('Item 1: routes notices strictly to direct upstream (owner hosted, observed->owner like hosted, watched->owner, agent-dispatched->parent, orphaned->nobody, explicit inbox rule, tell & requests untouched) #IR-1 #WN-9', async () => {
     const w = await daemon({
       raw: {
         agents: {
@@ -128,8 +128,12 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     const c = await w.client();
     expect(await c.features()).toContain('io.items');
 
-    // 1a. Merely-followed observed session failure + stalled -> goes to NOBODY, zero inbox, zero legacy channel push
+    // 1a. A terminal the owner opened and the host follows is addressed like a hosted session (decision 68):
+    // with no wait, dispatch or parent its starter (the owner at it) is upstream, so failure + stalled reach
+    // the owner's inbox and the failure is pushed on the legacy channel route.
+    expect(w.gw.resolveSessionUpstream('observe:term-unwatched')).toEqual({ kind: 'owner', basis: 'starter' });
     appendObservedTurnFailure(w, 'observe:term-unwatched', 't-obs-1');
+    expect(w.gw.resolveSessionUpstream('observe:term-unwatched')).toEqual({ kind: 'owner', basis: 'starter' });
     w.gw.hub.append('observe:term-unwatched', {
       ts: Date.now() + 10,
       level: 'detail',
@@ -140,14 +144,41 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
     });
 
     const obsItems = await asyncUntil(async () => {
-      const r = await c.itemsList({ sessionKey: 'observe:term-unwatched', nobody: true });
+      const r = await c.itemsList({ sessionKey: 'observe:term-unwatched', kind: 'notice' });
       return r.items.length >= 2 ? r.items : undefined;
     });
     expect(obsItems.map((i) => i.code)).toEqual(expect.arrayContaining(['turn.failed', 'session.stalled']));
-    expect(obsItems.every((i) => i.wentToNobody)).toBe(true);
-    expect(obsItems.every((i) => i.upstream?.kind === 'none')).toBe(true);
-    expect((await c.noticesRead({ all: true })).notices).toHaveLength(0);
-    expect(w.chat.sent.filter((m) => m.route.conversationId === 'owner-alerts')).toHaveLength(0);
+    expect(obsItems.some((i) => i.wentToNobody)).toBe(false);
+    expect(obsItems.every((i) => i.upstream?.kind === 'owner')).toBe(true);
+    const obsNotices = await asyncUntil(async () => {
+      const r = await c.noticesRead({ all: true });
+      const mine = r.notices.filter((n) => n.child === 'observe:term-unwatched');
+      return mine.length >= 2 ? mine : undefined;
+    });
+    expect(obsNotices.map((n) => (n.block.event === 'notice' ? n.block.code : n.block.event))).toEqual(
+      expect.arrayContaining(['turn.failed', 'session.stalled']),
+    );
+    await asyncUntil(async () => w.chat.sent.some((m) => m.route.conversationId === 'owner-alerts'));
+
+    // Counter-cases keep their addressee: an isolated or shared followed terminal has no owner starter.
+    w.gw.hub.append('observe:fake:group:shared-term', {
+      ts: Date.now(),
+      level: 'headline',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: {
+        t: 'session.bound',
+        nativeId: 'local/shared-term',
+        observe: { input: 'none', answers: 'none', interrupt: 'keys', fidelity: 'transcript', where: 'terminal', note: 'shared' },
+      },
+    });
+    expect(w.gw.resolveSessionUpstream('observe:fake:group:shared-term')).toEqual({ kind: 'none', reason: 'non_owner_starter' });
+    (w.gw as unknown as { setSessionIsolatedPosture(key: string, isolated: boolean): void }).setSessionIsolatedPosture(
+      'observe:isolated-term',
+      true,
+    );
+    expect(w.gw.resolveSessionUpstream('observe:isolated-term')).toEqual({ kind: 'none', reason: 'non_owner_starter' });
 
     // 1b. Watched observed session -> owner registers wait.add -> failure arrives in owner inbox!
     w.gw.hub.append('observe:term-watched', {
@@ -560,8 +591,12 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
       return r.items.some((i) => i.from.timerId === timer.id) ? r.items : undefined;
     });
 
-    // 6. Notice delivered to nobody (observed failure)
-    appendObservedTurnFailure(w1, 'observe:term-audit', 't-audit-1');
+    // 6. Notice delivered to nobody (a subagent whose parent is tracked nowhere)
+    appendObservedTurnFailure(w1, 'observe:term-audit', 't-audit-1', {
+      parent: 'nonexistent-parent-audit',
+      sessionKind: 'subagent',
+      nativeId: 'local/term-audit',
+    });
 
     // Verify ALL kinds appear in items.list with exact fields & redaction
     const allRes = await c1.itemsList({ limit: 100 });

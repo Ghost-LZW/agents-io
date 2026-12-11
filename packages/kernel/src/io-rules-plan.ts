@@ -1497,9 +1497,6 @@ export function planIoEvent(
       effectiveUpstream = { kind: 'none', reason: 'caller_waiting' };
     } else if (isHostOperational && ownerEligible) {
       effectiveUpstream = { kind: 'owner', basis: 'system' };
-    } else if (effectiveOrigin === 'observed') {
-      effectiveUpstream = { kind: 'none', reason: 'no_upstream' };
-      notes.push('upstream omitted for observed session; assumed none for dry-run simulation');
     } else if (!ownerEligible) {
       effectiveUpstream = { kind: 'none', reason: 'non_owner_starter' };
     } else {
@@ -1507,16 +1504,6 @@ export function planIoEvent(
       notes.push('upstream omitted; assumed owner for dry-run simulation');
     }
   }
-  // By default, turn failures from merely followed (`observed`) sessions suppress channel pushes
-  // unless a rule explicitly opts into `when.origin: ['observed']`.
-  const suppressObservedFailedChannelPush =
-    sample.event === 'failed' &&
-    effectiveOrigin === 'observed' &&
-    runtimeChecks.isCriticalNotice !== true &&
-    runtimeChecks.noticeCode !== 'delivery_uncertain' &&
-    runtimeChecks.noticeCode !== 'turn_cut';
-  let notedObservedFailureDefault = false;
-
   // 4. Filter active rules and match conditions
   const matchedEntries: Array<{ rule: LegacyLoweredIoRule; specificity: number; index: number }> = [];
   for (let i = 0; i < candidateRules.length; i++) {
@@ -1899,21 +1886,6 @@ export function planIoEvent(
           );
           continue;
         }
-        if (suppressObservedFailedChannelPush && !rule.when?.origin?.includes('observed')) {
-          recordSkip(
-            rule.id,
-            0,
-            target,
-            'observe',
-            'observed_failure_no_channel_push',
-            'failures of merely followed (observed) sessions suppress channel pushes by default; set when.origin: ["observed"] to opt in',
-          );
-          if (!notedObservedFailureDefault) {
-            notedObservedFailureDefault = true;
-            notes.push('observed session failure: channel pushes suppressed by default (set when.origin: ["observed"] to opt in)');
-          }
-          continue;
-        }
         const dedupKey = `${channelDestinationKey(target)}\x000`;
         if (!channelByDestAndTime.has(dedupKey)) {
           channelByDestAndTime.set(dedupKey, {
@@ -2166,21 +2138,6 @@ export function planIoEvent(
         }
         if (!isRequest && afterMs > 0) {
           recordSkip(rule.id, idx, step.target, 'observe', 'delayed_step_on_notice', 'delayed steps (after > 0) apply only to request events');
-          continue;
-        }
-        if (!isRequest && suppressObservedFailedChannelPush && !rule.when?.origin?.includes('observed')) {
-          recordSkip(
-            rule.id,
-            idx,
-            step.target,
-            'observe',
-            'observed_failure_no_channel_push',
-            'failures of merely followed (observed) sessions suppress channel pushes by default; set when.origin: ["observed"] to opt in',
-          );
-          if (!notedObservedFailureDefault) {
-            notedObservedFailureDefault = true;
-            notes.push('observed session failure: channel pushes suppressed by default (set when.origin: ["observed"] to opt in)');
-          }
           continue;
         }
         if (isRequest && effectiveExpireMs !== undefined && afterMs >= effectiveExpireMs) {

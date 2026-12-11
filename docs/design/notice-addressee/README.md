@@ -63,18 +63,17 @@ For any session-scoped notice (`turn.failed`, `turn.completed`, `stalled`, `sess
      - Else if `row.waiter` is `{ session }` (`!== sessionKey`): `{ kind: 'agent', sessionKey: row.waiter.session, basis: 'dispatch' }`.
      - Else if `row.waiter` is `{ person }`: owner → `{ kind: 'owner', principal: row.waiter.person, basis: 'dispatch' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
      - Else if `row.by.principal` is set: owner → `{ kind: 'owner', principal: row.by.principal, basis: 'dispatch' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
-4. **Hosted session starter (not observed, not subagent, not agent-dispatched)**:
-   - If `isMerelyObserved(sessionKey)` (`isObservedSession(sessionKey)` and `observe.origin !== 'pane'`): **`{ kind: 'none', reason: 'no_upstream' }`**.
-   - If `sessionKey.startsWith('run:')` with no active wait/dispatch: `{ kind: 'none', reason: 'no_upstream' }`.
+4. **Starter (not subagent, not agent-dispatched, nobody waiting)**: a session the host started and a terminal it follows (`observe:*` or `observe.origin !== 'pane'`) resolve through one path (decision 68). Nobody dispatched or waits on it, so whoever started it is upstream; for a terminal that is the person at it.
+   - If `sessionKey.startsWith('run:')` with no active wait/dispatch: `{ kind: 'none', reason: 'no_upstream' }` (a task run is not started by a person).
    - If `PlaceRecord.creator` exists: owner → `{ kind: 'owner', principal: creator, basis: 'starter' }`; non-owner → `{ kind: 'none', reason: 'non_owner_starter' }`.
-   - Else (hosted session opened by channel binding / local CLI / host input):
-     - Non-owner `sessionHolder` or `isSharedListenSession(sessionKey)` → `{ kind: 'none', reason: 'non_owner_starter' }`.
+   - Else (session opened by channel binding / local CLI / host input / a person at a followed terminal):
+     - Module-isolated, `isSharedListenSession(sessionKey)`, or a non-owner `sessionHolder` → `{ kind: 'none', reason: 'non_owner_starter' }`.
      - Otherwise → `{ kind: 'owner', basis: 'starter' }`.
 
 **Task runs (`run:*`)**: Stay excluded from wait-free `turn.completed` notices (preventing double-notification with `WaitDispatcher`'s `agent.finished` on `session_ended` and preventing synchronous `aio run` failures from spamming the owner's inbox). `onRunEnded` records the run's outcome in `io_item_outcomes` with its actual addressee (its `Wait` waiter if any, the connected caller/host if delivered via `run.ended`, or `nobody`).
 
 **Wait-free `stalled` and `session_ended` triggers**:
-- `session.state { state: 'stalled' }` in `hub.onEvent`: when an observed session transitions to `stalled` and no active wait covers `needs_you`, routes through `dispatchSessionNotice` (`category: 'stalled'`, `eventId: 'stalled:' + sessionKey + ':' + e.seq`) → goes to upstream (or nobody + recorded in `io_item_outcomes`, never owner inbox unless explicitly ruled).
+- `session.state { state: 'stalled' }` in `hub.onEvent`: when an observed session transitions to `stalled` and no active wait covers `needs_you`, routes through `dispatchSessionNotice` (`category: 'stalled'`, `eventId: 'stalled:' + sessionKey + ':' + e.seq`) → goes to its upstream like any session's: the owner for a terminal the owner opened, the parent or dispatching agent for a subagent or dispatched terminal, nobody (recorded in `io_item_outcomes`) when it has none.
 - `notice { code: 'session_ended' }` in `hub.onEvent`: for non-`run:*` sessions that have a non-owner upstream (dispatched child or subagent) and no active wait covering `finished`, routes through `dispatchSessionNotice` (`category: 'notice'`, `code: 'session.ended'`, `eventId: 'ended:' + sessionKey + ':' + e.seq`) → notifies its upstream agent (or records `nobody` if parent ended/ineligible), never creating unsolicited owner inbox items for ordinary ended sessions.
 
 Non-session notices:
@@ -102,7 +101,8 @@ Non-session notices:
      - `upstream.kind === 'none'`: skips with `code: 'no_upstream'` (`plan.inbox` stays `false`).
    - Also enforce `self_target` guard on explicit `agent` `observe` steps.
    - **Legacy `feed.routes` (`source: 'legacy'`)**: on notice events where `upstream.kind !== 'owner'`, skipped with `code: 'not_owner_upstream'`.
-   - **Observed failure channel guard**: on non-critical `failed` events for `origin === 'observed'`, channel steps without `when.origin` containing `'observed'` are skipped with `code: 'observed_failure_no_channel_push'`.
+   - **No origin-keyed default**: a `failed` event of a followed (`observed`) session gets the same channel steps as a hosted session's (decision 68). `when.origin` stays a condition the owner can put on a rule; no built-in default branches on it. The skip code `observed_failure_no_channel_push` is no longer emitted.
+   - **Dry-run inference**: when a sample omits `upstream`, an observed session is inferred exactly like a hosted one (`ownerEligible` → `{ kind: 'owner', basis: 'starter' }`, else `non_owner_starter`).
    - **`resolveSessionUpstream` injected into `IoRuleStore` & `IoRuleEngine`**: used consistently by `rules.test`, `planNotice`, `planFinishedTurn`, `planNoticeSteps` (including `FeedDeliverer.backfillCriticalNotices` and `drainStartupBuffer`), and `dispatchAgentObserveForNotice`.
 4. **Runtime notice dispatch (`Gateway.dispatchSessionNotice`)**:
    - Works even when `ownerPrincipals().length === 0` (so agent-upstream notices and `io_item_outcomes` always run).
@@ -117,7 +117,7 @@ Non-session notices:
 | `claude-code` | Path/ID `<parentId>/subagents/agent-*.jsonl` or `agent-*.jsonl`; header first `user`/`assistant` `isSidechain: true` + `parentSessionId`/`sessionId`; registry `entrypoint !== 'cli'` or `kind !== 'interactive'`; process `ancestry().parentSame` | Skip `api-request`/metadata lines before counting `HEADER_LINES`; prevent sticky self-binding (`prevBound.nativeId !== subInfo.id`) |
 | `codex` | Rollout `session_meta.payload`: `thread_source === 'subagent'`, `source === 'subagent'`, `source.subagent`/`source.subAgent`, explicit `parent_thread_id`/`parentThreadId`/`thread_spawn.parent_thread_id` (plus `forked_from_id` only when subagent); process `ancestry().parentSame` | Prevent sticky self-binding (`prevBound.nativeId !== codexSub.id`) |
 | `agy` | Bounded multi-line header scan (up to 16 non-empty lines within 64 KiB): `parentConversationId`/`parent_conversation_id`/`parentId`/`parent_id`, `isSubagent`/`is_subagent`, `source: 'SUBAGENT' \| 'WORKFLOW'`, `SYSTEM_MESSAGE` with `[Message] ... sender=<parentId>`, truncated-line-0 `AGY_SENDER` fallback even when `"type"` follows `"content"`; process `ancestry().parentSame` | Prevent sticky self-binding (`prevBound.nativeId !== agySub.id`) |
-| Any harness with **no** signal | None | `upstream = { kind: 'none', reason: 'no_upstream' }` → delivered to **nobody** and recorded in `items.list`, never enters owner inbox |
+| Any harness with **no** signal | None | Resolved as a terminal the person at it started (step 4): the owner's own terminal reaches the owner like a hosted session |
 
 Core (`protocol`, `session`, `kernel`) never names any harness. `ObserveDeclaration` carries only optional `parent?: string` and `sessionKind?: 'subagent'`, populated by `packages/executor/src/observe/session.ts` whenever present.
 
@@ -146,8 +146,8 @@ Core (`protocol`, `session`, `kernel`) never names any harness. `ObserveDeclarat
 ### 3.6 Migration Matrix (Item 5)
 
 - **Unchanged**: requests & request lifecycle notices (`default:request-lifecycle`), `tell` letters to `'owner'`, watched completions/failures/stalls/ends (`wait.add` for owner), failures/cuts of owner-started hosted sessions (including hosted panes `observe.origin === 'pane'`), host operational notices (`delivery_uncertain`, `schedule.undeliverable`, `timer.undeliverable`, `timer.self_wake_limit`, `listen.consent.*`), and anything matched by an operator-authored rule targeting `{ kind: 'inbox' }`.
+- **Arrives like a hosted session's (decision 68)**: `turn.failed`, `turn_cut`, `stalled`, notices and (`turnNoticeAfterMs > 0`) `turn.completed` of terminal sessions the owner opened and the host follows (`observe:*`, `observe.origin !== 'pane'`) that nobody dispatched, parented or waits on: owner inbox and the same channel steps.
 - **Stops arriving in owner's inbox (and legacy `feed.routes` channels)**:
-  1. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of merely-followed hand-opened terminal sessions (`observe:*`, `observe.origin !== 'pane'`) with no active owner `Wait` and no explicit operator rule naming `inbox`.
-  2. `turn.failed`, `stalled`, `session_ended`, and `turn_cut` of harness-spawned subagent / side-chain / workflow worker conversations (routed strictly to their parent conversation or nobody).
-  3. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of hosted sessions/runs dispatched by an agent session (`dispatches.by_session` set, no owner wait — routed to the dispatching agent session).
-  4. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of hosted sessions started by a non-owner principal or in shared non-owner rooms (routed to nobody unless explicitly ruled).
+  1. `turn.failed`, `stalled`, `session_ended`, and `turn_cut` of harness-spawned subagent / side-chain / workflow worker conversations (routed strictly to their parent conversation or nobody).
+  2. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of sessions/runs dispatched by an agent session (`dispatches.by_session` set, no owner wait — routed to the dispatching agent session).
+  3. `turn.failed`, `turn_cut`, and (`turnNoticeAfterMs > 0`) `turn.completed` of sessions started by a non-owner principal or in shared non-owner rooms (routed to nobody unless explicitly ruled).

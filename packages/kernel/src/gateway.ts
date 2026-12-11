@@ -10617,7 +10617,9 @@ ${a.summary}` }],
    * 1b) Live waiting caller connected to `sessionKey` -> `none` (`reason: 'caller_waiting'`)
    * 2) Harness-spawned subagent / side-chain parent (never falls through to owner)
    * 3) Durable DispatchStore records (respects orphaned state; never resurrects stopped owner waits)
-   * 4) Hosted session starter (merely-followed observed sessions have no upstream -> `none`)
+   * 4) Starter: the creator, else the person holding it. A session the host started and a terminal it follows
+   *    resolve the same way (decision 68): nobody dispatched or waits on it, so whoever started it is upstream,
+   *    and for a terminal that is the person at it. Isolated, shared and non-owner-held sessions -> `none`.
    */
   resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
@@ -10685,10 +10687,7 @@ ${a.summary}` }],
       }
     }
 
-    // 4. Hosted starter vs merely-followed observed session (`observe.origin !== 'pane'`)
-    if (this.isObservedSession(sessionKey) || sessionKey.startsWith('observe:')) {
-      return { kind: 'none', reason: 'no_upstream' };
-    }
+    // 4. Starter, one path for a hosted session and a followed terminal. A task run is not started by a person.
     if (sessionKey.startsWith('run:')) {
       return { kind: 'none', reason: 'no_upstream' };
     }
@@ -11482,8 +11481,8 @@ ${a.summary}` }],
 
   /**
    * Check whether agent session `sessionKey` may send a letter to the owner (`aio tell owner`, IR-7):
-   * requires owner standing AND that the session's upstream is the owner (or the owner's own
-   * hand-opened observed terminal). Refuses guests, strangers, restricted turns, subagents /
+   * requires owner standing AND that the session's upstream is the owner (a terminal the owner opened
+   * resolves to the owner like a session the host started). Refuses guests, strangers, restricted turns, subagents /
    * agent-dispatched sessions, orphaned sessions, and `run:*` task runs.
    */
   private checkSessionCanTellOwner(sessionKey: string): { ok: true } | { ok: false; code: string; message: string } {
@@ -11498,9 +11497,6 @@ ${a.summary}` }],
         code: 'forbidden',
         message: `session ${sessionKey} upstream is agent ${upstream.sessionKey}, not the owner; use aio tell ${upstream.sessionKey}`,
       };
-    }
-    if (this.isObservedSession(sessionKey) && upstream.reason === 'no_upstream') {
-      return { ok: true };
     }
     return {
       ok: false,

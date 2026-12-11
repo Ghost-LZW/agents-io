@@ -1210,7 +1210,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     c.close();
   });
 
-  it('defaults merely-followed (observed) session failures to owner inbox only, honors when.origin opt-in and when.watched (including completing waits), and folds notice bursts generically #IR-1 #IR-2 #FD-1', async () => {
+  it('routes followed (observed) session failures like hosted ones (decision 68), honors when.origin and when.watched (including completing waits), and folds notice bursts generically #IR-1 #IR-2 #FD-1', async () => {
     const chatChannel = new FakeChannel('chat-channel', DM_TEXT_CAPS);
     const script: FakeTurnScript = async (t) => {
       t.emit({ t: 'error', code: 'boom', message: 'simulated failure', retryable: false });
@@ -1255,11 +1255,11 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
 
     const c = await w.client();
 
-    // 1. Dry-run `rules.test` reflects observed-failure channel suppression (explicit `owner-failures` names inbox) and `when.origin`/`when.watched`
+    // 1. Dry-run `rules.test`: an observed failure gets the same inbox and channel steps as a hosted one; `when.origin`/`when.watched` still scope rules
     const dryObs = await c.rulesTest({ event: 'failed', sessionKey: 'observe:term-1' });
     expect(dryObs.plan.inbox).toBe(true);
-    expect(dryObs.plan.channelSteps).toEqual([]);
-    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(true);
+    expect(dryObs.plan.channelSteps.map((s) => s.ruleId)).toEqual(['owner-failures']);
+    expect(dryObs.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
 
     // SQLite round-trip of `when.origin`, `when.watched`, and `step.burst` via `rules.add` -> `rules.list`
     await c.rulesAdd({
@@ -1300,7 +1300,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
         observe: { origin: 'pane', answers: 'screen' },
       },
     });
-    // Merely-followed sessions (`observe:term-1` AND non-`observe:` `term-adopted:1`) stay inbox-only!
+    // Followed sessions (`observe:term-1` AND non-`observe:` `term-adopted:1`) reach the inbox and the channel like hosted ones.
     w.gw.waits.addOwnerNotice(
       'obs-fail-1',
       { code: 'turn.failed', text: 'Observed terminal turn failed' },
@@ -1311,8 +1311,8 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
       { code: 'turn.failed', text: 'Adopted observed terminal failed' },
       'term-adopted:1',
     );
-    await new Promise((r) => setTimeout(r, 120));
-    expect(chatChannel.sent).toHaveLength(0);
+    await until(() => chatChannel.sent.filter((m) => m.route.conversationId === 'dm-owner').length === 2, 3000);
+    expect(chatChannel.sent.filter((m) => m.route.conversationId === 'dm-watched')).toHaveLength(0);
     const inbox1 = await c.noticesRead({ includeRead: true });
     expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-1')).toBe(true);
     expect(inbox1.notices.some((n) => n.eventId === 'obs-fail-adopted')).toBe(true);
@@ -1322,7 +1322,7 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
     expect(dryPane.plan.channelSteps).toHaveLength(1);
     expect(dryPane.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
 
-    // 3. Explicit opt-in rule with `when.origin: ['observed']` pushes observed failures to channel
+    // 3. A rule with `when.origin: ['observed']` adds its own channel for observed failures
     await c.rulesAdd({
       id: 'opt-in-observed-fail',
       on: ['failed'],
@@ -1341,7 +1341,6 @@ describe('IO Rules Part B: Timed-step scheduler, overdue catch-up, notices, scre
       'observe:term-1',
     );
     await until(() => chatChannel.sent.some((m) => m.route.conversationId === 'dm-obs-optin'), 3000);
-    expect(chatChannel.sent.filter((m) => m.route.conversationId === 'dm-owner')).toHaveLength(0);
     await c.rulesRemove('opt-in-observed-fail');
 
     // 4. Live one-shot wait (`until: 'turn'`): when the watched turn fails, `WaitRegistry.deliver()`
