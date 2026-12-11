@@ -104,22 +104,7 @@
                 "type": "string"
               }
             },
-            "origin": {
-              "minItems": 1,
-              "type": "array",
-              "items": {
-                "anyOf": [
-                  {
-                    "const": "hosted",
-                    "type": "string"
-                  },
-                  {
-                    "const": "observed",
-                    "type": "string"
-                  }
-                ]
-              }
-            },
+            "origin": {},
             "watched": {
               "type": "boolean"
             },

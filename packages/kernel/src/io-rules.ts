@@ -34,7 +34,6 @@ import {
   type IoRuleTestMatch,
   type IoRuleTestResult,
   type IoRuleTestSample,
-  type IoSessionOrigin,
   type Origin,
   type OverturnStatus,
   type RequestKind,
@@ -174,8 +173,6 @@ export interface IoRuleStoreDeps {
   agentOfSession?: (sessionKey: string) => string | undefined;
   /** Optional read-only lookup of a live session's matched binding ID. */
   bindingOfSession?: (sessionKey: string) => string | undefined;
-  /** Optional read-only check of whether a session is an observed terminal session. */
-  isObservedSession?: (sessionKey: string) => boolean;
   /** Optional read-only check of whether a session currently has an active watcher. */
   isSessionWatched?: (sessionKey: string) => boolean;
   /** Optional read-only check of whether a live non-owner waiter is waiting on this session (owner's own waiting does not count). */
@@ -905,14 +902,6 @@ export class IoRuleStore {
           extraNotes.push(`resolved binding "${liveBinding}" from live session ${effectiveSample.sessionKey}`);
         }
       }
-      if (effectiveSample.origin === undefined) {
-        const observed =
-          effectiveSample.isObservedScreenCard === true ||
-          this.d.isObservedSession?.(effectiveSample.sessionKey) === true ||
-          effectiveSample.sessionKey.startsWith('observe:');
-        effectiveSample.origin = observed ? 'observed' : 'hosted';
-        extraNotes.push(`resolved origin "${effectiveSample.origin}" from session ${effectiveSample.sessionKey}`);
-      }
       if (effectiveSample.watched === undefined && this.d.isSessionWatched) {
         effectiveSample.watched = this.d.isSessionWatched(effectiveSample.sessionKey);
         extraNotes.push(`resolved watched=${effectiveSample.watched} for session ${effectiveSample.sessionKey}`);
@@ -1146,13 +1135,6 @@ export class IoRuleStore {
     if (liveAgent !== undefined) effectiveSample.agent = liveAgent;
     const liveBinding = this.d.bindingOfSession?.(sessionKey);
     if (liveBinding !== undefined) effectiveSample.bindingId = liveBinding;
-    if (effectiveSample.origin === undefined) {
-      const observed =
-        effectiveSample.isObservedScreenCard === true ||
-        this.d.isObservedSession?.(sessionKey) === true ||
-        sessionKey.startsWith('observe:');
-      effectiveSample.origin = observed ? 'observed' : 'hosted';
-    }
     if (effectiveSample.watched === undefined && this.d.isSessionWatched) {
       effectiveSample.watched = this.d.isSessionWatched(sessionKey);
     }
@@ -1252,7 +1234,6 @@ export interface IoRuleEngineDeps {
   /** Part C: agent target delivery, grants, watchers, audit, and overturn dependencies. */
   hub?: Hub;
   dispatches?: DispatchStore;
-  isObservedSession?: (sessionKey: string) => boolean;
   isSessionWatched?: (sessionKey: string) => boolean;
   /** Optional read-only check of whether a live non-owner waiter is waiting on this session (owner's own waiting does not count). */
   hasNonOwnerWaiter?: (sessionKey: string) => boolean;
@@ -1550,14 +1531,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     return resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey);
   }
 
-  private sessionOriginOf(sessionKey: string | undefined, isScreenCard = false): IoSessionOrigin | undefined {
-    if (!sessionKey) return isScreenCard ? 'observed' : undefined;
-    if (this.d.isObservedSession?.(sessionKey) === true || sessionKey.startsWith('observe:')) {
-      return 'observed';
-    }
-    return 'hosted';
-  }
-
   private sessionWatchedOf(sessionKey: string | undefined): boolean | undefined {
     if (!sessionKey || !this.d.isSessionWatched) return undefined;
     return this.d.isSessionWatched(sessionKey);
@@ -1592,7 +1565,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(query.sessionKey, query.ctx);
     const hasSecretQuestion = query.request.questions?.some((q) => q.secret === true) === true;
 
-    const origin = this.sessionOriginOf(query.sessionKey, query.screen === true);
     const watched = this.sessionWatchedOf(query.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(query.sessionKey);
     const callerWaiting = this.sessionCallerWaitingOf(query.sessionKey);
@@ -1602,7 +1574,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
       sessionKey: query.sessionKey,
       ...(agent !== undefined ? { agent } : {}),
       ...(bindingId !== undefined ? { bindingId } : {}),
-      ...(origin !== undefined ? { origin } : {}),
       ...(watched !== undefined ? { watched } : {}),
       hasWaiter,
       ...(callerWaiting ? { callerWaiting: true } : {}),
@@ -2100,7 +2071,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
     const declaredDefaults = validateDeclaredDefaults(req);
-    const origin = this.sessionOriginOf(ctx.sessionKey);
     const watched = this.sessionWatchedOf(ctx.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(ctx.sessionKey);
 
@@ -2114,7 +2084,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: ctx.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
         hasWaiter,
         requestKind: req.kind,
@@ -2204,7 +2173,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const sessionKey = args.sessionKey ?? '';
     const agent = sessionKey ? this.d.agentOfSession(sessionKey) : undefined;
     const bindingId = sessionKey ? this.d.bindingOfSession(sessionKey) : undefined;
-    const origin = this.sessionOriginOf(sessionKey);
     const watched = args.fromWait === true ? true : this.sessionWatchedOf(sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(sessionKey);
     const callerWaiting = args.fromWait !== true && args.category !== 'letter' && this.sessionCallerWaitingOf(sessionKey);
@@ -2225,7 +2193,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(sessionKey ? { sessionKey } : {}),
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
         hasWaiter,
         ...(callerWaiting ? { callerWaiting: true } : {}),
@@ -2427,7 +2394,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(ctx.sessionKey, ctx);
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
-    const origin = this.sessionOriginOf(ctx.sessionKey);
     const watched = this.sessionWatchedOf(ctx.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(ctx.sessionKey);
     const callerWaiting = this.sessionCallerWaitingOf(ctx.sessionKey);
@@ -2439,7 +2405,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: ctx.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
         hasWaiter,
         ...(callerWaiting ? { callerWaiting: true } : {}),
@@ -3153,7 +3118,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(askingSessionKey);
     const hasSecret = req.questions?.some((q) => q.secret === true) === true;
     const risk = classifyRequestRisk(req);
-    const origin = this.sessionOriginOf(askingSessionKey);
     const watched = this.sessionWatchedOf(askingSessionKey);
     const hasWaiter = this.sessionHasWaiterOf(askingSessionKey);
 
@@ -3164,7 +3128,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: askingSessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
-        ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
         hasWaiter,
         requestKind: req.kind,

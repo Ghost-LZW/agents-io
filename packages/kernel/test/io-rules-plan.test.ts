@@ -1141,7 +1141,7 @@ describe('io-rules-plan', () => {
       }).ok,
     ).toBe(false);
 
-    // A followed terminal session (`origin: 'observed'`) takes `agent` `answer` steps as a hosted one does (decision 68)
+    // A followed terminal session (an `observe:*` key) takes `agent` `answer` steps as a hosted one does (decision 68)
     const agentAnswerRule: LegacyLoweredIoRule = {
       id: 'agent-triage',
       enabled: true,
@@ -1156,7 +1156,6 @@ describe('io-rules-plan', () => {
     const obsAgentPlan = planIoEvent([agentAnswerRule], {
       event: 'approval',
       agent: 'worker',
-      origin: 'observed',
       requestKind: 'tool_approval',
       riskLevel: 'low',
       isOwner: true,
@@ -1202,14 +1201,13 @@ describe('io-rules-plan', () => {
     const hostedFail = planIoEvent(rules, {
       event: 'failed',
       sessionKey: 'worker:1',
-      origin: 'hosted',
       isOwner: true,
     });
     expect(hostedFail.plan.inbox).toBe(true);
     expect(hostedFail.plan.channelSteps).toHaveLength(2);
     expect(hostedFail.plan.channelSteps[0]!.burst).toEqual({ maxPerWindow: 2, windowMs: 15_000 });
 
-    // A followed terminal session (via `origin: 'observed'` OR `observe:*` key) is notified exactly like a
+    // A followed terminal session (an `observe:*` key) is notified exactly like a
     // hosted one (decision 68): with no wait or dispatch, its starter (the owner at the terminal) is upstream.
     for (const event of ['failed', 'stalled', 'notice'] as const) {
       const obsDefaultOnly = planIoEvent(buildDefaultRules(), {
@@ -1220,11 +1218,9 @@ describe('io-rules-plan', () => {
       expect(obsDefaultOnly.plan.inbox).toBe(true);
       expect(obsDefaultOnly.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(false);
 
-      // `origin: 'observed'` on a non-`observe:` key resolves like the same hosted sample.
-      const obsByOrigin = planIoEvent(buildDefaultRules(), { event, sessionKey: 'worker:1', origin: 'observed', isOwner: true });
-      const hostedSame = planIoEvent(buildDefaultRules(), { event, sessionKey: 'worker:1', origin: 'hosted', isOwner: true });
-      expect(obsByOrigin.plan).toEqual(hostedSame.plan);
-      expect(obsByOrigin.plan.inbox).toBe(true);
+      // The followed terminal's plan is the hosted session's.
+      const hostedSame = planIoEvent(buildDefaultRules(), { event, sessionKey: 'worker:1', isOwner: true });
+      expect(obsDefaultOnly.plan).toEqual(hostedSame.plan);
     }
 
     // - With an explicit operator inbox+channel rule (`wildcardFail`), the observed failure gets the same channel steps.
@@ -1235,14 +1231,12 @@ describe('io-rules-plan', () => {
     });
     expect(obsFail.plan.inbox).toBe(true);
     expect(obsFail.plan.channelSteps).toEqual(hostedFail.plan.channelSteps);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'not_owner_upstream')).toBe(false);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(false);
+    expect(obsFail.plan.skipped).toEqual(hostedFail.plan.skipped);
 
     // Critical recovery notice (`delivery_uncertain`) on observed session pushes as before
     const obsCritical = planIoEvent(
       rules,
-      { event: 'failed', sessionKey: 'observe:terminal-1', origin: 'observed', isOwner: true },
+      { event: 'failed', sessionKey: 'observe:terminal-1', isOwner: true },
       { noticeCode: 'delivery_uncertain' },
     );
     expect(obsCritical.plan.channelSteps).toHaveLength(2);
@@ -1260,18 +1254,18 @@ describe('io-rules-plan', () => {
       createdAt: 0,
     };
     expect(
-      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', watched: true, isOwner: true }).plan
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', watched: true, isOwner: true }).plan
         .channelSteps,
     ).toHaveLength(1);
     expect(
-      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', watched: false, isOwner: true }).plan
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', watched: false, isOwner: true }).plan
         .channelSteps,
     ).toHaveLength(0);
     expect(
-      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', origin: 'hosted', isOwner: true }).plan.channelSteps,
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'worker:1', isOwner: true }).plan.channelSteps,
     ).toHaveLength(0);
     expect(
-      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'observe:1', origin: 'observed', watched: true, isOwner: true }).plan
+      planIoEvent([watchedOnly], { event: 'failed', sessionKey: 'observe:1', watched: true, isOwner: true }).plan
         .channelSteps,
     ).toHaveLength(1);
   });
@@ -1287,13 +1281,15 @@ describe('io-rules-plan', () => {
       createdBy: 'owner:alice',
       createdAt: 0,
     };
-    const observed = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', origin: 'observed', isOwner: true });
-    const hosted = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', origin: 'hosted', isOwner: true });
-    for (const r of [observed, hosted]) {
-      expect(r.plan.channelSteps.map((s) => s.ruleId)).toEqual(['fail-chan']);
-      expect(r.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
-    }
-    expect(observed.plan.channelSteps).toEqual(hosted.plan.channelSteps);
+    const upstream = { kind: 'owner', basis: 'starter' } as const;
+    const observed = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', upstream, isOwner: true });
+    const hosted = planIoEvent([failChan], { event: 'failed', sessionKey: 'chat:x', upstream, isOwner: true });
+    expect(observed.plan.channelSteps.map((s) => s.ruleId)).toEqual(['fail-chan']);
+    expect(observed.plan.skipped).toEqual([]);
+    expect(observed.plan).toEqual(hosted.plan);
+    // An older client's sample may still carry `origin`; it changes nothing.
+    const withOldOrigin = planIoEvent([failChan], { event: 'failed', sessionKey: 'observe:x', upstream, isOwner: true, origin: 'observed' });
+    expect(withOldOrigin.plan).toEqual(observed.plan);
 
     const old = validateRuleDraft({
       id: 'hosted-only',
@@ -1341,7 +1337,6 @@ describe('io-rules-plan', () => {
     const ownerPlan = planIoEvent(defaults, {
       event: 'failed',
       sessionKey: 'worker:1',
-      origin: 'hosted',
       upstream: { kind: 'owner', basis: 'starter' },
       isOwner: true,
     });
@@ -1352,7 +1347,6 @@ describe('io-rules-plan', () => {
     const agentPlan = planIoEvent(defaults, {
       event: 'failed',
       sessionKey: 'worker:child',
-      origin: 'hosted',
       upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'subagent_parent' },
       isOwner: true,
     });
@@ -1363,7 +1357,6 @@ describe('io-rules-plan', () => {
     const selfPlan = planIoEvent(defaults, {
       event: 'failed',
       sessionKey: 'parent:main',
-      origin: 'hosted',
       upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'dispatch' },
       isOwner: true,
     });
@@ -1377,7 +1370,6 @@ describe('io-rules-plan', () => {
     const nonePlan = planIoEvent(defaults, {
       event: 'failed',
       sessionKey: 'observe:term-1',
-      origin: 'observed',
       upstream: { kind: 'none', reason: 'no_upstream' },
       isOwner: true,
     });
@@ -1391,7 +1383,6 @@ describe('io-rules-plan', () => {
     const letterPlan = planIoEvent(defaults, {
       event: 'letter',
       sessionKey: 'observe:term-1',
-      origin: 'observed',
       isOwner: true,
     });
     expect(letterPlan.plan.inbox).toBe(true);
@@ -1433,7 +1424,6 @@ describe('io-rules-plan', () => {
     const legacySub = planIoEvent([...legacy, ...defaults], {
       event: 'failed',
       sessionKey: 'worker:sub',
-      origin: 'hosted',
       upstream: { kind: 'agent', sessionKey: 'parent:main', basis: 'subagent_parent' },
       isOwner: true,
     });
@@ -1475,7 +1465,6 @@ describe('io-rules-plan', () => {
     const reqWaiting = planIoEvent(rules, {
       event: 'request',
       sessionKey: 'worker:live-1',
-      origin: 'hosted',
       callerWaiting: true,
       requestKind: 'tool_approval',
       riskLevel: 'medium',
@@ -1498,7 +1487,6 @@ describe('io-rules-plan', () => {
     const failWaiting = planIoEvent(rules, {
       event: 'failed',
       sessionKey: 'worker:live-1',
-      origin: 'hosted',
       callerWaiting: true,
       isOwner: true,
     });
@@ -1514,7 +1502,6 @@ describe('io-rules-plan', () => {
     const reqNormal = planIoEvent(rules, {
       event: 'request',
       sessionKey: 'worker:live-1',
-      origin: 'hosted',
       requestKind: 'tool_approval',
       riskLevel: 'medium',
       isOwner: true,
@@ -1525,7 +1512,6 @@ describe('io-rules-plan', () => {
     const failNormal = planIoEvent(rules, {
       event: 'failed',
       sessionKey: 'worker:live-1',
-      origin: 'hosted',
       upstream: { kind: 'owner', principal: 'owner:alice', basis: 'starter' },
       isOwner: true,
     });
@@ -1536,7 +1522,6 @@ describe('io-rules-plan', () => {
     const letterWaiting = planIoEvent(rules, {
       event: 'letter',
       sessionKey: 'worker:live-1',
-      origin: 'hosted',
       callerWaiting: true,
       isOwner: true,
     });
@@ -1892,7 +1877,6 @@ describe('io-rules-plan', () => {
     for (const hasWaiter of [undefined, false] as const) {
       const res = planIoEvent(rules, {
         event: 'failed',
-        origin: 'hosted',
         ...(hasWaiter !== undefined ? { hasWaiter } : {}),
         upstream: { kind: 'owner', basis: 'starter' },
         isOwner: true,
@@ -1907,7 +1891,6 @@ describe('io-rules-plan', () => {
     // existing rule omitting `hasWaiter` still matches identically.
     const withWaiter = planIoEvent(rules, {
       event: 'failed',
-      origin: 'hosted',
       hasWaiter: true,
       upstream: { kind: 'agent', sessionKey: 'coord:1', basis: 'wait' },
       isOwner: true,
@@ -1925,12 +1908,12 @@ describe('io-rules-plan', () => {
       { event: 'request', requestKind: 'tool_approval', riskLevel: 'medium', isOwner: true },
       { event: 'approval', requestKind: 'file_change', riskLevel: 'low', isOwner: true },
       { event: 'question', requestKind: 'question', riskLevel: 'low', hasDeclaredDefaults: true, isOwner: true },
-      { event: 'failed', origin: 'hosted', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
-      { event: 'failed', origin: 'observed', upstream: { kind: 'none', reason: 'no_upstream' }, isOwner: true },
-      { event: 'finished', origin: 'hosted', durationMs: 120_000, upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
-      { event: 'letter', origin: 'hosted', upstream: { kind: 'owner', basis: 'letter' }, isOwner: true },
-      { event: 'stalled', origin: 'hosted', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
-      { event: 'notice', origin: 'hosted', upstream: { kind: 'owner', basis: 'system' }, isOwner: true },
+      { event: 'failed', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'failed', upstream: { kind: 'none', reason: 'no_upstream' }, isOwner: true },
+      { event: 'finished', durationMs: 120_000, upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'letter', upstream: { kind: 'owner', basis: 'letter' }, isOwner: true },
+      { event: 'stalled', upstream: { kind: 'owner', basis: 'starter' }, isOwner: true },
+      { event: 'notice', upstream: { kind: 'owner', basis: 'system' }, isOwner: true },
     ];
     for (const base of samples) {
       const rOmitted = planIoEvent(defaults, base);

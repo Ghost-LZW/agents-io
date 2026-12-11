@@ -247,6 +247,28 @@ describe('notice-addressee (Items 1-4 & 6)', () => {
       ),
     ).toBe(true);
 
+    // 1d'. A followed terminal another agent dispatched resolves to that agent, never to the owner (decision 66):
+    //      the one resolution puts the dispatch record before the starter for every session.
+    w.gw.dispatches.record({
+      kind: 'session',
+      by: { sessionKey: 'chat:parent' },
+      target: { sessionKey: 'observe:term-dispatched' },
+      waiter: { session: 'chat:parent' },
+    });
+    appendObservedTurnFailure(w, 'observe:term-dispatched', 't-obs-disp');
+    expect(w.gw.resolveSessionUpstream('observe:term-dispatched')).toEqual({ kind: 'agent', sessionKey: 'chat:parent', basis: 'dispatch' });
+    const dispatchedItems = await asyncUntil(async () => {
+      const items = (await c.itemsList({ sessionKey: 'observe:term-dispatched', kind: 'notice' })).items;
+      return items.some((i) => i.code === 'turn.failed') ? items : undefined;
+    });
+    expect(
+      dispatchedItems.some(
+        (i) => i.code === 'turn.failed' && i.destinations.some((d) => d.kind === 'agent' && d.sessionKey === 'chat:parent'),
+      ),
+    ).toBe(true);
+    expect(dispatchedItems.some((i) => i.destinations.some((d) => d.kind === 'inbox'))).toBe(false);
+    expect((await c.noticesRead({ all: true })).notices.some((n) => n.child === 'observe:term-dispatched')).toBe(false);
+
     // 1e. Orphaned dispatch (wait stopped) -> session_ended does NOT resurrect stopped waiter; goes to nobody!
     const orphanWait = await c.waitAdd({ child: { sessionKey: 'worker:orphan' }, waiter: { session: 'chat:parent' }, until: 'end' });
     w.gw.dispatches.record({

@@ -15,7 +15,7 @@ Each rule in `rules[]` has:
   - Requests: `request` (all requests), `approval` (`tool_approval`, `file_change`, `permissions`), `question` (`question`, `elicitation`).
   - Notices: `failed`, `finished` (supports `when.minDurationMs`), `letter`, `stalled`, `notice`.
   - Machines: `machine` — a machine's state was set (`aio machine down <machine> --why … [--until …]` puts it into `maintenance`, `aio machine up <machine>` makes it `ready` again; `when.kinds` filters by the state).
-- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `origin` (`"hosted"` | `"observed"`), `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds` (request kinds, the letter kind `problem` for `on: ["letter"]`, and the machine states `maintenance` / `ready` for `on: ["machine"]`: each event is filtered by the kinds of its own family, so a rule naming no letter kind takes every letter), `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
+- **`when`** *(optional)*: filter by `sessions` (exact key or `prefix*`), `agents`, `bindings`, `watched` (`true` | `false`), `hasWaiter` (`true` | `false` — whether a live non-owner waiter such as another agent session, a non-owner `Wait`, or a live non-owner blocking caller is waiting on the session; the owner's own waiting does not count), `kinds` (request kinds, the letter kind `problem` for `on: ["letter"]`, and the machine states `maintenance` / `ready` for `on: ["machine"]`: each event is filtered by the kinds of its own family, so a rule naming no letter kind takes every letter), `minRisk` / `maxRisk` (`low` | `medium` | `high`), or `minDurationMs` (when `on` includes `finished`).
 - **`steps`**: ordered list of 1–16 timed steps:
   - `after`: delay such as `"0s"`, `"30s"`, `"10m"`, `"2h"`, `"24h"` (default `"0s"`).
   - `target`:
@@ -119,10 +119,10 @@ aio rules list [--all] [--json]
 aio rules test --event machine --machine box-a --machine-state maintenance --json
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk low --json
 aio rules test --event approval --agent worker-agent --req-kind tool_approval --risk high --json
-aio rules test --event failed --origin observed --json
-aio rules test --event failed --origin hosted --watched --json
-aio rules test --event failed --origin hosted --has-waiter --json
-aio rules test --event failed --origin hosted --no-waiter --json
+aio rules test --event failed --session observe:my-terminal --json
+aio rules test --event failed --watched --json
+aio rules test --event failed --has-waiter --json
+aio rules test --event failed --no-waiter --json
 
 # Add a runtime rule from a JSON file or flags
 aio rules add --file ./rule.json --json
@@ -184,6 +184,6 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.
 - **Direct-upstream addressing & notice burst folding**:
-  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. A terminal the owner opened and the host follows (`origin: "observed"`) is addressed exactly like a session the host started: its failures, stalls and notices reach the owner and the same channels. A session with no upstream goes to nobody (recorded in `aio items --nobody`). Rules do not select by origin (`when.origin` is accepted and dropped). Use `when.watched` (`true` / `false`), and `when.hasWaiter` (`false` to skip paging the owner while another agent or non-owner caller is actively waiting and will handle retries; the owner's own waiting does not count as `hasWaiter: true`) to scope rules.
+  - Under `default:notice-upstream`, session notices (`failed`, `stalled`, `notice`, `turn_cut`) go only to their direct upstream: the dispatching/parent agent session (including harness-spawned subagents), an active `Wait` waiter, or the owner when the owner started or watches the session. A terminal the owner opened and the host follows is addressed exactly like a session the host started, by the same resolution: its failures, stalls and notices reach the owner and the same channels. A session with no upstream goes to nobody (recorded in `aio items --nobody`). Rules never tell the two apart: there is no condition for it. Use `when.watched` (`true` / `false`), and `when.hasWaiter` (`false` to skip paging the owner while another agent or non-owner caller is actively waiting and will handle retries; the owner's own waiting does not count as `hasWaiter: true`) to scope rules.
   - Non-critical notice bursts sent to any channel are automatically folded per `(destination, category)` window (default `3` individual messages per `5m`, configurable per channel step via `burst: { maxPerWindow, window }`). Excess notices remain durable in the owner's inbox and emit one `"+N more"` summary message when the window closes; critical recovery notices and requests are never folded.
 - **Secret redaction**: `secret: true` questions are blocked from `standing: "answer"` and redacted (`[redacted secret question]`) on `standing: "observe"`.

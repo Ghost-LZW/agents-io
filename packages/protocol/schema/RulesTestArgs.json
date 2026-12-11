@@ -66,18 +66,7 @@
           "minLength": 1,
           "type": "string"
         },
-        "origin": {
-          "anyOf": [
-            {
-              "const": "hosted",
-              "type": "string"
-            },
-            {
-              "const": "observed",
-              "type": "string"
-            }
-          ]
-        },
+        "origin": {},
         "watched": {
           "type": "boolean"
         },
