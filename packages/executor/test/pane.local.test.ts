@@ -19,6 +19,7 @@ import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type St
 import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
 import { readMenu } from '../src/observe/screen.js';
 import { launchAutoPolicy, paneWhere, type PaneDeps } from '../src/pane/session.js';
+import { paneDriverFor } from '../src/pane/drivers.js';
 
 /*
  * Agents in herdr tabs, step 1a (docs/design/session-placement §5.2, §5.3, §5.5; PL-9): the
@@ -917,6 +918,36 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(t.herdr.sent).toEqual([{ pane: 'w2:p7', text: '\x1b[200~here\x1b[201~' }]);
     expect(t.herdr.tabs).toHaveLength(1);
     expect(t.herdr.lines).toHaveLength(1);
+  }, 20_000);
+
+  it('a terminal another hand resumed takes its run changes as one agents-io started: it declares the same paneCaps; its first run is taken as it is, a model chosen after is typed as /model before the message #PL-4 #PL-7', async () => {
+    const hand = process.pid + 7;
+    const t = await up({
+      alive: (pid) => pid === hand,
+      held: async () => [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }],
+    });
+    await t.exit();
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd);
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
+    const bound = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { input?: string; pane?: { id: string } } }).observe?.pane?.id === 'w2:p7' && (b as { observe: { input: string } }).observe.input === 'pane'));
+    const observe = (bound as { observe: Record<string, unknown> }).observe;
+    expect(observe).not.toHaveProperty('origin');
+    expect(observe.paneCaps).toEqual(paneDriverFor('claude-code')!.terminalCaps());
+    let n = 1;
+    // A message is a turn in its transcript; a slash command only empties the box.
+    t.herdr.onEnter = (_pane, text) => (text.startsWith('/') ? undefined : void writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: ++n }));
+    const sent = () => t.herdr.sent.map((x) => x.text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', ''));
+    // The agent's own model (what the open said): nothing typed for it in a terminal a person resumed.
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'here'), gen: 2, run: { ...run, model: 'claude-fast-1' } })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(sent()).toEqual(['here']);
+    // A model chosen in the chat: typed into that pane before the message.
+    expect(await t.host.cmd({ ...turn(5, 'turn_3', 'there'), gen: 2, run: { ...run, model: 'claude-opus-4' } })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_3'));
+    expect(sent()).toEqual(['here', '/model claude-opus-4', 'there']);
+    expect(t.herdr.sent.every((x) => x.pane === 'w2:p7')).toBe(true);
   }, 20_000);
 
   it('a live process holding its id outside herdr refuses native_in_use, a check that cannot run held_unknown; nothing opened, nothing launched #PL-7', async () => {

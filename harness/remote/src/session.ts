@@ -19,6 +19,7 @@ import {
   type SteerResult,
   type Decision,
   type ExecEv,
+  type ExecInventoryEntry,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
@@ -132,25 +133,27 @@ export class RemoteHarness implements HarnessAdapter {
     this.displayName = `${o.launch.target} on ${o.launch.machine}`;
   }
 
-  /** Static compact command declared by the remote instance's inventory (when known). */
+  /**
+   * Static compact command declared by the instance's inventory (when known). A session typed into a
+   * terminal says its own in its declaration (`paneCaps.compact`), which the daemon takes over this
+   * (`sessionRun`), observed or not: the observe adapter, one for every machine and kind, has no
+   * instance of its own to answer for.
+   */
   get compact(): { command: string } | undefined {
-    if (this.o.observe || !this.o.kernel) return undefined;
-    try {
-      const m = this.host.machine(this.o.launch.machine);
-      const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
-      return inv?.declares?.compact;
-    } catch {
-      return undefined;
-    }
+    return this.declares()?.compact;
   }
 
-  /** Modes declared by the remote instance's inventory (when known, e.g. `['plan']`). */
+  /** Modes declared by the instance's inventory (when known, e.g. `['plan']`); a terminal's own `paneCaps.plan` goes over it, as for `compact`. */
   get modes(): HarnessAdapter['modes'] {
-    if (this.o.observe || !this.o.kernel) return undefined;
+    return this.declares()?.modes as HarnessAdapter['modes'];
+  }
+
+  /** What the instance's machine said it declares (its last `hello`), when known. */
+  private declares(): ExecInventoryEntry['declares'] | undefined {
+    if (!this.o.kernel || !this.o.launch.target) return undefined;
     try {
       const m = this.host.machine(this.o.launch.machine);
-      const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
-      return inv?.declares?.modes as HarnessAdapter['modes'];
+      return (m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined)?.declares;
     } catch {
       return undefined;
     }

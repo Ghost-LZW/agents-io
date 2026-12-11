@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXEC_HOST_FEATURES, execCid, type ExecEv } from '@agents-io/protocol';
@@ -8,6 +8,7 @@ import type { HerdrExec } from '../src/observe/herdr.js';
 import { FakeHost, startExecutor, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { claudeDir, psText } from './observe/helpers.js';
 import { fakeHerdr, writeTurn } from './pane/helpers.js';
+import { paneDriverFor } from '../src/pane/drivers.js';
 
 /*
  * An adopted terminal agent in a herdr pane takes typed input (docs/design/observe-only §5.3, §5.4,
@@ -50,7 +51,7 @@ async function machine(o: { features?: string[]; adapterDeadlineMs?: { open: num
     ]);
   };
   c.registry(PID, { sessionId: SESSION, cwd: s.work, procStartSec: T, status: 'idle' });
-  writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
+  const transcript = writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
   const f = fakeHerdr({ shellPid: 101, terminals: { 'term-1': 'w1:p1' } });
   const slow = { readMs: 0 };
   const herdrExec: HerdrExec = async (p, a, t) => {
@@ -78,6 +79,7 @@ async function machine(o: { features?: string[]; adapterDeadlineMs?: { open: num
   answers();
   return {
     host,
+    transcript,
     slow,
     herdr: f.state,
     proc,
@@ -253,5 +255,41 @@ describe('an adopted terminal agent in a herdr pane takes typed input (observe-o
     m.slow.readMs = 0;
     expect(await m.host.cmd(turn(3, 'turn_2', 'again'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
     expect(m.herdr.sent).toHaveLength(1);
+  }, 30_000);
+
+  it('a model or effort chosen for it is typed into its pane as its own slash command before the next message; the first run is taken as it is (nothing typed for the agent default); it declares the paneCaps of a terminal agents-io started #PL-4 #OV-4', async () => {
+    const m = await machine();
+    // Claude Code's answer to a slash command: its record and its output; a message: a turn.
+    let n = 1;
+    m.herdr.onEnter = (_pane, text) => {
+      const cmd = /^(\/[a-z]+)(?: (.*))?$/.exec(text);
+      if (!cmd) return void writeTurn(m.c.dir, m.s.work, SESSION, text, `echo: ${text}`, { n: ++n });
+      const ts = new Date().toISOString();
+      const k = ++n;
+      const line = (content: string, u: string) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid: u, timestamp: ts, sessionId: SESSION, cwd: m.s.work, isSidechain: false, entrypoint: 'cli' });
+      appendFileSync(m.transcript, `${line(`<command-name>${cmd[1]}</command-name>`, `u-${k}-cmd`)}\n${line(`<local-command-stdout>Set ${cmd[1]!.slice(1)} to ${cmd[2]}</local-command-stdout>`, `u-${k}-out`)}\n`);
+    };
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    const bound = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    // What a terminal agents-io started declares (paneDriver terminalCaps): one kind of session (decision 68).
+    expect((bound.e.body as { observe: { paneCaps?: unknown } }).observe.paneCaps).toEqual(paneDriverFor('claude-code')!.terminalCaps());
+    const sent = () => m.herdr.sent.map((x) => x.text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', ''));
+    const withRun = (n: number, turnId: string, text: string, r: Record<string, string>) => ({ ...turn(n, turnId, text), run: { ...run, ...r } });
+
+    // The first run (the agent's default, not what the terminal runs): taken as it is, nothing typed for it.
+    expect(await m.host.cmd(withRun(2, 'turn_1', 'first', { model: 'agent-default', effort: 'medium' }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_1').find((b) => b.t === 'turn.completed'));
+    expect(sent()).toEqual(['first']);
+
+    // A model and effort chosen in the chat: typed before the message, each confirmed and entered.
+    expect(await m.host.cmd(withRun(3, 'turn_2', 'second', { model: 'claude-opus-4', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_2').find((b) => b.t === 'turn.completed'));
+    expect(sent()).toEqual(['first', '/model claude-opus-4', '/effort high', 'second']);
+    expect(ofTurn(m.host.evs(B), 'turn_2')).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'echo: second', final: true }));
+
+    // The same run again: nothing more typed but the message.
+    expect(await m.host.cmd(withRun(4, 'turn_3', 'third', { model: 'claude-opus-4', effort: 'high' }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_3').find((b) => b.t === 'turn.completed'));
+    expect(sent()).toEqual(['first', '/model claude-opus-4', '/effort high', 'second', 'third']);
   }, 30_000);
 });

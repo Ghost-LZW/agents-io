@@ -28,22 +28,23 @@ const INPUT: Record<string, SessionCaps['input']> = { none: 'none', pane: 'limit
 
 export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
   const o = s.observe;
-  const isPaneHosted = o?.origin === 'pane';
+  // What a terminal the session is typed into takes from here (model, effort, plan, compact), whoever started it (decision 68).
+  const pc = o?.paneCaps;
   // An observed session's input as it declares it (an unknown value: left out); any other session takes input.
   const input = o ? INPUT[o.input] : 'full';
   const readOnly = input === undefined ? undefined : input === 'none';
-  // Hand-opened observed sessions remain frozen; host-launched pane sessions are unfrozen unless readOnly or taken over.
-  const frozen = (o !== undefined && !isPaneHosted) || readOnly === true || s.takeover === true;
+  // No run change applies: read only, taken over, or a terminal that declares no `paneCaps` (an older executor's).
+  const frozen = (o !== undefined && pc === undefined) || readOnly === true || s.takeover === true;
   const p = s.probed;
   const compact =
-    isPaneHosted && o.paneCaps?.compact !== undefined
+    pc?.compact !== undefined
       ? readOnly !== true
       : s.compact !== undefined
         ? s.compact && readOnly !== true
         : undefined;
   const plan =
-    isPaneHosted && o.paneCaps?.plan !== undefined
-      ? o.paneCaps.plan && readOnly !== true
+    pc?.plan !== undefined
+      ? pc.plan && readOnly !== true
       : s.plan !== undefined
         ? s.plan && readOnly !== true
         : undefined;
@@ -86,15 +87,16 @@ function attachmentCaps(o: ObserveDeclaration | undefined, readOnly: boolean): P
 /**
  * How a model or effort change applies (feature `session.config`, PL-4): `turn` where the harness
  * switches in-process, `reopen` where it resumes and the daemon can reopen it, else `none`; an
- * observed, read-only or taken-over session `none`. Pane-hosted sessions report `paneCaps` directly
- * (falling back to `'none'` / `'none'` when an older executor omits `paneCaps`). Effort: as the
+ * read-only or taken-over session `none`. A session typed into a terminal (its declaration) goes by
+ * its `paneCaps`, whoever started that terminal (`'none'` / `'none'` when an older executor omits
+ * them). Effort: as the
  * harness says (`turn`, or `none` when it says it has none); a harness that does not say goes with
  * its model where that reopens (`reopen`: the reopen takes the effort too), else it is left out.
  * `efforts` as declared.
  */
 function runConfigCaps(s: SessionCapsSources, frozen: boolean): Pick<SessionCaps, 'modelSwitch' | 'effortSwitch' | 'efforts'> {
   const o = s.observe;
-  if (o?.origin === 'pane') {
+  if (o !== undefined) {
     if (frozen || o.paneCaps === undefined) {
       return { modelSwitch: 'none', effortSwitch: 'none' };
     }

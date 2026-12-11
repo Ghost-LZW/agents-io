@@ -12,6 +12,7 @@ import type {
   SteerResult,
 } from '@agents-io/protocol';
 import type { PaneHerdr } from '../pane/herdr.js';
+import { paneDriverForScreen, type PaneTerminalCaps } from '../pane/drivers.js';
 import { fileKeyOf, ownersMatch, type ObservedLocal } from './discover.js';
 import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
@@ -64,7 +65,9 @@ import { SubagentWatch } from './subagents.js';
  * Typed input (increment 4, §5.3): in a herdr pane herdr answered for, with `observe.input: "pane"`,
  * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
  * exact-box rule (`input.ts`): the native turn its receipt finds is the host's turn. Elsewhere read
- * only, as before. Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
+ * only, as before. A changed model, effort or plan mode of the host's run goes first as the terminal
+ * UI's own slash command (`PaneInput.applyRun`, as for a pane session; the first run is taken as it
+ * is). Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
  * Attachments go the way they go for a pane-hosted session (one input path): staged into the
  * binding's `<sessionFiles>/attachments/<bid>/` and typed as `[Attached image (mime): path]`; that
  * directory is removed when the terminal agent exits. A refusal is final (`input_unavailable`) only
@@ -352,7 +355,7 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
  * `answers: "screen"` and `interrupt: "keys"` too (increment 5: its menus as cards, Escape as stop),
  * else read only.
  */
-export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false, typeAhead = false): ObserveDeclaration {
+export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false, attachments = false, typeAhead = false, paneCaps?: PaneTerminalCaps): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
@@ -370,6 +373,8 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
     ...(pane ? { pane } : {}),
     ...(typeof meta?.parent === 'string' && meta.parent ? { parent: meta.parent } : {}),
     ...(meta?.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
+    // What its terminal takes from here (model, effort, plan, compact), as for a terminal agents-io started.
+    ...(input && paneCaps ? { paneCaps } : {}),
     note: input ? `messages are typed into ${where} as you` : `read only: ${where === 'its terminal' ? 'a terminal' : where}; type in its terminal`,
   };
 }
@@ -584,6 +589,8 @@ export class ObserveSession implements HarnessSession {
     const port = o.input;
     // Attachments are staged as for a pane-hosted session (one input path): into this binding's directory.
     const stage = attachmentStager(o.attachments?.store, () => (o.attachments ? ensureAttachDir(o.attachments.dir) : undefined));
+    // Its model, effort and plan mode change as its terminal UI's own slash commands (one input path with a pane session).
+    const controls = paneDriverForScreen(interactiveKind).controlCommands;
     if (port)
       this.input = new PaneInput({
         kind: interactiveKind,
@@ -595,6 +602,10 @@ export class ObserveSession implements HarnessSession {
         ...(stage ? { stageAttachment: stage } : {}),
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.inputPace ? { pace: o.inputPace } : {}),
+        ...(controls ? { controls } : {}),
+        drain: () => {
+          if (this.tail) this.drain();
+        },
       });
     if (port)
       this.cards = new PaneCards({
@@ -687,7 +698,7 @@ export class ObserveSession implements HarnessSession {
   }
 
   /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused with actionable words. */
-  async startTurn(turnId: string, inputs: InputRecord[], _run?: RunSpec): Promise<void> {
+  async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
     if (this.switchedTo !== undefined) {
       throw coded(
         'input_unavailable',
@@ -774,6 +785,8 @@ export class ObserveSession implements HarnessSession {
       if (this.o.herdr && t?.entry.where.mux === 'herdr' && (!t.herdr || !t.entry.where.pane)) throw this.notNow(t.entry.note ?? 'herdr did not answer for its pane');
       throw this.readOnly();
     }
+    // A changed model, effort or mode first, as its own slash commands (the same typed-input path as a pane session's).
+    await this.input.applyRun(run);
     // What the transcript holds now: the receipt is looked for after it.
     if (this.tail) this.drain();
     await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
@@ -1022,7 +1035,7 @@ export class ObserveSession implements HarnessSession {
 
   private declarationNow(): ObserveDeclaration {
     const input = this.input !== undefined && this.inputPane() !== undefined;
-    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, TYPES_WHILE_WORKING[this.o.kind]);
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards(), this.o.attachments?.store.available === true, TYPES_WHILE_WORKING[this.o.kind], paneDriverForScreen(this.o.kind).terminalCaps());
   }
 
   private bound(): HarnessEvent {

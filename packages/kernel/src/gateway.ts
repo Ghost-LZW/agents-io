@@ -8481,16 +8481,27 @@ ${a.summary}` }],
     const c = this.o.config;
     const agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
     const provided = this.moduleAgents.get(agent.name);
+    // What the terminal the session is typed into declares it takes (`paneCaps`), whoever started it (decision 68).
+    const paneCapsOn = (harness: string) => {
+      const bound = (pre?.boundHarness !== undefined ? pre.boundHarness : this.hub.snapshot(key).harness) || undefined;
+      return !bound || bound === harness ? (pre?.hasRow ? pre.row : this.index.get(key))?.observe?.paneCaps : undefined;
+    };
     if (provided && provided.agent === agent) {
       const a = this.runDeclarations(agent.harness);
       const place = this.placeFor(key, agent.harness, provided);
+      const paneCaps = paneCapsOn(agent.harness);
+      const compact = paneCaps?.compact ?? a?.compact?.command;
+      // A module's agent plans no model of its own: what was set for the session is what its turns carry (`withRunOverride`).
       return {
         harness: agent.harness,
         kind: place?.kind ?? agent.harness,
-        ...(a?.compact ? { compact: a.compact.command } : {}),
-        plan: a?.modes?.includes('plan') === true,
+        ...(compact !== undefined ? { compact } : {}),
+        plan: paneCaps?.plan !== undefined ? paneCaps.plan : a?.modes?.includes('plan') === true,
         ownerProfileSwitch: a?.ownerProfileSwitch === true,
-        overridden: false,
+        ...(o.model ? { model: o.model } : {}),
+        ...(o.effort ? { effort: o.effort } : {}),
+        ...(o.mode ? { mode: o.mode } : {}),
+        overridden: !!(o.model || o.effort || o.mode),
       };
     }
     const set = this.overridePreset(o);
@@ -8514,9 +8525,7 @@ ${a.summary}` }],
     const launch = chosen?.kind === undefined ? remoteLaunchOf(inst) : undefined;
     const kind = chosen?.kind ?? (launch ? (this.machineList().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
     const a = this.runDeclarations(harness);
-    const bound = (pre?.boundHarness !== undefined ? pre.boundHarness : this.hub.snapshot(key).harness) || undefined;
-    const obs = !bound || bound === harness ? (pre?.hasRow ? pre.row : this.index.get(key))?.observe : undefined;
-    const paneCaps = obs?.origin === 'pane' ? obs.paneCaps : undefined;
+    const paneCaps = paneCapsOn(harness);
     const compact = paneCaps?.compact ?? a?.compact?.command;
     const plan = paneCaps?.plan !== undefined ? paneCaps.plan : a?.modes?.includes('plan') === true;
     return {
@@ -8672,21 +8681,22 @@ ${a.summary}` }],
     const effortChanged = before === undefined || before.effort !== after.effort;
     const obs = this.index.get(key)?.observe;
     const isObserved = this.isObservedSession(key);
-    const isPaneOrigin = obs?.origin === 'pane';
     const harnessLive = this.lanes.get(key)?.harnessOpen() === true;
-    const paneLive = isPaneOrigin && harnessLive;
-    const handHeld = !isObserved && obs !== undefined && !isPaneOrigin && harnessLive;
-    const handObserved = isObserved || handHeld;
-    // A closed/exited/startup-failed pane tab (or exited hand-resumed terminal) will launch fresh on the next turn (`--resume`), so it is not frozen by stale tab state.
-    const frozen = handObserved || (own?.readOnly === true && !(isPaneOrigin && !paneLive)) || this.takeovers.has(key);
+    // A terminal the session is typed into now, whoever started it (decision 68): a change is typed there before the next message, as its `paneCaps` say.
+    const terminalLive = obs !== undefined && harnessLive;
+    // A terminal of the host's binding that is gone (closed, exited, failed to start) starts again on the next turn (`--resume`) with the new run: not frozen by its stale state.
+    const startsAgain = obs !== undefined && !harnessLive && !isObserved;
+    // Nothing from here reaches it: a terminal that declares no `paneCaps` (an older executor's), or a module's agent with no terminal.
+    const noControls = obs !== undefined ? !startsAgain && obs.paneCaps === undefined : isObserved;
+    const frozen = noControls || (own?.readOnly === true && !startsAgain) || this.takeovers.has(key);
     const why = frozen
-      ? isObserved
-        ? 'an observed terminal agent: change it in its terminal'
-        : handHeld
-          ? 'its conversation is held by a hand-opened terminal: change it there, or close that terminal first'
-          : this.takeovers.has(key)
-            ? "its harness's own terminal UI holds it: change it there"
-            : 'it is read only'
+      ? noControls
+        ? isObserved
+          ? 'an observed terminal agent: change it in its terminal'
+          : 'its conversation is held by a terminal that takes no change from here: change it there, or close that terminal first'
+        : this.takeovers.has(key)
+          ? "its harness's own terminal UI holds it: change it there"
+          : 'it is read only'
       : undefined;
     const requestedChange =
       modelChanged ||
@@ -8695,11 +8705,11 @@ ${a.summary}` }],
       (this.providedOf(key) !== undefined && (o.preset !== undefined || o.model !== undefined || o.named !== undefined || o.effort !== undefined));
     if (frozen && requestedChange)
       no('unsupported', `session ${key} takes no run-config change: ${why}`, { sessionKey: key });
-    if (paneLive && a.reopen === true)
+    if (terminalLive && a.reopen === true)
       no('model_unavailable', 'that model needs different process settings than the terminal tab was started with; close and resume or start a new session for it', { reason: 'pane' });
-    if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && !(isPaneOrigin && !paneLive) && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
+    if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && !startsAgain && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
       no('unsupported', `${after.harness} cannot change its model on this session (it neither switches in-process nor reopens on the same native session)`, { harness: after.harness });
-    if (effortChanged && caps?.effortSwitch === 'none' && !(isPaneOrigin && !paneLive) && typeof o.effort === 'string')
+    if (effortChanged && caps?.effortSwitch === 'none' && !startsAgain && typeof o.effort === 'string')
       no('unsupported', `${after.harness} (${after.kind}) has no effort setting that applies`, { harness: after.harness });
     // The levels of the harness the next turn runs on.
     const efforts = caps?.efforts;

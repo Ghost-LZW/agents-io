@@ -1,7 +1,8 @@
 import { basename, dirname, join } from 'node:path';
 import { escapeOwnLines, preface as harnessPreface } from '@agents-io/harness-claude-code';
-import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock } from '@agents-io/protocol';
+import { safeAttachmentLabel, safeAttachmentMime, type ContentBlock, type HarnessEvent, type InputRecord, type MediaBlock, type RunSpec } from '@agents-io/protocol';
 import { ensurePrivateDirectory } from '../blobs.js';
+import type { PaneControlCommands } from '../pane/drivers.js';
 import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
 import { boxHolds, isCollapsed, isFeedbackPrompt, readScreen, SCREEN_LINES, typeableBox, TYPES_WHILE_WORKING, type PaneScreen, type ScreenKind } from './screen.js';
@@ -173,7 +174,17 @@ export interface PaneInputOptions {
   stageAttachment?: StageAttachmentFn;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
   pace?: Partial<InputPace>;
+  /**
+   * The slash commands its terminal UI changes its model, effort and plan mode with
+   * (`PaneDriver.controlCommands`): `applyRun` types them before a message whose run changed one.
+   */
+  controls?: PaneControlCommands;
+  /** Reads what its transcript holds now (a control command's receipt is looked for there). */
+  drain?: () => void;
 }
+
+/** A model or effort as it may be typed after a slash command (never a second command or a flag). */
+const CONTROL_VALUE_RE = /^[A-Za-z0-9._:@/+=-]{1,128}$/;
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) =>
   Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
@@ -225,7 +236,7 @@ async function tryDismissFeedbackScreen(pane: InputPane, kind: ScreenKind, raw: 
   return cur;
 }
 
-/** Shared OV-4 exact-box idle-empty screen check (reused by `PaneInput` and `PaneSession.runControlCommand`). */
+/** Shared OV-4 exact-box idle-empty screen check (`PaneInput`'s messages and its control commands, `applyRun`). */
 export async function checkPaneIdleEmpty(
   kind: ScreenKind,
   pane: InputPane,
@@ -481,6 +492,17 @@ export class PaneInput {
   /** The readiness watch's read in flight (one at a time, off the session's loop). */
   private polling = false;
   private closed = false;
+  /**
+   * What the host last asked of its terminal (`applyRun`): the launch's run where agents-io started
+   * it (`launched`); else (a terminal a person started, or resumed by hand) the first run seen, taken
+   * as it is with nothing typed for it, so a person's terminal never gets the agent's default.
+   */
+  private asked: { model?: string; effort?: string; mode: string } | undefined;
+  /** The mode its transcript last said (`permission.mode`); undefined while it said none. */
+  private terminalMode: string | undefined;
+  private planExitNoticed = false;
+  /** A control command typed now: its record and its output in the transcript are its receipt. */
+  private control: { slash: string; sawCommand: boolean; sawStdout: boolean } | undefined;
 
   constructor(private readonly o: PaneInputOptions) {
     this.kind = o.kind ?? 'claude-code';
@@ -589,6 +611,114 @@ export class PaneInput {
       this.o.log?.('error', `input ${turnId}: ${e instanceof Error ? e.stack : String(e)}`);
       if (!d.done && !d.found) this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', `typed into ${pane.where()}; its delivery could not be followed (${e instanceof Error ? e.message : String(e)})`);
     });
+  }
+
+  /** Its terminal UI was started with `run` (agents-io launched it): what `applyRun` compares the next runs with. */
+  launched(run: Pick<RunSpec, 'model' | 'effort' | 'mode'>): void {
+    this.asked = { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}), mode: run.mode ?? 'default' };
+    this.terminalMode = run.mode ?? 'default';
+    this.planExitNoticed = false;
+  }
+
+  /**
+   * Before a message: what of `run` (model, effort, plan mode) changed since the host last asked is
+   * typed into the terminal as its own slash commands (`controls`), each confirmed in its input box
+   * and entered as typed input is (OV-4), one at a time. Only a change is typed: the first run of a
+   * terminal agents-io did not launch is taken as it is (its mode as the terminal says, else
+   * `default`), so nothing is typed because the agent's default differs from what a person runs.
+   * Throws as `start` refuses (`agent_blocked`, `input_unavailable`); what was typed stays applied.
+   */
+  async applyRun(run: RunSpec | undefined): Promise<void> {
+    if (!run) return;
+    const cmds = this.o.controls;
+    const asked = (this.asked ??= { ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}), mode: this.terminalMode === 'plan' ? 'plan' : 'default' });
+    if (run.model && run.model !== asked.model) {
+      if (cmds?.modelCommand) {
+        if (!CONTROL_VALUE_RE.test(run.model)) throw coded('input_unavailable', `invalid model name ${JSON.stringify(run.model)} for terminal command`);
+        await this.runControl(cmds.modelCommand(run.model));
+      }
+      asked.model = run.model;
+    }
+    if (run.effort && run.effort !== asked.effort) {
+      if (cmds?.effortCommand) {
+        if (!CONTROL_VALUE_RE.test(run.effort)) throw coded('input_unavailable', `invalid effort value ${JSON.stringify(run.effort)} for terminal command`);
+        await this.runControl(cmds.effortCommand(run.effort));
+      }
+      asked.effort = run.effort;
+    }
+    if (run.mode === undefined || run.mode === asked.mode) return;
+    if (run.mode === 'plan') {
+      // Already there (a person pressed it in the terminal): nothing to type.
+      if (cmds?.planEnterCommand && this.terminalMode !== 'plan') await this.runControl(cmds.planEnterCommand);
+      asked.mode = 'plan';
+      this.planExitNoticed = false;
+    } else if (asked.mode === 'plan' && run.mode === 'default') {
+      if (cmds?.planExitCommand && this.terminalMode === 'plan') {
+        await this.runControl(cmds.planExitCommand);
+        asked.mode = 'default';
+      } else if (this.terminalMode !== 'plan') {
+        asked.mode = 'default';
+      } else if (!this.planExitNoticed) {
+        this.planExitNoticed = true;
+        this.o.emit([ev({ t: 'notice', code: 'other', message: `cannot exit plan mode from here while ${this.o.pane()?.where() ?? 'its terminal'} runs; exit plan mode in its terminal, or close and resume the session` })]);
+      }
+      if (asked.mode === 'default') this.planExitNoticed = false;
+    } else {
+      asked.mode = run.mode;
+    }
+  }
+
+  /** One control command (`applyRun`): the screen check, the paste confirmed in the box, Enter, then its receipt or an empty box. */
+  private async runControl(cmd: string): Promise<void> {
+    const pane = this.o.pane();
+    if (this.closed) throw coded('input_unavailable', `this session has ended; ${cmd} was not typed`);
+    if (!pane) {
+      this.armReady();
+      throw coded('agent_blocked', `could not check its pane right now; ${cmd} was not typed`);
+    }
+    if (this.busy) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
+    const began = Date.now();
+    const check = await this.checkScreen(pane, { interactive: true, began });
+    const why = check?.why ?? ((await pane.holds()) ? undefined : `${pane.where()}: it no longer holds the agent this session follows`);
+    if (why) {
+      this.armReady();
+      throw coded('agent_blocked', why);
+    }
+    const closedNow = () => {
+      if (this.closed) throw coded('input_unavailable', `the session closed before ${cmd} ran in ${pane.where()}`);
+    };
+    closedNow();
+    if (Date.now() - began > this.pace.startBudgetMs) {
+      this.armReady();
+      throw coded('agent_blocked', `${pane.where()}: control command ${cmd} exceeded start budget before pasting`);
+    }
+    const pasted = await pane.paste(cmd);
+    await sleep(delayFor(cmd, this.pace));
+    closedNow();
+    const raw = await pane.read(SCREEN_LINES);
+    const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
+    if (!pasted || sc.kind !== 'idle' || !holdsOurs(sc, cmd) || !(await pane.holds())) {
+      this.staleFp = fingerprint(cmd);
+      throw coded('agent_blocked', `${pane.where()}: control command ${cmd} was not confirmed in the input box`);
+    }
+    closedNow();
+    const c = (this.control = { slash: slashOf(cmd) ?? cmd, sawCommand: false, sawStdout: false });
+    const step = Math.min(100, this.pace.readyEveryMs);
+    try {
+      await pane.enter();
+      const enteredAt = Date.now();
+      await sleep(Math.min(150, this.pace.readyEveryMs));
+      while (!this.closed && Date.now() < enteredAt + 4_000) {
+        this.o.drain?.();
+        if (c.sawStdout) break;
+        const after = await pane.read(SCREEN_LINES);
+        const asc = after !== undefined ? readScreen(this.kind, after) : undefined;
+        if (asc?.kind === 'idle' && asc.box === '' && (c.sawCommand || Date.now() - enteredAt >= 400)) break;
+        await sleep(step);
+      }
+    } finally {
+      this.control = undefined;
+    }
   }
 
   /**
@@ -735,7 +865,11 @@ export class PaneInput {
   lineEvents(value: unknown, offset: number, parsed: HarnessEvent[]): HarnessEvent[] {
     const d = this.delivery;
     const watching = d !== undefined && !d.done && !d.found && offset >= d.offset;
-    const il = watching || this.awaitTurn ? this.inputLine(value) : undefined;
+    const il = watching || this.awaitTurn || this.control ? this.inputLine(value) : undefined;
+    // A control command's receipt (`applyRun`): its record, then its output.
+    if (this.control && il?.k === 'command' && il.name === this.control.slash) this.control.sawCommand = true;
+    else if (this.control && il?.k === 'stdout') this.control.sawStdout = true;
+    for (const e of parsed) if (e.body.t === 'permission.mode') this.terminalMode = e.body.mode;
     const out: HarnessEvent[] = [];
     let res: InputRes | undefined;
     let after: HarnessEvent[] = [];

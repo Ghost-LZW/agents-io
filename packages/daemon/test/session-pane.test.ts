@@ -692,7 +692,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     expect(unsupported.asked.some((q) => q.pane === true)).toBe(false);
   });
 
-  it('SessionCaps, session.config.set, and session.compact work on origin: pane with paneCaps, refuse process: differs early on live pane, and keep hand-opened observed frozen #CL-1 #PL-4 #PL-9', async () => {
+  it('SessionCaps, session.config.set, and session.compact work on origin: pane with paneCaps, refuse process: differs early on live pane; a hand-opened terminal goes by its paneCaps the same way (frozen without them) #CL-1 #PL-4 #PL-9', async () => {
     const box = boxA({
       mode: 'input',
       pane: { ...READY, default: 'pane' },
@@ -779,6 +779,20 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
       body: { t: 'session.bound', nativeId: 'm_x/h-frozen', observe: { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
     });
     expect(await frame(c, { type: 'session.config.set', opId: 'hand-1', sessionKey: handKey, effort: 'low' })).toMatchObject({ ok: false, error: { code: 'unsupported' } });
+
+    // The same terminal a person opened, from an executor that declares its paneCaps: one kind of session with the host's own (decision 68), its run changes typed there.
+    const capsKey = 'obs:m_x/h-caps';
+    w.gw.hub.append(capsKey, {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'session.bound', nativeId: 'm_x/h-caps', observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', paneCaps: { modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true } } },
+    });
+    expect(await frame(c, { type: 'session.config.set', opId: 'hand-2', sessionKey: capsKey, model: 'id:claude-opus-4', effort: 'low', mode: 'plan' })).toMatchObject({
+      ok: true,
+      value: { modelId: 'claude-opus-4', effort: 'low', mode: 'plan', applies: 'next_turn', harness: { plan: true, compact: true } },
+    });
   });
 
   it('pending:<launchId> sentinel on session.bound does not pollute SessionIndex natives, topics.nativeId, or Gateway.nativeIdOf, while preserving observe/pane startup state #PL-9', async () => {
