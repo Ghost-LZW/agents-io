@@ -95,9 +95,9 @@ export interface LocalPaneSection {
   /** §5.7: the grace before a tab whose agent exited cleanly is closed (`false`: never). */
   closeExitedMs?: number | false;
   closeWaitMs?: number;
-  /** Idle auto-close timeout in ms (10_000..86_400_000, or `false` to disable). */
+  /** Opt-in idle auto-close timeout in ms (10_000..86_400_000); off (`false`) by default. */
   closeIdleMs?: number | false;
-  /** Soft cap on concurrently open host tabs (1..100, or `false` to disable). */
+  /** Opt-in soft cap on concurrently open host tabs (1..100); off (`false`) by default. */
   maxOpenTabs?: number | false;
   /** Machine-level policy for startup prompts shown in local pane-hosted sessions. */
   startupPolicy?: PaneStartupPolicy;
