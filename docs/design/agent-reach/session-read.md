@@ -1,7 +1,7 @@
 # A read path for session callers: `aio session read` and `aio items` from inside a session
 
 > Status: built (2026-12-09). Invariants RF-22 and RF-23 (`docs/INVARIANTS.md`), amending RF-9 (a
-> session is now a holder of handles) and RF-19 (`OBSERVED_OPS` gains two reads). Wire and CLI in
+> session is now a holder of handles) and RF-19 (a hand-opened session reads as a token caller does). Wire and CLI in
 > `docs/HOSTS.md` §4.28, §4.35, §4.48 and §5. Builds on `stage0-reach-any.md` (the process proof, the
 > session standing, `agents.list`) and on the owner's read (`docs/design/session-references/`).
 
@@ -39,8 +39,7 @@ and the same two commands on a machine that has only an executor, over its reach
   per holder and target (RF-9). Readers: an owner, the local person, a host connection.
 - `items.list` (§4.48): the composed item record, owner and host only.
 - `agents.list` (RF-21): what a session caller may reach, with `can: ['tell', …]`.
-- The session RPC switch (`serveSessionRpc`) with its closed set for hand-opened sessions
-  (`OBSERVED_OPS`, RF-19), and `isolated` (module-isolated, or shared: a non-owner person in the
+- The session RPC switch (`serveSessionRpc`), the same for a pass and a process proof (RF-19), and `isolated` (module-isolated, or shared: a non-owner person in the
   conversation, or a group) refused at the door.
 - The tell sender caps and the rate table (`listen_rates`) in `ListenManager`.
 

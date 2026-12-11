@@ -770,3 +770,38 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     log.close();
   });
 });
+
+describe('Rule items to a terminal the host follows (decision 68)', () => {
+  it('leaves answer-standing rule items of a followed terminal for listen.next, while a hosted session takes them as input #RF-17', async () => {
+    const direct: string[] = [];
+    const mgr = new ListenManager({
+      isHostedTarget: (t) => t === 's:hosted',
+      isObservedTarget: (t) => t.startsWith('observe:'),
+      onDeliverRuleItem: async (item) => {
+        direct.push(item.target);
+        return 'deferred';
+      },
+    });
+    mgr.start();
+    const rule = (target: string, n: number) =>
+      mgr.enqueueRuleItem({
+        target,
+        expect: 'reply',
+        from: 'rule:r1',
+        summary: `review ${n}`,
+        requestId: `req_${n}`,
+        clientId: `rule:r1:${n}`,
+        meta: { ruleId: 'r1', stepIndex: 0, inputId: `in_${n}`, standing: 'answer' },
+      });
+    expect(rule('s:hosted', 1).ok).toBe(true);
+    expect(rule('observe:m1/native-1', 2).ok).toBe(true);
+    await mgr.idle();
+
+    expect(direct).toEqual(['s:hosted']);
+    expect(mgr.claimBatch('s:hosted').items).toHaveLength(0);
+    const pulled = mgr.claimBatch('observe:m1/native-1').items;
+    expect(pulled).toHaveLength(1);
+    expect(pulled[0]).toMatchObject({ kind: 'request', summary: 'review 2', requestId: 'req_2' });
+    mgr.close();
+  });
+});

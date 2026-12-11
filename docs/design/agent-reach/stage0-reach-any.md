@@ -24,7 +24,7 @@ Decisions (the owner's are marked and collected in section 10):
 2. **One path for both machines**: the CLI talks to the executor's reach socket (`<state>/reach.sock`); the host's machine has an executor too (`executors.local`). The daemon's own socket and `local-server.ts` are not touched.
 3. **Evidence = ancestry from the proved peer to an observed `pid:<pid>:<startSec>`**, nothing else. Dropped as evidence: environment, pane id, tty, cwd, the design's self-reported `CallerClaim`.
 4. **The host re-checks** the executor's witness against that machine's last observed list (keyed by `machineId`, never machine name, excluding forgotten sessions) and derives the key itself: `observe:<machineId>/<nativeId>`.
-5. **Standing = session scope** (an agent of that session), not the person's reach: `whoami`, `listen.*` (incl. timers, consent), `session.tell`, `session.ask`, `agents.list`; refused: `wait.*`, `schedule.*`, `request.appointed.reply` (`code: 'forbidden', detail: { reason: 'terminal_session' }`, section 3.7). Owner decision O1.
+5. **Standing = session scope** (an agent of that session), not the person's reach. Replaced by decision 68 (one kind of session): a proved caller gets every operation a session-token caller gets, under the same per-op checks (`wait.*`, `schedule.*` and `command` resolve included), and can be given `standing: answer`; the closed set of owner decision O1 and its `terminal_session` refusal are gone.
 6. **A claim only lowers.** On the host's machine an unmapped caller (or a machine with observe disabled) stays the owner (the untokened socket is the owner today, SE-2), while `hosted`, `unbound`, `unproven`, and `ambiguous_host` stay fail-closed; on a remote machine an unmapped caller is `unauthorized`.
 7. **Being asked adds nothing**: `listen add` is the consent, queue/wait/exit are pulls, typing needs adoption plus echo consent as RF-17 says. One honest refusal is added: `ask` to a terminal agent agents-io does not project, `not_answerable` (section 4).
 8. **One skill, `aio-reach`, at most 1,536 bytes**, text a constant in code; `aio skill install|status|remove`; the sha256 written is recorded in a state file, never in the skill folder; an edited file is left alone (section 5). (Since renamed `aio`, the command an agent faces; `aio skill install` removes an unedited `aio-reach` it wrote. SK-1 in `docs/INVARIANTS.md` is current.)
@@ -201,8 +201,8 @@ callerOf(req)  -> { session S, agent, observed, machineId, via, harness? }   // 
 serve(caller, op, body, ctx)  -> the existing switch, unchanged              // 2. what
 ```
 
-and one filter between them: `if (caller.observed && !OBSERVED_OPS.has(op)) → fail('forbidden', '...', {
-reason: 'terminal_session' })` (3.7). `CallerWhoamiAnswer` (`packages/protocol/src/client.ts:1777`) gains
+and, as built first, one filter between them for observed callers (3.7); replaced by decision 68 (one kind of
+session): nothing sits between `callerOf` and `serve`, so a proved caller is served as a token caller. `CallerWhoamiAnswer` (`packages/protocol/src/client.ts:1777`) gains
 optional `via?: 'token' | 'process' | 'local'` and `harness?: string`, populated from `caller`. HX-3 (machine
 binding; a removed machine's link closes and the next frame is `unauthorized`), HX-4 (an executor never
 produces a host or person origin: `agentOrigin` has `principal: null`), SC-3 and RF-16 hold because the same
@@ -268,11 +268,11 @@ launched session, so the same results and refusals for everything allowed:
 | `listen.consent`, `listen.timer.*` | yes | `listen.consent request` refuses with actionable `pane_required` when unadopted (`!info.pane`). Timer minimum 60 s and 16-timer cap (RF-16) apply; timers arrive as pending items (`'deferred'`), pulled with `aio listen --once` (pull-claimed timers do not start turns and do not bump the push self-wake streak; the streak applies to push-delivered `line` wakes on adopted consented panes) |
 | `session.tell`, `session.ask` | yes, `from` pinned to itself | hops 8, pair 10/15 min, sender 6/min 60/h, shared sessions refused; `ask` to an unprojected observed target refused `not_answerable` (exit 65) |
 | `agents.list` | yes (section 7) | |
-| `wait.*`, `schedule.*`, `request.appointed.reply` | **forbidden**, `detail: { reason: 'terminal_session' }` (exit 77) | each needs the host to start a turn or hold a lane in the session; a hand-opened one has none (decision 27); io-rules refuses `standing: answer` to observed sessions |
+| `wait.*`, `schedule.*`, `command` resolve, `request.appointed.reply` | yes, as for a token caller (decision 68, one kind of session; this row was a refusal before) | waiter and lists pinned to itself; schedules start a turn in itself only; `standing: answer` can be given; a turn or input the session cannot take fails when it is delivered (`pane_required`, `not_answerable`, `LaneUnavailableError`) and its rule items wait for `listen.next` or a consented line |
 | `host.*`, `module.connect`, owner acts | forbidden, as for a pass | |
 
-`OBSERVED_OPS` is one `Set` of the allowed rows; anything else is the same `forbidden` a token gets for an
-unknown op. Consent: `listen.consent request` can now only come from the session itself (pass or witness),
+Anything else is the same `forbidden` a token gets for an unknown op (there was a closed `Set` of the
+allowed rows here first; decision 68 replaced it). Consent: `listen.consent request` can now only come from the session itself (pass or witness),
 the owner or a host, so the echo code must be shown on the pane **of the session that asked**; the old gap
 "whoever can make the code appear on that pane" shrinks to "the session, or a process writing to its tty".
 
@@ -463,7 +463,7 @@ Bounded (200 rows), logged only to the daemon diagnostic log (`this.log('debug',
 |---|---|---|
 | Process proof | `ReachServer` and `reach.sock` (HX-12), `Discovery` scan, `ancestry`, `liveOwners`, `harnessOf`, `isAgentsIo`, `ps` runner (OV-1) | `session.challenge`/`prove` (2 frames, reach socket only) + `reach-proof.ts` (~150 lines). Nothing lets a process show who it is without a secret, and Node has no peer pid. Any local socket service that must attribute calls can use it |
 | Witness to the host | `ExecRpc`, `observedLists`, `handleSessionRpc` | one optional field `as`, one host feature `agent.rpc.as`, `callerOf`/`serve` split (a move, no new case) |
-| Standing | the switch of a launched session; `OBSERVED_OPS` filter | one `Set`; no table, no manager |
+| Standing | the switch of a launched session | none (the closed set first built here was replaced by decision 68: one kind of session) |
 | Same path on the host's machine | local executor (`executors.local`), reach socket | none; the daemon socket is untouched |
 | Being asked | `listen_items`, `listen add/next`, RF-17 consent and line, `'deferred'` for observed | `TargetInfo.projected` + `not_answerable` refusal (5 lines): an ask must not wait on a turn nobody projects; also feeds `agents.list` |
 | Skill text and install | harness module declaration pattern (`configDirEnv`), `ensurePrivateDir`, state dir convention | `defaults.skillDirs` (1 optional field), `aio skill` (new command family: nothing else writes into harness folders; any later skill reuses it), `skills.json` |

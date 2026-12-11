@@ -980,6 +980,18 @@ export class ListenManager {
     return this.o.isHostedTarget ? this.o.isHostedTarget(target) : false;
   }
 
+  /**
+   * Whether `target` takes its rule items (`kind: 'request'` with rule meta) as a queued input
+   * (`onDeliverRuleItem`): a hosted session, or one not known to be a terminal the host follows.
+   * A followed terminal takes every rule item, `answer` or `observe`, the way it takes any item:
+   * pulled with `listen.next`, or as a pane line once its person consented (`RF-17`).
+   */
+  private takesRuleInput(target: string): boolean {
+    const hosted = this.isHosted(target);
+    const observed = this.o.isObservedTarget ? this.o.isObservedTarget(target) : !hosted;
+    return hosted || !observed;
+  }
+
   private selectDirectTimerDelivery(target: string): { kind: 'timer'; item: ListenItem; timer: ListenTimer } | undefined {
     if (!this.o.onDeliverTimer || !this.isHosted(target)) return undefined;
     const pendingTimers = (this.q.iPendingTimers!.all(target, 100) as RawItem[])
@@ -995,19 +1007,11 @@ export class ListenManager {
   }
 
   private selectDirectRuleDelivery(target: string): { kind: 'rule'; item: ListenItem; meta: RuleListenItemMeta } | undefined {
-    if (!this.o.onDeliverRuleItem) return undefined;
-    const hosted = this.isHosted(target);
-    const observed = this.o.isObservedTarget ? this.o.isObservedTarget(target) : !hosted;
+    if (!this.o.onDeliverRuleItem || !this.takesRuleInput(target)) return undefined;
     const pendingRules = (this.q.iPendingRuleItems!.all(target, 100) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
     for (const raw of pendingRules) {
       const meta = parseRuleMeta(raw.meta_json);
-      if (!meta) continue;
-      // Non-observed targets (including configured hosted sessions whose lane has not opened yet)
-      // receive both `answer` and `observe` rule items directly via `onDeliverRuleItem`.
-      // Observed hand-opened terminals NEVER take `answer` and leave `observe` items for pull / `RF-17` line consent.
-      if (meta.standing === 'answer' || hosted || !observed) {
-        return { kind: 'rule', item: toItem(raw), meta };
-      }
+      if (meta) return { kind: 'rule', item: toItem(raw), meta };
     }
     return undefined;
   }
@@ -1019,13 +1023,14 @@ export class ListenManager {
     const hosted = this.isHosted(target);
     const hostedWithDirectTimers = hosted && this.o.onDeliverTimer !== undefined;
     const hostedWithDirectRules = hosted && this.o.onDeliverRuleItem !== undefined;
+    const ruleInput = this.takesRuleInput(target);
     const rawPending = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
     const pending: ListenItem[] = [];
     for (const raw of rawPending) {
       if (raw.kind === 'request') {
         const meta = parseRuleMeta(raw.meta_json);
-        // Never leak `standing: 'answer'` items (or hosted direct rule items) to generic push listeners.
-        if (meta && (meta.standing === 'answer' || hostedWithDirectRules)) continue;
+        // A session that takes rule items as input never sees its `answer` items (nor, hosted, any) on generic push listeners.
+        if (meta && ((meta.standing === 'answer' && ruleInput) || hostedWithDirectRules)) continue;
       }
       pending.push(toItem(raw));
     }
@@ -1273,7 +1278,7 @@ export class ListenManager {
    * Enqueue a bounded IO rule item (`kind: 'request'`, `skipRateCheck: true`, body up to
    * `ruleBodyMaxChars = 16_384`, deterministic `clientId`, structured `meta_json`).
    * Protected from `pendingCap` notice eviction and excluded from `claimBatch` pullers when
-   * `meta.standing === 'answer'`.
+   * `meta.standing === 'answer'` and the target takes rule items as input (not a followed terminal).
    */
   enqueueRuleItem(input: EnqueueRuleItemInput): EnqueueItemResult {
     this.sweepExpired();
@@ -1347,7 +1352,7 @@ export class ListenManager {
     if (this.selectNextDelivery(target)) {
       this.triggerDelivery(target);
     }
-    if (input.meta.standing !== 'answer') {
+    if (input.meta.standing !== 'answer' || !this.takesRuleInput(target)) {
       this.wakePullers(target);
     }
 
@@ -1492,11 +1497,12 @@ export class ListenManager {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
     const claimed: ListenItem[] = [];
+    const ruleInput = this.takesRuleInput(target);
     this.tx(() => {
       const rawCandidates = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((raw) => {
         if (this.inFlightItems.has(raw.id)) return false;
-        // Never allow `listen.next` pullers to steal hosted agent-answer rule items before `input.admitted` commits.
-        if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') return false;
+        // Never allow `listen.next` pullers to steal agent-answer rule items of a session that takes them as input before `input.admitted` commits.
+        if (ruleInput && raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') return false;
         return true;
       });
       const candidates = rawCandidates

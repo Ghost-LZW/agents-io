@@ -20,9 +20,9 @@ import { fakeHarness, loader, root, tmp } from './helpers.js';
  *   host's own machine (`executors.local` + daemon `aio`):
  *   * `whoami` (`via: 'process'`, `harness`, wording), `tell`, `ask` (`--waiter me` & `answer`
  *     listener), `listen add` / `listen --once --wait` (incl. `REQ(ask)`), `timer set` / `list` / `cancel`.
- *   * Refusals: `wait list` / `schedule list` -> `forbidden` (`terminal_session`, 77), `ask` to
- *     unprojected observed target -> `not_answerable` (65), `listen consent request` unadopted ->
- *     `pane_required` (65).
+ *   * `wait list` / `schedule list` served as for a session-token caller (exit 0, decision 68).
+ *   * Refusals: `ask` to unprojected observed target -> `not_answerable` (65), `listen consent
+ *     request` unadopted -> `pane_required` (65).
  *   * Plain shell (double-forked, forged env ignored) -> `unauthorized` (77) on remote, owner
  *     fallback (`scope: 'owner'`) on host.
  *   * Second stub in another PTY pane gets its own identity and cannot spoof the first.
@@ -752,14 +752,14 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     expect(items[0]).toMatchObject({ kind: 'session', child: 's:alpha' });
     expect(items[1]).toMatchObject({ kind: 'session', child: 's:alpha' });
 
-    // 5. Refusals: wait list / schedule list -> forbidden (terminal_session, 77);
-    // ask to unprojected observed target -> not_answerable (65); listen consent request unadopted -> pane_required (65)
-    for (const args of [['wait', 'list', '--json'], ['schedule', 'list', '--json']]) {
-      const r = await runInCtl(remoteCtl1, aioLink, args, rEnv);
-      expect(r.code, args.join(' ')).toBe(77);
-      expect(JSON.parse(r.out)).toMatchObject({ ok: false, error: { code: 'forbidden' } });
-      expect(r.err).toContain('terminal');
-    }
+    // 5. wait list / schedule list are served as for a session-token caller (decision 68);
+    // refusals: ask to unprojected observed target -> not_answerable (65); listen consent request unadopted -> pane_required (65)
+    const remoteWaits = await runInCtl(remoteCtl1, aioLink, ['wait', 'list', '--json'], rEnv);
+    expect(remoteWaits.code, remoteWaits.err).toBe(0);
+    expect(Array.isArray(JSON.parse(remoteWaits.out))).toBe(true);
+    const remoteSchedules = await runInCtl(remoteCtl1, aioLink, ['schedule', 'list', '--json'], rEnv);
+    expect(remoteSchedules.code, remoteSchedules.err).toBe(0);
+    expect(JSON.parse(remoteSchedules.out)).toEqual({ schedules: [] });
 
     // Register a listener on remoteStub2 via owner so key2 is known (but still unadopted/unprojected)
     await withOwnerClient((c) => c.listenAdd({ target: key2, channel: { via: 'queue' }, kinds: ['tell', 'ask'] }));
@@ -871,7 +871,7 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     // 3. Refusals on host:
     // - ask to unprojected observed target (remoteStub2 is unprojected) -> not_answerable (65)
     // - listen consent request unadopted -> pane_required (65)
-    // - wait list / schedule list over local-exec reach.sock -> forbidden (terminal_session, 77)
+    // and, served as for a session-token caller: wait list / schedule list over local-exec reach.sock (decision 68)
     const unprojRemoteKey = `observe:${boxAMachineId}/${REMOTE_SID_2}`;
     const askUnproj = await runInCtl(hostCtl, daemonAioLink, ['ask', unprojRemoteKey, 'unproj?', '--waiter', 'me', '--json'], hEnv);
     expect(askUnproj.code).toBe(65);
@@ -881,12 +881,12 @@ describe('real two-process E2E: hand-opened session reach on remote and host mac
     expect(consentUnadopted.code).toBe(65);
     expect(JSON.parse(consentUnadopted.out)).toMatchObject({ ok: false, error: { code: 'pane_required' } });
 
-    for (const args of [['wait', 'list', '--json'], ['schedule', 'list', '--json']]) {
-      const r = await runInCtl(hostCtl, aioLink, args, { AIO_SOCKET: localReachSock });
-      expect(r.code, args.join(' ')).toBe(77);
-      expect(JSON.parse(r.out)).toMatchObject({ ok: false, error: { code: 'forbidden' } });
-      expect(r.err).toContain('terminal');
-    }
+    const hostWaits = await runInCtl(hostCtl, aioLink, ['wait', 'list', '--json'], { AIO_SOCKET: localReachSock });
+    expect(hostWaits.code, hostWaits.err).toBe(0);
+    expect(Array.isArray(JSON.parse(hostWaits.out))).toBe(true);
+    const hostSchedules = await runInCtl(hostCtl, aioLink, ['schedule', 'list', '--json'], { AIO_SOCKET: localReachSock });
+    expect(hostSchedules.code, hostSchedules.err).toBe(0);
+    expect(JSON.parse(hostSchedules.out)).toEqual({ schedules: [] });
 
     // 4. Adopt hostStub -> ask -> listen --once --wait receives REQ(ask)
     await withOwnerClient((c) => c.adoptSession({ machine: 'local', nativeId: HOST_SID }));

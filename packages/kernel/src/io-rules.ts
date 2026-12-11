@@ -151,7 +151,7 @@ export interface IoRuleStoreDeps {
   hostBindings?: () => readonly Pick<Binding, 'id' | 'requests'>[];
   /**
    * Static/runtime delegate session validation for `rules.add`:
-   * - `answer`: forbids `run:*`, observed, shared, isolated sessions.
+   * - `answer`: forbids `run:*`, shared, isolated sessions (a session the host follows from a terminal is a session like any other).
    * - `observe`: forbids shared and isolated sessions (`RF-16`).
    */
   validateDelegateSession?: (
