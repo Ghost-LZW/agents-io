@@ -6,6 +6,11 @@
 > and the host-application / display-plugin relay contract.
 > Related invariants: `WN-3`, `WN-9`, `RS-6`, `SC-1`, `SC-2`, `SC-3`, `OV-4`, `RF-16`, `RF-17`,
 > `HX-2`, `HX-8`, `ID-10`, `PB-1`, `PB-7`.
+>
+> Superseded in part (decision 85, 2026-12-11): echo consent no longer gates typing into an observed
+> terminal; a timer anyone armed for it is typed in as one framed line while its pane is idle on a live
+> machine, within `linePerHour` (INVARIANTS RF-17). Where this note says "unconsented" or "echo-consented",
+> read RF-17.
 
 ---
 
