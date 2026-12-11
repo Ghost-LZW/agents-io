@@ -90,7 +90,8 @@ async function past(...args: string[]): Promise<SessionsPastAnswer> {
 const ids = (a: { sessions: PastSession[] }) => a.sessions.map((s) => (s.hosted ? `hosted:${s.nativeId}` : `${s.kind}:${s.nativeId}`));
 
 /** Titles of native sessions that are never hosted here: none of them may be stored on the host. */
-const NATIVE_TITLES = ['Refactor the parser', 'Add retries to the client', 'Live work in progress', 'Elsewhere entirely'];
+// Of sessions the host does not hold: both terminal agents are followed as soon as they are listed (decision 68, #296), so theirs are the host's.
+const NATIVE_TITLES = ['Refactor the parser', 'Add retries to the client', 'Elsewhere entirely'];
 
 beforeAll(async () => {
   dir = tmp('aio-past-');
@@ -195,11 +196,14 @@ afterAll(async () => {
 
 describe('another machine\'s own sessions over the executor link (session-placement §4.5 step 2)', () => {
   it('aio sessions --past --on box-p lists its Claude Code and Codex sessions with titles, newest first, paged; the directory filter; the one a terminal process holds is live #PL-10 #OV-8', async () => {
-    const all = await past();
+    // Both terminal agents are followed as soon as they are listed (decision 68, #296): hosted, newest first by what the host holds.
+    const all = await waitFor('both terminal agents followed', async () => {
+      const a = await past();
+      return a.sessions.filter((s) => s.hosted).length === 2 && a;
+    }, 30_000, logs);
     expect(all.partial).toBeUndefined();
-    expect(ids(all)).toEqual([
-      `claude-code:${LIVE}`,
-      `claude-code:${ADOPTED}`,
+    expect(ids(all).slice(0, 2).sort()).toEqual([`hosted:${ADOPTED}`, `hosted:${LIVE}`]);
+    expect(ids(all).slice(2)).toEqual([
       'claude-code:aaaa0003-0000-4000-8000-000000000003',
       'codex:bbbb0001-0000-4000-8000-000000000001',
       'claude-code:aaaa0002-0000-4000-8000-000000000002',
@@ -208,9 +212,8 @@ describe('another machine\'s own sessions over the executor link (session-placem
     const byId = (id: string) => all.sessions.find((s) => s.nativeId === id)!;
     expect(byId('aaaa0002-0000-4000-8000-000000000002')).toEqual({ native: {}, machine: 'box-p', cwd: work, kind: 'claude-code', nativeId: 'aaaa0002-0000-4000-8000-000000000002', title: 'Refactor the parser', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: (T - 300) * 1000, bytes: expect.any(Number), hosting: 'unknown', running: false, chat: { status: 'not_readable', reason: 'not_running', message: 'earlier native session (not running; resume to open)' } });
     expect(byId('bbbb0001-0000-4000-8000-000000000001')).toMatchObject({ kind: 'codex', cwd: work, title: 'Add retries to the client', titleSource: 'native' });
-    // Held by a terminal process box-p observes: its ref (no pane: herdr is off there).
-    expect(byId(LIVE).native).toEqual({ live: { ref: expect.stringMatching(/^d_/) } });
-    expect(byId(LIVE).title).toBe('Live work in progress');
+    // Held by a terminal process box-p observes, and followed: the host's session.
+    expect(byId(LIVE).hosted).toMatchObject({ sessionKey: expect.any(String) });
     expect(byId('aaaa0001-0000-4000-8000-000000000001').native).toEqual({});
 
     // Page after page equals one big page.
@@ -223,7 +226,8 @@ describe('another machine\'s own sessions over the executor link (session-placem
       if (!page.next) break;
       before = page.next;
     }
-    expect(paged).toEqual(ids(all));
+    expect([...paged.slice(0, 2)].sort()).toEqual(ids(all).slice(0, 2).sort());
+    expect(paged.slice(2)).toEqual(ids(all).slice(2));
 
     // The directory filter, passed to the executor as given.
     expect(ids(await past('--cwd', other))).toEqual(['claude-code:aaaa0003-0000-4000-8000-000000000003']);
@@ -232,10 +236,10 @@ describe('another machine\'s own sessions over the executor link (session-placem
     // The text listing says it.
     const text = await cli(['sessions', '--past', '--on', 'box-p']);
     expect(text.code, text.out).toBe(0);
-    expect(text.out).toMatch(/Live work in progress +not hosted, live d_/);
+    expect(text.out).not.toMatch(/not hosted, live/);
   }, 120_000);
 
-  it('once adopted (hosted), its native id is listed once, as hosted; nothing of a native title that is not hosted is in the host\'s data, either process\'s output or the executor\'s journal #PL-10 #OV-8', async () => {
+  it('adopting a followed terminal is idempotent: its native id is listed once, as hosted; nothing of a native title that is not hosted is in the host\'s data, either process\'s output or the executor\'s journal #PL-10 #OV-8', async () => {
     const adopt = await ask(socket, { op: 'adopt', ref: ADOPTED, machine: 'box-p' });
     expect(adopt.ok, JSON.stringify(adopt) + logs()).toBe(true);
     const key = (adopt as { value: { sessionKey: string } }).value.sessionKey;
@@ -245,7 +249,7 @@ describe('another machine\'s own sessions over the executor link (session-placem
     }, 30_000, logs);
     expect(listed.sessions.filter((s) => s.nativeId === ADOPTED)).toEqual([expect.objectContaining({ hosted: expect.objectContaining({ sessionKey: key }), machine: 'box-p' })]);
     expect(ids(listed)).not.toContain(`claude-code:${ADOPTED}`);
-    expect(ids(listed)).toContain(`claude-code:${LIVE}`);
+    expect(ids(listed)).toContain(`hosted:${LIVE}`);
 
     // OV-8: titles crossed only in the answers; the host stored none of them, nor did the executor.
     for (const [what, text] of [
