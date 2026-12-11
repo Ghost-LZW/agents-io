@@ -108,6 +108,25 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     }
   });
 
+  it('a blocked notice keeps the full tool item id, including very long signed/proxy ids', () => {
+    // Some harness proxies rewrite tool ids into long signed blobs (observed >2700 chars);
+    // capping NoticeBlocked.itemId at 256 made the host close the link with 4400 "bad ev"
+    // and the executor replay the same frame forever, so the machine stayed "away".
+    const longItemId = `toolu_${'A'.repeat(3000)}__gproxy_tool_sig_v1_${'B'.repeat(2000)}`;
+    const blockedEv = {
+      t: 'ev', bid, esid, gen: 8, x: 1314,
+      e: {
+        ts: 1, turnId: 'o_1', itemId: longItemId, level: 'primary', audience: 'status', durability: 'durable',
+        body: {
+          t: 'notice', code: 'blocked', message: 'blocked by the harness permission check',
+          blocked: { by: 'harness', what: 'tool', itemId: longItemId, kind: 'permission rule', reason: 'Exit code 1', remedy: 'allow' },
+        },
+      },
+    };
+    expect(errors(ExecEv, blockedEv)).toEqual([]);
+    expect(check(ExecEv, blockedEv)).toBe(true);
+  });
+
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
     expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.prestage', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'ping', 'pong', 'bye']);
     expect(EXEC_EXECUTOR_FRAMES).toEqual(['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'ping', 'pong', 'bye']);
