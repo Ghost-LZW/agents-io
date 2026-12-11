@@ -3172,6 +3172,7 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
+      gw.healModuleAgentPins();
       // The sessions whose adapter a module provides (terminals people opened): recovered as every other one, now that it exists.
       await gw.recoverObservedSessions();
       // Feature `session.context.limit` (SI-8): warm the local model catalog non-blocking on startup so `sessions` carries catalog windows before any `session.info` call.
@@ -7462,8 +7463,9 @@ ${a.summary}` }],
    * and was last bound to an instance the host cannot run itself (not configured, not a placed
    * instance: a module's agent), before `adoptRunningTurns` and `modules.start()` run, so the
    * session heals and rebinds to that module's agent automatically. A pin the host placed with a
-   * launch or a placement, or one of a session bound to an instance of the host's, is never deleted
-   * (a session the host started stays its own while a terminal holds it).
+   * launch, or one of a session bound to an instance of the host's, is never deleted (a session the
+   * host started stays its own while a terminal holds it). `healModuleAgentPins` does the rest once
+   * the modules say which sessions are theirs.
    */
   private healObservedAgents(): void {
     restoreEach(
@@ -7471,7 +7473,7 @@ ${a.summary}` }],
       (key) => {
         if (key.startsWith('run:')) return;
         const row = this.index.get(key);
-        if (!row?.observe || row.observe.origin === 'pane' || this.placeRecord(key) !== undefined) return;
+        if (!row?.observe || row.observe.origin === 'pane') return;
         const bound = this.hub.snapshot(key).harness;
         if (!bound || Object.hasOwn(this.o.config.harnesses, bound) || parsePlacedInstance(bound) !== undefined) return;
         const pinned = this.records.agentOf(key);
@@ -7506,6 +7508,30 @@ ${a.summary}` }],
       (this.moduleReopens(key) ? this.recoverAfterModules : now).push(key);
     }
     await this.recoverSessions(now);
+  }
+
+  /**
+   * Once the modules started: clear a stale configured-agent pin (without a launch) an earlier daemon
+   * left on a session a module's agent holds (`providedOf`: its lane or its key), which that agent
+   * runs whatever the pin says (`pickAgent`).
+   */
+  private healModuleAgentPins(): void {
+    restoreEach(
+      this.records.pinnedSessions(),
+      (key) => {
+        if (key.startsWith('run:') || this.records.launchOf(key) !== undefined || this.providedOf(key) === undefined) return;
+        const pinned = this.records.agentOf(key);
+        this.records.deleteAgent(key);
+        this.log('warn', `${key}: cleared stale configured-agent pin ${JSON.stringify(pinned)} on a session a module's agent holds`);
+      },
+      {
+        kind: 'observed_session_heal',
+        keyOf: (k) => k,
+        sessionKeyOf: (k) => k,
+        log: (level, msg) => this.log(level, msg),
+        onFailure: (f) => this.recordRestoreFailure(f),
+      },
+    );
   }
 
   /** `adoptRunningTurns` for the sessions it left to the adapter a module provides, once the modules started (decision 68). */
@@ -13685,7 +13711,7 @@ ${a.summary}` }],
   private listenTargetInfo(target: string): TargetInfo | undefined {
     const row = this.index.get(target);
     const bound = this.observeBound(target, row);
-    const observed = heldByTerminal(bound?.observe);
+    const observed = this.heldByTerminal(target, row);
     const snap = this.hub.snapshot(target);
     const placement = this.placementOf(target, snap.harness, row);
     const pane = bound?.observe.pane ?? placement.pane;
@@ -15461,12 +15487,13 @@ ${a.summary}` }],
   }
 
   /**
-   * Whether a terminal agents-io did not open holds the session now (`heldByTerminal` of the
-   * declaration of the binding that holds it): `placement.observed`, `SessionInfo.observed`, how a
-   * rule item reaches it. The same for a session the host started and one a person opened (decision 68).
+   * Whether a terminal agents-io did not open holds the session now: a module's agent follows it
+   * (`moduleReopens`), or the declaration of the binding that holds it says so (`heldByTerminal`).
+   * `placement.observed`, `SessionInfo.observed`, `TargetInfo.observed`, how a rule item reaches it:
+   * the same for a session the host started and one a person opened (decision 68).
    */
   private heldByTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
-    return heldByTerminal(this.observeBound(sessionKey, row)?.observe);
+    return this.moduleReopens(sessionKey, row) || heldByTerminal(this.observeBound(sessionKey, row)?.observe);
   }
 
 
@@ -15537,7 +15564,7 @@ ${a.summary}` }],
     // A module's agent runs it (its machine's observed list says whether it runs, it runs what the person chose there).
     const observed = this.moduleReopens(sessionKey, row);
     // A terminal agents-io did not open holds it now, whoever started it (decision 68).
-    const terminal = observed || this.heldByTerminal(sessionKey, row);
+    const terminal = this.heldByTerminal(sessionKey, row);
     // SI-1: the machine, in order. `place` is what the session's own adapter says; after it, what the
     // session's records name, so a session that ran elsewhere is never listed as this machine's
     // because the executors module is down or its machine was un-enrolled. `local` only when nothing

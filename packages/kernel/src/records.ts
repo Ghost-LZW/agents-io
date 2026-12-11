@@ -157,6 +157,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       agentDel: p('DELETE FROM daemon_session_agents WHERE session_key = ?'),
       launchGet: p('SELECT cwd, env_json FROM daemon_session_launch WHERE session_key = ?'),
       launchKeys: p('SELECT session_key FROM daemon_session_launch'),
+      agentKeys: p('SELECT session_key FROM daemon_session_agents'),
       launchPut: p('INSERT INTO daemon_session_launch (session_key, cwd, env_json, at) VALUES (?, ?, ?, ?)'),
       flagGet: p('SELECT value FROM daemon_flags WHERE name = ?'),
       flagPut: p('INSERT INTO daemon_flags (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value'),
@@ -386,6 +387,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   /** The first agent recorded for a session stays its agent. */
   setAgent(sessionKey: string, agent: string): void {
     this.q.agentPut.run(sessionKey, agent);
+  }
+
+  /** Sessions with an agent pin. */
+  pinnedSessions(): string[] {
+    return (this.q.agentKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
   /** Remove a stale agent pin (e.g. a configured agent mistakenly pinned to an observed session). */
