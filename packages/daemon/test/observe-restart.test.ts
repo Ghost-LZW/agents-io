@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  BodyOf,
   Decision,
   HarnessAdapter,
+  HarnessAvailability,
   HarnessEvent,
   HarnessOpenArgs,
   HarnessPlace,
@@ -17,22 +19,30 @@ import type {
 import { AsyncQueue } from '@agents-io/testkit';
 import { ModuleRegistry } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
+import type { HarnessDeclares } from './declares.js';
 import { daemon, tmp, until } from './helpers.js';
 
 const of = (evs: SessionEvent[], t: string) => evs.map((e) => e.body).filter((b) => b.t === t);
 
-/** A controllable observe-like adapter that supports detach (like RemoteHarness) and pushes events on demand. */
-function controllableObserve(id = 'observe') {
+/**
+ * A controllable observe-like adapter that supports detach (like RemoteHarness) and pushes events on demand:
+ * one adapter for every machine, each session's machine its own (`machineOf`), and whether that machine is
+ * there (`availabilityOf`), as the executors module's observe adapter.
+ */
+function controllableObserve(id = 'observe', o: { machineOf?: (key: string) => string; machines?: ReturnType<typeof fakeMachines> } = {}) {
   const opens: HarnessOpenArgs[] = [];
+  const starts: { sessionKey: string; machine: string; turnId: string; inputIds: string[] }[] = [];
   let detached = 0;
   let closed = 0;
   let interrupted = 0;
   let current: { queue: AsyncQueue<HarnessEvent>; nativeId?: string } | undefined;
 
+  const machineOf = o.machineOf ?? (() => 'local');
   const adapter: HarnessAdapter = {
     id,
-    adopts: false,
-    keepsQueue: false,
+    adopts: true,
+    keepsQueue: true,
+    ...(o.machines ? { availabilityOf: (key: string) => o.machines!.availability(machineOf(key)) } : {}),
     async probe() {
       return {
         version: 'observe',
@@ -67,7 +77,9 @@ function controllableObserve(id = 'observe') {
       return {
         events: queue,
         nativeId: () => state.nativeId,
-        async startTurn(_turnId: string, _inputs: InputRecord[], _run?: RunSpec) {},
+        async startTurn(turnId: string, inputs: InputRecord[], _run?: RunSpec) {
+          starts.push({ sessionKey: args.sessionKey, machine: machineOf(args.sessionKey), turnId, inputIds: inputs.map((i) => i.inputId) });
+        },
         async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
           return 'not_steerable';
         },
@@ -98,6 +110,7 @@ function controllableObserve(id = 'observe') {
   return {
     adapter,
     opens,
+    starts,
     push,
     stats: () => ({ detached, closed, interrupted }),
   };
@@ -122,6 +135,38 @@ function observeModule(obs: ReturnType<typeof controllableObserve>, reopenKeys: 
     },
   };
   return { manifest, kernel: () => kernel! };
+}
+
+/** Machines that come and go, each with one availability (as `RemoteHarness` keeps one per machine). */
+function fakeMachines() {
+  const all = new Map<string, { live: boolean; since: number; listeners: Set<(s: 'ready' | 'away') => void>; av?: HarnessAvailability }>();
+  const of = (name: string) => {
+    let m = all.get(name);
+    if (!m) all.set(name, (m = { live: false, since: Date.now(), listeners: new Set() }));
+    return m;
+  };
+  return {
+    availability(name: string): HarnessAvailability {
+      const m = of(name);
+      return (m.av ??= {
+        state: () => (m.live ? 'ready' : 'away'),
+        since: () => (m.live ? undefined : m.since),
+        on: (cb) => {
+          m.listeners.add(cb);
+          return () => m.listeners.delete(cb);
+        },
+        awayNotice: () => `${name} is offline. Your message is queued and will run when it is back.`,
+        expireAfterMs: 7 * 24 * 60 * 60 * 1000,
+      });
+    },
+    setLive(name: string, live: boolean): void {
+      const m = of(name);
+      if (m.live === live) return;
+      m.live = live;
+      if (!live) m.since = Date.now();
+      for (const l of [...m.listeners]) l(live ? 'ready' : 'away');
+    },
+  };
 }
 
 const baseRaw = () => ({
@@ -209,6 +254,77 @@ describe('observed sessions across daemon restarts', () => {
       expect(w2.harness.sessions).toHaveLength(0);
     });
   }
+
+  it('an observed session keeps what was queued for its away machine across a restart and runs it there when it is back, as a hosted session does #HX-9 #RS-6', async () => {
+    const dir = tmp();
+    const machines = fakeMachines();
+    const obsKey = 'observe:m_machine001/native-away-1';
+    const obsNative = 'm_machine001/native-away-1';
+    const hostedKey = 'coder:hosted-away-1';
+    const decl: ObserveDeclaration = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr default w1:p1', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } };
+    // Both sessions run on box-a: the observed one through the observe adapter, the hosted one on the configured instance.
+    const machineOf = () => 'box-a';
+    const hostedDeclares = { adopts: true, keepsQueue: true, detach: async () => {}, availabilityOf: () => machines.availability('box-a') } as unknown as HarnessDeclares;
+    const route = (conversationId: string) => ({ channel: 'fake', account: 'default', conversationId });
+    const input = (inputId: string, conversationId: string): InputRecord => ({
+      inputId,
+      origin: { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'fake:default:c1', adapter: 'fake' },
+      content: [{ type: 'text', text: `hello ${inputId}` }],
+      replyRoute: route(conversationId),
+      channelContext: {},
+    });
+    const awayNotices = (evs: SessionEvent[]) => (of(evs, 'notice') as BodyOf<'notice'>[]).filter((b) => b.code === 'executor_away');
+
+    const obs1 = controllableObserve('observe', { machineOf, machines });
+    const mod1 = observeModule(obs1, []);
+    const w1 = await daemon({ dir, raw: baseRaw(), declares: hostedDeclares, moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod1.manifest]) });
+    await mod1.kernel().lanes.open(obsKey, 'observe', { eager: true, resume: obsNative });
+    obs1.push({ body: { t: 'session.bound', nativeId: obsNative, observe: decl } });
+    await until(() => w1.gw.hub.log.read(obsKey, 0).some((e) => e.body.t === 'session.bound'));
+
+    // box-a is away: each input is admitted, held by the away gate, and its sender told once.
+    const obsLane = w1.gw.lane(obsKey);
+    const hostedLane = w1.gw.lane(hostedKey);
+    expect(await obsLane.command({ type: 'input', sessionKey: obsKey, input: input('in_obs', 'c-obs'), mode: 'queue' })).toMatchObject({ ok: true });
+    expect(await hostedLane.command({ type: 'input', sessionKey: hostedKey, input: input('in_hosted', 'c-hosted'), mode: 'queue' })).toMatchObject({ ok: true });
+    for (const [lane, key, conv] of [[obsLane, obsKey, 'c-obs'], [hostedLane, hostedKey, 'c-hosted']] as const) {
+      expect(lane.available()).toBe('away');
+      await until(() => awayNotices(w1.gw.hub.log.read(key, 0)).length === 1);
+      expect(awayNotices(w1.gw.hub.log.read(key, 0))).toEqual([
+        { t: 'notice', code: 'executor_away', message: 'box-a is offline. Your message is queued and will run when it is back.', replyRoute: route(conv) },
+      ]);
+      expect(of(w1.gw.hub.log.read(key, 0), 'turn.started')).toEqual([]);
+    }
+    expect(obs1.starts).toEqual([]);
+    await w1.stop();
+
+    // The host restarts while box-a is still away: nothing queued is lost, nothing runs, no second notice.
+    const obs2 = controllableObserve('observe', { machineOf, machines });
+    const mod2 = observeModule(obs2, [obsKey]);
+    const w2 = await daemon({ dir, raw: baseRaw(), declares: hostedDeclares, moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod2.manifest]) });
+    await new Promise((r) => setTimeout(r, 40));
+    for (const key of [obsKey, hostedKey]) {
+      const evs = w2.gw.hub.log.read(key, 0);
+      expect(of(evs, 'input.rejected')).toEqual([]);
+      expect(of(evs, 'turn.started')).toEqual([]);
+      expect(awayNotices(evs)).toHaveLength(1);
+      expect(w2.gw.lane(key).available()).toBe('away');
+      expect(w2.gw.lane(key).queued()).toEqual([key === obsKey ? 'in_obs' : 'in_hosted']);
+    }
+    expect(obs2.starts).toEqual([]);
+
+    // box-a is back: each queued input runs there, once.
+    machines.setLive('box-a', true);
+    await until(() => obs2.starts.length === 1);
+    expect(obs2.starts).toEqual([{ sessionKey: obsKey, machine: 'box-a', turnId: expect.any(String), inputIds: ['in_obs'] }]);
+    await until(() => (of(w2.gw.hub.log.read(hostedKey, 0), 'turn.started') as BodyOf<'turn.started'>[]).some((b) => b.inputIds.includes('in_hosted')));
+    for (const key of [obsKey, hostedKey]) {
+      expect(of(w2.gw.hub.log.read(key, 0), 'input.rejected')).toEqual([]);
+      expect(awayNotices(w2.gw.hub.log.read(key, 0))).toHaveLength(1);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    expect(obs2.starts).toHaveLength(1);
+  });
 
   it('heals an already-damaged observed session (stale agent pin + stray default-harness events) on next start #OV-6 #RS-5', async () => {
     const dir = tmp();

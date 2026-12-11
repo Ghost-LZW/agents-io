@@ -493,7 +493,16 @@ class DeclaredHarness implements HarnessAdapter {
     return this.method('modelLaunchRefused');
   }
 
-  private method<K extends 'detach' | 'dispose' | 'nativeClient' | 'takeover' | 'modelLaunchRefused'>(k: K): HarnessAdapter[K] {
+  /** The away gate and the queue that outlives the host read through (`availabilityOf`, `keepsQueue`). */
+  get availabilityOf(): HarnessAdapter['availabilityOf'] {
+    return this.method('availabilityOf');
+  }
+
+  get keepsQueue(): boolean | undefined {
+    return this.inner.keepsQueue;
+  }
+
+  private method<K extends 'detach' | 'dispose' | 'nativeClient' | 'takeover' | 'modelLaunchRefused' | 'availabilityOf'>(k: K): HarnessAdapter[K] {
     const f = this.inner[k] as unknown;
     if (typeof f !== 'function') return f as HarnessAdapter[K];
     return ((...args: unknown[]) => (f as (...a: unknown[]) => unknown).apply(this.inner, args)) as HarnessAdapter[K];

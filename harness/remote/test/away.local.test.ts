@@ -1,7 +1,9 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EXEC_CLOSE, execCid, type HarnessEvent, type HarnessSession, type InputRecord } from '@agents-io/protocol';
-import { AWAY_GRACE_LINK_MS, AWAY_GRACE_START_MS } from '../src/host.js';
+import type { KernelContext } from '@agents-io/protocol';
+import { AWAY_GRACE_LINK_MS, AWAY_GRACE_START_MS, observeSessionKey } from '../src/host.js';
+import { observeAdapter } from '../src/observe.js';
 import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, newHost, tmp } from './helpers.js';
 
@@ -35,7 +37,7 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     const rh = harness(h);
     expect(rh.keepsQueue).toBe(true);
     expect(rh.adopts).toBe(true);
-    const av = rh.availability!;
+    const av = rh.availabilityOf(KEY)!;
     expect(av.state()).toBe('away');
     const first = av.since();
     expect(first).toEqual(expect.any(Number));
@@ -58,13 +60,13 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
 
     // A machine that is not approved is not waited for: its open says why.
     const other = new RemoteHarness({ name: 'x', launch: { machine: 'nobody', target: 'fake' }, kernel: { db: h.db, events: h.log.events }, log: () => {} });
-    expect(other.availability!.state()).toBe('ready');
+    expect(other.availabilityOf(KEY)!.state()).toBe('ready');
   });
 
   it('tells a sender only after the machine had its chance to dial again, and never while the host stops #HX-9', async () => {
     const h = newHost();
     const { machineId } = await enrolled(h.host);
-    const av = harness(h).availability!;
+    const av = harness(h).availabilityOf(KEY)!;
     // Never linked in this process (the host just started): the executor's redial backoff reaches 60 s.
     expect(av.noticeAt!() - av.since()!).toBe(AWAY_GRACE_START_MS);
     const link = new FakeLink(h.host, machineId);
@@ -85,8 +87,8 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     await harness(h).open({ sessionKey: KEY, generation: 1, cwd: '/', run: RUN });
     h.host.publicUrl = undefined;
     const rh = new RemoteHarness({ name: 'claude-a', launch: { machine: 'box-a', target: 'fake' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0), moduleOn: (id) => id !== 'executors' }, log: () => {} });
-    expect(rh.availability!.state()).toBe('ready');
-    expect(rh.availability!.since()).toBeUndefined();
+    expect(rh.availabilityOf(KEY)!.state()).toBe('ready');
+    expect(rh.availabilityOf(KEY)!.since()).toBeUndefined();
     await expect(rh.open({ sessionKey: KEY, generation: 1, cwd: '/', run: RUN })).rejects.toThrow(/does not serve executors/);
   });
 
@@ -149,7 +151,7 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     expect(link.frames('cmd').map((c) => c.op)).toEqual(['open', 'startTurn']);
     h.host.answer(link, { t: 'res', cid: execCid.startTurn('t1'), ok: true, value: { state: 'accepted' } });
     const heard: string[] = [];
-    rh.availability!.on((x) => heard.push(x));
+    rh.availabilityOf(KEY)!.on((x) => heard.push(x));
 
     h.host.revoke('box-a', 'owner (cli)');
     expect(link.closed).toEqual({ code: EXEC_CLOSE.revoked, reason: 'revoked' });
@@ -162,7 +164,7 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     expect(await next(s, 50)).toBeUndefined();
     // Queues that waited for the machine go on: their open is refused, which rejects their inputs with the route.
     expect(heard).toContain('ready');
-    expect(rh.availability!.state()).toBe('ready');
+    expect(rh.availabilityOf(KEY)!.state()).toBe('ready');
     await expect(rh.open({ sessionKey: 'chat:other', generation: 1, cwd: '/', run: RUN })).rejects.toMatchObject({ code: 'machine_revoked' });
     // Its old invite links do not bring it back; a new invite does (re-join, §4.6).
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM module_executors_invites WHERE used_at IS NULL AND expires_at > ?').get(Date.now())).toEqual({ n: 0 });
@@ -442,5 +444,46 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
       });
       await lane.close();
     }
+  });
+
+  it('the observe adapter serves every machine: each session is away or ready as its own machine is, and keeps its queue and adopts as a placed one #HX-9', async () => {
+    const h = newHost();
+    const { machineId: mA } = await enrolled(h.host, 'box-a', 'a'.repeat(22));
+    const { machineId: mB } = await enrolled(h.host, 'box-b', 'b'.repeat(22));
+    const linkA = new FakeLink(h.host, mA);
+    linkA.connect(hello());
+    linkA.live = true;
+    h.host.becameLive(linkA);
+    const keyA = observeSessionKey(mA, 'native-a');
+    const keyB = observeSessionKey(mB, 'native-b');
+    h.host.adoptObserved({ sessionKey: keyA, machineId: mA, harness: 'observe-claude', nativeId: 'native-a', by: 'test' });
+    h.host.adoptObserved({ sessionKey: keyB, machineId: mB, harness: 'observe-claude', nativeId: 'native-b', by: 'test' });
+    const obs = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+
+    expect(obs.adopts).toBe(true);
+    expect(obs.keepsQueue).toBe(true);
+    const avA = obs.availabilityOf(keyA)!;
+    const avB = obs.availabilityOf(keyB)!;
+    expect(avA.state()).toBe('ready');
+    expect(avB.state()).toBe('away');
+    expect(avB.since()).toEqual(expect.any(Number));
+    expect(avB.expireAfterMs).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(avB.awayNotice()).toBe('box-b is offline. Your message is queued and will run when it is back.');
+    // One object per machine: the lane subscribes to it once.
+    expect(obs.availabilityOf(keyB)).toBe(avB);
+    // A session it never adopted has no machine here.
+    expect(obs.availabilityOf(observeSessionKey(mA, 'never'))).toBeUndefined();
+
+    const heard: string[] = [];
+    avB.on((x) => heard.push(x));
+    const linkB = new FakeLink(h.host, mB);
+    linkB.connect(hello());
+    linkB.live = true;
+    h.host.becameLive(linkB);
+    expect(avB.state()).toBe('ready');
+    linkA.close(1001, 'gone');
+    expect(avA.state()).toBe('away');
+    expect(avB.state()).toBe('ready');
+    expect(heard).toEqual(['ready']);
   });
 });

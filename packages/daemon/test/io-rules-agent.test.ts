@@ -1510,7 +1510,7 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
             id: fake.id,
             probe: () => fake.probe(),
             open: (args) => fake.open(args),
-            availability: awayAvailability,
+            availabilityOf: () => awayAvailability,
           };
           return new InstanceHarness(inst, remoteInner);
         }

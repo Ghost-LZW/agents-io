@@ -58,7 +58,7 @@ function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; ado
     open: (args) => fake.open(args),
     placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target, kind: 'claude-code', ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
     // As the executors module's adapter does: the machine's own state is the session's (`placement.state`, `caps.available`).
-    availability: { state: () => machine.state, since: () => undefined, on: () => () => undefined, awayNotice: () => 'box-a is offline' },
+    availabilityOf: () => ({ state: () => machine.state, since: () => undefined, on: () => () => undefined, awayNotice: () => 'box-a is offline' }),
   });
   const module: ModuleManifest = {
     id: 'box',
@@ -253,7 +253,7 @@ describe('whether a harness process holds the session (session.running)', () => 
       probe: () => fake.probe(),
       open: (args) => fake.open(args),
       placeOf: (): HarnessPlace => ({ machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target: 'observe-codex', kind: 'codex', cwd: '~/src/app' }),
-      availability: { state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' },
+      availabilityOf: () => ({ state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' }),
     };
     const mod: ModuleManifest = {
       id: 'box-cx',
@@ -355,7 +355,7 @@ describe('whether a harness process holds the session (session.running)', () => 
         const kind = kinds.find((k) => key.endsWith(k))!;
         return { machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target: `observe-${kind}`, kind, cwd: '~/src/app' };
       },
-      availability: { state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' },
+      availabilityOf: () => ({ state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' }),
     };
     const mod: ModuleManifest = {
       id: 'box-exit',

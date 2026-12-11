@@ -33,7 +33,7 @@ import type { MachineRow } from './tables.js';
  * without it, `startTurn` writes it. Events come back numbered; each is rebuilt and fenced
  * (`filterExecutorEvent`) when the lane pulls it, and acked once its log row is committed.
  *
- * While its machine is not connected the instance is `away` (`availability`, §9.3): the session
+ * While a session's machine is not connected the session is `away` (`availabilityOf`, §9.3): the session
  * layer keeps new input in the host's queue (one notice per away period, the sender told once,
  * expiry after 7 days) and starts it when the machine is back. The queue survives a host restart
  * (`keepsQueue`, §9.4), graceful (`detach`: nothing is sent, closed or interrupted) or not, and
@@ -117,21 +117,19 @@ export class RemoteHarness implements HarnessAdapter {
   readonly sessionEnv = REMOTE_SESSION_ENV;
   readonly displayName: string;
   private readonly sessions = new Set<RemoteSession>();
-  private avail: HarnessAvailability | undefined;
+  /** One availability per machine name (`availabilityOf`): the lane subscribes to it once. */
+  private readonly avail = new Map<string, HarnessAvailability>();
+  /**
+   * A turn left running on the machine is adopted after a host restart (§7.3), and queued input
+   * waits for the machine across it (§9.4): a terminal a person opened outlives the host as the
+   * machine does, so its session too (decision 68).
+   */
+  readonly adopts = true;
+  readonly keepsQueue = true;
 
   constructor(private readonly o: RemoteHarnessOptions) {
     this.id = o.name;
     this.displayName = `${o.launch.target} on ${o.launch.machine}`;
-  }
-
-  /** A turn left running on the machine is adopted after a host restart (§7.3); not an observed terminal's. */
-  get adopts(): boolean {
-    return this.o.observe === undefined;
-  }
-
-  /** Queued input waits for the machine across a host restart (§9.4); not an observed terminal's. */
-  get keepsQueue(): boolean {
-    return this.o.observe === undefined;
   }
 
   /** Static compact command declared by the remote instance's inventory (when known). */
@@ -159,19 +157,27 @@ export class RemoteHarness implements HarnessAdapter {
   }
 
   /**
-   * `away` while the instance's machine is approved and not connected and this daemon serves
-   * executors (§9.3); a machine that is unknown, pending or revoked, or a daemon without an
+   * `away` while the session's machine (`launchOf`) is approved and not connected and this daemon
+   * serves executors (§9.3); a machine that is unknown, pending or revoked, or a daemon without an
    * `executors` section, is `ready`, so the open says why it cannot run (and that queue is
-   * rejected with the reply route).
+   * rejected with the reply route). Undefined for a session this adapter has no machine for.
    */
-  get availability(): HarnessAvailability | undefined {
-    if (this.o.observe || !this.o.kernel) return undefined;
-    const name = this.o.launch.machine;
+  availabilityOf(sessionKey: string): HarnessAvailability | undefined {
+    if (!this.o.kernel) return undefined;
+    const name = this.launchOf(sessionKey)?.machine;
+    if (!name) return undefined;
+    let av = this.avail.get(name);
+    if (!av) this.avail.set(name, (av = this.machineAvailability(name)));
+    return av;
+  }
+
+  /** The machine `name`'s availability (`availabilityOf`). */
+  private machineAvailability(name: string): HarnessAvailability {
     const machine = () => {
       const m = this.host.machine(name);
       return m && m.state === 'approved' ? m : undefined;
     };
-    return (this.avail ??= {
+    return {
       state: () => {
         const m = machine();
         return m && this.serving && !this.host.isLive(m.machine_id) ? 'away' : 'ready';
@@ -190,7 +196,12 @@ export class RemoteHarness implements HarnessAdapter {
       },
       awayNotice: () => `${name} is offline. Your message is queued and will run when it is back.`,
       expireAfterMs: AWAY_EXPIRE_MS,
-    });
+    };
+  }
+
+  /** Where a session runs: the instance's launch, or an observed session's from its adoption (`observe.launchFor`). */
+  private launchOf(sessionKey: string): RemoteLaunch | undefined {
+    return this.o.observe ? this.o.observe.launchFor(sessionKey) : this.o.launch;
   }
 
   /**
@@ -233,7 +244,7 @@ export class RemoteHarness implements HarnessAdapter {
    * (its local observe child).
    */
   placeOf(sessionKey: string): HarnessPlace | undefined {
-    const launch = this.o.observe ? this.o.observe.launchFor(sessionKey) : this.o.launch;
+    const launch = this.launchOf(sessionKey);
     if (!launch) return undefined;
     let host: ExecutorHost | undefined;
     try {
@@ -294,7 +305,7 @@ export class RemoteHarness implements HarnessAdapter {
         throw new RemoteError('observe_gone', "this conversation ended (the terminal exited, cleared, or started a new conversation); nothing was typed — open the pane's new conversation or type in its terminal");
       }
     }
-    const launch = this.o.observe ? this.o.observe.launchFor(args.sessionKey) : this.o.launch;
+    const launch = this.launchOf(args.sessionKey);
     if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
     const { machine: name, target } = launch;
     const remoteCwd = this.o.observe ? launch.remoteCwd : this.cwdOf(args.sessionKey);
@@ -325,7 +336,7 @@ export class RemoteHarness implements HarnessAdapter {
     this.sessions.add(session);
     session.onEnd = () => this.sessions.delete(session);
     // After a host restart: the turn the log shows running there is adopted before anything the machine replays.
-    if (!this.o.observe) host.adoptOpenTurn(host.route(row.bid)!);
+    host.adoptOpenTurn(host.route(row.bid)!);
     const cid = execCid.open(row.bid, host.hostEpoch, args.generation);
     host.enqueue(row.bid, 'open', cid, {
       gen: args.generation,
