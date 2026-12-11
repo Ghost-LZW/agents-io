@@ -43,17 +43,6 @@ export const IoEventKind = Type.Union([
 ]);
 export type IoEventKind = Static<typeof IoEventKind>;
 
-/**
- * General session origin for IO rule scoping:
- * - `'hosted'`: sessions started/owned by the host (local/remote headless or hosted panes `origin: 'pane'`).
- * - `'observed'`: hand-opened sessions merely followed by an executor (`observe:*`).
- */
-export const IoSessionOrigin = Type.Union([
-  Type.Literal('hosted'),
-  Type.Literal('observed'),
-]);
-export type IoSessionOrigin = Static<typeof IoSessionOrigin>;
-
 /** Optional per-step notice burst folding bounds on channel targets. */
 export const IoRuleBurst = Type.Object(
   {
@@ -83,11 +72,10 @@ export const IoRuleCondition = Type.Object(
     /** Binding IDs matched via `router.explain(firstInputId)` (supports static and host bindings). */
     bindings: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
     /**
-     * Deprecated and ignored: a session the host started and one it follows are one kind of session, so rules no
-     * longer select by origin. Still accepted so stored rules and older clients that send it keep working; the host
-     * drops it when it validates or loads a rule.
+     * Not a condition (decision 68: a session the host started and one it follows are one kind of session). Only
+     * so a rule stored or sent by an older version still loads: the host drops it when it validates or loads a rule.
      */
-    origin: Type.Optional(Type.Array(IoSessionOrigin, { minItems: 1 })),
+    origin: Type.Optional(Type.Unknown()),
     /** Whether the session has an active wait/watch (`true`) or is unwatched (`false`). */
     watched: Type.Optional(Type.Boolean()),
     /**
@@ -285,7 +273,8 @@ export const IoRuleTestSample = Type.Object(
     sessionKey: Type.Optional(Type.String({ minLength: 1 })),
     agent: Type.Optional(Type.String({ minLength: 1 })),
     bindingId: Type.Optional(Type.String({ minLength: 1 })),
-    origin: Type.Optional(IoSessionOrigin),
+    /** Not a condition (see `IoRuleCondition.origin`); a sample from an older client may carry it and it is ignored. */
+    origin: Type.Optional(Type.Unknown()),
     watched: Type.Optional(Type.Boolean()),
     hasWaiter: Type.Optional(Type.Boolean()),
     callerWaiting: Type.Optional(Type.Boolean()),

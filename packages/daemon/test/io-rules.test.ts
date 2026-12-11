@@ -336,11 +336,30 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
         1234,
       );
 
+    // A rule an older version stored with `when.origin` (no longer a condition, decision 68): one that also had
+    // another condition, and one that had only `origin`.
+    const insertOld = w1.gw.records.db.prepare(
+      `INSERT INTO io_rules (id, source, label, enabled, priority, on_json, when_json, steps_json, created_by, created_at)
+       VALUES (?, 'runtime', NULL, 1, 0, '["failed"]', ?, '[{"after":0,"target":{"kind":"channel","channel":"fake","conversationId":"c-old"},"standing":"observe"}]', 'fake:alice', 1)`,
+    );
+    insertOld.run('old-origin-watched', '{"origin":["hosted"],"watched":true}');
+    insertOld.run('old-origin-only', '{"origin":["hosted"]}');
+
     await w1.stop();
 
     // Restart daemon on the SAME dir
     const w2 = await daemon({ dir, raw });
     const c2 = await w2.client();
+
+    // The old rows load with `origin` dropped; it has no effect: a followed terminal's failure matches like a hosted one's.
+    const loaded = (await c2.rulesList()).rules;
+    expect(loaded.find((r) => r.id === 'old-origin-watched')?.when).toEqual({ watched: true });
+    expect(loaded.find((r) => r.id === 'old-origin-only')?.when).toBeUndefined();
+    for (const sessionKey of ['observe:term-old', 'chat:old']) {
+      const r = await c2.rulesTest({ event: 'failed', sessionKey, upstream: { kind: 'owner', basis: 'starter' }, isOwner: true });
+      expect(r.matched.map((m) => m.ruleId)).toContain('old-origin-only');
+      expect(r.plan.channelSteps.map((st) => st.ruleId)).toContain('old-origin-only');
+    }
 
     const activeAfter = await c2.rulesList();
     const activeIds = activeAfter.rules.map((r) => r.id);
@@ -969,6 +988,8 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(liveRes.plan.ownerEligible).toBe(true);
     expect(liveRes.notes?.some((n) => n.includes('resolved agent "worker"'))).toBe(true);
     expect(liveRes.notes?.some((n) => n.includes('resolved binding "vip-dm"'))).toBe(true);
+    // Whether the host started the session is not part of a dry run (decision 68): nothing resolves or names it.
+    expect(liveRes.notes?.some((n) => n.includes('origin'))).toBe(false);
     // `worker-cycle-rule` skipped due to live `hasPendingAgentPath` cycle; `vip-binding-rule` skipped due to ended delegate!
     expect(liveRes.plan.skipped.some((s) => s.ruleId === 'worker-cycle-rule' && s.code === 'delegation_cycle')).toBe(true);
     expect(liveRes.plan.skipped.some((s) => s.ruleId === 'vip-binding-rule' && s.code === 'delegate_unavailable')).toBe(true);

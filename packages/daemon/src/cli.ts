@@ -153,7 +153,7 @@ local ends (as the local principal)
                                                                       (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
   aio rules     [list] [--all] [--json] | add (--file <json> | --on <events> …) [--json] | remove <id> [--json]
-  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
+  aio rules     test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]
                                                                       (manage unified IO rules and run read-only event routing dry-runs; owner has full
                                                                        control, while an agent over reach may manage additive rules for its own session only;
                                                                        aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 75 limit, 77 not allowed)
@@ -3312,7 +3312,6 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         'expires-at': { type: 'string' },
         // `test` options
         event: { type: 'string' },
-        origin: { type: 'string', multiple: true },
         watched: { type: 'boolean' },
         unwatched: { type: 'boolean' },
         'has-waiter': { type: 'boolean' },
@@ -3345,7 +3344,7 @@ async function runRulesCommand(argv: string[]): Promise<number> {
     '  aio rules add --file <json|-> [--json]\n' +
     '  aio rules add --on <events> [--id <id>] [--label <text>] [--priority <n>] [--session <k>...] [--agent <a>...] [--binding <b>...] [--watched | --unwatched] [--has-waiter | --no-waiter] [--kinds <k1,k2>] [--min-risk low|medium|high] [--max-risk low|medium|high] [--min-duration-ms <n>] (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>] | --delegate <sessionKey> [--timeout <dur>] | --default-after <dur> | --expire-after <dur>) [--after <dur>] [--standing observe|answer] [--for <dur>] [--json]\n' +
     '  aio rules remove <id> [--json]\n' +
-    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
+    '  aio rules test --event <kind> [--session <k>] [--agent <a>] [--binding <b>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--req-kind <k>] [--letter-kind problem] [--machine <m> [--machine-state maintenance|ready]] [--risk <lvl>] [--duration-ms <n>] [--secret] [--observed] [--defaults] [--json]';
   if (values.help) {
     console.log(usage);
     return 0;
@@ -3490,11 +3489,6 @@ async function runRulesCommand(argv: string[]): Promise<number> {
         if (agents.length > 0) when.agents = agents;
         const bindings = nonEmptyList(values.binding, '--binding');
         if (bindings.length > 0) when.bindings = bindings;
-        if (values.origin !== undefined) {
-          throw new ConfigError(
-            'aio rules add: --origin is not an option: rules match sessions the host started and sessions it follows alike',
-          );
-        }
         if (values.watched === true && values.unwatched === true) {
           throw new ConfigError('aio rules add: specify either --watched or --unwatched, not both');
         }
@@ -3692,14 +3686,6 @@ async function runRulesCommand(argv: string[]): Promise<number> {
       if (values['caller-waiting'] === true && values['no-caller-waiting'] === true) {
         throw new ConfigError('aio rules test: specify either --caller-waiting or --no-caller-waiting, not both');
       }
-      const originRaw = singleFlag(values.origin, '--origin');
-      let origin: 'hosted' | 'observed' | undefined;
-      if (originRaw !== undefined) {
-        if (originRaw !== 'hosted' && originRaw !== 'observed') {
-          throw new ConfigError('aio rules test: --origin must be "hosted" or "observed"');
-        }
-        origin = originRaw;
-      }
       action = {
         kind: 'test',
         sample: {
@@ -3707,7 +3693,6 @@ async function runRulesCommand(argv: string[]): Promise<number> {
           ...(sessionKey !== undefined ? { sessionKey } : {}),
           ...(agent !== undefined ? { agent } : {}),
           ...(bindingId !== undefined ? { bindingId } : {}),
-          ...(origin !== undefined ? { origin } : {}),
           ...(values.watched === true ? { watched: true } : {}),
           ...(values.unwatched === true ? { watched: false } : {}),
           ...(values['has-waiter'] === true ? { hasWaiter: true } : {}),

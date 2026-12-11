@@ -22,7 +22,6 @@ import {
   type IoRuleTestMatch,
   type IoRuleTestResult,
   type IoRuleTestSample,
-  type IoSessionOrigin,
   type LetterKind,
   type MachineStateKind,
   type RequestKind,
@@ -1453,8 +1452,6 @@ export function planIoEvent(
   }
   const isHighRisk = effectiveRisk === 'high';
   const isObservedScreenCard = sample.isObservedScreenCard === true;
-  const effectiveOrigin: IoSessionOrigin =
-    sample.origin ?? (isObservedScreenCard || sample.sessionKey?.startsWith('observe:') ? 'observed' : 'hosted');
   let effectiveUpstream: IoNoticeUpstream = sample.upstream ?? { kind: 'none', reason: 'no_upstream' };
   if (!isRequest && sample.upstream === undefined) {
     const isHostOperational =

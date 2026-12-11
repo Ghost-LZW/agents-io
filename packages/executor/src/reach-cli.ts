@@ -176,7 +176,7 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   rules: `usage: aio rules list [--all] [--json]
        aio rules add (--file <path|-> | --on <events> (--inbox | --channel <name> [--account <id>] [--conversation <id>] [--thread <id>] [--standing observe] [--after <dur>] | --step <spec>…)) [--id <slug>] [--label <text>] [--priority <n>] [--disabled] [--kinds <k1,k2>] [--min-risk <lvl>] [--max-risk <lvl>] [--min-duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--json]
        aio rules remove <ruleId> [--json]
-       aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--origin <o>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
+       aio rules test [--event <kind>] [--req-kind <kind>] [--letter-kind problem] [--risk <lvl>] [--duration-ms <ms>] [--watched | --unwatched] [--has-waiter | --no-waiter] [--caller-waiting | --no-caller-waiting] [--secret] [--observed] [--defaults | --no-defaults] [--json]
   manage IO rules scoped strictly to your own session (IR-6); channel targets must match an active owner rule destination`,
   machine: `usage: aio machine down <machine> --why <text> [--until <30m | 2h | ISO time>] [--json]
        aio machine up <machine> [--json]
@@ -718,7 +718,6 @@ export const REACH_CLI_OPTIONS = {
   'expire-after': { type: 'string' },
   'expires-at': { type: 'string' },
   event: { type: 'string' },
-  origin: { type: 'string', multiple: true },
   watched: { type: 'boolean' },
   unwatched: { type: 'boolean' },
   'has-waiter': { type: 'boolean' },
@@ -1511,7 +1510,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
           '  aio rules [list] [--all] [--json]\n' +
           '  aio rules add (--file <json|-> | --on <events> (--step <json>... | --inbox | --channel <ch> [--account <a>] [--conversation <id>] [--thread <id>]) [--after <dur>] [--standing observe|answer] [--for <dur>]) [--json]\n' +
           '  aio rules remove <id> [--json]\n' +
-          '  aio rules test --event <kind> [--origin hosted|observed] [--watched | --unwatched] [--has-waiter | --no-waiter] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--json]';
+          '  aio rules test --event <kind> [--watched | --unwatched] [--has-waiter | --no-waiter] [--req-kind <k>] [--risk <lvl>] [--duration-ms <n>] [--json]';
         const requireNonEmpty = (raw: string, flag: string): string => {
           const trimmed = raw.trim();
           if (!trimmed) throw new ReachCliError('usage', `aio rules: ${flag} must be non-empty`, 2);
@@ -1599,13 +1598,6 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               if (agents.length > 0) when.agents = agents;
               const bindings = (values.binding ?? []).map((b) => requireNonEmpty(b, '--binding'));
               if (bindings.length > 0) when.bindings = bindings;
-              if (values.origin !== undefined) {
-                throw new ReachCliError(
-                  'usage',
-                  'aio rules add: --origin is not an option: rules match sessions the host started and sessions it follows alike',
-                  2,
-                );
-              }
               if (values.watched === true && values.unwatched === true) {
                 throw new ReachCliError('usage', 'aio rules add: specify either --watched or --unwatched, not both', 2);
               }
@@ -1784,14 +1776,6 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               typeof values['duration-ms'] === 'string'
                 ? parseStrictInt(values['duration-ms'], '--duration-ms', 0)
                 : undefined;
-            const originRaw = values.origin?.[0]?.trim();
-            let origin: 'hosted' | 'observed' | undefined;
-            if (originRaw !== undefined) {
-              if (originRaw !== 'hosted' && originRaw !== 'observed') {
-                throw new ReachCliError('usage', 'aio rules test: --origin must be hosted or observed', 2);
-              }
-              origin = originRaw;
-            }
             const principals = splitMulti(values.principal, '--principal');
             const chain = splitMulti(values.chain, '--chain');
             if (values['has-waiter'] === true && values['no-waiter'] === true) {
@@ -1802,7 +1786,6 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
               ...(typeof values.session === 'string' && values.session.trim() ? { sessionKey: values.session.trim() } : {}),
               ...(values.agent?.[0]?.trim() ? { agent: values.agent[0]!.trim() } : {}),
               ...(values.binding?.[0]?.trim() ? { bindingId: values.binding[0]!.trim() } : {}),
-              ...(origin !== undefined ? { origin } : {}),
               ...(values.watched === true ? { watched: true } : {}),
               ...(values.unwatched === true ? { watched: false } : {}),
               ...(values['has-waiter'] === true ? { hasWaiter: true } : {}),
