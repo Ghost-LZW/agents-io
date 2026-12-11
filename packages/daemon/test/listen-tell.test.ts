@@ -544,13 +544,66 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(answerItem).toMatchObject({ ok: true });
     await w.gw.listen.idle();
     expect(typedLines).toHaveLength(3);
+    // The pull returns what was typed and not read yet (a line carries no body), then the pending item.
     const pulled = await c.listenNext({ target: 'observe:hand', once: true });
-    expect(pulled.items.map((i) => i.summary)).toEqual(['approve the deploy?']);
+    expect(pulled.items.map((i) => i.summary)).toEqual(['ci passed', 'while busy', 'build failed on main', 'approve the deploy?']);
 
     // The line quota still holds (linePerHour: 4): the fifth line waits.
     await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'fourth' });
     const t5 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'fifth' });
     expect(t5).toMatchObject({ ok: true, value: { delivery: 'queued' } });
     expect(typedLines).toHaveLength(4);
+  });
+
+  it('a tell typed into a hand-opened terminal names the command that returns its body, and that command does (by id, or every typed item not yet read) #RF-17', async () => {
+    const typedLines: string[] = [];
+    const pane = { mux: 'herdr' as const, server: 'default', id: 'p-hand' };
+    const w = await startWorld({
+      reachListen: {
+        targetInfo: (target) =>
+          target === 'observe:hand'
+            ? { observed: true, projected: true, pane, machine: 'local', harnessKind: 'claude-code' }
+            : { observed: false, harnessKind: 'claude-code' },
+        deliverPaneLine: async (_target, line, _items, markDelivered) => {
+          typedLines.push(line);
+          markDelivered?.();
+          return 'delivered';
+        },
+      },
+    });
+    const c = await w.connect();
+    await c.listenAdd({ target: 'observe:hand', channel: { via: 'input' }, kinds: ['tell'] });
+    const self = sessionAgentOrigin('observe:hand');
+    const commandIn = (line: string) => /— run (aio listen --once(?: --item (\S+))?)$/.exec(line);
+
+    const t1 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'review the plan', body: 'Step one: read docs/plan.md\nStep two: answer with a verdict' });
+    expect(t1).toMatchObject({ ok: true, value: { delivery: 'delivered' } });
+    const id = (t1 as { value: { itemId: string } }).value.itemId;
+    expect(typedLines).toHaveLength(1);
+    expect(typedLines[0]).not.toContain('Step one');
+    const cmd = commandIn(typedLines[0]!);
+    expect(cmd?.[2]).toBe(id);
+
+    // The command the line names, run as the agent in that terminal, returns the body.
+    const byId = await w.gw.listen.next(self, { target: 'observe:hand', once: true, item: id });
+    expect(byId).toMatchObject({ ok: true, value: { items: [{ id, summary: 'review the plan', body: 'Step one: read docs/plan.md\nStep two: answer with a verdict' }] } });
+    // Read again by id: still there; the plain pull has nothing left, it was read.
+    expect(await w.gw.listen.next(self, { target: 'observe:hand', once: true, item: id })).toMatchObject({ ok: true, value: { items: [{ id }] } });
+    expect(await w.gw.listen.next(self, { target: 'observe:hand', once: true })).toMatchObject({ ok: true, value: { items: [] } });
+    // Not an item of this session: refused, not empty.
+    expect(await w.gw.listen.next(self, { target: 'observe:hand', once: true, item: 'li_nosuchitem' })).toMatchObject({ ok: false, code: 'not_found' });
+
+    // Not read yet: `aio listen --once` with no id returns it, body and all, once; the CLI prints the body.
+    const t2 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'second', body: 'BODY TWO' });
+    const id2 = (t2 as { value: { itemId: string } }).value.itemId;
+    expect(commandIn(typedLines[1]!)?.[2]).toBe(id2);
+    const plain = await runCli(['listen', '--socket', w.socketPath, '--once', '--target', 'observe:hand']);
+    expect(plain.code).toBe(0);
+    expect(plain.out).toContain(`${id2}\ttell\ts:coord\tsecond`);
+    expect(plain.out).toContain('  | BODY TWO');
+    const again = await runCli(['listen', '--socket', w.socketPath, '--once', '--target', 'observe:hand', '--json']);
+    expect(JSON.parse(again.out).items).toEqual([]);
+    const byCliId = await runCli(['listen', '--socket', w.socketPath, '--once', '--item', id2, '--target', 'observe:hand', '--json']);
+    expect(JSON.parse(byCliId.out).items).toMatchObject([{ id: id2, body: 'BODY TWO' }]);
   });
 });
