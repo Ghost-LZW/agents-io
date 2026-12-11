@@ -67,7 +67,7 @@ export interface RunOptions {
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
-  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; children?: PaneDeps['children'] };
   /** Keeper control context when running under `aio exec keep`. */
   keeper?: ExecutorKeeperContext;
   /** Optional abort signal to cancel startup / journal replay cleanly. */
@@ -307,6 +307,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           held: o.pane?.held ?? held,
           ...(o.pane?.proc ? { proc: o.pane.proc } : {}),
           ...(o.pane?.kill ? { kill: o.pane.kill } : {}),
+          ...(o.pane?.children ? { children: o.pane.children } : {}),
           ...(o.pane?.pace ? { pace: o.pane.pace } : {}),
           ...(o.pane?.alive ? { alive: o.pane.alive } : {}),
           ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}),

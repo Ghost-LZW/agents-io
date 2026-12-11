@@ -176,6 +176,8 @@ export interface PaneDeps {
   alive?: (pid: number) => boolean;
   /** Tests: how a close signals the process it launched (§5.7; default `process.kill`). */
   kill?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => void;
+  /** Tests: the live children of a pid (a person's shell after a retire ended its agent; default `ps`, `procChildren`). */
+  children?: (pid: number) => Promise<number[] | undefined>;
   /** A pid's start time and command line (default `ps`, `procStat`): journaled at the launch, compared at a follow (step 1c). */
   proc?: (pid: number) => { startSec: number; command: string } | undefined | Promise<{ startSec: number; command: string } | undefined>;
   /**

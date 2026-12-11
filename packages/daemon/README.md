@@ -1096,7 +1096,9 @@ aio exec join <invite link> [--no-run] | run | status [--json] | observe [--foll
   `--resume` in a new tab. Refused while a turn runs (`session_busy`) or someone may be typing there
   (`input_pending`) unless `--force` (a running turn is stopped first). Exit codes: 65 refused, 69
   its machine away or its executor too old, 70 `close_failed`, 77 not allowed. `aio archive` closes
-  it too (`--keep-open` does not); `aio panes clean [--on <machine>] [--dry-run] [--unknown]
+  it too (`--keep-open` does not), and so does `aio retire` (tried again when its turn ends if it
+  was busy); for those two a person's terminal closes too once only its shell is left in it
+  (no other pane in its tab, nothing running under the shell; decision 85); `aio panes clean [--on <machine>] [--dry-run] [--unknown]
   [--force]` lists the tabs agents-io opened that are left (an exited agent's, an archived
   session's; `--unknown` also a running one whose session this daemon does not know; `--force`
   passes the refusals as `aio close --force` does) and closes them; on a machine with only the

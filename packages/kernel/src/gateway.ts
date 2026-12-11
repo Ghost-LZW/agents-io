@@ -1281,6 +1281,12 @@ export class Gateway {
   private readonly retiring = new Map<string, { itemId: string; to: string; line: string; pointer?: string; timer: ReturnType<typeof setInterval> }>();
   /** Feature `session.retire` (PL-13): sessions retired from inside their own turn, whose tab closes when that turn ends. */
   private readonly closeAfterTurn = new Set<string>();
+  /**
+   * Feature `session.retire` (PL-13): retired sessions whose agent did not end yet because it was
+   * busy (a turn the host did not see start, someone typing, herdr or the machine away, an agent that
+   * outlived the wait): tried again when its turn ends, else after `RETIRE_CLOSE_RETRY_MS`, then given up.
+   */
+  private readonly retireCloseRetry = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Event-loop delay histogram sampled across health probes (TS-6). */
@@ -2311,7 +2317,7 @@ export class Gateway {
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
-      if (b.t === 'turn.completed' && this.closeAfterTurn.delete(e.sessionKey)) this.closeRetired(e.sessionKey);
+      if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.closeAfterTurn.delete(e.sessionKey)) this.closeRetired(e.sessionKey);
       if (b.t === 'turn.started') {
         this.recentSessionTurnErrors.delete(e.sessionKey);
         for (const id of b.inputIds) this.recentWakeTurnFailures.delete(`${e.sessionKey}\0${id}`);
@@ -10220,15 +10226,65 @@ ${a.summary}` }],
     }
     const c = await this.withArchiveClose(r, key, true, by, {});
     const close = (c.value as SessionArchiveAnswer).close;
+    // Busy now (its own turn the host did not see start, someone typing, herdr or its machine away): tried again when that ends.
+    if (close && ((close.state === 'refused' && Gateway.retireCloseRetriable(close.code)) || close.state === 'pending')) {
+      this.retryRetireClose(key, `${close.code ?? close.state}: ${close.message ?? ''}`);
+      return { ...at, close: { ...close, state: 'pending', message: `${close.message ?? close.code ?? 'not answered yet'}; tried again when its turn ends` } };
+    }
     return { ...at, ...(close ? { close } : {}) };
   }
 
-  /** The turn a session retired from has ended: close its tab, unless a message has put it back meanwhile. */
+  /** Delays between a retired session's close attempts (each also tried at its next turn end); then given up, logged. */
+  static readonly RETIRE_CLOSE_RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000];
+
+  /** A close refusal that passes with time (never a refusal of who asks or what the session is). */
+  private static retireCloseRetriable(code: string | undefined): boolean {
+    return code === 'session_busy' || code === 'input_pending' || code === 'herdr_unavailable' || code === 'unreachable' || code === 'close_failed' || code === 'stopped';
+  }
+
+  /** Try a retired session's close again: at its next turn end or idle, or after the next delay; given up after the last. */
+  private retryRetireClose(key: string, why: string): void {
+    if (this.stopped || this.index.archivedAt(key) === undefined) return void this.retireCloseRetry.delete(key);
+    const r = this.retireCloseRetry.get(key) ?? { attempts: 0 };
+    if (r.timer) clearTimeout(r.timer);
+    const delay = Gateway.RETIRE_CLOSE_RETRY_MS[r.attempts];
+    if (delay === undefined) {
+      this.retireCloseRetry.delete(key);
+      this.closeAfterTurn.delete(key);
+      this.log('warn', `retire ${key}: its agent was not ended after ${r.attempts} more tries (${why}); aio close ${key} --force ends it`);
+      return;
+    }
+    r.attempts += 1;
+    r.timer = setTimeout(() => {
+      r.timer = undefined;
+      this.closeAfterTurn.delete(key);
+      this.closeRetired(key);
+    }, delay);
+    r.timer.unref?.();
+    this.retireCloseRetry.set(key, r);
+    this.closeAfterTurn.add(key);
+  }
+
+  /**
+   * The turn a session retired from has ended (or a retry is due): end its agent and close its tab,
+   * unless a message has put it back meanwhile. Busy again: tried again (`retryRetireClose`).
+   */
   private closeRetired(key: string): void {
-    if (this.stopped || this.index.archivedAt(key) === undefined) return;
+    const pending = this.retireCloseRetry.get(key);
+    if (pending?.timer) clearTimeout(pending.timer);
+    if (pending) pending.timer = undefined;
+    if (this.stopped || this.index.archivedAt(key) === undefined) return void this.retireCloseRetry.delete(key);
     void this.closeSession(key, { why: 'archive' }, this.retireOrigin(key)).then(
       (c) => {
-        if (!c.ok) this.log('warn', `retire ${key}: tab not closed: ${c.code}: ${c.message}`);
+        if (c.ok) {
+          const v = c.value as SessionCloseAnswer;
+          if (v.state === 'pending') return this.retryRetireClose(key, 'its executor did not answer');
+          this.retireCloseRetry.delete(key);
+          return;
+        }
+        if (Gateway.retireCloseRetriable(c.code)) return this.retryRetireClose(key, `${c.code}: ${c.message}`);
+        this.retireCloseRetry.delete(key);
+        this.log('warn', `retire ${key}: tab not closed: ${c.code}: ${c.message}`);
       },
       (e: unknown) => this.log('warn', `retire ${key}: tab not closed: ${(e as Error)?.message ?? String(e)}`),
     );
@@ -18537,6 +18593,8 @@ ${a.summary}` }],
       });
       for (const t of this.parkedTimers.values()) clearTimeout(t);
       this.parkedTimers.clear();
+      for (const r of this.retireCloseRetry.values()) if (r.timer) clearTimeout(r.timer);
+      this.retireCloseRetry.clear();
       // No firing from here (SC-1): one due now waits for the next start; one running ends before modules/stores stop.
       this.schedules.stop();
       await track(this.schedules.idle(), 3000, 'schedules.idle');

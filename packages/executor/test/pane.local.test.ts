@@ -234,7 +234,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; receiptMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; receiptMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; claudeEnv?: Record<string, string | null>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; children?: PaneDeps['children']; hostFeatures?: string[] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
@@ -247,6 +247,7 @@ const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
   ...(o.proc ? { proc: o.proc } : {}),
   ...(o.alive ? { alive: o.alive } : {}),
   ...(o.kill ? { kill: o.kill } : {}),
+  ...(o.children ? { children: o.children } : {}),
   ...(o.execve !== undefined ? { execve: o.execve } : {}),
 });
 
@@ -1237,7 +1238,8 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
         o.onKill?.(pid);
         if (o.ignoreTerm && sig === 'SIGTERM') return;
         p.gone = true;
-        for (const pane of Object.values(f.terminals)) f.exited.add(pane);
+        // The tab agents-io opened exits with its agent; a person's terminal keeps its shell.
+        if (pid === process.pid) for (const pane of Object.values(f.terminals)) f.exited.add(pane);
       },
       config: { pane: { startTimeoutMs: 1000, closeWaitMs: 600, closeExitedMs: 150, ...((o.config?.pane as object) ?? {}) } },
       herdr: { servers: [{ name: 'default', default: true, id: 'srv-1' }], ...o.herdr },
@@ -1383,7 +1385,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(closed.e.body).toMatchObject({ message: expect.stringContaining('closed herdr w1:p2') });
   }, 20_000);
 
-  it('a terminal another hand opened that the session follows is one kind of session (decision 68): its agent ends as in its own tab (SIGTERM to the proven pid, session.closing first, one notice) and the tab stays (tab kept); typed text refuses without force; a pid with another start time is never signalled; a headless binding is pane_unsupported headless #PL-9 #PL-7', async () => {
+  it('a terminal another hand opened that the session follows is one kind of session (decision 68): its agent ends as in its own tab (SIGTERM to the proven pid, session.closing first, one notice) and the tab stays on a close (tab kept); typed text refuses without force; a pid with another start time is never signalled; a headless binding is pane_unsupported headless #PL-9 #PL-7', async () => {
     const hand = process.pid + 7;
     const h = { gone: false, start: 300 };
     const t = await up({
@@ -1402,24 +1404,24 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
     // The same refusals as in its own tab: text in the person's input box, without force.
     t.herdr.boxes['w2:p7'] = 'half a thought';
-    expect(await t.host.cmd({ ...close(4, 'h0'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'input_pending', message: expect.stringContaining('herdr w2:p7') } });
+    expect(await t.host.cmd({ ...close(4, 'h0', { why: 'close' }), gen: 2 })).toMatchObject({ ok: false, error: { code: 'input_pending', message: expect.stringContaining('herdr w2:p7') } });
     t.herdr.boxes['w2:p7'] = '';
     // The pid now has another start time: not the agent it followed, never signalled.
     h.start = 900;
-    expect(await t.host.cmd({ ...close(5, 'h1'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'unproven' } } });
+    expect(await t.host.cmd({ ...close(5, 'h1', { why: 'close' }), gen: 2 })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'unproven' } } });
     expect(t.kills).toEqual([]);
     expect(bodies(t.host).some((b) => b.t === 'session.closing')).toBe(false);
     h.start = 300;
     // Ended: SIGTERM to the person's agent, close.sig first; no herdr write, so the tab and its shell stay.
-    expect(await t.host.cmd({ ...close(6, 'h2'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w2:p7', server: 'default', tab: 'kept' } });
+    expect(await t.host.cmd({ ...close(6, 'h2', { why: 'close' }), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w2:p7', server: 'default', tab: 'kept' } });
     expect(t.kills).toEqual([[hand, 'SIGTERM']]);
     expect(herdrWrites(t.herdr)).toEqual([]);
-    expect(t.rt.journal.closes.get(execCid.paneClose('h2'))).toMatchObject({ why: 'archive', by: 'me', pid: hand, start: 300, sig: 'SIGTERM', held: { server: 'default', pane: 'w2:p7' }, done: { result: 'ended' } });
-    expect(bodies(t.host)).toContainEqual({ t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: t.uuid }, pane: { mux: 'herdr', server: 'default', id: 'w2:p7' } });
+    expect(t.rt.journal.closes.get(execCid.paneClose('h2'))).toMatchObject({ why: 'close', by: 'me', pid: hand, start: 300, sig: 'SIGTERM', held: { server: 'default', pane: 'w2:p7' }, done: { result: 'ended' } });
+    expect(bodies(t.host)).toContainEqual({ t: 'session.closing', why: 'close', by: 'me', transcript: { instance: 'claude', nativeId: t.uuid }, pane: { mux: 'herdr', server: 'default', id: 'w2:p7' } });
     const closed = await t.host.waitFor(() => t.host.evs(B).filter((e) => e.closed).at(1));
     expect(closed.e.body).toMatchObject({ t: 'notice', message: 'ended the agent in herdr w2:p7 (asked by me); the terminal stays, it is yours; nothing is deleted: the next message starts it again in a new tab' });
     // A copy of the command: its stored answer, nothing signalled again.
-    expect(await t.host.cmd({ ...close(6, 'h2'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', tab: 'kept' } });
+    expect(await t.host.cmd({ ...close(6, 'h2', { why: 'close' }), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', tab: 'kept' } });
     expect(t.kills).toHaveLength(1);
     // The next message starts it again with --resume in one new agents-io tab, as after an exit.
     t.p.gone = false;
@@ -1433,6 +1435,55 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     const H = bid('h');
     await t.host.cmd({ cid: execCid.open(H, 1, 1), n: 1, op: 'open', bid: H, gen: 1, he: 1, harness: 'fake', run });
     expect(await t.host.cmd({ cid: execCid.paneClose('h9'), n: 2, op: 'paneClose', bid: H, gen: 1, he: 1, why: 'close' })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'headless' } } });
+  }, 30_000);
+
+  it('a retire or an archive of a session in a terminal a person opened ends its agent and closes that tab when nothing else is in it (decision 85): the shell back at its prompt, no other pane in its tab, no job under it #PL-9', async () => {
+    const hand = process.pid + 7;
+    const shell = hand - 1;
+    const h = { gone: false, start: 300 };
+    let f!: FakeHerdrState;
+    const kidsAsked: number[] = [];
+    const t = await up({
+      alive: (pid) => pid === hand && !h.gone,
+      procOf: (pid) => (pid === hand && !h.gone ? { startSec: h.start, command: '/usr/local/bin/claude --resume x' } : undefined),
+      onKill: (pid) => {
+        if (pid !== hand) return;
+        h.gone = true;
+        // The person's shell takes its terminal back.
+        f.paneProc = { 'w2:p7': { shell } };
+      },
+      children: async (pid) => (kidsAsked.push(pid), []),
+      held: async () => (h.gone ? [] : [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }]),
+    });
+    f = t.herdr;
+    t.p.gone = true;
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd, 'idle');
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    t.herdr.paneTabs = { 'w2:p7': 'w2:t1' };
+    t.herdr.paneProc = { 'w2:p7': { shell, fg: hand } };
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
+    expect(await t.host.cmd({ ...close(4, 'r1'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w2:p7', server: 'default', tab: 'closed' } });
+    expect(t.kills).toEqual([[hand, 'SIGTERM']]);
+    expect(kidsAsked).toEqual([shell]);
+    expect(t.herdr.closed).toEqual(['w2:p7']);
+    expect(t.rt.journal.closes.get(execCid.paneClose('r1'))).toMatchObject({ why: 'archive', pid: hand, held: { pane: 'w2:p7' }, done: { result: 'closed' } });
+    const closed = await t.host.waitFor(() => t.host.evs(B).filter((e) => e.closed).at(1));
+    expect(closed.e.body).toMatchObject({ t: 'notice', message: expect.stringContaining('ended the agent in herdr w2:p7 (asked by me); the terminal closes too when nothing else runs in it') });
+    // A copy of the command: its stored answer, nothing closed again.
+    expect(await t.host.cmd({ ...close(4, 'r1'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'closed', tab: 'closed' } });
+    expect(t.herdr.closed).toHaveLength(1);
+    // A message resumes it in a new tab agents-io opens; retired again, that tab is its own to close.
+    t.p.gone = false;
+    t.p.start = 200;
+    expect(await t.host.cmd({ ...paneOpen(5, 3), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    expect(await t.host.cmd({ ...turn(6, 'turn_2', 'one more thing'), gen: 3 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs.map((x) => x.pane)).toEqual(['w1:p2', 'w1:p3']);
+    expect(flag(t.herdr.starts[1]!.argv, '--resume')).toBe(t.uuid);
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(await t.host.cmd({ ...close(7, 'r2'), gen: 3 })).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w1:p3', tab: 'closed' } });
+    expect(t.herdr.closed).toEqual(['w2:p7', 'w1:p3']);
+    expect(t.kills.at(-1)).toEqual([process.pid, 'SIGTERM']);
   }, 30_000);
 
   it('exit by itself: a clean exit closes its pane after the grace (session.closing exited); a crash (its registry left) keeps the tab; a tab whose terminal id now names another process is never closed', async () => {

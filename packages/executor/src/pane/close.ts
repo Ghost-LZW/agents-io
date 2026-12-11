@@ -31,7 +31,9 @@ import { isLauncherCommand } from './launch.js';
  * follows, a terminal it adopted) is ended the same way, under the same check of its process
  * (`liveOurs`: alive, the same start time, running the session's harness); that terminal is a
  * `held` target, with no tab id, so the own check never takes it for agents-io's and no pane of it
- * is ever closed: the person's shell holds it again.
+ * is closed by that step: the person's shell holds it again. A retire or an archive (decision 85:
+ * the owner's sessions are one kind) then closes that terminal too when nothing else is in it
+ * (`closeHeldPane`): its tab holds no other pane, and its shell, back at its prompt, runs nothing.
  */
 
 export interface CloseDeps {
@@ -46,6 +48,11 @@ export interface CloseDeps {
    */
   launched(t: CloseTarget, pid: number, command: string, startSec: number): boolean | Promise<boolean>;
   kill(pid: number, sig: 'SIGTERM' | 'SIGKILL'): void;
+  /**
+   * The live children of a pid (a person's shell once its agent ended: `closeHeldPane`); undefined
+   * when it cannot say. Absent: a person's terminal is never closed (nothing proves it empty).
+   */
+  children?(pid: number): Promise<number[] | undefined>;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
 }
 
@@ -179,4 +186,45 @@ export async function closePane(d: CloseDeps, t: TabRecord): Promise<{ result: '
 /** Signal 0 and `ps` state: a zombie (`Z`) has ended (herdr reaps it later). `ps` runs only for a pid signal 0 finds. */
 export function aliveNotZombie(alive: (pid: number) => boolean, state: (pid: number) => string | undefined | Promise<string | undefined>): (pid: number) => Promise<boolean> {
   return async (pid) => alive(pid) && !((await state(pid)) ?? '').startsWith('Z');
+}
+
+/**
+ * A retire's or an archive's second step for a terminal agents-io did not open (decision 85), once
+ * its agent ended: close that pane, and with it its tab, only when nothing else is in it, on a fresh
+ * `pane list` under `serial`. Closed: herdr lists the pane no more (it went with the agent, or `pane
+ * close` closed it). Kept (with why): herdr lists another pane in the same tab, or cannot say which
+ * tab; the pane's root process is not a shell at its prompt (the agent still runs, another program
+ * is in the foreground, a job runs under the shell, or which processes run there cannot be read).
+ * The pane is found by its terminal id (by its pane id only when none was journaled); never by
+ * anything else.
+ */
+export async function closeHeldPane(d: CloseDeps, t: CloseTarget): Promise<{ result: 'closed' | 'kept' | 'failed'; pane?: string; why?: string }> {
+  if (!t.held || !t.pane) return { result: 'kept', why: 'it runs in no herdr pane' };
+  return d.herdr.serial(t.server, async () => {
+    const c = await d.herdr.check(t.server);
+    if (!c.ok) return { result: 'failed', why: c.message };
+    const panes = await d.herdr.panes(c.server);
+    if (!panes) return { result: 'failed', why: 'herdr did not answer pane list' };
+    const listed = t.terminal ? panes.find((p) => p.terminal === t.terminal) : panes.find((p) => p.pane === t.pane);
+    if (!listed) return { result: 'closed', pane: t.pane };
+    const kept = (why: string) => ({ result: 'kept' as const, pane: listed.pane, why });
+    if (!listed.tab) return kept('herdr does not say which tab it is in');
+    if (panes.some((p) => p.tab === listed.tab && p.pane !== listed.pane)) return kept('its tab holds other panes');
+    if (!listed.exited) {
+      if (t.pid !== undefined && (await d.alive(t.pid))) return kept('the agent still runs there');
+      const info = await d.herdr.processInfo(c.server, listed.pane);
+      if (!info || info.shellPid === undefined) return kept('herdr does not say what runs there');
+      const shell = info.shellPid;
+      if (info.foregroundGroup !== undefined && info.foregroundGroup !== shell) return kept('another program runs in its foreground');
+      if (info.foregroundPids.some((p) => p !== shell)) return kept('another program runs in its foreground');
+      if (!d.children) return kept('what runs under its shell cannot be read here');
+      const kids = await d.children(shell);
+      if (!kids) return kept('what runs under its shell cannot be read');
+      if (kids.length) return kept(`its shell still runs ${kids.length === 1 ? 'a process' : `${kids.length} processes`}`);
+    }
+    const answered = await d.herdr.paneClose(c.server, listed.pane);
+    const again = await d.herdr.panes(c.server);
+    if (again && !again.some((p) => (t.terminal ? p.terminal === t.terminal : p.pane === listed.pane))) return { result: 'closed', pane: listed.pane };
+    return { result: 'failed', pane: listed.pane, why: answered ? 'herdr still lists the pane' : 'herdr refused pane close' };
+  });
 }

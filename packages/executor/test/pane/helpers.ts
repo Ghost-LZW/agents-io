@@ -49,6 +49,8 @@ export interface FakeHerdrState {
   tabs: { server: string; cwd: string; label: string; pane: string }[];
   /** Each tab's terminal id → its pane id now (`pane list`); a test moves a pane by giving its terminal another id. */
   terminals: Record<string, string>;
+  /** A pane's tab id as `pane list` gives it (absent: herdr does not say). */
+  paneTabs?: Record<string, string>;
   /** Every verb asked (the first two words), in order. */
   verbs: string[];
   lines: { pane: string; line: string }[];
@@ -170,7 +172,7 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
           },
         });
       case 'pane list':
-        return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal, ...(state.exited.has(pane) ? { exited: true } : {}) })) } });
+        return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal, ...(state.paneTabs?.[pane] ? { tab_id: state.paneTabs[pane] } : {}), ...(state.exited.has(pane) ? { exited: true } : {}) })) } });
       case 'pane close': {
         const pane = args[2]!;
         state.closed.push(pane);

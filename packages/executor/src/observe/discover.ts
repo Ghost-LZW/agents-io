@@ -134,6 +134,25 @@ export async function procState(pid: number): Promise<string | undefined> {
   }
 }
 
+/**
+ * The live children of a pid (`ps -A -o pid=,ppid=,stat=`, zombies left out): what still runs under
+ * a person's shell once a retire ended its agent (decision 85); undefined when `ps` did not answer.
+ */
+export async function procChildren(pid: number): Promise<number[] | undefined> {
+  let out: string;
+  try {
+    out = await execPs(['-A', '-o', 'pid=,ppid=,stat='], { timeoutMs: 3000, tz: false, maxBuffer: 8 * 1024 * 1024 });
+  } catch {
+    return undefined;
+  }
+  const kids: number[] = [];
+  for (const line of out.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)/.exec(line);
+    if (m && Number(m[2]) === pid && !m[3]!.startsWith('Z')) kids.push(Number(m[1]));
+  }
+  return kids;
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const LSTART = /^\s*(\w{3})\s+(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})\s*$/;
 

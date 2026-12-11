@@ -95,13 +95,13 @@ import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, OBSERVE_REOPEN_OPTION, type InputOption } from './observe/session.js';
-import { harnessOf, procStat, procState } from './observe/discover.js';
+import { harnessOf, procChildren, procStat, procState } from './observe/discover.js';
 import type { ObservedKind } from './observe/bind.js';
 import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { isConversationEndNotice } from './observe/conversation.js';
-import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type CloseTarget, type Own } from './pane/close.js';
+import { aliveNotZombie, closeHeldPane, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type CloseTarget, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
 import { readObservedItemDiff } from './observe/item-diff.js';
@@ -1283,6 +1283,7 @@ export class HostRuntime {
       proc: d.proc ?? procStat,
       launched: (t, pid, command, startSec) => this.launchedIn(t, pid, command, startSec),
       kill: d.kill ?? ((pid, sig) => process.kill(pid, sig)),
+      children: d.children ?? procChildren,
       log: (level, msg) => this.log(level, msg),
     };
   }
@@ -1391,7 +1392,7 @@ export class HostRuntime {
     const at = t ?? c.held ?? this.journal.tabs.get(tabKey(c.bid, c.tab));
     const where = at ? HostRuntime.tabWhere(at) : 'its herdr tab';
     const pane = at?.pane ? { pane: at.pane, server: at.server } : {};
-    // The tab step (decision 68): a terminal agents-io did not open is kept; its own is closed once the agent ended.
+    // The tab step (decision 68): a terminal agents-io did not open is kept (a retire's or archive's closes when nothing else is in it, decision 85); its own is closed once the agent ended.
     const tab = c.held ? { tab: 'kept' as const } : {};
     const d = c.done;
     if (!d) return { ok: true, value: { state: 'closing', ...pane, ...tab } };
@@ -1399,7 +1400,7 @@ export class HostRuntime {
       case 'closed':
       case 'gone':
       case 'ended':
-        return { ok: true, value: { state: 'closed', ...pane, tab: c.held ? 'kept' : 'closed' } };
+        return { ok: true, value: { state: 'closed', ...pane, tab: c.held && d.result === 'ended' ? 'kept' : 'closed' } };
       case 'abandoned':
         return { ok: false, error: execError('unknown', `the executor restarted before this close ended the agent in ${where}; nothing was ended: close it again`) };
       case 'kept':
@@ -1616,16 +1617,32 @@ export class HostRuntime {
     return this.finishClose(rec, t);
   }
 
-  /** Step 5: the own check again and the pane close, then `close.done`; a `held` terminal stays (`ended`). */
+  /**
+   * Step 5: the own check again and the pane close, then `close.done`. A `held` terminal stays
+   * (`ended`), except after a retire's or an archive's close (decision 85): closed (`closed`) when
+   * nothing else is in it (`closeHeldPane`), else kept, with why.
+   */
   private async finishClose(rec: CloseRecord, t: CloseTarget): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecError }> {
     if (t.held) {
-      this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: 'ended' }, true);
+      const r = rec.why === 'archive' && t.pane ? await this.closeHeldTerminal(t) : undefined;
+      if (r && r.result !== 'closed') this.log('info', `close ${rec.cid}: ${HostRuntime.tabWhere(t, r.pane)} stays open: ${r.why ?? r.result}`);
+      this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: r?.result === 'closed' ? 'closed' : 'ended', ...(r && r.result !== 'closed' && r.why !== undefined ? { why: r.why } : {}) }, true);
       return this.closeOutcome(this.journal.closes.get(rec.cid)!);
     }
     const r = await closePane(this.closeDeps(), t);
     this.journal.append({ k: 'close.done', bid: rec.bid, cid: rec.cid, result: r.result, ...(r.result === 'failed' ? { step: 'tab' as const } : {}), ...(r.why !== undefined ? { why: r.why } : {}) }, true);
     if (r.result === 'kept' || r.result === 'failed') this.log('warn', `close ${rec.cid}: ${HostRuntime.tabWhere(t, r.pane)} stayed open: ${r.why ?? r.result}`);
     return this.closeOutcome(this.journal.closes.get(rec.cid)!, { server: t.server, pane: r.pane ?? t.pane });
+  }
+
+  /** `closeHeldPane`, read again a few times while the shell takes its terminal back (its foreground may still be the agent's for a moment). */
+  private async closeHeldTerminal(t: CloseTarget): Promise<Awaited<ReturnType<typeof closeHeldPane>>> {
+    let r = await closeHeldPane(this.closeDeps(), t).catch((e: unknown) => ({ result: 'failed' as const, why: e instanceof Error ? e.message : String(e) }));
+    for (let i = 0; i < 4 && r.result === 'kept' && /foreground|still runs there/.test(r.why ?? '') && !this.stopped; i++) {
+      await new Promise((res) => setTimeout(res, 500));
+      r = await closeHeldPane(this.closeDeps(), t).catch((e: unknown) => ({ result: 'failed' as const, why: e instanceof Error ? e.message : String(e) }));
+    }
+    return r;
   }
 
   /** A close whose process outlived the wait (or an earlier process's, after its signal): its pane closes once it ended; given up after the wait again. */
@@ -3924,7 +3941,9 @@ export class HostRuntime {
     const closed = pane ? this.closeOf(bid) : undefined;
     // Its agent was ended by a close in a terminal agents-io did not open (decision 68): said so; that terminal stays.
     const heldClose = !closed && (pane || this.isObserve(instance)) && live.closeMessage === undefined ? this.heldCloseOf(b) : undefined;
-    const heldSaid = heldClose ? `ended the agent in ${HostRuntime.tabWhere(heldClose.held!)} (asked ${heldClose.by ? `by ${heldClose.by}` : `by ${heldClose.why}`}); the terminal stays, it is yours` : undefined;
+    const heldSaid = heldClose
+      ? `ended the agent in ${HostRuntime.tabWhere(heldClose.held!)} (asked ${heldClose.by ? `by ${heldClose.by}` : `by ${heldClose.why}`}); ${heldClose.why === 'archive' ? 'the terminal closes too when nothing else runs in it' : 'the terminal stays, it is yours'}`
+      : undefined;
     const ended = this.paneEnded.get(bid);
     this.paneEnded.delete(bid);
     const reason = live.closeMessage ?? (this.isObserve(instance)

@@ -46,6 +46,8 @@ function boxA(
     state?: 'ready' | 'away';
     models?: Array<{ name: string; harness: string; ready?: boolean; model?: string; process?: 'same' | 'differs' }>;
     closeError?: Error;
+    /** Refusals answered first, one per close asked, before `closeError` / the answer. */
+    closeErrors?: Error[];
     closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
   } = {},
@@ -159,6 +161,8 @@ function boxA(
         },
         paneClose: async (mName: string, sessionKey: string, instance: string, opts: unknown) => {
           closed.push({ machine: mName, sessionKey, instance, opts });
+          const first = o.closeErrors?.shift();
+          if (first) throw first;
           if (o.closeError) throw o.closeError;
           return { state: 'closed', pane: PANE.id, server: PANE.server, ...o.closeValue };
         },
@@ -886,6 +890,47 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     const put = await box.kernel().sessions.archive(headless, true, owner, { close: true });
     expect(put.ok && put.value.close).toBeUndefined();
     expect(box.closed).toHaveLength(2);
+    await w.stop();
+  });
+
+  it('a retire ends the agent of a session in a terminal a person opened even when it was busy then (decision 85): the close is tried again when its turn ends, and closes its tab; --keep-open asks nothing #PL-13 #PL-9', async () => {
+    const busy = () => Object.assign(new Error('box-a: a turn runs in herdr w1:p3'), { code: 'session_busy' });
+    const box = boxA({ closeValue: { tab: 'closed' }, closeErrors: [busy(), busy()] });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const owner: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+    const key = 'observe:m_aaaaaaaaaaaaaaaaaaaa/uuid-retired';
+    await box.kernel().lanes.open(key, '@box-a/claude', { eager: true });
+    await until(() => box.fake.sessions.length > 0);
+    const observe: ObserveDeclaration = { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE };
+    const session = box.fake.sessions.at(-1)!;
+    session.queue.push({ ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'uuid-retired', observe } });
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'session.bound'));
+    // Its agent is in a turn the host did not see start (it retired from inside it): refused busy, answered pending, tried again.
+    const r = await w.gw.retireSession({ sessionKey: key, line: 'done; nothing left' }, { origin: owner });
+    expect(r).toMatchObject({ ok: true, value: { state: 'retired', close: { state: 'pending', code: 'session_busy', message: expect.stringContaining('tried again when its turn ends') } } });
+    expect(box.closed).toHaveLength(1);
+    // Its turn ends: busy once more, then (the next end) its agent ends and its tab closes.
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r1', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn_r1', inputIds: [], replyRoute: null } });
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r1', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn_r1', status: 'completed' } });
+    await until(() => box.closed.length === 2);
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r2', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn_r2', inputIds: [], replyRoute: null } });
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r2', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn_r2', status: 'completed' } });
+    await until(() => box.closed.length === 3);
+    expect(box.closed.map((c) => c.opts)).toEqual([0, 1, 2].map(() => expect.objectContaining({ why: 'archive' })));
+    // Closed: nothing more is asked at the next turn end.
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r3', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'turn_r3', inputIds: [], replyRoute: null } });
+    session.queue.push({ ts: Date.now(), turnId: 'turn_r3', level: 'summary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 'turn_r3', status: 'completed' } });
+    await new Promise((res) => setTimeout(res, 200));
+    expect(box.closed).toHaveLength(3);
+    // --keep-open (close: false): the archive asks nothing of its machine; the agent and its terminal stay.
+    const kept = 'observe:m_aaaaaaaaaaaaaaaaaaaa/uuid-kept';
+    await box.kernel().lanes.open(kept, '@box-a/claude', { eager: true });
+    await until(() => box.fake.sessions.length > 1);
+    box.fake.sessions.at(-1)!.queue.push({ ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'uuid-kept', observe } });
+    await until(() => w.gw.hub.log.read(kept, 0).some((e) => e.body.t === 'session.bound'));
+    const put = await box.kernel().sessions.archive(kept, true, owner, { close: false });
+    expect(put.ok && put.value.close).toBeUndefined();
+    expect(box.closed).toHaveLength(3);
     await w.stop();
   });
 

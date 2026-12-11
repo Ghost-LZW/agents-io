@@ -294,13 +294,15 @@ local ends (as the local principal)
                                                                        upstream; a session must take it (its listener) within --timeout (2m) or it
                                                                        goes to the owner's inbox and the session stays open; no upstream: write a
                                                                        handoff file and pass --handoff <path or repo:path@commit>; then the session
-                                                                       is archived and its tab closed (after this turn); nothing is deleted;
+                                                                       is archived, its agent ended and its tab closed (after this turn; a
+                                                                       busy agent is tried again); nothing is deleted;
                                                                        --session: the owner retires a session by key; exit 0 retired or handing
                                                                        off, 65 handoff_required/children_running/unknown_recipient, 77 forbidden)
   aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session whose agent runs in a terminal: its agent ends (and a tab
-                                                                       agents-io opened closes) too, unless --keep-open; --force: also over a
+                                                                       agents-io opened closes, a person's too once only its shell is left)
+                                                                       too, unless --keep-open; --force: also over a
                                                                        running turn or typing;
                                                                        --dry-run: each session as it is now, nothing changed; --json: the answers)
   aio rename    <session key | me> (<title…> | --clear) [--op-id <id>] [--json]
