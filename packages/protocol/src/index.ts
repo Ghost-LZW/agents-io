@@ -11,6 +11,7 @@ export * from './rules.js';
 export * from './events.js';
 export * from './attention.js';
 export * from './blocked.js';
+export * from './reply-model.js';
 export * from './commands.js';
 export * from './channel.js';
 export * from './harness.js';

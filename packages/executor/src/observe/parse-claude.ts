@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { claudeFullSizes, claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
-import { blockedNotice, clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
+import { blockedNotice, clipCompactionSummary, withReplyModel, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 
@@ -312,6 +312,8 @@ interface Pending {
   thinkingKey?: string;
   text: string[];
   ts: number;
+  /** The model that wrote the message (`ItemSummary.model`): the parser's may have moved on when it is flushed. */
+  model?: string;
 }
 
 interface OpenTool {
@@ -741,7 +743,7 @@ export class ClaudeTranscriptParser {
   // ---------- pieces ----------
 
   private pendingFor(msgId: string): Pending {
-    this.pending ??= { msgId, thinking: [], text: [], ts: this.ts };
+    this.pending ??= { msgId, thinking: [], text: [], ts: this.ts, ...(this.model ? { model: this.model } : {}) };
     return this.pending;
   }
 
@@ -761,12 +763,12 @@ export class ClaudeTranscriptParser {
         ...(shown ? { result: { preview: shown.preview, truncated: shown.truncated, isError: false } } : {}),
         ...(shown?.truncated ? { full: { text: Buffer.byteLength(said.trim(), 'utf8') } } : {}),
       };
-      this.emit({ t: 'item.completed', item }, p.thinkingKey);
+      this.emit(withReplyModel({ t: 'item.completed', item }, p.model), p.thinkingKey);
     }
     if (p.text.length) {
       const t = p.text.join('\n\n');
       this.turn.lastWords = this.turn.lastWords ? `${this.turn.lastWords}\n\n${t}` : t;
-      this.emit({ t: 'text.snapshot', text: this.turn.lastWords, final: false });
+      this.emit(withReplyModel({ t: 'text.snapshot', text: this.turn.lastWords, final: false }, p.model));
     }
   }
 
@@ -786,6 +788,7 @@ export class ClaudeTranscriptParser {
       ...(tool ? { tool } : {}),
       ...(detail ? { detail } : {}),
       ...(full ? { full } : {}),
+      ...(this.model ? { model: this.model } : {}),
     };
     this.tools.set(id, { item, name, input: b.input });
     this.emit({ t: 'item.started', item }, id);
@@ -1041,7 +1044,9 @@ export class ClaudeTranscriptParser {
     this.turn = undefined;
   }
 
-  private emit(body: Body, itemId?: string): void {
+  private emit(said: Body, itemId?: string): void {
+    // What the agent wrote names the model that wrote it (the latest assistant line's, unless it says its own).
+    const body = withReplyModel(said, this.model);
     const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
     this.out.push({
       ts: this.ts,

@@ -209,6 +209,14 @@ export const ItemSummary = Type.Object({
    * `inputSummary` are then the words it sent, without the harness's wrapper or note.
    */
   from: Type.Optional(ItemSender),
+  /**
+   * The model that wrote this item, as the harness's transcript names it (Claude Code's
+   * `message.model`, the model of a Codex or agy turn): on the agent's own items (its calls, its
+   * thinking), never a person's message or a harness note. Absent when the transcript does not say.
+   * The id as the transcript writes it (a gateway's route, a dated snapshot): a client compares and
+   * names it, never sends it back as a model to run (`withReplyModel`).
+   */
+  model: Type.Optional(Type.String({ maxLength: 200 })),
 });
 export type ItemSummary = Static<typeof ItemSummary>;
 
@@ -553,8 +561,11 @@ export const Body = Type.Union([
     delta: Type.String(),
     stream: Type.Union([Type.Literal('answer'), Type.Literal('reasoning'), Type.Literal('command_output')]),
   }),
-  /** Cumulative text of the current assistant message (not across tool calls); idempotent within a message, safe to drop intermediate ones. */
-  T('text.snapshot', { text: Type.String(), final: Type.Boolean() }),
+  /**
+   * Cumulative text of the current assistant message (not across tool calls); idempotent within a message, safe to drop intermediate ones.
+   * `model`: the model that wrote it, as `ItemSummary.model` (absent when the transcript does not say).
+   */
+  T('text.snapshot', { text: Type.String(), final: Type.Boolean(), model: Type.Optional(Type.String({ maxLength: 200 })) }),
   T('item.started', { item: ItemSummary }),
   T('item.completed', {
     item: ItemSummary,
