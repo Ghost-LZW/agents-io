@@ -16467,7 +16467,7 @@ ${a.summary}` }],
     if (explicitBy === undefined && args.dispatcher !== undefined) {
       const key = this.resolveDispatcherHint(args.dispatcher);
       if (key === undefined || key === sessionKey) hinted = { state: 'unknown' };
-      else if (!this.mayNameDispatcher(origin, key)) hinted = { state: 'not_allowed', sessionKey: key };
+      else if (!this.mayNameDispatcher(origin, key)) hinted = { state: 'not_allowed' };
       else {
         hinted = { state: 'recorded', sessionKey: key };
         hintedBy = key;
@@ -16559,12 +16559,17 @@ ${a.summary}` }],
    * Feature `session.create.dispatcher`: the one session a dispatcher hint names. `session`: that key, when it is a
    * session here. Else by the harness's own session id (`nativeId`: a native id the session was bound to, a followed
    * terminal's included, with or without its machine prefix) and/or its terminal pane (`pane`, a pane id such as a
-   * herdr `w1:p3`), narrowed by `machine` when that still leaves several; a session put away or ended is passed over.
+   * herdr `w1:p3`), each given one (`pane`, `machine`) a filter every candidate must meet (a pane id repeats across
+   * machines); only a live session can be named, by key too: one put away or ended is passed over.
    * Undefined when none or more than one is left.
    */
   private resolveDispatcherHint(h: NonNullable<SessionCreateArgs['dispatcher']>): string | undefined {
     const session = h.session?.trim();
-    if (session) return this.sessionExists(session) ? session : undefined;
+    const live = (key: string) => {
+      const row = this.index.get(key);
+      return row !== undefined && row.archivedAt === undefined && row.endedAt === undefined;
+    };
+    if (session) return this.sessionExists(session) && live(session) ? session : undefined;
     const native = h.nativeId?.trim();
     const pane = h.pane?.trim();
     const machine = h.machine?.trim();
@@ -16572,10 +16577,6 @@ ${a.summary}` }],
     const bare = (id: string) => {
       const slash = id.indexOf('/');
       return slash < 0 ? id : id.slice(slash + 1);
-    };
-    const live = (key: string) => {
-      const row = this.index.get(key);
-      return row !== undefined && row.archivedAt === undefined && row.endedAt === undefined;
     };
     const paneOf = (key: string) => this.index.get(key)?.pane?.id ?? this.index.get(key)?.observe?.pane?.id;
     let keys: string[];
@@ -16585,12 +16586,12 @@ ${a.summary}` }],
         .filter((r) => r.nativeIds.some((id) => bare(id) === native) || bare(r.sessionKey) === native)
         .map((r) => r.sessionKey);
       if (keys.length === 0 && this.sessionExists(native)) keys = [native];
-      if (pane && keys.length > 1) keys = keys.filter((k) => paneOf(k) === pane);
     } else {
       keys = this.index.paneKeys().filter((k) => paneOf(k) === pane);
     }
     keys = [...new Set(keys)].filter(live);
-    if (machine && keys.length > 1) keys = keys.filter((k) => (this.index.get(k)?.machine ?? this.placeRecord(k)?.machine) === machine);
+    if (pane) keys = keys.filter((k) => paneOf(k) === pane);
+    if (machine) keys = keys.filter((k) => (this.index.get(k)?.machine ?? this.placeRecord(k)?.machine) === machine);
     return keys.length === 1 ? keys[0] : undefined;
   }
 

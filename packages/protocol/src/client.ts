@@ -1629,7 +1629,7 @@ export const SessionCreateAnswer = Type.Object({
   /**
    * Feature `session.create.dispatcher`, when the create named a `dispatcher` and made the session:
    * `recorded` (its upstream is that session, `sessionKey`), `unknown` (no one session it knows
-   * matches), or `not_allowed` (the caller may not name that session; `sessionKey` says which).
+   * matches), or `not_allowed` (the caller may not name that session; no `sessionKey`, so a refusal does not tell what exists).
    */
   dispatcher: Type.Optional(
     Type.Object({

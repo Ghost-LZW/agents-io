@@ -24,7 +24,17 @@ const script: FakeTurnScript = async (t) => {
 const world = () => daemon({ raw: { agents: AGENTS, defaultAgent: 'coder', topicTitles: { enabled: false } }, script });
 
 /** A terminal agent a person opened by hand in a pane, followed by the host (`session.bound` with `observe`). */
-function followTerminal(w: World, sessionKey: string, nativeId: string, pane: string): void {
+function followTerminal(w: World, sessionKey: string, nativeId: string, pane: string, machine?: string): void {
+  if (machine !== undefined) {
+    w.gw.hub.append(sessionKey, {
+      ts: Date.now(),
+      level: 'headline',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: { t: 'session.placed', agent: 'coder', machine, kind: 'claude-code', instance: 'cc' },
+    });
+  }
   w.gw.hub.append(sessionKey, {
     ts: Date.now(),
     level: 'headline',
@@ -111,7 +121,7 @@ describe('session.create dispatcher hint (decision 86) #EX-9', () => {
     typeAtTerminal(w, 'observe:m1/lead-native', 'u1', 'lead');
 
     // By native id (the harness's own session id, without the machine prefix) and pane.
-    const worker = await create(w, { opId: 'run-1', title: 'worker', dispatcher: { nativeId: 'lead-native', pane: 'w1:p36', machine: 'laptop' } }, SCHEDULER);
+    const worker = await create(w, { opId: 'run-1', title: 'worker', dispatcher: { nativeId: 'lead-native', pane: 'w1:p36' } }, SCHEDULER);
     expect(worker.dispatcher).toEqual({ state: 'recorded', sessionKey: 'observe:m1/lead-native' });
     expect(w.gw.resolveSessionUpstream(worker.sessionKey, { ignoreCallerWaiting: true })).toEqual({ kind: 'agent', sessionKey: 'observe:m1/lead-native', basis: 'dispatch' });
     const listed = w.gw.sessions().find((s) => s.sessionKey === worker.sessionKey);
@@ -155,7 +165,7 @@ describe('session.create dispatcher hint (decision 86) #EX-9', () => {
 
     // A stranger naming the owner's session: not allowed, nothing recorded, the create goes on.
     const s = await create(w, { opId: 'st-1', dispatcher: { nativeId: 'lead-native' } }, STRANGER);
-    expect(s.dispatcher).toEqual({ state: 'not_allowed', sessionKey: 'observe:m1/lead-native' });
+    expect(s.dispatcher).toEqual({ state: 'not_allowed' });
     expect((await c.dispatched({ of: s.sessionKey })).dispatches).toEqual([]);
     // Its own session, though, it may name.
     const own = await create(w, { opId: 'st-2', dispatcher: { session: s.sessionKey } }, STRANGER);
@@ -164,16 +174,40 @@ describe('session.create dispatcher hint (decision 86) #EX-9', () => {
     // An agent session names only itself.
     const agentB: Origin = { kind: 'agent', principal: { id: `session:${s.sessionKey}`, labels: [] }, evidence: 'daemon', via: `session:${s.sessionKey}`, adapter: 'agent' };
     const fromAgent = await create(w, { opId: 'ag-1', dispatcher: { nativeId: 'lead-native' } }, agentB);
-    expect(fromAgent.dispatcher).toEqual({ state: 'not_allowed', sessionKey: 'observe:m1/lead-native' });
+    expect(fromAgent.dispatcher).toEqual({ state: 'not_allowed' });
     expect(w.gw.resolveSessionUpstream(fromAgent.sessionKey)).toEqual({ kind: 'agent', sessionKey: s.sessionKey, basis: 'dispatch' });
 
     // A client key may not name a session the owner does not hold (here the stranger's).
     const k = await create(w, { opId: 'k-1', dispatcher: { session: s.sessionKey } }, SCHEDULER);
-    expect(k.dispatcher).toEqual({ state: 'not_allowed', sessionKey: s.sessionKey });
+    expect(k.dispatcher).toEqual({ state: 'not_allowed' });
 
     // Only a session the create makes is attributed: naming an existing key is refused and records nothing.
     const again = await w.gw.createSession({ agent: 'coder', opId: 'k-2', sessionKey: s.sessionKey, dispatcher: { session: 'observe:m1/lead-native' } }, SCHEDULER);
     expect(again.ok).toBe(false);
     expect((await c.dispatched({ of: s.sessionKey })).dispatches).toEqual([]);
+  });
+  it('a hint is filtered by pane and machine whatever the branch, only a live session is named, and not_allowed gives no key #EX-9', async () => {
+    const w = await world();
+    followTerminal(w, 'observe:m1/lead-native', 'm1/lead-native', 'w1:p3', 'm1');
+    followTerminal(w, 'observe:m2/other-native', 'm2/other-native', 'w1:p3', 'm2');
+    // 1. The same pane id on two machines: machine decides; a wrong pane or machine finds none, also for a native id found once.
+    expect((await create(w, { opId: 'f-1', dispatcher: { pane: 'w1:p3', machine: 'm2' } }, OWNER)).dispatcher).toEqual({ state: 'recorded', sessionKey: 'observe:m2/other-native' });
+    expect((await create(w, { opId: 'f-2', dispatcher: { pane: 'w1:p3' } }, OWNER)).dispatcher).toEqual({ state: 'unknown' });
+    expect((await create(w, { opId: 'f-3', dispatcher: { nativeId: 'lead-native', pane: 'w9:p9' } }, OWNER)).dispatcher).toEqual({ state: 'unknown' });
+    expect((await create(w, { opId: 'f-4', dispatcher: { nativeId: 'lead-native', machine: 'm2' } }, OWNER)).dispatcher).toEqual({ state: 'unknown' });
+    expect((await create(w, { opId: 'f-5', dispatcher: { nativeId: 'lead-native', pane: 'w1:p3', machine: 'm1' } }, OWNER)).dispatcher).toEqual({ state: 'recorded', sessionKey: 'observe:m1/lead-native' });
+    // 2. An ended session cannot be named by key.
+    w.gw.hub.append('observe:m2/other-native', {
+      ts: Date.now(),
+      level: 'headline',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: { t: 'notice', code: 'session_ended', message: 'closed' },
+    });
+    expect((await create(w, { opId: 'e-1', dispatcher: { session: 'observe:m2/other-native' } }, OWNER)).dispatcher).toEqual({ state: 'unknown' });
+    // 3. not_allowed carries no key (the answer must not tell a stranger what exists).
+    const s = await create(w, { opId: 'n-1', dispatcher: { nativeId: 'lead-native' } }, STRANGER);
+    expect(s.dispatcher).toEqual({ state: 'not_allowed' });
   });
 });
