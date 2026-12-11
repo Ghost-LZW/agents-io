@@ -37,7 +37,7 @@ import {
   type InputPace,
   type InputState,
 } from '../observe/input.js';
-import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, SCREEN_LINES, TYPES_WHILE_WORKING, type PaneMenu, type ScreenKind } from '../observe/screen.js';
+import { isFeedbackPrompt, promptQuestion, readMenu, readScreen, SCREEN_LINES, TYPES_WHILE_WORKING, type PaneMenu, type ScreenKind } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
@@ -1483,9 +1483,10 @@ export class PaneSession implements HarnessSession {
     });
     const displayCwd = shortenHome(this.realCwd);
     const startupTitle = `${harnessLabel(this.kind)} is waiting at a startup screen in its terminal`;
-    const startupText = (lines?: string) => {
-      const dirLine = lines && textNamesDir(lines, this.realCwd, displayCwd) ? '' : `Directory: ${displayCwd}\n`;
-      return lines ? `${dirLine}${lines}\n\nAnswer it in its terminal, ${this.where}.` : `${dirLine}Answer it in its terminal, ${this.where}.`;
+    // The question in words, never the screen's lines (`promptQuestion`).
+    const startupText = (question?: string) => {
+      const dirLine = question && textNamesDir(question, this.realCwd, displayCwd) ? '' : `Directory: ${displayCwd}\n`;
+      return question ? `${dirLine}${question}\n\nAnswer it in its terminal, ${this.where}.` : `${dirLine}Answer it in its terminal, ${this.where}.`;
     };
 
     let lastProgressAt = startedAt;
@@ -1513,7 +1514,9 @@ export class PaneSession implements HarnessSession {
         lastScreen = await deps.herdr.read(this.server, this.paneId, SCREEN_LINES);
         if (this.closing || this.done) break;
         lastMenu = lastScreen !== undefined ? readMenu(this.kind, lastScreen, { cwd: this.realCwd }) : undefined;
-        lastDialog = lastScreen !== undefined && readScreen(this.kind, lastScreen).kind === 'dialog';
+        // A dialog that may ask (not the harness's own navigation: a completion list, a picker).
+        const verdict = lastScreen !== undefined ? readScreen(this.kind, lastScreen) : undefined;
+        lastDialog = verdict?.kind === 'dialog' && verdict.nav !== true;
         const idleNow =
           !this.driver.preassignsId &&
           this.hostTurn === undefined &&
@@ -1580,12 +1583,14 @@ export class PaneSession implements HarnessSession {
         await this.watch.poll(true, this.herdrBlocked, { sync: false });
         if (this.cards.busy) lastProgressAt = Date.now();
         if ((!lastMenu || !this.takesCards()) && !this.cards.busy) {
-          const lines = this.cards.unrecognizedText ?? (lastScreen !== undefined ? extractUnrecognizedPrompt(this.kind, lastScreen) : undefined);
-          this.watch.sync(this.herdrBlocked || lastDialog || timedOut || (lastMenu !== undefined && !this.takesCards()), {
+          const question = this.cards.unrecognizedQuestion ?? (lastScreen !== undefined ? promptQuestion(this.kind, lastScreen) : undefined);
+          // At its startup herdr's word stands (the pane is not ready until a read shows no screen in the way).
+          this.watch.sync(false, {
+            also: this.herdrBlocked || lastDialog || timedOut || (lastMenu !== undefined && !this.takesCards()),
             immediate: timedOut || !this.takesCards(),
-            ...(lines ? { lines } : {}),
+            ...(question ? { question } : {}),
             title: startupTitle,
-            text: startupText(lines),
+            text: startupText(question),
           });
         }
         if (this.watch.blocked !== undefined || this.cards.card !== undefined) this.settle('waiting');

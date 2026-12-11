@@ -5,6 +5,7 @@ import type { InputPane, PaneKey } from './pane.js';
 import {
   extractUnrecognizedPrompt,
   isFeedbackPrompt,
+  promptQuestion,
   readMenu,
   readScreen,
   SCREEN_LINES,
@@ -346,8 +347,12 @@ export class PaneCards {
   private unrecognized: string | undefined;
   /** Whether the last read showed a non-request feedback survey (never surfaced, never answered). */
   private feedback = false;
+  /** The question an unrecognised prompt on the last read asks, in words (`promptQuestion`). */
+  private question: string | undefined;
   /** Whether the last read showed an unrecognised dialog screen (even if herdr did not report `blocked`). */
   private dialogUnrecognized = false;
+  /** Whether the last read showed a screen that asks nothing: idle, working, or the harness's own navigation. */
+  private asksNothing = false;
   private next = 0;
   private reading = false;
   private readOnce = false;
@@ -378,6 +383,20 @@ export class PaneCards {
   /** Bounded plain lines of an unrecognised prompt seen on the last read, if any. */
   get unrecognizedText(): string | undefined {
     return this.unrecognized;
+  }
+
+  /** The question the unrecognised prompt on the last read asks, in words; undefined when no line asks one. */
+  get unrecognizedQuestion(): string | undefined {
+    return this.question;
+  }
+
+  /**
+   * True when the last read showed a screen that asks the person nothing (an idle box, the harness
+   * working, or its own navigation: a `/` or `@` completion list, a picker): what herdr reports as
+   * `blocked` then is not a question (a fresh read of the screen goes before herdr's status).
+   */
+  get screenAsksNothing(): boolean {
+    return this.asksNothing;
   }
 
   /** True when the last screen read showed a non-request feedback line (suppress choiceless blocked requests). */
@@ -427,8 +446,10 @@ export class PaneCards {
     if (this.closed || this.reading || this.answering || now < this.next) return Promise.resolve();
     if (!watch && !this.open && !this.restored && !this.candidate) {
       this.unrecognized = undefined;
+      this.question = undefined;
       this.feedback = false;
       this.dialogUnrecognized = false;
+      this.asksNothing = false;
       return Promise.resolve();
     }
     const pane = this.o.pane();
@@ -450,7 +471,9 @@ export class PaneCards {
         if (isFeedbackPrompt(this.kind, raw)) {
           this.feedback = true;
           this.unrecognized = undefined;
+          this.question = undefined;
           this.dialogUnrecognized = false;
+          this.asksNothing = false;
           this.seen(undefined, watch, pane.where());
           return;
         }
@@ -458,13 +481,17 @@ export class PaneCards {
         const menu = readMenu(this.kind, raw, { cwd: this.o.cwd?.() });
         if (menu) {
           this.unrecognized = undefined;
+          this.question = undefined;
           this.dialogUnrecognized = false;
+          this.asksNothing = false;
         } else {
-          // The harness's own navigation (a picker, a side pane) is no question: it opens no request.
+          // The harness's own navigation (a picker, a side pane, a completion list) is no question: it opens no request.
           const sc = readScreen(this.kind, raw);
           const isDialog = sc.kind === 'dialog' && !sc.nav;
           this.dialogUnrecognized = isDialog;
-          this.unrecognized = isDialog || watch ? extractUnrecognizedPrompt(this.kind, raw) : undefined;
+          this.asksNothing = sc.kind === 'idle' || sc.kind === 'working' || (sc.kind === 'dialog' && sc.nav === true);
+          this.unrecognized = isDialog || (watch && !this.asksNothing) ? extractUnrecognizedPrompt(this.kind, raw) : undefined;
+          this.question = this.unrecognized !== undefined ? promptQuestion(this.kind, raw) : undefined;
         }
         this.seen(menu, watch, pane.where());
       })
@@ -540,8 +567,10 @@ export class PaneCards {
     this.restored = undefined;
     this.candidate = undefined;
     this.unrecognized = undefined;
+    this.question = undefined;
     this.feedback = false;
     this.dialogUnrecognized = false;
+    this.asksNothing = false;
     this.readOnce = false;
     if (c) this.resolve(c);
   }

@@ -31,9 +31,23 @@ export interface ScreenWatchOptions {
 
 export interface SyncBlockedOptions {
   immediate?: boolean;
-  lines?: string;
+  /**
+   * Blocked for a reason of the caller's own, not herdr's guess (a launched pane's startup screen
+   * that shows a dialog, or that never became ready): not overruled by a screen that asks nothing.
+   */
+  also?: boolean;
+  /** The question the screen asks, in words (`promptQuestion`); default: the cards' last read. */
+  question?: string;
   title?: string;
   text?: string;
+}
+
+/**
+ * The body of a choiceless "waiting in the terminal" request: the question in words, or, where no
+ * line on the screen asks one, a short statement; and where to answer it. Never the screen's lines.
+ */
+export function blockedText(kind: ScreenKind, where: string, question?: string): string {
+  return question ? `${question}\n\nAnswer it in its terminal (${where}).` : `${harnessLabel(kind)} is waiting for an answer in its terminal (${where}).`;
 }
 
 /**
@@ -147,8 +161,11 @@ export class ScreenWatch {
     }
     const readAt = this.o.statusAt?.();
     const stale = this.turnEndedAt !== undefined && readAt !== undefined && readAt < this.turnEndedAt;
-    const herdrSays = herdrBlocked && !stale;
-    const blocked = herdrSays || cards?.hasUnrecognizedDialog === true;
+    // herdr's `blocked` is its guess from the pane; the screen read here says what it shows. One that
+    // asks nothing (an idle box, a spinner, a `/` or `@` completion list, a picker) is no question.
+    const screenSaysNo = cards?.hasRead === true && cards.screenAsksNothing;
+    const herdrSays = herdrBlocked && !stale && !screenSaysNo;
+    const blocked = herdrSays || opts?.also === true || cards?.hasUnrecognizedDialog === true;
     if (!blocked) {
       // Wait for at least one screen read before resolving a cursor-restored blocked request when cards can read.
       if (this._blocked && this.restoredPending && cards && this.o.takesCards() && this.o.hasPane() && !cards.hasRead) return;
@@ -166,9 +183,9 @@ export class ScreenWatch {
     this.blockedBase = base;
     this._blocked = { requestId, ...(turnId ? { turnId } : {}) };
     const where = this.o.where();
-    const lines = opts?.lines ?? cards?.unrecognizedText;
+    const question = opts?.question ?? cards?.unrecognizedQuestion;
     const title = opts?.title ?? `${harnessLabel(this.o.kind)} is waiting for an answer in its terminal`;
-    const text = opts?.text ?? (lines ? `${lines}\n\nWaiting for an answer in its terminal (${where}).` : `Waiting for an answer in its terminal (${where}).`);
+    const text = opts?.text ?? blockedText(this.o.kind, where, question);
     this.o.emit([
       {
         ts: Date.now(),
