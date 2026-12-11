@@ -31,6 +31,8 @@ export const SessionItemChildrenAnswer = Type.Object({
   words: Type.Optional(Type.String()),
   running: Type.Optional(Type.Boolean()),
   total: Type.Integer({ minimum: 0 }),
+  /** How many of all `total` items are calls (`isCallItem`): what a subagent's figures count, never its thinking. */
+  calls: Type.Optional(Type.Integer({ minimum: 0 })),
   offset: Type.Integer({ minimum: 0 }),
 });
 export type SessionItemChildrenAnswer = Static<typeof SessionItemChildrenAnswer>;
@@ -41,6 +43,15 @@ export interface SessionItemChildrenQuery {
   offset?: number;
   limit?: number;
 }
+
+/**
+ * Items that are no call of the agent's: what it thought (`reasoning`, a thinking or redacted
+ * thinking block included), said or was told, and the harness's own notes (a compaction, a hook).
+ */
+const NOT_CALLS: ReadonlySet<string> = new Set<ItemSummary['type']>(['reasoning', 'agent_message', 'user_message', 'compaction', 'hook']);
+
+/** Whether an item is a call the agent made (a tool, a command, an edit, a search, a subagent): what its steps count. */
+export const isCallItem = (item: Pick<ItemSummary, 'type'>): boolean => !NOT_CALLS.has(item.type);
 
 /** What a reader found of an item's children, all of them (the caller pages). */
 export interface NativeItemChildren {
@@ -64,6 +75,7 @@ export function pageItemChildren(base: { sessionKey: string; itemId: string }, f
     ...(words ? { words: words.length > ITEM_CHILDREN_LIMITS.wordsChars ? words.slice(0, ITEM_CHILDREN_LIMITS.wordsChars) : words } : {}),
     ...(found.running !== undefined ? { running: found.running } : {}),
     total,
+    calls: found.items.filter(isCallItem).length,
     offset: from,
   };
 }

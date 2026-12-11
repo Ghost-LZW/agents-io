@@ -10308,6 +10308,7 @@ ${a.summary}` }],
           ...(typeof raw.words === 'string' ? { words: raw.words } : {}),
           ...(typeof raw.running === 'boolean' ? { running: raw.running } : {}),
           total: num(raw.total) ?? items.length,
+          ...(num(raw.calls) !== undefined ? { calls: num(raw.calls) } : {}),
           offset: num(raw.offset) ?? 0,
         },
       };

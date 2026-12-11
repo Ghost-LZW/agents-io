@@ -231,6 +231,74 @@ describe('session.item.children: a subagent own conversation', () => {
   });
 });
 
+/** A running subagent's record as Claude Code writes it: its thinking blocks mostly without words (a signature only), one redacted, the last still alone. */
+function thinkingSubagent() {
+  const dir = tmp();
+  const main = join(dir, 'sess-2.jsonl');
+  const sub = join(dir, 'sess-2', 'subagents');
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(
+    main,
+    jsonl([
+      { type: 'user', uuid: 'u1', timestamp: ts(0), promptId: 'p1', message: { role: 'user', content: 'Check the build' } },
+      { type: 'assistant', uuid: 'a1', timestamp: ts(1), message: { id: 'm1', role: 'assistant', model: 'model-a', content: [{ type: 'tool_use', id: 'toolu_T', name: 'Agent', input: { description: 'Check the build', prompt: 'Run the build', subagent_type: 'general-purpose' } }], stop_reason: null } },
+    ]),
+  );
+  const line = (uuid: string, n: number, type: string, content: unknown, id?: string) => ({
+    type,
+    uuid,
+    isSidechain: true,
+    agentId: 'agentT',
+    timestamp: ts(n),
+    message: type === 'assistant' ? { id, role: 'assistant', model: 'model-b', content, stop_reason: null } : { role: 'user', content },
+  });
+  const thinking = { type: 'thinking', thinking: '', signature: 'sig' };
+  writeFileSync(
+    join(sub, 'agent-agentT.jsonl'),
+    jsonl([
+      line('t1', 2, 'user', 'Run the build'),
+      line('t2', 3, 'assistant', [thinking], 'tm1'),
+      line('t3', 3, 'assistant', [{ type: 'tool_use', id: 'toolu_t1', name: 'Read', input: { file_path: '/repo/package.json' } }], 'tm1'),
+      line('t4', 4, 'user', [{ type: 'tool_result', tool_use_id: 'toolu_t1', content: '{}' }]),
+      line('t5', 5, 'assistant', [{ type: 'redacted_thinking', data: 'opaque' }], 'tm2'),
+      line('t6', 5, 'assistant', [{ type: 'tool_use', id: 'toolu_t2', name: 'Bash', input: { command: 'npm run build' } }], 'tm2'),
+      line('t7', 6, 'user', [{ type: 'tool_result', tool_use_id: 'toolu_t2', content: 'built' }]),
+      line('t8', 7, 'assistant', [thinking], 'tm3'),
+    ]),
+  );
+  writeFileSync(join(sub, 'agent-agentT.meta.json'), JSON.stringify({ agentType: 'general-purpose', description: 'Check the build', toolUseId: 'toolu_T' }));
+  return { main };
+}
+
+describe('a subagent thinking is never one of its calls', () => {
+  it('its children carry its thinking, but only its calls are counted', async () => {
+    const { main } = thinkingSubagent();
+    const r = await readItemChildren('claude-code', main, 'toolu_T', () => undefined);
+    expect(r.items.map((i) => [i.itemId.startsWith('reasoning:') ? 'reasoning' : i.itemId, i.type])).toEqual([
+      ['reasoning', 'reasoning'],
+      ['toolu_t1', 'tool'],
+      ['reasoning', 'reasoning'],
+      ['toolu_t2', 'command'],
+      ['reasoning', 'reasoning'],
+    ]);
+    expect(r.items.filter((i) => i.type === 'reasoning').map((i) => i.title)).toEqual(['thinking', 'thinking', 'thinking']);
+    expect(pageItemChildren({ sessionKey: 's', itemId: 'toolu_T' }, r)).toMatchObject({ total: 5, calls: 2 });
+    expect(pageItemChildren({ sessionKey: 's', itemId: 'toolu_T' }, r, undefined, 1)).toMatchObject({ total: 5, calls: 2, offset: 4 });
+  });
+
+  it('its progress says its last call and counts only calls while it thinks', () => {
+    const { main } = thinkingSubagent();
+    const out: HarnessEvent[] = [];
+    const now = Date.parse(ts(8));
+    const w = new SubagentWatch({ kind: 'claude-code', transcript: () => main, find: () => undefined, emit: (e) => out.push(...e), now: () => now });
+    const item: ItemSummary = { itemId: 'toolu_T', type: 'subagent', title: 'Agent(general-purpose): Check the build', status: 'running' };
+    w.saw({ ts: Date.parse(ts(1)), turnId: 'o:p1', itemId: 'toolu_T', level: 'detail', audience: 'commentary', durability: 'durable', body: { t: 'item.started', item } });
+    w.poll();
+    const p = out.find((e) => e.body.t === 'item.progress');
+    expect(p?.body).toMatchObject({ t: 'item.progress', itemId: 'toolu_T', steps: 2, text: 'Bash: npm run build' });
+  });
+});
+
 describe('SubagentWatch: what a running subagent does now', () => {
   it('says its latest step, its calls and how long it ran, as passing progress on its item', () => {
     const { main } = claudeSession();
