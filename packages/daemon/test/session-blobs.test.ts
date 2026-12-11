@@ -18,13 +18,14 @@ import { cleanups, until } from './helpers.js';
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'aio-sblob-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir });
-  const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };
   let kernel: KernelContext | undefined;
   const probe: ModuleManifest = { id: 'probe', kind: 'feature', setup: (k) => ((kernel = k), {}) };
+  const moduleRegistry = new ModuleRegistry([...builtinModules.modules, probe]);
+  const base = resolveConfig({ dataDir: dir, policy: { owners: ['fake:alice'] }, local: { principal: 'me' } }, { env: {}, baseDir: dir, cwd: dir, moduleRegistry });
+  const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), blobs: { ...base.blobs, dir: join(dir, 'blobs') } };
   const chat = new FakeChannel('fake');
   const harness = new FakeHarness(async (t) => t.emit({ t: 'text.snapshot', text: 'seen', final: true }, { audience: 'answer' }));
-  const gw = await Gateway.start({ config, harness, log: new MemorySessionLog(), channels: [{ adapter: chat }], logger: () => {}, moduleRegistry: new ModuleRegistry([...builtinModules.modules, probe]) });
+  const gw = await Gateway.start({ config, harness, log: new MemorySessionLog(), channels: [{ adapter: chat }], logger: () => {}, moduleRegistry });
   cleanups.push(() => gw.stop());
   return { gw, chat, kernel: () => kernel! };
 }
