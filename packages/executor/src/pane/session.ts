@@ -44,6 +44,7 @@ import {
 } from '../observe/input.js';
 import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, SCREEN_LINES, TYPES_WHILE_WORKING, type PaneMenu, type ScreenKind } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
+import { SubagentWatch } from '../observe/subagents.js';
 import { ScreenWatch } from '../observe/watch.js';
 import { claudeInputLine, onceKey } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, resolveReopenStart, type InputOption, type ObsCursor } from '../observe/session.js';
@@ -655,6 +656,8 @@ export class PaneSession implements HarnessSession {
   private readonly cards: PaneCards;
   /** Shared screen-card polling and choiceless blocked-request state. */
   private readonly watch: ScreenWatch;
+  /** The session's subagents while they run (`item.progress`; a background run's end, observe/subagents.ts), as for an observed session. */
+  private readonly subagents: SubagentWatch;
   /** herdr's last word on the agent: `blocked` (a menu may show); and when it was asked. */
   private herdrBlocked = false;
   private herdrAt: number | undefined;
@@ -769,6 +772,12 @@ export class PaneSession implements HarnessSession {
       emit: (events) => this.signal(events),
       ...(o.deps.cardsPace?.readEveryMs !== undefined ? { idleWatchMs: Math.max(o.deps.cardsPace.readEveryMs * 2, 20) } : {}),
       statusAt: () => this.herdrAt,
+    });
+    this.subagents = new SubagentWatch({
+      kind: this.kind,
+      transcript: () => this.tail?.path ?? this.transcript() ?? '',
+      find: (id) => this.driver.findTranscript(this.configDirs, id, this.realCwd),
+      emit: (events) => this.signal(events),
     });
   }
 
@@ -1296,6 +1305,7 @@ export class PaneSession implements HarnessSession {
 
   /** An event with the cursor it came from (observe-only §4.6, step 1c); one at or below a follow's cursor is dropped. */
   private out(e: HarnessEvent, cursor: { turnStart: number; n: number; turnKey?: string } = { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) }): void {
+    this.subagents.saw(e);
     if (this.skipTo) {
       if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
       this.skipTo = undefined;
@@ -1689,6 +1699,7 @@ export class PaneSession implements HarnessSession {
     while (!this.closing && !this.done) {
       this.openTail();
       this.drain();
+      this.subagents.poll();
       const live = this.isAlive();
       if (!live) {
         this.drain();
@@ -1731,7 +1742,7 @@ export class PaneSession implements HarnessSession {
         lastMove = Date.now();
         await this.followMove();
       }
-      await this.pause(this.parser?.turnOpen || this.input.busy ? pace.runningMs : pace.idleMs);
+      await this.pause(this.parser?.turnOpen || this.input.busy || this.subagents.size > 0 ? pace.runningMs : pace.idleMs);
     }
     this.finish();
   }
