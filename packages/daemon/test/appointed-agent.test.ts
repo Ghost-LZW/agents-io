@@ -1221,7 +1221,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
               appointedBy: 'fake:alice',
               delegate: { sessionKey: 's:delegate' },
               scope: {
-                sessions: ['s:worker-high', 's:observed-screen', 's:worker-reply-guards'],
+                sessions: ['s:worker-high', 's:worker-reply-guards'],
                 kinds: ['tool_approval', 'file_change', 'question', 'elicitation'],
                 maxRisk: 'medium',
               },
@@ -1309,17 +1309,14 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
 
-    //    - observed terminal session (first seed observed session)
+    //    - a followed terminal session is NOT a forbidden delegate (decision 68): first seed it, then appoint it
     await owner.input('s:observed-screen', 'open observed');
     await until(() => w.gw.hub.snapshot('s:observed-screen').pendingRequests.length === 1, 3000);
-    // Observed screen card stayed human-only even though `apt-wide` matches `s:observed-screen`!
-    expect(w.gw.hub.snapshot('s:observed-screen').pendingRequests[0]!.resolver?.kind).toBe('human');
-    await expect(
-      owner.appointmentsAdd({
-        delegate: { sessionKey: 's:observed-screen' },
-        scope: { agents: ['worker'], kinds: ['question'], maxRisk: 'low' },
-      }),
-    ).rejects.toMatchObject({ code: 'bad_request' });
+    const obsApt = await owner.appointmentsAdd({
+      delegate: { sessionKey: 's:observed-screen' },
+      scope: { sessions: ['s:nobody'], kinds: ['question'], maxRisk: 'low' },
+    });
+    await owner.appointmentsRemove(obsApt.id);
 
     // 3) Self-appointment by agent (session token), peer origin, and backend key all refused (`forbidden`).
     await expect(
@@ -1365,7 +1362,7 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     await until(() => w.gw.hub.snapshot('s:worker-oos').pendingRequests.length === 1, 3000);
     expect(w.gw.hub.snapshot('s:worker-oos').pendingRequests[0]!.resolver?.kind).toBe('human');
 
-    // Verify delegate was NEVER invoked for high-risk, observed screen card, self-session, or out-of-scope!
+    // Verify delegate was NEVER invoked for high-risk, self-session, or out-of-scope!
     expect(delegatePrompted).toEqual([]);
 
     // 7) Expired appointment is excluded from active list and does not match.
@@ -1430,7 +1427,6 @@ describe('Part B: appointed agents — real second-session integration, CLI, ove
     const hostCheckHigh = validateHostAgentResolver(
       w.gw.ioRules,
       {
-        isObservedSession: () => false,
         agentOfSession: (sk) => w.gw.records.agentOf(sk),
         hasPendingAgentPath: (d, a) => w.gw.requestWait.hasPendingAgentPath(d, a),
       },

@@ -484,19 +484,25 @@ Owners inspect answers made for them via `aio requests --by-agent [--json]` (loc
 
 Because appointed agents are forbidden from issuing `allow_session`, they can never leave behind sticky harness-level session permission grants.
 
-### 5.6 Observed Terminal Screen Cards Stay Human-Only
+### 5.6 Screen Cards Follow the Same Answer Rules as Every Request
 
-**Rule stays unchanged — and explicitly extended to reject `resolver.kind === 'agent'`**:
-- In `Lane.openScreenCard` (`packages/session/src/lane.ts:3028-3045`), any `auto`, `model`, or **`agent`** resolver returned by policy is replaced with `human` (`principals: owner ? [owner] : []`, no expiry timer).
-- In `Lane.settle` (`lane.ts:3152`), screen keystrokes are pressed **only** when `by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)` — never for `by.kind === 'agent'` or `by.kind === 'default'`.
-- **Why**: Hand-opened terminals run live TUI menus owned by a person at a screen; pressing synthetic keys for an autonomous delegate risks menu-cursor desync (`cards.ts`) and alters an interactive workspace the human is actively using.
+**Decision 68 (a followed terminal and a session the host started are one kind of session)**: who answers a
+card is not a physical limit of the pane; how the answer arrives is (keystrokes in the pane), and the host
+already sends those when the owner answers.
+- In `Lane.openScreenCard`, a `human`, `host` or appointed **`agent`** resolver returned by policy is kept as it is
+  (the agent under the same `Lane` guards as any request: high-risk, `permissions`, `requireHuman` and
+  self-answer escalate to `human`); an `auto` or `model` resolver is replaced with `human` (no expiry timer).
+- In `Lane.settle`, screen keystrokes are pressed when `by.kind` is `human`, `agent`, or `host` with `by.id`
+  (the agent's decision is already held to `allow_once` / `deny` / `answer`) — never for a cancelled,
+  timed-out or `default` resolution. `expire` and `default_answer` are still never armed on screen cards.
+- High-risk, `permissions`, `secret` and `requireHuman` requests stay human-only for every session.
 
 ### 5.7 Mandatory Refusal Rules (Enforced Server-Side)
 
 | Refusal Case | Enforcement Point(s) | Outcome |
 |---|---|---|
 | **1. High-risk request** | Appointment schema (`maxRisk: 'low' \| 'medium'`, no `'permissions'`), fail-closed `classifyRequestRisk`, `Lane.openRequest`, `request.appointed.reply`, `Lane.settle` | Never delegated; escalates directly to `human` (`high_risk_human_only`). |
-| **2. Out-of-scope request** (session/agent/kind/risk/expired appointment, or shared/isolated/observed delegate) | `AppointmentMatcher`, `Lane.openRequest`, `request.appointed.reply` | Never delegated; stale or mismatched reply returns `out_of_appointment_scope`. |
+| **2. Out-of-scope request** (session/agent/kind/risk/expired appointment, or shared/isolated delegate) | `AppointmentMatcher`, `Lane.openRequest`, `request.appointed.reply` | Never delegated; stale or mismatched reply returns `out_of_appointment_scope`. |
 | **3. Self-appointment** | `Gateway` (`appointments.add` / `appointments.remove` require owner/host origin; absent from `handleSessionRpc`) | Refused with `forbidden` (`only owners may manage appointments`). |
 | **4. Answering its own session's requests** | Appointment matcher & `Lane.openRequest` (`delegateSessionKey === askingSessionKey`) & `request.appointed.reply` | Refused (`self_resolution_forbidden`); escalates immediately to `human`. |
 | **5. Delegation cycle or excessive chain depth** | Two checks: (a) **Causal chain**: `InputRecord.delegationChain` propagated by `Lane` onto `TurnContext.delegationChain` (`effectiveChain = [...(ctx.delegationChain ?? []), askingSessionKey]`); refuse if `effectiveChain.includes(delegateSessionKey)` or `effectiveChain.length >= MAX_DELEGATION_DEPTH` (default `3`). (b) **Live wait-graph reachability**: `RequestWaitStore.hasPendingAgentPath(delegateSessionKey, askingSessionKey)` detects simultaneous mutual deadlocks (`A → B` while `B → A` opens concurrently). | Refused (`delegation_cycle` / `delegation_depth_exceeded`), logged via `notice`, escalates immediately to `human`. |
@@ -677,7 +683,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
    - Propagate triggering input `delegationChain` onto `TurnContext.delegationChain`.
    - Add optional `LaneOptions.agentReviewer?: AgentReviewer` (mirroring `modelReviewer`, keeping zero kernel imports in `packages/session`).
    - In `openRequest()`:
-     - Reject `resolver.kind === 'agent'` on observed screen cards (`openScreenCard`), `high`-risk requests (`RQ-6`), self-session (`resolver.sessionKey === this.sessionKey`), causal cycles (`effectiveChain.includes(resolver.sessionKey)`), and depth overflow — immediately escalating to `human` with a `notice`.
+     - Reject `resolver.kind === 'agent'` on `high`-risk requests (`RQ-6`), self-session (`resolver.sessionKey === this.sessionKey`), causal cycles (`effectiveChain.includes(resolver.sessionKey)`), and depth overflow — immediately escalating to `human` with a `notice`.
      - Otherwise emit `request.opened` (`resolver.kind === 'agent'`), persist `pending_agent` state, arm `agent_timeout` (`resolver.timeoutMs`), and invoke `agentReviewer`.
      - Allow owner preemption in `resolveCommand()` while `resolver.kind === 'agent'` (cancelling the review via `p.abort?.abort()` and running deterministic cleanup).
      - On `agentReviewer` pass-up / timeout / error / restart confirmation (`host_restarted`): clear agent timer, build escalated `HumanResolver` carrying `passUp`, re-emit `request.opened` with `resolver: human` (preserving original `openedAt` in `log.ts`), start fresh human waiting clock (`waitingSince = now`), and arm Part A milestones.
@@ -712,7 +718,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
    - Self-appointment by agent/peer/backend key refused (`forbidden`).
    - Answering own session (`askingSessionKey === delegateSessionKey`) refused and escalated to `human`.
    - Cycle & depth detection: `A → B → A`, `A → B → C → B`, simultaneous `A ↔ B` mutual wait deadlock, and chain depth `> maxDelegationDepth` all refused and escalated to `human`; `InputRecord.delegationChain` never accepted from `ClientInput` and never rendered in `preface.ts`.
-   - Observed screen card stays human-only even when an appointment matches its agent/session.
+   - A screen card (followed terminal or pane) is answered by the appointed agent, its answer pressed in the pane (decision 68).
    - Appointed agent attempting `allow_session` or `native` is refused (`decision_not_allowed`); raw `reviewToken` never stored in `request_wait_state` or `events`.
 2. **Real second-session appointed-agent E2E tests** (real `Gateway`, two real interactive `Lane` sessions `worker` and `delegate`, internal `Hub` watcher + `DispatchStore`, real `request.appointed.reply` session RPC):
    - **B1 (Scoped answer)**: `worker` opens a low-risk `question` (and a medium-risk workspace `file_change`); `delegate` receives the review turn, calls `request.appointed.reply { action: 'answer', decision, note }`; `worker` resumes and completes without receiving any spurious wake turn; log shows `by: { kind: 'agent', id, appointedBy, appointmentId }`; `appointed_decisions` and `feed.routes` (`when: ['request']`) receive the `request.answered_by_agent` notice; `aio requests --by-agent --json` lists it.

@@ -179,7 +179,7 @@ Existing `feed.routes`, `policy.requests` (`agents.*.requests`, `bindings[].requ
 
 ## Safety Guarantees
 
-- **High-risk requests and hand-opened terminal screen cards** are always human-only (`RQ-6`).
+- **High-risk, `permissions`, `secret` and `requireHuman` requests** are always human-only (`RQ-6`), for every session. A terminal a person opened and a pane the host opened follow the same answer rules as any other session: an agent your rule names may answer their cards (its answer is pressed as keys in the pane, as yours is) and may itself be a terminal you opened.
 - **No self-answering and no cycles**: an agent can never answer its own session (`self_resolution_forbidden`, exit `77`) and causal/live delegation cycles or `maxDelegationDepth` overflows are blocked.
 - **No silent answers on failure**: timeout, pass-on, turn failure, rule removal, daemon restart, or handover always passes the request on — never synthesizes `allow` or `deny`.
 - **Single-request, non-persistent standing**: agent callers cannot issue `allow_session` or `native` (`decision_not_allowed`, exit `65`), cannot use `onBehalfOf`, and lose standing the moment the request settles or is preempted by the owner.

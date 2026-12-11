@@ -963,19 +963,12 @@ export class IoRuleStore {
     }
 
     const delegateCheck = this.d.checkDelegateSessionForPlan ?? this.d.validateDelegateSession;
-    const isAskingSessionObserved =
-      effectiveSample.origin !== undefined
-        ? effectiveSample.origin === 'observed'
-        : effectiveSample.sessionKey !== undefined && this.d.isObservedSession
-          ? this.d.isObservedSession(effectiveSample.sessionKey)
-          : undefined;
     const runtimeChecks: IoRuleRuntimeChecks = {
       now,
       maxDelegationDepth: this.d.maxDelegationDepth?.() ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ...(delegateCheck ? { checkDelegateSession: delegateCheck } : {}),
       ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
       ...(this.d.isChannelReachable ? { isChannelReachable: this.d.isChannelReachable } : {}),
-      ...(isAskingSessionObserved !== undefined ? { isAskingSessionObserved } : {}),
       ...(this.d.hostBindings ? { hostBindings: this.d.hostBindings() } : {}),
     };
 
@@ -1196,17 +1189,10 @@ export class IoRuleStore {
     const creator = `session:${sessionKey}`;
     const ownRules = allActive.filter((r) => r.source === 'session' && r.createdBy === creator);
 
-    const isAskingSessionObserved =
-      effectiveSample.origin !== undefined
-        ? effectiveSample.origin === 'observed'
-        : this.d.isObservedSession
-          ? this.d.isObservedSession(sessionKey)
-          : undefined;
     const runtimeChecks: IoRuleRuntimeChecks = {
       now,
       allowedSessionChannelDestinations,
       ...(this.d.isChannelReachable ? { isChannelReachable: this.d.isChannelReachable } : {}),
-      ...(isAskingSessionObserved !== undefined ? { isAskingSessionObserved } : {}),
     };
 
     extraNotes.push(`session-scoped test for ${sessionKey} (evaluates only your own session rules)`);
@@ -1634,7 +1620,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
       ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
       ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
       isChannelReachable: this.d.isChannelReachable,
-      isAskingSessionObserved: query.screen === true || this.d.isOwnerObservedSession(query.sessionKey),
       ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
     };
 
@@ -2145,7 +2130,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
         isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: this.d.isOwnerObservedSession(ctx.sessionKey),
         ...(req.requireHuman === true ? { requireHuman: true } : {}),
         ...(effectiveExpireCapMs !== undefined ? { effectiveExpireCapMs } : {}),
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
@@ -2259,7 +2243,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(args.critical !== undefined ? { isCriticalNotice: args.critical } : {}),
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );
@@ -2428,7 +2411,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
     fallbackHuman?: HumanResolver,
   ): AgentResolver | undefined {
     if (this.stopped) return undefined;
-    if (this.d.isObservedSession?.(ctx.sessionKey)) return undefined;
     if (req.kind === 'permissions') return undefined;
     if (req.questions?.some((q) => q.secret === true)) return undefined;
     const risk = classifyRequestRisk(req);
@@ -2445,6 +2427,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const bindingId = this.d.bindingOfSession(ctx.sessionKey, ctx);
     const effectiveExpireCapMs =
       req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.max(0, req.expiresAt - now) : undefined;
+    const origin = this.sessionOriginOf(ctx.sessionKey);
     const watched = this.sessionWatchedOf(ctx.sessionKey);
     const hasWaiter = this.sessionHasWaiterOf(ctx.sessionKey);
     const callerWaiting = this.sessionCallerWaitingOf(ctx.sessionKey);
@@ -2456,14 +2439,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
         sessionKey: ctx.sessionKey,
         ...(agent !== undefined ? { agent } : {}),
         ...(bindingId !== undefined ? { bindingId } : {}),
-        origin: 'hosted',
+        ...(origin !== undefined ? { origin } : {}),
         ...(watched !== undefined ? { watched } : {}),
         hasWaiter,
         ...(callerWaiting ? { callerWaiting: true } : {}),
         requestKind: req.kind,
         riskLevel: risk,
         hasSecretQuestion: false,
-        isObservedScreenCard: false,
         ...(ctx.delegationChain && ctx.delegationChain.length > 0 ? { delegationChain: [...ctx.delegationChain] } : {}),
         isOwner: true,
       },
@@ -2473,7 +2455,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
         isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: false,
         ...(effectiveExpireCapMs !== undefined ? { effectiveExpireCapMs } : {}),
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
@@ -2857,10 +2838,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
       immediateRefusal('high_risk_human_only', 'High-risk requests are strictly human-only.', true);
       return;
     }
-    if (this.d.isObservedSession?.(askingSessionKey)) {
-      immediateRefusal('observed_screen_card', 'Observed terminal requests are strictly human-only.', true);
-      return;
-    }
     if (targetSessionKey === askingSessionKey) {
       immediateRefusal('self_resolution_forbidden', 'A session cannot answer its own request.');
       return;
@@ -3193,14 +3170,12 @@ export class IoRuleEngine implements RequestScheduleDriver {
         requestKind: req.kind,
         riskLevel: risk,
         hasSecretQuestion: hasSecret,
-        isObservedScreenCard: origin === 'observed',
         isOwner: true,
       },
       {
         now,
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
         isChannelReachable: this.d.isChannelReachable,
-        isAskingSessionObserved: origin === 'observed',
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
     );
@@ -3844,14 +3819,6 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ok: false,
         code: 'high_risk_human_only',
         message: 'high-risk requests are strictly human-only',
-        retryable: false,
-      };
-    }
-    if (liveReq.screen) {
-      return {
-        ok: false,
-        code: 'forbidden',
-        message: 'observed terminal screen cards are strictly human-only',
         retryable: false,
       };
     }

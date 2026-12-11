@@ -531,18 +531,22 @@ describe('io-rules-plan', () => {
     expect(depthRes.plan.agentAnswerSteps).toEqual([]);
     expect(depthRes.plan.escalationNotice?.code).toBe('delegation_depth_exceeded');
 
-    // Observed screen card never arms expire, default_answer, or agent answer
-    const screenRes = planIoEvent([...rules, ...buildDefaultRules()], {
-      event: 'request',
+    // A screen card never arms expire or default_answer; its agent answer steps are those of any
+    // other request (decision 68: who answers is not a physical limit of the pane).
+    const screenSample = {
+      event: 'request' as const,
       sessionKey: 'worker:1',
       agent: 'worker',
-      requestKind: 'question',
-      riskLevel: 'low',
-      isObservedScreenCard: true,
+      requestKind: 'question' as const,
+      riskLevel: 'low' as const,
       hasDeclaredDefaults: true,
       isOwner: true,
-    });
-    expect(screenRes.plan.agentAnswerSteps).toEqual([]);
+    };
+    const screenRes = planIoEvent([...rules, ...buildDefaultRules()], { ...screenSample, isObservedScreenCard: true });
+    const plainRes = planIoEvent([...rules, ...buildDefaultRules()], screenSample);
+    expect(plainRes.plan.agentAnswerSteps.length).toBeGreaterThan(0);
+    expect(screenRes.plan.agentAnswerSteps).toEqual(plainRes.plan.agentAnswerSteps);
+    expect(screenRes.plan.skipped.some((s) => s.code === 'observed_screen_card' && s.standing === 'answer')).toBe(false);
     expect(screenRes.plan.expire).toBeUndefined();
     expect(screenRes.plan.defaultAnswer).toBeUndefined();
 
@@ -1137,7 +1141,7 @@ describe('io-rules-plan', () => {
       }).ok,
     ).toBe(false);
 
-    // Explicit `sample.origin: 'observed'` blocks `agent` `answer` steps even without `isObservedScreenCard`
+    // A followed terminal session (`origin: 'observed'`) takes `agent` `answer` steps as a hosted one does (decision 68)
     const agentAnswerRule: LegacyLoweredIoRule = {
       id: 'agent-triage',
       enabled: true,
@@ -1157,22 +1161,8 @@ describe('io-rules-plan', () => {
       riskLevel: 'low',
       isOwner: true,
     });
-    expect(obsAgentPlan.plan.agentAnswerSteps).toEqual([]);
-    expect(obsAgentPlan.plan.skipped.some((s) => s.code === 'observed_screen_card')).toBe(true);
-    // Explicit `sample.origin: 'hosted'` overrides stale `isAskingSessionObserved` in dry-run simulation
-    const hostedOverridePlan = planIoEvent(
-      [agentAnswerRule],
-      {
-        event: 'approval',
-        agent: 'worker',
-        origin: 'hosted',
-        requestKind: 'tool_approval',
-        riskLevel: 'low',
-        isOwner: true,
-      },
-      { isAskingSessionObserved: true },
-    );
-    expect(hostedOverridePlan.plan.agentAnswerSteps).toHaveLength(1);
+    expect(obsAgentPlan.plan.agentAnswerSteps).toHaveLength(1);
+    expect(obsAgentPlan.plan.skipped.some((s) => s.code === 'observed_screen_card')).toBe(false);
 
     // 2. Failures of hosted and followed (observed) sessions route the same way (decision 68)
     const wildcardFail: LegacyLoweredIoRule = {

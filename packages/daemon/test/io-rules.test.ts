@@ -514,7 +514,7 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
     expect(passOnUndefRes.ok ? '' : passOnUndefRes.message).not.toContain('passOn is only allowed');
   });
 
-  it('validateDelegateSession refuses ineligible agent targets on rules.add (run:*, observed, shared, isolated) #RQ-6 #ID-10', async () => {
+  it('validateDelegateSession refuses ineligible agent targets on rules.add (run:*, shared, isolated; a followed terminal is eligible) #RQ-6 #ID-10', async () => {
     const w = await daemon({
       raw: {
         policy: { owners: ['fake:alice'] },
@@ -560,9 +560,9 @@ describe('Part A: IO Rules config, IoRuleStore, wire ACLs, KernelContext.rules, 
       steps: [{ after: 0, target: { kind: 'agent', sessionKey }, standing }],
     });
 
-    // `answer` forbids run:*, observed, shared, isolated
+    // `answer` forbids run:*, shared, isolated; a followed terminal is one more session (decision 68)
     await expect(c.rulesAdd(makeAgentDraft('bad-run', 'run:task-1', 'answer'))).rejects.toMatchObject({ code: 'bad_request' });
-    await expect(c.rulesAdd(makeAgentDraft('bad-obs', 'obs:term-1', 'answer'))).rejects.toMatchObject({ code: 'bad_request' });
+    expect((await c.rulesAdd(makeAgentDraft('ok-obs-answer', 'obs:term-1', 'answer'))).rule.id).toBe('ok-obs-answer');
     await expect(c.rulesAdd(makeAgentDraft('bad-shared', 'group:shared-1', 'answer'))).rejects.toMatchObject({ code: 'bad_request' });
     await expect(c.rulesAdd(makeAgentDraft('bad-iso', 'mod:iso-1', 'answer'))).rejects.toMatchObject({ code: 'bad_request' });
 

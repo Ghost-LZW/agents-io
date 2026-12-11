@@ -1246,8 +1246,6 @@ export interface IoRuleRuntimeChecks {
   isCriticalNotice?: boolean;
   /** Optional relative expiry cap from harness `req.expiresAt` / host `HumanResolver.timeoutMs`. */
   effectiveExpireCapMs?: number;
-  /** True when the asking session is an observed terminal session. */
-  isAskingSessionObserved?: boolean;
   /** Dynamic live host bindings synthesized ephemerally as `legacy:host-binding:<norm>:requests`. */
   hostBindings?: readonly Pick<Binding, 'id' | 'requests'>[];
   /** Explicit human-only confirmation guard (`CP-1`): excludes agent-answer steps when true. */
@@ -1455,13 +1453,8 @@ export function planIoEvent(
   }
   const isHighRisk = effectiveRisk === 'high';
   const isObservedScreenCard = sample.isObservedScreenCard === true;
-  const isAskingObserved =
-    sample.origin !== undefined
-      ? sample.origin === 'observed' || isObservedScreenCard
-      : runtimeChecks.isAskingSessionObserved === true || isObservedScreenCard;
   const effectiveOrigin: IoSessionOrigin =
-    sample.origin ??
-    (isAskingObserved || sample.sessionKey?.startsWith('observe:') ? 'observed' : 'hosted');
+    sample.origin ?? (isObservedScreenCard || sample.sessionKey?.startsWith('observe:') ? 'observed' : 'hosted');
   let effectiveUpstream: IoNoticeUpstream = sample.upstream ?? { kind: 'none', reason: 'no_upstream' };
   if (!isRequest && sample.upstream === undefined) {
     const isHostOperational =
@@ -1746,10 +1739,6 @@ export function planIoEvent(
             'shadowed_by_higher_rule',
             `higher-precedence rule ${winningAgentAnswerRuleId} already selected for agent answer`,
           );
-          continue;
-        }
-        if (isObservedScreenCard || isAskingObserved) {
-          recordSkip(rule.id, idx, step.target, 'answer', 'observed_screen_card', 'observed terminal requests are human-only');
           continue;
         }
         if (runtimeChecks.requireHuman === true) {
