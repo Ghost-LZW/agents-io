@@ -1183,7 +1183,7 @@ describe('io-rules-plan', () => {
     );
     expect(hostedOverridePlan.plan.agentAnswerSteps).toHaveLength(1);
 
-    // 2. Default inbox-only suppression for non-critical failures of observed sessions (native & legacy)
+    // 2. Failures of hosted and followed (observed) sessions route the same way (decision 68)
     const wildcardFail: LegacyLoweredIoRule = {
       id: 'all-failures',
       enabled: true,
@@ -1228,31 +1228,37 @@ describe('io-rules-plan', () => {
     expect(hostedFail.plan.channelSteps).toHaveLength(2);
     expect(hostedFail.plan.channelSteps[0]!.burst).toEqual({ maxPerWindow: 2, windowMs: 15_000 });
 
-    // Observed session failure (via `origin: 'observed'` OR `observe:*` key):
-    // - With only built-in defaults (`default:notice-upstream`), no upstream -> inbox: false (`no_upstream`).
-    const obsDefaultOnly = planIoEvent(buildDefaultRules(), {
-      event: 'failed',
-      sessionKey: 'observe:terminal-1',
-      isOwner: true,
-    });
-    expect(obsDefaultOnly.plan.inbox).toBe(false);
-    expect(obsDefaultOnly.plan.channelSteps).toEqual([]);
-    expect(obsDefaultOnly.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(true);
+    // A followed terminal session (via `origin: 'observed'` OR `observe:*` key) is notified exactly like a
+    // hosted one (decision 68): with no wait or dispatch, its starter (the owner at the terminal) is upstream.
+    for (const event of ['failed', 'stalled', 'notice'] as const) {
+      const obsDefaultOnly = planIoEvent(buildDefaultRules(), {
+        event,
+        sessionKey: 'observe:terminal-1',
+        isOwner: true,
+      });
+      expect(obsDefaultOnly.plan.inbox).toBe(true);
+      expect(obsDefaultOnly.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(false);
 
-    // - With an explicit operator inbox+channel rule (`wildcardFail`), inbox matches while channel push is suppressed by default.
+      // `origin: 'observed'` on a non-`observe:` key resolves like the same hosted sample.
+      const obsByOrigin = planIoEvent(buildDefaultRules(), { event, sessionKey: 'worker:1', origin: 'observed', isOwner: true });
+      const hostedSame = planIoEvent(buildDefaultRules(), { event, sessionKey: 'worker:1', origin: 'hosted', isOwner: true });
+      expect(obsByOrigin.plan).toEqual(hostedSame.plan);
+      expect(obsByOrigin.plan.inbox).toBe(true);
+    }
+
+    // - With an explicit operator inbox+channel rule (`wildcardFail`), the observed failure gets the same channel steps.
     const obsFail = planIoEvent(rules, {
       event: 'failed',
       sessionKey: 'observe:terminal-1',
       isOwner: true,
     });
     expect(obsFail.plan.inbox).toBe(true);
-    expect(obsFail.plan.channelSteps).toEqual([]);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(true);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'not_owner_upstream')).toBe(true);
-    expect(obsFail.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(true);
-    expect(obsFail.notes?.some((n) => n.includes('observed session failure'))).toBe(true);
+    expect(obsFail.plan.channelSteps).toEqual(hostedFail.plan.channelSteps);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'observed_failure_no_channel_push')).toBe(false);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'not_owner_upstream')).toBe(false);
+    expect(obsFail.plan.skipped.some((s) => s.code === 'no_upstream')).toBe(false);
 
-    // Critical recovery notice (`delivery_uncertain`) on observed session is NOT suppressed
+    // Critical recovery notice (`delivery_uncertain`) on observed session pushes as before
     const obsCritical = planIoEvent(
       rules,
       { event: 'failed', sessionKey: 'observe:terminal-1', origin: 'observed', isOwner: true },
@@ -1260,7 +1266,7 @@ describe('io-rules-plan', () => {
     );
     expect(obsCritical.plan.channelSteps).toHaveLength(2);
 
-    // Explicit opt-in with `when.origin: ['observed']` pushes to channel
+    // `when.origin: ['observed']` stays a condition the owner can choose; it adds to the general rules.
     const optInObserved: LegacyLoweredIoRule = {
       id: 'opt-in-obs-fail',
       enabled: true,
@@ -1278,7 +1284,15 @@ describe('io-rules-plan', () => {
       origin: 'observed',
       isOwner: true,
     });
-    expect(obsOptInPlan.plan.channelSteps.map((s) => s.ruleId)).toEqual(['opt-in-obs-fail']);
+    expect(obsOptInPlan.plan.channelSteps.map((s) => s.ruleId)).toContain('opt-in-obs-fail');
+    expect(obsOptInPlan.plan.channelSteps).toHaveLength(3);
+    const hostedOptInPlan = planIoEvent([optInObserved, ...rules], {
+      event: 'failed',
+      sessionKey: 'worker:1',
+      origin: 'hosted',
+      isOwner: true,
+    });
+    expect(hostedOptInPlan.plan.channelSteps.map((s) => s.ruleId)).not.toContain('opt-in-obs-fail');
 
     // 3. `when.origin` and `when.watched` filtering
     const watchedOnly: LegacyLoweredIoRule = {
@@ -1378,7 +1392,7 @@ describe('io-rules-plan', () => {
       expect.objectContaining({ targetKind: 'upstream', code: 'self_target' }),
     ]);
 
-    // 5. No upstream (observed / orphaned / untracked_parent) -> skipped with no_upstream, goes to nobody
+    // 5. Explicit no upstream (orphaned / untracked_parent) -> skipped with no_upstream, goes to nobody
     const nonePlan = planIoEvent(defaults, {
       event: 'failed',
       sessionKey: 'observe:term-1',
