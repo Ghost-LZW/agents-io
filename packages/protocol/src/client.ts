@@ -2205,3 +2205,4 @@ export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, Sessio
 /** Every client frame type: the methods of the catalog (methods.ts) and the connection frames. */
 export const CLIENT_FRAME_TYPES: readonly (MethodName | (typeof CONNECTION_FRAME_TYPES)[number])[] = [...CONNECTION_FRAME_TYPES, ...METHODS.map((m) => m.name)];
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
+export { SESSION_BLOB_CHUNK_MAX } from './constants.js';
