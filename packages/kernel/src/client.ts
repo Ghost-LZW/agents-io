@@ -49,6 +49,7 @@ import type {
   SessionCreateAnswer,
   SessionCreateArgs,
   SessionRenameAnswer,
+  SessionRoleAnswer,
   SessionInfoAnswer,
   SessionInfoQuery,
   SessionFilesAnswer,
@@ -743,6 +744,17 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.rename', sessionKey, title, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionRenameAnswer;
+  }
+
+  /**
+   * Set or clear the owner's role on a session (`session.role.set`, feature `session.role`, SI-11):
+   * `role` (1–40 chars after cleaning) or `null` to clear. Owner or host only. A refusal throws a
+   * `CommandError` with its code and `detail`.
+   */
+  async setSessionRole(sessionKey: string, role: string | null, opId?: string): Promise<SessionRoleAnswer> {
+    const r = (await this.request({ type: 'session.role.set', sessionKey, role, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionRoleAnswer;
   }
 
   /** What a session was started with and how it stands now (`session.info`, feature `session.info`, SI-3). */

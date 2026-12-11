@@ -137,6 +137,17 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
     }
   }
+  if (f.type === 'session.role.set') {
+    if (!host.sessionSetRole) return { ok: false, code: 'unsupported', message: 'session.role.set is not supported by this server' };
+    const args = { sessionKey: f.sessionKey, role: f.role, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+    try {
+      const r = await host.sessionSetRole(args, origin(f.sessionKey));
+      const { seq: _seq, replayed: _replayed, ...plain } = r;
+      return f.opId !== undefined ? { ...r, opId: f.opId } : plain;
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+    }
+  }
   if (f.type === 'session.info') {
     if (!host.sessionInfoQuery) return { ok: false, code: 'unsupported', message: 'session.info is not supported by this server' };
     const q: SessionInfoQuery = typeof (f as { sessionKey?: unknown }).sessionKey === 'string'

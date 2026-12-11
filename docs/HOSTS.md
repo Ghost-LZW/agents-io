@@ -1298,6 +1298,23 @@ $ aio exec models clear      # 去掉
 - **U20 (`outbound.scoped`)**: An explicit title set outside a scoped conversation is checked once per `(conversation, title)` per process (`kind: "title"`) before appearing on cards, `/status`, or `/topics`; `/rename` typed in that conversation bypasses the check.
 - **CLI & chat**: `aio rename <sessionKey> (<title…> | --clear) [--op-id <id>] [--json]` (exit codes 0, 2 usage, 65 refused, 69 older daemon without `session.rename`, 77 not allowed); chat `/rename <title> | --clear`.
 
+### 4.32a Session roles and each session's upstream (features `session.role`, `session.upstream`; INVARIANTS SI-11)
+
+The owner gives any session a role: a free label ("coordinator", "homelab", "reviewer"); several sessions may share one, none is built in. Who leads whom is not set anywhere: it is each session's direct upstream as notices already resolve it (who waits on it, its subagent parent, who dispatched it, else who started it), followed upward to any depth.
+
+```jsonc
+// Request (role: string 1..40 characters after cleaning, or null to clear)
+{ "v": 1, "type": "session.role.set", "id": "r1", "sessionKey": "s:coder:abc", "role": "coordinator", "opId": "op-1" }
+// Answer (SessionRoleAnswer; after a clear, no `role`)
+{ "v": 1, "type": "result", "id": "r1", "ok": true, "value": { "sessionKey": "s:coder:abc", "role": "coordinator" } }
+```
+
+- **Durability**: one daemon-only `session.role { role, by }` event (card tier) per change, folded into `session_index.role` / `role_by` (kept across log trims; never moves `lastAt`, never places or unarchives the session).
+- **Shown**: `SessionInfo.role` on `sessions` and `AdminSession`; `AgentReachEntry.role` on `agents.list` (`aio agents` prints `role="…"`), so an agent finds, say, the coordinator.
+- **Authorization & errors**: the owner or a host only; a session's own agent (its token: refused with what to do), a backend key, a display's plugin or any other principal: `forbidden` (`detail.reason: "not_owner"`). Errors: `invalid_frame` (`detail.reason: "empty" | "too_long"`, `max: 40`), `not_found`, `unsupported` (`run:` keys). `opId` replays return the kept answer with `replayed: true`. `KernelContext.sessions.setRole` is the same call for a module (ID-10).
+- **Upstream**: `SessionInfo.upstream` is `{ kind: "agent", sessionKey, basis? }` (`basis`: `wait`, `subagent_parent`, `dispatch`), `{ kind: "owner", basis? }` (`wait`, `dispatch`, `starter`), or `{ kind: "none", reason? }`, never with a principal id and never a live CLI caller; absent on a subagent row (`parent` says it). A listing reads no whole log (PL-6): it does not scan a log for a non-owner holder, and judges a shared conversation by its key, its lane and what an earlier read found.
+- **CLI**: `aio role set <sessionKey> <label…>`, `aio role clear <sessionKey>`, `aio role list` (`--op-id <id>`, `--json`: `{ roles: [{ session, role, machine?, state }] }`; exit codes 0, 2 usage, 65 refused, 69 older daemon without `session.role`, 77 not allowed). From inside a session, `aio role list` lists the roles of the sessions it can reach; `set` and `clear` are refused (77).
+
 ### 4.33 Session start record and info (feature `session.info`; INVARIANTS SI-3, SI-6)
 
 `docs/design/session-info/` §3. Returns what a hosted or native session was started with (`LaunchRecord`, every unknown field explicitly `"unknown"` with a per-field `basis`), what currently differs (`now`), five log counters (`messages`, `turns`, `steps`, `requests`, `subagents`), `gitBranch`, `running`, and `placement`. Display-only: never injected into any agent's context (SI-6).

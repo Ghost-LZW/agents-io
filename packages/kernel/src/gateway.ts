@@ -234,6 +234,9 @@ import {
   type SessionRetireAnswer,
   type SessionArchiveClose,
   type SessionRenameAnswer,
+  type SessionRoleAnswer,
+  type SessionUpstream,
+  SESSION_ROLE_MAX,
   type SessionTitleSource,
   type LaunchRecord,
   type SessionInfoAnswer,
@@ -1416,7 +1419,7 @@ export class Gateway {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
       // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping and session metadata do not.
-      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.started' ? this.unplaced.get(e.sessionKey) : undefined;
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
@@ -2699,6 +2702,8 @@ export class Gateway {
       },
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
+      setSessionRole: (key, role, origin, opts) =>
+        gw().sessionSetRole({ sessionKey: key, role, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<NonNullable<KernelBackend['setSessionRole']>>,
       sessionInfoQuery: (q, origin) => gw().sessionInfoQuery(q, origin) as ReturnType<KernelBackend['sessionInfoQuery']>,
       sessionFiles: async (key, origin, opts) => gw().sessionFilesQuery(key, origin, opts) as Awaited<ReturnType<KernelBackend['sessionFiles']>>,
       sessionItemDiff: (q, origin) => gw().sessionItemDiffQuery(q, origin) as ReturnType<KernelBackend['sessionItemDiff']>,
@@ -4597,7 +4602,7 @@ export class Gateway {
     if (this.hub.log.floor(sessionKey) > 0) return true;
     if (Object.keys(this.index.get(sessionKey)?.natives ?? {}).length > 0) return true;
     if (this.hub.log.head(sessionKey) === 0) return false;
-    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled');
+    return this.hub.log.read(sessionKey, 0).some((e) => e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.role');
   }
 
   /** `lane`, after a close of the key's previous lane finishes: one writer lane per key (LN-2). */
@@ -5035,7 +5040,7 @@ export class Gateway {
       return true;
     }
     try {
-      for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled') return true;
+      for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.role') return true;
       return false;
     } catch {
       return this.index.get(sessionKey) !== undefined || this.hub.log.sessions().includes(sessionKey);
@@ -9558,6 +9563,56 @@ ${a.summary}` }],
   }
 
   /**
+   * Feature `session.role` (SI-11): set or clear the owner's role on a session, as `origin`. Who may:
+   * the owner or a host only (a session's own agent, a backend key or any other principal is refused
+   * `forbidden`): a role is the owner's word on what an agent is to him, never the agent's own claim.
+   * Writes `session.role` once per change; moves no time (`lastAt`), never unarchives or places.
+   */
+  setSessionRole(key: string, role: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number } {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run has no role`, { sessionKey: key });
+    let cleaned: string | null;
+    if (role === null) cleaned = null;
+    else {
+      const c = cleanRole(role);
+      if (!c.ok) return refusal('invalid_frame', c.message, c.detail);
+      cleaned = c.role;
+    }
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    const owners = this.ownerPrincipals();
+    if (!this.ownerOrHost(origin, owners)) {
+      const who = origin.principal?.id ?? 'this caller';
+      return refusal('forbidden', `setting the role of ${key} is the owner's alone (${who} is not the owner): ask the owner, who sets it with \`aio role set <session> <label>\` or from xm`, { sessionKey: key, reason: 'not_owner' });
+    }
+    const answer = (r: string | null): Outcome => ({ ok: true, value: { sessionKey: key, ...(r !== null ? { role: r } : {}) } satisfies SessionRoleAnswer });
+    const current = this.index.get(key)?.role ?? null;
+    if (current === cleaned) return answer(current);
+    const principal = origin.principal?.id;
+    return this.hub.batch(() => {
+      const e = this.hub.append(key, {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'session.role', role: cleaned, by: principal ?? (isHostOrigin(origin) ? 'host' : 'local') },
+      });
+      const out = answer(cleaned);
+      opts.within?.(out, e.seq);
+      return { ...out, seq: e.seq };
+    });
+  }
+
+  /** The `session.role.set` frame (LocalHost) and `KernelContext.sessions.setRole`: once per principal and `opId` when it has one (PR-3). */
+  async sessionSetRole(args: { sessionKey: string; role: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (args.opId === undefined) return this.setSessionRole(args.sessionKey, args.role, origin);
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.role.set', sessionKey: args.sessionKey }, async (op) =>
+      this.setSessionRole(args.sessionKey, args.role, origin, { within: (answer, seq) => op.settle(answer, seq) }),
+    );
+  }
+
+  /**
    * Feature `session.info` (SI-3): record `session.started` after a harness open whenever the
    * start differs from the session's last recorded `start_json` (ignoring `restart` and
    * `nativeStartedAt`, so idle lane eviction+reopen writes nothing). Never moves `lastAt`.
@@ -10898,7 +10953,7 @@ ${a.summary}` }],
    *    resolve the same way (decision 68): nobody dispatched or waits on it, so whoever started it is upstream,
    *    and for a terminal that is the person at it. Isolated, shared and non-owner-held sessions -> `none`.
    */
-  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean }): IoNoticeUpstream {
+  resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
@@ -10919,8 +10974,9 @@ ${a.summary}` }],
       return { kind: 'none', reason: 'caller_waiting' };
     }
 
-    // 2. Subagent / side-chain parent (generic signal; never falls through to owner)
-    const sub = this.resolveSubagentParentSession(sessionKey);
+    // 2. Subagent / side-chain parent (generic signal; never falls through to owner). A listing (`SessionInfo.upstream`)
+    // asks the full resolver (every machine's observed children, every index row) only of a session that may be one.
+    const sub = opts?.listing === undefined || this.maybeSubagent(sessionKey, opts.listing.observedChildIds) ? this.resolveSubagentParentSession(sessionKey) : { found: false as const };
     if (sub.found) {
       if (sub.parentSessionKey) {
         return { kind: 'agent', sessionKey: sub.parentSessionKey, basis: 'subagent_parent' };
@@ -10974,14 +11030,44 @@ ${a.summary}` }],
         ? { kind: 'owner', principal: creator, basis: 'starter' }
         : { kind: 'none', reason: 'non_owner_starter' };
     }
-    if (this.moduleSessionIsolated.get(sessionKey) === true || this.isSharedListenSession(sessionKey)) {
+    const shared = opts?.listing === undefined ? this.isSharedListenSession(sessionKey) : this.isSharedKnown(sessionKey);
+    if (this.moduleSessionIsolated.get(sessionKey) === true || shared) {
       return { kind: 'none', reason: 'non_owner_starter' };
     }
-    const holder = this.sessionHolder(sessionKey, [...owners]);
+    // A listing never reads a whole log (PL-6): it does not scan for a non-owner holder (a shared conversation is `none` above).
+    const holder = opts?.listing === undefined ? this.sessionHolder(sessionKey, [...owners]) : undefined;
     if (holder !== undefined && !owners.has(holder)) {
       return { kind: 'none', reason: 'non_owner_starter' };
     }
     return { kind: 'owner', basis: 'starter' };
+  }
+
+  /** Whether a listed session may be a harness's subagent (`resolveSessionUpstream` step 2), from what is at hand: its index row and the machines' observed children. */
+  private maybeSubagent(sessionKey: string, observedChildIds: ReadonlySet<string>): boolean {
+    if (sessionKey.startsWith('subagent:')) return true;
+    const row = this.index.get(sessionKey);
+    if (row?.observe?.parent !== undefined || row?.observe?.sessionKind === 'subagent') return true;
+    const ids = [sessionKey, row?.observeNative, ...Object.values(row?.natives ?? {})];
+    for (const v of ids) {
+      if (!v) continue;
+      if (observedChildIds.has(v)) return true;
+      const slash = v.indexOf('/');
+      if (slash >= 0 && observedChildIds.has(v.slice(slash + 1))) return true;
+    }
+    return false;
+  }
+
+  /** `SessionInfo.upstream` (feature `session.upstream`): the direct upstream without a principal id, never a live CLI caller. */
+  private listedUpstream(sessionKey: string, observedChildIds: ReadonlySet<string>): SessionUpstream | undefined {
+    let up: IoNoticeUpstream;
+    try {
+      up = this.resolveSessionUpstream(sessionKey, { ignoreCallerWaiting: true, listing: { observedChildIds } });
+    } catch {
+      return undefined;
+    }
+    if (up.kind === 'agent') return { kind: 'agent', sessionKey: up.sessionKey, ...(up.basis !== undefined ? { basis: up.basis } : {}) };
+    if (up.kind === 'owner') return { kind: 'owner', ...(up.basis !== undefined ? { basis: up.basis } : {}) };
+    return { kind: 'none', ...(up.reason !== undefined ? { reason: up.reason } : {}) };
   }
 
   private hasActiveWaitCovering(sessionKey: string, seq: number, event: 'needs_you' | 'finished'): boolean {
@@ -13518,6 +13604,9 @@ ${a.summary}` }],
         if (written) void this.refreshRenamedCards(S, written.title, written.seq);
         return nonRetryable(r);
       }
+      case 'session.role.set':
+        // A role is the owner's word on what an agent is to him (SI-11), never the agent's own claim.
+        return { ok: false, code: 'forbidden', message: 'a role is the owner\'s to set or clear (aio role set / clear on the host, or from xm), never a session\'s: ask the owner; aio role list shows the roles', retryable: false };
       case 'machine.state.set': {
         // `aio machine down|up` from an agent of the owner's (never a shared, isolated or guest's session): set by it.
         if (!check(MachineStateSetRequest, raw)) return badSchema(MachineStateSetRequest, raw);
@@ -13779,6 +13868,15 @@ ${a.summary}` }],
    * RF-16: true when `target` is a shared conversation (group/channel or non-owner human participants).
    * Agent tells, asks, and automatic push delivery are refused for shared conversations.
    */
+  /** `isSharedListenSession` from what is known without reading a log (a listing, PL-6): the key, the lane's participants, and what a read before found. */
+  private isSharedKnown(target: string): boolean {
+    if (target.includes(':group:') || target.includes(':channel:')) return true;
+    const owners = new Set(this.ownerPrincipals());
+    const lane = this.lanes.get(target);
+    if (lane?.participants().some((p) => !p.isBot && (p.principal === undefined || !owners.has(p.principal)))) return true;
+    return this.sharedRead.get(target)?.shared === true;
+  }
+
   private isSharedListenSession(target: string): boolean {
     if (target.includes(':group:') || target.includes(':channel:')) return true;
     const ownerList = this.ownerPrincipals();
@@ -15369,11 +15467,14 @@ ${a.summary}` }],
     activeCounts: Map<string, { explicit: number; subagent: number }>;
     obsBySession: Map<string, PlacementObserved>;
     obsByMachineNative: Map<string, PlacementObserved>;
+    observedChildIds: Set<string>;
   } {
     this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
     const obsBySession = new Map<string, PlacementObserved>();
     const obsByMachineNative = new Map<string, PlacementObserved>();
+    const observedChildIds = new Set<string>();
     for (const m of this.machineList()) {
+      for (const obs of m.observed ?? []) for (const c of obs.children ?? []) observedChildIds.add(c.id);
       if (m.state === 'away') continue;
       for (const obs of m.observed ?? []) {
         if (obs.sessionKey) obsBySession.set(obs.sessionKey, obs);
@@ -15385,6 +15486,7 @@ ${a.summary}` }],
       activeCounts: this.dispatches.activeCountsByParent(),
       obsBySession,
       obsByMachineNative,
+      observedChildIds,
     };
   }
 
@@ -15518,6 +15620,10 @@ ${a.summary}` }],
       resolvedState,
       ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
       ...(runningChildren > 0 ? { runningChildren } : {}),
+      // Feature `session.role` (SI-11): the owner's label on it.
+      ...(row?.role !== undefined ? { role: row.role } : {}),
+      // Feature `session.upstream`: who it reports to (a subagent row says it by `parent`).
+      ...((up) => (up ? { upstream: up } : {}))(parent === undefined ? this.listedUpstream(sessionKey, ctx.observedChildIds) : undefined),
     };
   }
 
@@ -16099,6 +16205,7 @@ ${a.summary}` }],
         can: canFor(key, reachable),
         ...(isSelf ? { you: true as const } : {}),
         ...(this.selfTitle(key, row) ? { title: this.selfTitle(key, row) } : {}),
+        ...(row?.role !== undefined ? { role: row.role } : {}),
       });
     }
 
@@ -16165,6 +16272,7 @@ ${a.summary}` }],
         listening,
         can: canFor(target, reachable),
         ...(isSelf ? { you: true as const } : {}),
+        ...(row?.role !== undefined ? { role: row.role } : {}),
       });
     }
 
@@ -19501,6 +19609,24 @@ function homeShortened(message: string, home: string = homedir()): string {
 }
 
 const MAX_RENAME_TITLE = 200;
+
+/**
+ * Clean a `session.role.set` role (SI-11): strip control and bidi characters, collapse whitespace
+ * runs to one space, trim, and require 1..`SESSION_ROLE_MAX` characters.
+ */
+function cleanRole(raw: string): { ok: true; role: string } | { ok: false; message: string; detail: Record<string, unknown> } {
+  const cleaned = raw
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned.length) return { ok: false, message: 'role is empty: give a label such as "coordinator", or clear the role (null / aio role clear)', detail: { reason: 'empty', max: SESSION_ROLE_MAX } };
+  const n = [...cleaned].length;
+  if (n > SESSION_ROLE_MAX) return { ok: false, message: `role is too long (${n} > ${SESSION_ROLE_MAX} characters): a role is a short label such as "coordinator"`, detail: { reason: 'too_long', max: SESSION_ROLE_MAX } };
+  return { ok: true, role: cleaned };
+}
 
 /**
  * Clean a `session.rename` title (SI-2): collapse newlines/tabs to a single space, strip C0/DEL/C1

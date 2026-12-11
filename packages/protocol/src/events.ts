@@ -677,6 +677,19 @@ export const Body = Type.Union([
     by: Type.String(),
   }),
   /**
+   * The session's role set or cleared by the owner (feature `session.role`, INVARIANTS SI-11): by
+   * `session.role.set` or `aio role set` / `aio role clear`. `role` is the cleaned 1..40 character
+   * label (a free word the owner chooses: "coordinator", "reviewer"; several sessions may share one,
+   * none is built in), or `null` when cleared. `by`: the principal that set it. Written by the daemon
+   * only (the lane drops one an adapter sends); once per change (the same role again writes none).
+   * Moves no time (`lastAt`), does not place or unarchive the session. Durable, card tier, never
+   * withheld, never pushed into agent context.
+   */
+  T('session.role', {
+    role: Type.Union([Type.String(), Type.Null()]),
+    by: Type.String(),
+  }),
+  /**
    * What a harness start ran with (feature `session.info`, INVARIANTS SI-3): written by the daemon
    * only (the lane drops one an adapter sends) when a start differs from the session's last recorded
    * one (first open, adoption, pane restart in a new tab, version/model/effort change); an idle
