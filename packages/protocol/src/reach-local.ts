@@ -97,12 +97,13 @@ export function cleanOneLine(raw: string, maxChars: number): string {
 /**
  * Format one or more listen items into ONE framed, quoted line (≤ 200 chars) for a consented
  * pane's `line` channel (INVARIANTS RF-17, OV-4): never carries `body`, never contains newlines or
- * control characters, never starts with `!` or `#`.
+ * control characters, never starts with `!` or `#`. It ends with the command that reads what it
+ * points at in full ({@link listenLineCommand}): the one item by id, or every typed item not yet read.
  */
-export function formatListenLine(items: readonly Pick<ListenItem, 'kind' | 'expect' | 'from' | 'summary'>[]): string {
+export function formatListenLine(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary'>[]): string {
   const max = LISTEN_LIMITS.paneLineMaxChars;
-  if (!items.length) return '[aio wake] pending items — run aio listen --once --json';
-  const tail = ' — run aio listen --once --json';
+  const tail = ` — run ${listenLineCommand(items)}`;
+  if (!items.length) return `[aio wake] pending items${tail}`;
   const latest = items[items.length - 1]!;
   const tag = latest.expect === 'reply' || latest.kind === 'request' ? '[aio request]' : latest.kind === 'timer' ? '[aio timer]' : latest.kind === 'session' ? '[aio session]' : '[aio notice]';
   const from = cleanOneLine(latest.from, 40).replaceAll('"', "'");
@@ -114,6 +115,35 @@ export function formatListenLine(items: readonly Pick<ListenItem, 'kind' | 'expe
   }
   const summary = cleanOneLine(latest.summary, budget).replaceAll('"', "'");
   return `${head}${summary}"${tail}`;
+}
+
+/**
+ * The command a pane line tells the agent to run: `aio listen --once --item <id>` for one item (its
+ * whole body, whatever became of it), `aio listen --once` for several (every item typed into the
+ * pane that it has not read yet, then what is pending).
+ */
+export function listenLineCommand(items: readonly Pick<ListenItem, 'id'>[]): string {
+  const id = items.length === 1 ? cleanOneLine(items[0]!.id, 64).replace(/[^\w.:-]/g, '') : '';
+  return id ? `aio listen --once --item ${id}` : 'aio listen --once';
+}
+
+/**
+ * The plain lines `aio listen` prints for `items`: `<id> <kind> <from> <summary>` (tab-separated,
+ * `REQ(<kind>)` for one that expects a reply), then each line of its body as `  | <line>`, control
+ * characters and escape sequences removed.
+ */
+export function listenItemLines(items: readonly Pick<ListenItem, 'id' | 'kind' | 'expect' | 'from' | 'summary' | 'body'>[]): string[] {
+  const lines: string[] = [];
+  for (const item of items) {
+    const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
+    lines.push(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
+    if (!item.body) continue;
+    for (const bl of item.body.split(/\r?\n/)) {
+      // eslint-disable-next-line no-control-regex
+      lines.push(`  | ${bl.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ')}`);
+    }
+  }
+  return lines;
 }
 
 /**

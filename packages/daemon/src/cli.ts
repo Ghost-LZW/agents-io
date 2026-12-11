@@ -7,7 +7,7 @@ import { constants as osConstants, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { HarnessSettingsSchema, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
+import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
 import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
@@ -36,6 +36,7 @@ import {
   formatWhoamiLine,
   installStdioEpipeGuard,
   itemsFrameLine,
+  listenItemLines,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -186,6 +187,8 @@ local ends (as the local principal)
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or
                                                                        an active listener on --from (else 65 no_waiter); for a notice use aio tell)
   aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--child <key>] [--max <n>] [--json]
+                                                                      (items typed into your terminal and not read yet, with their bodies, then pending ones)
+                --once --item <id> [--json]                           (one item sent to you, by id, whatever became of it)
                 wait [--timeout <dur>] [--for kinds] [--target <key>] [--child <key>] [--max <n>] [--json]
                 add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--id <id>] [--json]
                 status [--target <key>] [--all] [--json] | stop <id> [--json]
@@ -5496,7 +5499,7 @@ async function agentsCmd(a: CliArgs): Promise<number> {
 }
 
 /**
- * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`
+ * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`, `aio listen --once --item <id>`
  * `aio listen add|status|stop|next|wait|consent|timer …`
  */
 async function listenCmd(a: CliArgs): Promise<number> {
@@ -5522,21 +5525,20 @@ async function listenCmd(a: CliArgs): Promise<number> {
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
         const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
         const child = str(a, 'child');
+        const item = str(a, 'item');
         const once = a.values.once === true;
-        const printItems = (r: { target: string; items: { id: string; kind: string; expect?: string; from: string; summary: string }[]; remaining: number; timedOut?: boolean }) => {
+        const printItems = (r: ListenNextResult) => {
           if (a.values.json) print(r);
           else {
-            for (const item of r.items) {
-              const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
-              console.log(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
-            }
+            for (const line of listenItemLines(r.items)) console.log(line);
             if (!r.items.length) console.error(r.timedOut ? 'timed out with no items' : 'no pending items');
           }
           return r.timedOut && r.items.length === 0 ? 124 : 0;
         };
+        if (item !== undefined) return printItems(await client.listenNext({ target, item }));
         if (client.isSessionTokenMode && waitMs > EXEC_RPC_LIMITS.maxPollWaitMs) {
           const deadline = Date.now() + waitMs;
-          let last: { target: string; items: { id: string; kind: string; expect?: string; from: string; summary: string }[]; remaining: number; timedOut?: boolean } = { target, items: [], remaining: 0, timedOut: true };
+          let last: ListenNextResult = { target, items: [], remaining: 0, timedOut: true };
           for (;;) {
             const left = deadline - Date.now();
             if (left <= 0) return printItems(last);

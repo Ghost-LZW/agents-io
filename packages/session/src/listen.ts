@@ -585,6 +585,10 @@ export class ListenManager {
     // P0-8 + TS-7: purely additive idempotent SQLite migrations on pre-existing DBs.
     const itemCols = (this.db.prepare('PRAGMA table_info(listen_items)').all() as { name: string }[]).map((c) => c.name);
     if (!itemCols.includes('meta_json')) this.db.exec('ALTER TABLE listen_items ADD COLUMN meta_json TEXT');
+    // A pane line carries no body: an item typed into a pane is delivered but not read until `listen.next` returns it.
+    if (!itemCols.includes('typed_at')) this.db.exec('ALTER TABLE listen_items ADD COLUMN typed_at INTEGER');
+    if (!itemCols.includes('read_at')) this.db.exec('ALTER TABLE listen_items ADD COLUMN read_at INTEGER');
+    this.db.exec('CREATE INDEX IF NOT EXISTS listen_items_typed_unread ON listen_items (target, seq) WHERE typed_at IS NOT NULL AND read_at IS NULL');
 
     const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
     if (!listenerCols.includes('client_id')) this.db.exec('ALTER TABLE listeners ADD COLUMN client_id TEXT');
@@ -637,6 +641,10 @@ export class ListenManager {
         "SELECT li.id AS item_id, li.timer_id AS timer_id FROM listen_items li JOIN listen_timers lt ON lt.id = li.timer_id WHERE li.target = ? AND li.state = 'pending' AND li.kind = 'timer' AND lt.made_by = ?",
       ),
       iMarkDelivered: p("UPDATE listen_items SET state = 'delivered', delivered_at = ? WHERE id = ? AND state = 'pending'"),
+      iClaim: p("UPDATE listen_items SET state = 'delivered', delivered_at = ?, read_at = ? WHERE id = ? AND state = 'pending'"),
+      iMarkTyped: p("UPDATE listen_items SET typed_at = COALESCE(typed_at, ?) WHERE id = ? AND state = 'delivered'"),
+      iMarkRead: p('UPDATE listen_items SET read_at = COALESCE(read_at, ?) WHERE id = ?'),
+      iTypedUnread: p("SELECT * FROM listen_items WHERE target = ? AND state = 'delivered' AND typed_at IS NOT NULL AND read_at IS NULL ORDER BY seq ASC LIMIT ?"),
       // Consents
       cGet: p('SELECT * FROM listen_consents WHERE target = ?'),
       cPut: p(
@@ -1479,38 +1487,78 @@ export class ListenManager {
   }
 
   /**
-   * Claim up to `maxBatch` pending items for `target` atomically in one transaction.
-   * Marks them `delivered`.
+   * Take up to `maxBatch` items for `target` atomically in one transaction: first those typed into
+   * its pane that it has not read yet (the line carried no body), then pending items, which this
+   * marks `delivered`. All of them are marked read.
    */
   claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string): { items: ListenItem[]; remaining: number } {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
     const claimed: ListenItem[] = [];
+    const unread: ListenItem[] = [];
+    const wanted = (i: ListenItem) => (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child);
     this.tx(() => {
+      for (const item of (this.q.iTypedUnread!.all(target, 1000) as RawItem[]).map(toItem).filter(wanted).slice(0, cap)) {
+        this.q.iMarkRead!.run(now, item.id);
+        unread.push(item);
+      }
+      if (unread.length >= cap) return;
       const rawCandidates = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((raw) => {
         if (this.inFlightItems.has(raw.id)) return false;
         // Never allow `listen.next` pullers to steal agent-answer rule items of a session that takes them as input before `input.admitted` commits.
         if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer' && this.mayDeliverDirect(target, toItem(raw))) return false;
         return true;
       });
-      const candidates = rawCandidates
-        .map(toItem)
-        .filter((i) => (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child))
-        .slice(0, cap);
+      const candidates = rawCandidates.map(toItem).filter(wanted).slice(0, cap - unread.length);
       for (const item of candidates) {
-        const res = this.q.iMarkDelivered!.run(now, item.id);
+        const res = this.q.iClaim!.run(now, now, item.id);
         if (Number(res.changes) > 0) {
           claimed.push({ ...item, state: 'delivered', deliveredAt: now });
         }
       }
     });
+    this.emitClaimedTimers(claimed, now);
+    return { items: [...unread, ...claimed], remaining: this.pendingCount(target) };
+  }
+
+  private emitClaimedTimers(claimed: readonly ListenItem[], now: number): void {
     for (const item of claimed) {
       if (item.kind === 'timer' && item.timerId) {
         const timer = this.getTimer(item.timerId);
         if (timer) this.emitTimerFiredOnce(timer, now);
       }
     }
-    return { items: claimed, remaining: this.pendingCount(target) };
+  }
+
+  /**
+   * Record that `itemIds` (already delivered) reached their session as a pane line, which carries no
+   * body: until the session reads them (`readItem`, `listen.next`) they stay unread.
+   */
+  markTyped(itemIds: readonly string[], at = this.now()): void {
+    this.tx(() => {
+      for (const id of itemIds) this.q.iMarkTyped!.run(at, id);
+    });
+  }
+
+  /**
+   * One item sent to `target`, by id, with its body, marked read; a pending one (not being
+   * delivered right now) is claimed as `listen.next` would. Undefined when `target` has no such
+   * item or it was dropped.
+   */
+  readItem(target: string, id: string): ListenItem | undefined {
+    const now = this.now();
+    let item: ListenItem | undefined;
+    let claimed = false;
+    this.tx(() => {
+      const raw = this.q.iById!.get(id) as RawItem | undefined;
+      if (!raw || raw.target !== target || raw.state === 'dropped') return;
+      item = toItem(raw);
+      claimed = raw.state === 'pending' && !this.inFlightItems.has(id) && Number(this.q.iClaim!.run(now, now, id).changes) > 0;
+      if (claimed) item = { ...item, state: 'delivered', deliveredAt: now };
+      else this.q.iMarkRead!.run(now, id);
+    });
+    if (claimed) this.emitClaimedTimers([item!], now);
+    return item;
   }
 
   /**

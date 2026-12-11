@@ -4465,6 +4465,11 @@
           "minLength": 1,
           "maxLength": 512,
           "type": "string"
+        },
+        "item": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
         }
       }
     },

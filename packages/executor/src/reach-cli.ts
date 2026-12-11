@@ -20,6 +20,7 @@ import {
   formatRuleDuration,
   formatWhoamiLine,
   itemsFrameLine,
+  listenItemLines,
   maintenanceText,
   parseRuleDuration,
   parseUntil,
@@ -160,13 +161,16 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
   listen: `usage: aio listen [next] [<target>] [--once] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
+       aio listen --once --item <id> [--json]
        aio listen wait [<target>] [--timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
        aio listen add [<target>] [--via queue|wait|exit|input|line] [--for <kinds>] [--child <k1,k2>] [--ttl <dur>] [--note <text>] [--id <id>] [--json]
        aio listen (status | list) [<target>] [--all] [--json]
        aio listen stop <listenerId> [--json]
        aio listen timer …   (as aio timer)
   receive what is sent to you (tells, asks, answers, child session events, timers); <target> defaults
-  to your session; next claims pending items (--wait or --timeout long-polls, exit 124 when nothing came);
+  to your session; next returns, with their bodies, the items typed into your terminal that you have not
+  read yet, then claims pending items (--wait or --timeout long-polls, exit 124 when nothing came);
+  --item <id>: that one item sent to you, whatever became of it (a typed line names the command to run);
   --for: a comma list of tell, session, timer, ask, answer, mail, ref.read, request; --ttl: how long a
   listener lives (each listener's expiry: aio whoami --json); a hand-opened terminal is typed into
   (line, input) as one framed line while it is idle, at most 4 an hour, and asks no consent`,
@@ -597,6 +601,7 @@ async function pollListenNext(
     maxBatch?: number;
     kinds?: ListenKind[];
     child?: string;
+    item?: string;
     jsonOut: boolean;
     emptyMsg?: string;
   },
@@ -604,17 +609,15 @@ async function pollListenNext(
   const show = (r: ListenNextResult): number => {
     if (o.jsonOut) print(r);
     else {
-      for (const item of r.items) {
-        const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
-        process.stdout.write(`${item.id}\t${tag}\t${item.from}\t${item.summary}\n`);
-      }
+      for (const line of listenItemLines(r.items)) process.stdout.write(`${line}\n`);
       if (!r.items.length && o.emptyMsg) process.stderr.write(`${o.emptyMsg}\n`);
     }
     return r.timedOut && r.items.length === 0 ? 124 : 0;
   };
-  if (o.totalMs <= 0) {
+  if (o.totalMs <= 0 || o.item !== undefined) {
     const r = await client.call<ListenNextResult>('listen.next', {
       target: o.target,
+      ...(o.item !== undefined ? { item: o.item } : {}),
       ...(o.once ? { once: true } : {}),
       ...(o.maxBatch !== undefined ? { maxBatch: o.maxBatch } : {}),
       ...(o.kinds ? { kinds: o.kinds } : {}),
@@ -684,6 +687,7 @@ export const REACH_CLI_OPTIONS = {
   timeout: { type: 'string' },
   max: { type: 'string' },
   once: { type: 'boolean' },
+  item: { type: 'string' },
   wait: { type: 'boolean' },
   all: { type: 'boolean' },
   detach: { type: 'boolean' },
@@ -1096,6 +1100,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             return await pollListenNext(client, {
               target,
               totalMs,
+              ...(values.item !== undefined ? { item: values.item } : {}),
               ...(values.once ? { once: true } : {}),
               ...(maxBatch !== undefined ? { maxBatch } : {}),
               ...(kinds ? { kinds } : {}),

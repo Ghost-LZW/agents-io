@@ -12,7 +12,7 @@
  * - agents-io's wake of a hosted session (`formatListenSystemInput`): `[agents-io wake: N items (…)]`,
  *   one `- [NOTICE (tell, …)] from=<sender>: <line>` per item, its body as `  | ` lines.
  * - agents-io's wake line typed into a terminal (`formatListenLine`): `[aio notice] from <sender>:
- *   "<line>" — run aio listen --once --json`.
+ *   "<line>" — run aio listen --once [--item <id>]`.
  */
 
 /** A message from another agent: who (as the message names it) and what. */
@@ -31,7 +31,7 @@ const CROSS_SESSION = /^(?:Another Claude session sent a message[^\n<]*:\s*)?<cr
 const STAMP = /^\[agents-io peer message \| ([^\]\n]*)\][ \t]*\r?\n?([\s\S]*)$/;
 const WAKE_HEAD = /^\[agents-io wake: \d+ items? \([^\n]*\)\]$/;
 const WAKE_ITEM = /^- \[(?:NOTICE|REQUEST) \((\w[\w.-]*)[^\]]*\)\] from=(.*?): (.*)$/;
-const PANE_LINE = /^\[aio (?:notice|request)\] (?:from (.+?)|\d+ items \(latest from (.+?)\)): "([\s\S]*)" — run aio listen --once --json$/;
+const PANE_LINE = /^\[aio (?:notice|request)\] (?:from (.+?)|\d+ items \(latest from (.+?)\)): "([\s\S]*)" — run aio listen --once(?: --item [\w.:-]+)?(?: --json)?$/; // `--json`: lines typed before the id
 /** The listen items that are a message from an agent (not a timer, a session's end, a rule's request). */
 const LETTER_KINDS = new Set(['tell', 'ask', 'answer', 'mail']);
 
