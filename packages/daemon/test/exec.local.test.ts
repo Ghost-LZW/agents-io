@@ -126,7 +126,10 @@ describe('aio exec: the hand-over to the executor', () => {
     mkdirSync(join(root, 'packages', 'daemon', 'dist'), { recursive: true });
     mkdirSync(join(root, 'packages', 'executor', 'dist'), { recursive: true });
     const from = pathToFileURL(join(root, 'packages', 'daemon', 'dist', 'exec.js')).href;
-    expect(() => resolveExecutorFile('tree-exec/package.json', from)).toThrow();
+    // A tree without one: not found (another tree: Node keeps what it read of a directory's package.json).
+    const bare = tmp();
+    mkdirSync(join(bare, 'packages', 'daemon', 'dist'), { recursive: true });
+    expect(() => resolveExecutorFile('tree-exec/package.json', pathToFileURL(join(bare, 'packages', 'daemon', 'dist', 'exec.js')).href)).toThrow();
     const manifest = { name: 'tree-exec', bin: { 'aio-exec': './dist/main.js' }, exports: { '.': './dist/main.js', './package.json': './package.json' } };
     writeFileSync(join(root, 'packages', 'executor', 'package.json'), JSON.stringify(manifest));
     writeFileSync(join(root, 'packages', 'executor', 'dist', 'main.js'), '');

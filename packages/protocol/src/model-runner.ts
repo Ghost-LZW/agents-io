@@ -423,8 +423,9 @@ export function fileModels(path: string, log?: ModelSourceLog, now: () => number
     try {
       const raw = (JSON.parse(readFileSync(path, 'utf8')) as { models?: unknown } | null)?.models;
       if (raw === undefined) return (section = undefined);
-      const bad = Value.Check(ModelSourceSectionSchema, raw) ? badModelSource(raw) : 'is not a models section';
-      if (bad) throw new Error(`models ${bad}`);
+      if (!Value.Check(ModelSourceSectionSchema, raw)) throw new Error('models is not a models section');
+      const bad = badModelSource(raw);
+      if (bad) throw new Error(`models.${bad}`);
       if (JSON.stringify(raw) !== JSON.stringify(section)) log?.('info', `this machine's model resolver (${path}) ${section ? 'changed' : 'is used'}`);
       section = raw;
     } catch (e) {
