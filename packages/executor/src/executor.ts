@@ -224,7 +224,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         for (const p of r.journal.panes.values()) {
           const b = r.journal.bindings.get(p.bid);
           const active = r.hasLiveBinding(p.bid) || (b !== undefined && !b.ended && p.step === 'launch' && !p.again);
-          if (!active) continue;
+          // A process that left its binding's conversation (decision 68) is another conversation's: listed as any terminal is.
+          if (!active || p.left) continue;
           if (p.uuid !== undefined || p.pid !== undefined) {
             const harness = b?.harness;
             const inst = harness !== undefined ? config.instances.get(harness) : undefined;

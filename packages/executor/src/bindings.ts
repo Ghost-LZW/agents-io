@@ -97,7 +97,8 @@ import { harnessOf, procStat, procState } from './observe/discover.js';
 import type { ObservedKind } from './observe/bind.js';
 import { paneDriverFor, type PaneDriver } from './pane/drivers.js';
 import { transcriptLocator, type TranscriptLocator } from './transcripts.js';
-import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
+import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneEndHow, type PaneFollow, type PaneHolder, type PaneOpenOption, type PaneSession } from './pane/session.js';
+import { isConversationEndNotice } from './observe/conversation.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
 import { ExecutorItemDiffStore } from './item-diff-store.js';
@@ -219,8 +220,8 @@ interface Live {
   answeredRequests: Set<string>;
   /** Per-binding loopback HTTP credential proxy when `credentials` is configured on this instance. */
   credProxy?: CredentialProxy;
-  /** Closing notice from an observe session (switch or unbind) so `onClosed` emits it with `closed: true` instead of claiming the agent exited. */
-  observeCloseMessage?: string;
+  /** Closing notice of a session whose terminal left its conversation (switch or unbind, `observe/conversation.ts`): `onClosed` emits it with `closed: true` instead of claiming the agent exited. */
+  closeMessage?: string;
 }
 
 export interface HostRuntimeOptions {
@@ -345,7 +346,7 @@ export class HostRuntime {
   /** `pane:<instance>` → its pane harness once made: a close (§5.7) asks a binding's live session. */
   private readonly paneAdapters = new Map<string, PaneHarness>();
   /** How a pane binding's session ended by itself (§5.7): `exited` after it was up, for the exit's grace close. */
-  private readonly paneEnded = new Map<string, { how: 'exited' | 'failed'; transcriptPath?: string; hadOpenTurn?: boolean }>();
+  private readonly paneEnded = new Map<string, { how: PaneEndHow; transcriptPath?: string; hadOpenTurn?: boolean }>();
   /** Armed exit graces and pending closes' watches (§5.7), by close cid. */
   private readonly closeTimers = new Map<string, NodeJS.Timeout>();
   private readonly idleSweepTimer: NodeJS.Timeout | undefined;
@@ -879,6 +880,8 @@ export class HostRuntime {
    */
   private async paneProcess(p: PaneRecord, inst: Instance): Promise<{ state: 'alive'; pid: number; startSec: number } | { state: 'gone' } | { state: 'unknown' } | { state: 'never' }> {
     if (p.step !== 'launch' || p.pid === undefined) return { state: 'never' };
+    // Its process left this conversation (decision 68): another conversation's now, gone for this binding.
+    if (p.left) return { state: 'gone' };
     const driver = this.paneDriver(inst);
     if (driver.preassignsId && p.uuid === undefined) return { state: 'never' };
     const d = this.paneDeps!;
@@ -1540,7 +1543,7 @@ export class HostRuntime {
    * It exited by itself after it was up (§5.7): when it ended cleanly (determined via `driver.exitedCleanly`),
    * `close` with `why: "exited"` and `at`, `session.closing`, and its pane closes after `pane.closeExitedMs`.
    */
-  private exitClose(b: BindingState, ended?: { how: 'exited' | 'failed'; transcriptPath?: string; hadOpenTurn?: boolean }): void {
+  private exitClose(b: BindingState, ended?: { how: PaneEndHow; transcriptPath?: string; hadOpenTurn?: boolean }): void {
     const grace = this.paneDeps?.settings.closeExitedMs;
     if (grace === undefined || grace === false) return;
     const p = this.journal.panes.get(b.bid);
@@ -1559,6 +1562,18 @@ export class HostRuntime {
     this.journal.append({ k: 'close', bid: b.bid, cid, tab: t.cid, why: 'exited', pid: t.pid, start: t.start, at: Date.now() + grace }, true);
     this.emitClosing(b, t, t.pane, 'exited');
     this.armExitClose(this.journal.closes.get(cid)!);
+  }
+
+  /**
+   * Its terminal left this binding's conversation (a `/clear`, a `/resume`; decision 68): the tab of
+   * its current start is forgotten (`tab.gone` `left`), so a later archive or close of this session
+   * signals nothing and closes no pane, and its reopen starts this conversation again (`--resume`,
+   * step 1c) instead of following that process. A hand-opened terminal was never its tab.
+   */
+  private leaveTab(bid: string): void {
+    const p = this.journal.panes.get(bid);
+    if (!p || p.hand !== undefined || this.paneShown.has(bid)) return;
+    this.journal.append({ k: 'tab.gone', bid, cid: p.cid, left: true }, true);
   }
 
   /** Number of non-closing pane tabs open for this host (used by `pane.maxOpenTabs`). */
@@ -3720,14 +3735,9 @@ export class HostRuntime {
     // Passing events (deltas, `durability: "ephemeral"`) are never journaled: they go to the host coalesced, lossy (§5.4, §6.1 class E).
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return this.passing(b, ev);
     if (this.ephQ.size) this.dropStaleEph(bid, ev);
-    if (
-      live &&
-      this.isObserve(instance) &&
-      ev.body.t === 'notice' &&
-      ev.body.code === 'other' &&
-      (ev.body.message.startsWith('switched to conversation ') || ev.body.message.startsWith('left conversation without proving a new one'))
-    ) {
-      live.observeCloseMessage = ev.body.message;
+    // A terminal that left its conversation (an observed one or a pane's, decision 68): its notice is the close's reason.
+    if (live && ev.body.t === 'notice' && ev.body.code === 'other' && isConversationEndNotice(ev.body.message)) {
+      live.closeMessage = ev.body.message;
       return;
     }
     if (ev.body.t === 'turn.completed') {
@@ -3800,15 +3810,17 @@ export class HostRuntime {
     const closed = pane ? this.closeOf(bid) : undefined;
     const ended = this.paneEnded.get(bid);
     this.paneEnded.delete(bid);
-    const reason = this.isObserve(instance)
-      ? (live.observeCloseMessage ?? 'the terminal agent exited')
+    const reason = live.closeMessage ?? (this.isObserve(instance)
+      ? 'the terminal agent exited'
       : closed
         ? `closed ${this.paneWhere(bid)} (asked ${closed.by ? `by ${closed.by}` : `by ${closed.why}`}); nothing is deleted: the next message starts it again in a new tab`
         : pane
           ? `the agent in ${this.paneWhere(bid)} ${this.paneHere.get(bid) ? 'exited' : 'did not start'}`
-          : undefined;
+          : undefined);
     // It exited by itself after it was up (§5.7): its tab closes after the grace, when it ended cleanly.
     if (pane && !closed && ended?.how === 'exited') this.exitClose(b, ended);
+    // Its terminal left this conversation (decision 68): the process and its tab are the new conversation's now, never ended by this binding's close.
+    if (pane && (ended?.how === 'switched' || ended?.how === 'unbound')) this.leaveTab(bid);
     this.paneShown.delete(bid);
     this.panePlaced.delete(bid);
     for (const req of [...b.openRequests.values()]) {
@@ -3833,8 +3845,8 @@ export class HostRuntime {
       });
     }
     // An observed terminal agent that exited (not one that left its conversation): startable again (decision 68), never closed.
-    if (this.isObserve(instance) && live.observeCloseMessage === undefined && this.observeExitedNow(b)) return void this.wake(bid);
-    const ending = this.isObserve(instance) && live.observeCloseMessage === undefined ? GONE_EXIT : reason;
+    if (this.isObserve(instance) && live.closeMessage === undefined && this.observeExitedNow(b)) return void this.wake(bid);
+    const ending = this.isObserve(instance) && live.closeMessage === undefined ? GONE_EXIT : reason;
     this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: ending ?? 'the harness session on this machine ended' } }, { reason: ending ?? 'harness exited' });
     this.wake(bid);
   }

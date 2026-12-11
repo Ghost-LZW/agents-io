@@ -137,9 +137,10 @@ export class Binder {
    * through another path (the executor's own driven bindings; the host's `exclude` later).
    * `launched`: terminal UIs agents-io started in a herdr tab (its pane bindings,
    * docs/design/session-placement §5.2 step 4), by `kind:nativeId` and the pid they run as: that
-   * process is never listed, by its argv id (`--session-id`, there before the registry file and
-   * after a `/clear`) or its registry id; their ids are excluded like `excluded` otherwise (never a
-   * candidate; another process holding one by hand, `--resume`, is the person's).
+   * process is not listed while its explicit id (registry, session hook) is the launched one or it has
+   * none yet (a startup screen: only its argv `--session-id` names it); once it is another (a `/clear`,
+   * a `/resume`) it is listed as any process is (decision 68). Their ids are excluded like `excluded`
+   * otherwise (never a candidate; another process holding one by hand, `--resume`, is the person's).
    */
   round(procs: readonly BindProc[], files: BindFiles, excluded: Iterable<string> = [], launched: Iterable<LaunchedPane> = []): Map<string, Binding> {
     const out = new Map<string, Binding>();
@@ -168,7 +169,11 @@ export class Binder {
       if (hidden.has(p.owner)) continue;
       const pid = pidOf(p.owner);
       const ids = [p.argvId, p.explicitId].filter((i): i is string => i !== undefined).map((i) => key(p.kind, i));
-      if (!mine.some((l) => l.pid === pid && ((l.startSec !== undefined && Math.abs(l.startSec - p.startSec) <= 1) || (l.id !== '' && ids.includes(l.id))))) continue;
+      // Hidden while it holds the launched conversation, or none explicitly yet (a startup screen, argv
+      // only); once its explicit id is another (a `/clear`, a `/resume`), it is listed as any terminal is
+      // (decision 68): its binding ended, the new conversation is followed like a hand-opened one.
+      const holds = (l: LaunchedPane) => p.explicitId === undefined || l.id === '' || key(p.kind, p.explicitId) === l.id;
+      if (!mine.some((l) => l.pid === pid && ((l.startSec !== undefined && Math.abs(l.startSec - p.startSec) <= 1) || (l.id !== '' && ids.includes(l.id))) && holds(l))) continue;
       hidden.add(p.owner);
       out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io started it in a pane' });
     }
