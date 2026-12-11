@@ -977,7 +977,7 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(t.herdr.lines).toHaveLength(1);
   }, 20_000);
 
-  it('a terminal another hand resumed takes its run changes as one agents-io started: it declares the same paneCaps; its first run is taken as it is, a model chosen after is typed as /model before the message #PL-4 #PL-7', async () => {
+  it('a terminal another hand resumed takes its run changes as one agents-io started: it declares the same paneCaps; the run it was followed with is taken as it is, a model chosen after is typed as /model before the message #PL-4 #PL-7', async () => {
     const hand = process.pid + 7;
     const t = await up({
       alive: (pid) => pid === hand,
@@ -1004,6 +1004,28 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(await t.host.cmd({ ...turn(5, 'turn_3', 'there'), gen: 2, run: { ...run, model: 'claude-opus-4' } })).toMatchObject({ ok: true, value: { state: 'accepted' } });
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_3'));
     expect(sent()).toEqual(['here', '/model claude-opus-4', 'there']);
+    expect(t.herdr.sent.every((x) => x.pane === 'w2:p7')).toBe(true);
+  }, 20_000);
+
+  it('a model chosen for a terminal another hand resumed before its first message from here is typed as /model before that message (decision 68) #PL-4 #PL-7', async () => {
+    const hand = process.pid + 7;
+    const t = await up({
+      alive: (pid) => pid === hand,
+      held: async () => [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }],
+    });
+    await t.exit();
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd);
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
+    const bound = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { input?: string; pane?: { id: string } } }).observe?.pane?.id === 'w2:p7' && (b as { observe: { input: string } }).observe.input === 'pane'));
+    expect((bound as { observe: Record<string, unknown> }).observe.paneCaps).toEqual(paneDriverFor('claude-code')!.terminalCaps());
+    t.herdr.onEnter = (_pane, text) => (text.startsWith('/') ? undefined : void writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: 2 }));
+    const sent = () => t.herdr.sent.map((x) => x.text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', ''));
+    // Chosen in the chat once the terminal was followed: its first message from here carries it, and it is typed.
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'here'), gen: 2, run: { ...run, model: 'claude-opus-4', effort: 'high' } })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(sent()).toEqual(['/model claude-opus-4', '/effort high', 'here']);
     expect(t.herdr.sent.every((x) => x.pane === 'w2:p7')).toBe(true);
   }, 20_000);
 
