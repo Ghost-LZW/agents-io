@@ -1,9 +1,10 @@
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
-import { EXEC_FEATURES, type ExecEv, type ExecObserved, type HarnessEvent, type KernelContext, type ModuleCliArgs } from '@agents-io/protocol';
+import { check, EXEC_FEATURES, type ExecEv, type ExecObserved, type HarnessEvent, type KernelContext, type ModuleCliArgs } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey, UNTRUSTED_OBSERVE_WARNING } from '../src/host.js';
 import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, formatObservedJson, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
-import { executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
+import { executorsInstance, executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
 /*
@@ -279,11 +280,40 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(opened).toHaveLength(1);
   });
 
-  it('executorsModule config defaults observe.adopt to ask and parses scalar and per-machine maps', () => {
-    const resolve = (c: Record<string, unknown>) => executorsModule.config!.resolve(c, { fail: (m: string) => { throw new Error(m); } } as never);
-    expect(resolve({}).observeAdopt).toEqual({ default: 'ask', perMachine: {} });
-    expect(resolve({ observe: { adopt: 'mux' } }).observeAdopt).toEqual({ default: 'mux', perMachine: {} });
-    expect(resolve({ observe: { adopt: { local: 'mux', 'box-a': 'all' } } }).observeAdopt).toEqual({ default: 'ask', perMachine: { local: 'mux', 'box-a': 'all' } });
+  it('executorsModule config accepts a leftover observe.adopt and ignores it with one warning at start (decision 68) #OV-8', async () => {
+    const resolve = (c: Record<string, unknown>) => executorsModule.config!.resolve(c, { where: 'executors', fail: (m: string) => { throw new Error(m); } } as never);
+    // The schema still takes every shape deployments wrote, so their configs load.
+    for (const adopt of ['ask', 'mux', 'all', { local: 'mux', 'box-a': 'all' }]) {
+      expect(check(executorsModule.config!.schema.observe!, { adopt })).toBe(true);
+      const cfg = resolve({ observe: { adopt } });
+      expect(cfg).not.toHaveProperty('observeAdopt');
+      expect(cfg.ignored).toEqual(['executors.observe.adopt']);
+    }
+    expect(resolve({})).not.toHaveProperty('ignored');
+    expect(resolve({ observe: {} })).not.toHaveProperty('ignored');
+
+    const warnings: string[] = [];
+    const db = new DatabaseSync(':memory:');
+    const kernel = {
+      id: 'executors',
+      log: (level: string, msg: string) => void (level === 'warn' && warnings.push(msg)),
+      db,
+      events: () => [],
+      appendNative: () => {},
+      stopping: () => false,
+      agents: { provide: () => {} },
+      lanes: { has: () => false, open: async () => undefined },
+    } as unknown as KernelContext;
+    const inst = executorsInstance(kernel, { ...resolve({ observe: { adopt: 'ask' } }), listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
+    await inst.start();
+    try {
+      expect(warnings.filter((w) => w.includes('executors.observe.adopt'))).toEqual([
+        'executors.observe.adopt is ignored: every bound terminal agent is followed as soon as it is listed (decision 68); remove it from the config',
+      ]);
+    } finally {
+      await inst.stop();
+      db.close();
+    }
   });
 
   it('classifies observe-agy chat availability cleanly: adoptable, adopted, starting, and outside-herdr/no-id not_readable', () => {

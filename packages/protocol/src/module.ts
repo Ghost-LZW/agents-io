@@ -658,8 +658,10 @@ export interface ModulePlacement {
    */
   paneClose?(machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }): Promise<Record<string, unknown>>;
   /**
-   * Feature `session.adopt` (docs/design/observe-only §15.2): adopt a hand-opened terminal agent on
-   * demand, by `ref`, `(machine, pane)` or `(machine?, nativeId)`, idempotently. Waits briefly for
+   * Feature `session.adopt` (docs/design/observe-only §15.2): open a hand-opened terminal agent's
+   * host session now, by `ref`, `(machine, pane)` or `(machine?, nativeId)`, idempotently (a bound
+   * terminal is already followed once listed, decision 68: this re-opens a forgotten one or binds a
+   * person's choice among candidates). Waits briefly for
    * `session.bound` and the initial history burst so the caller can subscribe and read at once.
    */
   adopt?(args: SessionAdoptArgs & { by?: string }): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;

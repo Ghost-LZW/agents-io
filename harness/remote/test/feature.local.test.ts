@@ -47,8 +47,8 @@ const ok = (o: KernelOutcome) => {
 describe('feature module executors (host-executor §4.1)', () => {
   it('is off unless its section is in the config; resolves the listener and publicUrl', () => {
     expect(executorsModule.config!.defaultEnabled).toBe(false);
-    expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 }, observeAdopt: { default: 'ask', perMachine: {} } });
-    expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000', observeAdopt: { default: 'ask', perMachine: {} } });
+    expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
+    expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
     expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'panes', 'observe']);
     expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke', 'POST /api/executors/update', 'POST /api/executors/:machine/update']);
   });
@@ -68,7 +68,6 @@ describe('feature module executors (host-executor §4.1)', () => {
       ),
     ).toEqual({
       listen: { host: '0.0.0.0', port: 7443, tls: { cert: '/cfg/tls/server.pem', key: '/cfg/tls/server.key' } },
-      observeAdopt: { default: 'ask', perMachine: {} },
     });
     expect(
       executorsModule.config!.resolve(
@@ -81,7 +80,6 @@ describe('feature module executors (host-executor §4.1)', () => {
     ).toEqual({
       listen: { host: '0.0.0.0', port: 7443, tls: { cert: '/etc/aio/cert.pem', key: '/etc/aio/key.pem' } },
       publicUrl: 'https://host.example:7443',
-      observeAdopt: { default: 'ask', perMachine: {} },
     });
     expect(() =>
       executorsModule.config!.resolve(
@@ -96,7 +94,6 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.config!.resolve({ publicUrl: 'https://proxy.example/aio/' }, ctx)).toEqual({
       listen: { host: '0.0.0.0', port: 7443 },
       publicUrl: 'https://proxy.example/aio',
-      observeAdopt: { default: 'ask', perMachine: {} },
     });
   });
 
@@ -520,7 +517,7 @@ describe('feature module executors (host-executor §4.1)', () => {
       },
       release: { version: '0.2.0' },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'all', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -612,17 +609,17 @@ describe('feature module executors (host-executor §4.1)', () => {
         },
       },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
-    // Without any new observed frame, both mux entries (herdr + tmux) converge; away machine, none, forgotten, and unbound stay skipped.
-    await vi.waitFor(() => expect(opened.sort()).toEqual([`observe:${machineId}/nat-herdr-1`, `observe:${machineId}/nat-tmux-1`].sort()));
+    // Without any new observed frame, every bound entry converges, in a multiplexer or not (decision 68); away machine, forgotten, and unbound stay skipped.
+    await vi.waitFor(() => expect([...opened].sort()).toEqual([`observe:${machineId}/nat-herdr-1`, `observe:${machineId}/nat-none-1`, `observe:${machineId}/nat-tmux-1`].sort()));
     await new Promise((r) => setTimeout(r, 20));
-    expect(opened).toHaveLength(2);
+    expect(opened).toHaveLength(3);
   });
 
-  it('policy change at handover and reconnect with unchanged list converge via real WebSocket without any observed frame', async () => {
+  it('after a handover, a machine that reconnects with an unchanged list converges via real WebSocket without any observed frame, in and out of a multiplexer', async () => {
     const dir = tmp('aio-handover-adopt-');
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     const dbFile = join(dir, 'state.db');
@@ -679,7 +676,7 @@ describe('feature module executors (host-executor §4.1)', () => {
       return ws;
     };
 
-    // Daemon 1: policy only covers `local`, not remote `box-a`.
+    // Daemon 1: `box-a` is enrolled but never connects before the handover.
     const db1 = new DatabaseSync(dbFile);
     cleanup.push(() => db1.close());
     const log1 = new FakeLog();
@@ -700,17 +697,15 @@ describe('feature module executors (host-executor §4.1)', () => {
       },
       release: { version: '0.2.0' },
     } as unknown as KernelContext;
-    const inst1 = executorsInstance(k1, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: { local: 'mux' } } }, { pollMs: 50 });
+    const inst1 = executorsInstance(k1, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst1.start();
     const host1 = ExecutorHost.of(db1);
     const { machineId, token } = await enrolled(host1, 'box-a', 'h'.repeat(22));
-    const ws1 = await connectWs((inst1.status() as { wsUrl: string }).wsUrl, token, 0);
     await new Promise((r) => setTimeout(r, 30));
     expect(opened1).toEqual([]);
     await inst1.stop({ handover: true });
-    ws1.close();
 
-    // Daemon 2 (after handover): policy changed to `"mux"`, same DB; `box-a` reconnects with unchanged list in `hello` (no `observed` frame).
+    // Daemon 2 (after handover): same DB; `box-a` connects with its list in `hello` (no `observed` frame).
     const db2 = new DatabaseSync(dbFile);
     cleanup.push(() => db2.close());
     const log2 = new FakeLog();
@@ -731,18 +726,19 @@ describe('feature module executors (host-executor §4.1)', () => {
       },
       release: { version: '0.2.0' },
     } as unknown as KernelContext;
-    const inst2 = executorsInstance(k2, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    const inst2 = executorsInstance(k2, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst2.start();
     cleanup.push(() => inst2.stop());
     // While `box-a` is still away after handover, its stored list must NOT be adopted yet.
     await new Promise((r) => setTimeout(r, 25));
     expect(opened2).toEqual([]);
-    const ws2 = await connectWs((inst2.status() as { wsUrl: string }).wsUrl, token, 1);
+    const ws2 = await connectWs((inst2.status() as { wsUrl: string }).wsUrl, token, 0);
     cleanup.push(() => ws2.close());
 
-    await vi.waitFor(() => expect(opened2).toEqual([`observe:${machineId}/nat-handover-mux-1`]));
+    const both = [`observe:${machineId}/nat-handover-mux-1`, `observe:${machineId}/nat-handover-none-1`].sort();
+    await vi.waitFor(() => expect([...opened2].sort()).toEqual(both));
     await new Promise((r) => setTimeout(r, 30));
-    expect(opened2).toEqual([`observe:${machineId}/nat-handover-mux-1`]);
+    expect([...opened2].sort()).toEqual(both);
   });
 
   it('auto-adopt is idempotent, reacts to trust/predicate changes, and bounds concurrency to AUTO_ADOPT_MAX_CONCURRENT', async () => {
@@ -766,7 +762,7 @@ describe('feature module executors (host-executor §4.1)', () => {
       },
       release: { version: '0.2.0' },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -799,7 +795,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(maxInFlight).toBe(AUTO_ADOPT_MAX_CONCURRENT);
 
     // Repeated reconciliations and identical observed frames while draining must stay idempotent and never exceed the bound.
-    reconcileAutoAdopt(kWithAgents, host, { default: 'mux', perMachine: {} });
+    reconcileAutoAdopt(kWithAgents, host);
     host.observed(link, { t: 'observed', rev: 2, list: entries });
     await new Promise((r) => setTimeout(r, 10));
     expect(maxInFlight).toBe(AUTO_ADOPT_MAX_CONCURRENT);
@@ -816,10 +812,79 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(opened).toHaveLength(50);
 
     // One more reconcile + reconnect with unchanged list: still idempotent, 0 additional opens.
-    reconcileAutoAdopt(kWithAgents, host, { default: 'mux', perMachine: {} });
+    reconcileAutoAdopt(kWithAgents, host);
     host.becameLive(link);
     await new Promise((r) => setTimeout(r, 20));
     expect(opened).toHaveLength(50);
+  });
+
+  it('with no observe config, follows every bound terminal of a trusted live machine as soon as it is listed, in a multiplexer or not, and never a forgotten or unbound one (decision 68) #OV-8', async () => {
+    const { k } = kernel();
+    // Nobody calls `session.adopt` here: the host opens the sessions itself.
+    const opened: string[] = [];
+    const kWithAgents = {
+      ...k,
+      agents: { provide: () => {} },
+      lanes: {
+        has: (sk: string) => opened.includes(sk),
+        open: async (sk: string) => {
+          opened.push(sk);
+        },
+      },
+    } as unknown as KernelContext;
+    // The config as a deployment writes it with no `observe` section at all.
+    const cfg = executorsModule.config!.resolve({ listen: { host: '127.0.0.1', port: 0 } }, { where: 'executors', fail: (m: string) => { throw new Error(m); } } as never);
+    expect(cfg).not.toHaveProperty('ignored');
+    const inst = executorsInstance(kWithAgents, cfg, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    const host = ExecutorHost.of(k.db);
+    const { machineId } = await enrolled(host, 'box-follow', 'f'.repeat(22));
+    const entry = (ref: string, nativeId: string | undefined, where: ExecObserved['where'], note?: string): ExecObserved => ({
+      ref,
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      ...(nativeId !== undefined ? { nativeId } : {}),
+      bound: nativeId !== undefined,
+      live: true,
+      startedAt: 1_700_000_000_000,
+      where,
+      state: 'idle',
+      input: where.mux === 'herdr' ? 'pane' : 'none',
+      ...(note !== undefined ? { note } : {}),
+    });
+    const herdr = entry('d_fol_herdr', 'nat-fol-herdr', { mux: 'herdr', server: 'default', pane: 'w1:p1' });
+    const plain = entry('d_fol_plain', 'nat-fol-plain', { mux: 'none', terminal: 'iTerm2' });
+    const forgotten = entry('d_fol_forgot', 'nat-fol-forgot', { mux: 'herdr', server: 'default', pane: 'w1:p2' });
+    const unbound = entry('d_fol_unbound', undefined, { mux: 'herdr', server: 'default', pane: 'w1:p3' }, 'starting: no transcript yet');
+    const forgotKey = `observe:${machineId}/nat-fol-forgot`;
+    host.adoptObserved({ sessionKey: forgotKey, machineId, harness: 'observe-claude', nativeId: 'nat-fol-forgot', by: 'owner (cli)' });
+    host.observeEnded(forgotKey, 'forgotten');
+
+    const list = [herdr, plain, forgotten, unbound];
+    const link = new FakeLink(host, machineId);
+    link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: list, observedRev: 1 }));
+    host.observed(link, { t: 'observed', rev: 2, list });
+
+    const herdrKey = `observe:${machineId}/nat-fol-herdr`;
+    const plainKey = `observe:${machineId}/nat-fol-plain`;
+    await vi.waitFor(() => expect([...opened].sort()).toEqual([herdrKey, plainKey].sort()));
+    await new Promise((r) => setTimeout(r, 20));
+    expect([...opened].sort()).toEqual([herdrKey, plainKey].sort());
+    expect(host.observeRow(herdrKey)?.adopted_by).toBe('auto (listed)');
+    expect(host.observeRow(plainKey)?.adopted_by).toBe('auto (listed)');
+    expect(host.observeRow(forgotKey)?.forgotten_at).not.toBeNull();
+
+    // Listed with a session key and chat `adopted`; the forgotten one stays `adoptable`, the unbound one not readable.
+    const rows = placementMachines(host).find((m) => m.name === 'box-follow')!.observed!;
+    const byRef = new Map(rows.map((r) => [r.ref, r]));
+    expect(byRef.get('d_fol_herdr')).toMatchObject({ sessionKey: herdrKey, chat: { status: 'adopted' } });
+    expect(byRef.get('d_fol_plain')).toMatchObject({ sessionKey: plainKey, chat: { status: 'adopted' } });
+    expect(byRef.get('d_fol_forgot')?.sessionKey).toBeUndefined();
+    expect(byRef.get('d_fol_forgot')?.chat?.status).toBe('adoptable');
+    expect(byRef.get('d_fol_unbound')?.sessionKey).toBeUndefined();
+    expect(byRef.get('d_fol_unbound')?.chat?.status).toBe('not_readable');
   });
 
   it('auto-adopt records error without spinning on same link, and retries cleanly after reconnect', async () => {
@@ -839,7 +904,7 @@ describe('feature module executors (host-executor §4.1)', () => {
         },
       },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -896,7 +961,7 @@ describe('feature module executors (host-executor §4.1)', () => {
         },
       },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'mux', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -946,8 +1011,8 @@ describe('feature module executors (host-executor §4.1)', () => {
         return true;
       },
     } as unknown as KernelContext;
-    // Even with observeAdopt='ask', a host-driven session whose conversation is live in herdr is re-followed.
-    const inst = executorsInstance(kWithDriven, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    // A host-driven session whose conversation is live in herdr is re-followed as itself, never as an `observe:` duplicate.
+    const inst = executorsInstance(kWithDriven, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -991,7 +1056,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(openedObserve).toEqual([]);
   });
 
-  it('re-follows an ended adopted session whose conversation is resumed in a new terminal under the default ask policy, on any mux #RS-10', async () => {
+  it('re-follows an ended adopted session whose conversation is resumed in a new terminal as the same session, on any mux; a forgotten one stays forgotten #RS-10', async () => {
     const { k } = kernel();
     const opened: string[] = [];
     const kWithAgents = {
@@ -1004,7 +1069,7 @@ describe('feature module executors (host-executor §4.1)', () => {
         },
       },
     } as unknown as KernelContext;
-    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    const inst = executorsInstance(kWithAgents, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 });
     await inst.start();
     cleanup.push(() => inst.stop());
 
@@ -1036,7 +1101,7 @@ describe('feature module executors (host-executor §4.1)', () => {
       hello({
         exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] },
         observed: [
-          // Resumed in a plain terminal: no mux gate applies to a conversation that already has a session.
+          // Resumed in a plain terminal: followed again by the session that already owns it.
           entry('d_res_1', 'nat-res-1', { mux: 'none', terminal: 'iTerm2' }),
           entry('d_forgot_2', 'nat-forgot-2', { mux: 'herdr', server: 'default', pane: 'w1:p2' }),
           entry('d_new_3', 'nat-new-3', { mux: 'herdr', server: 'default', pane: 'w1:p3' }),
@@ -1046,12 +1111,13 @@ describe('feature module executors (host-executor §4.1)', () => {
     );
     host.becameLive(link);
 
-    await vi.waitFor(() => expect(opened).toEqual([endedKey]));
+    const newKey = `observe:${machineId}/nat-new-3`;
+    await vi.waitFor(() => expect([...opened].sort()).toEqual([endedKey, newKey].sort()));
     expect(host.observeRow(endedKey)?.ended_at ?? null).toBeNull();
     expect(host.observeRow(endedKey)?.adopted_by).toBe('auto (re-follow)');
+    expect(host.observeRow(newKey)?.adopted_by).toBe('auto (listed)');
     await new Promise((r) => setTimeout(r, 20));
-    expect(opened).toEqual([endedKey]);
+    expect([...opened].sort()).toEqual([endedKey, newKey].sort());
     expect(host.observeRow(forgotKey)?.forgotten_at).not.toBeNull();
-    expect(host.observeRow(`observe:${machineId}/nat-new-3`)).toBeUndefined();
   });
 });

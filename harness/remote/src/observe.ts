@@ -11,8 +11,8 @@ import type { ObserveRow } from './tables.js';
 /*
  * Terminal agents a person started by hand on an executor's machine, on the host (docs/design/
  * observe-only §2.3, §8.1, increment 1b): the `executors` feature keeps each machine's last
- * `observed` list, adopts with one command, reopens the adopted sessions at start, and forgets one
- * on the owner's word. Adopting records the adoption (who, which machine and observe instance, the
+ * `observed` list, follows every bound terminal as soon as it is listed (decision 68), reopens the
+ * adopted sessions at start, and forgets one on the owner's word. Adopting records the adoption (who, which machine and observe instance, the
  * native ids) and opens (idempotently) the session `observe:<machineId>/<nativeId>` through
  * `lanes.open` with `resume`, eagerly, on the placed adapter of its machine's observe instance
  * (`@<machine>/observe-claude`, the adapter a session created on that target would have): the
@@ -30,12 +30,6 @@ import type { ObserveRow } from './tables.js';
 
 /** Maximum concurrent automatic adoptions in flight per host (bounds bursts when many terminals appear). */
 export const AUTO_ADOPT_MAX_CONCURRENT = 4;
-
-/** Resolved automatic adoption policy (`executors.observe.adopt`). */
-export interface ObserveAdoptPolicy {
-  default: 'ask' | 'mux' | 'all';
-  perMachine: Record<string, 'ask' | 'mux' | 'all'>;
-}
 
 export type ObserveCommand =
   | { op: 'observed'; machine?: string }
@@ -266,7 +260,6 @@ interface DrivenReopenCandidate {
 }
 
 interface AutoAdoptState {
-  policy: ObserveAdoptPolicy;
   host: ExecutorHost;
   active: Set<string>;
   queued: Map<string, AutoAdoptCandidate>;
@@ -279,19 +272,15 @@ interface AutoAdoptState {
 const autoAdoptStates = new WeakMap<KernelContext, AutoAdoptState>();
 
 /**
- * Whether one observed terminal entry should be followed now. A conversation a non-forgotten session
- * already owns on that machine (active or ended) is followed again whatever the policy, as a driven
- * session's is; the policy decides only conversations that have no session yet.
+ * Whether one observed terminal entry should be followed now: every bound, trusted, live terminal
+ * entry a person has not forgotten, in a multiplexer or not, exactly as a session the host started is
+ * recorded from its first event (decision 68). One that a session already owns is followed again by
+ * that same session.
  */
-function shouldAutoAdopt(host: ExecutorHost, policy: ObserveAdoptPolicy, e: ObservedView): boolean {
+function shouldAutoAdopt(host: ExecutorHost, e: ObservedView): boolean {
   const v = adoptabilityOf(e, { host });
   if (!v.ok || v.status !== 'adoptable') return false;
-  if (host.isForgottenNative(e.machineId, v.nativeId)) return false;
-  if (host.observeSessionForNative(e.machineId, v.nativeId) !== undefined) return true;
-  const mode = policy.perMachine[e.machine] ?? policy.default;
-  if (mode === 'ask') return false;
-  if (mode === 'mux' && e.where.mux === 'none') return false;
-  return true;
+  return !host.isForgottenNative(e.machineId, v.nativeId);
 }
 
 function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
@@ -332,7 +321,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
           state.drivenActive.delete(nextDriven.sessionKey);
           if (state.stopped || kernel.stopping?.()) return;
           if (state.host.machineLiveGen(nextDriven.machineId) !== nextDriven.liveGen) {
-            reconcileAutoAdopt(kernel, state.host, state.policy, nextDriven.machineId);
+            reconcileAutoAdopt(kernel, state.host, nextDriven.machineId);
             return;
           }
           drainAutoAdopt(kernel, state);
@@ -344,7 +333,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
     state.queued.delete(next.key);
     const matches = state.host
       .observedLists(next.machineName)
-      .filter((e) => e.machineId === next.machineId && e.nativeId === next.nativeId && shouldAutoAdopt(state.host, state.policy, e));
+      .filter((e) => e.machineId === next.machineId && e.nativeId === next.nativeId && shouldAutoAdopt(state.host, e));
     const fresh = matches.find((e) => e.ref === next.ref) ?? matches[0];
     if (!fresh) continue;
     const startGen = state.host.machineLiveGen(fresh.machineId);
@@ -353,7 +342,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
     void adoptObservedSession(kernel, state.host, {
       ref: fresh.ref,
       machine: fresh.machine,
-      by: refollow ? 'auto (re-follow)' : 'auto (config)',
+      by: refollow ? 'auto (re-follow)' : 'auto (listed)',
       waitForBound: false,
     })
       .then((r) => {
@@ -380,7 +369,7 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
         state.active.delete(next.key);
         if (state.stopped || kernel.stopping?.()) return;
         if (state.host.machineLiveGen(fresh.machineId) !== startGen) {
-          reconcileAutoAdopt(kernel, state.host, state.policy, fresh.machineId);
+          reconcileAutoAdopt(kernel, state.host, fresh.machineId);
           return;
         }
         drainAutoAdopt(kernel, state);
@@ -389,24 +378,19 @@ function drainAutoAdopt(kernel: KernelContext, state: AutoAdoptState): void {
 }
 
 /**
- * Converge live observed terminals to the host's `executors.observe.adopt` policy (observe-only §15.3).
+ * Follow every live observed terminal that should be followed (`shouldAutoAdopt`, decision 68), and
+ * re-follow driven sessions whose conversation runs in a live herdr pane (observe-only §15.3).
  *
  * One idempotent, bounded reconciler called on host start (over stored lists of live machines),
  * when a machine's link comes up, when a list arrives, and when anything in the predicate changes.
  * At most `AUTO_ADOPT_MAX_CONCURRENT` adoptions run at once; any additional candidates queue
  * deduplicated by `<machineId>/<nativeId>` and drain as in-flight adoptions settle.
  */
-export function reconcileAutoAdopt(
-  kernel: KernelContext,
-  host: ExecutorHost,
-  policy: ObserveAdoptPolicy,
-  machineId?: string,
-): void {
+export function reconcileAutoAdopt(kernel: KernelContext, host: ExecutorHost, machineId?: string): void {
   if (kernel.stopping?.()) return;
   let state = autoAdoptStates.get(kernel);
   if (!state || state.stopped) {
     state = {
-      policy,
       host,
       active: new Set(),
       queued: new Map(),
@@ -417,7 +401,6 @@ export function reconcileAutoAdopt(
     };
     autoAdoptStates.set(kernel, state);
   } else {
-    state.policy = policy;
     state.host = host;
   }
   const list = host.observedLists();
@@ -449,7 +432,7 @@ export function reconcileAutoAdopt(
       }
       continue;
     }
-    if (!shouldAutoAdopt(host, policy, e)) continue;
+    if (!shouldAutoAdopt(host, e)) continue;
     const key = `${e.machineId}/${e.nativeId!}`;
     if (state.active.has(key)) continue;
     state.queued.set(key, {
