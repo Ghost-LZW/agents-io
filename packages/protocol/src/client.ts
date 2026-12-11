@@ -1429,6 +1429,10 @@ export const PlacementObserved = Type.Object(
     input: Type.Optional(Type.String()),
     bound: Type.Boolean(),
     sessionKey: Type.Optional(Type.String()),
+    /** Its session (`sessionKey`) is put away (archived) since then, epoch ms, yet its agent still runs (decision 85). */
+    archivedAt: Type.Optional(Type.Number()),
+    /** Put away by a retire (`session.retire`, PL-13): its work done or handed off. Only with `archivedAt`. */
+    retired: Type.Optional(Type.Literal(true)),
     note: Type.Optional(Type.String()),
     /** Feature `session.info` (SI-3, OV-8): registry metadata only, never titles or content. */
     version: Type.Optional(Type.String()),

@@ -893,7 +893,7 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     await w.stop();
   });
 
-  it('a retire ends the agent of a session in a terminal a person opened even when it was busy then (decision 85): the close is tried again when its turn ends, and closes its tab; --keep-open asks nothing #PL-13 #PL-9', async () => {
+  it('a retire ends the agent of a session in a terminal a person opened even when it was busy then (decision 85): the close is tried again when its turn ends, and closes its tab; --keep-open asks nothing; machines says whose a still-running agent is (retired, archived) #PL-13 #PL-9', async () => {
     const busy = () => Object.assign(new Error('box-a: a turn runs in herdr w1:p3'), { code: 'session_busy' });
     const box = boxA({ closeValue: { tab: 'closed' }, closeErrors: [busy(), busy()] });
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
@@ -931,6 +931,18 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     const put = await box.kernel().sessions.archive(kept, true, owner, { close: false });
     expect(put.ok && put.value.close).toBeUndefined();
     expect(box.closed).toHaveLength(3);
+    // A display is told whose an agent still running there is: a retired session's, an archived one's, a live one's.
+    const entry = (sessionKey: string, ref: string) => ({ ref, kind: 'claude-code', startedAt: 1, where: { mux: 'herdr', pane: 'w1:p3' }, state: 'idle', bound: true, sessionKey });
+    box.machine.observed = [entry(key, 'd_retired'), entry(kept, 'd_archived'), entry('s:live', 'd_live')];
+    const listed = w.gw.machines().find((m) => m.name === 'box-a')!.observed!;
+    expect(listed[0]).toMatchObject({ ref: 'd_retired', archivedAt: w.gw.index.archivedAt(key), retired: true });
+    expect(listed[1]).toMatchObject({ ref: 'd_archived', archivedAt: w.gw.index.archivedAt(kept) });
+    expect(listed[1]).not.toHaveProperty('retired');
+    expect(listed[2]).not.toHaveProperty('archivedAt');
+    // Put back, then archived again by hand: no longer said retired.
+    await box.kernel().sessions.archive(key, false, owner);
+    await box.kernel().sessions.archive(key, true, owner, { close: false });
+    expect(w.gw.machines().find((m) => m.name === 'box-a')!.observed![0]).not.toHaveProperty('retired');
     await w.stop();
   });
 

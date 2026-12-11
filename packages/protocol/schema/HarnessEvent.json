@@ -4719,7 +4719,6 @@
                   ]
                 },
                 "itemId": {
-                  "maxLength": 256,
                   "type": "string"
                 },
                 "title": {

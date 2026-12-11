@@ -398,6 +398,13 @@
           "sessionKey": {
             "type": "string"
           },
+          "archivedAt": {
+            "type": "number"
+          },
+          "retired": {
+            "const": true,
+            "type": "boolean"
+          },
           "note": {
             "type": "string"
           },

@@ -439,6 +439,9 @@ import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
 import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyText } from './machine-state.js';
+
+/** Records flag `retired:<session key>`: the `archivedAt` of the archive a retire made (PL-13), so a listing can say it was retired. */
+const RETIRED_FLAG = 'retired:';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
@@ -10218,6 +10221,8 @@ ${a.summary}` }],
     }
     const archivedAt = (r.value as SessionArchiveAnswer).archivedAt;
     const at = archivedAt !== undefined ? { archivedAt } : {};
+    // Put away by a retire (its work done or handed off): said so beside the archive, until it is archived again.
+    if (archivedAt !== undefined) this.records.setFlag(`${RETIRED_FLAG}${key}`, String(archivedAt));
     // Its agent runs in no terminal: nothing to end (decision 68: a terminal agents-io did not open ends its agent too).
     if (!this.terminalBinding(key)) return at;
     if (this.liveTurns.has(key)) {
@@ -16054,8 +16059,26 @@ ${a.summary}` }],
    */
   machines(): PlacementMachine[] {
     return this.machineList().map((m) =>
-      m.maintenance ? { ...m, state: 'maintenance' as const, connectionState: m.connectionState ?? (m.state === 'away' ? 'away' : 'connected') } : m,
+      this.withAwayObserved(m.maintenance ? { ...m, state: 'maintenance' as const, connectionState: m.connectionState ?? (m.state === 'away' ? 'away' : 'connected') } : m),
     );
+  }
+
+  /**
+   * A terminal agent whose session is put away (archived) still runs (decision 85: a retire ends it; `--keep-open`, a
+   * busy agent being tried again, or one that would not end leave it): its observed entry says so (`archivedAt`, and
+   * `retired` when a retire put it away), so a display shows it as that session's, never as one opened by hand.
+   */
+  private withAwayObserved(m: PlacementMachine): PlacementMachine {
+    const away = (o: PlacementObserved) => (o.sessionKey !== undefined ? this.index.archivedAt(o.sessionKey) : undefined);
+    if (!m.observed?.some((o) => away(o) !== undefined)) return m;
+    return {
+      ...m,
+      observed: m.observed.map((o) => {
+        const at = away(o);
+        if (at === undefined) return o;
+        return { ...o, archivedAt: at, ...(this.records.flag(`${RETIRED_FLAG}${o.sessionKey}`) === String(at) ? { retired: true as const } : {}) };
+      }),
+    };
   }
 
   /** A machine's maintenance (`machine.state.set`), kept in the records across restarts. */
