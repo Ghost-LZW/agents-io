@@ -1922,6 +1922,7 @@ function retireSummary(r: SessionRetireAnswer): string {
   if (r.state === 'handing_off')
     return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
   const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
-  const close = r.close ? `; tab ${r.close.state}${r.close.message ? ` (${r.close.message})` : ''}` : '';
+  // A terminal agents-io did not open keeps its tab: only the agent there ends (decision 68).
+  const close = r.close ? (r.close.tab === 'kept' ? `; agent ${r.close.state === 'closed' ? 'ended' : r.close.state}, its terminal stays` : `; tab ${r.close.state}`) + (r.close.message ? ` (${r.close.message})` : '') : '';
   return `retired ${r.sessionKey}: ${handed}; archived${close}`;
 }

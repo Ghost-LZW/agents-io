@@ -654,8 +654,9 @@ export const Body = Type.Union([
     restart: Type.Optional(Type.Boolean()),
   }),
   /**
-   * The hook point before a pane-hosted session's agent is ended and its herdr tab closed (feature
-   * `pane.close`, docs/design/session-placement §5.7): written by the executor that runs it, once
+   * The hook point before a session's agent in a terminal is ended, and the herdr tab closed when
+   * agents-io opened it (feature `pane.close`, docs/design/session-placement §5.7; decision 68: the
+   * same for a terminal a person opened, whose tab stays): written by the executor that runs it, once
    * the close passed every refusal and right before its first signal (`archive`, `close`, `clean`),
    * or when the agent exited by itself and its tab will close after the grace (`exited`). `by`: who
    * asked (a principal id); `transcript`: where the conversation is kept (names only, never a path:

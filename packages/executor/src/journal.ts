@@ -105,13 +105,16 @@ export type JournalRecord =
    * §5.7: a close of the tab of start `tab` (its `tab.done` cid), under the close's own `cid` (the
    * `paneClose` command's, or `e:<tab cid>` for an exit's): fsynced after every refusal passed and
    * before any signal or herdr write. `pid` / `start` the process it ends (the `launch`'s); `at`
-   * (an exit's) when the pane closes.
+   * (an exit's) when the pane closes. `held` (decision 68): the agent runs in a terminal agents-io
+   * did not open (a person's pane a binding follows, a terminal it adopted; `tab` is then
+   * `held:<pid>:<start>`, no tab record): its process is ended, that terminal is never closed;
+   * `server` and `pane` herdr's when it runs in one, else empty.
    */
-  | { k: 'close'; bid: string; cid: string; tab: string; why: 'archive' | 'close' | 'clean' | 'exited' | 'idle'; by?: string; pid?: number; start?: number; at?: number; force?: true }
+  | { k: 'close'; bid: string; cid: string; tab: string; why: 'archive' | 'close' | 'clean' | 'exited' | 'idle'; by?: string; pid?: number; start?: number; at?: number; force?: true; held?: { server: string; pane: string; terminal?: string; kind?: string } }
   /** §5.7: fsynced right before each signal of a close: a restart goes on only from one (a close without it is given up). */
   | { k: 'close.sig'; bid: string; cid: string; sig: 'SIGTERM' | 'SIGKILL' }
-  /** §5.7: how a close ended: `closed` (the pane closed), `gone` (herdr had removed it), `kept` (not ours by then), `abandoned` (a restart before its signal), `failed` (`step`). */
-  | { k: 'close.done'; bid: string; cid: string; result: 'closed' | 'gone' | 'kept' | 'abandoned' | 'failed'; step?: 'process' | 'tab'; why?: string }
+  /** §5.7: how a close ended: `closed` (the pane closed), `gone` (herdr had removed it), `kept` (not ours by then), `ended` (a `held` close: the agent ended, its terminal stays), `abandoned` (a restart before its signal), `failed` (`step`). */
+  | { k: 'close.done'; bid: string; cid: string; result: 'closed' | 'gone' | 'kept' | 'ended' | 'abandoned' | 'failed'; step?: 'process' | 'tab'; why?: string }
   /**
    * `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`); `start` its
    * start time (epoch seconds, step 1c: a restarted executor follows the same process again only when

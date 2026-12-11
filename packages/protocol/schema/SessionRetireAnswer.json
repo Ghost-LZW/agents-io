@@ -141,6 +141,18 @@
             }
           }
         },
+        "tab": {
+          "anyOf": [
+            {
+              "const": "closed",
+              "type": "string"
+            },
+            {
+              "const": "kept",
+              "type": "string"
+            }
+          ]
+        },
         "code": {
           "type": "string"
         },

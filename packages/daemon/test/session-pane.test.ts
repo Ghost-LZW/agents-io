@@ -46,6 +46,7 @@ function boxA(
     state?: 'ready' | 'away';
     models?: Array<{ name: string; harness: string; ready?: boolean; model?: string; process?: 'same' | 'differs' }>;
     closeError?: Error;
+    closeValue?: Record<string, unknown>;
     pendingFirst?: boolean;
   } = {},
 ) {
@@ -159,7 +160,7 @@ function boxA(
         paneClose: async (mName: string, sessionKey: string, instance: string, opts: unknown) => {
           closed.push({ machine: mName, sessionKey, instance, opts });
           if (o.closeError) throw o.closeError;
-          return { state: 'closed', pane: PANE.id, server: PANE.server };
+          return { state: 'closed', pane: PANE.id, server: PANE.server, ...o.closeValue };
         },
       },
     }),
@@ -858,6 +859,34 @@ describe('pane-kinds part 3: event-started pane.default, paneCaps, pending senti
     });
     expect((box.closed[0]!.opts as { force?: boolean }).force).toBeUndefined();
     expect(w.gw.lanes.has(key)).toBe(true);
+  });
+
+  it('an adopted session closes like a created one (decision 68): session.close and an archive end its agent through its binding there, which keeps the person\'s tab (tab kept, never skipped); a headless one is refused headless and its archive has no close #PL-9', async () => {
+    const box = boxA({ closeValue: { tab: 'kept' } });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const owner: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+    // As the executors module adopts a terminal a person opened: a lane on that machine's placed instance, whose binding says it follows a terminal.
+    const key = 'observe:m_aaaaaaaaaaaaaaaaaaaa/uuid-of-a-person';
+    await box.kernel().lanes.open(key, '@box-a/claude', { eager: true });
+    await until(() => box.fake.sessions.length > 0);
+    const observe: ObserveDeclaration = { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE };
+    box.fake.sessions.at(-1)!.queue.push({ ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: 'uuid-of-a-person', observe } });
+    await until(() => w.gw.hub.log.read(key, 0).some((e) => e.body.t === 'session.bound'));
+    expect(await w.gw.closeSession(key, { why: 'close' }, owner)).toMatchObject({ ok: true, value: { sessionKey: key, state: 'closed', pane: { id: PANE.id }, tab: 'kept' } });
+    expect(box.closed.at(-1)).toMatchObject({ machine: 'box-a', sessionKey: key, instance: '@box-a/claude', opts: { why: 'close' } });
+    const archived = await box.kernel().sessions.archive(key, true, owner, { close: true });
+    expect(archived).toMatchObject({ ok: true, value: { close: { state: 'closed', pane: { id: PANE.id }, tab: 'kept' } } });
+    expect(box.closed.at(-1)).toMatchObject({ sessionKey: key, opts: { why: 'archive' } });
+    expect(box.closed).toHaveLength(2);
+    // A headless session: its agent runs in no terminal; nothing asked of its machine.
+    const c = await w.client();
+    const headless = (await c.createSession({ machine: 'box-a', input: hi })).sessionKey;
+    await until(() => w.gw.hub.log.read(headless, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(await w.gw.closeSession(headless, { why: 'close' }, owner)).toMatchObject({ ok: false, code: 'unsupported', detail: { reason: 'headless' } });
+    const put = await box.kernel().sessions.archive(headless, true, owner, { close: true });
+    expect(put.ok && put.value.close).toBeUndefined();
+    expect(box.closed).toHaveLength(2);
+    await w.stop();
   });
 
   it('closing a tab, or a reset that closes it, keeps the session live and every medium of its inputs: a tab close is not an archive #MD-2 #PL-9', async () => {

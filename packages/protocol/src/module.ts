@@ -650,11 +650,13 @@ export interface ModulePlacement {
   /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
    * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
-   * (the session's placed adapter id) to end the agent it started in a herdr tab for it and close
-   * that tab (the executor command `paneClose`, on that binding's command order). Resolves the
-   * executor's answer (`{ state, pane?, server? }`, `state: "pending"` when it did not answer in
-   * time) or rejects with `{ code, message, detail? }`: `unreachable` (away), `unsupported`
-   * (`detail.reason`: `executor_too_old` | `headless`), or the executor's refusal.
+   * (the adapter id its binding there runs on: a created session's, or an adopted one's observe
+   * instance) to end the session's agent in the terminal it runs in, and close that tab only when
+   * its executor opened it (the executor command `paneClose`, on that binding's command order;
+   * decision 68: the same for a tab agents-io opened, one a person opened, one it adopted).
+   * Resolves the executor's answer (`{ state, pane?, server?, tab? }`, `state: "pending"` when it did
+   * not answer in time) or rejects with `{ code, message, detail? }`: `unreachable` (away),
+   * `unsupported` (`detail.reason`: `executor_too_old` | `headless` | `unproven`), or the executor's refusal.
    */
   paneClose?(machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }): Promise<Record<string, unknown>>;
   /**
@@ -1207,8 +1209,8 @@ export interface KernelContext {
     fsFind?(q: SessionFsFindQuery, origin: Origin): Promise<{ ok: true; value: SessionFsFindAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
-     * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for
-     * the session and close that tab, without archiving; only a tab agents-io opened itself. Who
+     * answer and codes as the frame, as `origin`: end the session's agent in the terminal it runs in,
+     * without archiving, and close that tab only when agents-io opened it (decision 68). Who
      * may: as `archive` (a display's plugin may close the sessions it holds). `opts.close` on
      * `archive` (default true when archiving) does the same after archiving, and never fails it.
      */

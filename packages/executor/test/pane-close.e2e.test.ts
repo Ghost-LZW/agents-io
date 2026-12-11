@@ -224,7 +224,7 @@ describe('closing what agents-io opened in herdr (session-placement §5.7)', () 
       ['pane', 'close', 'w1:p3'],
     ]);
     // Nothing left to close: said, exit 0.
-    expect((await cli(['close', key])).out).toContain('nothing agents-io started runs in a herdr tab for it now');
+    expect((await cli(['close', key])).out).toContain('its agent runs in no terminal now');
   }, 180_000);
 
   it('aio panes clean --dry-run lists only the tabs agents-io opened that are left (a crashed agent’s), closing nothing; then it closes them; a person’s tab in the same herdr is never listed or closed #PL-9', async () => {

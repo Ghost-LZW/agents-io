@@ -304,8 +304,9 @@ local ends (as the local principal)
                                                                        off, 65 handoff_required/children_running/unknown_recipient, 77 forbidden)
   aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
   aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
-                                                                       a session agents-io started in a herdr tab: its agent ends and that tab
-                                                                       closes too, unless --keep-open; --force: also over a running turn or typing;
+                                                                       a session whose agent runs in a terminal: its agent ends (and a tab
+                                                                       agents-io opened closes) too, unless --keep-open; --force: also over a
+                                                                       running turn or typing;
                                                                        --dry-run: each session as it is now, nothing changed; --json: the answers)
   aio rename    <session key | me> (<title…> | --clear) [--op-id <id>] [--json]
                                                                        (set a session's title, or --clear to fall back to its topic / first message;
@@ -330,10 +331,11 @@ local ends (as the local principal)
   aio fs        (ls <session key> [<path>] [--no-ignored] [--limit n] [--cursor <c>] | read <session key> <path> [--start-line n] [--max-lines n] [--max-bytes n] | find <session key> [--query q] [--glob g] [--path p] [--max-depth n] [--ignored] [--limit n] [--cursor <c>]) [--json]
                                                                        (read-only workspace browse inside session cwd and declared extra dirs;
                                                                         binary/oversized/secret files return metadata only, never bytes)
-  aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
-                                                                       tab, never another tab; nothing is deleted: its next message starts it
-                                                                       again in a new tab; 65 refused (its code first: session_busy, input_pending,
-                                                                       unsupported, …), 69 away or too old, 70 close_failed, 77 not allowed)
+  aio close     <session key>… [--force] [--dry-run] [--json]         (end a session's agent in the terminal it runs in, a tab agents-io opened or
+                                                                       a person's, and close that tab only if agents-io opened it; nothing is
+                                                                       deleted: its next message starts it again in a new tab; 65 refused (its
+                                                                       code first: session_busy, input_pending, unsupported, …), 69 away or
+                                                                       too old, 70 close_failed, 77 not allowed)
   aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--archived] [--include-children] [--limit n] [--before <cursor>] [--json]
                                                                       (earlier sessions, newest first: the ones this daemon ran and the
                                                                        harnesses' own on this machine, with titles and times; --under: the
@@ -4404,22 +4406,23 @@ async function dryRunKeys(a: CliArgs, client: LocalClient, keys: string[], what:
   return rows.some((r) => !r.known) ? 65 : 0;
 }
 
-/** What an archive did to the session's herdr tab (feature `session.close`), after its line; nothing when nothing was asked or there was none. */
+/** What an archive did to the session's agent and herdr tab (feature `session.close`), after its line; nothing when nothing was asked or there was none. */
 function archiveCloseLine(r: SessionArchiveAnswer): string {
   const c = r.close;
   if (!c || c.state === 'skipped') return '';
   const where = c.pane ? `herdr ${c.pane.server && c.pane.server !== 'default' ? `${c.pane.server} ` : ''}${c.pane.id}` : 'its herdr tab';
-  if (c.state === 'closed') return `; closed ${where}`;
+  const kept = c.tab === 'kept';
+  if (c.state === 'closed') return kept ? `; ended the agent in ${where}; the terminal stays, it is yours` : `; closed ${where}`;
   if (c.state === 'not_running') return '';
-  if (c.state === 'closing') return `; ${where} was asked to end: its tab closes when it does`;
+  if (c.state === 'closing') return kept ? `; the agent in ${where} was asked to end; the terminal stays` : `; ${where} was asked to end: its tab closes when it does`;
   if (c.state === 'pending') return `; its machine did not answer the close in time (aio panes clean shows what is left)`;
   return `; ${where} left open: ${c.message ?? c.code ?? 'refused'} (aio close ${r.sessionKey}${c.code === 'session_busy' || c.code === 'input_pending' ? ' --force' : ''})`;
 }
 
 /**
- * `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end the agent
- * agents-io started in a herdr tab for each session and close that tab (never another tab; nothing
- * deleted), one line each (`--json`: the answers). Exit codes: 0; 65 refused (`not_found`,
+ * `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end each session's
+ * agent in the terminal it runs in and close that tab only when agents-io opened it (a person's
+ * stays: `tab: "kept"`; nothing deleted), one line each (`--json`: the answers). Exit codes: 0; 65 refused (`not_found`,
  * `unsupported`, `session_busy`, `input_pending`, `herdr_unavailable`; the code first on stderr); 69
  * no daemon, one without the feature, a machine away or an older executor; 70 `close_failed`; 77
  * not allowed; 2 no key. The first failure's code when several keys are given.
@@ -4437,15 +4440,18 @@ async function closeCmd(a: CliArgs): Promise<number> {
         const r = await client.closeSession(key, a.values.force ? { force: true } : {});
         answers.push(r);
         const where = r.pane ? `herdr ${r.pane.server && r.pane.server !== 'default' ? `${r.pane.server} ` : ''}${r.pane.id}` : 'its herdr tab';
+        const kept = r.tab === 'kept';
         if (!a.values.json)
           console.log(
             r.state === 'closed'
-              ? `closed ${where} (${r.sessionKey}); nothing is deleted: its next message starts it again in a new tab`
+              ? kept
+                ? `ended the agent in ${where} (${r.sessionKey}); the terminal stays, it is yours; nothing is deleted: its next message starts it again in a new tab`
+                : `closed ${where} (${r.sessionKey}); nothing is deleted: its next message starts it again in a new tab`
               : r.state === 'closing'
-                ? `${r.sessionKey}: the agent in ${where} was asked to end; its tab closes when it does`
+                ? `${r.sessionKey}: the agent in ${where} was asked to end; ${kept ? 'the terminal stays' : 'its tab closes when it does'}`
                 : r.state === 'pending'
                   ? `${r.sessionKey}: its machine did not answer in time (aio panes clean shows what is left)`
-                  : `${r.sessionKey}: nothing agents-io started runs in a herdr tab for it now`,
+                  : `${r.sessionKey}: its agent runs in no terminal now`,
           );
       } catch (e) {
         if (!(e instanceof CommandError)) throw e;
@@ -5368,7 +5374,8 @@ export function retireLine(r: SessionRetireAnswer): string {
   if (r.state === 'handing_off')
     return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
   const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
-  const close = r.close ? `; tab ${r.close.state}${r.close.message ? ` (${r.close.message})` : ''}` : '';
+  // A terminal agents-io did not open keeps its tab: only the agent there ends (decision 68).
+  const close = r.close ? (r.close.tab === 'kept' ? `; agent ${r.close.state === 'closed' ? 'ended' : r.close.state}, its terminal stays` : `; tab ${r.close.state}`) + (r.close.message ? ` (${r.close.message})` : '') : '';
   return `retired ${r.sessionKey}: ${handed}; archived${close}`;
 }
 

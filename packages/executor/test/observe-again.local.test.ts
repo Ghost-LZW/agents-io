@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
 import type { HerdrExec } from '../src/observe/herdr.js';
+import { procStat } from '../src/observe/discover.js';
 import { FakeHost, startExecutor, HOST_ID, bid, input, quietLog, run, setup, tmp } from './helpers.js';
 import { claudeDir, psText } from './observe/helpers.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn } from './pane/helpers.js';
@@ -28,7 +29,7 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function machine() {
+async function machine(o: { kills?: [number, string][] } = {}) {
   const host = new FakeHost();
   cleanup.push(() => host.close());
   const url = await host.ready();
@@ -83,6 +84,17 @@ async function machine() {
       inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
       // Nobody else holds the conversation (never this machine's own processes).
       held: async () => [],
+      // A close's signals are recorded, never sent: SIGTERM ends the person's claude (as /exit would).
+      ...(o.kills
+        ? {
+            alive: (pid: number) => (pid === PID ? !proc.gone : pid === process.pid),
+            proc: (pid: number) => (pid === PID ? (proc.gone ? undefined : { startSec: T, command: 'claude' }) : procStat(pid)),
+            kill: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+              o.kills!.push([pid, sig]);
+              if (pid === PID) proc.gone = true;
+            },
+          }
+        : {}),
     },
   });
   cleanup.push(() => exec.stop());
@@ -129,5 +141,31 @@ describe('an adopted terminal agent that exited starts again like a pane session
     // A pane binding from here; nothing of it was ever closed.
     expect(rt.journal.panes.get(B)).toMatchObject({ step: 'launch', pane: 'w1:p2', uuid: SESSION });
     expect(m.host.evs(B).filter((e) => e.closed !== undefined)).toEqual([]);
+  }, 30_000);
+
+  it('an adopted terminal agent is closed like a pane session: its process ends (SIGTERM, session.closing first), its pane is never closed (tab kept), one notice; the next message resumes it in one new herdr tab #PL-9', async () => {
+    const kills: [number, string][] = [];
+    const m = await machine({ kills });
+    expect(await m.host.cmd(open)).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
+    const rt = m.exec.runtimes.get(HOST_ID)!;
+    await m.host.waitFor(() => rt.journal.bindings.get(B)?.obs?.pane);
+
+    const close = { cid: execCid.paneClose('a1'), n: 2, op: 'paneClose' as const, bid: B, gen: 1, he: 1, why: 'close' as const, by: 'me' };
+    expect(await m.host.cmd(close)).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w1:p1', tab: 'kept' } });
+    expect(kills).toEqual([[PID, 'SIGTERM']]);
+    expect(m.herdr.verbs.filter((v) => v === 'pane close' || v === 'tab close')).toEqual([]);
+    expect(rt.journal.closes.get(execCid.paneClose('a1'))).toMatchObject({ why: 'close', by: 'me', pid: PID, start: T, held: { server: 'default', pane: 'w1:p1' }, done: { result: 'ended' } });
+    const bodies = () => m.host.evs(B).map((e) => e.e.body);
+    expect(bodies()).toContainEqual(expect.objectContaining({ t: 'session.closing', why: 'close', by: 'me', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } }));
+    const said = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'notice' && (e.e.body as { message: string }).message.startsWith('ended the agent')), 8000);
+    expect(said.e.body).toMatchObject({ t: 'notice', message: `ended the agent in herdr w1:p1 (asked by me); the terminal stays, it is yours; the next message starts it again in a new herdr tab (claude --resume ${SESSION})` });
+    expect(m.host.evs(B).filter((e) => e.closed !== undefined)).toEqual([]);
+
+    // The next message: the same path as after an exit, one new tab with --resume.
+    expect(await m.host.cmd(turn(3, 'turn_1', 'go on'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await m.host.waitFor(() => ofTurn(m.host.evs(B), 'turn_1').find((b) => b.t === 'turn.completed'), 8000);
+    expect(m.herdr.tabs).toEqual([expect.objectContaining({ pane: 'w1:p2' })]);
+    expect(flag(m.herdr.starts[0]!.argv, '--resume')).toBe(SESSION);
   }, 30_000);
 });

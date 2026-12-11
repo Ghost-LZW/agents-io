@@ -9882,39 +9882,56 @@ ${a.summary}` }],
 
   /**
    * Feature `session.close` (PL-11 with PL-9, docs/HOSTS.md §4.26): an archive done, the session's
-   * herdr tab is closed (`close`, default true with `archived: true`), and the answer says how in
-   * `close`; the archive never fails because of it: a session never created in a tab has no
-   * `close`, one agents-io did not start (adopted, another hand's: `not_ours`) is `skipped`, a
-   * refusal (busy, typed, herdr down, away, an older executor, a tab agents-io opened that it cannot
-   * prove its own now: `unproven`) `refused` with its code and message. Only while the session is
-   * archived now (a message may have put it back meanwhile).
+   * agent in its terminal is ended and a tab agents-io opened for it closed (`close`, default true
+   * with `archived: true`), and the answer says how in `close`; the archive never fails because of
+   * it: a session whose agent never ran in a terminal has no `close`, one whose executor says it runs
+   * in none now (`headless`) is `skipped`, a refusal (busy, typed, herdr down, away, an older
+   * executor, a process or tab it cannot prove the session's now: `unproven`) `refused` with its code
+   * and message. An adopted session, or one following a terminal a person opened, ends its agent the
+   * same way and keeps that tab (`tab: "kept"`, decision 68). Only while the session is archived now
+   * (a message may have put it back meanwhile).
    */
   async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean }): Promise<R> {
     if (!r.ok || !archived || o.close === false || this.index.archivedAt(key) === undefined) return r;
-    const place = this.placeRecord(key);
-    // A session never started in a herdr tab: nothing to say (the answer is as before).
-    if (!place?.pane || !parsePlacedInstance(place.instance)) return r;
+    // A session whose agent never ran in a terminal: nothing to say (the answer is as before).
+    if (!this.terminalBinding(key)) return r;
     let close: SessionArchiveClose;
     {
       const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}) }, origin);
       if (c.ok) {
         const v = c.value as SessionCloseAnswer;
-        close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}) };
+        close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}), ...(v.tab ? { tab: v.tab } : {}) };
       } else {
         const reason = (c as { detail?: { reason?: unknown } }).detail?.reason;
-        close = { state: c.code === 'unsupported' && (reason === 'headless' || reason === 'not_ours') ? 'skipped' : 'refused', code: c.code, message: c.message };
+        close = { state: c.code === 'unsupported' && reason === 'headless' ? 'skipped' : 'refused', code: c.code, message: c.message };
       }
     }
     return { ...r, value: { ...(r.value as object), close } };
   }
 
   /**
+   * The binding a session's agent runs in a terminal on (decision 68: one kind of session, whoever
+   * opened the terminal): a session created in a herdr tab (`place:<key>` with `pane`), or one
+   * whose binding follows a terminal (its `session.bound` declared `observe`: adopted, or a person's
+   * terminal it follows), on the placed instance it was last bound to. Undefined: its agent has no
+   * process in a terminal (driven headless, a task run).
+   */
+  private terminalBinding(key: string): { machine: string; instance: string } | undefined {
+    const place = this.placeRecord(key);
+    const instance = place?.pane ? place.instance : this.index.get(key)?.observe !== undefined ? (place?.instance ?? this.hub.snapshot(key).harness) : undefined;
+    const placed = instance !== undefined ? parsePlacedInstance(instance) : undefined;
+    return placed ? { machine: placed.machine, instance: instance! } : undefined;
+  }
+
+  /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; PL-9): end the
-   * agent agents-io started in a herdr tab for `key` and close that tab, through the machine's
-   * executor (`ModulePlacement.paneClose`), which proves the tab its own and refuses what it must.
-   * Who may: as `archiveSession`. Never deletes anything: the session stays (and in `sessions.past`),
-   * its next message starts the agent again with `--resume` in a new tab. Refusals: `not_found`,
-   * `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` | `unproven` | `executor_too_old`),
+   * session's agent in the terminal it runs in, and close that tab only when agents-io opened it,
+   * through the machine's executor (`ModulePlacement.paneClose`), which proves the process the
+   * session's and the tab its own, and refuses what it must; the same for a tab agents-io opened, a
+   * person's terminal the session follows, a terminal it adopted (decision 68). Who may: as
+   * `archiveSession`. Never deletes anything: the session stays (and in `sessions.past`), its next
+   * message starts the agent again with `--resume` in a new tab. Refusals: `not_found`,
+   * `forbidden`, `unsupported` (`detail.reason`: `headless` | `unproven` | `executor_too_old`),
    * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
    * `input_pending`, `herdr_unavailable`, `close_failed`).
    */
@@ -9927,20 +9944,20 @@ ${a.summary}` }],
     const principal = origin.principal?.id;
     if (!this.ownerOrHost(origin, owners) && (principal === undefined || this.sessionHolder(key, owners) !== principal))
       return refusal('forbidden', `closing ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key });
-    const place = this.placeRecord(key);
-    const placed = place?.pane ? parsePlacedInstance(place.instance) : undefined;
-    if (!place || !placed) return refusal('unsupported', `${key} does not run in a herdr tab agents-io opened (it runs headless); nothing was closed`, { sessionKey: key, reason: 'headless' });
+    const placed = this.terminalBinding(key);
+    if (!placed) return refusal('unsupported', `${key}'s agent runs in no terminal (it runs headless); nothing was closed`, { sessionKey: key, reason: 'headless' });
     const provider = this.modules.placementProvider();
     if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
     try {
-      const v = await provider.paneClose(placed.machine, key, place.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
+      const v = await provider.paneClose(placed.machine, key, placed.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
       if (!o.skipTokenRevoke) {
         this.sessionTokens.revokeSession(key);
         this.revokeSessionRules(key, 'session:closed');
       }
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
-      return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
+      const tab = v.tab === 'closed' || v.tab === 'kept' ? { tab: v.tab as 'closed' | 'kept' } : {};
+      return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}), ...tab } satisfies SessionCloseAnswer };
     } catch (e) {
       const err = e as { code?: string; message?: string; detail?: Record<string, unknown> };
       const code = err.code === 'pane_unsupported' ? 'unsupported' : err.code === 'machine_away' || err.code === 'machine_unknown' ? 'unreachable' : (err.code ?? 'close_failed');
@@ -10072,8 +10089,8 @@ ${a.summary}` }],
     }
     const archivedAt = (r.value as SessionArchiveAnswer).archivedAt;
     const at = archivedAt !== undefined ? { archivedAt } : {};
-    const place = this.placeRecord(key);
-    if (!place?.pane || !parsePlacedInstance(place.instance)) return at;
+    // Its agent runs in no terminal: nothing to end (decision 68: a terminal agents-io did not open ends its agent too).
+    if (!this.terminalBinding(key)) return at;
     if (this.liveTurns.has(key)) {
       this.closeAfterTurn.add(key);
       return { ...at, close: { state: 'pending', message: 'the tab closes when the running turn ends' } };

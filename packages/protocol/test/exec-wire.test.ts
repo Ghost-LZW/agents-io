@@ -215,6 +215,9 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(ExecExecutorFrame, close)).toBe(false);
     for (const state of ['closed', 'not_running', 'closing']) expect(check(wire.ExecPaneCloseValue, { state, pane: 'w1:p3', server: 'default' })).toBe(true);
     expect(check(wire.ExecPaneCloseValue, { state: 'pending' })).toBe(false);
+    // Decision 68: a terminal agents-io did not open keeps its tab; the answer says which.
+    for (const tab of ['closed', 'kept']) expect(check(wire.ExecPaneCloseValue, { state: 'closed', pane: 'w2:p7', server: 'default', tab })).toBe(true);
+    expect(check(wire.ExecPaneCloseValue, { state: 'closed', tab: 'gone' })).toBe(false);
     expect(check(wire.ExecPaneTab, { bid, cid: 'x', server: 'default', pane: 'w1:p3', state: 'exited', closable: true, current: false })).toBe(true);
     expect(check(wire.ExecPaneTab, { bid, cid: 'x', server: 'default', pane: 'w1:p3', state: 'running', closable: false, current: true, humanTyped: true })).toBe(true);
     for (const code of ['session_busy', 'input_pending', 'close_failed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);

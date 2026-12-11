@@ -1086,10 +1086,12 @@ aio exec join <invite link> [--no-run] | run | status [--json] | observe [--foll
   list them is said on stderr. Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
   (or one too old). In a chat, the owner's `/past` in a one-to-one chat lists them ten a page.
   `KernelBackend` gains `sessionsPast` (`KernelContext.sessions.past`).
-- `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end the agent
-  agents-io started in a herdr tab for each session and close that tab, only a tab agents-io opened
-  itself (its machine's executor proves it from its journal; never a terminal it adopted or a
-  process a person started). Nothing is deleted: the session's next message starts it again with
+- `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end each session's
+  agent in the terminal it runs in, and close that tab only when agents-io opened it (its
+  machine's executor proves it from its journal). Decision 68: an agent in a terminal a person
+  opened, which the session follows or adopted, is ended the same way once its executor proved
+  the process the session's harness; that terminal stays theirs (`tab: "kept"`, "ended the agent
+  in herdr w2:p7; the terminal stays, it is yours"). Nothing is deleted: the session's next message starts it again with
   `--resume` in a new tab. Refused while a turn runs (`session_busy`) or someone may be typing there
   (`input_pending`) unless `--force` (a running turn is stopped first). Exit codes: 65 refused, 69
   its machine away or its executor too old, 70 `close_failed`, 77 not allowed. `aio archive` closes

@@ -28,8 +28,9 @@ import { OWNER_LABEL } from '@agents-io/session';
  * (feature `session.archive`) puts the chat's current topic session away through
  * `KernelContext.sessions.archive` as the sender (the owner, or one who holds the session); the
  * topic stays, and the next message there brings the session back; its herdr tab agents-io opened
- * closes too unless `--keep-open` (feature `session.close`). `/close [--force]` ends that agent and
- * closes its tab without archiving (`KernelContext.sessions.close`), never another tab.
+ * closes too unless `--keep-open` (feature `session.close`). `/close [--force]` ends that agent in the
+ * terminal it runs in without archiving (`KernelContext.sessions.close`), and closes that tab only
+ * when agents-io opened it (decision 68: a person's terminal stays theirs).
  */
 
 /** The `ownerCommands` section of the config file: only `enabled` (the daemon's). */
@@ -49,9 +50,9 @@ const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
   { name: 'past', help: '/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)', helpBefore: 'tui' },
-  { name: 'archive', help: '/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its herdr tab closes too unless --keep-open); your next message here brings it back', helpBefore: 'tui' },
+  { name: 'archive', help: '/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its agent ends too, and a herdr tab agents-io opened closes, unless --keep-open); your next message here brings it back', helpBefore: 'tui' },
   { name: 'rename', help: '/rename <title> | --clear — set or clear this session’s title', helpBefore: 'tui' },
-  { name: 'close', help: '/close [--force] — end this topic’s agent that agents-io started in a herdr tab and close that tab (nothing deleted); your next message here starts it again in a new tab', helpBefore: 'tui' },
+  { name: 'close', help: '/close [--force] — end this topic’s agent in the terminal it runs in, closing that tab only if agents-io opened it (nothing deleted); your next message here starts it again in a new tab', helpBefore: 'tui' },
 ];
 
 export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
@@ -189,16 +190,19 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       const key = c.sessionKey;
       const r = await k.sessions.archive(key, true, c.origin, { close: flags !== '--keep-open', ...(flags === '--force' ? { force: true } : {}) });
       if (!r.ok) return no(r.code === 'not_found' ? 'Nothing to archive here yet: this topic has no session.' : `Not archived: ${r.message}`);
-      // Feature `session.close`: what archiving did to the herdr tab agents-io opened for it, when it had one.
+      // Feature `session.close`: what archiving did to its agent and the herdr tab it ran in, when it ran in one.
       const cl = r.value.close;
       const tab = cl?.pane ? `herdr ${cl.pane.id}` : 'its herdr tab';
+      const kept = cl?.tab === 'kept';
       const said =
         !cl || cl.state === 'skipped' || cl.state === 'not_running'
           ? ''
           : cl.state === 'closed'
-            ? ` Its agent ended and ${tab} closed.`
+            ? kept
+              ? ` Its agent in ${tab} ended; the terminal stays, it is yours.`
+              : ` Its agent ended and ${tab} closed.`
             : cl.state === 'closing'
-              ? ` Its agent in ${tab} was asked to end; the tab closes when it does.`
+              ? ` Its agent in ${tab} was asked to end; ${kept ? 'the terminal stays' : 'the tab closes when it does'}.`
               : cl.state === 'pending'
                 ? ' Its machine did not answer the close in time.'
                 : ` ${tab} was left open: ${cl.message ?? cl.code} (/close${cl.code === 'session_busy' || cl.code === 'input_pending' ? ' --force' : ''} closes it).`;
@@ -215,7 +219,7 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
     },
     close: async (c) => {
       const flags = c.args.trim();
-      if (flags && flags !== '--force') return no('Usage: /close [--force] (it ends this topic’s agent in its herdr tab and closes the tab; nothing is deleted)');
+      if (flags && flags !== '--force') return no('Usage: /close [--force] (it ends this topic’s agent in its terminal and closes the tab if agents-io opened it; nothing is deleted)');
       const key = c.sessionKey;
       const r = await k.sessions.close(key, flags === '--force' ? { force: true } : {}, c.origin);
       if (!r.ok) {
@@ -225,10 +229,12 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       }
       const v = r.value;
       const tab = v.pane ? `herdr ${v.pane.id}` : 'its herdr tab';
-      if (v.state === 'closed') return ok(`Closed ${tab}: its agent ended; nothing is deleted. Your next message here starts it again in a new tab.`);
-      if (v.state === 'closing') return ok(`The agent in ${tab} was asked to end; the tab closes when it does.`);
+      const kept = v.tab === 'kept';
+      if (v.state === 'closed')
+        return ok(kept ? `Ended the agent in ${tab}; the terminal stays, it is yours. Nothing is deleted: your next message here starts it again in a new tab.` : `Closed ${tab}: its agent ended; nothing is deleted. Your next message here starts it again in a new tab.`);
+      if (v.state === 'closing') return ok(`The agent in ${tab} was asked to end; ${kept ? 'the terminal stays' : 'the tab closes when it does'}.`);
       if (v.state === 'pending') return ok('Its machine did not answer in time; aio panes clean shows what is left.');
-      return ok('Nothing agents-io started runs in a herdr tab for this session now.');
+      return ok('Its agent runs in no terminal now.');
     },
     agent: async (c) => {
       const agents = k.agents.names();
