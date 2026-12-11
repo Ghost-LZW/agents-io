@@ -1222,7 +1222,7 @@ export interface IoRuleEngineDeps {
   feedDeliverer: FeedDeliverer;
   owners: () => readonly string[];
   isOwnerObservedSession: (sessionKey: string) => boolean;
-  /** True for owner-eligible screen-card sessions (observed or non-isolated pane-hosted). */
+  /** True where a card that names nobody is the owners' (a session in a terminal, whoever started it; not shared or isolated). */
   isOwnerScreenSession?: (sessionKey: string) => boolean;
   agentOfSession: (sessionKey: string) => string | undefined;
   bindingOfSession: (sessionKey: string, ctx?: TurnContext) => string | undefined;

@@ -202,7 +202,7 @@ export interface FeedDelivererDeps {
   hasPendingRequest: (sessionKey: string, requestId: string) => boolean;
   resolveRequest: (sessionKey: string, requestId: string, decision: Decision, origin: Origin) => Promise<CommandResult>;
   isOwnerObservedSession: (sessionKey: string) => boolean;
-  /** True for owner-eligible screen-card sessions (observed or non-isolated pane-hosted). */
+  /** True where a card that names nobody is the owners' (a session in a terminal, whoever started it; not shared or isolated). */
   isOwnerScreenSession?: (sessionKey: string) => boolean;
   agentOf: (sessionKey: string) => string | undefined;
   channelFor: (route: { channel: string; account: string }) => { adapter: ChannelAdapter; account: string } | undefined;
