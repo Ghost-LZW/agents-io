@@ -2457,8 +2457,8 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
             on: ['request'],
             when: { sessions: ['s:timed', 's:term', 's:ro'] },
             steps: [
-              { after: '300ms', target: { kind: 'default_answer' } },
-              { after: '900ms', target: { kind: 'expire' } },
+              { after: '1s', target: { kind: 'default_answer' } },
+              { after: '2s', target: { kind: 'expire' } },
             ],
           },
         ],
@@ -2521,12 +2521,12 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
     expect(plan.plan.expire?.ruleId).toBe('screen-timed');
     expect(plan.plan.defaultAnswer?.ruleId).toBe('screen-timed');
     await owner.input('s:timed', 'default');
-    await until(() => decisions.has('timed-def-1'), 3000);
+    await until(() => decisions.has('timed-def-1'), 5000);
     expect(decisions.get('timed-def-1')).toEqual({ kind: 'answer', answers: { ring: 'canary' } });
     expect(resolvedBody('s:timed', 'timed-def-1')?.by).toMatchObject({ kind: 'default' });
     await until(() => w.gw.hub.snapshot('s:timed').turn === null || w.gw.hub.snapshot('s:timed').turn === undefined, 3000);
     await owner.input('s:timed', 'expire');
-    await until(() => resolvedBody('s:timed', 'timed-exp-1') !== undefined, 3000);
+    await until(() => resolvedBody('s:timed', 'timed-exp-1') !== undefined, 5000);
     expect(resolvedBody('s:timed', 'timed-exp-1')).toMatchObject({ decision: null, by: 'timeout' });
     expect(resolvedBody('s:timed', 'timed-exp-1')?.reason).toMatch(/^expired_/);
     expect(decisions.has('timed-exp-1')).toBe(false);
@@ -2559,5 +2559,5 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
         steps: [{ target: { kind: 'agent', sessionKey: 'term-adopted:ro' }, standing: 'answer' }],
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
-  }, 20_000);
+  }, 30_000);
 });

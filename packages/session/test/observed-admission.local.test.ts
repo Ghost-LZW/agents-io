@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { emptyAttention, foldAttention } from '../src/attention.js';
-import { ManualHarness, bodies, draft, input, setup, until } from './helpers.js';
+import { ManualHarness, bodies, draft, input, policy, setup, until } from './helpers.js';
 
 /*
  * Admission on an observed terminal agent's session (docs/design/observe-only §5.5): typed input is
@@ -85,7 +85,8 @@ describe('observed session admission (observe-only §5.5)', () => {
 
   it('a menu card of a terminal that takes keys (answers: screen) on a turn the person started there: the policy has nobody to ask, so no auto deny is pressed; it waits for a person; an owner answers it and the decision reaches the harness; a cancelled one presses nothing #OV-5', async () => {
     const harness = new ManualHarness();
-    const { lane, events } = setup({ harness });
+    // The default policy's answer for a turn it cannot tell the person of (a restricted run): an automatic deny.
+    const { lane, events } = setup({ harness, policy: policy({ resolve: async () => ({ kind: 'auto', decision: { kind: 'deny', message: 'not allowed in restricted profile' } }) }) });
     expect(await lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' })).toMatchObject({ ok: true });
     await until(() => harness.session !== undefined && harness.session.starts.length === 1);
     const s = harness.session!;
