@@ -652,3 +652,49 @@ describe('slot staging, seeding, and read-only pre-flight check', () => {
     });
   }, 30_000);
 });
+
+describe('a slow machine is not a failed update', () => {
+  it('a retry of the same archive resumes from the slot an earlier attempt staged, without unpacking again #EU-6', async () => {
+    const slotsDir = makeTempDir('aio-resume-slots-');
+    const work = makeTempDir('aio-resume-tar-');
+    makeFakeReleaseDir(join(work, 'release-0.2.0'), { version: '0.2.0' });
+    const tarball = join(work, 'release-0.2.0.tar.gz');
+    execFileSync('tar', ['-czf', tarball, '-C', work, 'release-0.2.0']);
+    const sha = sha256File(tarball);
+
+    const first = await stageSlot(slotsDir, 'b', tarball, { sha256: sha, now: () => 1_000 });
+    // Anything the first attempt left in the slot is still there when the retry is staged from it.
+    const marker = join(slotDir(slotsDir, 'b'), 'staged-by-the-first-attempt');
+    writeFileSync(marker, '');
+
+    const again = await stageSlot(slotsDir, 'b', tarball, { sha256: sha, now: () => 2_000 });
+    expect(existsSync(marker)).toBe(true);
+    expect(again).toMatchObject({ version: '0.2.0', sha256: sha, entry: first.entry, stagedAt: 2_000 });
+    expect(readSlotMeta(slotsDir, 'b')?.stagedAt).toBe(2_000);
+
+    // Without the digest up front, the archive's own digest finds the staged slot all the same.
+    const third = await stageSlot(slotsDir, 'b', tarball, { now: () => 3_000 });
+    expect(existsSync(marker)).toBe(true);
+    expect(third.stagedAt).toBe(3_000);
+
+    // Another archive is unpacked afresh.
+    makeFakeReleaseDir(join(work, 'release-0.3.0'), { version: '0.3.0' });
+    const other = join(work, 'release-0.3.0.tar.gz');
+    execFileSync('tar', ['-czf', other, '-C', work, 'release-0.3.0']);
+    const next = await stageSlot(slotsDir, 'b', other);
+    expect(next.version).toBe('0.3.0');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('a pre-flight check killed at its deadline is check_timeout (the machine was slow), not a failed check #EU-6', async () => {
+    const slotsDir = makeTempDir('aio-check-timeout-');
+    await stageSlot(slotsDir, 'a', makeFakeReleaseDir(makeTempDir('aio-src-'), { version: '0.2.0' }));
+    const res = await runPreflightCheck(slotsDir, 'a', {
+      againstSchema: 1,
+      timeoutMs: 5_000,
+      runCommand: async () => ({ exitCode: 124, stdout: '', stderr: 'command timed out' }),
+    });
+    expect(res).toMatchObject({ ok: false, exitCode: 124, code: 'check_timeout', version: '0.2.0' });
+    expect(res.reason).toContain('5s');
+  });
+});

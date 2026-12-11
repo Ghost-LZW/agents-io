@@ -11,6 +11,7 @@ import {
   type ExecReleaseOffer,
   type ExecUpdateChunkGet,
   type ExecUpdateReport,
+  type HostSlotsStatus,
 } from '@agents-io/protocol';
 import type { HostRuntime } from '../src/bindings.js';
 import { Dialer } from '../src/link.js';
@@ -650,4 +651,136 @@ describe('ExecutorUpdateClient validation & offer state (#EU-1, #EU-3)', () => {
     const jsonFail = jsonReports.find((r) => r.state === 'failed');
     expect(jsonFail?.errorCode).toBe('update_transfer_stalled');
   }, 20_000);
+});
+
+describe('an update on a slow machine', () => {
+  type FakeKeeper = {
+    socketPath: string;
+    updates: number;
+    status: () => HostSlotsStatus;
+  };
+
+  /**
+   * A keeper that predates heartbeats and the `op` field (as on a machine still running an older one).
+   * `outlast`: its stage outlasts the caller's connection: it stays silent and activates the release only
+   * once the caller has given up on the connection. Otherwise it turns the release down at once.
+   */
+  async function startOldKeeper(mode: 'outlast' | 'reject'): Promise<FakeKeeper> {
+    let active = { slot: 'a' as 'a' | 'b', version: '0.1.0' };
+    const status = (): HostSlotsStatus => ({
+      keeperVersion: '0.1.0',
+      keeperProtocol: 1,
+      keeperPid: process.pid,
+      keeperRestartNeeded: false,
+      state: 'steady',
+      activeSlot: active.slot,
+      currentSymlink: active.slot,
+      dbMinReaderVersion: 1,
+      slots: { [active.slot]: { version: active.version, schemaVersion: 1, minReaderVersion: 1, stagedAt: 1 } },
+      failed: [],
+    });
+    const dir = mkdtempSync('/tmp/aio-uk-');
+    tmpDirs.push(dir);
+    const fake: FakeKeeper = { socketPath: join(dir, 'keeper.sock'), updates: 0, status };
+    const answer = (sock: Socket, body: Record<string, unknown>) => sock.end(JSON.stringify({ t: 'response', ...body }) + '\n');
+    const sockets = new Set<Socket>();
+    const server = createServer((sock) => {
+      sockets.add(sock);
+      sock.on('error', () => undefined);
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl < 0) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { cmd: string };
+        if (req.cmd !== 'update') return answer(sock, { ok: true, exitCode: 0, status: status() });
+        fake.updates++;
+        if (mode === 'reject') return answer(sock, { ok: false, code: 'check_failed', error: 'broken config', exitCode: 1, status: status() });
+        sock.once('close', () => {
+          setTimeout(() => {
+            active = { slot: 'b', version: '0.2.0' };
+          }, 50);
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(fake.socketPath, resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const s of sockets) s.destroy();
+          server.close(() => resolve());
+        }),
+    );
+    return fake;
+  }
+
+  function bundle(): { bytes: Buffer; release: ExecReleaseOffer } {
+    const bytes = Buffer.from('a portable executor bundle, as far as this test is concerned');
+    return {
+      bytes,
+      release: {
+        version: '0.2.0',
+        format: 'portable-js',
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        size: bytes.length,
+        url: 'https://bundles.example/aio-exec-0.2.0.tar.gz',
+        policy: 'offered',
+      },
+    };
+  }
+
+  function clientFor(dir: string, keeper: FakeKeeper, bytes: Buffer) {
+    const reports: ExecUpdateReport[] = [];
+    const fetches = { n: 0 };
+    const dialer = {
+      hostId: 'h_aaaaaaaaaaaaaaaa',
+      sendUpdateStatus: (report: ExecUpdateReport) => reports.push(report),
+    } as unknown as Dialer;
+    const client = new ExecutorUpdateClient({
+      stateDir: dir,
+      log: () => undefined,
+      activeVersion: '0.1.0',
+      keeper: { slotsDir: join(dir, 'slots'), socketPath: keeper.socketPath, status: keeper.status },
+      dialers: new Map([['h_aaaaaaaaaaaaaaaa', dialer]]),
+      fetchFn: (async () => {
+        fetches.n++;
+        return new Response(bytes, { status: 200, headers: { 'content-length': String(bytes.length) } });
+      }) as typeof fetch,
+      keeperIdleTimeoutMs: 100,
+      keeperPollMs: 25,
+    });
+    return { client, dialer, reports, fetches };
+  }
+
+  it('a stage that outlasts the keeper connection is followed through the keeper state to the outcome, not reported failed #EU-6', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-upd-slow-'));
+    tmpDirs.push(dir);
+    const keeper = await startOldKeeper('outlast');
+    const { bytes, release } = bundle();
+    const { client, dialer, reports } = clientFor(dir, keeper, bytes);
+
+    await client.onApply(dialer, { t: 'update.apply', id: 'u_slow', release });
+
+    expect(keeper.updates).toBe(1);
+    expect(reports.some((r) => r.state === 'staging')).toBe(true);
+    expect(reports.filter((r) => r.state === 'failed')).toEqual([]);
+    expect(reports.at(-1)).toMatchObject({ managed: true, activeSlot: 'b' });
+    expect(reports.at(-1)?.state).not.toBe('failed');
+  }, 10_000);
+
+  it('a retry after the keeper turned the release down resumes from the bundle already downloaded #EU-6', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-upd-resume-'));
+    tmpDirs.push(dir);
+    const keeper = await startOldKeeper('reject');
+    const { bytes, release } = bundle();
+    const { client, dialer, reports, fetches } = clientFor(dir, keeper, bytes);
+
+    await client.onApply(dialer, { t: 'update.apply', id: 'u_1', release });
+    expect(reports.at(-1)).toMatchObject({ state: 'failed', error: 'broken config' });
+    expect(fetches.n).toBe(1);
+
+    await client.onApply(dialer, { t: 'update.apply', id: 'u_2', release, retry: true });
+    expect(keeper.updates).toBe(2);
+    expect(fetches.n).toBe(1);
+  });
 });

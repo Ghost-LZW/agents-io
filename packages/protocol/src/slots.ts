@@ -180,6 +180,12 @@ export const HostSlotsStatus = Type.Object({
   keeperRestartNeeded: Type.Boolean(),
   keeperRestartReason: Type.Optional(Type.String({ minLength: 1 })),
   state: SlotState,
+  /**
+   * The control command the keeper is carrying out right now (`update`, `reload`, ...), or `null` when
+   * idle. Staging happens while `state` is still `steady`, so this is how a caller that lost its control
+   * connection tells "still working" from "done". Absent from keepers that predate it.
+   */
+  op: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
   activeSlot: Type.Union([SlotId, Type.Null()]),
   currentSymlink: Type.Union([SlotId, Type.Null()]),
   dbMinReaderVersion: PosInt,

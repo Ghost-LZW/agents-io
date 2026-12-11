@@ -74,6 +74,17 @@
         }
       ]
     },
+    "op": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "activeSlot": {
       "anyOf": [
         {

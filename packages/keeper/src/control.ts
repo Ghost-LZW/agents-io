@@ -222,6 +222,12 @@ export interface KeeperSocketWatch {
 
 const MAX_LINE_BYTES = 256 * 1024;
 
+/**
+ * While a command runs, the keeper sends a `working` progress frame this often, so a client's idle
+ * deadline measures a silent keeper, not a slow step (extracting a release on a loaded machine).
+ */
+export const KEEPER_HEARTBEAT_MS = 10_000;
+
 export class KeeperControlServer {
   readonly socketPath: string;
   private readonly handler: KeeperControlHandler;
@@ -232,16 +238,18 @@ export class KeeperControlServer {
   private closed = false;
   private readonly watchOpts: KeeperSocketWatch | undefined;
   private ownership: OwnershipWatch | undefined;
+  private readonly heartbeatMs: number;
 
   constructor(
     socketPath: string,
     handler: KeeperControlHandler,
-    opts?: { commandHintPrefix?: string; watch?: KeeperSocketWatch },
+    opts?: { commandHintPrefix?: string; watch?: KeeperSocketWatch; heartbeatMs?: number },
   ) {
     this.socketPath = socketPath;
     this.handler = handler;
     this.commandHintPrefix = opts?.commandHintPrefix ?? 'aio host';
     this.watchOpts = opts?.watch;
+    this.heartbeatMs = opts?.heartbeatMs ?? KEEPER_HEARTBEAT_MS;
   }
 
   private stopWatch(): void {
@@ -452,8 +460,23 @@ export class KeeperControlServer {
       },
     };
 
+    const startedAt = Date.now();
+    const heartbeat =
+      parsed.cmd !== 'status' && this.heartbeatMs > 0
+        ? setInterval(() => {
+            const elapsedMs = Date.now() - startedAt;
+            ctx.emit({
+              event: 'working',
+              message: `still working on "${parsed.cmd}" (${Math.round(elapsedMs / 1000)}s)`,
+              data: { elapsedMs },
+            });
+          }, this.heartbeatMs)
+        : undefined;
+    heartbeat?.unref?.();
+
     try {
       const res = await this.handler(parsed, ctx);
+      clearInterval(heartbeat);
       if (reloadFlushed) return;
       const frame: KeeperControlResponse = {
         t: 'response',
@@ -463,6 +486,7 @@ export class KeeperControlServer {
       await writeLineFlush(socket, frame);
       socket.end();
     } catch (err) {
+      clearInterval(heartbeat);
       if (reloadFlushed) return;
       const controlErr = err instanceof KeeperControlError ? err : null;
       const frame: KeeperControlResponse = {

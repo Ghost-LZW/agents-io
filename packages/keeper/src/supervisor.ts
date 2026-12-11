@@ -1034,6 +1034,7 @@ export class KeeperSupervisor {
       keeperRestartNeeded: restart.needed,
       keeperRestartReason: restart.reason,
       state: this.state,
+      op: this.mutatingOp,
       activeSlot: this.activeSlot,
       currentSymlink,
       dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
@@ -2723,7 +2724,8 @@ export class KeeperSupervisor {
         // Check non-schema check failures FIRST so `--allow-irreversible-migration` never
         // bypasses a broken config or failing module check.
         if (!checkRes.ok && checkRes.code !== 'incompatible_rollback_schema') {
-          if (!isReload) {
+          // A check that ran out of time says the machine is slow, not that the release is bad: no quarantine.
+          if (!isReload && checkRes.code !== 'check_timeout') {
             recordFailedVersion(this.keeperState, {
               version: targetMeta.version,
               at: Date.now(),
