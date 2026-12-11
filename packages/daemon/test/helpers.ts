@@ -89,7 +89,7 @@ export async function daemon(
     /** The feature modules the config is resolved with and the daemon runs (default the built-in ones). */
     moduleRegistry?: ModuleRegistry;
     /** GatewayOptions.testHooks, outboxAttemptTimeoutMs, backendEchoWaitMs, logger, hostBlobs, clientKeys and configWatchDebounceMs. */
-    gateway?: Pick<GatewayOptions, 'testHooks' | 'outboxAttemptTimeoutMs' | 'backendEchoWaitMs' | 'logger' | 'hostBlobs' | 'blobRetention' | 'clientKeys' | 'configWatchDebounceMs'>;
+    gateway?: Pick<GatewayOptions, 'testHooks' | 'reachListen' | 'outboxAttemptTimeoutMs' | 'backendEchoWaitMs' | 'logger' | 'hostBlobs' | 'blobRetention' | 'clientKeys' | 'configWatchDebounceMs'>;
     /** The channel `fake` (default a plain FakeChannel): a subclass adds what a test needs (`openLive`). */
     chat?: FakeChannel;
     /** In-process channels besides `fake`, each under its adapter's id. */

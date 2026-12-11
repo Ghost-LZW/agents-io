@@ -2281,6 +2281,15 @@ describe('IO Rules Part C: Agent target delivery, ordinary resolve/answer_reques
 
     const w = await daemon({
       script,
+      // `s:term-del` is a terminal a person opened that the host follows (what the executor reports for one).
+      gateway: {
+        reachListen: {
+          targetInfo: (target) =>
+            target === 's:term-del'
+              ? { observed: true, projected: true, supportsExit: false, machine: 'local', pane: { mux: 'herdr', server: 'default', id: 'p-term-del' } }
+              : undefined,
+        },
+      },
       policy: {
         resolve: async () => ({ kind: 'human', principals: ['fake:alice', 'local:me'], routes: [] }),
       },
