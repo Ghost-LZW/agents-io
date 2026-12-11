@@ -1607,9 +1607,11 @@ export class ExecutorHost {
    * Any request the session's log still shows open that the executor's compute binding no longer
    * holds (after an executor reset, a fresh/rebuilt open, a rebind without it, or revocation)
    * resolves as withdrawn (`decision: null, by: 'runtime_cancelled', reason`), never as answered (HX-11).
+   * The same for every session; `requireHumanOnly`: a followed terminal's rebind, whose screen requests
+   * are its session's own.
    */
   private withdrawOpenRequests(r: Route, held: ReadonlySet<string>, reason: string, requireHumanOnly = false): void {
-    if ((!this.turnView && !this.events) || this.observeRow(r.sessionKey)) return;
+    if (!this.turnView && !this.events) return;
     let openReqs: Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number; requireHuman?: true }>;
     if (this.turnView) {
       openReqs = this.turnView(r.sessionKey).openRequests();
@@ -1746,7 +1748,7 @@ export class ExecutorHost {
           const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
           this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: err.code, retryable: err.retryable, message: err.message } } });
         }
-        if (row.op === 'respond' && !this.observeRow(r.sessionKey)) {
+        if (row.op === 'respond') {
           const code = res.error?.code;
           const body = JSON.parse(row.body_json) as { esid?: unknown };
           if (code === 'unknown_request' || (code === 'unknown' && body.esid !== undefined)) {
@@ -1779,11 +1781,13 @@ export class ExecutorHost {
             this.withdrawOpenRequests(r, new Set(), 'executor_restarted');
           } else if (value.mode === 'rebound' && Array.isArray(value.openRequests)) {
             const held = new Set(value.openRequests.filter((x): x is string => typeof x === 'string'));
-            const isPaneRebind = value.hosting === 'pane' || (JSON.parse(row.body_json) as { pane?: unknown }).pane !== undefined;
-            this.withdrawOpenRequests(r, held, 'harness_closed', isPaneRebind);
+            // A followed terminal (a pane, or one a person opened) keeps the requests on its screen: only
+            // `requireHuman` ones the executor no longer holds are withdrawn. `hosting`/`pane`: executors before `followed`.
+            const followed = value.followed === true || value.hosting === 'pane' || (JSON.parse(row.body_json) as { pane?: unknown }).pane !== undefined;
+            this.withdrawOpenRequests(r, held, 'harness_closed', followed);
           }
         }
-        if (row.op === 'respond' && value?.state === 'already_resolved' && !this.observeRow(r.sessionKey)) {
+        if (row.op === 'respond' && value?.state === 'already_resolved') {
           const body = JSON.parse(row.body_json) as { requestId?: unknown };
           const mName = this.enroll.machineById(link.machineId)?.name ?? link.machineId;
           this.own(r, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `${mName}: request ${typeof body.requestId === 'string' ? body.requestId : row.cid} was already resolved` } });

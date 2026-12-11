@@ -1184,6 +1184,13 @@ export const ExecOpenValue = Type.Object({
   paneStart: Type.Optional(ExecPaneStart),
   /** Feature `respond.driven` (host-executor §5.3): request ids still held by the live compute binding on a `rebound` answer. */
   openRequests: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  /**
+   * On a `rebound` answer: the binding follows a terminal that runs on its own (a pane, or one a
+   * person opened), live or followed again. The requests on that terminal's screen are its
+   * session's own (it keeps or resolves them from what it reads); `openRequests` lists only the
+   * `requireHuman` requests this executor holds.
+   */
+  followed: Type.Optional(Type.Literal(true)),
 });
 export type ExecOpenValue = Static<typeof ExecOpenValue>;
 

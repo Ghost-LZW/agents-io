@@ -377,7 +377,7 @@ Other link frames: `{"t":"ping","ts":…}` / `{"t":"pong","ts":…}`; `{"t":"bye
 
 | `op` | `cid` (idempotency key) | Body (own schema, §5.1) | `value` |
 |---|---|---|---|
-| `open` | `o:<bid>:<he>:<gen>` | `harness` (executor-local name), `cwd?` (absent: `defaultCwd`), `resume?` (native id without machine prefix), `run`, `instructions?`, `disallowedTools?`, `isolatedPosture?`, `options?` (per-kind allowlist, §4.7), `mcp?:{relay:true,tools[]}`, `esid?` (rebind) | `{esid, mode:"rebound"\|"opened"\|"rebuilt", nativeId?, adopted?}` (no absolute path is returned) |
+| `open` | `o:<bid>:<he>:<gen>` | `harness` (executor-local name), `cwd?` (absent: `defaultCwd`), `resume?` (native id without machine prefix), `run`, `instructions?`, `disallowedTools?`, `isolatedPosture?`, `options?` (per-kind allowlist, §4.7), `mcp?:{relay:true,tools[]}`, `esid?` (rebind) | `{esid, mode:"rebound"\|"opened"\|"rebuilt", nativeId?, adopted?, openRequests?, followed?}` (no absolute path is returned; `rebound` also answers a terminal followed again, a pane or one a person opened, with `followed: true` and `openRequests` listing only the `requireHuman` requests the executor holds: the requests on that terminal's screen stay its session's own) |
 | `startTurn` | `t:<turnId>` | `turnId`, `inputs`, `run?` | `{state:"accepted"}`; errors per §5.3.1 |
 | `steer` | `s:<turnId>:<firstInputId>` | `inputs`, `expectedTurnId` | `SteerResult` (`harness.ts:116`) or `{state:"unknown"}` |
 | `cancelQueued` | `c:<turnId>:<sha256(inputIds)>` | `inputIds` | as the adapter answers |
