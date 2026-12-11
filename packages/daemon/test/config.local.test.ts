@@ -22,7 +22,7 @@ describe('config', () => {
     const c = resolve({});
     expect(c.defaultHarness).toBe('claude-code');
     expect(Object.keys(c.harnesses)).toEqual(['claude-code']);
-    expect(defaultInstance(c)).toMatchObject({ name: 'claude-code', kind: 'claude-code', run: { harness: 'claude-code', model: 'haiku' }, launch: {} });
+    expect(defaultInstance(c)).toMatchObject({ name: 'claude-code', kind: 'claude-code', run: { harness: 'claude-code', model: '' }, launch: {} }); // no model of its own: Claude Code's (its settings file's)
     expect(c.logPath).toBe(join(c.dataDir, 'log.sqlite'));
     expect(c.socketPath).toBe(join(c.dataDir, 'run', 'aio.sock'));
     expect(c.cwd).toBe('/work');
@@ -117,7 +117,7 @@ describe('config', () => {
       },
     });
     expect('ANTHROPIC_API_KEY' in gw.env).toBe(true); // null → removed from the child's environment
-    expect(c.harnesses.claude).toMatchObject({ run: { harness: 'claude', model: 'haiku' }, env: {}, launch: {} });
+    expect(c.harnesses.claude).toMatchObject({ run: { harness: 'claude', model: '' }, env: {}, launch: {} });
     const cx = c.harnesses.codex!;
     expect(cx).toMatchObject({
       kind: 'codex',

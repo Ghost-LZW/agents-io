@@ -795,7 +795,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     await w.chat.inject({ sender: alice, text: 'hi' });
     await until(() => inputs.length === 1);
     const key = w.harness.sessions[0]!.args.sessionKey;
-    expect(k.runConfig.get(key)).toEqual({ harness: 'claude-code', kind: 'claude-code', compact: '/squash', plan: false, ownerProfileSwitch: false, model: 'haiku', overridden: false });
+    expect(k.runConfig.get(key)).toEqual({ harness: 'claude-code', kind: 'claude-code', compact: '/squash', plan: false, ownerProfileSwitch: false, overridden: false });
     expect(k.runConfig.presets()).toEqual([{ name: 'quick', harness: 'claude-code', kind: 'claude-code', model: 'q', effort: 'low', description: 'Quick' }]);
     // No configured instance has them: the registered kinds that declare them.
     expect(k.runConfig.offering('plan')).toEqual(['Codex']);
@@ -824,7 +824,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     expect(changed().at(-1)!.body).toMatchObject({ modelId: 'nope', by: 'fake:alice' });
     k.runConfig.set(key, { model: 'm2' });
     k.runConfig.set(key, { preset: null, model: null, profile: null });
-    expect(k.runConfig.get(key)).toEqual({ harness: 'claude-code', kind: 'claude-code', compact: '/squash', plan: false, ownerProfileSwitch: false, model: 'haiku', mode: 'plan', overridden: true });
+    expect(k.runConfig.get(key)).toEqual({ harness: 'claude-code', kind: 'claude-code', compact: '/squash', plan: false, ownerProfileSwitch: false, mode: 'plan', overridden: true });
 
     // The conversation's agent: one a chat may talk to (not a task agent).
     const conversation = k.topics.bySession(key)!.conversation;

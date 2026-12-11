@@ -170,7 +170,7 @@ describe('commands', () => {
   it('/preset without presets configured says so #CT-2', async () => {
     const w = await setup();
     await w.say('/preset');
-    await until(() => w.replies().some((t) => t.startsWith('No presets configured (config `presets`). This session runs claude-code (claude-code) · model haiku')));
+    await until(() => w.replies().some((t) => t.startsWith('No presets configured (config `presets`). This session runs claude-code (claude-code) · model default')));
     await w.say('/preset fast');
     await until(() => w.replies().includes('No presets configured (config `presets`).'));
   });

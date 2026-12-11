@@ -178,7 +178,7 @@ describe("Claude Code's terminal UI takes the session over", () => {
     const t = await client.tuiAttach();
     expect(t).toMatchObject({ sessionKey: 'main', harness: 'cc', command: 'claude-beta', env: { CLAUDE_CONFIG_DIR: join(dir, 'claude-home') }, cwd: join(dir, 'work') });
     expect(t.args.slice(0, 2)).toEqual(['--session-id', t.nativeId]);
-    expect(t.args.slice(-2)).toEqual(['--model', 'haiku']); // the instance's default model, as the session's next turn would run
+    expect(t.args).not.toContain('--model'); // the instance sets no model: Claude Code's own (its settings file's), as the session's next turn would run
     expect(t.unsetEnv).toEqual(expect.arrayContaining(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN']));
     const settings = t.args[t.args.indexOf('--settings') + 1]!;
     expect(dirname(dirname(settings))).toBe(join(dir, 'tui'));
@@ -214,7 +214,7 @@ describe("Claude Code's terminal UI takes the session over", () => {
     const t = await client.tuiAttach();
     expect(t).toMatchObject({ sessionKey: 'main', harness: 'cc', command: 'claude', cwd: join(dir, 'work') });
     expect(t.args.slice(0, 2)).toEqual(['--session-id', t.nativeId]);
-    expect(t.args.slice(-2)).toEqual(['--model', 'haiku']);
+    expect(t.args).not.toContain('--model');
     expect(t.unsetEnv).toEqual(expect.arrayContaining(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN']));
   });
 });

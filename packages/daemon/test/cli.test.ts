@@ -74,7 +74,7 @@ describe('cli against a daemon', () => {
     const ok = await cli(['run', ...s, '--agent', 'exec', '--run-id', 'cli-1', '--cwd', w.dir, '--', 'reply', 'pong']);
     expect(ok.code).toBe(0);
     expect(ok.out).toBe('echo: reply pong\n');
-    expect(ok.err).toMatch(/▸ started \(claude-code, haiku, restricted\)/);
+    expect(ok.err).toMatch(/▸ started \(claude-code, default model, restricted\)/);
     expect(ok.err).toMatch(/· command: ls -la/);
     expect(ok.err).toMatch(/run cli-1 completed \(exit 0\)/);
     expect((await cli(['run', ...s, '--agent', 'exec', '--run-id', 'cli-2', '--', 'please fail'])).code).toBe(1);

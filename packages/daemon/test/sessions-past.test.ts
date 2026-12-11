@@ -103,7 +103,6 @@ describe('sessions.past', () => {
       hosting: 'headless',
       running: expect.any(Boolean),
       chat: { status: 'adopted' },
-      model: 'haiku',
       version: expect.any(String),
     });
     expect(a.sessions.find((s) => s.hosted?.sessionKey === s2)).toMatchObject({ title: 'Planned work', titleSource: 'session' });
