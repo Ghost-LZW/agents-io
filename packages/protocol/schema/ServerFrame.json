@@ -1793,8 +1793,157 @@
                                   "type": "boolean"
                                 }
                               }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "subagent",
+                                  "type": "string"
+                                },
+                                "agentType": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "agentId": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "description": {
+                                  "maxLength": 1000,
+                                  "type": "string"
+                                },
+                                "prompt": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "report": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "model": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "background": {
+                                  "const": true,
+                                  "type": "boolean"
+                                },
+                                "run": {
+                                  "anyOf": [
+                                    {
+                                      "const": "running",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "completed",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "failed",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                "stats": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "properties": {
+                                    "durationMs": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "tokens": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "toolUses": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                }
+                              }
                             }
                           ]
+                        },
+                        "full": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "result": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "input": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "text": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "from": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "name": {
+                              "maxLength": 200,
+                              "type": "string"
+                            },
+                            "nativeId": {
+                              "maxLength": 256,
+                              "type": "string"
+                            },
+                            "session": {
+                              "maxLength": 512,
+                              "type": "string"
+                            }
+                          }
                         }
                       }
                     }
@@ -2102,8 +2251,157 @@
                                   "type": "boolean"
                                 }
                               }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "subagent",
+                                  "type": "string"
+                                },
+                                "agentType": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "agentId": {
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "description": {
+                                  "maxLength": 1000,
+                                  "type": "string"
+                                },
+                                "prompt": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "report": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "required": [
+                                    "text"
+                                  ],
+                                  "properties": {
+                                    "text": {
+                                      "type": "string"
+                                    },
+                                    "cut": {
+                                      "const": true,
+                                      "type": "boolean"
+                                    },
+                                    "bytes": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                },
+                                "model": {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                "background": {
+                                  "const": true,
+                                  "type": "boolean"
+                                },
+                                "run": {
+                                  "anyOf": [
+                                    {
+                                      "const": "running",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "completed",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "failed",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                "stats": {
+                                  "additionalProperties": true,
+                                  "type": "object",
+                                  "properties": {
+                                    "durationMs": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "tokens": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "toolUses": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    }
+                                  }
+                                }
+                              }
                             }
                           ]
+                        },
+                        "full": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "properties": {
+                            "result": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "input": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "text": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "from": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "name": {
+                              "maxLength": 200,
+                              "type": "string"
+                            },
+                            "nativeId": {
+                              "maxLength": 256,
+                              "type": "string"
+                            },
+                            "session": {
+                              "maxLength": 512,
+                              "type": "string"
+                            }
+                          }
                         }
                       }
                     },
@@ -2132,6 +2430,10 @@
                     },
                     "elapsedMs": {
                       "type": "number"
+                    },
+                    "steps": {
+                      "minimum": 0,
+                      "type": "integer"
                     }
                   }
                 },

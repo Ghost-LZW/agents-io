@@ -113,7 +113,7 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       [
         'o:p-0501',
         'user:u-0501:0',
-        'Release 26 is live on both deployments.',
+        'Release 26 is live on both deployments. Pins: `4b34141c` and `d2693bb`; nothing else changed. - the keeper reloaded - every executor is current',
         'Release 26 is live on both deployments.\nPins: `4b34141c` and `d2693bb`; nothing else changed.\n\n- the keeper reloaded\n- every executor is current',
         { kind: 'agent', name: 'docs-site-30', nativeId: '0b9c1d2e-aaaa-4bbb-8ccc-1d2e3f4a5b6c' },
       ],
@@ -123,7 +123,7 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       // Relayed by agents-io through a Claude Code session: the stamp's sender, not the relay's; its words without the stamp.
       ['o:p-0503', 'user:u-0504:0', 'The gate passed on the build machine.', undefined, { kind: 'agent', name: 'builder/s:7' }],
       // A person quoting the wrapper is a person's prompt.
-      ['o:p-0504', 'user:u-0505:0', 'Why does this show as', 'Why does this show as\n<cross-session-message from-name="x">hi</cross-session-message>', undefined],
+      ['o:p-0504', 'user:u-0505:0', 'Why does this show as <cross-session-message from-name="x">hi</cross-session-message>', 'Why does this show as\n<cross-session-message from-name="x">hi</cross-session-message>', undefined],
     ]);
     // Neither the harness's preface and note nor the old contentless notice.
     const said = JSON.stringify(events);

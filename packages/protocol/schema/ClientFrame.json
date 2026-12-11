@@ -1911,6 +1911,106 @@
         "type",
         "id",
         "sessionKey",
+        "itemId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.item.full",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "itemId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "part": {
+          "anyOf": [
+            {
+              "const": "result",
+              "type": "string"
+            },
+            {
+              "const": "input",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "type": "string"
+            }
+          ]
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxChars": {
+          "minimum": 1,
+          "maximum": 524288,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "itemId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.item.children",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "itemId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
         "path"
       ],
       "properties": {
