@@ -958,9 +958,18 @@ export class Lane {
     }
     // An observed (hand-opened) terminal session's turn is owned by that terminal, never settled
     // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
-    // when the transcript says so (or `process_exited` if the terminal exited).
+    // when the transcript says so (or `process_exited` if the terminal exited). The lane holds it as
+    // the turn it held before the restart, adopted: what was queued behind it waits for its end.
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
-    this.dangling = !o.hosted && observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ? { ...snap.turn } : undefined);
+    if (snap.turn && !o.hosted && observed !== null && observed.origin !== 'pane') {
+      this.turn = this.adoptedTurn(snap.turn.turnId, snap.turn.inputIds, snap.turn);
+      // One typed in the terminal (no input of the lane's): a turn the agent runs by itself (IN-10).
+      if (!snap.turn.inputIds.length) this.turn.unstarted = 'foreign';
+      this.track(snap.turn.turnId, []);
+      this.probeUnstarted(this.turn);
+    } else {
+      this.dangling = snap.turn ? { ...snap.turn } : undefined;
+    }
     // Context recorded but not handed over before the previous host stopped is still handed to the next turn;
     // the ids it admitted stay known.
     if (!this.fastHydrated && snap.seq > 0) this.rebuildContext(log.read(o.sessionKey, 0));
@@ -3569,24 +3578,7 @@ export class Lane {
         const d = this.dangling?.turnId === b.turnId ? this.dangling : undefined;
         if (d) this.dangling = undefined;
         if (!t) {
-          this.turn = {
-            turnId: b.turnId,
-            inputs: [],
-            adopted: new Set(b.inputIds),
-            attempts: new Map(),
-            owner: d?.owner ?? null,
-            replyRoute: d?.replyRoute ?? null,
-            run: b.run ?? d?.run,
-            starting: false,
-            interruptRequested: false,
-            deliveries: d ? [...d.deliveries] : [],
-            consumed: new Set(),
-            foreignConsumed: false,
-            context: [],
-            // U20: what the log said when the turn started survives the restart (replay keeps it).
-            ...(d?.checked !== undefined ? { checked: d.checked } : {}),
-            ...(d?.parkReason !== undefined ? { parkReason: d.parkReason } : {}),
-          };
+          this.turn = this.adoptedTurn(b.turnId, b.inputIds, d, b.run);
           this.track(b.turnId, []);
         }
         const at = this.turn && this.turn.turnId === b.turnId ? this.turn : undefined;
@@ -3791,6 +3783,28 @@ export class Lane {
       this.rejectHandoffs(evicted, 'handoff_overflow');
     }
     return;
+  }
+
+  /** A turn still running from an earlier host, as the log left it (`d`), that the lane holds from here on. */
+  private adoptedTurn(turnId: string, inputIds: string[], d: Dangling | undefined, run?: RunSpec): ActiveTurn {
+    return {
+      turnId,
+      inputs: [],
+      adopted: new Set(inputIds),
+      attempts: new Map(),
+      owner: d?.owner ?? null,
+      replyRoute: d?.replyRoute ?? null,
+      run: run ?? d?.run,
+      starting: false,
+      interruptRequested: false,
+      deliveries: d ? [...d.deliveries] : [],
+      consumed: new Set(),
+      foreignConsumed: false,
+      context: [],
+      // U20: what the log said when the turn started survives the restart (replay keeps it).
+      ...(d?.checked !== undefined ? { checked: d.checked } : {}),
+      ...(d?.parkReason !== undefined ? { parkReason: d.parkReason } : {}),
+    };
   }
 
   /**
