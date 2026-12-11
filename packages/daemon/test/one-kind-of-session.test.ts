@@ -42,7 +42,7 @@ async function sessionClient(w: World, sessionKey: string, agent: string): Promi
 }
 
 describe('one kind of session (decisions 56 and 68)', () => {
-  it('a hosted session, one a person resumed by hand and then the host resumed, and one a person opened are answered, listed and routed alike; a card answered in a terminal stays a person’s for each #RQ-6 #RQ-8 #RS-10', async () => {
+  it('a hosted session, one a person resumed by hand and then the host resumed, and one a person opened are answered, listed and routed alike, screen cards too #RQ-6 #RQ-8 #RS-10', async () => {
     // A: hosted headless with an agent pin. B: the same, resumed by hand in a terminal (its binding declared
     // the terminal), then bound again by the host without one. C: a terminal a person opened, on a module's agent.
     const A = 's:hosted';
@@ -52,14 +52,12 @@ describe('one kind of session (decisions 56 and 68)', () => {
     const screenHand = 'obs:m_x/screen';
     const asked: Record<string, string> = { 'q-a': A, 'q-b': B, 'q-c': C, 'q-sh': screenHosted, 'q-sx': screenHand };
     const decisions = new Map<string, Decision>();
-    const delegatePrompts: string[] = [];
     let delegate!: LocalClient;
 
     const script: FakeTurnScript = async (t) => {
       const sk = sessionKeyOf(t);
       if (sk === 's:delegate') {
         const text = promptTextOf(t);
-        delegatePrompts.push(text);
         const requestId = Object.keys(asked).find((id) => text.includes(`Request ID: ${id}`));
         if (requestId) {
           const r = await delegate.command({
@@ -170,16 +168,15 @@ describe('one kind of session (decisions 56 and 68)', () => {
       await expect(owner.listenTimerAdd({ target, delayMs: 3_600_000, note: 'check in' }), target).resolves.toMatchObject({ target });
     }
 
-    // A card answered in its terminal stays a person's, the same for a hosted session and a hand-opened one.
+    // A card answered in its terminal is answered by the delegate too, pressed in the pane like the owner's
+    // answer, the same for a hosted session whose binding declares that terminal and a hand-opened one.
     for (const [k, id] of [
       [screenHosted, 'q-sh'],
       [screenHand, 'q-sx'],
     ] as const) {
       await owner.input(k, `ask ${id}`);
-      await until(() => w.gw.hub.snapshot(k).pendingRequests.length === 1, 8000);
-      expect(w.gw.hub.snapshot(k).pendingRequests[0]!.resolver?.kind, k).toBe('human');
+      await until(() => decisions.has(k), 8000);
+      expect(decisions.get(k), k).toEqual({ kind: 'answer', answers: { q0: `yes for ${id}` } });
     }
-    await new Promise((r) => setTimeout(r, 200));
-    expect(delegatePrompts.some((p) => p.includes('Request ID: q-sh') || p.includes('Request ID: q-sx'))).toBe(false);
   }, 30_000);
 });
