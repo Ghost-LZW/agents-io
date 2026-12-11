@@ -254,9 +254,10 @@ describe('a terminal agent followed by the host (observe-only 1b, decision 68)',
     const end = await waitFor('the second turn to end', () => bodiesOf(key, 'turn.completed').find((b) => b.turnId === 'o:p-0002'), 30_000, logs);
     expect(end).toMatchObject({ status: 'ambiguous', error: { code: 'process_exited' } });
     // Its conversation is still there, so it is not ended (#277, decision 68): it stays startable again as a pane session
-    // whose terminal UI exited, and this executor, with no pane section, says why it cannot start it again yet.
+    // whose terminal UI exited, and this executor, with no claude-code harness that runs in a tab, says why it cannot start
+    // it again yet and what to do.
     const said = await waitFor('the exit said', () => bodiesOf(key, 'notice').find((b) => b.code === 'other' && /^the terminal agent exited; /.test(b.message)), 30_000, logs);
-    expect(said.message).toMatch(/it cannot start again here yet: this executor opens no herdr tabs/);
+    expect(said.message).toMatch(/it cannot start again here yet: no claude-code harness in .* runs in a herdr tab .*: add one, then send again$/);
     expect(bodiesOf(key, 'notice').filter((b) => b.code === 'session_ended')).toEqual([]);
     expect(bodiesOf(key, 'notice').filter((b) => b.code === 'other' && b.message === 'the terminal agent exited')).toHaveLength(0);
     checkLog(key);
