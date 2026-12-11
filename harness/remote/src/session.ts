@@ -96,11 +96,6 @@ export interface RemoteHarnessOptions {
   name: string;
   launch: RemoteLaunch;
   /**
-   * The observe adapter (observe-only §2.3): one for every machine, its launch per session from the
-   * adoption's row (`launchFor`), its sessions read only and filtered by the `o:` rule.
-   */
-  observe?: { launchFor(sessionKey: string): RemoteLaunch | undefined };
-  /**
    * A placed session's adapter (docs/design/session-placement §2.2, `@<machine>/<target>`): one per
    * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
    * absent: the instance's `remoteCwd`, else the machine's default).
@@ -118,8 +113,8 @@ export class RemoteHarness implements HarnessAdapter {
   readonly sessionEnv = REMOTE_SESSION_ENV;
   readonly displayName: string;
   private readonly sessions = new Set<RemoteSession>();
-  /** One availability per machine name (`availabilityOf`): the lane subscribes to it once. */
-  private readonly avail = new Map<string, HarnessAvailability>();
+  /** Its machine's availability (`availabilityOf`), one for every session: the lane subscribes to it once. */
+  private avail: HarnessAvailability | undefined;
   /**
    * A turn left running on the machine is adopted after a host restart (§7.3), and queued input
    * waits for the machine across it (§9.4): a terminal a person opened outlives the host as the
@@ -136,8 +131,7 @@ export class RemoteHarness implements HarnessAdapter {
   /**
    * Static compact command declared by the instance's inventory (when known). A session typed into a
    * terminal says its own in its declaration (`paneCaps.compact`), which the daemon takes over this
-   * (`sessionRun`), observed or not: the observe adapter, one for every machine and kind, has no
-   * instance of its own to answer for.
+   * (`sessionRun`), observed or not.
    */
   get compact(): { command: string } | undefined {
     return this.declares()?.compact;
@@ -160,18 +154,14 @@ export class RemoteHarness implements HarnessAdapter {
   }
 
   /**
-   * `away` while the session's machine (`launchOf`) is approved and not connected and this daemon
+   * `away` while the instance's machine (every session's here) is approved and not connected and this daemon
    * serves executors (§9.3); a machine that is unknown, pending or revoked, or a daemon without an
    * `executors` section, is `ready`, so the open says why it cannot run (and that queue is
-   * rejected with the reply route). Undefined for a session this adapter has no machine for.
+   * rejected with the reply route).
    */
-  availabilityOf(sessionKey: string): HarnessAvailability | undefined {
+  availabilityOf(_sessionKey: string): HarnessAvailability | undefined {
     if (!this.o.kernel) return undefined;
-    const name = this.launchOf(sessionKey)?.machine;
-    if (!name) return undefined;
-    let av = this.avail.get(name);
-    if (!av) this.avail.set(name, (av = this.machineAvailability(name)));
-    return av;
+    return (this.avail ??= this.machineAvailability(this.o.launch.machine));
   }
 
   /** The machine `name`'s availability (`availabilityOf`). */
@@ -200,11 +190,6 @@ export class RemoteHarness implements HarnessAdapter {
       awayNotice: () => `${name} is offline. Your message is queued and will run when it is back.`,
       expireAfterMs: AWAY_EXPIRE_MS,
     };
-  }
-
-  /** Where a session runs: the instance's launch, or an observed session's from its adoption (`observe.launchFor`). */
-  private launchOf(sessionKey: string): RemoteLaunch | undefined {
-    return this.o.observe ? this.o.observe.launchFor(sessionKey) : this.o.launch;
   }
 
   /**
@@ -240,15 +225,14 @@ export class RemoteHarness implements HarnessAdapter {
 
   /**
    * Where a session runs (feature `session.placement`, PL-1), from what the host keeps (no
-   * network): the machine of the instance (an observed session: of its adoption), its id and
-   * hostname from its row, the directory the instance names (`remoteCwd`, as written) else the
-   * machine's default from its last `hello`; an observed one's from the machine's last list. The
-   * kind behind the target from the machine's inventory. A machine named `local` is the host's own
-   * (its local observe child).
+   * network): the machine of the instance, its id and hostname from its row, the directory the
+   * session or instance names (`remoteCwd`, as written) else the machine's default from its last
+   * `hello`; a session that follows a terminal (its adoption record) the directory of that terminal
+   * in the machine's last list. The kind behind the target from the machine's inventory. A machine
+   * named `local` is the host's own (its local observe child).
    */
   placeOf(sessionKey: string): HarnessPlace | undefined {
-    const launch = this.launchOf(sessionKey);
-    if (!launch) return undefined;
+    const launch = this.o.launch;
     let host: ExecutorHost | undefined;
     try {
       host = this.o.kernel ? this.host : undefined;
@@ -257,9 +241,9 @@ export class RemoteHarness implements HarnessAdapter {
     }
     const m = host?.machine(launch.machine);
     const inv = m && host ? host.inventory(m.machine_id, launch.target) : undefined;
-    let cwd: string | undefined;
-    if (this.o.observe) cwd = host?.observedCwd(sessionKey, launch.machine);
-    else cwd = this.cwdOf(sessionKey) ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined);
+    const cwd = host?.observeRow(sessionKey)
+      ? host.observedCwd(sessionKey, launch.machine)
+      : (this.cwdOf(sessionKey) ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined));
     return {
       machine: launch.machine,
       ...(m ? { machineId: m.machine_id } : {}),
@@ -276,11 +260,12 @@ export class RemoteHarness implements HarnessAdapter {
     return this.o.placed?.cwdOf(sessionKey) ?? this.o.launch.remoteCwd;
   }
 
-  /** Answered from the machine's last `hello`, also while it is away. */
+  /**
+   * Answered from the machine's last `hello` (its inventory entry of the target), also while it is
+   * away. An observe instance's caps are the most any of its sessions can; what one takes is its
+   * declaration (`session.bound.observe`).
+   */
   async probe(): Promise<{ version: string; caps: HarnessCaps; assumed?: boolean }> {
-    // An observed terminal agent: what one session takes is its declaration (`session.bound.observe`:
-    // `answers: "screen"`, `interrupt: "keys"` where its pane takes keys, increment 5); these are the most any can.
-    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: true, approvals: true, questions: true, resume: false, switchModelMidSession: false, switchProfileMidSession: false, switchEffortMidSession: false } };
     const m = this.host.machine(this.o.launch.machine);
     const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
     const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };
@@ -299,20 +284,17 @@ export class RemoteHarness implements HarnessAdapter {
    */
   async open(args: HarnessOpenArgs): Promise<HarnessSession> {
     const host = this.host;
-    if (this.o.observe) {
-      const obs = host.observeRow(args.sessionKey);
-      if (obs?.forgotten_at !== null && obs?.forgotten_at !== undefined) {
-        throw new RemoteError('observe_gone', 'this session was forgotten and no longer follows its terminal; nothing was typed — adopt it again from aio observe or type in its terminal');
-      }
-      // Ended only when it left its conversation or its conversation is gone: one whose terminal agent exited is opened again (decision 68).
-      if (obs?.ended_at !== null && obs?.ended_at !== undefined) {
-        throw new RemoteError('observe_gone', "this conversation ended (the terminal cleared it or started a new conversation, or it is gone); nothing was typed — open the pane's new conversation or type in its terminal");
-      }
+    // A session that follows a terminal a person opened (its adoption record, observe-only §2.3).
+    const adoption = host.observeRow(args.sessionKey);
+    if (adoption?.forgotten_at !== null && adoption?.forgotten_at !== undefined) {
+      throw new RemoteError('observe_gone', 'this session was forgotten and no longer follows its terminal; nothing was typed — adopt it again from aio observe or type in its terminal');
     }
-    const launch = this.launchOf(args.sessionKey);
-    if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
-    const { machine: name, target } = launch;
-    const remoteCwd = this.o.observe ? launch.remoteCwd : this.cwdOf(args.sessionKey);
+    // Ended only when it left its conversation or its conversation is gone: one whose terminal agent exited is opened again (decision 68).
+    if (adoption?.ended_at !== null && adoption?.ended_at !== undefined) {
+      throw new RemoteError('observe_gone', "this conversation ended (the terminal cleared it or started a new conversation, or it is gone); nothing was typed — open the pane's new conversation or type in its terminal");
+    }
+    const { machine: name, target } = this.o.launch;
+    const remoteCwd = adoption ? undefined : this.cwdOf(args.sessionKey);
     // Without the `executors` section no executor can connect: say so now instead of leaving the turn waiting.
     // Without the listener either, unless the session was pinned before (the host is starting: the listener
     // comes up after the restarted lanes adopt, §7.3).
@@ -336,7 +318,7 @@ export class RemoteHarness implements HarnessAdapter {
       if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
       resume = args.resume.slice(slash + 1);
     }
-    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined, namedOf, pane !== undefined);
+    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, adoption !== undefined, namedOf, pane !== undefined);
     this.sessions.add(session);
     session.onEnd = () => this.sessions.delete(session);
     // After a host restart: the turn the log shows running there is adopted before anything the machine replays.
@@ -447,8 +429,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly gen: number,
     private readonly kernel: HarnessKernel,
     private readonly log: HostLog,
-    /** It adopts a terminal agent (observe-only §2.3). */
-    private readonly observe = false,
+    /** It follows a terminal a person opened (its adoption record, observe-only §2.3): typed through its pane. */
+    private readonly adopted = false,
     /** Feature `models`: the catalog name the session's next turn runs (each `startTurn` carries it as `namedModel`). */
     readonly namedOf?: () => string | undefined,
     /** Feature `session.pane`: true when opened in a herdr pane (uses `respond` for menu cards, not `respond.driven`). */
@@ -507,7 +489,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
     if (this.supersededEsids.has(ev.esid) || this.route.supersededEsids.has(ev.esid)) return false;
     const expectedEsid = this.boundEsid ?? this.pendingEsid;
     if (ev.gen < this.gen) {
-      if (this.observe && !this.openAnswered && ev.closed !== undefined && this.initialEsid !== undefined && ev.esid === this.initialEsid) {
+      if (this.adopted && !this.openAnswered && ev.closed !== undefined && this.initialEsid !== undefined && ev.esid === this.initialEsid) {
         return true;
       }
       if (this.openMode === 'rebound' && !ev.closed && !this.panePending && expectedEsid !== undefined && ev.esid === expectedEsid) {
@@ -566,7 +548,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
 
   private isProxyRequest(requestId: string): boolean {
     if (this.proxyRequests.has(requestId)) return true;
-    if (!this.pane || this.observe || this.scannedLogProxyRequests) return false;
+    if (!this.pane || this.adopted || this.scannedLogProxyRequests) return false;
     this.scannedLogProxyRequests = true;
     for (const ev of this.kernel.events(this.sessionKey, 0)) {
       if (ev.body.t === 'request.opened' && ev.body.requireHuman === true) {
@@ -577,13 +559,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
   }
 
   private supportsRespond(isProxy = false): boolean {
-    const needed = !isProxy && (this.observe || this.pane) ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
+    const needed = !isProxy && (this.adopted || this.pane) ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
     return (this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(needed);
   }
 
   private respondCid(requestId: string, turnId?: string, esid?: string): string {
     const isProxy = this.isProxyRequest(requestId);
-    if (!isProxy && (this.observe || this.pane)) return execCid.respond(requestId);
+    if (!isProxy && (this.adopted || this.pane)) return execCid.respond(requestId);
     const meta = this.requestMeta.get(requestId);
     const openReq = (refreshTurnView(this.turns).openRequests?.() ?? []).find((r) => r.requestId === requestId);
     const openTurnId = turnId ?? meta?.turnId ?? openReq?.turnId;
@@ -602,7 +584,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
     const targetEsid = esid ?? this.requestMeta.get(requestId)?.esid ?? this.route.esid;
     return {
       gen: this.gen,
-      ...((isProxy || (!this.observe && !this.pane)) && targetEsid ? { esid: targetEsid } : {}),
+      ...((isProxy || (!this.adopted && !this.pane)) && targetEsid ? { esid: targetEsid } : {}),
       requestId,
       decision,
     };
@@ -723,7 +705,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
         fenced: this.fenced,
         resolvedEsid: (turnId, requestId) => this.resolvedEsids.get(turnReqKey(turnId, requestId)) ?? this.initialEsid,
-        ...(this.observe ? { observe: true } : {}),
+        ...(this.adopted ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
       if (this.panePending) {
@@ -749,7 +731,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         }
       }
       const fx = out.effects;
-      if (this.observe && fx.nativeId !== undefined && fx.nativeId !== known) {
+      if (this.adopted && fx.nativeId !== undefined && fx.nativeId !== known) {
         const switchedKnown = known !== undefined;
         const foreignOwner = !switchedKnown && !this.host.observedNative(this.sessionKey, fx.nativeId);
         if (switchedKnown || foreignOwner) {
@@ -789,7 +771,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       const nativeId = fx.nativeId !== undefined && !fx.nativeId.startsWith('pending:') ? fx.nativeId : undefined;
       if (fx.esid !== undefined || nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(nativeId !== undefined ? { nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
-      if (((!this.observe && !this.pane) || isRequireHumanOpen) && out.event?.body.t === 'request.opened') {
+      if (((!this.adopted && !this.pane) || isRequireHumanOpen) && out.event?.body.t === 'request.opened') {
         const reqTurnId = out.event.turnId ?? this.turns.activeTurn?.();
         this.requestMeta.set(out.event.body.requestId, { esid: ev.esid, ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}), evX: ev.x });
         this.resolvedEsids.set(turnReqKey(reqTurnId, out.event.body.requestId), ev.esid);
@@ -807,7 +789,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       const evTurnId = ev.e.turnId ?? this.turns.activeTurn?.();
       if (fx.resendRespond !== undefined) {
         const isProxy = this.isProxyRequest(fx.resendRespond.requestId);
-        if (((!this.observe && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
+        if (((!this.adopted && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
           const cid = this.respondCid(fx.resendRespond.requestId, evTurnId, ev.esid);
           if (!this.host.hasCommand(this.bid, cid)) {
             this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.resendRespond.requestId, fx.resendRespond.decision ?? { kind: 'deny', message: 'already resolved on host' }, ev.esid));
@@ -817,7 +799,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       if (fx.deny !== undefined) {
         const isProxy = this.isProxyRequest(fx.deny);
-        if (((!this.observe && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
+        if (((!this.adopted && !this.pane) || isProxy) && this.supportsRespond(isProxy)) {
           const cid = this.respondCid(fx.deny, evTurnId, ev.esid);
           if (!this.host.hasCommand(this.bid, cid)) {
             this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.deny, { kind: 'deny', message: 'the turn is already settled on the host' }, ev.esid));
@@ -828,7 +810,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         }
       }
       const observeCloseNotice =
-        this.observe && out.event?.body.t === 'notice' && out.event.body.code === 'other'
+        this.adopted && out.event?.body.t === 'notice' && out.event.body.code === 'other'
           ? parseObserveCloseNotice(out.event.body.message)
           : undefined;
       if (observeCloseNotice && !ev.closed && (observeCloseNotice.kind === 'switched' || observeCloseNotice.kind === 'unbound')) {
@@ -837,10 +819,10 @@ export class RemoteSession implements HarnessSession, BindingSession {
       // What ends an observed session for good (decision 68): it left its conversation (switched, unbound), or its
       // conversation is gone. Any other end (its terminal agent exited, the tab it was started again in closed) leaves
       // it startable again, as a pane session whose terminal UI exited: the next message opens it again.
-      const endCause = ev.closed && this.observe ? (observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice)) : undefined;
+      const endCause = ev.closed && this.adopted ? (observeCloseNotice && observeCloseNotice.kind !== 'exited' ? observeCloseNotice : (this.observeEndCause ?? observeCloseNotice)) : undefined;
       const endsObserved = endCause !== undefined && endCause.kind !== 'exited';
       const redundantObserveExit =
-        this.observe &&
+        this.adopted &&
         out.event?.body.t === 'notice' &&
         out.event.body.code === 'other' &&
         (ev.closed ? endsObserved && observeCloseNotice !== undefined : observeCloseNotice?.kind === 'switched' || observeCloseNotice?.kind === 'unbound');

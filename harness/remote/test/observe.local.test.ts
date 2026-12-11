@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { EXEC_FEATURES, type ExecEv, type ExecObserved, type HarnessEvent, type KernelContext, type ModuleCliArgs } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey, UNTRUSTED_OBSERVE_WARNING } from '../src/host.js';
-import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, formatObservedJson, observeAdapter, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
-import { executorsModule, placementMachines } from '../src/feature.js';
+import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, formatObservedJson, observeCli, observeCommand, renderObserved, reopenAdopted } from '../src/observe.js';
+import { executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
 /*
@@ -16,6 +16,8 @@ const BID = `b_${'d'.repeat(26)}`;
 const ESID = `e_${'e'.repeat(26)}`;
 const MACHINE = `m_${'f'.repeat(20)}`;
 const KEY = `observe:${MACHINE}/5b1e`;
+/** The placed adapter of box-a's observe instance: what an adopted terminal there runs on. */
+const OBSERVE_CLAUDE = '@box-a/observe-claude';
 
 const ev = (x: number, body: HarnessEvent['body'], turnId?: string): ExecEv => ({
   t: 'ev',
@@ -138,7 +140,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     const kernel = { lanes: { open: async (k: string, agent: string, opts: unknown) => void opened.push({ key: k, agent, opts }) } } as unknown as KernelContext;
     const r = await observeCommand(kernel, h.host, { op: 'adopt', ref: 'd_aaaaaaaaaa' });
     expect(r).toMatchObject({ sessionKey: key, nativeId: B });
-    expect(opened).toEqual([{ key, agent: 'observe', opts: { eager: true, resume: `${machineId}/${B}` } }]);
+    expect(opened).toEqual([{ key, agent: OBSERVE_CLAUDE, opts: { eager: true, resume: `${machineId}/${B}` } }]);
     expect(h.host.observeRows().map((row) => row.session_key)).toEqual([key]);
     expect(h.host.observeRow(observeSessionKey(machineId, B))).toBeUndefined();
 
@@ -469,10 +471,10 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     h.host.adoptObserved({ sessionKey: keyOther, machineId: mB, harness: 'observe-claude', nativeId: N_OTHER, by: 'test' });
 
     // Simulate keyLive having an active stream attached on the host.
-    const livePin = h.host.pin(keyLive, 'observe', h.host.machine('box-a')!);
+    const livePin = h.host.pin(keyLive, OBSERVE_CLAUDE, h.host.machine('box-a')!);
     h.host.attach(livePin.bid, { wake: () => {}, end: () => {}, lost: () => {} });
-    expect(h.host.hasLiveObserveSession(keyLive, 'observe')).toBe(true);
-    expect(h.host.hasLiveObserveSession(keyDrop, 'observe')).toBe(false);
+    expect(h.host.hasLiveBinding(keyLive)).toBe(true);
+    expect(h.host.hasLiveBinding(keyDrop)).toBe(false);
 
     // Simulate keyInFlight currently inside adoptObservedSession's lanes.open.
     let releaseInFlight!: () => void;
@@ -508,11 +510,11 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     await Promise.resolve();
 
     expect(reopenCalls).toEqual([
-      { key: keyDrop, agent: 'observe', opts: { eager: true, resume: `${mA}/${N_DROP}` } },
+      { key: keyDrop, agent: OBSERVE_CLAUDE, opts: { eager: true, resume: `${mA}/${N_DROP}` } },
     ]);
 
     // RemoteHarness.open rejects forgotten/ended sessions, while placeOf() preserves historical placement metadata.
-    const adapter = observeAdapter(kernel, () => h.host);
+    const adapter = placedAdapter(kernel, 'box-a', 'observe-claude', () => undefined);
     h.host.observeEnded(keyDrop, 'forgotten');
     expect(adapter.placeOf(keyDrop)).toMatchObject({ machine: 'box-a', machineId: mA, target: 'observe-claude' });
     expect(adapter.placeOf(keyEnded)).toMatchObject({ machine: 'box-a', machineId: mA, target: 'observe-claude' });
@@ -537,7 +539,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
       h.host.adoptObserved({ sessionKey: keyA, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
       h.host.adoptObserved({ sessionKey: keyB, machineId, harness: 'observe-claude', nativeId: N2, by: 'test' });
 
-      const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+      const harness = placedAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, 'box-a', 'observe-claude', () => undefined);
       const openP = harness.open({ sessionKey: keyA, generation: 1, resume: `${machineId}/${N1}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
       await Promise.resolve();
       const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
@@ -548,7 +550,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
         value: { mode: 'opened', esid: ESID, ...(withKnownNative ? { nativeId: N1 } : {}) },
       });
       const sessionA = await openP;
-      const routeA = h.host.route(h.host.bindingOf(keyA, 'observe')!.bid)!;
+      const routeA = h.host.route(h.host.bindingOf(keyA, OBSERVE_CLAUDE)!.bid)!;
       expect(routeA.nativeId).toBe(withKnownNative ? N1 : undefined);
 
       // Deliver session.bound(N2) followed by two trailing queued items for N2.
@@ -605,13 +607,13 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     const N2 = 'native-unclaimed';
     const keyA = observeSessionKey(machineId, N1);
     h.host.adoptObserved({ sessionKey: keyA, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
-    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const harness = placedAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, 'box-a', 'observe-claude', () => undefined);
     const openP = harness.open({ sessionKey: keyA, generation: 1, resume: `${machineId}/${N1}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
     await Promise.resolve();
     const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
     h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', esid: ESID, nativeId: N1 } });
     const sessionA = await openP;
-    const routeA = h.host.route(h.host.bindingOf(keyA, 'observe')!.bid)!;
+    const routeA = h.host.route(h.host.bindingOf(keyA, OBSERVE_CLAUDE)!.bid)!;
 
     h.host.event(link, {
       t: 'ev',
@@ -634,7 +636,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     const { machineId } = await enrolled(h.host, 'box-a');
     const link = new FakeLink(h.host, machineId);
     link.connect(hello());
-    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const harness = placedAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, 'box-a', 'observe-claude', () => undefined);
     const runSpec = { harness: 'observe', model: 'm', profile: 'default' };
     const follow = async (nativeId: string, gen: number) => {
       const sessionKey = observeSessionKey(machineId, nativeId);
@@ -649,7 +651,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
       const { p, cmd } = await follow(nativeId, 1);
       h.host.answer(link, { t: 'res', cid: cmd.cid, ok: true, value: { mode: 'opened', esid: ESID, nativeId } });
       const session = await p;
-      const bid = h.host.bindingOf(sessionKey, 'observe')!.bid;
+      const bid = h.host.bindingOf(sessionKey, OBSERVE_CLAUDE)!.bid;
       h.host.event(link, { t: 'ev', bid, esid: ESID, gen: 1, x: 1, e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } } as HarnessEvent, closed: { reason: message } });
       const out: HarnessEvent[] = [];
       for await (const e of session.events) out.push(e);
@@ -685,7 +687,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     const N2 = 'native-new';
     const sessionKey = observeSessionKey(machineId, N1);
     h.host.adoptObserved({ sessionKey, machineId, harness: 'observe-claude', nativeId: N1, by: 'test' });
-    const binding = h.host.pin(sessionKey, 'observe', m);
+    const binding = h.host.pin(sessionKey, OBSERVE_CLAUDE, m);
     h.host.setBinding(binding.bid, { esid: `e_${'a'.repeat(26)}`, nativeId: N1 });
     const routeBefore = h.host.route(binding.bid)!;
     expect(routeBefore.esid).toBe(`e_${'a'.repeat(26)}`);
@@ -695,14 +697,14 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     // Re-adopt under N2 (mismatched with binding.native_id = N1) with stale esid in DB + Route.
     h.host.adoptObserved({ sessionKey, machineId, harness: 'observe-claude', nativeId: N2, by: 'test-readopt' });
 
-    const bindingAfter = h.host.bindingOf(sessionKey, 'observe')!;
+    const bindingAfter = h.host.bindingOf(sessionKey, OBSERVE_CLAUDE)!;
     expect(bindingAfter.esid).toBeNull();
     expect(bindingAfter.native_id).toBeNull();
     expect(routeBefore.esid).toBeUndefined();
     expect(routeBefore.nativeId).toBeUndefined();
     expect(JSON.parse(h.host.observeRow(sessionKey)!.native_ids)).toEqual([N1, N2]);
 
-    const harness = observeAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, () => h.host);
+    const harness = placedAdapter({ db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext, 'box-a', 'observe-claude', () => undefined);
     const openP = harness.open({ sessionKey, generation: 2, resume: `${machineId}/${N2}`, run: { harness: 'observe', model: 'm', profile: 'default' } });
     await Promise.resolve();
     const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
@@ -826,7 +828,7 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     const key1 = observeSessionKey(machineId, 'nat-1');
     const key2 = observeSessionKey(machineId, 'nat-2');
     h.host.adoptObserved({ sessionKey: key1, machineId, harness: 'observe-claude', nativeId: 'nat-1', by: 'test' });
-    const b1 = h.host.pin(key1, 'observe', m);
+    const b1 = h.host.pin(key1, OBSERVE_CLAUDE, m);
     const staleEsid = `e_${'s'.repeat(26)}`;
     h.host.setBinding(b1.bid, { esid: staleEsid, nativeId: 'nat-1' });
     const route1 = h.host.route(b1.bid)!;
@@ -838,8 +840,8 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     // Attempting to re-adopt key1 onto 'nat-2' must abort before touching key1's ended_at or binding/route state.
     h.host.adoptObserved({ sessionKey: key1, machineId, harness: 'observe-claude', nativeId: 'nat-2', by: 'test' });
     expect(h.host.observeRow(key1)!.ended_at).not.toBeNull();
-    expect(h.host.bindingOf(key1, 'observe')!.esid).toBe(staleEsid);
-    expect(h.host.bindingOf(key1, 'observe')!.native_id).toBe('nat-1');
+    expect(h.host.bindingOf(key1, OBSERVE_CLAUDE)!.esid).toBe(staleEsid);
+    expect(h.host.bindingOf(key1, OBSERVE_CLAUDE)!.native_id).toBe('nat-1');
     expect(route1.esid).toBe(staleEsid);
     expect(route1.nativeId).toBe('nat-1');
   });

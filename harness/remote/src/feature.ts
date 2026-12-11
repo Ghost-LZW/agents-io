@@ -47,7 +47,8 @@ import {
 import { EnrollError, wsUrlOf, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, isObservedSubagent, UNTRUSTED_OBSERVE_WARNING, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
-import { OBSERVE_AGENT, adoptObservedSession, adoptabilityOf, chatAvailabilityOf, clearAutoAdopt, observeAdapter, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
+import { placedAdapterId } from './ids.js';
+import { adoptObservedSession, adoptabilityOf, chatAvailabilityOf, clearAutoAdopt, observeCli, observeCommand, reconcileAutoAdopt, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
@@ -66,9 +67,11 @@ import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
  *
  * Not yet (§12.3 (3)): `rename`, `aio session move-machine`, the dialer for machines that listen.
  *
- * Terminal agents (docs/design/observe-only §2.3, §8.1): it provides the agent `observe`, keeps the
- * machines' `observed` lists, answers `aio observe [follow|adopt|forget]`, and reopens the adopted
- * sessions at start (`observe.ts`).
+ * Terminal agents (docs/design/observe-only §2.3, §8.1): it keeps the machines' `observed` lists,
+ * answers `aio observe [follow|adopt|forget]`, and reopens the adopted sessions at start
+ * (`observe.ts`). An adopted terminal runs on the placed adapter of its machine's observe instance
+ * (`@<machine>/observe-claude`), as a created session runs on its target's: the adoption record says
+ * it follows a terminal, nothing else is its own.
  *
  * Session placement (docs/design/session-placement §1.2.3): it says which machines there are
  * (`ModuleInstance.placement`, the `machines` frame), from their rows, their last `hello` and their
@@ -727,15 +730,11 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       const named = host.enroll.list().find((m) => m.name === LOCAL_MACHINE_NAME && m.state !== 'revoked');
       if (named?.hostname && named.hostname !== hostname())
         kernel.log('warn', `executors: the machine named ${LOCAL_MACHINE_NAME} runs on ${named.hostname}, but ${LOCAL_MACHINE_NAME} is this host's own machine: placement shows its sessions and agents as this host's. Revoke it (aio executor revoke ${LOCAL_MACHINE_NAME}) and invite it under another name`);
-      // Provide the `observe` agent once the listener and `publicUrl` are ready, before starting the local executor or reconciling stored lists.
+      // Terminal agents are followed once the listener and `publicUrl` are ready, before starting the local executor or reconciling stored lists.
       const h = host;
-      try {
-        kernel.agents.provide?.(OBSERVE_AGENT, observeAdapter(kernel, () => h));
-        observeReady = true;
-      } catch (e) {
-        observeReady = false;
-        kernel.log('warn', `executors: terminal agents cannot be followed here: ${(e as Error).message}`);
-      }
+      // Bindings of adopted terminals from before they ran on their machine's placed adapter (the agent `observe`) move to it, esid and native id kept.
+      h.rebindAdoptions(placedAdapterId);
+      observeReady = true;
       // This machine as an executor (`executors.local`, session-placement §5.3): its herdr tabs, its terminal agents.
       if (cfg.local && listenTarget) {
         if (!localOptions) kernel.log('info', 'executors.local: this daemon cannot start aio-exec itself here, so this machine opens no herdr tabs');
@@ -749,7 +748,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
           }
         }
       }
-      // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
+      // Terminal agents adopted from the machines' lists run on their machine's observe instance, `@<machine>/<observe-instance>` (observe-only §2.3).
       if (observeReady && !kernel.stopping()) {
         reopenAdopted(kernel, h);
         reconcile();
@@ -857,8 +856,7 @@ export function placedAdapter(
   });
 }
 
-/** `@<machine>/<target>`: a placed session's adapter id. */
-export const placedAdapterId = (machine: string, target: string): string => `@${machine}/${target}`;
+export { placedAdapterId };
 
 /**
  * One question to an approved machine's executor (`q`): its answer's value, or a rejection with

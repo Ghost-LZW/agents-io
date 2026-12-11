@@ -30,6 +30,11 @@ export const newMachineId = () => `m_${randomB32(20)}`;
 /** 128 random bits (26 base32 characters, the last one carrying 2 spare bits). */
 export const newBid = () => `b_${randomB32(26)}`;
 export const newInviteCode = () => `aioi_${randomB32(26)}`;
+/**
+ * `@<machine>/<target>`: the adapter id of the sessions on a machine's executor instance `target`,
+ * a placed (created) session's and an adopted terminal agent's (on the machine's observe instance) alike.
+ */
+export const placedAdapterId = (machine: string, target: string): string => `@${machine}/${target}`;
 /** 256 random bits in base64url: a machine token's secret, or a dial token's. */
 export const newSecret = () => randomBytes(32).toString('base64url');
 

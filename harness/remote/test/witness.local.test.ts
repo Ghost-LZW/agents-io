@@ -134,8 +134,8 @@ describe('Remote Host observed witness validation (RF-19)', () => {
     // 7. Forgotten entry -> unauthorized
     const sessionKey = observeSessionKey(machineA, 'nat_ok');
     host.adoptObserved({ sessionKey, machineId: machineA, harness: 'observe-claude', nativeId: 'nat_ok', by: 'owner' });
-    host.pin(sessionKey, 'observe', host.machine('box-a')!);
-    expect(host.observeForget(sessionKey, 'observe', 'box-a')).toBe(true);
+    host.pin(sessionKey, '@box-a/observe-claude', host.machine('box-a')!);
+    expect(host.observeForget(sessionKey, 'box-a')).toBe(true);
     expect(host.isForgottenNative(machineA, 'nat_ok')).toBe(true);
     expect(host.findLiveObservedByMachineId(machineA, 'obs_ok', 'nat_ok')).toBeUndefined();
     expect(

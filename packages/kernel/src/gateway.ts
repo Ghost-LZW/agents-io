@@ -1177,7 +1177,11 @@ export class Gateway {
   private readonly embedderBuilt = new WeakSet<HarnessAdapter>();
   /** Adapters of configured agents (their cwd and instructions over the instance's). */
   private readonly agentAdapters = new Map<string, HarnessAdapter>();
-  /** Agents modules provide (`agents.provide`), by name: not in the config, on the module's adapter. */
+  /**
+   * Agents not in the config, by name, on their own adapter: those modules provide (`agents.provide`),
+   * and a placed instance a module opens a lane on directly (`lanes.open(key, '@<machine>/<target>')`,
+   * built on first use by `moduleAgent`).
+   */
   private readonly moduleAgents = new Map<string, { agent: AgentConfig; adapter: HarnessAdapter }>();
   /** `lanes.open`'s `resume`, per session: the native session a lane's first open resumes when its log names none. */
   readonly moduleResume = new Map<string, string>();
@@ -4838,10 +4842,10 @@ export class Gateway {
         if (parsePlacedInstance(name)) return withRunSettings(name, run, placedAdapter(name));
         return withRunSettings(name, run, !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run));
       },
-      // For observed sessions, an explicit `lanes.open(..., { resume })` from `adoptObservedSession` / `reopenAdopted`
-      // is authoritative over any stale `session.bound` recorded during a prior ended life of that session.
+      // For a module's lane (an adopted terminal), an explicit `lanes.open(..., { resume })` is authoritative
+      // over any stale `session.bound` recorded during a prior ended life of that session.
       resumeFor: (id) =>
-        id === 'observe'
+        provided && provided.agent === agent
           ? this.moduleResume.get(sessionKey) ?? this.nativeIdOf(sessionKey, id)
           : this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
@@ -4923,12 +4927,12 @@ export class Gateway {
   private pickAgent(sessionKey: string, wanted: string | undefined): AgentConfig {
     const c = this.o.config;
     const usable = (n: string | undefined) => (n !== undefined && c.agents[n]?.mode === 'interactive' ? c.agents[n] : undefined);
-    const provided = (wanted !== undefined ? this.moduleAgents.get(wanted) : undefined) ?? [...this.moduleAgents.values()].find((m) => sessionKey.startsWith(`${m.agent.name}:`));
-    // An observed (hand-opened) terminal session runs only on its module-provided agent, never falling through
+    const provided = (wanted !== undefined ? this.moduleAgent(wanted) : undefined) ?? this.providedOf(sessionKey);
+    // An observed (hand-opened) terminal session runs only on its module's agent, never falling through
     // to a configured or default harness (even if a previous daemon left a stale pin or modules have not started yet).
     if (this.isObservedSession(sessionKey)) {
       if (provided) return provided.agent;
-      throw new LaneUnavailableError('agent_unavailable', `session ${sessionKey} is an observed terminal session; its observe agent is not available`);
+      throw new LaneUnavailableError('agent_unavailable', `session ${sessionKey} is an observed terminal session; the module that follows it is not available`);
     }
     const pinned = this.records.agentOf(sessionKey);
     // A module's agent (`agents.provide`): named, or its sessions' key prefix; never pinned (it is not in the config).
@@ -15264,14 +15268,44 @@ ${a.summary}` }],
       if (this.lanes.get(sessionKey)?.harnessOpen() === true) return { nativeId: row.observeNative ?? '', observe: row.observe };
       return undefined;
     }
-    if (row.observeNative === undefined || ![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
+    if (row.observeNative === undefined) return undefined;
     return { nativeId: row.observeNative, observe: row.observe };
   }
 
-  /** The module agent a session runs on (`agents.provide`): its lane's agent, or its key's prefix. */
+  /**
+   * An agent that is not in the config, by name: one a module provided (`agents.provide`), or a placed
+   * instance `@<machine>/<target>` a module opens a lane on directly (an adopted terminal agent runs on
+   * its machine's observe instance): that instance's adapter, with no profile, instructions or tools.
+   */
+  private moduleAgent(name: string | undefined): { agent: AgentConfig; adapter: HarnessAdapter } | undefined {
+    if (name === undefined) return undefined;
+    const known = this.moduleAgents.get(name);
+    if (known || !parsePlacedInstance(name) || this.o.config.agents[name]) return known;
+    let adapter: HarnessAdapter;
+    try {
+      adapter = this.harness(name);
+    } catch {
+      return undefined;
+    }
+    const made = { agent: { name, harness: name, mode: 'interactive' as const, tools: false, configured: false }, adapter };
+    this.moduleAgents.set(name, made);
+    return made;
+  }
+
+  /**
+   * The module agent a session runs on: its lane's agent, its key's prefix (`agents.provide`), else
+   * for a session no host record owns that follows a terminal (an adopted one whose lane is closed),
+   * the placed instance its log was last bound to.
+   */
   private providedOf(sessionKey: string): { agent: AgentConfig; adapter: HarnessAdapter } | undefined {
-    const byLane = this.moduleAgents.get(this.laneInfo.get(sessionKey)?.agent.name ?? '');
-    return byLane ?? [...this.moduleAgents.entries()].find(([n]) => sessionKey.startsWith(`${n}:`))?.[1];
+    const byLane = this.moduleAgent(this.laneInfo.get(sessionKey)?.agent.name);
+    if (byLane) return byLane;
+    const byPrefix = [...this.moduleAgents.entries()].find(([n]) => sessionKey.startsWith(`${n}:`))?.[1];
+    if (byPrefix) return byPrefix;
+    const row = this.index.get(sessionKey);
+    if (row?.observe === undefined || row.observe.origin === 'pane' || this.hostOwned(sessionKey, row)) return undefined;
+    const bound = this.hub.snapshot(sessionKey).harness;
+    return bound && parsePlacedInstance(bound) ? this.moduleAgent(bound) : undefined;
   }
 
   /**
@@ -15281,6 +15315,11 @@ ${a.summary}` }],
    */
   private isHostDrivenSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
     if (sessionKey.startsWith('observe:') || this.providedOf(sessionKey) !== undefined) return false;
+    return this.hostOwned(sessionKey, row);
+  }
+
+  /** The durable host-ownership records of `isHostDrivenSession`. */
+  private hostOwned(sessionKey: string, row: IndexRow | undefined): boolean {
     if (this.placeRecord(sessionKey) !== undefined) return true;
     if (this.records.launchOf(sessionKey) !== undefined) return true;
     if (this.records.agentOf(sessionKey) !== undefined) return true;

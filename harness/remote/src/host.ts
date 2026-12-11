@@ -2068,8 +2068,7 @@ export class ExecutorHost {
     }
     if (row.ended_at !== null || row.forgotten_at !== null) {
       // Re-adopting an ended/forgotten session must start fresh from any stale compute binding or mismatched native id.
-      const binding = this.bindingOf(o.sessionKey, 'observe');
-      if (binding) {
+      for (const binding of this.bindingsOf(o.sessionKey)) {
         const clearNative = binding.native_id !== o.nativeId;
         this.db
           .prepare(`UPDATE module_executors_sessions SET esid = NULL${clearNative ? ', native_id = NULL' : ''} WHERE bid = ?`)
@@ -2143,14 +2142,19 @@ export class ExecutorHost {
     return undefined;
   }
 
-  /** Driven (non-observe) session on `machineId` that already owns `nativeId`, if any. */
-  drivenSessionForNative(machineId: string, nativeId: string): { sessionKey: string; live: boolean } | undefined {
-    const rows = this.db
-      .prepare("SELECT session_key, bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ? AND native_id = ? AND instance != 'observe'")
+  /** The bindings on `machineId` holding `nativeId` of sessions the host drives (no adoption record: not following a terminal). */
+  private drivenBindingsOf(machineId: string, nativeId: string): { session_key: string; bid: string }[] {
+    return this.db
+      .prepare(
+        'SELECT s.session_key, s.bid FROM module_executors_sessions s WHERE s.tenant = ? AND s.machine_id = ? AND s.native_id = ? AND NOT EXISTS (SELECT 1 FROM module_executors_observe o WHERE o.tenant = s.tenant AND o.session_key = s.session_key)',
+      )
       .all(TENANT, machineId, nativeId) as { session_key: string; bid: string }[];
+  }
+
+  /** Driven session (one that follows no terminal) on `machineId` that already owns `nativeId`, if any. */
+  drivenSessionForNative(machineId: string, nativeId: string): { sessionKey: string; live: boolean } | undefined {
     let fallback: { sessionKey: string; live: boolean } | undefined;
-    for (const r of rows) {
-      if (r.session_key.startsWith('observe:')) continue;
+    for (const r of this.drivenBindingsOf(machineId, nativeId)) {
       const sess = this.routes.get(r.bid)?.session;
       const live = sess !== undefined && (sess.processLive?.() ?? true);
       if (live) return { sessionKey: r.session_key, live: true };
@@ -2159,13 +2163,9 @@ export class ExecutorHost {
     return fallback;
   }
 
-  /** Whether any driven (non-observe) binding owning `(machineId, nativeId)` currently has an in-flight `open` command. */
+  /** Whether any driven binding owning `(machineId, nativeId)` currently has an in-flight `open` command. */
   hasDrivenPendingOpen(machineId: string, nativeId: string): boolean {
-    const rows = this.db
-      .prepare("SELECT session_key, bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ? AND native_id = ? AND instance != 'observe'")
-      .all(TENANT, machineId, nativeId) as { session_key: string; bid: string }[];
-    for (const r of rows) {
-      if (r.session_key.startsWith('observe:')) continue;
+    for (const r of this.drivenBindingsOf(machineId, nativeId)) {
       if (this.rows(r.bid, ['queued', 'sent']).some((o) => o.op === 'open')) return true;
     }
     return false;
@@ -2187,11 +2187,12 @@ export class ExecutorHost {
    * `aio observe forget`: the session's stream says it ended (`session_ended`, written through its
    * lane like the executor's events, before the lane closes the binding). False when it has no binding.
    */
-  observeForget(sessionKey: string, instance: string, machineName: string): boolean {
+  observeForget(sessionKey: string, machineName: string): boolean {
     this.observeEnded(sessionKey, 'forgotten');
-    const row = this.bindingOf(sessionKey, instance);
-    if (row) this.revokeBindingTokens(row.bid);
-    const r = row ? this.route(row.bid) : undefined;
+    const rows = this.bindingsOf(sessionKey);
+    for (const row of rows) this.revokeBindingTokens(row.bid);
+    // The binding its lane holds now (its stream carries the notice).
+    const r = rows.map((row) => this.routes.get(row.bid)).find((x) => x?.session !== undefined) ?? (rows.length ? this.route(rows.at(-1)!.bid) : undefined);
     if (!r) return false;
     this.own(r, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: `forgotten: this session no longer follows the terminal agent on ${machineName}` } });
     return true;
@@ -2202,14 +2203,34 @@ export class ExecutorHost {
     return this.db.prepare('SELECT * FROM module_executors_sessions WHERE tenant = ? AND session_key = ? AND instance = ?').get(TENANT, sessionKey, instance) as SessionRow | undefined;
   }
 
-  /** Whether an adopted observe session currently has a live attached stream on this host. */
-  hasLiveObserveSession(sessionKey: string, harness = 'observe'): boolean {
-    const candidates = harness === 'observe' ? ['observe'] : [harness, 'observe'];
-    for (const inst of candidates) {
-      const row = this.bindingOf(sessionKey, inst);
-      if (row !== undefined && this.routes.get(row.bid)?.session !== undefined) return true;
+  /** Every binding of a session, on any instance, the oldest first. */
+  bindingsOf(sessionKey: string): SessionRow[] {
+    return this.db.prepare('SELECT * FROM module_executors_sessions WHERE tenant = ? AND session_key = ? ORDER BY pinned_at, bid').all(TENANT, sessionKey) as unknown as SessionRow[];
+  }
+
+  /** Whether a session currently has a live attached stream on this host, on any instance. */
+  hasLiveBinding(sessionKey: string): boolean {
+    return this.bindingsOf(sessionKey).some((row) => this.routes.get(row.bid)?.session !== undefined);
+  }
+
+  /**
+   * Bindings of adopted sessions on an instance that is not the placed adapter of their machine's
+   * observe instance (`idOf(machine name, observe instance)`): those from before adopted terminals ran
+   * on it (the agent `observe`) move there, so a reopen finds its compute binding (esid) and native id
+   * again. Its key, log and cursor stay; a session that already has a binding there keeps that one.
+   */
+  rebindAdoptions(idOf: (machine: string, target: string) => string): void {
+    const rows = this.db
+      .prepare('SELECT s.bid, s.session_key, s.instance, o.machine_id, o.harness FROM module_executors_sessions s JOIN module_executors_observe o ON o.tenant = s.tenant AND o.session_key = s.session_key AND o.machine_id = s.machine_id WHERE s.tenant = ?')
+      .all(TENANT) as { bid: string; session_key: string; instance: string; machine_id: string; harness: string }[];
+    for (const r of rows) {
+      const m = this.enroll.machineById(r.machine_id);
+      if (!m) continue;
+      const id = idOf(m.name, r.harness);
+      if (r.instance === id || this.bindingOf(r.session_key, id)) continue;
+      this.db.prepare('UPDATE module_executors_sessions SET instance = ? WHERE bid = ?').run(id, r.bid);
+      this.log('info', `executors: ${r.session_key} now runs on ${id} (was ${r.instance})`);
     }
-    return false;
   }
 
   // ---- acks (§6.3) -------------------------------------------------------------------

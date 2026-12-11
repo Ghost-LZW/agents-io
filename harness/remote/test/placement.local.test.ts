@@ -4,18 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ExecInventoryEntry, ExecObserved, HarnessCaps, KernelContext, KernelOutcome } from '@agents-io/protocol';
-import { executorsInstance, executorsModule, placementMachines } from '../src/feature.js';
+import { EXEC_FEATURES, type ExecInventoryEntry, type ExecObserved, type HarnessCaps, type KernelContext, type KernelOutcome } from '@agents-io/protocol';
+import { executorsInstance, executorsModule, placedAdapter, placementMachines } from '../src/feature.js';
 import { LocalChild } from '../src/local.js';
-import { observeSessionKey } from '../src/host.js';
-import { observeAdapter } from '../src/observe.js';
+import { ExecutorHost, observeSessionKey } from '../src/host.js';
+import { adoptObservedSession } from '../src/observe.js';
 import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, newHost } from './helpers.js';
 
 /*
  * Where a session runs, on the host's side of its executors (feature `session.placement`,
- * docs/design/session-placement §1.2.1, §1.2.3): `placeOf` of a `remote` instance and of the
- * observe adapter, from what the host keeps (no network); the machines the executors module lists
+ * docs/design/session-placement §1.2.1, §1.2.3): `placeOf` of a `remote` instance and of an
+ * adopted terminal's (its machine's observe instance), from what the host keeps (no network); the machines the executors module lists
  * for the `machines` frame; the name `local` kept for the host's own machine.
  */
 
@@ -52,10 +52,85 @@ describe('session placement on the executors side', () => {
     const key = observeSessionKey(machineId, NATIVE);
     h.host.adoptObserved({ sessionKey: key, machineId, harness: 'observe-claude', nativeId: NATIVE, by: 'test' });
     const k = { db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext;
-    const a = observeAdapter(k, () => h.host);
+    const a = placedAdapter(k, 'local', 'observe-claude', () => undefined);
     expect(a.placeOf(key)).toEqual({ machine: 'local', machineId, hostname: 'box-a.lan', cwd: '~/src/app', target: 'observe-claude', kind: 'claude-code', self: true });
-    // Never adopted: not one of its sessions.
-    expect(a.placeOf('observe:m_x/none')).toBeUndefined();
+    // Never adopted: any session there, without a terminal's directory.
+    expect(a.placeOf('observe:m_x/none')).toEqual({ machine: 'local', machineId, hostname: 'box-a.lan', target: 'observe-claude', kind: 'claude-code', self: true });
+  });
+
+  /** A kernel the executors module runs in, recording what it provides and the lanes it opens. */
+  const adoptKernel = () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new FakeLog();
+    const provided: string[] = [];
+    const opened: { key: string; agent: string; opts: unknown }[] = [];
+    const k = {
+      id: 'executors',
+      log: () => {},
+      db,
+      events: (key: string, from?: number) => log.events(key, from ?? 0),
+      head: () => 0,
+      appendNative: () => {},
+      stopping: () => false,
+      agents: { provide: (name: string) => void provided.push(name) },
+      lanes: { has: () => false, open: async (key: string, agent: string, opts: unknown) => void opened.push({ key, agent, opts }) },
+    } as unknown as KernelContext;
+    return { k, db, provided, opened };
+  };
+
+  it('an adopted terminal runs on the placed adapter of its machine\'s observe instance: its lane\'s agent is @<machine>/<observe-instance> and no agent observe is provided; its name, version and place are any placed session\'s (decisions 56, 68) #PL-1', async () => {
+    const { k, db, provided, opened } = adoptKernel();
+    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+    const host = ExecutorHost.of(db);
+    const { machineId } = await enrolled(host, 'm1');
+    const entry: ExecObserved = { ref: 'd_aaaaaaaaaa', harness: 'observe-claude', kind: 'claude-code', nativeId: NATIVE, bound: true, live: true, startedAt: 1, cwd: '~/src/app', where: { mux: 'herdr', server: 'default', pane: 'w1:p1' }, state: 'idle', input: 'pane' };
+    new FakeLink(host, machineId).connect(
+      hello({ inventory: [{ ...inv('observe-claude', 'claude-code', 'observe'), version: 'observe-1' }], defaults: { cwd: '~' }, exec: { impl: 'aio-exec', version: '0.1.0', features: [EXEC_FEATURES.observeReliable] }, observed: [entry], observedRev: 1 }),
+    );
+    const r = await adoptObservedSession(k, host, { machine: 'm1', ref: 'd_aaaaaaaaaa', waitForBound: false });
+    const key = observeSessionKey(machineId, NATIVE);
+    expect(r).toMatchObject({ ok: true, value: { sessionKey: key } });
+    // (a) The lane opens on `@m1/observe-claude`, as a session created on that target would; nothing is provided.
+    expect(opened).toEqual([{ key, agent: '@m1/observe-claude', opts: { eager: true, resume: `${machineId}/${NATIVE}` } }]);
+    expect(provided).toEqual([]);
+    // The kernel resolves that name through the module's placement provider, as for a created session.
+    const a = inst.placement.adapterFor('m1', 'observe-claude', { cwdOf: () => undefined });
+    expect(a.id).toBe('@m1/observe-claude');
+    // (b) Its name is its target on its machine.
+    expect(a.displayName).toBe('observe-claude on m1');
+    // (c) Its version and caps are the executor's word for that instance.
+    const probed = await a.probe();
+    expect(probed).toMatchObject({ version: 'observe-1', caps: { resume: true, interrupt: true } });
+    expect(probed).not.toHaveProperty('assumed');
+    // (d) It is on m1, in its terminal's directory.
+    expect(a.placeOf?.(key)).toEqual({ machine: 'm1', machineId, hostname: 'box-a.lan', cwd: '~/src/app', target: 'observe-claude', kind: 'claude-code' });
+    // The machine going away is the same for it as for any session there.
+    expect(a.availabilityOf(key)?.state()).toBe('ready');
+  });
+
+  it('restart: a binding of an adopted terminal on the former agent observe moves to its machine\'s placed adapter with its esid and native id, and the session reopens there under its own key #RS-2', async () => {
+    const { k, db, provided, opened } = adoptKernel();
+    const host = ExecutorHost.of(db);
+    host.publicUrl = 'http://127.0.0.1:7443';
+    const { machineId } = await enrolled(host, 'm1');
+    const key = observeSessionKey(machineId, NATIVE);
+    const ESID = `e_${'e'.repeat(26)}`;
+    host.adoptObserved({ sessionKey: key, machineId, harness: 'observe-claude', nativeId: NATIVE, by: 'owner' });
+    const old = host.pin(key, 'observe', host.machine('m1')!);
+    host.setBinding(old.bid, { esid: ESID, nativeId: NATIVE });
+
+    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 }, observeAdopt: { default: 'ask', perMachine: {} } }, { pollMs: 50 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+
+    expect(host.bindingOf(key, 'observe')).toBeUndefined();
+    expect(host.bindingOf(key, '@m1/observe-claude')).toMatchObject({ bid: old.bid, esid: ESID, native_id: NATIVE });
+    await vi.waitFor(() => expect(opened).toEqual([{ key, agent: '@m1/observe-claude', opts: { eager: true, resume: `${machineId}/${NATIVE}` } }]));
+    expect(provided).toEqual([]);
+    // The adoption record stays what it was.
+    expect(host.observeRow(key)).toMatchObject({ machine_id: machineId, harness: 'observe-claude', ended_at: null, forgotten_at: null });
   });
 
   it('machines: each approved machine, ready or away since it was last seen; the kinds and driven instances, default directory and features of its last hello; its terminal agents with pane, native id, model id and adopting session, nothing else of an entry #PL-1', async () => {
