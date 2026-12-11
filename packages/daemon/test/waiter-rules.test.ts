@@ -238,8 +238,9 @@ describe('Waiter-aware IO rules (when.hasWaiter) and machines capacity CLI', () 
     const addedJson = JSON.parse(added.out) as RulesAddResult;
     expect(addedJson.rule.when).toEqual({ hasWaiter: false });
     // `--origin` is not an option of `rules add`: rules match hosted and followed sessions alike.
-    const withOrigin = await cli(['--socket', w.config.socketPath, 'rules', 'add', '--on', 'failed', '--origin', 'hosted', '--inbox']);
-    expect(withOrigin.code).not.toBe(0);
+    await expect(
+      cli(['--socket', w.config.socketPath, 'rules', 'add', '--on', 'failed', '--origin', 'hosted', '--inbox']),
+    ).rejects.toThrow(/--origin is not an option/);
 
     const listedText = await cli(['--socket', w.config.socketPath, 'rules', 'list']);
     expect(listedText.code).toBe(0);
