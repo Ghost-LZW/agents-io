@@ -21,7 +21,7 @@ import {
   type ExecEv,
   type ExecInventoryEntry,
 } from '@agents-io/protocol';
-import { filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
+import { filterExecutorEph, filterExecutorEvent, LogTurns, refreshTurnView, turnReqKey, type TurnView } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, HARNESS_KIND_ALIASES, LOCAL_MACHINE_NAME, observeSessionKey, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
@@ -679,6 +679,17 @@ export class RemoteSession implements HarnessSession, BindingSession {
         if (item.own.body.t === 'request.resolved' && refreshTurnView(this.turns).resolvedRequest?.(item.own.body.requestId, item.own.turnId) !== undefined) continue;
         if (t !== undefined) this.host.turnDone(this.bid, t);
         yield item.own;
+        continue;
+      }
+      if ('eph' in item) {
+        // A passing event (§5.4 `eph`): to the lane as its own harnesses' are (subscribers, never the log); no cursor moves.
+        const e = filterExecutorEph(item.eph, {
+          turns: refreshTurnView(this.turns),
+          dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
+          ...(this.observe ? { observe: true } : {}),
+          ...(this.pane ? { pane: true } : {}),
+        });
+        if (e) yield e;
         continue;
       }
       const { ev, jid } = item;

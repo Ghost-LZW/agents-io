@@ -3,6 +3,7 @@ import { join, sep } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
   CredentialProxy,
+  EXEC_EPH_LIMITS,
   EXEC_ERRORS,
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
@@ -28,6 +29,7 @@ import {
   type ExecAck,
   type ExecBye,
   type ExecCmd,
+  type ExecEph,
   type ExecError,
   type ExecEv,
   type ExecExecutorFrame,
@@ -174,6 +176,8 @@ export type ExecLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg
 /** What a link gives the host runtime. */
 export interface LinkPort {
   send(frame: ExecExecutorFrame): void;
+  /** Bytes the socket holds not yet sent (passing events are dropped past `EXEC_EPH_LIMITS.backpressureBytes`); absent: none. */
+  buffered?(): number;
   /** End the link (a protocol error, a stale host). */
   close(code: number, reason: string): void;
 }
@@ -294,6 +298,11 @@ export class HostRuntime {
   private replayWaiters: Array<{ bid: string; done: () => void }> = [];
   private readonly outQ: ExecExecutorFrame[] = [];
   private flushScheduled = false;
+  /** Passing events waiting for their next send (§5.4 `eph`), by binding and item (`ephKey`): the latest of each, deltas joined. */
+  private readonly ephQ = new Map<string, ExecEph>();
+  private ephTimer: NodeJS.Timeout | undefined;
+  /** Bindings that lost passing events since their last one went out: the next is sent `lossy`. */
+  private readonly ephLost = new Set<string>();
   private draining = false;
   private stopped = false;
   /**
@@ -2404,6 +2413,7 @@ export class HostRuntime {
     this.synced = false;
     this.lastSentActiveHarnesses = undefined;
     this.outQ.length = 0;
+    this.ephQ.clear();
     // Commands waiting for a replay on this link run when the next link's replay catches up.
   }
 
@@ -3707,8 +3717,9 @@ export class HostRuntime {
     ) {
       return;
     }
-    // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
-    if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
+    // Passing events (deltas, `durability: "ephemeral"`) are never journaled: they go to the host coalesced, lossy (§5.4, §6.1 class E).
+    if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return this.passing(b, ev);
+    if (this.ephQ.size) this.dropStaleEph(bid, ev);
     if (
       live &&
       this.isObserve(instance) &&
@@ -3832,6 +3843,78 @@ export class HostRuntime {
   private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor): void {
     this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
     this.scheduleFlush();
+  }
+
+  // ---- passing events (§5.4 `eph`, §6.1 class E) ----------------------------
+
+  /**
+   * Queue one passing event for the host: never journaled, never blocking a durable one. The latest of
+   * each item wins (a binding's `text.delta`s of one item and stream are joined up to
+   * `EXEC_EPH_LIMITS.deltaChars`); what waits goes out every `flushMs`, `perFlush` at a time. Dropped
+   * while the link is down or not synced, or when the host does not take them (no `eph` feature).
+   */
+  private passing(b: BindingState, ev: HarnessEvent): void {
+    if (!this.link || !this.synced || !this.hostFeatures.has(EXEC_HOST_FEATURES.eph)) return;
+    const { native: _native, src: _src, ...e } = ev;
+    const body = e.body;
+    const key = `${b.bid}\u0000${body.t}\u0000${ephItem(e) ?? ''}${body.t === 'text.delta' ? `\u0000${body.stream}` : ''}`;
+    const was = this.ephQ.get(key);
+    if (was && body.t === 'text.delta' && was.e.body.t === 'text.delta') {
+      const delta = was.e.body.delta + body.delta;
+      if (delta.length > EXEC_EPH_LIMITS.deltaChars) return void this.ephLost.add(b.bid);
+      was.e = { ...was.e, ts: e.ts, body: { ...was.e.body, delta } };
+      return;
+    }
+    if (was) this.ephQ.delete(key);
+    this.ephQ.set(key, { t: 'eph', bid: b.bid, esid: b.esid, gen: b.gen, e: { ...e, durability: 'ephemeral' } });
+    if (this.ephQ.size > EXEC_EPH_LIMITS.maxQueued) {
+      const [oldest, f] = this.ephQ.entries().next().value!;
+      this.ephQ.delete(oldest);
+      this.ephLost.add(f.bid);
+    }
+    if (!this.ephTimer) {
+      this.ephTimer = setTimeout(() => this.flushEph(), EXEC_EPH_LIMITS.flushMs);
+      this.ephTimer.unref?.();
+    }
+  }
+
+  /** A durable end makes what still waits to pass for it stale: an item's (its `item.completed`, its final text), a turn's or the binding's. */
+  private dropStaleEph(bid: string, ev: HarnessEvent): void {
+    const body = ev.body;
+    let stale: (f: ExecEph) => boolean;
+    if (body.t === 'turn.completed' || body.t === 'session.closing') stale = () => true;
+    else if (body.t === 'item.completed') stale = (f) => ephItem(f.e) === body.item.itemId;
+    // A durable text replaces what streamed of it (its deltas, its unfinished snapshot).
+    else if (body.t === 'text.snapshot') stale = (f) => f.e.body.t !== 'item.progress' && ephItem(f.e) === ephItem(ev);
+    else return;
+    for (const [key, f] of this.ephQ) if (f.bid === bid && stale(f)) this.ephQ.delete(key);
+  }
+
+  /** Send what waits to pass, `perFlush` at a time; all of it is dropped while the socket is backed up. */
+  private flushEph(): void {
+    this.ephTimer = undefined;
+    const link = this.link;
+    if (this.stopped || !link || !this.synced) return void this.ephQ.clear();
+    if ((link.buffered?.() ?? 0) > EXEC_EPH_LIMITS.backpressureBytes) {
+      for (const f of this.ephQ.values()) this.ephLost.add(f.bid);
+      return void this.ephQ.clear();
+    }
+    let sent = 0;
+    for (const [key, f] of this.ephQ) {
+      if (sent >= EXEC_EPH_LIMITS.perFlush) break;
+      this.ephQ.delete(key);
+      if (this.ephLost.delete(f.bid)) f.lossy = true;
+      if (JSON.stringify(f).length > this.maxFrame) {
+        this.ephLost.add(f.bid);
+        continue;
+      }
+      link.send(f);
+      sent += 1;
+    }
+    if (this.ephQ.size && !this.ephTimer) {
+      this.ephTimer = setTimeout(() => this.flushEph(), EXEC_EPH_LIMITS.flushMs);
+      this.ephTimer.unref?.();
+    }
   }
 
   // ---- sending ------------------------------------------------------------
@@ -4282,6 +4365,11 @@ export function flushObservedIfNeeded(
   minRev?: number,
 ): boolean {
   return runtimes.get(hostId)?.flushObservedIfNeeded(minRev) ?? false;
+}
+
+/** The item a passing event is of (`item.progress` names it in its body), if any. */
+function ephItem(e: Pick<HarnessEvent, 'body' | 'itemId'>): string | undefined {
+  return e.body.t === 'item.progress' ? e.body.itemId : e.itemId;
 }
 
 /** A journaled event as this link's host takes it (`hostFeatures`: what its `welcome` listed). */

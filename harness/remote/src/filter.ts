@@ -1,4 +1,4 @@
-import { checkCompactedBody, checkLaunchRecord, execSrc, type BodyOf, type Decision, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import { checkCompactedBody, checkLaunchRecord, execSrc, type BodyOf, type Decision, type ExecEph, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -406,6 +406,31 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
   }
   if (b.t === 'turn.completed') effects.turnDone = turnId;
   return { event: e, effects };
+}
+
+/**
+ * One passing event of an executor (§5.4 `eph`), rebuilt for the lane, or undefined: dropped. Only
+ * what the session layer keeps passing (`text.delta`, `item.progress`, a non-final `text.snapshot`:
+ * `isEphemeral`) is taken, since anything else would be logged as durable without a cursor; it
+ * carries no `native` and no `src`, and a turn's must be of a turn the log has open (as a durable
+ * event's, without the fence's notice: nothing ends here).
+ */
+export function filterExecutorEph(f: ExecEph, ctx: Pick<FilterContext, 'turns' | 'dispatched' | 'observe' | 'pane'>): HarnessEvent | undefined {
+  const { native: _native, src: _src, ...e } = f.e;
+  const b = e.body;
+  if (b.t !== 'text.delta' && b.t !== 'item.progress' && !(b.t === 'text.snapshot' && !b.final)) return undefined;
+  if (e.turnId !== undefined) {
+    if (ctx.turns.settled(e.turnId) !== undefined) return undefined;
+    if (!ctx.turns.opened(e.turnId) && !((ctx.observe || ctx.pane) && ctx.dispatched(e.turnId))) return undefined;
+  }
+  return { ...structuredClone(e), durability: 'ephemeral' };
+}
+
+/** What a passing event says the latest of, for coalescing (latest wins); undefined for a `text.delta`, which only adds. */
+export function ephKey(e: HarnessEvent): string | undefined {
+  const b = e.body;
+  if (b.t === 'text.delta') return undefined;
+  return `${b.t}\u0000${b.t === 'item.progress' ? b.itemId : (e.itemId ?? '')}`;
 }
 
 /**

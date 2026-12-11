@@ -7,7 +7,7 @@
 //   CLIENT=1          a terminal joins a native session with `fake-tui --resume <id>` (nativeClient)
 //   MODE=stubborn     ignores shutdown (and SIGTERM): the host has to kill it
 // A turn binds native session `native-<sessionKey>`. Its text: `long…` runs until interrupted;
-// `tick <count> <ms>` completes an item every <ms>, <count> times, then answers; `die` makes the program exit; an input with media blocks answers what blob.stat / blob.get say of
+// `tick <count> <ms>` completes an item every <ms>, <count> times, then answers; `progress <count>` floods a subagent's live step; `die` makes the program exit; an input with media blocks answers what blob.stat / blob.get say of
 // each ref; anything else answers `echo: <text>`.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { FakeHarness } from '@agents-io/testkit';
@@ -52,6 +52,19 @@ await serveHarness((init) => {
         t.emit({ t: 'item.completed', item: { itemId: `tick-${i}`, type: 'tool', title: `tick ${i}`, status: 'completed' } });
       }
       t.emit({ t: 'text.snapshot', text: `ticked ${count}`, final: true }, { audience: 'answer' });
+    } else if (text.startsWith('progress ')) {
+      // `progress <count>`: a subagent item whose live step is said <count> times at once (a flood of
+      // passing `item.progress`), then once more after a pause, then the item ends and the turn answers.
+      const count = Number(text.split(' ')[1]);
+      const item = { itemId: 'sub-1', type: 'subagent', title: 'Explore', status: 'in_progress', detail: { kind: 'subagent', agentType: 'Explore' } };
+      t.emit({ t: 'item.started', item });
+      const step = (i) => t.emit({ t: 'item.progress', itemId: 'sub-1', text: `step ${i}`, steps: i }, { durability: 'ephemeral', level: 'detail', audience: 'commentary' });
+      for (let i = 1; i <= count; i++) step(i);
+      await new Promise((r) => setTimeout(r, 400));
+      step(count + 1);
+      await new Promise((r) => setTimeout(r, 400));
+      t.emit({ t: 'item.completed', item: { ...item, status: 'completed' } });
+      t.emit({ t: 'text.snapshot', text: `progressed ${count}`, final: true }, { audience: 'answer' });
     } else if (text === 'die') {
       setTimeout(() => process.exit(3), 20);
       await new Promise(() => {});

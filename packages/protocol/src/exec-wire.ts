@@ -750,6 +750,36 @@ export const ExecEv = Type.Object({
 });
 export type ExecEv = Static<typeof ExecEv>;
 
+/**
+ * Executor → host, one passing event (§5.4, class E): a `text.delta` or an event the harness says is
+ * `ephemeral` (`item.progress`: a running subagent's latest step; a non-final `text.snapshot`). It has
+ * no `x`, is never journaled on either side and is never acked: the executor coalesces it per item
+ * (latest wins, deltas joined), sends it at most `EXEC_EPH_LIMITS.perFlush` per `flushMs` and drops it
+ * while the link is down, not yet synced, or backed up; `lossy` marks the first one of a binding after
+ * a drop. The host's session layer keeps it as it keeps its own harnesses' passing events (published to
+ * subscribers, a bounded ring, never in the log). Sent only to a host whose `welcome.features` lists
+ * `eph` (an older host ignores an unknown frame type anyway, but would be sent it for nothing).
+ */
+export const ExecEph = Type.Object({
+  t: Type.Literal('eph'),
+  bid: ExecBid,
+  esid: ExecEsid,
+  gen: Count,
+  e: HarnessEvent,
+  lossy: Type.Optional(Type.Literal(true)),
+});
+export type ExecEph = Static<typeof ExecEph>;
+
+/**
+ * Passing events over the link (`ExecEph`). Executor: queued frames are sent every `flushMs`, at most
+ * `perFlush` at a time; at most `maxQueued` wait (the oldest dropped past it); a binding's joined
+ * `text.delta` stops growing at `deltaChars` (the rest dropped: the item's final text comes durable);
+ * nothing is sent while the socket holds more than `backpressureBytes` unsent (what waits is dropped).
+ * Host: at most `hostPerSecond` per link are taken (the rest dropped, the link kept), and at most
+ * `hostQueued` wait per session for its lane (the oldest dropped).
+ */
+export const EXEC_EPH_LIMITS = { flushMs: 100, perFlush: 16, maxQueued: 256, deltaChars: 64 * 1024, backpressureBytes: 256 * 1024, hostPerSecond: 200, hostQueued: 64 } as const;
+
 /** `HarnessEvent.src` of an executor event: `<jid>:<bid>:<x>`, the cursor the host's log row carries (§6.3). */
 export function execSrc(jid: string, bid: string, x: number): string {
   return `${jid}:${bid}:${x}`;
@@ -1296,9 +1326,10 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `debug`/`internal`), so a host rolled back while they wait unacknowledged is safe too.
  * `observed.512`: the host accepts up to `EXEC_OBSERVED_LIMITS.maxEntries` (512) entries in
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
- * when talking to an older host that does not list it.
+ * when talking to an older host that does not list it. `eph`: the host takes passing events (`ExecEph`)
+ * and hands them to its sessions' subscribers; an executor sends them only to a host that lists it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle', eph: 'eph' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1624,12 +1655,12 @@ export type ExecBlobChunk = Static<typeof ExecBlobChunk>;
 /** Every frame type the host sends; the executor ignores others. */
 export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
 export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

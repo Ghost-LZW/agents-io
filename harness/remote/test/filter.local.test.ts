@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { execSrc, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
-import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
+import { execSrc, type ExecEph, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
+import { ephKey, filterExecutorEph, filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { FakeLog, JID } from './helpers.js';
 
 /*
@@ -31,6 +31,28 @@ const started = (turnId: string, initiator?: 'host' | 'harness') => ({ t: 'turn.
 const completed = (turnId: string, status: 'completed' | 'failed' = 'completed') => ({ t: 'turn.completed' as const, turnId, status });
 
 describe('proxy filter (host-executor §6.7)', () => {
+  it('a passing event (§5.4 eph) is taken only as the session layer keeps passing ones, of an open turn, without native or src', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: started('t1') });
+    log.append(KEY, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: started('t0') });
+    log.append(KEY, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', turnId: 't0', body: completed('t0') });
+    const c = ctx(log);
+    const eph = (e: Partial<HarnessEvent> & { body: HarnessEvent['body'] }): ExecEph => ({ t: 'eph', bid: BID, esid: ESID, gen: 1, e: { ts: 1, level: 'detail', audience: 'commentary', durability: 'ephemeral', ...e } as HarnessEvent });
+    const progress = { t: 'item.progress' as const, itemId: 'sub-1', text: 'reading', steps: 3 };
+    expect(filterExecutorEph(eph({ turnId: 't1', body: progress, native: { x: 1 }, src: 'forged' }), c)).toEqual({ ts: 1, level: 'detail', audience: 'commentary', durability: 'ephemeral', turnId: 't1', body: progress });
+    expect(filterExecutorEph(eph({ turnId: 't1', durability: 'durable', body: { t: 'text.delta', delta: 'a', stream: 'answer' } }), c)).toMatchObject({ durability: 'ephemeral' });
+    expect(filterExecutorEph(eph({ turnId: 't1', body: { t: 'text.snapshot', text: 'so far', final: false } }), c)).toBeDefined();
+    // What the log would keep as durable is never taken this way (no cursor, no fence): a final text, a notice, an item.
+    expect(filterExecutorEph(eph({ turnId: 't1', body: { t: 'text.snapshot', text: 'done', final: true } }), c)).toBeUndefined();
+    expect(filterExecutorEph(eph({ body: { t: 'notice', code: 'other', message: 'hi' } }), c)).toBeUndefined();
+    // Of a settled turn, or one the log never opened: dropped.
+    expect(filterExecutorEph(eph({ turnId: 't0', body: progress }), c)).toBeUndefined();
+    expect(filterExecutorEph(eph({ turnId: 't9', body: progress }), c)).toBeUndefined();
+    // Coalescing: the latest of an item's progress or snapshot wins; deltas only add.
+    expect(ephKey({ ts: 1, level: 'detail', audience: 'commentary', durability: 'ephemeral', body: progress })).toBe(ephKey({ ts: 2, level: 'detail', audience: 'commentary', durability: 'ephemeral', body: { ...progress, text: 'x' } }));
+    expect(ephKey({ ts: 1, level: 'detail', audience: 'answer', durability: 'ephemeral', body: { t: 'text.delta', delta: 'a', stream: 'answer' } })).toBeUndefined();
+  });
+
   it("passes an executor's launch.material rebuilt field by field: never of a turn, an unknown state dropped, a bad rev, extra fields, too many or secret names and a long message cut or dropped #PL-12", () => {
     const log = new FakeLog();
     const c = ctx(log);

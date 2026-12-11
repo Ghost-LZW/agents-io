@@ -8,6 +8,8 @@ import {
   ExecBlobChunkGet,
   ExecBye,
   ExecCapacity,
+  EXEC_EPH_LIMITS,
+  ExecEph,
   ExecEv,
   ExecHello,
   ExecObservedFrame,
@@ -53,6 +55,8 @@ export class HostLink implements LinkHandle {
   private lastRecv = Date.now();
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly inFlightRpcs = new Map<string, AbortController>();
+  /** Passing events taken in the current second (at most `EXEC_EPH_LIMITS.hostPerSecond`; the rest dropped, the link kept). */
+  private eph = { second: 0, n: 0 };
 
   constructor(
     private readonly ws: WebSocket,
@@ -160,6 +164,13 @@ export class HostLink implements LinkHandle {
       case 'ev':
         if (!this.live || !check(ExecEv, f)) return this.close(EXEC_CLOSE.protocol, 'bad ev');
         return this.host.event(this, f);
+      case 'eph': {
+        // A passing event (§5.4): lossy by design, so one over the rate, before the link is live, or that fails its schema (a newer body) is dropped, never fatal.
+        const second = Math.floor(Date.now() / 1000);
+        if (second !== this.eph.second) this.eph = { second, n: 0 };
+        if (!this.live || ++this.eph.n > EXEC_EPH_LIMITS.hostPerSecond || !check(ExecEph, f)) return;
+        return this.host.passing(this, f);
+      }
       case 'capacity':
         if (this.live && check(ExecCapacity, f)) this.host.capacity(this, f);
         return;
