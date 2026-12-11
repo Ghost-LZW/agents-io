@@ -1,4 +1,5 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
+import { ChannelProfile } from './channel.js';
 import { SessionInfo } from './client.js';
 import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, ClientKeyBounds, ClientKeyScope, ClientsKeyResult, ClientsListResult, RouteExplanation } from './host.js';
 import { ConfigFollowStatus, HostSlotsStatus } from './slots.js';
@@ -102,6 +103,8 @@ export const AdminChannel = Type.Object({
   rejected: Type.Optional(Type.Number()),
   /** Envelopes whose sender evidence was beyond this channel's evidence cap and became `none` (since start). */
   evidenceCapped: Type.Optional(Type.Number()),
+  /** Who the account is on its platform, as the channel last said (`ChannelAdapter.profile`). */
+  profile: Type.Optional(ChannelProfile),
 });
 export type AdminChannel = Static<typeof AdminChannel>;
 

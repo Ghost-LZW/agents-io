@@ -16,9 +16,9 @@ export interface ServeOptions {
 }
 
 const HOST_FRAME_TYPES = new Set([
-  'hello', 'send', 'edit', 'finalize', 'retract', 'speak', 'typing', 'reconcile', 'result', 'shutdown',
+  'hello', 'send', 'edit', 'finalize', 'retract', 'speak', 'typing', 'reconcile', 'profile', 'result', 'shutdown',
 ]);
-const OPTIONAL_METHODS = ['edit', 'finalize', 'retract', 'speak', 'typing', 'reconcile'] as const;
+const OPTIONAL_METHODS = ['edit', 'finalize', 'retract', 'speak', 'typing', 'reconcile', 'profile'] as const;
 
 /**
  * Serve an in-process adapter as a JSONL process: answers `hello`, runs
@@ -162,6 +162,8 @@ export function serveChannel(adapter: ChannelAdapter, opts: ServeOptions = {}): 
           return method('typing')(...([f.route, f.on] as never[]));
         case 'reconcile':
           return method('reconcile')(...([f.route, f.providerMessageId] as never[]));
+        case 'profile':
+          return (await method('profile')(...([f.account] as never[]))) ?? null;
       }
     }
   });

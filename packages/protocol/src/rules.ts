@@ -1,5 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
-import { ChannelPlace } from './places.js';
+import { ChannelAccountProfile, ChannelPlace } from './places.js';
 import { RequestKind, RequestRiskLevel } from './requests.js';
 import { LetterKind } from './wait.js';
 
@@ -429,6 +429,8 @@ export const RulesListResult = Type.Object(
     rules: Type.Array(IoRule),
     /** How the channel places the rules' steps name read (`ChannelPlace`): only those something is known about. */
     places: Type.Optional(Type.Array(ChannelPlace)),
+    /** Who the channel accounts these name are on their platforms (`ChannelAccountProfile`), for those that told. */
+    accounts: Type.Optional(Type.Array(ChannelAccountProfile)),
   },
   { additionalProperties: true },
 );

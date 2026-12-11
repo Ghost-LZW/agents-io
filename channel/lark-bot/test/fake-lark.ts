@@ -43,6 +43,9 @@ export class FakeLark {
   /** Every CardKit / CoT call in order, for asserting sequences. */
   readonly log: string[] = [];
   botOpenId = 'ou_bot';
+  /** The app's name and avatar `/bot/v3/info` answers. */
+  botName: string | undefined = 'Beacon';
+  botAvatar: string | undefined = 'https://cdn.example/avatar/beacon.png';
   /** Messages other users sent, as `message.get` returns them (including merged-forward children). */
   readonly foreign = new Map<string, LarkMessageItem | LarkMessageItem[]>();
   /** `${messageId}/${fileKey}` → resource bytes and headers (`messageResource.get`). */
@@ -154,7 +157,7 @@ export class FakeLark {
 
   /** Raw requests: bot info and the `message_cot` thinking bubble. */
   private async request(opts: { method: string; url: string; data?: any; params?: any }): Promise<unknown> {
-    if (opts.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: this.botOpenId } };
+    if (opts.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: this.botOpenId, ...(this.botName !== undefined ? { app_name: this.botName } : {}), ...(this.botAvatar !== undefined ? { avatar_url: this.botAvatar } : {}) } };
     const chat = /^\/open-apis\/im\/v1\/chats\/([^/]+)$/.exec(opts.url);
     if (chat && opts.method === 'GET') {
       const id = decodeURIComponent(chat[1]!);

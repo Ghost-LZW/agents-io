@@ -133,6 +133,21 @@
           },
           "evidenceCapped": {
             "type": "number"
+          },
+          "profile": {
+            "additionalProperties": true,
+            "type": "object",
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "avatarUrl": {
+                "type": "string"
+              },
+              "userId": {
+                "type": "string"
+              }
+            }
           }
         }
       }

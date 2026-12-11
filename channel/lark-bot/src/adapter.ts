@@ -6,6 +6,7 @@ import type {
   ChannelAdapter,
   ChannelCaps,
   ChannelContext,
+  ChannelProfile,
   ConversationSpec,
   EmitResult,
   HistoryScope,
@@ -331,10 +332,29 @@ export class LarkBotAdapter implements ChannelAdapter {
     }
   }
 
+  /** This app's bot as Lark has it now (`GET /open-apis/bot/v3/info`): its name, avatar and open_id. Throws on failure. */
+  private async botInfo(): Promise<{ open_id?: string; app_name?: string; avatar_url?: string }> {
+    const res = (await this.client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })) as { code?: number; msg?: string; bot?: { open_id?: string; app_name?: string; avatar_url?: string } };
+    if (res && typeof res.code === 'number' && res.code !== 0) throw new Error(`bot info: ${res.code} ${res.msg ?? ''}`.trim());
+    return res?.bot ?? {};
+  }
+
+  /** Who this bot is on Lark (`ChannelAdapter.profile`): the app's name and avatar, and its open_id. */
+  async profile(_account: string): Promise<ChannelProfile | undefined> {
+    const bot = await this.botInfo();
+    // The open_id is learnt here too when start could not (it gates @mention detection); a known one is never changed.
+    if (!this.botOpenId && bot.open_id) this.botOpenId = bot.open_id;
+    const out: ChannelProfile = {
+      ...(bot.app_name?.trim() ? { displayName: bot.app_name.trim() } : {}),
+      ...(bot.avatar_url ? { avatarUrl: bot.avatar_url } : {}),
+      ...(bot.open_id ? { userId: bot.open_id } : {}),
+    };
+    return Object.keys(out).length ? out : undefined;
+  }
+
   private async discoverBot(ctx: ChannelContext): Promise<void> {
     try {
-      const res = (await this.client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })) as { bot?: { open_id?: string } };
-      this.botOpenId = res?.bot?.open_id;
+      this.botOpenId = (await this.botInfo()).open_id;
       if (!this.botOpenId) ctx.log('warn', 'lark bot open_id not returned; @mention detection disabled (group messages are observe-only)');
     } catch (err) {
       ctx.log('warn', `lark bot discovery failed; set config.botOpenId to enable @mention detection: ${String(err)}`);

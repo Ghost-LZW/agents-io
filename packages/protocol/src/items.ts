@@ -1,6 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ITEMS_LIMIT_MAX } from './items-format.js';
-import { ChannelPlace } from './places.js';
+import { ChannelAccountProfile, ChannelPlace } from './places.js';
 import { IoNoticeUpstream } from './rules.js';
 import { LetterKind } from './wait.js';
 
@@ -183,6 +183,8 @@ export const ItemsListAnswer = Type.Object(
     hasMore: Type.Boolean(),
     /** How the channel places the items went to or came from read (`ChannelPlace`): only those something is known about. */
     places: Type.Optional(Type.Array(ChannelPlace)),
+    /** Who the channel accounts these name are on their platforms (`ChannelAccountProfile`), for those that told. */
+    accounts: Type.Optional(Type.Array(ChannelAccountProfile)),
   },
   { additionalProperties: true },
 );

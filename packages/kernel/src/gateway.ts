@@ -174,7 +174,9 @@ import {
   type BuiltChannel as CreatedChannel,
   type ChainExplanation,
   type ChainLink,
+  type ChannelAccountProfile,
   type ChannelAdapter,
+  type ChannelProfile,
   type ContactArgs,
   type ContentBlock,
   type EffectExplanation,
@@ -443,6 +445,7 @@ import { RequestWaitStore, parseGrantScope } from './request-wait.js';
 import { IoRuleEngine, IoRuleStore, type ExecutionInspection, type SessionResolveCmd } from './io-rules.js';
 import { IoItemStore } from './io-items.js';
 import { describePlaces, itemPlaces, rulePlaces, type PlaceSources } from './places.js';
+import { ChannelProfiles } from './channel-profiles.js';
 import {
   appointmentsAdd as compatAppointmentsAdd,
   appointmentsList as compatAppointmentsList,
@@ -1129,6 +1132,8 @@ export class Gateway {
   readonly records: DaemonRecords;
   /** Client frames with an op id (feature `client.opId`, INVARIANTS PR-3): their receipts are in `records`. */
   private readonly clientOps: ClientOps;
+  /** Who each channel account is on its platform (`ChannelAdapter.profile`), read and kept. */
+  private readonly channelProfiles: ChannelProfiles;
   /** The host protocol on the local socket. */
   readonly host: HostService;
   /** Test hooks (`GatewayOptions.testHooks`), when on. */
@@ -1344,6 +1349,7 @@ export class Gateway {
     this.records = new DaemonRecords({ ...db, log: (level, msg) => this.log(level, msg) });
     // PR-3: a receipt commits with the event that decided it (records share the log's connection).
     this.clientOps = new ClientOps({ store: this.records, hub: this.hub, log: (msg) => this.log('warn', msg) });
+    this.channelProfiles = new ChannelProfiles({ store: this.records, log: (level, msg) => this.log(level, msg) });
     this.hostQueue = new HostQueue({ ...db, log: (level, msg) => this.log(level, msg) });
     // PB-1: each configured backend walks its own items as `backend:<id>`, known from the start so
     // its items are kept for it. Without `backends` no consumer has a target.
@@ -3657,7 +3663,7 @@ export class Gateway {
         ...(h ? { name: h.name, callouts: h.callouts, ...(h.consumer !== undefined ? { consumer: h.consumer } : {}) } : {}),
         ...(st ? { table: { version: st.table.version, active: st.active, ...(st.suspended ? { suspended: st.suspended } : {}) } } : {}),
       },
-      channels: this.channels.map((ch) => ({ id: ch.adapter.id, account: ch.account, state: ch.state, ...(ch.error ? { error: ch.error } : {}), ...(ch.rejected ? { rejected: ch.rejected } : {}), ...(ch.evidenceCapped ? { evidenceCapped: ch.evidenceCapped } : {}) })),
+      channels: this.channels.map((ch) => ({ id: ch.adapter.id, account: ch.account, state: ch.state, ...profileField(this.channelProfiles.get(ch.adapter.id, ch.account)), ...(ch.error ? { error: ch.error } : {}), ...(ch.rejected ? { rejected: ch.rejected } : {}), ...(ch.evidenceCapped ? { evidenceCapped: ch.evidenceCapped } : {}) })),
       agents: Object.values(c.agents).map((a) => ({
         name: a.name,
         harness: a.harness,
@@ -7373,6 +7379,7 @@ ${a.summary}` }],
       );
     this.channels.push(entry);
     this.configured.set(`${ch.adapter.id}\0${ch.account}`, { id: ch.adapter.id, account: ch.account });
+    this.channelProfiles.follow(ch.adapter, ch.account, ac.signal);
     this.log('info', `channel ${ch.adapter.id} (${ch.account}) started`);
     return entry;
   }
@@ -12117,7 +12124,8 @@ ${a.summary}` }],
     const denied = this.requireOwnerOrHost(origin, 'rules.list');
     if (denied) return denied;
     const rules = this.ioRules.list(opts);
-    return { ok: true, value: { rules, places: describePlaces(rulePlaces(rules), this.placeSources) } };
+    const keys = rulePlaces(rules);
+    return { ok: true, value: { rules, places: describePlaces(keys, this.placeSources), accounts: this.channelProfiles.list(keys) } };
   }
 
   /** What `ChannelPlace`s are read from (`places.ts`): the inputs received, the conversations deliveries learned, the identity maps. */
@@ -13474,7 +13482,8 @@ ${a.summary}` }],
         const standing = this.checkSessionOwnerStanding(S);
         if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
         const rules = this.ioRules.listForSession(S, raw.includeAll === true ? { includeAll: true } : undefined);
-        return { ok: true, value: { rules, places: describePlaces(rulePlaces(rules), this.placeSources) } };
+        const keys = rulePlaces(rules);
+        return { ok: true, value: { rules, places: describePlaces(keys, this.placeSources), accounts: this.channelProfiles.list(keys) } };
       }
       case 'rules.add': {
         if (!check(RulesAddArgs, raw)) return badSchema(RulesAddArgs, raw);
@@ -14861,7 +14870,8 @@ ${a.summary}` }],
   itemsList(q: ItemsListQuery, origin: Origin): Outcome {
     const r = this.ioItems.list(origin, q);
     if (!r.ok) return r;
-    return { ok: true, value: { ...r.value, places: describePlaces(itemPlaces(r.value.items), this.placeSources) } };
+    const keys = itemPlaces(r.value.items);
+    return { ok: true, value: { ...r.value, places: describePlaces(keys, this.placeSources), accounts: this.channelProfiles.list(keys) } };
   }
 
   /** Subscribe to live IO item record updates (owner/host only, feature `io.items`). */
@@ -19797,6 +19807,12 @@ function formatStartedLine(row: IndexRow, placement: Placement | undefined): str
   const lm = o.launchMaterial ?? (row.launch?.state === 'applied' && row.launch.rev ? { v: 1, rev: row.launch.rev } : undefined);
   if (lm) parts.push(`launch material ${lm.rev}`);
   return `Started: ${parts.join(' · ')}`;
+}
+
+/** A status channel's `profile`, from what its account last said (none before it said anything). */
+function profileField(p: ChannelAccountProfile | undefined): { profile?: ChannelProfile } {
+  if (!p) return {};
+  return { profile: { ...(p.displayName ? { displayName: p.displayName } : {}), ...(p.avatarUrl ? { avatarUrl: p.avatarUrl } : {}), ...(p.userId ? { userId: p.userId } : {}) } };
 }
 
 function isBackendOrigin(origin: Origin): boolean {

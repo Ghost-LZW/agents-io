@@ -229,6 +229,24 @@ export const SendResult = Type.Object({
 });
 export type SendResult = Static<typeof SendResult>;
 
+/**
+ * Who a channel account is on its platform (`ChannelAdapter.profile`): the bot or person the deployment sends and
+ * receives as there, as the platform has it now (a Lark app's name, avatar and open_id from `/bot/v3/info`). What a
+ * client shows for the account; the config's `account` stays the id and the fallback.
+ */
+export const ChannelProfile = Type.Object(
+  {
+    /** Its name on the platform. */
+    displayName: Type.Optional(Type.String()),
+    /** An https URL of its avatar image. */
+    avatarUrl: Type.Optional(Type.String()),
+    /** Its own user id on the platform (a Lark bot's open_id, the user id an account is signed in as). */
+    userId: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ChannelProfile = Static<typeof ChannelProfile>;
+
 /** What `ChannelAdapter.createConversation` makes. */
 export interface ConversationSpec {
   operationId: string;
@@ -319,6 +337,13 @@ export interface ChannelAdapter {
    * platform's dedup where it has one). Rejects for platform errors (a missing permission).
    */
   createConversation?(account: string, spec: ConversationSpec): Promise<{ conversationId: string }>;
+  /**
+   * Who `account` is on the platform now (`ChannelProfile`), read from the platform. The host asks once the channel
+   * started and again every so often, keeps the last answer (across restarts too) and shows it wherever the account
+   * is named; a rejection or `undefined` keeps what it had. Never asked for anything else: no routing or identity
+   * decision reads it.
+   */
+  profile?(account: string): Promise<ChannelProfile | undefined>;
   /** After restart: is a previously sent (streaming) message still editable? */
   reconcile?(route: ReplyRoute, providerMessageId: string): Promise<'alive' | 'gone'>;
   /**
