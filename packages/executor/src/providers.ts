@@ -668,7 +668,28 @@ function httpWhy(a: FetchAnswer | undefined, what: string): string {
   return `${what}: HTTP ${a.status}${msg ? ` (${String(msg).slice(0, 160)})` : ''}`;
 }
 
-function modelsFromBody(body: string | undefined): ProviderModel[] | undefined {
+/** A token count as an endpoint says one: a positive integer, at most 100M. */
+const tokens = (v: unknown): number | undefined => {
+  const n = typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v) : v;
+  return typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 100_000_000 ? n : undefined;
+};
+
+/**
+ * A listed model's window and answer size, as the endpoint says them: Anthropic's `max_input_tokens`
+ * and `max_tokens`; a gateway's `context_length` (OpenRouter), `context_window`, `max_context_length`,
+ * `max_model_len` (vLLM), `input_token_limit` (Gemini); `max_output_tokens`, `max_completion_tokens`,
+ * `output_token_limit`, `top_provider.max_completion_tokens`. Nothing guessed from the name.
+ */
+export function modelLimitsOf(m: Record<string, unknown>): { contextWindow?: number; maxOutputTokens?: number } {
+  const top = isObject(m.top_provider) ? m.top_provider : {};
+  const limits = isObject(m.limits) ? m.limits : {};
+  const first = (...vs: unknown[]) => vs.map(tokens).find((x) => x !== undefined);
+  const contextWindow = first(m.max_input_tokens, m.maxInputTokens, m.context_window, m.contextWindow, m.context_length, m.max_context_length, m.max_model_len, m.input_token_limit, m.inputTokenLimit, limits.max_input_tokens, limits.context_window, top.context_length);
+  const maxOutputTokens = first(m.max_tokens, m.max_output_tokens, m.maxOutputTokens, m.max_completion_tokens, m.output_token_limit, m.outputTokenLimit, limits.max_output_tokens, limits.max_tokens, top.max_completion_tokens);
+  return { ...(contextWindow !== undefined ? { contextWindow } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) };
+}
+
+export function modelsFromBody(body: string | undefined): ProviderModel[] | undefined {
   try {
     const j = JSON.parse(body ?? '') as { data?: unknown; models?: unknown };
     const list = Array.isArray(j.data) ? j.data : Array.isArray(j.models) ? j.models : undefined;
@@ -680,7 +701,8 @@ function modelsFromBody(body: string | undefined): ProviderModel[] | undefined {
         const id = str(m.id) ?? str(m.name) ?? str(m.slug);
         if (!id) continue;
         const name = str(m.display_name) ?? str(m.displayName);
-        out.push({ id, ...(name && name !== id ? { name } : {}) });
+        const { contextWindow, maxOutputTokens } = modelLimitsOf(m);
+        out.push({ id, ...(name && name !== id ? { name } : {}), ...(contextWindow !== undefined ? { contextWindow } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) });
       }
     }
     return out.slice(0, 500);
@@ -1526,6 +1548,8 @@ interface Asked {
  */
 export class ProviderService {
   private readonly asked = new Map<string, Asked>();
+  /** The last models each provider listed, by its id, whatever changed since (a launch reads it, never waits). */
+  private readonly lastModels = new Map<string, ProviderModels>();
   private homesSeen: string | undefined;
   private homesListener: ((found: readonly FoundProvider[]) => void) | undefined;
 
@@ -1565,6 +1589,7 @@ export class ProviderService {
       const entry: Asked = { at: a?.at ?? 0, ...(a?.value ? { value: a.value } : {}) };
       entry.running = askProvider(p).then((v) => {
         entry.value = v;
+        if (v.models.state === 'ok') this.lastModels.set(p.report.id, v.models);
         entry.at = Date.now();
         delete entry.running;
       });
@@ -1598,6 +1623,21 @@ export class ProviderService {
       }
     });
     return JSON.stringify([r.id, times, r.access, r.keyFrom ?? null, r.baseUrl ?? null, r.broken ?? null]);
+  }
+
+  /**
+   * The provider a session of instance `instance` (of kind `kind`) starts with, as found now, with the
+   * models it listed last (never asked here: a launch does not wait; a provider not asked yet is asked
+   * now, for the next one): the one its run names, else the one that instance's own launch uses, else
+   * the kind's default.
+   */
+  forLaunch(kind: string, instance: string, id: string | undefined): { found: FoundProvider; models?: ProviderModels } | undefined {
+    const all = this.find().filter((p) => p.report.kind === kind);
+    const found = id !== undefined ? all.find((p) => p.report.id === id) : (all.find((p) => p.report.usedBy?.includes(`instance:${instance}`)) ?? all.find((p) => p.report.default));
+    if (!found) return undefined;
+    const models = this.lastModels.get(found.report.id);
+    if (!models && !this.asked.get(this.keyOf(found))?.running) void this.list({ id: found.report.id }).catch(() => undefined);
+    return { found, ...(models ? { models } : {}) };
   }
 
   /** `providers.candidates`: the files and homes here that could be added, each as it would be as a provider. */

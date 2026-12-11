@@ -69,6 +69,7 @@ import {
   filterLaunchFlags,
   formatAddress,
   parseModelContextWindow,
+  sessionProviderWindow,
   recordRestoreError,
   redactLine,
   restoreDetached,
@@ -17407,6 +17408,47 @@ ${a.summary}` }],
    * 6. Omitted when no entitled source knows the window.
    */
   private resolveContextUsage(
+    sessionKey: string,
+    row: IndexRow | undefined,
+    placement: Placement | undefined,
+  ): ContextUsage | undefined {
+    const found = this.resolveContextUsageFound(sessionKey, row, placement);
+    if (!found) return found;
+    // The window the session's provider lists for its model (decision 84, `ProviderModel.contextWindow`) is
+    // where its endpoint refuses: a bigger one from a marker (`[1m]`) or the harness's belief is not the real one.
+    const fromProvider = this.providerContextWindow(sessionKey, row, placement);
+    if (fromProvider !== undefined && (found.limit === undefined || fromProvider < found.limit)) return { ...found, limit: fromProvider, limitSource: 'model' };
+    return found;
+  }
+
+  private readonly providersWarmAt = new Map<string, number>();
+
+  /**
+   * The context window a session's provider lists for its model, from the providers its machine
+   * reported last (asked, at most once a minute, when none were): its run's provider, else the one its
+   * instance starts with, else its kind's default there. Undefined when unknown.
+   */
+  private providerContextWindow(sessionKey: string, row: IndexRow | undefined, placement: Placement | undefined): number | undefined {
+    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    const rawKind = placement?.harness?.kind ?? row?.kind;
+    const model = placement?.modelId ?? row?.modelId ?? placement?.model;
+    if (!rawKind || !model) return undefined;
+    const seen = this.seenProviders(machine);
+    if (!seen) {
+      const at = this.providersWarmAt.get(machine) ?? 0;
+      if (Date.now() - at > 60_000 && (this.execFeaturesOf(machine) ?? []).includes(EXEC_FEATURES.providers)) {
+        this.providersWarmAt.set(machine, Date.now());
+        void this.providersOf(machine, 0).catch(() => undefined);
+      }
+      return undefined;
+    }
+    const instance = placement?.harness?.instance;
+    const target = instance !== undefined ? (parsePlacedInstance(instance)?.target ?? instance) : undefined;
+    const provider = this.runOverride(sessionKey).provider;
+    return sessionProviderWindow(seen.providers, { kind: rawKind, model, ...(provider !== undefined ? { provider } : {}), ...(target !== undefined ? { instance: target } : {}) });
+  }
+
+  private resolveContextUsageFound(
     sessionKey: string,
     row: IndexRow | undefined,
     placement: Placement | undefined,

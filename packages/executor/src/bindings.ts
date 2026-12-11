@@ -90,6 +90,7 @@ import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js
 import { conformExecEv } from './wire-conform.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { findProviders, providerContextOf, providerLaunch, providerServiceFor, type ProviderService } from './providers.js';
+import { withClaudeWindow } from './model-window.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
@@ -2698,9 +2699,19 @@ export class HostRuntime {
 
   /** `planOpen` with the run's provider applied (feature `run.provider`): found again in this machine's files now. */
   private planOpen(body: Parameters<typeof planOpen>[0]): ReturnType<typeof planOpen> {
-    const plan = planOpen(body, this.cfg);
-    if (!plan.ok || plan.value.args.run.provider === undefined) return plan;
-    return withProvider(plan.value, providerLaunch(plan.value.args.run.provider, providerContextOf(this.cfg, this.stateDir, this.env)), body.pane !== undefined);
+    const first = planOpen(body, this.cfg);
+    const plan = !first.ok || first.value.args.run.provider === undefined ? first : withProvider(first.value, providerLaunch(first.value.args.run.provider, providerContextOf(this.cfg, this.stateDir, this.env)), body.pane !== undefined);
+    if (!plan.ok || plan.value.instance.mode === 'observe' || plan.value.instance.kind !== 'claude-code') return plan;
+    // A gateway model Claude Code does not know: the window its provider lists, so it compacts before the gateway refuses.
+    const { instance, args } = plan.value;
+    let provider: ReturnType<ProviderService['forLaunch']>;
+    try {
+      provider = this.providers().forLaunch('claude-code', instance.name, args.run.provider);
+    } catch {
+      return plan;
+    }
+    const run = withClaudeWindow({ kind: instance.kind, run: args.run, instanceEnv: instance.env, ...(provider ? { provider } : {}) });
+    return run === args.run ? plan : { ok: true, value: { instance, args: { ...args, run } } };
   }
 
   /** The service of this executor's providers (feature `providers`). */

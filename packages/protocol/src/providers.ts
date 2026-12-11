@@ -1,4 +1,5 @@
 import { secretLooking } from './model-source.js';
+import { parseModelContextWindow } from './events.js';
 import type { HarnessSetting, HarnessSettingsSchema, SettingsDefaults } from './harness-settings.js';
 
 /*
@@ -63,6 +64,14 @@ export interface ProviderModel {
   description?: string;
   /** The model an alias resolves to there, when the menu says (`opus` → `claude-opus-…`). */
   resolved?: string;
+  /**
+   * The most input tokens a request to it may carry, as the endpoint says (`max_input_tokens`, or a
+   * gateway's `context_length` / `context_window` / `max_model_len`): the window the endpoint refuses
+   * past, whatever a marker on the id (`[1m]`) makes the harness believe.
+   */
+  contextWindow?: number;
+  /** The most tokens one answer may have, as the endpoint says (`max_tokens`, `max_output_tokens`, `max_completion_tokens`). */
+  maxOutputTokens?: number;
 }
 
 /** The models a provider lists, as asked on the machine. */
@@ -430,3 +439,83 @@ export function defaultsKeys(d: SettingsDefaults | undefined, kind: string): str
   }
   return out;
 }
+
+// ---- a model's window as its provider says it --------------------------------------------------------
+
+/** A model id without its bracketed window marker (`seed-m15[1m]` → `seed-m15`). */
+export function withoutWindowMarker(model: string): string {
+  return model.replace(/\s*\[\s*\d+(?:\.\d+)?\s*[km]\s*\]\s*/gi, '').trim();
+}
+
+/**
+ * The entry of a provider's listing a model id names: the same id (its window marker left out), else
+ * one whose last `/` part is the same (a gateway's namespace, `anthropic-compat/<id>`, either way);
+ * the window of several such is the smallest. Undefined when the listing does not name it.
+ */
+export function providerModelOf(models: Pick<ProviderModels, 'ids'> | undefined, model: string | undefined): ProviderModel | undefined {
+  if (!model || !models?.ids?.length) return undefined;
+  const base = withoutWindowMarker(model);
+  if (!base) return undefined;
+  const lower = base.toLowerCase();
+  const exact = models.ids.find((m) => m.id === base) ?? models.ids.find((m) => withoutWindowMarker(m.id).toLowerCase() === lower);
+  if (exact) return exact;
+  const tail = (id: string) => withoutWindowMarker(id).toLowerCase().split('/').pop() ?? '';
+  const t = tail(base);
+  const same = models.ids.filter((m) => tail(m.id) === t);
+  if (!same.length) return undefined;
+  const windows = same.map((m) => m.contextWindow).filter((w): w is number => w !== undefined);
+  const outs = same.map((m) => m.maxOutputTokens).filter((w): w is number => w !== undefined);
+  return { ...same[0]!, ...(windows.length ? { contextWindow: Math.min(...windows) } : {}), ...(outs.length ? { maxOutputTokens: Math.min(...outs) } : {}) };
+}
+
+/** The context window a provider's endpoint says for a model id; undefined when it says none. */
+export function providerWindowOf(models: Pick<ProviderModels, 'ids'> | undefined, model: string | undefined): number | undefined {
+  return providerModelOf(models, model)?.contextWindow;
+}
+
+/**
+ * A model id whose window marker says more than its provider takes (`seed-m15[1m]` on an endpoint
+ * that takes 200k): the harness believes the marker and compacts too late, so the endpoint refuses
+ * first. `fixed` is the id without the marker. Undefined when there is no marker, the provider says
+ * no window, or the marker is within it.
+ */
+export function windowMarkerTooBig(models: Pick<ProviderModels, 'ids'> | undefined, model: string | undefined): { marker: number; window: number; fixed: string } | undefined {
+  const marker = parseModelContextWindow(model);
+  if (marker === undefined) return undefined;
+  const window = providerWindowOf(models, model);
+  if (window === undefined || marker <= window) return undefined;
+  return { marker, window, fixed: withoutWindowMarker(model!) };
+}
+
+/**
+ * The window a session's provider lists for its model: the provider its run names, else the one its
+ * instance starts with (`usedBy`), else its kind's default on that machine. Undefined when unknown.
+ */
+export function sessionProviderWindow(providers: readonly MachineProvider[] | undefined, s: { kind: string; model: string | undefined; provider?: string; instance?: string }): number | undefined {
+  if (!providers?.length || !s.model) return undefined;
+  const kind = s.kind === 'acp' ? 'agy' : s.kind;
+  const ofKind = providers.filter((p) => p.kind === kind);
+  const p =
+    (s.provider !== undefined ? ofKind.find((x) => x.id === s.provider) : undefined) ??
+    (s.instance !== undefined ? ofKind.find((x) => x.usedBy?.includes(`instance:${s.instance}`)) : undefined) ??
+    ofKind.find((x) => x.default);
+  return providerWindowOf(p?.models, s.model);
+}
+
+/** Claude Code's own aliases (its `--model` takes them; a gateway maps them with `ANTHROPIC_DEFAULT_<ALIAS>_MODEL`). */
+const CLAUDE_ALIAS = /^(opus|sonnet|haiku|fable|best|default|opusplan)$/i;
+
+/**
+ * Whether Claude Code knows a model's window by itself: one of its own aliases, or a `claude-…` id
+ * (its catalog, a cloud's `anthropic.claude-…`). Any other id (a gateway's model) it takes at a
+ * default window unless told (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads only for such ids).
+ */
+export function claudeCodeKnowsModel(model: string): boolean {
+  const base = withoutWindowMarker(model).toLowerCase();
+  if (!base || CLAUDE_ALIAS.test(base)) return true;
+  // A namespaced id (`anthropic-compat/claude-…`) is a gateway's own name: Claude Code does not read it as its model.
+  return /^(claude-|(?:[a-z]{2,4}\.)?anthropic\.claude-)/.test(base);
+}
+
+/** The variable that tells Claude Code the window of a model it does not know. */
+export const CLAUDE_WINDOW_ENV = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
