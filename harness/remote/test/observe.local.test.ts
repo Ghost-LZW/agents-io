@@ -103,6 +103,19 @@ describe('an observe binding on the host (observe-only §2.3)', () => {
       by: { kind: 'harness', id: `executor:${MACHINE}` },
     });
   });
+
+  it('preserves by { kind: human, where: terminal } on a pane binding’s request.resolved too: a person answered in the terminal (decision 68)', () => {
+    const pane: FilterContext = { ...ctx(new FakeLog(), false), pane: true };
+    const resolvedBody = {
+      t: 'request.resolved' as const,
+      requestId: 'q:fk:call_1',
+      decision: { kind: 'answer' as const, answers: { q0: 'Option A' } },
+      by: { kind: 'human' as const, id: 'spoofed-principal', via: 'spoofed-via', where: 'terminal' },
+    };
+    const body = filterExecutorEvent(ev(1, resolvedBody), JID, pane).event?.body as { by: unknown };
+    expect(body).toMatchObject({ t: 'request.resolved', requestId: 'q:fk:call_1', decision: { kind: 'answer', answers: { q0: 'Option A' } } });
+    expect(body.by).toEqual({ kind: 'human', where: 'terminal' });
+  });
 });
 
 describe('adopting a terminal agent the host already follows (observe-only §2.3)', () => {

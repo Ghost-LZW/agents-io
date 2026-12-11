@@ -249,9 +249,9 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
         else delete b.reason;
       }
       const rawBy = b.by as { kind?: unknown; where?: unknown } | string | null | undefined;
-      if (ctx.observe && rawBy && typeof rawBy === 'object' && rawBy.kind === 'human' && rawBy.where === 'terminal') {
-        // Observed terminal transcript recorded a person answering a question/approval in the terminal:
-        // preserve `{ kind: 'human', where: 'terminal' }`, stripping any `id` or `via` so executors cannot spoof principals.
+      if ((ctx.observe || ctx.pane) && rawBy && typeof rawBy === 'object' && rawBy.kind === 'human' && rawBy.where === 'terminal') {
+        // An observed or pane-hosted binding reads a terminal transcript, which recorded a person answering a question/approval
+        // in the terminal: preserve `{ kind: 'human', where: 'terminal' }`, stripping any `id` or `via` so executors cannot spoof principals.
         b.by = { kind: 'human', where: 'terminal' };
       } else if (b.decision === null && (rawBy === 'runtime_cancelled' || rawBy === 'timeout')) {
         // Withdrawn / expired without a decision: preserve the non-principal literal so it resolves as withdrawn, never as answered (HX-11).
