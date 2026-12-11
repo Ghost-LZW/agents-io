@@ -2306,7 +2306,6 @@ export class Gateway {
         b.state === 'stalled' &&
         e.ts >= this.startedAt &&
         this.isOurSession(e.sessionKey) &&
-        (this.isObservedSession(e.sessionKey) || e.sessionKey.startsWith('observe:')) &&
         !this.hasActiveWaitCovering(e.sessionKey, e.seq, 'needs_you')
       ) {
         this.dispatchSessionNotice({
