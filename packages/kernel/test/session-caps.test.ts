@@ -178,4 +178,22 @@ describe('session caps derivation', () => {
     });
     expect(startup).not.toHaveProperty('efforts');
   });
+
+  it('a terminal a person opened (no origin) or resumed by hand goes by its paneCaps as one the host started does; read only stays frozen; no paneCaps (an older executor) none #CL-1 #PL-4', () => {
+    const paneCaps = { modelSwitch: 'turn' as const, effortSwitch: 'turn' as const, efforts: ['low', 'medium', 'high'], compact: '/compact', plan: true };
+    const observed = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', paneCaps }) });
+    expect(observed).toMatchObject({ input: 'limited', readOnly: false, observed: true, modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'medium', 'high'], compact: true, plan: true });
+    expect(errors(SessionCaps, observed)).toEqual([]);
+    // The same declaration with origin: pane gives the same caps (one kind of session, decision 68).
+    const hosted = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'screen', interrupt: 'keys', origin: 'pane', paneCaps }) });
+    expect({ ...hosted }).toEqual({ ...observed });
+    // Read only: nothing applies, whatever it declares.
+    const readOnly = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'none', paneCaps }) });
+    expect(readOnly).toMatchObject({ readOnly: true, modelSwitch: 'none', effortSwitch: 'none', compact: false, plan: false });
+    expect(readOnly).not.toHaveProperty('efforts');
+    // Taken over: none.
+    expect(deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', paneCaps }), takeover: true })).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none' });
+    // An older executor's observed terminal says no paneCaps: frozen.
+    expect(deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane' }) })).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none' });
+  });
 });

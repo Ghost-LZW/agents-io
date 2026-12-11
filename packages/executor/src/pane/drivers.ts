@@ -417,6 +417,11 @@ export function paneDriverFor(kind: string): PaneDriver | undefined {
   return (PANE_DRIVERS as Readonly<Record<string, PaneDriver | undefined>>)[kind];
 }
 
+/** The driver of a terminal UI by its screen grammar (an observed terminal's kind): `agy` is the terminal `acp` one. */
+export function paneDriverForScreen(kind: ScreenKind): PaneDriver {
+  return kind === 'agy' ? acpDriver : kind === 'codex' ? codexDriver : claudeDriver;
+}
+
 export function paneDriverKinds(): PaneDriverKind[] {
   return Object.keys(PANE_DRIVERS) as PaneDriverKind[];
 }

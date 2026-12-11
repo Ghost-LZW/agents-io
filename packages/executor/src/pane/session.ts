@@ -29,16 +29,11 @@ import { answerLaunchPrompt, harnessLabel, PaneCards, textNamesDir, type CardsPa
 import {
   attachDirOf,
   attachmentStager,
-  checkPaneIdleEmpty,
-  delayFor,
   ensureAttachDir,
   fingerprint,
-  holdsOurs,
-  INPUT_PACE,
   PaneInput,
   renderInputWithAttachments,
   STAGED_KINDS,
-  slashOf,
   type InputPace,
   type InputState,
 } from '../observe/input.js';
@@ -71,8 +66,8 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  *
  * Once up, transcripts are tailed through the driver's parser with `ObsCursor` tracking, typed
  * inputs go through `PaneInput` (staging attachments by copy `0600` into `<attachmentsDir>`), and
- * pre-turn `model` / `effort` / `mode` changes invoke `driver.controlCommands` via
- * `runControlCommand()` when supported.
+ * pre-turn `model` / `effort` / `mode` changes are typed as `driver.controlCommands` by the same
+ * `PaneInput` (`applyRun`), as for an observed terminal: whoever started it, the terminal is one kind.
  */
 
 /** The executor-internal open option of a pane open (the host cannot send `options`). */
@@ -81,7 +76,6 @@ export const PANE_OPTION = 'paneHost';
 export const PANE_VERSION = 'pane-1';
 
 const SENT_CAP = 16_384;
-const CONTROL_VALUE_RE = /^[A-Za-z0-9._:@/+=-]{1,128}$/;
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) =>
   Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
@@ -685,11 +679,6 @@ export class PaneSession implements HarnessSession {
   private readFrom: number | 'end' = 0;
   private humanTyped = false;
   private lastActivityAt = Date.now();
-  private currentModel: string | undefined;
-  private currentEffort: string | undefined;
-  private currentMode: string | undefined;
-  private planExitNoticed = false;
-  private controlReceipt: { slash: string; sawCommand: boolean; sawStdout: boolean } | undefined;
 
   constructor(private readonly o: SessionOptions) {
     this.driver = o.driver;
@@ -707,9 +696,6 @@ export class PaneSession implements HarnessSession {
     this.where = o.tab ? paneWhere(o.server, o.tab.pane, o.tab) : 'a new herdr tab';
     this.again = o.again;
     if (o.again !== undefined) this.uuid = o.again;
-    this.currentModel = o.args.run.model || undefined;
-    this.currentEffort = o.args.run.effort || undefined;
-    this.currentMode = o.args.run.mode ?? 'default';
     let real = o.args.cwd;
     try {
       real = realpathSync(o.args.cwd);
@@ -742,6 +728,11 @@ export class PaneSession implements HarnessSession {
       ...(stage ? { stageAttachment: stage } : {}),
       ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
       ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
+      ...(this.driver.controlCommands ? { controls: this.driver.controlCommands } : {}),
+      drain: () => {
+        this.openTail();
+        this.drain();
+      },
     });
     this.cards = new PaneCards({
       kind: this.kind,
@@ -888,106 +879,6 @@ export class PaneSession implements HarnessSession {
     return this.again !== undefined && this.phase === 'pending';
   }
 
-  private async runControlCommand(cmd: string): Promise<void> {
-    const pane = this.phase === 'ready' && !this.closing && !this.done ? this.paneHandle() : undefined;
-    if (!pane) throw coded('input_unavailable', `read only: type in ${this.where}`);
-    if (this.input.busy) throw coded('agent_blocked', `our earlier message is still being delivered to ${this.where}`);
-    const inputPace: InputPace = { ...INPUT_PACE, ...this.o.deps.inputPace };
-    const began = Date.now();
-    const budgetMs = this.o.deps.inputPace?.startBudgetMs ?? INPUT_PACE.startBudgetMs;
-    const check = await checkPaneIdleEmpty(this.kind, pane, {
-      interactive: true,
-      began,
-      startBudgetMs: budgetMs,
-      unknownRetries: inputPace.unknownRetries,
-      unknownRetryMs: inputPace.unknownRetryMs,
-      feedbackDismissMs: inputPace.feedbackDismissMs,
-      closed: () => this.closing || this.done,
-    });
-    const why = check?.why ?? ((await pane.holds()) ? undefined : `${this.where}: it no longer holds the agent this session follows`);
-    if (why) {
-      this.input.armReady();
-      throw coded('agent_blocked', why);
-    }
-    if (this.closing || this.done) throw coded('input_unavailable', `the session closed before ${cmd} ran in ${this.where}`);
-    if (Date.now() - began > budgetMs) {
-      this.input.armReady();
-      throw coded('agent_blocked', `${this.where}: control command ${cmd} exceeded start budget before pasting`);
-    }
-    const pasted = await pane.paste(cmd);
-    await sleep(delayFor(cmd, inputPace));
-    if (this.closing || this.done) throw coded('input_unavailable', `the session closed before ${cmd} ran in ${this.where}`);
-    const raw = await pane.read(SCREEN_LINES);
-    const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
-    if (!pasted || sc.kind !== 'idle' || !holdsOurs(sc, cmd) || !(await pane.holds())) {
-      throw coded('agent_blocked', `${this.where}: control command ${cmd} was not confirmed in the input box`);
-    }
-    if (this.closing || this.done) throw coded('input_unavailable', `the session closed before ${cmd} ran in ${this.where}`);
-    this.controlReceipt = { slash: slashOf(cmd) ?? cmd, sawCommand: false, sawStdout: false };
-    try {
-      await pane.enter();
-      const enteredAt = Date.now();
-      await sleep(Math.min(150, this.o.pace.pollMs));
-      const deadline = enteredAt + 4_000;
-      while (!this.closing && !this.done && Date.now() < deadline) {
-        this.openTail();
-        this.drain();
-        if (this.controlReceipt.sawStdout) break;
-        const afterRaw = await pane.read(SCREEN_LINES);
-        const afterSc = afterRaw !== undefined ? readScreen(this.kind, afterRaw) : undefined;
-        if (afterSc?.kind === 'idle' && afterSc.box === '' && (this.controlReceipt.sawCommand || !this.tail || Date.now() - enteredAt >= 400)) {
-          break;
-        }
-        await sleep(Math.min(100, this.o.pace.runningMs));
-      }
-    } finally {
-      this.controlReceipt = undefined;
-    }
-  }
-
-  private async applyRunChanges(run: RunSpec | undefined): Promise<void> {
-    if (!run || this.followed?.hand) return;
-    const cmds = this.driver.controlCommands;
-    if (run.model !== undefined && run.model !== '' && run.model !== this.currentModel) {
-      if (cmds?.modelCommand) {
-        if (!CONTROL_VALUE_RE.test(run.model)) {
-          throw coded('input_unavailable', `invalid model name ${JSON.stringify(run.model)} for terminal command`);
-        }
-        await this.runControlCommand(cmds.modelCommand(run.model));
-        this.currentModel = run.model;
-      }
-    }
-    if (run.effort !== undefined && run.effort !== '' && run.effort !== this.currentEffort) {
-      if (cmds?.effortCommand) {
-        if (!CONTROL_VALUE_RE.test(run.effort)) {
-          throw coded('input_unavailable', `invalid effort value ${JSON.stringify(run.effort)} for terminal command`);
-        }
-        await this.runControlCommand(cmds.effortCommand(run.effort));
-        this.currentEffort = run.effort;
-      }
-    }
-    if (run.mode !== undefined && run.mode !== this.currentMode) {
-      if (run.mode === 'plan') {
-        if (cmds?.planEnterCommand) {
-          await this.runControlCommand(cmds.planEnterCommand);
-          this.currentMode = 'plan';
-          this.planExitNoticed = false;
-        }
-      } else if (this.currentMode === 'plan' && run.mode === 'default') {
-        if (cmds?.planExitCommand) {
-          await this.runControlCommand(cmds.planExitCommand);
-          this.currentMode = 'default';
-          this.planExitNoticed = false;
-        } else if (!this.planExitNoticed) {
-          this.planExitNoticed = true;
-          this.signal([notice(`cannot exit plan mode from host while ${this.where} is running; exit plan mode in the terminal tab or close and resume the session`)]);
-        }
-      } else {
-        this.currentMode = run.mode;
-      }
-    }
-  }
-
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
     this.lastActivityAt = Date.now();
     if (this.phase === 'pending') {
@@ -1032,7 +923,8 @@ export class PaneSession implements HarnessSession {
       throw coded('agent_blocked', `${this.where}: it is still starting`);
     }
     if (this.phase !== 'ready' || !this.o.opt.input) throw coded('input_unavailable', `read only: type in ${this.where}`);
-    await this.applyRunChanges(run);
+    // A changed model, effort or mode first, as its own slash commands (the same typed-input path).
+    await this.input.applyRun(run);
     // Step 2: typed into the pane (observe-only §5.3); the receipt is looked for after what the transcript holds now.
     this.openTail();
     this.drain();
@@ -1123,9 +1015,7 @@ export class PaneSession implements HarnessSession {
       const err = e as Error;
       throw Object.assign(err, { message: `${err.message}; nothing was started in ${this.where}: the next message tries again`, detail: { step: 'launch', pane: tab.pane } });
     }
-    this.currentModel = effectiveRun.model || undefined;
-    this.currentEffort = effectiveRun.effort || undefined;
-    this.currentMode = effectiveRun.mode ?? 'default';
+    this.input.launched(effectiveRun);
     if (this.closing) throw coded('pane_start_failed', `the executor stopped following this session before its launch; nothing was started in ${this.where}`, { step: 'launch', pane: tab.pane });
     this.addDataDirs(this.driver.dataDirs(opt.instance, command.env, d.settings));
     // A start again reads the transcript from where it ends now: its first new turn is this message's.
@@ -1199,6 +1089,8 @@ export class PaneSession implements HarnessSession {
   follow(f: PaneFollow): void {
     const { deps: d, opt, args } = this.o;
     this.followed = f;
+    // Its own terminal UI runs what it was started with; one another hand started runs what that person chose: its first run is taken as it is.
+    if (!f.hand) this.input.launched(args.run);
     this.recheck = true;
     this.uuid = f.nativeId;
     this.pid = f.pid;
@@ -1356,11 +1248,6 @@ export class PaneSession implements HarnessSession {
       this.n = 0;
       this.pendingTurnStart = undefined;
     }
-    if (this.controlReceipt) {
-      const il = reader.inputLine(l.value);
-      if (il?.k === 'command' && il.name === this.controlReceipt.slash) this.controlReceipt.sawCommand = true;
-      else if (il?.k === 'stdout') this.controlReceipt.sawStdout = true;
-    }
     // The receipts (observe-only §5.3 step 6): the first message's turn, a typed input's turn.
     for (const e of this.input.lineEvents(l.value, l.offset, parser.line(l.value))) {
       if (e.body.t === 'turn.started') {
@@ -1400,7 +1287,8 @@ export class PaneSession implements HarnessSession {
     const hand = this.followed?.hand === true;
     const why = hand ? ` (running without agents-io's settings: model, environment)` : extra;
     const pane = this.pane();
-    const caps = this.phase === 'ready' && !hand ? this.driver.terminalCaps(this.o.opt.instance) : undefined;
+    // What its terminal takes from here (model, effort, plan, compact), as for every terminal typed into.
+    const caps = input ? this.driver.terminalCaps(this.o.opt.instance) : undefined;
     return {
       input: input ? 'pane' : 'none',
       answers: keys ? 'screen' : 'none',
