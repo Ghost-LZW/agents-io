@@ -1992,15 +1992,16 @@ describe('io-rules-plan', () => {
 
   it('validates machine rules: the affected target, machine states in when.kinds only with on machine #IR-1', () => {
     const ok = validateRuleDraft({
+      id: 'machines-back',
       on: ['machine'],
       when: { kinds: ['ready'] },
       steps: [{ target: { kind: 'affected' } }, { target: { kind: 'inbox' } }],
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value.steps[0]).toEqual({ after: 0, target: { kind: 'affected' }, standing: 'observe' });
-    expect(validateRuleDraft({ on: ['notice'], when: { kinds: ['maintenance'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
-    expect(validateRuleDraft({ on: ['request'], steps: [{ target: { kind: 'affected' } }] }).ok).toBe(false);
-    expect(validateRuleDraft({ on: ['machine'], steps: [{ after: '10s', target: { kind: 'affected' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'm1', on: ['notice'], when: { kinds: ['maintenance'] }, steps: [{ target: { kind: 'inbox' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'm1', on: ['request'], steps: [{ target: { kind: 'affected' } }] }).ok).toBe(false);
+    expect(validateRuleDraft({ id: 'm1', on: ['machine'], steps: [{ after: '10s', target: { kind: 'affected' } }] }).ok).toBe(false);
     expect(validateSessionRuleDraft({ on: ['failed'], steps: [{ target: { kind: 'affected' } }] }, { callerSession: 's:a', allowedChannelDestinations: new Set(), generatedSuffix: 'x1' }).ok).toBe(false);
   });
 });
