@@ -84,8 +84,8 @@ proved.
 
 ## 3. What may be read: the target
 
-Exactly the sessions `aio agents` lists to this caller with `can` holding `tell`: hosted sessions that
-are not shared, isolated, ended, archived or `run:`; observed ones while they have an active listener.
+Exactly the sessions `aio agents` lists to this caller with `can` holding `tell`: recorded sessions,
+hosted or observed, with or without a listener, that are not shared, isolated, ended, archived or `run:`.
 Never the reader itself (its own words are in its context; its own record is `aio items`). The check
 runs the listing for that one key (`agentsList(caller, { only: key })`), so there is one rule, and the
 listing's cap of 200 rows does not hide a readable session.
@@ -165,8 +165,8 @@ bounds, the frame and the exits. The executor's `aio` now maps `not_allowed` to 
 - **The turn that is running.** The brief holds ended turns only (RF-1: the text is a pure function of
   ended turns and the caps, the same every time). The header says `working`; reading again after the
   turn ends shows it. A live view of another session is a subscription, not a read.
-- **Sessions the listing leaves out**: ended, archived, shared, isolated, `run:`, an observed session
-  without a listener. They cannot be told either; the owner reads them. If an agent needs an ended
+- **Sessions the listing leaves out**: ended, archived, shared, isolated, `run:`, and an unadopted
+  `observe:` key without a listener (it has no record). They cannot be told either; the owner reads them. If an agent needs an ended
   session's history, that is a request for the listing to say so first, then the read follows.
 - **Reads by native id, pane or observed entry**, which reach a harness's own transcript on the host's
   machine or (later) another machine's: those read content the host never held (OV-8). A session

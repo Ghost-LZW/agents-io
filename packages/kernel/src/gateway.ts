@@ -15972,8 +15972,9 @@ ${a.summary}` }],
 
   /**
    * Reachable sessions (`agents.list`, feature `agents.list`, INVARIANTS RF-21):
-   * - Session-scope caller: hosted sessions (not shared, isolated, ended, or `run:`), observed
-   *   sessions only while they have an active listener, and always the caller itself (`you: true`).
+   * - Session-scope caller: every recorded session, hosted or observed, with or without a listener
+   *   (not shared, isolated, ended, archived, or `run:`; decision 68), plus an unadopted `observe:`
+   *   key (no record) while it has an active listener, and always the caller itself (`you: true`).
    * - Owner/host (no `caller`): every session `sessions('exclude', false)` shows, plus any unadopted
    *   observed session with an active listener.
    * Never includes titles or conversation content (OV-8), never writes to `hub.log`, and caps at
@@ -16061,7 +16062,6 @@ ${a.summary}` }],
 
       if (caller && !isSelf) {
         if (isRun || isShared || isIsolated || isEnded) continue;
-        if (isObserved && listening.length === 0) continue;
       }
 
       seen.add(key);
@@ -16087,7 +16087,7 @@ ${a.summary}` }],
           : isObserved && obsMatch?.obs.state
             ? obsMatch.obs.state
             : s.state;
-      const reachable = !isShared && !isIsolated && !isEnded && !isRun && (!isObserved || listening.length > 0 || row !== undefined || this.listedSession(key));
+      const reachable = !isShared && !isIsolated && !isEnded && !isRun;
 
       entries.push({
         session: key,
@@ -17775,7 +17775,7 @@ ${a.summary}` }],
   /**
    * Whether a session's agent may read `target` (RF-22): exactly when `aio agents` lists it to this
    * caller with `can` holding `tell` (never itself, nor a shared, isolated, ended, archived or `run:`
-   * session, nor an observed one without a listener). One rule with the listing, computed by it.
+   * session; hosted and observed sessions alike). One rule with the listing, computed by it.
    */
   private readableBy(caller: { session: string; machineId: string | null; harness?: string; observed?: boolean }, target: string): boolean {
     if (target === caller.session) return false;
