@@ -3286,7 +3286,7 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
       await lane.close();
     }
 
-    // 5. Observed screen card rejects resolver.kind === 'agent' and stays human-only.
+    // 5. A screen card keeps resolver.kind === 'agent' like any request (decision 68), and the agent's answer is pressed in the pane.
     {
       const h = new ManualHarness();
       const log = new SqliteSessionLog();
@@ -3305,7 +3305,11 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
       });
       h.session!.push(req('sc1', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }));
       await until(() => bodies(log.read('s_app_screen', 0), 'request.opened').length === 1, 2000);
-      expect((bodies(log.read('s_app_screen', 0), 'request.opened')[0] as BodyOf<'request.opened'>).resolver?.kind).toBe('human');
+      expect((bodies(log.read('s_app_screen', 0), 'request.opened')[0] as BodyOf<'request.opened'>).resolver?.kind).toBe('agent');
+      const screenBy: ResolvedBy = { kind: 'agent', id: 'agent:reviewer', where: 'rule:r-1', ruleId: 'r-1', appointedBy: 'fake:alice', appointmentId: 'app-1' };
+      expect(await lane.resolveRequest('sc1', { kind: 'allow_once' }, ruleAgentOrigin, { byOverride: screenBy })).toEqual({ ok: true });
+      await until(() => h.session!.responses.length === 1, 2000);
+      expect(h.session!.responses).toEqual([{ requestId: 'sc1', decision: { kind: 'allow_once' } }]);
       await lane.close();
     }
 
