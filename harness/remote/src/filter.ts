@@ -336,6 +336,20 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
           if (clean) item.detail = clean;
           else delete item.detail;
         }
+        // A prompt's images (HX-13): only `image` blocks naming a stored blob by its sha256, at most 16.
+        if ('content' in item) {
+          const blocks = Array.isArray(item.content)
+            ? (item.content as unknown[])
+                .filter((c): c is { type: 'image'; ref: string; mime: string; name?: unknown } => {
+                  const o = c as Record<string, unknown> | null;
+                  return !!o && o.type === 'image' && typeof o.ref === 'string' && /^sha256:[0-9a-f]{64}$/.test(o.ref) && typeof o.mime === 'string' && /^image\/[\w.+-]{1,100}$/.test(o.mime);
+                })
+                .slice(0, 16)
+                .map((c) => ({ type: 'image' as const, ref: c.ref, mime: c.mime, ...(typeof c.name === 'string' && c.name && c.name.length <= 255 && !/[\/\\\x00-\x1f]/.test(c.name) ? { name: c.name } : {}) }))
+            : [];
+          if (item.type === 'user_message' && blocks.length) item.content = blocks;
+          else delete item.content;
+        }
       }
       break;
     }

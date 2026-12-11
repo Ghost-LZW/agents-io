@@ -12,6 +12,7 @@ import {
   EXEC_UPGRADE_STATUS,
   ExecAck,
   ExecBlobChunk,
+  ExecBlobPutAck,
   ExecBye,
   ExecCmd,
   ExecPing,
@@ -25,6 +26,7 @@ import {
   ExecWelcome,
   parseExecRpcResult,
   type ExecBlobChunkGet,
+  type ExecBlobPut,
   type ExecExecutorFrame,
   type ExecReleaseOffer,
   type ExecRpc,
@@ -131,6 +133,8 @@ export class Dialer {
   private readonly inFlight = new Map<string, PendingRpc>();
   private readonly pendingChunks = new Map<string, { resetTimer: () => void; settle: (chunk: ExecUpdateChunk) => void }>();
   private readonly pendingBlobChunks = new Map<string, { ref: string; timer: NodeJS.Timeout; settle: (chunk: ExecBlobChunk) => void }>();
+  /** `blob.put` chunks sent and not yet acknowledged, by `reqId` (one chunk of a push at a time). */
+  private readonly pendingBlobPuts = new Map<string, { ref: string; timer: NodeJS.Timeout; settle: (ack: ExecBlobPutAck) => void }>();
   private welcomeRelease: ExecReleaseOffer | undefined;
   hostId: string | undefined;
   latestRelease: ExecReleaseOffer | undefined;
@@ -216,6 +220,7 @@ export class Dialer {
     this.failInFlight('link_dropped', 'executor link stopping', true);
     this.failPendingChunks('executor link stopping');
     this.failPendingBlobChunks('executor link stopping');
+    this.failPendingBlobPuts('executor link stopping');
     const ws = this.ws;
     if (!ws) return;
     if (ws.readyState === WebSocket.OPEN) {
@@ -330,6 +335,36 @@ export class Dialer {
     });
   }
 
+  /** Push one bounded blob chunk to the host (`blob.put` / `blob.put.ack`, HX-13). */
+  sendBlobPut(frame: ExecBlobPut, timeoutMs = EXEC_BLOB_LIMITS.chunkTimeoutMs): Promise<ExecBlobPutAck> {
+    const ws = this.ws;
+    const fail = (code: string, message: string): ExecBlobPutAck => ({ t: 'blob.put.ack', reqId: frame.reqId, ref: frame.ref, error: { code, message } });
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(fail('link_dropped', 'host link is disconnected'));
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingBlobPuts.delete(frame.reqId)) return;
+        resolve(fail('timeout', `blob put ${frame.reqId} timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingBlobPuts.set(frame.reqId, {
+        ref: frame.ref,
+        timer,
+        settle: (ack) => {
+          clearTimeout(timer);
+          this.pendingBlobPuts.delete(frame.reqId);
+          resolve(ack);
+        },
+      });
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        clearTimeout(timer);
+        this.pendingBlobPuts.delete(frame.reqId);
+        resolve(fail('link_dropped', e instanceof Error ? e.message : String(e)));
+      }
+    });
+  }
+
   /** Send an `update.status` frame over this link if live. */
   sendUpdateStatus(report: ExecUpdateReport): void {
     const ws = this.ws;
@@ -435,6 +470,19 @@ export class Dialer {
       entry.settle({ t: 'blob.chunk', reqId, ref: entry.ref, error: { code: 'link_dropped', message } });
     }
     this.pendingBlobChunks.clear();
+  }
+
+  private failPendingBlobPuts(message: string): void {
+    for (const [reqId, entry] of [...this.pendingBlobPuts.entries()]) {
+      entry.settle({ t: 'blob.put.ack', reqId, ref: entry.ref, error: { code: 'link_dropped', message } });
+    }
+    this.pendingBlobPuts.clear();
+  }
+
+  private onBlobPutAck(ws: WebSocket, f: unknown): void {
+    if (this.ws !== ws || this.state !== 'live') return;
+    if (!check(ExecBlobPutAck, f)) return;
+    this.pendingBlobPuts.get(f.reqId)?.settle(f);
   }
 
   private onBlobChunkFrame(ws: WebSocket, f: unknown): void {
@@ -607,6 +655,10 @@ export class Dialer {
         this.onBlobChunkFrame(ws, f);
         return;
       }
+      if (frameType === 'blob.put.ack') {
+        this.onBlobPutAck(ws, f);
+        return;
+      }
       if (frameType === 'update.chunk' || frameType === 'update.offer' || frameType === 'update.apply') {
         // Dispatch off the serial `inbox` chain so downloads and keeper IPC never block `cmd`/`ack`/`ping`/`rpc.res`.
         this.onUpdateFrame(ws, f);
@@ -633,6 +685,7 @@ export class Dialer {
       this.failInFlight('link_dropped', 'host link closed mid-call', true);
       this.failPendingChunks('host link closed mid-transfer');
       this.failPendingBlobChunks('host link closed mid-transfer');
+      this.failPendingBlobPuts('host link closed mid-transfer');
       if (this.pendingWelcome?.ws === ws) this.pendingWelcome = undefined;
       this.runtime?.detach(port);
       if (this.ws === ws) this.ws = undefined;

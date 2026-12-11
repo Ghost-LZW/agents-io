@@ -35,6 +35,7 @@ import {
 } from '@agents-io/protocol';
 import { z } from 'zod';
 import { TOOL_DEFS, TOOL_GROUPS, type ToolGroup } from './defs.js';
+import { OUTPUT_EVENT, SessionBlobRefs } from './blob-refs.js';
 import {
   TOPIC_ALREADY_HERE,
   TOPIC_HANDED_ALREADY,
@@ -61,7 +62,7 @@ import {
 } from './neutral.js';
 
 /** Name of the `native` session event recording one output-tool message (see `OutputRecord`). */
-export const OUTPUT_EVENT = 'agents-io.output';
+export { OUTPUT_EVENT };
 
 /** One entry of get_channel_context `participants`: someone the agent can @ with `mention` (by `userId`). */
 export interface ParticipantView {
@@ -75,15 +76,6 @@ export interface ParticipantView {
 /** Most entries get_channel_context lists as participants. */
 export const MAX_PARTICIPANTS = 50;
 
-/** Session log events send_file reads at a time while it catches up on the blob refs a session saw (SE-7). */
-const SEEN_PAGE = 256;
-
-/** SE-7: the blob refs one session's log shows it saw, each with the name it carried last; read up to `head`. */
-interface SeenRefs {
-  floor: number;
-  head: number;
-  refs: Map<string, string | undefined>;
-}
 
 /** The blocks that carry a blob: another block with a stray top-level `ref` (the schema does not forbid one) does not count. */
 const blobBlocks = mediaBlocks;
@@ -413,7 +405,7 @@ function parseRoute(turn: TurnContext, spec: string | undefined): ReplyRoute {
 export class HostTools {
   private readonly choices = new Map<string, ChoiceRecord>();
   /** SE-7: per session, the refs its log showed so far, so a send by blob reads only what the log gained since. */
-  private readonly seen = new Map<string, SeenRefs>();
+  private readonly seen: SessionBlobRefs;
   private readonly eventOnly: Set<string>;
   /** The active modules' tools by name, in catalog order (`HostToolsOptions.modules`). */
   private readonly moduleTools = new Map<string, { entry: ModuleToolEntry; def: ModuleToolDef; handler: ModuleToolHandler }>();
@@ -427,6 +419,7 @@ export class HostTools {
   private readonly groupTools = new Map<string, { handler: ModuleToolHandler; needsTurn: boolean; offered: boolean }>();
 
   constructor(private readonly o: HostToolsOptions) {
+    this.seen = new SessionBlobRefs(() => o.hub.log);
     this.eventOnly = new Set(o.eventOnlyChannels ?? ['local']);
     const groups: { readonly [G in ToolGroup]: [Record<string, ModuleToolHandler>, boolean] } = {
       watch: [watchToolHandlers(o.watches ? sessionWatches(o.watches, o.agentOf) : undefined), !!o.watches],
@@ -932,41 +925,8 @@ export class HostTools {
       const hit = blobBlocks(i.content).find((c) => c.ref === ref);
       if (hit) return named(hit.name);
     }
-    const refs = this.seenRefs(sessionKey);
-    return refs.has(ref) ? named(refs.get(ref)) : undefined;
-  }
-
-  /**
-   * SE-7: the refs this session's log shows it saw, read once and from then on only the events the
-   * log gained since, a page at a time: a long-lived session's log is long, and a ref it never saw
-   * would otherwise read all of it on every call. A later event's name replaces an earlier one's (the
-   * newest wins); a floor that moved means trimmed history, so what is left is read again.
-   */
-  private seenRefs(sessionKey: string): Map<string, string | undefined> {
-    const log = this.o.hub.log;
-    const floor = log.floor(sessionKey);
-    let s = this.seen.get(sessionKey);
-    if (!s || s.floor !== floor) this.seen.set(sessionKey, (s = { floor, head: floor, refs: new Map() }));
-    const head = log.head(sessionKey);
-    while (s.head < head) {
-      const page = log.read(sessionKey, s.head, SEEN_PAGE);
-      if (!page.length) break;
-      for (const e of page) {
-        const body = e.body;
-        // An output only as deliver wrote it (participants): the lane writes a harness's own native events as
-        // operators or internal (visibilityOf), so one a harness happens to name agents-io.output does not count.
-        const found =
-          body.t === 'input.admitted'
-            ? blobBlocks(body.input?.content)
-            : body.t === 'native' && body.name === OUTPUT_EVENT && e.visibility === 'participants'
-              ? ((e.native as OutputRecord | undefined)?.msg.attachments ?? [])
-              : [];
-        // Backwards, so that within one event the first block's name stands, as for this turn's inputs.
-        for (const a of [...found].reverse()) s.refs.set(a.ref, a.name);
-      }
-      s.head = page[page.length - 1]!.seq;
-    }
-    return s.refs;
+    const seen = this.seen.saw(sessionKey, ref);
+    return seen ? named(seen.name) : undefined;
   }
 
   private async askChoice(b: ToolBinding, turn: TurnContext, args: Record<string, unknown>, operationId: string) {

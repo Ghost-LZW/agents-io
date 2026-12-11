@@ -2755,6 +2755,163 @@
                             }
                           }
                         },
+                        "content": {
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "text",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "ref",
+                                  "mime"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "image",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "file",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "audio",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  },
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "quote",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "fromMessageId": {
+                                    "type": "string"
+                                  },
+                                  "declared": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text",
+                                  "startMs",
+                                  "endMs",
+                                  "stable"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "transcript",
+                                    "type": "string"
+                                  },
+                                  "speaker": {
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "startMs": {
+                                    "type": "number"
+                                  },
+                                  "endMs": {
+                                    "type": "number"
+                                  },
+                                  "stable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "name",
+                                  "data"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "event",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "data": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                      "^(.*)$": {}
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "uri"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "ref",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
                         "tool": {
                           "type": "object",
                           "required": [
@@ -3211,6 +3368,163 @@
                                 "type": "integer"
                               }
                             }
+                          }
+                        },
+                        "content": {
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "text",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "ref",
+                                  "mime"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "image",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "file",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "audio",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  },
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "quote",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "fromMessageId": {
+                                    "type": "string"
+                                  },
+                                  "declared": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text",
+                                  "startMs",
+                                  "endMs",
+                                  "stable"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "transcript",
+                                    "type": "string"
+                                  },
+                                  "speaker": {
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "startMs": {
+                                    "type": "number"
+                                  },
+                                  "endMs": {
+                                    "type": "number"
+                                  },
+                                  "stable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "name",
+                                  "data"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "event",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "data": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                      "^(.*)$": {}
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "uri"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "ref",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
                           }
                         },
                         "tool": {
@@ -7504,6 +7818,163 @@
                             }
                           }
                         },
+                        "content": {
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "text",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "ref",
+                                  "mime"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "image",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "file",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "audio",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  },
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "quote",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "fromMessageId": {
+                                    "type": "string"
+                                  },
+                                  "declared": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text",
+                                  "startMs",
+                                  "endMs",
+                                  "stable"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "transcript",
+                                    "type": "string"
+                                  },
+                                  "speaker": {
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "startMs": {
+                                    "type": "number"
+                                  },
+                                  "endMs": {
+                                    "type": "number"
+                                  },
+                                  "stable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "name",
+                                  "data"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "event",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "data": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                      "^(.*)$": {}
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "uri"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "ref",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
                         "tool": {
                           "type": "object",
                           "required": [
@@ -7960,6 +8431,163 @@
                                 "type": "integer"
                               }
                             }
+                          }
+                        },
+                        "content": {
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "text",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "ref",
+                                  "mime"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "image",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "file",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "audio",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  },
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "quote",
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "fromMessageId": {
+                                    "type": "string"
+                                  },
+                                  "declared": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "text",
+                                  "startMs",
+                                  "endMs",
+                                  "stable"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "transcript",
+                                    "type": "string"
+                                  },
+                                  "speaker": {
+                                    "type": "string"
+                                  },
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "startMs": {
+                                    "type": "number"
+                                  },
+                                  "endMs": {
+                                    "type": "number"
+                                  },
+                                  "stable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "name",
+                                  "data"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "event",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "data": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                      "^(.*)$": {}
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "object",
+                                "required": [
+                                  "type",
+                                  "uri"
+                                ],
+                                "properties": {
+                                  "type": {
+                                    "const": "ref",
+                                    "type": "string"
+                                  },
+                                  "uri": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "mime": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
                           }
                         },
                         "tool": {
@@ -11274,6 +11902,54 @@
           "minimum": 1,
           "maximum": 262144,
           "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "reqId",
+        "ref",
+        "offset",
+        "totalSize",
+        "mime",
+        "dataBase64",
+        "eof"
+      ],
+      "properties": {
+        "t": {
+          "const": "blob.put",
+          "type": "string"
+        },
+        "reqId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "ref": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalSize": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mime": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "dataBase64": {
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
         }
       }
     },

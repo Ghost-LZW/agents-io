@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   compareSemver,
   EXEC_BLOB_LIMITS,
@@ -16,6 +17,8 @@ import {
   type ContentBlock,
   type ExecBlobChunk,
   type ExecBlobChunkGet,
+  type ExecBlobPut,
+  type ExecBlobPutAck,
   type ExecCapacity,
   type ExecEph,
   type ExecEv,
@@ -226,6 +229,8 @@ export interface ExecutorHostOptions {
   turnView?: (sessionKey: string) => HarnessTurnView;
   /** Builtin-only bounded range-read access to the host's blob store. */
   internalBlobs?: KernelContext['internalBlobs'];
+  /** Put a blob an executor pushed (`blob.put`, HX-13) into the host's store (`KernelContext.blobs.put`). */
+  putBlob?: (bytes: Uint8Array, meta: { mime: string }) => Promise<string>;
 }
 
 /** An error the host's harness kind throws, with a code the session layer reports. */
@@ -263,6 +268,7 @@ export class ExecutorHost {
     if (o.head && !h.head) h.head = o.head;
     if (o.turnView && !h.turnView) h.turnView = o.turnView;
     if (o.internalBlobs && !h.internalBlobs) h.internalBlobs = o.internalBlobs;
+    if (o.putBlob && !h.putBlob) h.putBlob = o.putBlob;
     if (o.log && h.log === noLog) h.log = o.log;
     return h;
   }
@@ -290,6 +296,9 @@ export class ExecutorHost {
   private head: ExecutorHostOptions['head'];
   private turnView: ExecutorHostOptions['turnView'];
   private internalBlobs: KernelContext['internalBlobs'];
+  private putBlob: ExecutorHostOptions['putBlob'];
+  /** Blobs executors are pushing (`blob.put`), by `<machineId>/<reqId>`: the chunks so far. */
+  private readonly puts = new Map<string, { ref: string; mime: string; totalSize: number; chunks: Buffer[]; got: number; at: number }>();
   private readonly blobGrants = new Map<string, Set<string>>();
   private readonly links = new Map<string, LinkHandle>();
   private readonly routes = new Map<string, Route>();
@@ -369,6 +378,7 @@ export class ExecutorHost {
     this.head = o.head;
     this.turnView = o.turnView;
     this.internalBlobs = o.internalBlobs;
+    this.putBlob = o.putBlob;
     ensureTables(db);
     this.rehydrateBlobGrants();
     this.hostId = this.hostIdentity();
@@ -881,6 +891,52 @@ export class ExecutorHost {
     }
   }
 
+  /**
+   * Take one chunk of a blob an executor pushes (`blob.put`, HX-13): chunks of one `reqId` in order
+   * from 0, at most `EXEC_BLOB_LIMITS.maxPutBytes` in all and `maxPutsInFlight` blobs a machine at a
+   * time; at `eof` the whole goes into the store if its sha256 is `ref`. What a machine pushes is
+   * bytes only: which session names them is the events' to say (SE-7: a ref counts for a session
+   * once its log records it).
+   */
+  async handleBlobPut(machineId: string, f: ExecBlobPut): Promise<ExecBlobPutAck> {
+    const ack = (o: Partial<ExecBlobPutAck> = {}): ExecBlobPutAck => ({ t: 'blob.put.ack', reqId: f.reqId, ref: f.ref, ...o });
+    const err = (code: string, message: string) => {
+      this.puts.delete(key);
+      return ack({ error: { code, message } });
+    };
+    const key = `${machineId}/${f.reqId}`;
+    if (!this.putBlob) return ack({ error: { code: 'unsupported', message: 'this host takes no pushed blobs' } });
+    if (!/^sha256:[0-9a-f]{64}$/.test(f.ref)) return err('bad_request', 'ref must be sha256:<hex>');
+    if (f.totalSize < 1 || f.totalSize > EXEC_BLOB_LIMITS.maxPutBytes) return err('too_large', `a pushed blob is 1 to ${EXEC_BLOB_LIMITS.maxPutBytes} bytes`);
+    const now = Date.now();
+    for (const [k, p] of this.puts) if (now - p.at > 5 * EXEC_BLOB_LIMITS.chunkTimeoutMs) this.puts.delete(k);
+    let p = this.puts.get(key);
+    if (f.offset === 0) {
+      const mine = [...this.puts.keys()].filter((k) => k.startsWith(`${machineId}/`) && k !== key).length;
+      if (mine >= EXEC_BLOB_LIMITS.maxPutsInFlight) return ack({ error: { code: 'busy', message: 'too many blob pushes in flight from this machine' } });
+      p = { ref: f.ref, mime: f.mime, totalSize: f.totalSize, chunks: [], got: 0, at: now };
+      this.puts.set(key, p);
+    }
+    if (!p || p.ref !== f.ref || p.totalSize !== f.totalSize || f.offset !== p.got) return err('bad_request', 'chunks of a push come in order from offset 0');
+    const data = Buffer.from(f.dataBase64, 'base64');
+    if (data.length > EXEC_BLOB_LIMITS.maxChunkBytes || p.got + data.length > p.totalSize) return err('bad_request', 'chunk too large');
+    p.chunks.push(data);
+    p.got += data.length;
+    p.at = now;
+    if (!f.eof) return p.got < p.totalSize ? ack({ offset: f.offset }) : err('bad_request', 'all bytes came without eof');
+    this.puts.delete(key);
+    if (p.got !== p.totalSize) return ack({ error: { code: 'bad_request', message: 'eof before every byte came' } });
+    const bytes = Buffer.concat(p.chunks);
+    if (`sha256:${createHash('sha256').update(bytes).digest('hex')}` !== p.ref) return ack({ error: { code: 'bad_ref', message: 'the bytes do not hash to ref' } });
+    try {
+      await this.putBlob(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), { mime: p.mime });
+      return ack({ offset: f.offset, stored: true });
+    } catch (e) {
+      this.log('warn', `blob.put from ${machineId} ${p.ref}: ${e instanceof Error ? e.message : String(e)}`);
+      return ack({ error: { code: 'write_failed', message: 'the blob could not be stored' } });
+    }
+  }
+
   // ---- the outbox (§5.3, §7.1) ---------------------------------------------------
 
   /**
@@ -1331,6 +1387,7 @@ export class ExecutorHost {
         EXEC_HOST_FEATURES.agentRpcRules,
         EXEC_HOST_FEATURES.update,
         ...(this.internalBlobs ? [EXEC_HOST_FEATURES.blobs] : []),
+        ...(this.putBlob ? [EXEC_HOST_FEATURES.blobPut] : []),
         EXEC_HOST_FEATURES.closingIdle,
         EXEC_HOST_FEATURES.eph,
       ],

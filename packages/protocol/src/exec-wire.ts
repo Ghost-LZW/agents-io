@@ -325,6 +325,10 @@ export const EXEC_BLOB_LIMITS = {
   maxChunkBytes: 256 * 1024,
   chunkTimeoutMs: 15_000,
   maxBlobBytes: 64 * 1024 * 1024,
+  /** The largest blob an executor pushes (`blob.put`): the host store's own default limit. */
+  maxPutBytes: 20 * 1024 * 1024,
+  /** Blobs being pushed at once on one link. */
+  maxPutsInFlight: 4,
 } as const;
 
 export const ExecutorVersionRelation = Type.Union([
@@ -1338,8 +1342,10 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', paneStartupPolicy: 
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it. `eph`: the host takes passing events (`ExecEph`)
  * and hands them to its sessions' subscribers; an executor sends them only to a host that lists it.
+ * `blob.put`: the host takes blobs the executor pushes (`ExecBlobPut`: an image in a prompt typed in a
+ * terminal, HX-13) into its store; an executor pushes none to a host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', closingIdle: 'closing.idle', eph: 'eph' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc', agentRpcAs: 'agent.rpc.as', agentRpcRules: 'agent.rpc.rules', update: 'update', blobs: 'blobs', blobPut: 'blob.put', closingIdle: 'closing.idle', eph: 'eph' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1660,17 +1666,49 @@ export const ExecBlobChunk = Type.Union([
 ]);
 export type ExecBlobChunk = Static<typeof ExecBlobChunk>;
 
+// ---- Push-based blob transfer over the link (feature `blob.put`, HX-13) -----
+
+/**
+ * Executor -> Host: one bounded chunk (<= 256 KiB raw) of a blob the executor read on its machine
+ * (an image in a prompt typed in a terminal), the mirror of `blob.chunk.get`. Chunks of one `reqId`
+ * come in order from offset 0; the host answers each with `blob.put.ack` and puts the whole into its
+ * store once `eof`, if its sha256 is `ref` (else `bad_ref`, nothing stored). At most
+ * `EXEC_BLOB_LIMITS.maxPutBytes` a blob; a host that does not list `blob.put` gets none.
+ */
+export const ExecBlobPut = Type.Object({
+  t: Type.Literal('blob.put'),
+  reqId: Type.String({ minLength: 1, maxLength: 128 }),
+  ref: Type.String({ minLength: 1, maxLength: 256 }),
+  offset: Count,
+  totalSize: Count,
+  mime: Type.String({ minLength: 1, maxLength: 128 }),
+  dataBase64: Type.String(),
+  eof: Type.Boolean(),
+});
+export type ExecBlobPut = Static<typeof ExecBlobPut>;
+
+/** Host -> Executor: a `blob.put` chunk taken (`stored` once the whole blob is in the store), or why not (`busy`, `bad_request`, `too_large`, `bad_ref`, `write_failed`). */
+export const ExecBlobPutAck = Type.Object({
+  t: Type.Literal('blob.put.ack'),
+  reqId: Type.String({ minLength: 1, maxLength: 128 }),
+  ref: Type.String({ minLength: 1, maxLength: 256 }),
+  offset: Type.Optional(Count),
+  stored: Type.Optional(Type.Literal(true)),
+  error: Type.Optional(Type.Object({ code: Type.String({ minLength: 1 }), message: Type.String() })),
+});
+export type ExecBlobPutAck = Static<typeof ExecBlobPutAck>;
+
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'update.offer', 'update.apply', 'update.chunk', 'blob.chunk', 'blob.put.ack', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['starting', 'hello', 'capacity', 'ev', 'eph', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'update.chunk.get', 'update.status', 'blob.chunk.get', 'blob.put', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecUpdateOffer, ExecUpdateApply, ExecUpdateChunk, ExecBlobChunk, ExecBlobPutAck, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecStarting, ExecHello, ExecCapacity, ExecEv, ExecEph, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecUpdateChunkGet, ExecUpdateStatus, ExecBlobChunkGet, ExecBlobPut, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

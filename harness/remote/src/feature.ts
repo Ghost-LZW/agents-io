@@ -646,6 +646,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       host = ExecutorHost.of(kernel.db, {
         events: (k: string, from: number) => kernel.events(k, from),
         ...(kernel.internalBlobs ? { internalBlobs: kernel.internalBlobs } : {}),
+        putBlob: (bytes: Uint8Array, meta: { mime: string }) => kernel.blobs.put(bytes, meta),
       });
       host.setReachCallbacks({
         ...(kernel.agentRpc ? { agentRpc: kernel.agentRpc } : {}),

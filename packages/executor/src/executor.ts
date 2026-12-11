@@ -458,6 +458,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         blobsDir: blobsDir(o.stateDir),
         hasBlobsFeature: () => runtimeRef?.hasHostFeature(EXEC_HOST_FEATURES.blobs) ?? false,
         requestChunk: (req) => dialerRef.requestBlobChunk(req),
+        hasPutFeature: () => runtimeRef?.hasHostFeature(EXEC_HOST_FEATURES.blobPut) ?? false,
+        sendPut: (frame) => dialerRef.sendBlobPut(frame),
         log: o.log,
       });
       const runtime = new HostRuntime({

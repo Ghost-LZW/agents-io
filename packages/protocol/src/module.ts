@@ -1119,6 +1119,18 @@ export interface KernelContext {
     readChunk(ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
   };
   /**
+   * Bounded range reads of the blobs one session's log names (feature `session.blob.read`, SE-8): a
+   * ref that session saw by the SE-7 rule (an `image`/`file`/`audio` block of an input its log
+   * recorded, or a file it sent), else undefined, as for a ref the store does not hold. `name` is the
+   * one the session saw it under. Any module, as `blobs`; who of the module's own clients may
+   * read which session is the module's to decide (docs/HOSTS.md: owner-tier readers). At most
+   * `SESSION_BLOB_CHUNK_MAX` bytes a read. Absent in a kernel whose store cannot be read.
+   */
+  readonly sessionBlobs?: {
+    stat(sessionKey: string, ref: string): Promise<{ size: number; mime: string; name?: string } | undefined>;
+    readChunk(sessionKey: string, ref: string, offset: number, length: number): Promise<{ bytes: Uint8Array; totalSize: number; mime: string; name?: string } | undefined>;
+  };
+  /**
    * Append a durable native event (`body: { t: "native", name }`, `native` its payload) to a log of
    * the module's own: what it did that no session's log records (the external MCP endpoint's
    * sends, in `external:<client>`). Only native events: every other kind is the kernel's to write.

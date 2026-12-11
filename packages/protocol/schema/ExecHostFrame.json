@@ -1957,6 +1957,54 @@
       "type": "object",
       "required": [
         "t",
+        "reqId",
+        "ref"
+      ],
+      "properties": {
+        "t": {
+          "const": "blob.put.ack",
+          "type": "string"
+        },
+        "reqId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "ref": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stored": {
+          "const": true,
+          "type": "boolean"
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "ts"
       ],
       "properties": {

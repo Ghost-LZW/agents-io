@@ -1,5 +1,5 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
-import { ReplyRoute, V } from './common.js';
+import { ContentBlock, ReplyRoute, V } from './common.js';
 import { RunSpec } from './run.js';
 import { Decision, RequestQuestion, RequestRiskLevel, ResolvedBy, Resolver } from './requests.js';
 import { InputRecord } from './inbound.js';
@@ -175,6 +175,15 @@ export const ItemSummary = Type.Object({
    * user-attached images, image files opened by read tools, or tool-returned images.
    */
   media: Type.Optional(Type.Array(ItemMedia)),
+  /**
+   * A prompt's media (`user_message`): its images in the host's blob store, as the blocks an input
+   * carries (`ContentBlock` `image` with a `sha256:` `ref`; at most 16). The executor puts the bytes
+   * there when it reads the prompt (exec-wire `blob.put`); a prompt the host did not admit is then
+   * recorded as the input it is, these blocks in its content (HX-13). An image whose bytes the reader
+   * could not get, or a deployment that keeps prompt images by reference (`observe.promptImages:
+   * "reference"`), is in `media` instead.
+   */
+  content: Type.Optional(Type.Array(ContentBlock, { maxItems: 16 })),
   /**
    * An MCP tool call (`type: "mcp_tool"`, docs/HOSTS.md §4.4, INVARIANTS HC-7): the server and the tool
    * as the harness names them; `title` starts with `<server>.<name>`. Every harness adapter sets it;

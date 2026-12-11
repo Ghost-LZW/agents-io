@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
 import { observedEnd } from './end.js';
+import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 import {
   clipCompactionSummary,
   parseModelContextWindow,
   peerMessageOf,
   type Body,
   type BodyOf,
+  type ContentBlock,
   type ContextUsage,
   type HarnessEvent,
   type ItemDetail,
@@ -26,7 +28,8 @@ type PlanStep = BodyOf<'plan.updated'>['steps'][number];
  * turn and item ids come from `fileKey` and `step_index`, never byte offsets (OV-6). Handles both
  * duplicate `step_index` updates (a `RUNNING` step later appended as `DONE`/`ERROR`) and out-of-order
  * parallel tool results (`step_index` matching `plannerStep + 1 + toolIdx`). Never carries raw image
- * bytes: images are emitted as `ItemMedia` references only.
+ * bytes: a prompt's images go to the host's blob store (`putBlob`, HX-13) and are named by ref, the
+ * rest are `ItemMedia` references.
  */
 
 type Line = Record<string, any>;
@@ -38,6 +41,8 @@ export interface AgyParserOptions {
   cwd?: string;
   /** `result.preview` length. Default 400. */
   previewChars?: number;
+  /** Puts an image a prompt carried into the host's blob store (HX-13; `ClaudeParserOptions.putBlob`). */
+  putBlob?: PutBlob;
   now?: () => number;
 }
 
@@ -141,6 +146,27 @@ function extractStepMedia(raw: unknown, source: ItemMedia['source'], seenPaths?:
     const bytes = !path && typeof m.data === 'string' && m.data.length > 0 ? Math.floor((m.data.length * 3) / 4) : undefined;
     if (!path && bytes === undefined && !mime) continue;
     out.push({ kind: 'image', source, ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(bytes !== undefined ? { bytes } : {}) });
+  }
+  return out;
+}
+
+/** A prompt's images as a step gives them (`extractStepMedia`'s, with their inline bytes): what `promptImages` reads. */
+function stepPromptImages(raw: unknown, seen: Set<string>): PromptImage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PromptImage[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const m = entry as Line;
+    const mime = typeof m.mime_type === 'string' && m.mime_type ? m.mime_type : typeof m.mimeType === 'string' && m.mimeType ? m.mimeType : undefined;
+    const path = localMediaPath(typeof m.uri === 'string' ? m.uri : typeof m.path === 'string' ? m.path : undefined);
+    if (!((mime !== undefined && mime.toLowerCase().startsWith('image/')) || isImagePath(path))) continue;
+    if (path) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+    }
+    const data = !path && typeof m.data === 'string' && m.data.length > 0 ? m.data : undefined;
+    if (!path && !data && !mime) continue;
+    out.push({ ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(data ? { data } : {}) });
   }
   return out;
 }
@@ -782,6 +808,14 @@ export class AgyTranscriptParser {
     return this.turn ?? this.openTurn(stepIdx, initiator);
   }
 
+  /** A prompt's images (HX-13): in the host's store as `content` blocks where `putBlob` takes them, else references (`media`). */
+  private promptMedia(media: ItemMedia[], images: PromptImage[]): { media?: ItemMedia[]; content?: ContentBlock[] } {
+    if (!media.length) return {};
+    if (!this.o.putBlob || !images.length) return { media };
+    const p = promptImages(images, this.o.putBlob);
+    return { ...(p.content.length ? { content: p.content } : {}), ...(p.media.length ? { media: p.media } : {}) };
+  }
+
   private onUserInput(v: Line, stepIdx: number): void {
     // Duplicate step_index for the same opening input (e.g. RUNNING → DONE status update): skip.
     if (this.turn?.openStep === stepIdx) return;
@@ -794,6 +828,7 @@ export class AgyTranscriptParser {
       ...attachedImages.map((path): ItemMedia => ({ kind: 'image', path, source: 'user' })),
       ...extractStepMedia(v.media, 'user', seenPaths),
     ];
+    const images: PromptImage[] = [...attachedImages.map((path) => ({ path })), ...stepPromptImages(v.media, new Set(attachedImages))];
     // Purely harness-injected metadata/reminder wrappers with no real user request are not user prompts.
     if (initiator === 'foreign' && !text && !media.length && HARNESS_INJECTED_RE.test(raw)) return;
     // A compaction summary injected as USER_INPUT is neither a person's prompt nor an assistant reply.
@@ -825,7 +860,7 @@ export class AgyTranscriptParser {
           title,
           status: 'completed',
           ...(fullText ? { inputSummary: fullText } : {}),
-          ...(media.length ? { media } : {}),
+          ...this.promptMedia(media, images),
           ...(peer ? { from: { kind: 'agent' as const, ...(peer.name ? { name: peer.name } : {}) } } : {}),
         },
       },

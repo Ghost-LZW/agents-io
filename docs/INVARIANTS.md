@@ -1386,6 +1386,13 @@
 
 有人在终端里手动启动的 harness，由执行端 `aio-exec` 只读地发现、绑定和解析（`docs/design/observe-only`）。第 1a 增量只有 Claude Code、只在执行端本机（`aio-exec observe [--follow <ref>] [--json]`），不经链路；第 1b 增量经链路收进宿主（`aio observe`、`aio observe adopt|follow|forget`，宿主会话是一个 placed 会话：键 `s:<agent>:<id>`，place 是该机器 observe 实例的 `@<machine>/observe-claude`，agent 是在那台机器上跑这种 harness 的已配置 agent，否则默认 agent；之前收编的保留键 `observe:<machineId>/<nativeId>`，决定 56、68），第 1c 增量直接读本机 herdr。OV-4、OV-5、OV-7 在让它们成立的增量里加入。
 
+### HX-13 A prompt the host did not admit is recorded as the input it is; its images are blobs (decision 68)
+
+- **Promise** (2026-12-11): a prompt a session took that no input of the host carried (a `user_message` in a turn that began with no input the lane gave: typed in its terminal, or a message another agent wrote there) is logged as `input.admitted` under the item's id (`disposition: "new_turn"`, its words and its image blocks as content; origin `human`, `principal: null`, `evidence: "none"`, adapter `terminal`, or `agent` with `cause.basis: "none"` for another agent's message), then `input.consumed` by its turn, both before the item; once per id, a prompt read again is not a second input. The `user_message` of a turn the host gave inputs to stays only their typed form. An image in such a prompt whose bytes the executor's machine has (inline in the transcript, or a local file) goes into the host's blob store (exec-wire `blob.put`, chunks in order, at most 20 MiB, stored only when the bytes hash to the `sha256:` ref) and the prompt names it as an `image` block (`ItemSummary.content`); the host keeps only well-formed `image` blocks with `sha256:` refs on `user_message` items (HX-4's rebuild). An executor pushes nothing to a host that does not list `blob.put`; with `observe.promptImages: "reference"` it pushes nothing and the image stays a reference (`media`). An executor is trusted to name refs as a host or bridge is (SE-7 note).
+- **Implementation**: `packages/session/src/lane.ts` `typedInput`, `noteInputless`; `packages/executor/src/observe/prompt-images.ts` `promptImages`; the parsers' `putBlob` (`parse-claude.ts`, `parse-codex.ts`, `parse-agy.ts`); `packages/executor/src/blobs.ts` `ExecutorBlobClient.put`; `packages/executor/src/link.ts` `sendBlobPut`; `harness/remote/src/host.ts` `handleBlobPut`; `harness/remote/src/link.ts`; `harness/remote/src/filter.ts` (item `content`); `packages/protocol/src/exec-wire.ts` `ExecBlobPut`, `ExecBlobPutAck`, `EXEC_HOST_FEATURES.blobPut`.
+- **Tests**: tag `#HX-13`; `packages/executor/test/prompt-images.test.ts` "Claude Code: a typed prompt with an inline base64 PNG names it by ref, and the host store holds its bytes", "Codex: an input_image given as a data URL is put in the store and named by ref", "a host that takes no pushes, or no putBlob, keeps the image a reference; a push whose bytes do not hash to its ref is refused"; `packages/session/test/typed-input.test.ts` "a prompt typed in the terminal, with an image, is input.admitted with its text and image block, consumed by its turn, before the item; once", "a message another agent wrote into the terminal is an agent input with its sender".
+- **Status**: tested. A push lost when the executor restarts before the host stored it is not retried (the prompt keeps its ref; a reader finds no bytes).
+
 ### OV-1 只读会话记录，从不读凭据
 
 - **承诺**：观察者只打开 Claude 的注册文件 `sessions/<pid>.json`（按列出的进程的 pid 直接取名，不列目录）、会话记录 `projects/<slug>/<id>.jsonl`，以及执行端自己的配置文件（取 `cwdRoots`）；从不打开 key 文件（`<pid>.*.key`）、`.credentials*`、设置文件，也从不读任何进程的环境：进程只来自一次 `ps -U <自己的 uid> -ww -o pid=,ppid=,tty=,lstart=,command=`（不带 `e`，环境只有 `LC_ALL`、`TZ`、`PATH`）。argv 只看程序名与会话参数（`--resume`、`-r`、`--session-id`），不保存、不输出；注册文件的标题（`name`）与会话记录里的账号行（`session-owner`）从不输出。
@@ -1802,6 +1809,13 @@
 ---
 
 ## 14. 控制、观察、路由表、任务运行、话题与媒体（CT、OB、RT、RN、TP、MD）
+
+### SE-8 A module reads only the blobs a session saw
+
+- **Promise** (2026-12-11): `KernelContext.sessionBlobs.stat(sessionKey, ref)` and `.readChunk(sessionKey, ref, offset, length)` answer only for a ref that session saw by the SE-7 rule (an `image` / `file` / `audio` block of an input its log admitted, a typed prompt's included (HX-13), or an attachment it sent); any other ref, one the store holds included, answers undefined, exactly as a missing one. The `name` is the one the session saw it under, never the store's. A read is at most `SESSION_BLOB_CHUNK_MAX` (256 KiB). Who of a module's clients may read which session is the module's to decide (docs/HOSTS.md §4.13: owner-tier readers).
+- **Implementation**: `packages/host-mcp/src/blob-refs.ts` `SessionBlobRefs` (shared with `send_file`, SE-7); `packages/kernel/src/gateway.ts` `statSessionBlob`, `readSessionBlobChunk`; `packages/kernel/src/modules.ts` `sessionBlobs`.
+- **Tests**: tag `#SE-8`; `packages/daemon/test/session-blobs.test.ts` "stat and ranged reads of a ref an input of the session carried; another session's ref, or one never seen, is undefined".
+- **Status**: tested.
 
 ### CT-1 打断、清队列、话题命令只有主人和本轮发起者能用
 

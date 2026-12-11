@@ -127,6 +127,12 @@ export interface AttachmentStore {
   stageForSession(attachDir: string, block: MediaBlock): Promise<{ path: string; mime: string; name?: string }>;
   /** Remove a session's attachments directory. */
   cleanupSessionAttachments(attachDir: string): void;
+  /**
+   * Put bytes read on this machine (an image in a prompt typed in a terminal) into the host's blob
+   * store (exec-wire `blob.put`, HX-13): its `sha256:` ref at once, the bytes on their way; undefined
+   * when the host takes no pushes or the bytes cannot go (too large).
+   */
+  put?(bytes: Uint8Array, mime: string, name?: string): string | undefined;
 }
 
 export const isAttachmentStore = (v: unknown): v is AttachmentStore =>
