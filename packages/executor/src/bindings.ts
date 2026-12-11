@@ -2702,7 +2702,7 @@ export class HostRuntime {
     const first = planOpen(body, this.cfg);
     const plan = !first.ok || first.value.args.run.provider === undefined ? first : withProvider(first.value, providerLaunch(first.value.args.run.provider, providerContextOf(this.cfg, this.stateDir, this.env)), body.pane !== undefined);
     if (!plan.ok || plan.value.instance.mode === 'observe' || plan.value.instance.kind !== 'claude-code') return plan;
-    // A gateway model Claude Code does not know: the window its provider lists, so it compacts before the gateway refuses.
+    // A gateway model Claude Code does not know: the window its provider declares, so it compacts before the endpoint refuses.
     const { instance, args } = plan.value;
     let provider: ReturnType<ProviderService['forLaunch']>;
     try {

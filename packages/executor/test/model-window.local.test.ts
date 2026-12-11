@@ -11,9 +11,11 @@ import { claudePaneCommand } from '../src/pane/command.js';
 import { modelsFromBody, ProviderService } from '../src/providers.js';
 
 /*
- * A gateway model's window comes from its provider (owner, 2026-12-12: a gateway model's session never
- * compacted: its id carried `[1m]`, the gateway takes 200k). The provider's listing keeps each model's
- * window and answer size; a Claude Code launch on a model it does not know gets that window as
+ * A gateway model's window comes from its provider, when the provider declares it (owner, 2026-12-12).
+ * The listing keeps what the endpoint says of each model; a window counts only when the endpoint says it
+ * is the model's own (the official endpoint, or `token_limits_source: documented | operator`): a
+ * gateway's compatibility default (AsterGate's 200k for a model it has no entry for) is kept as said and
+ * decides nothing. A Claude Code launch on a model it does not know gets a declared window as
  * `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, never over one set already.
  */
 
@@ -24,17 +26,31 @@ afterEach(() => {
   for (const s of servers.splice(0)) s.close();
 });
 
-/** A recorded `GET /v1/models` answer of an Anthropic-protocol gateway (synthetic names and numbers). */
+/**
+ * A recorded `GET /v1/models` answer of an Anthropic-protocol gateway as it answers today (synthetic names): every
+ * entry carries `max_input_tokens`, the same 200k for a model the gateway has no entry for as for one it knows, and
+ * nothing says which is which.
+ */
 const RECORDED = {
   data: [
-    { type: 'model', id: 'anthropic-compat/gw-model-large', display_name: 'GW Large', created_at: '2026-11-01T00:00:00Z', max_input_tokens: 200000, max_tokens: 64000 },
-    { type: 'model', id: 'gw-model-small', display_name: 'GW Small', max_input_tokens: 128000, max_tokens: 8192 },
-    { type: 'model', id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', max_input_tokens: 1000000, max_tokens: 128000 },
-    { type: 'model', id: 'gw-model-unsaid', display_name: 'GW Unsaid' },
+    { type: 'model', id: 'anthropic-compat/gw-model-large', display_name: 'gw-model-large', created_at: '1970-01-01T00:00:00Z', max_input_tokens: 200000, max_tokens: 64000 },
+    { type: 'model', id: 'gw-model-small', display_name: 'gw-model-small', max_input_tokens: 200000, max_tokens: 64000 },
+    { type: 'model', id: 'claude-opus-5-5', display_name: 'claude-opus-5-5', max_input_tokens: 1000000, max_tokens: 128000 },
   ],
   has_more: false,
   first_id: 'anthropic-compat/gw-model-large',
-  last_id: 'gw-model-unsaid',
+  last_id: 'claude-opus-5-5',
+};
+
+/** The same gateway once it says where each limit comes from (`token_limits_source`). */
+const DECLARED = {
+  data: [
+    { type: 'model', id: 'anthropic-compat/gw-model-large', display_name: 'GW Large', max_input_tokens: 200000, max_tokens: 64000, token_limits_source: 'operator' },
+    { type: 'model', id: 'gw-model-small', display_name: 'GW Small', max_input_tokens: 128000, max_tokens: 8192, token_limits_source: 'documented' },
+    { type: 'model', id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', max_input_tokens: 1000000, max_tokens: 128000, token_limits_source: 'documented' },
+    { type: 'model', id: 'gw-model-unsaid', display_name: 'GW Unsaid', max_input_tokens: 200000, max_tokens: 64000, token_limits_source: 'default' },
+  ],
+  has_more: false,
 };
 
 const SECRET = 'sk-gw-0123456789abcdefABCDEF0123456789';
@@ -65,8 +81,8 @@ const instance = (env: Record<string, string> = {}) => ({ name: 'claude', kind: 
 const run = (o: Partial<RunSpec> = {}) => ({ harness: 'claude', model: '', profile: 'restricted', ...o }) as RunSpec;
 
 /** The service of a fake home whose gateway answers the recorded listing, asked once. */
-async function service(home: string, inst: Instance): Promise<ProviderService> {
-  const px = await proxy(RECORDED);
+async function service(home: string, inst: Instance, answer: unknown = DECLARED): Promise<ProviderService> {
+  const px = await proxy(answer);
   const svc = new ProviderService(() => ({
     home,
     env: { HOME: home, PATH: process.env.PATH ?? '', HTTP_PROXY: px, NO_PROXY: '', CLAUDE_CONFIG_DIR: join(home, '.config', 'claude') },
@@ -77,32 +93,39 @@ async function service(home: string, inst: Instance): Promise<ProviderService> {
   return svc;
 }
 
-describe('a provider keeps each model window', () => {
-  it('reads the window and answer size of a recorded /v1/models answer, and the shapes other gateways use', () => {
+describe('a provider keeps each model limits, and a window only where it is declared', () => {
+  it("keeps a gateway's limits as said; a default is no window", () => {
     expect(modelsFromBody(JSON.stringify(RECORDED))).toEqual([
-      { id: 'anthropic-compat/gw-model-large', name: 'GW Large', contextWindow: 200000, maxOutputTokens: 64000 },
-      { id: 'gw-model-small', name: 'GW Small', contextWindow: 128000, maxOutputTokens: 8192 },
-      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', contextWindow: 1000000, maxOutputTokens: 128000 },
-      { id: 'gw-model-unsaid', name: 'GW Unsaid' },
+      { id: 'anthropic-compat/gw-model-large', name: 'gw-model-large', maxInputTokens: 200000, maxOutputTokens: 64000 },
+      { id: 'gw-model-small', maxInputTokens: 200000, maxOutputTokens: 64000 },
+      { id: 'claude-opus-5-5', maxInputTokens: 1000000, maxOutputTokens: 128000 },
     ]);
+    expect(modelsFromBody(JSON.stringify(DECLARED))).toEqual([
+      { id: 'anthropic-compat/gw-model-large', name: 'GW Large', maxInputTokens: 200000, maxOutputTokens: 64000, contextWindow: 200000 },
+      { id: 'gw-model-small', name: 'GW Small', maxInputTokens: 128000, maxOutputTokens: 8192, contextWindow: 128000 },
+      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', maxInputTokens: 1000000, maxOutputTokens: 128000, contextWindow: 1000000 },
+      { id: 'gw-model-unsaid', name: 'GW Unsaid', maxInputTokens: 200000, maxOutputTokens: 64000 },
+    ]);
+    // The official endpoint's limits are the models' own.
+    expect(modelsFromBody(JSON.stringify(RECORDED), true)?.[2]).toEqual({ id: 'claude-opus-5-5', maxInputTokens: 1000000, maxOutputTokens: 128000, contextWindow: 1000000 });
     const others = { data: [{ id: 'or/model', context_length: 262144, top_provider: { max_completion_tokens: 32768 } }, { id: 'vllm-model', max_model_len: '32768' }, { id: 'bad', max_input_tokens: -1, context_window: 0 }] };
-    expect(modelsFromBody(JSON.stringify(others))).toEqual([{ id: 'or/model', contextWindow: 262144, maxOutputTokens: 32768 }, { id: 'vllm-model', contextWindow: 32768 }, { id: 'bad' }]);
+    expect(modelsFromBody(JSON.stringify(others))).toEqual([{ id: 'or/model', maxInputTokens: 262144, maxOutputTokens: 32768 }, { id: 'vllm-model', maxInputTokens: 32768 }, { id: 'bad' }]);
   });
 
-  it('lists them with the provider, asked on the machine through its proxy', async () => {
+  it("a [1m] marker is never wrong against a gateway's default; it is against a declared window", async () => {
     const home = gatewayHome('gw-model-large[1m]');
-    const svc = await service(home, instance());
-    const listed = await svc.list();
-    const p = listed.providers.find((x) => x.id === 'claude-code:~/.config/claude')!;
-    expect(p.models?.ids?.find((m) => m.id === 'anthropic-compat/gw-model-large')).toMatchObject({ contextWindow: 200000, maxOutputTokens: 64000 });
-    // The file's model carries a marker bigger than the gateway takes: said, with the id without it.
-    expect(windowMarkerTooBig(p.models, p.model)).toEqual({ marker: 1_000_000, window: 200000, fixed: 'gw-model-large' });
-    expect(windowMarkerTooBig(p.models, 'gw-model-large[200k]')).toBeUndefined();
-    expect(windowMarkerTooBig(p.models, 'gw-model-unsaid[1m]')).toBeUndefined();
+    const today = (await (await service(home, instance(), RECORDED)).list()).providers.find((x) => x.id === 'claude-code:~/.config/claude')!;
+    expect(today.models?.ids?.[0]).toMatchObject({ maxInputTokens: 200000 });
+    expect(today.models?.ids?.[0]?.contextWindow).toBeUndefined();
+    expect(windowMarkerTooBig(today.models, today.model)).toBeUndefined();
+    const declared = (await (await service(home, instance())).list()).providers.find((x) => x.id === 'claude-code:~/.config/claude')!;
+    expect(windowMarkerTooBig(declared.models, declared.model)).toEqual({ marker: 1_000_000, window: 200000, fixed: 'gw-model-large' });
+    expect(windowMarkerTooBig(declared.models, 'gw-model-large[200k]')).toBeUndefined();
+    expect(windowMarkerTooBig(declared.models, 'gw-model-unsaid[1m]')).toBeUndefined();
   });
 
   it('matches a model id with or without its marker and the gateway namespace', () => {
-    const models = modelsFromBody(JSON.stringify(RECORDED))!;
+    const models = modelsFromBody(JSON.stringify(DECLARED))!;
     expect(providerModelOf({ ids: models }, 'gw-model-large')?.contextWindow).toBe(200000);
     expect(providerModelOf({ ids: models }, 'anthropic-compat/gw-model-large[1m]')?.contextWindow).toBe(200000);
     expect(providerModelOf({ ids: models }, 'GW-MODEL-SMALL')?.contextWindow).toBe(128000);
@@ -116,7 +139,7 @@ describe('a provider keeps each model window', () => {
 
 describe("a session's context meter", () => {
   it("takes the window its provider lists: the run's provider, else its instance's, else the kind's default", () => {
-    const models = { state: 'ok', ids: modelsFromBody(JSON.stringify(RECORDED))! };
+    const models = { state: 'ok', ids: modelsFromBody(JSON.stringify(DECLARED))! };
     const mk = (id: string, o: Partial<MachineProvider> = {}): MachineProvider => ({ id, kind: 'claude-code', home: '~', via: ['home'], access: 'gateway', ...o });
     const providers = [
       mk('claude-code:~/.claude', { default: true, models: { state: 'ok', ids: [{ id: 'gw-model-large', contextWindow: 400000 }] } }),
@@ -132,7 +155,15 @@ describe("a session's context meter", () => {
 });
 
 describe('a Claude Code launch on a model it does not know', () => {
-  it("gets the provider's window, in the terminal UI's environment too", async () => {
+  it("gets nothing from a gateway's default: Claude Code keeps its own window and the [1m] the person chose", async () => {
+    const home = gatewayHome('gw-model-large[1m]');
+    const provider = (await service(home, instance(), RECORDED)).forLaunch('claude-code', 'claude', undefined)!;
+    expect(provider.models?.ids?.length).toBe(3);
+    expect(claudeWindowFor({ kind: 'claude-code', run: run(), provider })).toBeUndefined();
+    expect(claudeWindowFor({ kind: 'claude-code', run: run({ model: 'gw-model-small' }), provider })).toBeUndefined();
+  });
+
+  it("gets the window its provider declares, in the terminal UI's environment too", async () => {
     const home = gatewayHome('gw-model-large[1m]');
     const inst = instance();
     const svc = await service(home, inst);

@@ -2,14 +2,14 @@ import { CLAUDE_WINDOW_ENV, claudeCodeKnowsModel, providerWindowOf, withoutWindo
 import type { FoundProvider } from './providers.js';
 
 /*
- * A gateway model's window from its provider (owner, 2026-12-12: a session on a gateway model never
- * compacted). Claude Code knows the window of its own models; a model it does not know it takes at a
- * default window (or at the one a `[1m]` marker on the id says), so a conversation reaches the
- * gateway's real limit before it compacts and the gateway refuses it. When the provider the session
- * starts with lists that model with its window (`ProviderModel.contextWindow`), the launch tells
- * Claude Code so (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads only for a model it does not know).
- * A value set anywhere already (the session's own, a saved default, the instance's, the provider's
- * settings file, the executor's environment) is never overridden.
+ * A gateway model's window from its provider (owner, 2026-12-12). Claude Code knows the window of its
+ * own models; a model it does not know it takes at a default window (1M since 2.1.323), or at the one
+ * a `[1m]` marker on the id says. When the provider the session starts with declares that model's
+ * window (`ProviderModel.contextWindow`: the official endpoint's, or one a gateway marks `documented`
+ * or `operator`; never a gateway's compatibility default), the launch tells Claude Code so
+ * (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads only for a model it does not know), and it compacts
+ * before the endpoint refuses. A value set anywhere already (the session's own, a saved default, the
+ * instance's, the provider's settings file, the executor's environment) is never overridden.
  */
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);

@@ -17414,8 +17414,8 @@ ${a.summary}` }],
   ): ContextUsage | undefined {
     const found = this.resolveContextUsageFound(sessionKey, row, placement);
     if (!found) return found;
-    // The window the session's provider lists for its model (decision 84, `ProviderModel.contextWindow`) is
-    // where its endpoint refuses: a bigger one from a marker (`[1m]`) or the harness's belief is not the real one.
+    // The window the session's provider declares for its model (decision 84, `ProviderModel.contextWindow`, never a
+    // gateway's default) is where its endpoint refuses: a bigger one from a marker (`[1m]`) or the harness's belief is not.
     const fromProvider = this.providerContextWindow(sessionKey, row, placement);
     if (fromProvider !== undefined && (found.limit === undefined || fromProvider < found.limit)) return { ...found, limit: fromProvider, limitSource: 'model' };
     return found;
@@ -17424,7 +17424,7 @@ ${a.summary}` }],
   private readonly providersWarmAt = new Map<string, number>();
 
   /**
-   * The context window a session's provider lists for its model, from the providers its machine
+   * The context window a session's provider declares for its model, from the providers its machine
    * reported last (asked, at most once a minute, when none were): its run's provider, else the one its
    * instance starts with, else its kind's default there. Undefined when unknown.
    */

@@ -674,22 +674,32 @@ const tokens = (v: unknown): number | undefined => {
   return typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 100_000_000 ? n : undefined;
 };
 
+/** What a listing entry says of where its limits come from (`token_limits_source`): a declared window, or a default. */
+const DECLARED_SOURCES = new Set(['documented', 'operator', 'declared']);
+
 /**
- * A listed model's window and answer size, as the endpoint says them: Anthropic's `max_input_tokens`
- * and `max_tokens`; a gateway's `context_length` (OpenRouter), `context_window`, `max_context_length`,
- * `max_model_len` (vLLM), `input_token_limit` (Gemini); `max_output_tokens`, `max_completion_tokens`,
- * `output_token_limit`, `top_provider.max_completion_tokens`. Nothing guessed from the name.
+ * A listed model's limits as the endpoint says them: `maxInputTokens` / `maxOutputTokens` as given
+ * (Anthropic's `max_input_tokens` / `max_tokens`; a gateway's `context_length` (OpenRouter),
+ * `context_window`, `max_model_len` (vLLM), `input_token_limit` (Gemini), `max_output_tokens`,
+ * `max_completion_tokens`, …), and `contextWindow`, the window it declares, only when it says the
+ * value is declared and not a default: the official endpoint's (`official`), or an entry whose
+ * `token_limits_source` is `documented` or `operator` (a gateway such as AsterGate gives 200k for
+ * any model it has no entry for: a compatibility default, never the model's window). Nothing guessed
+ * from the name.
  */
-export function modelLimitsOf(m: Record<string, unknown>): { contextWindow?: number; maxOutputTokens?: number } {
+export function modelLimitsOf(m: Record<string, unknown>, official = false): { maxInputTokens?: number; maxOutputTokens?: number; contextWindow?: number } {
   const top = isObject(m.top_provider) ? m.top_provider : {};
   const limits = isObject(m.limits) ? m.limits : {};
   const first = (...vs: unknown[]) => vs.map(tokens).find((x) => x !== undefined);
-  const contextWindow = first(m.max_input_tokens, m.maxInputTokens, m.context_window, m.contextWindow, m.context_length, m.max_context_length, m.max_model_len, m.input_token_limit, m.inputTokenLimit, limits.max_input_tokens, limits.context_window, top.context_length);
+  const maxInputTokens = first(m.max_input_tokens, m.maxInputTokens, m.context_window, m.contextWindow, m.context_length, m.max_context_length, m.max_model_len, m.input_token_limit, m.inputTokenLimit, limits.max_input_tokens, limits.context_window, top.context_length);
   const maxOutputTokens = first(m.max_tokens, m.max_output_tokens, m.maxOutputTokens, m.max_completion_tokens, m.output_token_limit, m.outputTokenLimit, limits.max_output_tokens, limits.max_tokens, top.max_completion_tokens);
-  return { ...(contextWindow !== undefined ? { contextWindow } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) };
+  const source = str(m.token_limits_source)?.toLowerCase();
+  const declared = maxInputTokens !== undefined && (source !== undefined ? DECLARED_SOURCES.has(source) : official);
+  return { ...(maxInputTokens !== undefined ? { maxInputTokens } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}), ...(declared ? { contextWindow: maxInputTokens } : {}) };
 }
 
-export function modelsFromBody(body: string | undefined): ProviderModel[] | undefined {
+/** A listing's models; `official`: the harness's own endpoint, whose limits are the models' own. */
+export function modelsFromBody(body: string | undefined, official = false): ProviderModel[] | undefined {
   try {
     const j = JSON.parse(body ?? '') as { data?: unknown; models?: unknown };
     const list = Array.isArray(j.data) ? j.data : Array.isArray(j.models) ? j.models : undefined;
@@ -701,8 +711,7 @@ export function modelsFromBody(body: string | undefined): ProviderModel[] | unde
         const id = str(m.id) ?? str(m.name) ?? str(m.slug);
         if (!id) continue;
         const name = str(m.display_name) ?? str(m.displayName);
-        const { contextWindow, maxOutputTokens } = modelLimitsOf(m);
-        out.push({ id, ...(name && name !== id ? { name } : {}), ...(contextWindow !== undefined ? { contextWindow } : {}), ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) });
+        out.push({ id, ...(name && name !== id ? { name } : {}), ...modelLimitsOf(m, official) });
       }
     }
     return out.slice(0, 500);
@@ -993,7 +1002,7 @@ async function askClaude(p: FoundProvider): Promise<{ models: ProviderModels; ac
       account.state = 'failed';
       account.message = httpWhy(usage, 'usage');
     }
-    const ids = models?.status === 200 ? modelsFromBody(models.body) : undefined;
+    const ids = models?.status === 200 ? modelsFromBody(models.body, true) : undefined;
     return { models: ids?.length ? { state: 'ok', ids, via: 'GET /v1/models (sign-in)', at: Date.now() } : { state: 'ok', ids: CLAUDE_ALIASES, via: "Claude Code's aliases", at: Date.now() }, account };
   }
   // A gateway or an API key: as Claude Code asks it (gateway model discovery), with that config's own key.
@@ -1125,7 +1134,7 @@ async function askCodex(p: FoundProvider): Promise<{ models: ProviderModels; acc
   }
   const shownUrl = `${base}/models`;
   if (a?.status !== 200) return { models: failed(httpWhy(a, `GET ${shownUrl}`)) };
-  const ids = modelsFromBody(a.body);
+  const ids = modelsFromBody(a.body, r.baseUrl === undefined);
   return { models: ids ? { state: 'ok', ids, via: `GET ${shownUrl}`, at: Date.now() } : failed(`GET ${shownUrl}: an answer of another shape`) };
 }
 

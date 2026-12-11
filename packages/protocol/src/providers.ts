@@ -65,13 +65,20 @@ export interface ProviderModel {
   /** The model an alias resolves to there, when the menu says (`opus` → `claude-opus-…`). */
   resolved?: string;
   /**
-   * The most input tokens a request to it may carry, as the endpoint says (`max_input_tokens`, or a
-   * gateway's `context_length` / `context_window` / `max_model_len`): the window the endpoint refuses
-   * past, whatever a marker on the id (`[1m]`) makes the harness believe.
+   * The most input tokens and answer tokens the endpoint says (`max_input_tokens`, `max_tokens`, or a
+   * gateway's `context_length`, `max_output_tokens`, …), as it says them: a gateway may give a
+   * compatibility default for a model it has no entry for (AsterGate: 200k), so these alone never
+   * decide a window.
+   */
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  /**
+   * The window the endpoint declares for it: `maxInputTokens` when the endpoint says it is the
+   * model's own (the harness's official endpoint; an entry whose `token_limits_source` is
+   * `documented` or `operator`), never a default. What the launch, the context meter and a client's
+   * check of a `[1m]` marker go by.
    */
   contextWindow?: number;
-  /** The most tokens one answer may have, as the endpoint says (`max_tokens`, `max_output_tokens`, `max_completion_tokens`). */
-  maxOutputTokens?: number;
 }
 
 /** The models a provider lists, as asked on the machine. */
@@ -508,7 +515,8 @@ const CLAUDE_ALIAS = /^(opus|sonnet|haiku|fable|best|default|opusplan)$/i;
 /**
  * Whether Claude Code knows a model's window by itself: one of its own aliases, or a `claude-…` id
  * (its catalog, a cloud's `anthropic.claude-…`). Any other id (a gateway's model) it takes at a
- * default window unless told (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads only for such ids).
+ * default window (1M since 2.1.323) unless told (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which it reads
+ * only for such ids).
  */
 export function claudeCodeKnowsModel(model: string): boolean {
   const base = withoutWindowMarker(model).toLowerCase();
