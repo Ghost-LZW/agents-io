@@ -455,7 +455,7 @@ import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
 import { SessionTokenStore } from './session-tokens.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
-import { capsLine, deriveSessionCaps } from './session-caps.js';
+import { capsLine, deriveSessionCaps, heldByTerminal } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { resolveSessionDiffFile, resolveSessionItemDiff } from './item-diff.js';
@@ -1990,7 +1990,6 @@ export class Gateway {
         const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
         return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
       },
-      isOwnerObservedSession: (sessionKey) => this.ownersTakeUnnamedCards(sessionKey),
       isOwnerScreenSession: (sessionKey) => this.ownersTakeUnnamedCards(sessionKey),
       agentOf: (sessionKey) => this.agentOfSession(sessionKey),
       channelFor: (route) => this.channelFor(route),
@@ -2048,7 +2047,6 @@ export class Gateway {
       hub: this.hub,
       dispatches: this.dispatches,
       owners: () => this.ownerPrincipals(),
-      isOwnerObservedSession: (key) => this.ownersTakeUnnamedCards(key),
       isOwnerScreenSession: (key) => this.ownersTakeUnnamedCards(key),
       isSessionWatched: (key) => this.waits.dispatcher.registry.list({ child: key, state: 'active' }).length > 0,
       hasNonOwnerWaiter: (key) => this.hasNonOwnerWaiter(key),
@@ -3949,7 +3947,7 @@ export class Gateway {
           info.sessionKind === 'subagent'
             ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
             : (this.laneInfo.get(info.sessionKey)?.agent.name ??
-              (this.isObservedSession(info.sessionKey, row)
+              (this.moduleReopens(info.sessionKey, row)
                 ? this.providedOf(info.sessionKey)?.agent.name
                 : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent)));
         return {
@@ -4097,23 +4095,14 @@ export class Gateway {
     return new InstanceHarness(inst, inner);
   }
 
-  /** Whether this session is hosted in a herdr pane (`origin: "pane"` or `place:<key>.pane`). */
   /**
    * Whether a card of `sessionKey` that names nobody is the owners' (any owner may type there): a session in a
    * terminal, whoever started it (decision 68): it declares how it is answered (`session.bound.observe`), a pane
    * was placed for it, or a module follows it; never a shared conversation or an isolated module session.
    */
   private ownersTakeUnnamedCards(sessionKey: string): boolean {
-    const inTerminal =
-      sessionKey.startsWith('observe:') ||
-      this.providedOf(sessionKey) !== undefined ||
-      this.index.get(sessionKey)?.observe !== undefined ||
-      this.placeRecord(sessionKey)?.pane !== undefined;
+    const inTerminal = this.moduleReopens(sessionKey) || this.index.get(sessionKey)?.observe !== undefined || this.placeRecord(sessionKey)?.pane !== undefined;
     return inTerminal && !this.isSharedListenSession(sessionKey) && this.moduleSessionIsolated.get(sessionKey) !== true;
-  }
-
-  private isPaneSession(sessionKey: string): boolean {
-    return this.index.get(sessionKey)?.observe?.origin === 'pane' || this.placeRecord(sessionKey)?.pane !== undefined;
   }
 
   /** Where a created session was placed (`place:<key>`); undefined for one not made by `session.create`. */
@@ -4543,7 +4532,7 @@ export class Gateway {
       !this.stopped &&
       !sessionKey.startsWith('run:') &&
       !this.lanes.has(sessionKey) &&
-      !this.isObservedSession(sessionKey) &&
+      !this.moduleReopens(sessionKey) &&
       this.placeRecord(sessionKey) === undefined &&
       !this.hasRanBefore(sessionKey)
     ) {
@@ -4572,7 +4561,7 @@ export class Gateway {
       this.stopped ||
       sessionKey.startsWith('run:') ||
       this.lanes.has(sessionKey) ||
-      this.isObservedSession(sessionKey) ||
+      this.moduleReopens(sessionKey) ||
       this.placeRecord(sessionKey) !== undefined ||
       this.hasRanBefore(sessionKey) ||
       (launch?.env && Object.keys(launch.env).length > 0) ||
@@ -4852,14 +4841,14 @@ export class Gateway {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
         if (e.body.t === 'session.bound' && !e.body.nativeId.startsWith('pending:')) {
           this.topics.setNativeId(sessionKey, e.body.nativeId);
-          if (this.isObservedSession(sessionKey) && this.moduleResume.has(sessionKey)) {
+          if (this.moduleReopens(sessionKey) && this.moduleResume.has(sessionKey)) {
             this.moduleResume.set(sessionKey, e.body.nativeId);
           }
         }
         this.o.onHarnessEvent?.(sessionKey, e);
       },
       onHarnessClosed: () => {
-        if (this.stopped || !this.isObservedSession(sessionKey)) return;
+        if (this.stopped || !this.moduleReopens(sessionKey)) return;
         if (this.index.get(sessionKey)?.endedAt === undefined) return;
         const cur = this.lanes.get(sessionKey);
         if (!cur || cur !== lane) return;
@@ -4869,9 +4858,8 @@ export class Gateway {
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
-      // A pane-hosted session declares itself read only (`session.bound.observe`), read from the log again after a restart.
-      ...(provided || this.placeRecord(sessionKey)?.pane ? { observable: true } : {}),
-      hosted: !this.isObservedSession(sessionKey),
+      // A session whose binding declared a terminal (a module's agent's, a tab's, one a person resumed by hand): its declaration is read from the log again after a restart.
+      ...(provided || this.placeRecord(sessionKey)?.pane || this.index.get(sessionKey)?.observe ? { observable: true } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -4897,8 +4885,8 @@ export class Gateway {
   private agentFor(sessionKey: string, wanted: string | undefined, launch?: SessionLaunch): AgentConfig {
     const agent = this.pickAgent(sessionKey, wanted);
     // The agent and a launch are pinned together (one transaction), or the agent alone.
-    // An observed (hand-opened) session never gets pinned to a configured agent.
-    if (agent.configured && !this.isObservedSession(sessionKey) && this.records.agentOf(sessionKey) === undefined) {
+    // A session a module's adapter reopens never gets pinned to a configured agent.
+    if (agent.configured && !this.moduleReopens(sessionKey) && this.records.agentOf(sessionKey) === undefined) {
       if (launch) this.records.pin(sessionKey, agent.name, launch);
       else this.records.setAgent(sessionKey, agent.name);
     }
@@ -4910,9 +4898,9 @@ export class Gateway {
     const c = this.o.config;
     const usable = (n: string | undefined) => (n !== undefined && c.agents[n]?.mode === 'interactive' ? c.agents[n] : undefined);
     const provided = (wanted !== undefined ? this.moduleAgent(wanted) : undefined) ?? this.providedOf(sessionKey);
-    // An observed (hand-opened) terminal session runs only on its module's agent, never falling through
-    // to a configured or default harness (even if a previous daemon left a stale pin or modules have not started yet).
-    if (this.isObservedSession(sessionKey)) {
+    // A session a module's adapter reopens runs only on that module's agent, never falling through
+    // to a configured or default harness (even if modules have not started yet).
+    if (this.moduleReopens(sessionKey)) {
       if (provided) return provided.agent;
       throw new LaneUnavailableError('agent_unavailable', `session ${sessionKey} is an observed terminal session; the module that follows it is not available`);
     }
@@ -7434,8 +7422,7 @@ ${a.summary}` }],
         if (seen.has(key) || key.startsWith('run:')) return;
         seen.add(key);
         const row = this.index.get(key);
-        if (this.isObservedSession(key, row)) return;
-        if (!this.isHostDrivenSession(key, row)) return;
+        if (this.moduleReopens(key, row) || !this.hostOwned(key, row)) return;
         if (this.records.agentOf(key) !== undefined) return;
         let recovered = row?.agent;
         if (recovered === undefined) {
@@ -7471,10 +7458,12 @@ ${a.summary}` }],
   }
 
   /**
-   * Clear any stale configured-agent pin left on a pure hand-opened observed session by an earlier
-   * daemon before `adoptRunningTurns` and `modules.start()` run, so the session heals and rebinds
-   * to its observe agent automatically. Never deletes pins of host-driven sessions (even when
-   * temporarily following a hand-resumed terminal).
+   * Clear any stale configured-agent pin an earlier daemon left on a session that follows a terminal
+   * and was last bound to an instance the host cannot run itself (not configured, not a placed
+   * instance: a module's agent), before `adoptRunningTurns` and `modules.start()` run, so the
+   * session heals and rebinds to that module's agent automatically. A pin the host placed with a
+   * launch or a placement, or one of a session bound to an instance of the host's, is never deleted
+   * (a session the host started stays its own while a terminal holds it).
    */
   private healObservedAgents(): void {
     restoreEach(
@@ -7482,8 +7471,9 @@ ${a.summary}` }],
       (key) => {
         if (key.startsWith('run:')) return;
         const row = this.index.get(key);
-        if (!this.isObservedSession(key, row)) return;
-        if (!row?.observe || row.observe.origin === 'pane') return;
+        if (!row?.observe || row.observe.origin === 'pane' || this.placeRecord(key) !== undefined) return;
+        const bound = this.hub.snapshot(key).harness;
+        if (!bound || Object.hasOwn(this.o.config.harnesses, bound) || parsePlacedInstance(bound) !== undefined) return;
         const pinned = this.records.agentOf(key);
         if (pinned !== undefined && this.records.launchOf(key) === undefined) {
           this.records.deleteAgent(key);
@@ -7513,7 +7503,7 @@ ${a.summary}` }],
     const now: string[] = [];
     for (const key of keys) {
       if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
-      (this.isObservedSession(key) ? this.recoverAfterModules : now).push(key);
+      (this.moduleReopens(key) ? this.recoverAfterModules : now).push(key);
     }
     await this.recoverSessions(now);
   }
@@ -7669,7 +7659,7 @@ ${a.summary}` }],
    * spawns a headless process; never touches archived or headless sessions.
    */
   private async reopenDrivenPane(key: string): Promise<boolean> {
-    if (this.stopped || this.o.restoreOnly || key.startsWith('run:') || key.startsWith('observe:')) return false;
+    if (this.stopped || this.o.restoreOnly || key.startsWith('run:')) return false;
     const place = this.placeRecord(key);
     if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) return false;
     if (this.nativeIdOf(key, place.instance) === undefined) return false;
@@ -8666,7 +8656,7 @@ ${a.summary}` }],
     const modelChanged = before === undefined || before.model !== after.model || !sameInstance;
     const effortChanged = before === undefined || before.effort !== after.effort;
     const obs = this.index.get(key)?.observe;
-    const isObserved = this.isObservedSession(key);
+    const isObserved = this.moduleReopens(key);
     const harnessLive = this.lanes.get(key)?.harnessOpen() === true;
     // A terminal the session is typed into now, whoever started it (decision 68): a change is typed there before the next message, as its `paneCaps` say.
     const terminalLive = obs !== undefined && harnessLive;
@@ -9120,14 +9110,17 @@ ${a.summary}` }],
    * first turn that rules it out (the owner's chat: its latest owner turn).
    */
   /**
-   * Whose session `key` is, by the facts the host holds, the same way for every kind of session (decision 68): a
-   * terminal a person opened on the owner's machine is the owner's (`me`); otherwise the principal that created its
-   * place (`PlaceRecord.creator`), then its holder. Undefined when nothing tells or the session does not exist.
+   * Whose session `key` is, by the facts the host holds, the same way for every kind of session (decision 68): the
+   * principal that created its place (`PlaceRecord.creator`); else, while a terminal a person opened holds it
+   * (`heldByTerminal`), the owner's (`me`: that terminal is on the owner's machine); else its holder. Undefined when
+   * nothing tells or the session does not exist.
    */
   private sessionPrincipal(key: string): string | undefined {
     if (!this.sessionExists(key)) return undefined;
-    if (this.isObservedSession(key)) return 'me';
-    return this.placeRecord(key)?.creator ?? this.sessionHolder(key, this.ownerPrincipals());
+    const creator = this.placeRecord(key)?.creator;
+    if (creator !== undefined) return creator;
+    if (this.heldByTerminal(key)) return 'me';
+    return this.sessionHolder(key, this.ownerPrincipals());
   }
 
   /** Whether owner rules may treat `key` as the owner's: never a module-isolated or shared session; else by `sessionPrincipal`. */
@@ -9475,7 +9468,7 @@ ${a.summary}` }],
     } catch {
       placement = undefined;
     }
-    const observed = placement?.observed === true || this.isObservedSession(sessionKey, row);
+    const observed = placement?.observed === true || this.moduleReopens(sessionKey, row);
     const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
     const place = this.placeRecord(sessionKey);
     const parsedPlaced = parsePlacedInstance(info.adapter.id);
@@ -11577,17 +11570,14 @@ ${a.summary}` }],
       return { ok: false, code: 'forbidden', message: `session ${sessionKey} is archived` };
     }
     const owners = new Set(this.ownerPrincipals());
-    const observed = this.isObservedSession(sessionKey);
-
-    if (!observed) {
-      const creator = this.placeRecord(sessionKey)?.creator;
-      if (creator !== undefined && !owners.has(creator)) {
-        return { ok: false, code: 'forbidden', message: `session ${sessionKey} was not started by the owner` };
-      }
-      const holder = this.sessionHolder(sessionKey, [...owners]);
-      if (holder !== undefined && !owners.has(holder)) {
-        return { ok: false, code: 'forbidden', message: `session ${sessionKey} is held by a non-owner (${holder})` };
-      }
+    // Who started or holds it, the same for a session the host started and one a person opened (decision 68).
+    const creator = this.placeRecord(sessionKey)?.creator;
+    if (creator !== undefined && !owners.has(creator)) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} was not started by the owner` };
+    }
+    const holder = this.sessionHolder(sessionKey, [...owners]);
+    if (holder !== undefined && !owners.has(holder)) {
+      return { ok: false, code: 'forbidden', message: `session ${sessionKey} is held by a non-owner (${holder})` };
     }
 
     const lane = this.lanes.get(sessionKey);
@@ -13694,8 +13684,8 @@ ${a.summary}` }],
   /** Metadata about `target` for `KernelListen` (observed pane vs hosted, pane identity, harness kind). */
   private listenTargetInfo(target: string): TargetInfo | undefined {
     const row = this.index.get(target);
-    const observed = this.isObservedSession(target, row);
     const bound = this.observeBound(target, row);
+    const observed = heldByTerminal(bound?.observe);
     const snap = this.hub.snapshot(target);
     const placement = this.placementOf(target, snap.harness, row);
     const pane = bound?.observe.pane ?? placement.pane;
@@ -13801,9 +13791,9 @@ ${a.summary}` }],
     if (this.isSharedListenSession(target) || this.moduleSessionIsolated.get(target) === true) {
       return failAnswer('delegate_ineligible');
     }
-    if (this.hasObservedTerminal(target)) {
-      // A terminal the host follows takes rule items, `answer` or `observe`, as it takes any item:
-      // pending for `listen.next` pull or a consenting pane listener (self-made or echo-proved) (`RF-17`).
+    if (this.heldByTerminal(target)) {
+      // A terminal a person opened takes rule items, `answer` or `observe`, as it takes any item:
+      // pending for `listen.next` pull or echo-consented `line` delivery (`RF-17`).
       return 'deferred';
     }
     let lane: Lane;
@@ -15353,8 +15343,8 @@ ${a.summary}` }],
     const placement = this.placementOf(sessionKey, s.harness, row);
     const titled = this.titleOf(sessionKey, row);
     const restoreFailure = this.activeRestoreFailure(sessionKey) ?? snapshotFailure;
-    // A pane-hosted session (including one temporarily following a hand-resumed terminal) is not an adopted observed terminal agent.
-    const observed = this.isObservedSession(sessionKey, row) ? bound : undefined;
+    // A terminal a person opened holds it now (`placement.observed`), whoever started it (decision 68).
+    const observed = placement.observed ? bound : undefined;
     const state = restoreFailure ? 'error' : placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
     const resolvedState = resolveSessionState({
       state,
@@ -15400,21 +15390,16 @@ ${a.summary}` }],
   }
 
   /**
-   * The latest `session.bound` that carries `observe` of a module agent's session (an adopted
-   * terminal agent, observe-only §2.5), or of any session whose binding declares it started in a
-   * pane (`origin: "pane"`, a pane-hosted session, session-placement §5.3), from the session index
-   * (no log is read).
+   * The declaration of the binding that holds the session (its latest `session.bound.observe`, which
+   * a later binding without a terminal clears), from the session index (no log is read): what the
+   * session physically allows, whoever started it (decision 68). A terminal that closed does not hold
+   * a session the host reopens itself (its next turn opens the host's own binding), unless it is the
+   * host's own tab (`origin: "pane"`), which it opens again.
    */
   private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
     if (!row?.observe) return undefined;
-    if (row.observe.origin === 'pane') return { nativeId: row.observeNative ?? '', observe: row.observe };
-    if (this.isHostDrivenSession(sessionKey, row)) {
-      // Driven session temporarily following a hand-resumed terminal: expose its observe declaration only while live.
-      if (this.lanes.get(sessionKey)?.harnessOpen() === true) return { nativeId: row.observeNative ?? '', observe: row.observe };
-      return undefined;
-    }
-    if (row.observeNative === undefined) return undefined;
-    return { nativeId: row.observeNative, observe: row.observe };
+    if (row.observe.origin !== 'pane' && !this.moduleReopens(sessionKey, row) && this.lanes.get(sessionKey)?.harnessOpen() !== true) return undefined;
+    return { nativeId: row.observeNative ?? '', observe: row.observe };
   }
 
   /**
@@ -15454,16 +15439,18 @@ ${a.summary}` }],
   }
 
   /**
-   * Whether `sessionKey` is owned and driven by the host (never an `observe:` or module-provided
-   * observed session), proven by durable host-ownership records (`place:<key>`, launch/agent pins,
-   * `session.placed.agent`, or a host-started pane `origin: 'pane'`).
+   * Which adapter (re)opens the session's harness (decision 56): a module's (`agents.provide`: a
+   * module's agent holds it by its lane or key, or the placed instance its open binding was last
+   * bound to), or, before the modules started, none of the host's records holds a session that
+   * follows a terminal. Otherwise a configured instance or pin of the host's. Only for reopening,
+   * resuming and pinning; what the session can do is its binding's declaration (`observeBound`).
    */
-  private isHostDrivenSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
-    if (sessionKey.startsWith('observe:') || this.providedOf(sessionKey) !== undefined) return false;
-    return this.hostOwned(sessionKey, row);
+  private moduleReopens(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    if (this.providedOf(sessionKey) !== undefined) return true;
+    return row?.observe !== undefined && !this.hostOwned(sessionKey, row);
   }
 
-  /** The durable host-ownership records of `isHostDrivenSession`. */
+  /** The host's durable records that it (re)opens the session itself (`moduleReopens`). */
   private hostOwned(sessionKey: string, row: IndexRow | undefined): boolean {
     if (this.placeRecord(sessionKey) !== undefined) return true;
     if (this.records.launchOf(sessionKey) !== undefined) return true;
@@ -15474,28 +15461,14 @@ ${a.summary}` }],
   }
 
   /**
-   * Whether `sessionKey` is a hand-opened observed terminal session (owned by a module-provided
-   * observe agent) rather than one agents-io hosts itself. A host-driven session stays host-driven
-   * even when its executor temporarily follows a hand-resumed terminal (`observe` without `origin: 'pane'`).
-   * Works before `modules.start()` (when `moduleAgents` is still empty) via `observe:` prefix and
-   * durable host-ownership records.
+   * Whether a terminal agents-io did not open holds the session now (`heldByTerminal` of the
+   * declaration of the binding that holds it): `placement.observed`, `SessionInfo.observed`, how a
+   * rule item reaches it. The same for a session the host started and one a person opened (decision 68).
    */
-  private isObservedSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
-    if (this.providedOf(sessionKey) !== undefined) return true;
-    if (row?.observe === undefined || row.observe.origin === 'pane') return false;
-    if (this.isHostDrivenSession(sessionKey, row)) return false;
-    return true;
+  private heldByTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    return heldByTerminal(this.observeBound(sessionKey, row)?.observe);
   }
 
-  /**
-   * Whether `sessionKey` is currently backed by a hand-opened or hand-resumed terminal (either a
-   * pure observed session or a host-driven session temporarily following an unowned terminal
-   * without `origin: 'pane'`). Such a terminal is typed into only through its pane: a rule item for it (`answer`
-   * or `observe`) waits for pull or echo consent (`RF-17`), and its cards are answered on screen (decision 68).
-   */
-  private hasObservedTerminal(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
-    return this.isObservedSession(sessionKey, row) || (row?.observe !== undefined && row.observe.origin !== 'pane');
-  }
 
   /**
    * Whether the session's machine is there (`caps.available` and `placement.state`, one function):
@@ -15561,8 +15534,10 @@ ${a.summary}` }],
     // still has a machine and a hosting kind; only `harness` is left out (it is already optional).
     const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
     const place = instance !== undefined ? this.placeFor(sessionKey, instance, provided) : undefined;
-    // A host-driven session stays non-observed even when temporarily following a hand-resumed terminal.
-    const observed = this.isObservedSession(sessionKey, row);
+    // A module's agent runs it (its machine's observed list says whether it runs, it runs what the person chose there).
+    const observed = this.moduleReopens(sessionKey, row);
+    // A terminal agents-io did not open holds it now, whoever started it (decision 68).
+    const terminal = observed || this.heldByTerminal(sessionKey, row);
     // SI-1: the machine, in order. `place` is what the session's own adapter says; after it, what the
     // session's records name, so a session that ran elsewhere is never listed as this machine's
     // because the executors module is down or its machine was un-enrolled. `local` only when nothing
@@ -15597,10 +15572,9 @@ ${a.summary}` }],
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
     // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
-    // a session whose terminal UI `aio tui` holds, or whose conversation is currently held by a hand-opened terminal, runs in `'terminal'` while live.
-    const handFollowed = !observed && row?.observe !== undefined && row.observe.origin !== 'pane' && this.lanes.get(sessionKey)?.harnessOpen() === true;
+    // a session whose terminal UI `aio tui` holds, or that a terminal a person opened holds now, runs in `'terminal'`.
     const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && placeBox.value?.pane !== undefined));
-    const hosting: Placement['hosting'] = observed || handFollowed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
+    const hosting: Placement['hosting'] = terminal || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
     const machinesList = observed && !fallback && state !== 'away' && row?.endedAt === undefined ? this.machineList() : undefined;
     const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt, machines: machinesList });
@@ -15666,7 +15640,7 @@ ${a.summary}` }],
       ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
       ...(nativeId !== undefined ? { nativeId } : {}),
       ...(conversationId !== undefined ? { conversationId } : {}),
-      observed,
+      observed: terminal,
       chat: { status: 'adopted' as const },
       // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
       ...(row?.launch ? { launchMaterial: { ...row.launch, ...(row.launch.ignored ? { ignored: [...row.launch.ignored] } : {}) } } : {}),
@@ -15911,12 +15885,15 @@ ${a.summary}` }],
       }
     }
 
+    // A key a module names an adopted terminal by (`<agent>:<machineId>/<nativeId>`), on a machine this host knows.
     const parseObserveTarget = (target: string): { machineId: string; nativeId: string } | undefined => {
-      if (!target.startsWith('observe:')) return undefined;
-      const rest = target.slice('observe:'.length);
+      const colon = target.indexOf(':');
+      const rest = target.slice(colon + 1);
       const slash = rest.indexOf('/');
-      if (slash <= 0 || slash >= rest.length - 1) return undefined;
-      return { machineId: rest.slice(0, slash), nativeId: rest.slice(slash + 1) };
+      if (colon <= 0 || slash <= 0 || slash >= rest.length - 1) return undefined;
+      const machineId = rest.slice(0, slash);
+      if (!machineById.has(machineId) && this.executorMachineName(machineId) === undefined) return undefined;
+      return { machineId, nativeId: rest.slice(slash + 1) };
     };
 
     const canFor = (session: string, reachable: boolean): AgentReachCapability[] => {
@@ -15941,7 +15918,7 @@ ${a.summary}` }],
       const isIsolated = this.moduleSessionIsolated.get(key) === true;
       // Whether people other than the owners write in matters only to a session that can still be reached.
       const isShared = !isRun && !isIsolated && !isEnded && this.isSharedListenSession(key);
-      const isObserved = s.placement?.observed === true || this.isObservedSession(key, row);
+      const isObserved = s.placement?.observed === true;
       const listening = listeningOf(key);
 
       if (caller && !isSelf) {
@@ -15988,7 +15965,7 @@ ${a.summary}` }],
 
     const extraObservedTargets = new Set<string>();
     for (const target of activeListeningByTarget.keys()) {
-      if (!seen.has(target) && (target.startsWith('observe:') || this.isObservedSession(target))) {
+      if (!seen.has(target)) {
         extraObservedTargets.add(target);
       }
     }
@@ -17108,7 +17085,7 @@ ${a.summary}` }],
         return { ...base, limit: fromMap, limitSource: 'config' };
       }
     }
-    if (!placement?.observed && !this.isObservedSession(sessionKey, row) && placement?.harness?.instance && Object.hasOwn(this.o.config.harnesses, placement.harness.instance)) {
+    if (!this.moduleReopens(sessionKey, row) && placement?.harness?.instance && Object.hasOwn(this.o.config.harnesses, placement.harness.instance)) {
       const inst = this.o.config.harnesses[placement.harness.instance];
       if (inst?.contextWindow !== undefined && Number.isInteger(inst.contextWindow) && inst.contextWindow >= 1) {
         return { ...base, limit: inst.contextWindow, limitSource: 'config' };
