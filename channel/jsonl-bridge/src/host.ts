@@ -11,6 +11,7 @@ import {
   type ChannelAdapter,
   type ChannelCaps,
   type ChannelContext,
+  type ChannelProfile,
   type InboundEnvelope,
 } from '@agents-io/protocol';
 import { FrameLink, isObject, sleep } from './link.js';
@@ -225,6 +226,7 @@ class Bridge implements BridgedChannel {
   speak?: ChannelAdapter['speak'];
   typing?: ChannelAdapter['typing'];
   reconcile?: ChannelAdapter['reconcile'];
+  profile?: ChannelAdapter['profile'];
 
   private constructor(
     private readonly opts: BridgeOptions,
@@ -256,7 +258,7 @@ class Bridge implements BridgedChannel {
   /** Optional methods as the latest `hello` declared them. */
   private attachMethods(methods: readonly string[]): void {
     const has = new Set<string>(methods);
-    const set = <K extends 'edit' | 'finalize' | 'retract' | 'speak' | 'typing' | 'reconcile'>(k: K, f: ChannelAdapter[K]) => {
+    const set = <K extends 'edit' | 'finalize' | 'retract' | 'speak' | 'typing' | 'reconcile' | 'profile'>(k: K, f: ChannelAdapter[K]) => {
       if (has.has(k)) this[k] = f as this[K];
       else delete this[k];
     };
@@ -269,6 +271,12 @@ class Bridge implements BridgedChannel {
       const v = await this.request('reconcile', { route, providerMessageId });
       if (v !== 'alive' && v !== 'gone') throw new ChannelBridgeError('bad_result', `reconcile returned ${JSON.stringify(v)}`, false);
       return v;
+    });
+    set('profile', async (account) => {
+      const v = await this.request('profile', { account });
+      if (v === null || v === undefined) return undefined;
+      if (typeof v !== 'object') throw new ChannelBridgeError('bad_result', `profile returned ${JSON.stringify(v)}`, false);
+      return v as ChannelProfile;
     });
   }
 

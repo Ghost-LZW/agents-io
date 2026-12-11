@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { ChannelProfile } from './channel.js';
 import { ConversationKind } from './inbound.js';
 
 /*
@@ -42,3 +43,19 @@ export const ChannelPlace = Type.Object(
   { additionalProperties: true },
 );
 export type ChannelPlace = Static<typeof ChannelPlace>;
+
+/**
+ * A channel account as the platform has it (`accounts` of `rules.list` and `items.list`, the `channels` of `status`):
+ * the deployment's own bot or person there, from the channel's last `ChannelAdapter.profile` answer, so a client shows
+ * "Lark · Porygon" with its avatar rather than the config's account id. Listed only once a channel answered.
+ */
+export const ChannelAccountProfile = Type.Composite([
+  Type.Object({
+    channel: Type.String(),
+    account: Type.String(),
+    /** When the platform was read (ms). */
+    at: Type.Number(),
+  }),
+  ChannelProfile,
+]);
+export type ChannelAccountProfile = Static<typeof ChannelAccountProfile>;

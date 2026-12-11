@@ -62,6 +62,8 @@ export const ChannelHostFrame = Type.Union([
   }),
   Type.Object({ ...Req('typing'), route: ReplyRoute, on: Type.Boolean() }),
   Type.Object({ ...Req('reconcile'), route: ReplyRoute, providerMessageId: Type.String() }),
+  /** Who `account` is on the platform (`ChannelAdapter.profile`); answered with a `ChannelProfile` or null. */
+  Type.Object({ ...Req('profile'), account: Type.String() }),
   /** Answer to an `inbound` frame. */
   ResultFrame,
   Type.Object({ v: V, type: Type.Literal('shutdown') }),
@@ -84,7 +86,7 @@ export const ChannelHello = Type.Object({
   caps: ChannelCaps,
   /**
    * Optional methods this adapter implements beyond `send`: edit, finalize, retract, speak,
-   * typing, reconcile. Open-ended so a newer adapter can name methods an older host ignores.
+   * typing, reconcile, profile. Open-ended so a newer adapter can name methods an older host ignores.
    */
   methods: Type.Array(Type.String()),
 });

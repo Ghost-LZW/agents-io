@@ -80,3 +80,36 @@ describe('channel places learned by deliveries', () => {
     ]);
   });
 });
+
+/** A channel that, like a Lark bot, says who its account is on the platform. */
+class ProfileChannel extends FakeChannel {
+  name = 'Porygon';
+  async profile(_account: string) {
+    return { displayName: this.name, avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' };
+  }
+}
+
+describe('channel accounts as their platforms have them (`accounts`, ChannelAdapter.profile)', () => {
+  it('rules.list and items.list answer who the accounts they name are, read once the channel started and kept across a restart #IR-1', async () => {
+    const bot = new ProfileChannel('bot');
+    const raw = { rules: [{ id: 'to-bot', on: ['request'], steps: [{ after: 0, target: { kind: 'channel', channel: 'bot', account: 'default', conversationId: 'oc_1' } }] }] };
+    const w = await daemon({ moreChannels: [bot], raw });
+    const c = await w.client();
+    let accounts = (await c.rulesList()).accounts ?? [];
+    for (let i = 0; i < 100 && accounts.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      accounts = (await c.rulesList()).accounts ?? [];
+    }
+    expect(accounts).toEqual([{ channel: 'bot', account: 'default', at: expect.any(Number), displayName: 'Porygon', avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' }]);
+    expect((await c.itemsList()).accounts).toEqual([]);
+    const ch = w.gw.adminStatus().channels.find((x) => x.id === 'bot');
+    expect(ch?.profile).toEqual({ displayName: 'Porygon', avatarUrl: 'https://cdn.example/porygon.png', userId: 'ou_bot' });
+    await w.stop();
+
+    // After a restart the kept answer is there before the channel is read again (here it never answers).
+    const silent = new FakeChannel('bot');
+    const again = await daemon({ dir: w.dir, moreChannels: [silent], raw });
+    const c2 = await again.client();
+    expect((await c2.rulesList()).accounts).toEqual(accounts);
+  });
+});
