@@ -2193,7 +2193,7 @@ export class Lane {
   /**
    * Why typed input to an observed terminal agent is refused (observe-only §5.5): `read_only: <note>`
    * while it takes none (`input: "none"`), `terminal_owner_only` for anyone but an owner (an observed
-   * session is someone's own terminal). Host-opened tabs (`origin: 'pane'`) authorize inputs via
+   * session is someone's own terminal) or the session itself through a timer it armed. Host-opened tabs (`origin: 'pane'`) authorize inputs via
    * `policy.admit` and never apply `terminal_owner_only`. Undefined: admitted as for any session.
    */
   private async observedRefusal(input: InputRecord): Promise<string | undefined> {
@@ -2201,6 +2201,8 @@ export class Lane {
     if (!o) return undefined;
     if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
     if (o.origin === 'pane') return undefined;
+    // Decision 27 + 68: a timer this session armed for itself from inside is its own consent to be typed into.
+    if (input.origin.kind === 'system' && input.origin.adapter === 'timer' && input.channelContext?.madeBy === `session:${this.sessionKey}`) return undefined;
     let owner = false;
     try {
       // Without a turn, `control` allows exactly the owners.

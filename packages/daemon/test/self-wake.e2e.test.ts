@@ -625,6 +625,75 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     expect(feedAfter.notices.filter((n) => n.eventId === `timer_undeliverable:${tEndedObs.id}`)).toHaveLength(1);
   });
 
+  it('wakes a hand-opened terminal with a timer it armed for itself, through the hosted timer path and the self-wake cap, while timers armed by others still wait for pull (decision 68) #OV-4 #RF-17 #WN-3', async () => {
+    let clock = 3_500_000;
+    const obsPane = { mux: 'herdr' as const, server: 'default', id: 'p-self' };
+    const self = 'obs:m_x/self';
+    const other = 'obs:m_x/other';
+    const w = await startWorld({
+      policy: { timerMinSeconds: 0, maxConsecutiveSelfWakes: 5 },
+      reachListen: {
+        now: () => clock,
+        targetInfo: (target) => {
+          if (target === self || target === other) {
+            return { observed: true, projected: true, pane: obsPane, machine: 'local', harnessKind: 'claude-code', ended: false };
+          }
+          return { observed: false, harnessKind: 'claude-code' };
+        },
+      },
+    });
+    // A terminal a person opened by hand: a module's agent, bound with an observe declaration that is not a host-opened pane.
+    w.gw.provideAgent('obs', { id: 'obs-hand', probe: async () => w.harness.probe(), open: async (args) => w.harness.open(args) });
+    for (const key of [self, other]) {
+      w.gw.hub.append(key, {
+        ts: clock,
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'session.bound', nativeId: key.slice('obs:'.length), observe: { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript' } },
+      });
+    }
+    const c = await w.connect();
+
+    // Self-armed: no consent, no listener, yet it is typed in when due, exactly as for a hosted session.
+    const before = w.gw.listen.manager.getStreak(self).count;
+    const armed = await w.gw.listen.addTimer(sessionAgentOrigin(self, 'obs'), { target: self, delayMs: 1000, note: 'self check' });
+    expect(armed.ok).toBe(true);
+    const timerId = armed.ok ? (armed.value as ListenTimer).id : '';
+    // Armed by the owner for another hand-opened terminal without consent: never typed.
+    const others = await c.listenTimerAdd({ target: other, delayMs: 1000, note: 'pull me' });
+    clock += 2000;
+    w.gw.listen.manager.fireDueTimers();
+    await w.gw.listen.idle();
+    await waitFor('self timer typed in', () => w.seenTurns.some((t) => t.sessionKey === self));
+
+    const selfTurns = w.seenTurns.filter((t) => t.sessionKey === self);
+    expect(selfTurns).toHaveLength(1);
+    expect(selfTurns[0]!.texts.join('\n')).toContain(`[timer ${timerId}]`);
+    expect(selfTurns[0]!.texts.join('\n')).toContain('self check');
+    expect(of(w.gw.hub.log.read(self, 0), 'input.rejected')).toEqual([]);
+    const admitted = of(w.gw.hub.log.read(self, 0), 'input.admitted')[0]!;
+    expect(admitted.inputId).toBe(`wake:timer:${timerId}`);
+    expect(admitted.input?.channelContext?.listenPaneLine).toBeUndefined();
+    expect(w.gw.listen.manager.getStreak(self).count).toBe(before + 1);
+    expect(w.gw.listen.manager.getTimer(timerId)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
+    expect(w.gw.listen.manager.pendingCount(self)).toBe(0);
+
+    expect(w.seenTurns.filter((t) => t.sessionKey === other)).toEqual([]);
+    const feed = await c.noticesRead({ limit: 50 });
+    expect(feed.notices.filter((n) => n.block.code === 'timer.undeliverable')).toEqual([]);
+    const pulled = await c.listenNext({ target: other, once: true });
+    expect(pulled.items).toHaveLength(1);
+    expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: others.id, summary: 'pull me' });
+
+    // The terminal still refuses anyone else's typing (`terminal_owner_only` stays for others).
+    const guest = await w.gw.command(
+      { type: 'input', sessionKey: self, mode: 'queue', input: { content: [{ type: 'text', text: 'guest' }] } },
+      { kind: 'human', principal: { id: 'fake:guest', labels: [] }, evidence: 'platform_signed', via: 'fake', adapter: 'fake' },
+    );
+    expect(guest).toMatchObject({ ok: false, code: 'terminal_owner_only' });
+  });
+
   it('enforces runaway-loop limits (timerLimit=16, timerMinSeconds=60, maxConsecutiveSelfWakes=5 across simultaneous batch, restart, agent schedules, no reset on agent tell/ask, reset on human/owner resume) #RF-16 #SC-3 #WN-9', async () => {
     const dir = makeDir();
     let clock = 4_000_000;

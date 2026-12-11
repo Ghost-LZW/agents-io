@@ -132,7 +132,7 @@ export const TOOL_DEFS = {
   },
   timer_set: {
     description:
-      'Arm a durable one-shot follow-up timer for YOUR OWN session: when it fires, your session is woken with "[timer <id>] <note>" (on an observed terminal without echo consent, it queues for pull instead). Give exactly one of `in` (duration like "90s", "10m", "2h", "1d"), `delay_ms`, or `at` (ISO 8601 timestamp or Unix ms), plus a concise `note` (<=200 chars). Use a realistic delay (at least 60s), cancel timers you no longer need, and stop re-arming when nothing is pending (consecutive self-wakes are capped). Optional `id` deduplicates an already-armed timer with the same id.',
+      'Arm a durable one-shot follow-up timer for YOUR OWN session: when it fires, your session is woken with "[timer <id>] <note>", in any terminal, also one a person opened by hand. Give exactly one of `in` (duration like "90s", "10m", "2h", "1d"), `delay_ms`, or `at` (ISO 8601 timestamp or Unix ms), plus a concise `note` (<=200 chars). Use a realistic delay (at least 60s), cancel timers you no longer need, and stop re-arming when nothing is pending (consecutive self-wakes are capped). Optional `id` deduplicates an already-armed timer with the same id.',
     input: {
       in: z.string().optional().describe('Relative delay like "90s", "10m", "2h", "1d"'),
       delay_ms: z.number().nonnegative().optional().describe('Relative delay in milliseconds'),

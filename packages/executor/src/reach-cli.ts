@@ -157,7 +157,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   needs echo-proved consent from inside that pane`,
   timer: `usage: aio timer set [--at <iso>] [--id <clientId>] [--target <key>] <delay> <note…> [--json]
        aio timer list [--all] [--json] | cancel <timerId> | pause <timerId> | resume <timerId>
-  a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time);
+  a durable timer that wakes your session with <note> (<delay>: 90s, 10m, 2h, …; or --at an ISO time),
+  in any terminal, also one a person opened by hand; a timer you set with --target for a hand-opened
+  terminal types into it only after aio listen consent there, otherwise it waits for aio listen --once;
   wakes by your own timers and schedules count toward the self-wake cap, reset when a person or an
   outside event reaches you (count and cap: aio whoami --json)`,
   wait: `usage: aio wait <child> [--for needs_you,turn,finished] [--until turn|end] [--timeout <dur>] [--detach] [--id <id>] [--json]

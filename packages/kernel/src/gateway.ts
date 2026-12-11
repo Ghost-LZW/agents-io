@@ -1886,20 +1886,6 @@ export class Gateway {
       knownTarget: (target) => this.knownListenTarget(target),
       isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
       targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
-      isHostedTarget: (target) => {
-        if (rl?.targetInfo) {
-          const info = rl.targetInfo(target);
-          if (info?.observed) return false;
-        }
-        return this.isHostedTarget(target);
-      },
-      isObservedTarget: (target) => {
-        if (rl?.targetInfo) {
-          const info = rl.targetInfo(target);
-          if (info?.observed) return true;
-        }
-        return this.isObservedSession(target);
-      },
       canTellOwner: (sessionKey) => this.checkSessionCanTellOwner(sessionKey),
       canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
       resolveTimerStanding: (target, origin) => this.resolveTimerStanding(target, origin),
@@ -13419,19 +13405,6 @@ ${a.summary}` }],
     if (this.listedSession(target) || this.index.get(target) !== undefined) return true;
     if (this.listen.manager.activeListeners(target).length > 0) return true;
     return this.listen.manager.getConsent(target).state !== 'none';
-  }
-
-  /** Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`) eligible for direct self-wake timers. */
-  private isHostedTarget(target: string): boolean {
-    if (this.isObservedSession(target) || target.startsWith('observe:')) return false;
-    if (this.knownListenTarget(target)) return true;
-    if (target.startsWith('run:') || this.index.archivedAt(target) !== undefined) return false;
-    try {
-      const a = this.pickAgent(target, undefined);
-      return a.configured && !this.moduleAgents.has(a.name);
-    } catch {
-      return false;
-    }
   }
 
   /** Whether `machine` currently has a live connection (`local` / `undefined` is always live). */

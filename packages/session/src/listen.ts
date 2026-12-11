@@ -125,17 +125,11 @@ export interface ListenManagerOptions {
   log?: RestoreLog;
   onRestoreFailure?: (failure: RestoreFailure) => void;
   /**
-   * Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`)
-   * eligible for direct self-wake timer delivery without an active push listener. Hand-opened
-   * observed terminals MUST return `false` (Decision 27 / OV-4 / RF-17).
+   * Whether `item` may be handed straight to `target` now through `onDeliverTimer` / `onDeliverRuleItem`,
+   * without a push listener (one condition for every session, decision 68). Items it refuses stay for
+   * push listeners and `listen.next`. Absent: nothing is delivered directly except `standing: 'answer'` rule items.
    */
-  isHostedTarget?: (target: string) => boolean;
-  /**
-   * Whether `target` is a hand-opened observed terminal (`RF-17` / `OV-4`). When provided, non-observed
-   * targets (including configured hosted sessions whose lane has not yet opened) can lazily deliver
-   * `standing: 'observe'` rule items directly via `onDeliverRuleItem`.
-   */
-  isObservedTarget?: (target: string) => boolean;
+  mayDeliverDirect?: (target: string, item: ListenItem) => boolean;
   /**
    * Push delivery hook for `input`, `line`, and `exit` channels (serialized per target).
    * `markDelivered` may be invoked inside a shared-DB SQLite transaction (e.g. `Hub.batch` via
@@ -976,42 +970,38 @@ export class ListenManager {
     return (this.q.lByTarget!.all(target) as RawListener[]).map(toListener);
   }
 
-  private isHosted(target: string): boolean {
-    return this.o.isHostedTarget ? this.o.isHostedTarget(target) : false;
-  }
-
-  /**
-   * Whether `target` takes its rule items (`kind: 'request'` with rule meta) as a queued input
-   * (`onDeliverRuleItem`): a hosted session, or one not known to be a terminal the host follows.
-   * A followed terminal takes every rule item, `answer` or `observe`, the way it takes any item:
-   * pulled with `listen.next`, or as a pane line once its person consented (`RF-17`).
-   */
-  private takesRuleInput(target: string): boolean {
-    const hosted = this.isHosted(target);
-    const observed = this.o.isObservedTarget ? this.o.isObservedTarget(target) : !hosted;
-    return hosted || !observed;
+  private mayDeliverDirect(target: string, item: ListenItem): boolean {
+    return this.o.mayDeliverDirect ? this.o.mayDeliverDirect(target, item) : false;
   }
 
   private selectDirectTimerDelivery(target: string): { kind: 'timer'; item: ListenItem; timer: ListenTimer } | undefined {
-    if (!this.o.onDeliverTimer || !this.isHosted(target)) return undefined;
+    if (!this.o.onDeliverTimer) return undefined;
     const pendingTimers = (this.q.iPendingTimers!.all(target, 100) as RawItem[])
       .map(toItem)
       .filter((i) => !this.inFlightItems.has(i.id));
     for (const item of pendingTimers) {
       const timer = item.timerId ? this.getTimer(item.timerId) : undefined;
-      if (timer) return { kind: 'timer', item, timer };
-      // Orphan timer item whose timer row no longer exists: settle cleanly so it never loops.
-      this.q.iDropPending!.run(item.id);
+      if (!timer) {
+        // Orphan timer item whose timer row no longer exists: settle cleanly so it never loops.
+        this.q.iDropPending!.run(item.id);
+        continue;
+      }
+      // Refused items are skipped, never returned, so they cannot starve push listeners or pullers.
+      if (this.mayDeliverDirect(target, item)) return { kind: 'timer', item, timer };
     }
     return undefined;
   }
 
   private selectDirectRuleDelivery(target: string): { kind: 'rule'; item: ListenItem; meta: RuleListenItemMeta } | undefined {
-    if (!this.o.onDeliverRuleItem || !this.takesRuleInput(target)) return undefined;
+    if (!this.o.onDeliverRuleItem) return undefined;
     const pendingRules = (this.q.iPendingRuleItems!.all(target, 100) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
     for (const raw of pendingRules) {
       const meta = parseRuleMeta(raw.meta_json);
-      if (meta) return { kind: 'rule', item: toItem(raw), meta };
+      if (!meta) continue;
+      // A session the predicate refuses (a terminal the host follows) takes every rule item, `answer` or
+      // `observe`, the way it takes any item: pulled with `listen.next`, or as a pane line once consented (`RF-17`).
+      const item = toItem(raw);
+      if (this.mayDeliverDirect(target, item)) return { kind: 'rule', item, meta };
     }
     return undefined;
   }
@@ -1020,23 +1010,22 @@ export class ListenManager {
     if (!this.o.onDeliver) return undefined;
     const pushListeners = this.activeListeners(target).filter((l) => PUSH_CHANNELS.has(l.channel.via));
     if (!pushListeners.length) return undefined;
-    const hosted = this.isHosted(target);
-    const hostedWithDirectTimers = hosted && this.o.onDeliverTimer !== undefined;
-    const hostedWithDirectRules = hosted && this.o.onDeliverRuleItem !== undefined;
-    const ruleInput = this.takesRuleInput(target);
     const rawPending = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((r) => !this.inFlightItems.has(r.id));
     const pending: ListenItem[] = [];
     for (const raw of rawPending) {
+      const item = toItem(raw);
+      // An item delivered directly is never offered to a push listener as well.
+      if (raw.kind === 'timer' && this.o.onDeliverTimer && this.mayDeliverDirect(target, item)) continue;
       if (raw.kind === 'request') {
         const meta = parseRuleMeta(raw.meta_json);
-        // A session that takes rule items as input never sees its `answer` items (nor, hosted, any) on generic push listeners.
-        if (meta && ((meta.standing === 'answer' && ruleInput) || hostedWithDirectRules)) continue;
+        // A session that takes rule items as input never sees its `answer` items (nor, with direct rule delivery, any) on generic push listeners.
+        if (meta && this.mayDeliverDirect(target, item) && (meta.standing === 'answer' || this.o.onDeliverRuleItem)) continue;
       }
-      pending.push(toItem(raw));
+      pending.push(item);
     }
     if (!pending.length) return undefined;
     for (const listener of pushListeners) {
-      const matching = pending.filter((i) => listener.kinds.includes(i.kind) && !(hostedWithDirectTimers && i.kind === 'timer'));
+      const matching = pending.filter((i) => listener.kinds.includes(i.kind));
       if (!matching.length) continue;
       // On observed targets, deliver `kind === 'timer'` items one-by-one so Phase 2 enforces
       // `maxConsecutiveSelfWakes` accurately per timer without batching past the streak cap.
@@ -1091,8 +1080,8 @@ export class ListenManager {
     this.emitTimerChange('fired', timer, ts);
   }
 
-  private willDeliverTimerInPhase2(target: string): boolean {
-    if (this.o.onDeliverTimer && this.isHosted(target)) return true;
+  private willDeliverTimerInPhase2(target: string, item: ListenItem): boolean {
+    if (this.o.onDeliverTimer && this.mayDeliverDirect(target, item)) return true;
     if (this.o.onDeliver && this.activeListeners(target, 'timer').some((l) => PUSH_CHANNELS.has(l.channel.via))) return true;
     return false;
   }
@@ -1352,7 +1341,7 @@ export class ListenManager {
     if (this.selectNextDelivery(target)) {
       this.triggerDelivery(target);
     }
-    if (input.meta.standing !== 'answer' || !this.takesRuleInput(target)) {
+    if (input.meta.standing !== 'answer' || !this.mayDeliverDirect(target, item)) {
       this.wakePullers(target);
     }
 
@@ -1497,12 +1486,11 @@ export class ListenManager {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
     const claimed: ListenItem[] = [];
-    const ruleInput = this.takesRuleInput(target);
     this.tx(() => {
       const rawCandidates = (this.q.iPending!.all(target, 1000) as RawItem[]).filter((raw) => {
         if (this.inFlightItems.has(raw.id)) return false;
         // Never allow `listen.next` pullers to steal agent-answer rule items of a session that takes them as input before `input.admitted` commits.
-        if (ruleInput && raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') return false;
+        if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer' && this.mayDeliverDirect(target, toItem(raw))) return false;
         return true;
       });
       const candidates = rawCandidates
@@ -2138,7 +2126,7 @@ export class ListenManager {
               this.o.onError?.(err, `timerFired:${r.id}`);
             }
             const afterHook = this.getTimer(r.id);
-            if (afterHook && afterHook.deliveryError === undefined && !this.willDeliverTimerInPhase2(r.target)) {
+            if (afterHook && afterHook.deliveryError === undefined && !this.willDeliverTimerInPhase2(r.target, item)) {
               this.emitTimerFiredOnce(afterHook, afterHook.firedAt ?? now);
             }
           }
