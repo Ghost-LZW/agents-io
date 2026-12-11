@@ -92,6 +92,8 @@ export interface LocalHost {
   sessionRetire?(args: SessionRetireRequest, origin: Origin): Promise<Outcome>;
   /** Feature `session.rename` (SI-2): the `session.rename` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
   sessionRename?(args: { sessionKey: string; title: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Feature `session.role` (SI-11): the `session.role.set` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
+  sessionSetRole?(args: { sessionKey: string; role: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.info` (SI-3): the `session.info` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionInfoQuery?(q: SessionInfoQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.files` (SI-4): the `session.files` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -721,6 +723,7 @@ export class FrameConn implements Peer {
         case 'session.archive':
         case 'session.close':
         case 'session.rename':
+        case 'session.role.set':
         case 'session.files':
         case 'session.item.diff':
         case 'session.item.full':

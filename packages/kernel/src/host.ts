@@ -1101,7 +1101,10 @@ export class HostService implements HostFrames {
  * `.model` / `.effort`. `session.running` (SI-7; docs/HOSTS.md §4.29): `Placement.running` and `PastSession.running` say
  * whether a harness process holds the session now, left out where that cannot be told. `session.rename` (SI-2;
  * docs/HOSTS.md §4.30): the client frame `session.rename`, `SessionInfo.title` / `.titleSource`, `session.titled` in the
- * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `dispatches` (EX-9; docs/HOSTS.md §4.37):
+ * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `session.role` (SI-11; docs/HOSTS.md §4.32a): the client
+ * frame `session.role.set` (owner or host), `SessionInfo.role`, `AgentReachEntry.role`, `session.role` in the log,
+ * `KernelContext.sessions.setRole`, and `aio role`. `session.upstream`: `SessionInfo.upstream`, each session's direct upstream
+ * as notices resolve it (no principal id), so a display draws who leads whom to any depth. `dispatches` (EX-9; docs/HOSTS.md §4.37):
  * durable dispatch records (`dispatched.list`, `RunStart.dispatchedBy`, `SessionCreateArgs.dispatchedBy`,
  * `KernelContext.dispatches.list`, `aio dispatched`) recording who dispatched whom, who waits, and the outcome. `turn.end`
  * (HC-11; docs/HOSTS.md §4.49): `turn.completed.end` says why a turn ended (finished, a limit, declined, interrupted and by
@@ -1172,6 +1175,8 @@ export const FEATURES = [
   'session.adopt',
   'session.history',
   'session.rename',
+  'session.role',
+  'session.upstream',
   'session.info',
   'session.compacted',
   'session.context',

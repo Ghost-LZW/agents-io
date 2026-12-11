@@ -96,6 +96,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'machine',
   'machines',
   'rename',
+  'role',
 ]);
 
 /** Exit codes every reach command shares (the daemon's `aio` uses the same). */
@@ -121,6 +122,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   machine    put a machine into maintenance before taking it down (down), and out of it after (up)
   machines   the machines and their state (maintenance: why and until when)
   rename     say what your session is for: \`aio rename me <title…>\` (shown in aio agents)
+  role       the roles the owner gave sessions (\`aio role list\`: who is the coordinator, the reviewer…)
 common: --socket <path> (default $AIO_SOCKET), --json
 ${REACH_EXIT_CODES}`;
 
@@ -206,6 +208,10 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   rename: `usage: aio rename me (<title…> | --clear) [--json]
   say in one line what your own session is for (1-200 characters); other sessions and the owner see it as
   your title in aio agents, and a triage may pick you by it; --clear returns to the title you had before`,
+  role: `usage: aio role list [--json]
+  the sessions you can reach that the owner gave a role (a free label such as "coordinator"), one line each:
+  role, session, machine, state; --json: { roles: [{ session, role, machine, state }] }. Only the owner sets or
+  clears a role (aio role set / clear on the host, or from xm): from a session they are refused (exit 77)`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
@@ -1900,6 +1906,23 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         const r = await client.call<SessionRenameAnswer>('session.rename', { title: clear ? null : words.join(' ') });
         if (jsonOut) print(r);
         else process.stdout.write(`${r.sessionKey}: ${r.title ?? '(no title)'}\n`);
+        return 0;
+      }
+
+      case 'role': {
+        const [op, ...more] = rest;
+        if (op === 'set' || op === 'clear') {
+          throw new ReachCliError('forbidden', 'a role is the owner\'s to set or clear (aio role set / clear on the host, or from xm): ask the owner', 77);
+        }
+        if ((op !== undefined && op !== 'list') || more.length) throw new ReachCliError('usage', 'usage: aio role list [--json]', 2);
+        const ans = await client.call<AgentsListAnswer>('agents.list', {});
+        const roles = ans.agents
+          .filter((x) => typeof x.role === 'string' && x.role)
+          .map((x) => ({ session: x.session, role: x.role!, machine: x.machine, state: x.state }))
+          .sort((x, y) => (x.role < y.role ? -1 : x.role > y.role ? 1 : x.session < y.session ? -1 : 1));
+        if (jsonOut) print({ roles });
+        else if (!roles.length) process.stderr.write('no session you can reach has a role\n');
+        else for (const r of roles) process.stdout.write(`${[r.role, r.session, r.machine, r.state].join('\t')}\n`);
         return 0;
       }
 

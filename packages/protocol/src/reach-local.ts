@@ -534,6 +534,7 @@ export function formatAgentsListLines(ans: AgentsListAnswer): string[] {
       a.can.length ? `can=${a.can.join(',')}` : 'can=-',
     ];
     if (a.title) parts.push(`title=${JSON.stringify(cleanOneLine(a.title, 200))}`);
+    if (a.role) parts.push(`role=${JSON.stringify(cleanOneLine(a.role, 64))}`);
     if (a.you) parts.push('you');
     return parts.join('\t');
   });

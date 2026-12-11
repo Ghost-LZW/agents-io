@@ -314,6 +314,12 @@ local ends (as the local principal)
                                                                        (set a session's title, or --clear to fall back to its topic / first message;
                                                                         kept in its log, shown in aio sessions, --past, /status and cards;
                                                                         65 not_found, unsupported, invalid_frame; 69 older daemon; 77 not allowed)
+  aio role      set <session key> <label…> | clear <session key> | list   [--op-id <id>] [--json]
+                                                                       (the owner's role on a session: a free label such as "coordinator" or
+                                                                        "reviewer", 1-40 characters; several sessions may share one, none is built in;
+                                                                        kept in its log, shown in aio agents, aio role list and a display;
+                                                                        owner only; 65 not_found, unsupported, invalid_frame; 69 older daemon;
+                                                                        77 not allowed)
   aio info      (<session key> | --native <machine> <kind> <native id>) [--json]
                                                                        (what a session was started with (launch record, basis per field,
                                                                         changes since start, counts, git branch); --json: SessionInfoAnswer;
@@ -503,6 +509,7 @@ const EXAMPLES: Record<string, string[]> = {
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json', 'aio rename me "triage of the home mail inbox"   # from inside a session: its own'],
+  role: ['aio role set s:coder:abc123 coordinator', 'aio role clear s:coder:abc123 --json', 'aio role list --json'],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
   item: ['aio item s:coder:abc123 toolu_01 (the whole output)', 'aio item s:coder:abc123 toolu_01 --part input', 'aio item s:coder:abc123 toolu_02 --steps --json (a subagent\'s own steps)'],
@@ -2241,6 +2248,72 @@ async function renameCmd(a: CliArgs): Promise<number> {
       }
       if (e.code === 'unsupported') {
         if (!(await renameSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized') return 77;
+      if (e.code === 'not_found') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** The daemon has feature `session.role`; else says so (`aio role`: upgrade it) and false. */
+async function roleSupported(client: LocalClient): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.role')) return true;
+  console.error('aio role: this daemon is older: it has no session.role (upgrade it)');
+  return false;
+}
+
+const ROLE_USAGE = 'usage: aio role set <session key> <label…> | aio role clear <session key> | aio role list   [--op-id <id>] [--json]';
+
+/**
+ * `aio role set <key> <label…>`, `aio role clear <key>`, `aio role list` (feature `session.role`,
+ * SI-11): the owner's role on a session, a free label. `list` prints each session that has one
+ * (`session`, `role`, `machine`, `state`; `--json`: `{ roles: [...] }`). Exit codes: 0; 2 usage; 65
+ * refused (`not_found`, `unsupported`, `invalid_frame`); 69 no daemon or one without `session.role`;
+ * 77 not allowed (anyone but the owner or a host).
+ */
+async function roleCmd(a: CliArgs): Promise<number> {
+  const [op, key, ...words] = a.rest;
+  if (op === 'list' || op === undefined) {
+    if (key !== undefined) throw new ConfigError(ROLE_USAGE);
+    const client = await LocalClient.connect(await socketOf(a));
+    try {
+      if (!(await roleSupported(client))) return 69;
+      const list = (await client.sessions({ archived: 'exclude' })).filter((s) => s.role !== undefined && !isInternalStreamKey(s.sessionKey));
+      const roles = list
+        .map((s) => ({ session: s.sessionKey, role: s.role!, ...(s.placement?.machine ? { machine: s.placement.machine } : {}), state: s.state }))
+        .sort((x, y) => (x.role < y.role ? -1 : x.role > y.role ? 1 : x.session < y.session ? -1 : 1));
+      if (a.values.json) console.log(JSON.stringify({ roles }, null, 2));
+      else if (!roles.length) console.error('no session has a role (aio role set <session key> <label>)');
+      else for (const r of roles) console.log([r.role, r.session, r.machine ?? '-', r.state].join('\t'));
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (op !== 'set' && op !== 'clear') throw new ConfigError(ROLE_USAGE);
+  if (!key || !key.trim()) throw new ConfigError(ROLE_USAGE);
+  if (op === 'clear' && words.length > 0) throw new ConfigError('aio role clear: takes a session key and no label');
+  if (op === 'set' && !words.join(' ').trim()) throw new ConfigError(ROLE_USAGE);
+  const role = op === 'clear' ? null : words.join(' ');
+  const opId = str(a, 'op-id');
+  const client = await LocalClient.connect(await socketOf(a));
+  try {
+    try {
+      const r = await client.setSessionRole(key, role, opId);
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else console.log(`${r.sessionKey}: ${r.role ?? '(no role)'}`);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported' || e.code === 'unknown_frame' || e.code === 'bad_frame') {
+        if (!(await roleSupported(client))) return 69;
         console.error(e.message);
         return 65;
       }
@@ -7636,7 +7709,7 @@ const skillCmd = async (a: CliArgs): Promise<number> =>
     ...(cliTenant ? { tenant: cliTenant } : {}),
   });
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, skill: skillCmd, attach, tui, input, new: newSession, models, providers: providersCmd, settings: settingsCmd, presets: presetsCmd, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, role: roleCmd, info: infoCmd, files: filesCmd, item: itemCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, rules: rulesCmd, deliveries: deliveriesCmd, items: itemsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, retire: retireCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, agents: agentsCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, machine: machineCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /** A command of the CLI's own (its help and the pointers to elsewhere included): known without loading any module. */
 export function isOwnCommand(name: string): boolean {

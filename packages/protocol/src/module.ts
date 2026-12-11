@@ -5,7 +5,7 @@ import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { Attention } from './attention.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionRoleAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { PaneStartupPolicy } from './exec-wire.js';
@@ -1187,6 +1187,13 @@ export interface KernelContext {
      * time (`lastAt`), does not unarchive or place the session. Who may: as `archive`.
      */
     rename(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
+    /**
+     * `session.role.set` (feature `session.role`, docs/HOSTS.md §4.32a; INVARIANTS SI-11), with the
+     * same answer and codes as the frame, as `origin`: `role` sets the owner's label on the session
+     * (1–40 characters after trimming and collapsing whitespace), `null` clears it. Writes
+     * `session.role` once per change; moves no time. Who may: the owner or a host only.
+     */
+    setRole?(sessionKey: string, role: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRoleAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
     /**
      * `session.info` (feature `session.info`, docs/HOSTS.md §4.33; INVARIANTS SI-3, SI-6): what a
      * hosted or native session was started with (`launch`), what differs now (`now`), counts, git

@@ -116,6 +116,9 @@ export interface IndexRow {
   renamedSeq?: number;
   /** Who set it (`session.titled.by`): `session:<key>` when the session named its own work (`aio rename me`). */
   renamedBy?: string;
+  /** Feature `session.role` (SI-11): the owner's role from the latest `session.role`, and who set it. */
+  role?: string;
+  roleBy?: string;
   /** Latest non-local reply route from `turn.started.replyRoute` (for `AdminSession.conversation`, no whole-log read). */
   lastRoute?: string;
   /** Launch material (PL-12): what the latest `launch.material` said (never the text); `at` its time. */
@@ -167,6 +170,9 @@ const LAUNCH_COLUMNS = ['launch_json TEXT'] as const;
 
 /** Columns added for session rename (feature `session.rename`, SI-2): added to an older table at open, empty (no older log has the event). */
 const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER', 'renamed_by TEXT'] as const;
+
+/** Columns added for session roles (feature `session.role`, SI-11): added to an older table at open, empty (no older log has the event). */
+const ROLE_COLUMNS = ['role TEXT', 'role_by TEXT'] as const;
 
 /** Columns added for `AdminSession.conversation` (SI-1): folded from `turn.started.replyRoute`, caught up on older tables at open. */
 const ROUTE_COLUMNS = ['last_route TEXT', 'route_seq INTEGER'] as const;
@@ -760,6 +766,7 @@ export class SessionIndex {
     if (existed && archiveMissing.length) this.db.exec('UPDATE session_index SET archived_seq = seq');
     for (const c of LAUNCH_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of RENAME_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    for (const c of ROLE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ROUTE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ENDED_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
@@ -1122,7 +1129,7 @@ export class SessionIndex {
       } else {
         this.fold(e);
       }
-      if (e.body.t !== 'topic.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.started') ran = true;
+      if (e.body.t !== 'topic.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started') ran = true;
     }
     this.fill(key, ran);
   }
@@ -1169,6 +1176,11 @@ export class SessionIndex {
       sets.renamed_title = old.renamed_title;
       if (typeof old.renamed_seq === 'number') sets.renamed_seq = old.renamed_seq;
       if (typeof old.renamed_by === 'string') sets.renamed_by = old.renamed_by;
+    }
+    // Role (SI-11): the old row's when the log it still has holds no `session.role` (it was trimmed away).
+    if (typeof old.role === 'string' && now.role === null && !retained.some((e) => e.body.t === 'session.role')) {
+      sets.role = old.role;
+      if (typeof old.role_by === 'string') sets.role_by = old.role_by;
     }
     // Original launch & cumulative counts (SI-3): when the log was trimmed before seq 1, never let the retained
     // suffix overwrite an earlier `origin_json` or undercount `counts_json`.
@@ -1284,6 +1296,9 @@ export class SessionIndex {
       case 'session.placed':
         this.update(key, { placed: 1, ...(b.cwd !== undefined ? { cwd: b.cwd } : {}) });
         break;
+      case 'session.role':
+        this.update(key, { role: b.role, role_by: b.role !== null ? b.by : null });
+        break;
       case 'session.titled':
         this.update(key, { renamed_title: b.title, renamed_seq: b.title !== null ? e.seq : null, renamed_by: b.title !== null ? (b.by ?? null) : null });
         break;
@@ -1372,7 +1387,7 @@ export class SessionIndex {
   private foldListing(e: SessionEvent): void {
     const key = e.sessionKey;
     // Putting a session away/back, renaming it, or recording a start is not activity: its times stay (it keeps its place in the listing; a rebuild gives the same, the rule is the event's type).
-    const ts = e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.started' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
+    const ts = e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.role' && e.body.t !== 'session.started' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
     this.q.times.run(ts, key, e.seq);
     const b = e.body;
     if (b.t === 'session.placed') {
@@ -2037,6 +2052,8 @@ export class SessionIndex {
     put('renamedTitle', s('renamed_title'));
     put('renamedSeq', typeof r.renamed_seq === 'number' ? r.renamed_seq : undefined);
     put('renamedBy', s('renamed_by'));
+    put('role', s('role'));
+    put('roleBy', s('role_by'));
     put('lastRoute', s('last_route'));
     put('launch', parse<NonNullable<IndexRow['launch']>>(r.launch_json));
     put('origin', parse<IndexedStart>(r.origin_json));

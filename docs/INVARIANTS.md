@@ -2181,6 +2181,13 @@
 - **测试**：标签 `#SI-10`；`packages/daemon/test/session-workspace.test.ts`（schemas, git status/diff on real git repo with renames/deletes/untracked/binary/unborn HEAD/non-git, fs list/read/find with gitignore & changed flags, pagination, `extraDirs` allowed, `..` & symlink escape refused, binary/oversized/secret policy for local owner vs holder vs remote sanitizer, ID-10/backend/non-holder auth, and `aio git` / `aio fs` CLI exit codes）。
 - **状态**：已覆盖。
 
+### SI-11 A session's role is the owner's label, durable and single-source; its upstream is listed as notices resolve it
+
+- **承诺**：Only the owner or a host sets or clears a session's role (`session.role.set`, `KernelContext.sessions.setRole`, `aio role`); a session's own agent, a backend key and any other principal are refused `forbidden`. A role is a cleaned free label of 1..40 characters; several sessions may share one; none is built in. Each change writes one daemon-only `session.role` event (the same role again writes none; an adapter's is dropped), folded into the session index and kept across a trimmed log; it moves no time and never places or unarchives. `SessionInfo.role` and `AgentReachEntry.role` carry it. `SessionInfo.upstream` is the session's direct upstream by the one resolution notices use (`resolveSessionUpstream`, never the live CLI caller), without a principal id, and a listing that carries it still reads no whole log (PL-6).
+- **实现**：`packages/protocol/src/{events,client,methods,module,reach,reach-local}.ts`；`packages/kernel/src/{gateway,session-index,local-server,client-methods,client,modules,host,client-ops}.ts`（`Gateway.setSessionRole`、`Gateway.sessionSetRole`、`Gateway.listedUpstream`）；`packages/session/src/{lane,tier}.ts`；`packages/daemon/src/cli.ts`（`aio role`）；`packages/executor/src/reach-cli.ts`（`aio role list`）。
+- **测试**：标签 `#SI-11`；`packages/daemon/test/session-role.test.ts`。
+- **状态**：已覆盖。
+
 ---
 
 ## 14e. Feed Channel Delivery (FD)

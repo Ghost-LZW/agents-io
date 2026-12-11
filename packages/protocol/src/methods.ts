@@ -61,6 +61,7 @@ export const METHODS = [
   { name: 'session.archive', access: w, audience: client, scope: 'sessions:control' },
   { name: 'session.retire', access: w, audience: client },
   { name: 'session.rename', access: w, audience: client, scope: 'sessions:control' },
+  { name: 'session.role.set', access: w, audience: client, scope: 'sessions:control' },
   { name: 'session.close', access: w, audience: client, scope: 'sessions:control' },
   { name: 'session.adopt', access: w, audience: owner },
   { name: 'session.info', access: r, audience: client, scope: 'sessions:read' },

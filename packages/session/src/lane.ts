@@ -3756,6 +3756,7 @@ export class Lane {
       case 'config.changed':
       case 'session.archived':
       case 'session.titled':
+      case 'session.role':
       case 'session.started':
         // The daemon's own records of where it placed the session (PL-6), of a run-config change (PL-4), of putting it away (PL-11), of renaming it (SI-2), and of start metadata (SI-3): an adapter never writes them.
         return;

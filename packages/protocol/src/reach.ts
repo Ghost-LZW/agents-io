@@ -394,6 +394,11 @@ export const AgentReachEntry = Type.Object({
    * one: a person's title, a topic's and a first line never appear here (OV-8, RF-21).
    */
   title: Type.Optional(Type.String()),
+  /**
+   * The role the owner gave the session (feature `session.role`, SI-11: `aio role set`), a free label
+   * such as "coordinator"; several sessions may share one. Absent when it has none.
+   */
+  role: Type.Optional(Type.String()),
 });
 export type AgentReachEntry = Static<typeof AgentReachEntry>;
 

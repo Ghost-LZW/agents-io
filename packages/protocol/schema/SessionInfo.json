@@ -144,6 +144,29 @@
                 "type": "object",
                 "required": [
                   "kind",
+                  "by",
+                  "since"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "blocked",
+                    "type": "string"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "turnId": {
+                    "type": "string"
+                  },
+                  "since": {
+                    "type": "number"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind",
                   "since"
                 ],
                 "properties": {
@@ -790,6 +813,63 @@
     "runningChildren": {
       "minimum": 0,
       "type": "integer"
+    },
+    "role": {
+      "type": "string"
+    },
+    "upstream": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            },
+            "basis": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sessionKey"
+          ],
+          "properties": {
+            "kind": {
+              "const": "agent",
+              "type": "string"
+            },
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "basis": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        }
+      ]
     }
   }
 }

@@ -35,6 +35,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'session.archived',
   // Feature `session.rename`: the session's title set or cleared by a person (SI-2), so every client's list follows.
   'session.titled',
+  // Feature `session.role`: the session's role set or cleared by the owner (SI-11), so every client's list follows.
+  'session.role',
   // Feature `session.info`: what a harness start ran with (SI-3, no content), so every client's list follows.
   'session.started',
   // Feature `pane.close`: a pane-hosted session's agent is about to end and its tab to close (the hook point; no content).

@@ -603,6 +603,23 @@ export const ClientFrame = Type.Union([
     opId: Type.Optional(OpId),
   }),
   /**
+   * Set or clear the owner's role on a session (feature `session.role`, docs/HOSTS.md §4.32a;
+   * INVARIANTS SI-11): `role` is a free label of 1–40 characters after trimming and collapsing
+   * whitespace (no control characters), or `null` to clear. Several sessions may share a role; none
+   * is built in. Writes `session.role` once per change; moves no time (`lastAt`), does not unarchive
+   * or place the session. Who may: the owner or a host only (a session's own agent, a backend key or
+   * any other principal: `forbidden`). Value: `SessionRoleAnswer`. Errors: `invalid_frame`, `not_found`,
+   * `forbidden`, `unsupported` (`run:` keys). `opId` (optional, `OpId`): a retry answers the kept answer.
+   */
+  Type.Object({
+    v: V,
+    type: Type.Literal('session.role.set'),
+    id: Type.String(),
+    sessionKey: Type.String({ minLength: 1 }),
+    role: Type.Union([Type.String(), Type.Null()]),
+    opId: Type.Optional(OpId),
+  }),
+  /**
    * What a session was started with and how it stands now (feature `session.info`, docs/HOSTS.md
    * §4.33; INVARIANTS SI-3, SI-6). Targets either a hosted session (`sessionKey`) or a native
    * earlier session (`machine`, `kind`, `nativeId`). Value: `SessionInfoAnswer`. Readers: for a
@@ -1837,6 +1854,19 @@ export const SessionRenameAnswer = Type.Object(
 );
 export type SessionRenameAnswer = Static<typeof SessionRenameAnswer>;
 
+/** The longest role (`session.role.set`, feature `session.role`), in characters after cleaning. */
+export const SESSION_ROLE_MAX = 40;
+
+/** `session.role.set`'s answer (feature `session.role`, INVARIANTS SI-11): the session and the role it has now (absent after a clear). */
+export const SessionRoleAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    role: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type SessionRoleAnswer = Static<typeof SessionRoleAnswer>;
+
 const UnknownValue = Type.Literal('unknown');
 
 /** How a `LaunchRecord` field is known (`recorded`, `reported`, `transcript`, `asked`, `probe`, `inferred`, `not_yet`, `unknown`). */
@@ -2080,6 +2110,14 @@ export const SessionConfig = Type.Object(
 export type SessionConfig = Static<typeof SessionConfig>;
 
 
+/** `SessionInfo.upstream` (feature `session.upstream`): `IoNoticeUpstream` without a principal id. */
+export const SessionUpstream = Type.Union([
+  Type.Object({ kind: Type.Literal('owner'), basis: Type.Optional(Type.String()) }),
+  Type.Object({ kind: Type.Literal('agent'), sessionKey: Type.String({ minLength: 1 }), basis: Type.Optional(Type.String()) }),
+  Type.Object({ kind: Type.Literal('none'), reason: Type.Optional(Type.String()) }),
+]);
+export type SessionUpstream = Static<typeof SessionUpstream>;
+
 export const SessionInfo = Type.Object({
   sessionKey: Type.String(),
   harness: Type.String(),
@@ -2134,6 +2172,15 @@ export const SessionInfo = Type.Object({
   sessionKind: Type.Optional(Type.Literal('subagent')),
   /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
   runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
+  /** Feature `session.role` (SI-11): the role the owner gave the session (`session.role.set`); absent when none. */
+  role: Type.Optional(Type.String()),
+  /**
+   * Feature `session.upstream`: the session's direct upstream as notices resolve it (who waits on it,
+   * its subagent parent, who dispatched it, else who started it), never a live CLI caller and never a
+   * principal id. Absent on a subagent row (`parent` says it). The tree of who leads whom is these
+   * links followed upward, to any depth.
+   */
+  upstream: Type.Optional(SessionUpstream),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
@@ -2174,7 +2221,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.rename → `SessionRenameAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.rename → `SessionRenameAnswer`; session.role.set → `SessionRoleAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; dispatched.list → `DispatchedAnswer`; deliveries.list → `DeliveriesListAnswer`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
