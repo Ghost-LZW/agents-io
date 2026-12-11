@@ -14,6 +14,7 @@ import {
   type ItemSummary,
   type RequestQuestion,
   type ContentBlock,
+  withReplyModel,
 } from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
 import { observedEnd } from './end.js';
@@ -1326,7 +1327,9 @@ export class CodexTranscriptParser {
     this.turn = undefined;
   }
 
-  private emit(body: Body, itemId?: string): void {
+  private emit(said: Body, itemId?: string): void {
+    // What the agent wrote names the model that wrote it: the turn's, as the transcript last said it.
+    const body = withReplyModel(said, this.model);
     if (this.turn && !this.turn.startedEmitted && body.t !== 'turn.started') this.flushStart();
     const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
     this.out.push({

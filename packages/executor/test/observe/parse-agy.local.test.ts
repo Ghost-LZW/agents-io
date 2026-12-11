@@ -221,12 +221,13 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
 
     // Final planner response starts RUNNING (interim snapshot), then finishes DONE (final snapshot + turn.completed).
     const e3a = p.line({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', content: 'Working on answer...' });
-    expect(e3a).toEqual([expect.objectContaining({ body: { t: 'text.snapshot', text: 'Working on answer...', final: false } })]);
+    // What the agent writes names the model that wrote it: the turn's, as the transcript last said it.
+    expect(e3a).toEqual([expect.objectContaining({ body: { t: 'text.snapshot', text: 'Working on answer...', final: false, model: 'agy-model-beta' } })]);
     expect(p.turnOpen).toBe(true);
 
     const e3b = p.line({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All done.' });
     expect(e3b.map((e) => e.body.t)).toEqual(['text.snapshot', 'turn.completed']);
-    expect(e3b[0]!.body).toEqual({ t: 'text.snapshot', text: 'All done.', final: true });
+    expect(e3b[0]!.body).toEqual({ t: 'text.snapshot', text: 'All done.', final: true, model: 'agy-model-beta' });
     expect(p.turnOpen).toBe(false);
   });
 
@@ -277,9 +278,9 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
 
     const snaps = events.filter((e) => e.body.t === 'text.snapshot').map((e) => e.body);
     expect(snaps).toEqual([
-      { t: 'text.snapshot', text: 'First step.', final: false },
-      { t: 'text.snapshot', text: 'Second step.', final: false },
-      { t: 'text.snapshot', text: 'All done.', final: true },
+      { t: 'text.snapshot', text: 'First step.', final: false, model: 'agy-model-alpha' },
+      { t: 'text.snapshot', text: 'Second step.', final: false, model: 'agy-model-alpha' },
+      { t: 'text.snapshot', text: 'All done.', final: true, model: 'agy-model-alpha' },
     ]);
     const order = events
       .filter((e) => e.body.t === 'text.snapshot' || e.body.t === 'item.started')

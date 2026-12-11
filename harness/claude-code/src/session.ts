@@ -13,7 +13,7 @@ import type {
   SteerResult,
   TurnEnd,
 } from '@agents-io/protocol';
-import { blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
+import { blockedNotice, clipCompactionSummary, parseModelContextWindow, PrefaceMemo, withReplyModel, type ContextUsage } from '@agents-io/protocol';
 import { claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock } from './blocked.js';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
@@ -335,7 +335,7 @@ export class ClaudeCodeSession implements HarnessSession {
    * none (a turn that ended on a tool call, e.g. `send_message`, has none). Text before a tool call
    * was said along the way, not the answer.
    */
-  private lastWords: { id: string; text: string } | undefined;
+  private lastWords: { id: string; text: string; model?: string } | undefined;
   private unownedActivity = false;
   /** Active compaction boundary id (for pairing running → completed/failed states). */
   private activeCompactionId: string | undefined;
@@ -1418,15 +1418,17 @@ export class ClaudeCodeSession implements HarnessSession {
         }
       }
     }
+    // The model that wrote this message (`ItemSummary.model`, `text.snapshot.model`): a subagent's is its own.
+    const writer = typeof m.message?.model === 'string' && m.message.model !== '<synthetic>' ? m.message.model : undefined;
     for (const block of content) {
       if (block.type === 'text' && typeof block.text === 'string') {
         if (parentItemId) continue; // subagent text arrives as deltas; it is not this turn's answer
         const id = String(m.message.id ?? m.uuid);
         if (this.msgText?.id !== id) this.msgText = { id, text: '' };
         this.msgText.text = this.msgText.text ? `${this.msgText.text}\n\n${block.text}` : block.text;
-        if (this.lastWords?.id !== id) this.lastWords = { id, text: '' };
+        if (this.lastWords?.id !== id) this.lastWords = { id, text: '', ...(writer ? { model: writer } : {}) };
         this.lastWords.text = this.lastWords.text ? `${this.lastWords.text}\n\n${block.text}` : block.text;
-        this.emit({ t: 'text.snapshot', text: this.msgText.text, final: false });
+        this.emit(withReplyModel({ t: 'text.snapshot', text: this.msgText.text, final: false }, writer));
       } else if (block.type === 'tool_use' || block.type === 'server_tool_use' || block.type === 'mcp_tool_use') {
         if (!parentItemId) this.lastWords = undefined; // what it said before this call is not its answer
         const id = String(block.id);
@@ -1444,6 +1446,7 @@ export class ClaudeCodeSession implements HarnessSession {
           ...(tool ? { tool } : {}),
           ...(detail ? { detail } : {}),
           ...(full ? { full } : {}),
+          ...(writer ? { model: writer } : {}),
         };
         if (!this.seenToolResultIds.has(id)) {
           this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
@@ -1791,7 +1794,7 @@ export class ClaudeCodeSession implements HarnessSession {
         this.emit({ t: 'item.completed', item: { ...rec.item, status: 'skipped' } }, { itemId: id });
       }
       const text = t.finalText ?? this.lastWords?.text;
-      if (text) this.emit({ t: 'text.snapshot', text, final: true });
+      if (text) this.emit(withReplyModel({ t: 'text.snapshot', text, final: true }, this.lastWords?.model));
     } else {
       // A call still open may yet report its result (it completes then, out of the turn); its input,
       // kept for that result's preview, is not held on to for it (a Write's whole content).

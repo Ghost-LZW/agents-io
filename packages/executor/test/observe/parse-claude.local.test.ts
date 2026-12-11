@@ -393,6 +393,34 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(mixed.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message')?.body).toMatchObject({ item: { title: 'Check build status' } });
   });
 
+  it("names the model that wrote each reply, step and thought (the message's own, kept across a fallback; never a person's)", () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkmodel1', cwd: '/home/dev/src/app', now: () => 0 });
+    const events = [
+      { type: 'user', uuid: 'u1', promptId: 'p-model', message: { role: 'user', content: 'Look and answer' } },
+      { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'thinking', thinking: 'Look first.' }, { type: 'text', text: 'Looking.' }] } },
+      // another message (a refusal fallback, say) flushes the first: what the first wrote keeps its model
+      { type: 'assistant', uuid: 'a2', message: { id: 'm2', role: 'assistant', model: 'claude-sonnet-4-5-20250929', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      { type: 'assistant', uuid: 'a3', message: { id: 'm3', role: 'assistant', model: 'claude-sonnet-4-5-20250929', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', durationMs: 1200, uuid: 's1' },
+    ].flatMap((l) => p.line(l));
+    const said = events.flatMap((e) => {
+      const b = e.body;
+      if (b.t === 'text.snapshot') return [`text${b.final ? ' final' : ''} ${b.text} ${b.model ?? '-'}`];
+      if (b.t === 'item.started' || b.t === 'item.completed') return [`${b.t} ${b.item.type} ${b.item.model ?? '-'}`];
+      return [];
+    });
+    expect(said).toEqual([
+      'item.completed user_message -',
+      'item.completed reasoning claude-opus-5-5',
+      'text Looking. claude-opus-5-5',
+      'item.started command claude-sonnet-4-5-20250929',
+      'item.completed command claude-sonnet-4-5-20250929',
+      'text Done. claude-sonnet-4-5-20250929',
+      'text final Done. claude-sonnet-4-5-20250929',
+    ]);
+  });
+
   it('reports latest non-synthetic assistant context occupancy (never turn sum, never guessed limit)', () => {
     const p = new ClaudeTranscriptParser({ fileKey: 'fkctx', cwd: '/home/dev/src/app', now: () => 1764830000000 });
     const events = [

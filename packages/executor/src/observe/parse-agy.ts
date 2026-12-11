@@ -18,6 +18,7 @@ import {
   type ItemMedia,
   type ItemSummary,
   type RequestQuestion,
+  withReplyModel,
 } from '@agents-io/protocol';
 
 type PlanStep = BodyOf<'plan.updated'>['steps'][number];
@@ -1279,7 +1280,9 @@ export class AgyTranscriptParser {
     });
   }
 
-  private emit(body: Body, itemId?: string): void {
+  private emit(said: Body, itemId?: string): void {
+    // What the agent wrote names the model that wrote it: the turn's, as the transcript last said it.
+    const body = withReplyModel(said, this.model);
     const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
     this.out.push({
       ts: this.ts,
