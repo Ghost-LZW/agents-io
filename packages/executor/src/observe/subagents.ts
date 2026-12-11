@@ -2,7 +2,7 @@ import { createReadStream, existsSync, readdirSync, readFileSync, statSync } fro
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { clipText, REPORT_CLIP } from '@agents-io/harness-claude-code';
-import type { HarnessEvent, ItemDetail, ItemSummary, NativeItemChildren } from '@agents-io/protocol';
+import { isCallItem, type HarnessEvent, type ItemDetail, type ItemSummary, type NativeItemChildren } from '@agents-io/protocol';
 import type { ObservedKind } from './bind.js';
 import { fileKeyOf } from './discover.js';
 import { AgyTranscriptParser } from './parse-agy.js';
@@ -117,8 +117,11 @@ export class ChildRead {
       if (!this.items.has(it.itemId) && this.items.size >= CHILD_ITEMS_MAX) return false;
       const was = this.items.get(it.itemId);
       this.items.set(it.itemId, was ? { ...was, ...it } : it);
-      if (it.type !== 'reasoning' && it.type !== 'agent_message' && it.type !== 'compaction') this.calls.add(it.itemId);
-      if (it.type !== 'reasoning') this.latest = it.title;
+      // Only a call is a step: its thinking (`reasoning`, a thinking block with no words titled
+      // "thinking"), words and notes are never counted nor its latest step.
+      if (!isCallItem(it)) return true;
+      this.calls.add(it.itemId);
+      this.latest = it.title;
       return true;
     }
     if (b.t === 'text.snapshot') {

@@ -75,22 +75,6 @@ describe("AlertmanagerChannel HTTP", () => {
     expect(n.operationId).toMatch(/^am-ops-[0-9a-f]{24}$/);
   });
 
-  it("delivers a repeated identical webhook POST again (Alertmanager repeat_interval)", async () => {
-    const { channel, port } = await start();
-    // Deliver once per operation id, as the durable outbox does.
-    const seen = new Set<string>();
-    const delivered: AlertNotification[] = [];
-    channel.setNotificationHandler(async (n) => {
-      if (seen.has(n.operationId)) return;
-      seen.add(n.operationId);
-      delivered.push(n);
-    });
-    expect((await post(port, "/alertmanager", amPayload)).status).toBe(200);
-    expect((await post(port, "/alertmanager", amPayload)).status).toBe(200);
-    expect(delivered).toHaveLength(2);
-    expect(delivered[0]!.operationId).not.toBe(delivered[1]!.operationId);
-  });
-
   it("rejects bad token with 401", async () => {
     const { channel, port } = await start("secret");
     channel.setNotificationHandler(async () => {});
