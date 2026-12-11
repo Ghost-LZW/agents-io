@@ -9,9 +9,9 @@ import path from 'node:path';
  * when an optional `cwd` is provided for outside-workspace path checks. Supports Claude Code
  * (`claude-code`), Antigravity CLI (`agy`), and Codex (`codex`).
  *
- * Raw screen text never leaves the executor except as the bounded prompt lines of an unrecognised
- * dialog on a choiceless "waiting in the terminal" request (OV-10): recognised screens emit only
- * the verdict (input guard) or the structured menu (cards).
+ * Raw screen text never leaves the executor (OV-10): an unrecognised dialog's choiceless "waiting in
+ * the terminal" request carries only the one line that asks (`promptQuestion`), recognised screens
+ * only the verdict (input guard) or the structured menu (cards).
  */
 
 export type ScreenKind = 'claude-code' | 'agy' | 'codex';
@@ -64,6 +64,8 @@ const AGY_SPINNER = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(?:Working|Loading|G
 const AGY_START_NOTICE = /^\s*[┃│]\s*esc to dismiss\s*$/i;
 const AGY_NOTICE_LINE = /^\s*[┃│]\s*(.*)$/;
 const AGY_NAV_FOOTER = /↑\/↓\s*Navigate/i;
+/** agy's own completion list under its box (the `/` commands, `@` mentions): the person's typing, asking nothing. */
+const AGY_COMPLETION_FOOTER = /↑\/↓\s*Navigate\b.*\btab\s+Complete\b/i;
 const AGY_CONFIRM_FOOTER = /↑\/↓\s*Navigate\b.*\benter\s+(?:Confirm|Select)\b/i;
 const AGY_DIALOG_FOOTER = /(?:↑\/↓\s*Navigate|\benter\s+(?:Confirm|Select)\b|\besc\s+Skip\b|\bf\s+full diff\b|\be\s+edit\b)/i;
 const AGY_PROMPT_QUESTION =
@@ -247,6 +249,8 @@ export function readAgyScreen(text: string): PaneScreen {
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
   if (tail.some((l) => AGY_START_NOTICE.test(l))) return { kind: 'dialog' };
   const below = box ? lines.slice(box.end + 1) : tail;
+  // The `/` or `@` completion list the person opened by typing (idle or while it works): its own navigation, no question.
+  if (below.some((l) => AGY_COMPLETION_FOOTER.test(l))) return { kind: 'dialog', nav: true };
   if (below.some((l) => AGY_NAV_FOOTER.test(l))) return { kind: 'dialog' };
   if (!box && tail.some((l) => AGY_DIALOG_FOOTER.test(l) || AGY_PROMPT_QUESTION.test(l))) return { kind: 'dialog' };
   const footer = box ? lines.slice(box.end + 1) : lines.slice(Math.max(0, lines.length - 4));
@@ -1207,4 +1211,36 @@ export function extractUnrecognizedPrompt(kind: ScreenKind, text: string): strin
   }
   const chunk = lines.slice(start).map((l) => inner(l).trim()).filter((l) => l !== '' && !RULE.test(l) && !BORDER.test(l) && !isArtLine(l));
   return chunk.length ? chunk.slice(-20).join('\n').slice(0, 2000).trim() || undefined : undefined;
+}
+
+/**
+ * A line that asks the person something or tells them what to do, in the words of a harness's
+ * prompts (any harness): a question, or an instruction such as a sign-in's "Visit … to continue".
+ */
+const ASKS =
+  /(?:\?\s*$|？\s*$|^(?:Do you (?:want|trust)|Would you like|Allow\b|Run this command|Accept this file edit|Requesting permission for:|Question\s+\d+\/\d+:|Trust this folder|Press\b|Visit\b|Open\b|Go to\b|Paste\b|Sign in\b|Log in\b|Select\b|Choose\b|Pick\b|Type\b|Enter (?:your|the|a)\b))/i;
+/** The person's own words echoed above a prompt (`> …`, `❯ …`, `› …`) and the harness's footers: never the question. */
+const NOT_ASKED = /^(?:[>❯›]\s|.*\b(?:Navigate|esc to (?:cancel|interrupt|skip|dismiss)|for shortcuts|shift\+tab to cycle|Enter to (?:confirm|select)|tab Complete)\b)/i;
+/** How long the question on a choiceless request may be. */
+const QUESTION_MAX = 200;
+
+/**
+ * The question an unrecognised prompt asks, in words: the lowest line near the bottom of the screen
+ * that asks something (`?`, or a harness's own prompt words), bounded to one short line. Undefined
+ * when no line asks: the choiceless request then says only where to answer, never the screen's lines
+ * (a working spinner, a completion list or a menu are not a question).
+ */
+export function promptQuestion(kind: ScreenKind, text: string): string | undefined {
+  const chunk = extractUnrecognizedPrompt(kind, text);
+  if (!chunk) return undefined;
+  const lines = chunk
+    .split('\n')
+    .map((l) => l.replace(/^[\s│┃|•●○▸?]+/, '').replace(/\s+/g, ' ').trim())
+    .filter((l) => l !== '' && !NOT_ASKED.test(l));
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const l = lines[i]!;
+    if (!ASKS.test(l)) continue;
+    return l.length > QUESTION_MAX ? `${l.slice(0, QUESTION_MAX - 1).trimEnd()}…` : l;
+  }
+  return undefined;
 }

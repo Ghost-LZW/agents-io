@@ -6,8 +6,8 @@
  * real screen.
  */
 
-const RULE = '─'.repeat(60);
-const HEAD = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', '', '> list the sources', '⏺ I will list them.', ''];
+export const RULE = '─'.repeat(60);
+export const HEAD = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', '', '> list the sources', '⏺ I will list them.', ''];
 
 export type MenuName = 'bash' | 'bash-rm' | 'edit' | 'question' | 'yes-no' | 'plan';
 

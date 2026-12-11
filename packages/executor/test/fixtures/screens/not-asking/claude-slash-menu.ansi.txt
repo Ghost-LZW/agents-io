@@ -1,0 +1,44 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.322[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mstub-model · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/workspace/app[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [38;5;153m❯ /review                    Review a pull request
+  [38;5;246m  /code-review                Review the current diff or a PR for bugs and cleanups[39m
+  [38;5;246m  /workflow-authoring         Load the reference for writing Workflow tool scripts[39m
+  [38;5;246m  /claude-api                 Build and debug apps that use the Claude API[39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ /
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;211m⏵⏵ bypass permissions on[38;5;246m · [38;5;44m1 monitor[39m

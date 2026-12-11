@@ -6,7 +6,7 @@ import { type RunningExecutor, type RunOptions } from '../src/executor.js';
 import type { HerdrExec } from '../src/observe/herdr.js';
 import { FakeHost, startExecutor, HOST_ID, bid, quietLog, run, setup, tmp } from './helpers.js';
 import { claudeDir, psText } from './observe/helpers.js';
-import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
+import { HEAD, MENU_OPTIONS, menuScreen, RULE, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, writeTurn } from './pane/helpers.js';
 
 /*
@@ -36,6 +36,8 @@ interface Scripted {
   menu?: MenuName;
   cursor: number;
   working: boolean;
+  /** A screen no card reads (an unrecognised prompt), shown when set and no menu is. */
+  raw?: string;
   chosen: Array<number | 'escape'>;
 }
 
@@ -57,7 +59,7 @@ async function machine(o: { hostFeatures?: string[] } = {}) {
   const path = writeTurn(c.dir, s.work, SESSION, 'an earlier question', 'an earlier answer', { n: 1 });
   const f = fakeHerdr({ shellPid: 101, terminals: { 'term-1': PANE } });
   const sc: Scripted = { cursor: 1, working: false, chosen: [] };
-  f.state.screen = (p) => (p !== PANE ? undefined : sc.menu ? menuScreen(sc.menu, sc.cursor) : sc.working ? workingScreen() : undefined);
+  f.state.screen = (p) => (p !== PANE ? undefined : sc.menu ? menuScreen(sc.menu, sc.cursor) : sc.raw ?? (sc.working ? workingScreen() : undefined));
   f.state.onKey = (_p, k) => {
     if (sc.menu && k === 'down') sc.cursor = Math.min(MENU_OPTIONS[sc.menu].length, sc.cursor + 1);
     else if (sc.menu && k === 'up') sc.cursor = Math.max(1, sc.cursor - 1);
@@ -241,7 +243,7 @@ describe('an adopted terminal agent in a herdr pane: menus as cards and Stop (ob
     expect(m.herdr.keys.every((x) => x.keys.length === 1 && ['enter', 'escape', 'up', 'down'].includes(x.keys[0]!))).toBe(true);
   }, 30_000);
 
-  it('a card that closes while herdr still says blocked (a screen no card reads) gives the choiceless request back under a new id; a host that does not list respond gets no card and no key', async () => {
+  it('a card that closes while herdr still says blocked (a screen no card reads) gives the choiceless request back under a new id, in words; once the screen asks nothing it closes over the link; a host that does not list respond gets no card and no key', async () => {
     const m = await machine();
     expect(await m.host.cmd(open)).toMatchObject({ ok: true });
     await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'session.bound'));
@@ -249,12 +251,21 @@ describe('an adopted terminal agent in a herdr pane: menus as cards and Stop (ob
     m.menu('bash');
     const card = await m.host.waitFor(() => cards(m.host.evs(B))[0]);
     const choicelessBefore = m.host.evs(B).filter((e) => e.e.body.t === 'request.opened' && (e.e.body as Opened).requestId.startsWith('b:')).map((e) => (e.e.body as Opened).requestId);
-    // The menu went away but herdr still says blocked: the card closes, and the waiting is shown again.
+    // The menu went away for a prompt no card reads while herdr still says blocked: the card closes, and the waiting is shown again.
     m.sc.menu = undefined;
-    m.sc.working = true;
+    m.sc.raw = [...HEAD, RULE, ' Pick a colour theme for this session?', '   light      dark', '', ' Enter to confirm'].join('\n');
     await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'request.resolved' && (e.e.body as { requestId: string }).requestId === card.requestId));
     const again = await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'request.opened' && (e.e.body as Opened).requestId.startsWith('b:') && !choicelessBefore.includes((e.e.body as Opened).requestId)));
-    expect((again.e.body as Opened).allowedDecisions).toEqual([]);
+    const againBody = again.e.body as Opened & { questions: Array<{ text: string }> };
+    expect(againBody.allowedDecisions).toEqual([]);
+    // The question in words and where to answer it, not the screen's lines.
+    expect(againBody.questions[0]!.text).toMatch(/^Pick a colour theme for this session\?\n\nAnswer it in its terminal \(herdr [^)]*w1:p1[^)]*\)\.$/);
+    expect(m.herdr.keys).toEqual([]);
+    // Answered in the terminal: the agent works again while herdr's last word still says blocked. The screen asks
+    // nothing, so the request closes, and the host following the session over the executor link sees it closed.
+    m.sc.raw = undefined;
+    m.sc.working = true;
+    await m.host.waitFor(() => m.host.evs(B).find((e) => e.e.body.t === 'request.resolved' && (e.e.body as { requestId: string }).requestId === againBody.requestId));
     expect(m.herdr.keys).toEqual([]);
 
     // An older host (its welcome lists no `respond`): read only as to menus, the choiceless request stays.

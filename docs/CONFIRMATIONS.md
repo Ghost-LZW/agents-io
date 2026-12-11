@@ -6,7 +6,7 @@ Every confirmation, onboarding dialog, permission ask, or user question that a h
 | --- | --- |
 | `policy` | Handled automatically by launch flags, protocol options, or the owner's implied launch profile (never stalls interactively). |
 | `request` | Surfaced as a standard `request.opened` (`tool_approval` \| `file_change` \| `permissions` \| `question` \| `elicitation`) answerable from every surface (CLI, console, channels, host API, `io.rules`) via `resolve` / `respond`. |
-| `terminal` | Surfaced immediately as a choiceless `request.opened` (`allowedDecisions: []`) stating **"needs you at the terminal"** with exact location (`where` + `OpenRequest.machine`) and bounded excerpt (`OV-10`), or via headless turn failure + `attention` (`LN-11`). Used **only** when remote answering is impossible (see [Why some cells stay `terminal`](#why-some-cells-stay-terminal)). |
+| `terminal` | Surfaced immediately as a choiceless `request.opened` (`allowedDecisions: []`) stating **"needs you at the terminal"** with exact location (`where` + `OpenRequest.machine`) and the question it asks in words (one line, `promptQuestion`; never the screen's lines, `OV-10`), or via headless turn failure + `attention` (`LN-11`). Used **only** when remote answering is impossible (see [Why some cells stay `terminal`](#why-some-cells-stay-terminal)). |
 | `unsupported` / `N/A` | The mode refuses cleanly at `open` (e.g., `pane_unsupported`) or does not apply (ACP is stdio-only). |
 
 Local host and enrolled remote executors (`aio-exec`) run the exact same code path for every mode below (`HX-11` `respond.driven` for headless; `PaneInput` / `PaneCards` / `ScreenWatch` for pane-launched and observed `herdr` panes).
@@ -50,6 +50,10 @@ When agents-io launches a terminal session (`origin: "pane"`, never on hand-open
 - **Login / sign-in** (`promptClass: "login"`): **never** auto-answered; always opens as a choiceless `terminal` request (`allowedDecisions: []`).
 
 A launched pane transitions to `ready` only after both process/session binding is live **and** a fresh `herdr` screen read confirms no menu or dialog remains on screen, so the first user message is never pasted into a startup prompt. While waiting at a startup screen, the tab stays open and is exempt from idle/LRU eviction.
+
+### What is not a block
+
+A choiceless `terminal` request opens only while the harness asks the person something. A fresh read of the screen goes before herdr's `blocked` status (herdr's own guess from the pane): a screen that asks nothing closes an open one and opens none, for every harness kind. Asking nothing: an idle input box (also with a dim suggestion, and Claude Code's "waiting for your input" notice that herdr reports as `blocked`), the harness working (its spinner, a running tool), and the harness's own navigation (`dialog.nav`): agy's `/` command list and `@` mention list (footer `↑/↓ Navigate · enter Select · tab Complete`, idle or while it works), Claude Code's and Codex's `/` lists, Codex's pickers and side panes. A screen herdr calls blocked that cannot be read either way (`unknown`) still opens one, so nothing waits unseen. A launched pane's startup keeps herdr's word until it is ready. Recorded screens: `packages/executor/test/fixtures/screens/not-asking/`, checked by `not-a-question.local.test.ts`.
 
 ### Terminal input notes
 
