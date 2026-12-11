@@ -70,6 +70,23 @@ describe('open arguments come from the executor config (host-executor §4.7)', (
     });
   });
 
+  it("a host's empty model on an instance that sets none runs the harness's own default (its settings file's), never a kind's: Claude Code gets no --model #HX-2", async () => {
+    // The person picked a machine's own Claude Code (its settings file says `model`): the host sends no model. It ran
+    // `claude --model haiku` before, which wins over the settings file, so another model ran than the one shown.
+    const home = tmp();
+    const { cfg } = await config({ harnesses: { claude: { use: 'claude-code', executable: process.execPath, configDir: home } } });
+    const p = planOpen(open({ harness: 'claude', run: { harness: '@m/claude', model: '', profile: 'bypass' } }), cfg);
+    expect(p.ok).toBe(true);
+    if (!p.ok) return;
+    expect(p.value.args.run.model).toBe('');
+    // An instance's own model, and the host's, still win.
+    const own = await config({ harnesses: { claude: { use: 'claude-code', executable: process.execPath, configDir: home, run: { model: 'opus' } } } });
+    const q = planOpen(open({ harness: 'claude', run: { harness: '@m/claude', model: '', profile: 'bypass' } }), own.cfg);
+    expect(q.ok && q.value.args.run.model).toBe('opus');
+    const r = planOpen(open({ harness: 'claude', run: { harness: '@m/claude', model: 'gateway-model-x', profile: 'bypass' } }), own.cfg);
+    expect(r.ok && r.value.args.run.model).toBe('gateway-model-x');
+  });
+
   it('names an unknown harness', async () => {
     const { cfg } = await config();
     const p = planOpen(open({ harness: 'nope' }), cfg);

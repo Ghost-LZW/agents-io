@@ -135,7 +135,8 @@ describe('session placement', () => {
 
   it('a session whose adapter runs it on another machine is placed there: its name, hostname, directory, target and kind; its state is caps.available; aio sessions and the chat /status say where #PL-1', async () => {
     const place: HarnessPlace = { machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', cwd: '~/src/app', target: 'claude', kind: 'claude-code' };
-    const w = await daemon({ declares: { placeOf: () => place } as never });
+    // An instance with a model of its own (one with none runs Claude Code's own, which the fake does not say).
+    const w = await daemon({ declares: { placeOf: () => place } as never, raw: { harnesses: { 'claude-code': { use: 'claude-code', run: { model: 'haiku' } } } } });
     await w.chat.inject({ sender: alice, text: 'hi' });
     await until(() => w.gw.sessions().some((s) => s.state === 'idle' && s.head > 0));
     const info = w.gw.sessions()[0]!;

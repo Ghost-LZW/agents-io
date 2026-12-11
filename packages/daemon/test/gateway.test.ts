@@ -218,7 +218,7 @@ describe('named harness instances', () => {
     await send('one');
     expect([...built.keys()]).toEqual(['a']); // lazily: b is not built until a turn names it
     const sa = built.get('a')!.sessions[0]!;
-    expect(sa.args).toMatchObject({ cwd: join(dir, 'wa'), run: { harness: 'a', model: 'haiku' }, options: { forwardSubagentText: true, profiles: { bypass: { permissionMode: 'bypassPermissions' } } } });
+    expect(sa.args).toMatchObject({ cwd: join(dir, 'wa'), run: { harness: 'a', model: '' }, options: { forwardSubagentText: true, profiles: { bypass: { permissionMode: 'bypassPermissions' } } } });
     use = 'b';
     await send('two');
     const sb = built.get('b')!.sessions[0]!;

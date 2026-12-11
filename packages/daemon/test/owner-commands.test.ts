@@ -148,12 +148,12 @@ describe('run-config chat commands', () => {
     for (const text of said) await off.turn(text);
     // Each went to the harness as a message, and every turn ran with what /model set before the restart.
     expect(off.fakes['claude-code']!.sessions.map((x) => x.args.sessionKey)).toHaveLength(1);
-    expect(off.models()).toEqual(['haiku', ...said.map(() => 'opus')]);
+    expect(off.models()).toEqual(['', ...said.map(() => 'opus')]); // the first with no model: Claude Code's own
     const status = (await off.say('/status')).split('\n');
     expect(status[1]).toBe('agent helper · claude-code (claude-code) · model opus (set here)');
     // Where it runs (feature session.placement): the directory with the machine, harness and what the harness runs (the turn's planned model, none reported since).
     expect(status[2]).toBe('Where: local <dir> · claude-code (claude-code) · running opus');
-    expect(status[3]).toBe('Started: claude-code 0.0.0 · model haiku · effort unknown · headless · <date> · active <time>');
+    expect(status[3]).toBe('Started: claude-code 0.0.0 · model unknown · effort unknown · headless · <date> · active <time>');
     expect(status.join('\n')).not.toContain('Plan mode');
     // What the session can do names no /compact the chat does not have (CL-1).
     expect(status[5]).toBe('can: stop, approvals, questions; cannot: steer (queued instead)');
@@ -166,10 +166,10 @@ describe('run-config chat commands', () => {
     const bare = await deployment(raw, { moduleRegistry: without });
     expect(await bare.say('/help')).toBe(COMMAND_HELP);
     await bare.turn('/model opus');
-    expect(bare.models()).toEqual(['haiku']);
+    expect(bare.models()).toEqual(['']);
     const lines = (await bare.say('/status')).split('\n');
-    expect(lines[1]).toBe('agent helper · claude-code (claude-code) · model haiku');
-    expect(lines[2]).toBe('Where: local <dir> · claude-code (claude-code) · running haiku');
+    expect(lines[1]).toBe('agent helper · claude-code (claude-code) · model default');
+    expect(lines[2]).toBe('Where: local <dir> · claude-code (claude-code)');
   });
 
   it('after /preset switches the session to another instance, its caps are left out until a turn binds that one; then they are all of it, never one instance\'s probe with the other\'s compact and plan #CL-1', async () => {

@@ -23,14 +23,14 @@ alias aio-e2e="node $PWD/packages/daemon-e2e/dist/cli.js"   # §1.1 的自动场
 ```
 
 - 示例配置不能原样跑：`lark-bot` 通道要 `LARK_APP_ID` / `LARK_APP_SECRET`（环境变量或 `.env.live`），没有飞书应用就删掉这一项，否则 `aio serve` 立刻退出；`bridge` 通道的 `cwd` 写的是 `../../channel/jsonl-bridge/examples`（相对 `packages/daemon/`），拷到仓库根之后改成 `channel/jsonl-bridge/examples`，它还要 `python3`，不用就删掉。默认 harness `claude` 要 `claude` CLI 在 PATH 上并已登录（或在实例上写 `executable`）。
-- 配置文件：`--config <path>`、`$AIO_CONFIG` 或当前目录的 `aio.config.json`（不存在就全用默认值：claude-code + haiku、无通道；机器上没有 `claude` 时 `aio serve` 照样起来，但每条输入都被拒，`start_failed`）。相对路径按配置文件所在目录解析。
+- 配置文件：`--config <path>`、`$AIO_CONFIG` 或当前目录的 `aio.config.json`（不存在就全用默认值：claude-code（不带 `--model`，用它自己的默认模型）、无通道；机器上没有 `claude` 时 `aio serve` 照样起来，但每条输入都被拒，`start_failed`）。相对路径按配置文件所在目录解析。
 - 看会话里发生了什么用 `aio attach [--session <key>] [--from 0] [-v]`：每轮开头一行 `── turn … started (…) <harness>/<model> <profile>`，输入的去向（`· input … new_turn` / `observe_only` / `rejected: …`）、审批的处理（`· request … (by …)`）各一行，`-v` 再加上 headline、`native` 等细节。`aio tail` 是宿主入站队列（要 `--consumer`），看不到会话事件。
 - 密钥只放环境变量或 `.env.live`（KEY=VALUE，已 gitignore）。查找顺序：`--env-file`、配置文件同目录、从当前目录向上最近的一个。自动找到的文件必须属于当前用户、别人不可写（否则报错，`chmod 600`），且所在目录不是所有人可写（`/tmp` 这类目录里的 `.env.live` 会被跳过：别的用户能放一个进去给自己加主人身份）；`--env-file` 指定的文件按原样使用。进程环境变量优先于文件。通道配置里的字符串 `"env:NAME"` 会替换成该变量。
 - 会出现在子进程命令行上的设置（`ps` 对本机其他用户可见）不会拿到密钥本身：claude 的 `mcpServers` 里 `"env:NAME"` 写成 `${NAME}`、值放进子进程环境（CLI 自己展开）；内联 `settings` 只允许在 `settings.env` 里用 `"env:"`（移到子进程环境）；codex 的 `config` 里 `"env:"` 会改写成 Codex 按变量名取值的设置（`http_headers.H` → `env_http_headers.H`，`bearer_token` → `bearer_token_env_var`，`experimental_bearer_token` → `env_key`，`mcp_servers.<id>.env.VAR` → `env_vars`），其他位置的 `"env:"` 是配置错误。
 - 会话日志（log.sqlite 及 -wal/-shm）是 0600，网关新建的数据目录是 0700；已有的宽松文件会被收紧，已有目录不会被 chmod，只在日志里警告。本地 socket 的目录若是已有目录，必须已属于当前用户且为 0700，否则拒绝启动；socket 路径上已有的非 socket 文件绝不删除。
 - Harness 是**命名实例**（见下节）：每个实例的子进程只拿到网关自身的环境加上该实例 `env` 里写明的变量（`"env:NAME"` 从环境/`.env.live` 取值，`null` 表示从子进程环境里删掉）。旧的单 `harness` 块仍可用，此时沿用旧行为：`.env.live` 里 `ANTHROPIC_* / CLAUDE_* / OPENAI_* / CODEX_* / *_PROXY` 这些键传给 harness CLI。Lark、邮件密钥始终留在网关进程里。工具从不打印变量的值（`serve` 日志只列实例名和种类）。
 - 第三方的模块（配置里指名的 ES 模块，与守护进程同进程、同权限，只写自己信任的代码）在 `aio serve` 启动时、解析配置之前导入：`modules` 条目（`{ "use": "module", "module": "./my-feature.mjs", "export": …, "config": { … } }`，导出一个功能模块清单 `ModuleManifest`，缺省导出名 `manifest`；`config` 是它的设置，`enabled: false` 关掉；注册在内建模块之后，`GET /api/status` 的 `modules` 里 `origin` 是 `module`）和 `type: "module"` 通道条目的文件（可以导出 `ChannelModule` 描述符代替工厂，`docs/CHANNELS.md` §5）。路径相对配置文件。条目写错（文件不存在、导出不是清单、与别的模块重复、`config` 不合它的设置）时 `aio serve` 以退出码 2 失败，错误说出条目。只读配置的客户端命令（`aio send`、`aio attach`）不导入它们。
-- 模型：实例的 `run.model`，环境变量 `AGENTS_IO_LIVE_CLAUDE_MODEL` / `AGENTS_IO_LIVE_CODEX_MODEL` 只覆盖**默认实例**（同种类的其他实例可能接的是别家模型）；默认 claude 用 `haiku`，codex 用它自己的默认模型。
+- 模型：实例的 `run.model`，环境变量 `AGENTS_IO_LIVE_CLAUDE_MODEL` / `AGENTS_IO_LIVE_CODEX_MODEL` 只覆盖**默认实例**（同种类的其他实例可能接的是别家模型）；实例没写 `run.model` 时不传模型，claude 与 codex 都用它自己的默认（Claude Code 是它设置文件里的 `model`，codex 是 config.toml 的）。
 
 ### Harness 实例
 
@@ -91,7 +91,7 @@ alias aio-e2e="node $PWD/packages/daemon-e2e/dist/cli.js"   # §1.1 的自动场
 }
 ```
 
-- 预设 = 一个 harness 实例 + `model` + `effort`（可选 `description`，`/preset` 列表里显示）。没写的 model / effort 用实例的 `run`（claude 默认 `haiku`；codex 不传，用 `CODEX_HOME` 里 config.toml 的设置）。上例的两个实例相当于 shell 里的 `codex-gw`（`CODEX_HOME=~/.config/codex codex --yolo`）和 `claude-gw`（`CLAUDE_CONFIG_DIR=~/.config/claude claude --settings … --dangerously-skip-permissions`）；权限由下面说的 profile 决定，主人的轮次默认就是 `bypass`。codex 内置的 `bypass` 是 `workspace-write` 沙箱，要和 `--yolo` 一样就像上例那样把它设成 `danger-full-access`。
+- 预设 = 一个 harness 实例 + `model` + `effort`（可选 `description`，`/preset` 列表里显示）。没写的 model / effort 用实例的 `run`（没写就不传，claude 用它设置文件里的 `model`，codex 用 `CODEX_HOME` 里 config.toml 的设置）。上例的两个实例相当于 shell 里的 `codex-gw`（`CODEX_HOME=~/.config/codex codex --yolo`）和 `claude-gw`（`CLAUDE_CONFIG_DIR=~/.config/claude claude --settings … --dangerously-skip-permissions`）；权限由下面说的 profile 决定，主人的轮次默认就是 `bypass`。codex 内置的 `bypass` 是 `workspace-write` 沙箱，要和 `--yolo` 一样就像上例那样把它设成 `danger-full-access`。
 - agent 写 `preset` 或 `harness`，二选一；写 `preset` 时 agent 自己的 `model` / `effort` 仍然优先于预设的。
 - 对话里，主人发 `/preset` 列出全部预设和本会话当前用的；`/preset <名字>` 让本会话从下一轮起换成该预设，并清掉本会话 `/model`、`/effort` 设过的值；`/preset default` 回到 agent 自己的。只改这一个会话（话题），存在日志库里，重启后还在；新话题仍用 agent 的默认。
 - 换到另一个实例时，lane 关掉旧绑定、在新实例上开会话（`notice runtime_restart`）。新实例看不到在旧实例上聊过的内容（回复里会提示，`/new` 开干净的话题）；以后换回来时，续接那个实例在本会话里的原生会话。cwd、`instructionsFile`、工具仍是 agent 的。权限不跟着预设走，仍由 agent 的 `profile`、策略（只有主人时是 `bypass`）和 `/bypass` 决定。

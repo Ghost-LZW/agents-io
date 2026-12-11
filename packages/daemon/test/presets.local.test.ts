@@ -88,7 +88,7 @@ describe('the presets module and the run-defaults seam', () => {
     };
     expect(await say('/preset')).toBe(
       [
-        'This session: cc (claude-code) · model haiku',
+        'This session: cc (claude-code) · model default',
         '- fast: cx (codex) · model fast-model',
         '- deep: cc (claude-code) · model deep-model',
         '/preset <name> switches this session from the next turn; /preset default goes back to the agent’s own.',

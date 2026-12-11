@@ -110,7 +110,8 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   schema: Instance,
   resumeCommand: (nativeId) => `claude --resume ${nativeId}`,
   defaults: {
-    model: 'haiku',
+    // No model of its own: an instance that sets none runs what Claude Code itself runs there with no `--model` (its
+    // settings file's `model`, else its own default), as Codex does; never a model nobody chose (it was `haiku`).
     modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL',
     configDirEnv: ['CLAUDE_CONFIG_DIR'],
     // `~/.config/claude`: where a person keeps a second profile (`CLAUDE_CONFIG_DIR=~/.config/claude`), used when it exists.
