@@ -64,7 +64,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private q: Record<
-    | 'inPut' | 'inGet' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
+    | 'inPut' | 'inGet' | 'inConv' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys' | 'agentKeys'
     | 'flagGet' | 'flagPut' | 'flagDel' | 'flagRange'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut' | 'opDelPrincipal'
