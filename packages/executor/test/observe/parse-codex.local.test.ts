@@ -169,7 +169,7 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
       { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-peer' } },
     ]);
     const users = events.flatMap((e) => (e.body.t === 'item.completed' && e.body.item.type === 'user_message' ? [e.body.item] : []));
-    expect(users.map((u) => [u.title, u.inputSummary, u.from])).toEqual([['The gate passed.', 'The gate passed.\n\nSee the log.', { kind: 'agent', name: 'builder/s:7' }]]);
+    expect(users.map((u) => [u.title, u.inputSummary, u.from])).toEqual([['The gate passed. See the log.', 'The gate passed.\n\nSee the log.', { kind: 'agent', name: 'builder/s:7' }]]);
   });
 
   it('codexInputLine recognises UserMessage, legacy user_message, slash commands, and compaction receipts while ignoring wake/context noise', () => {
