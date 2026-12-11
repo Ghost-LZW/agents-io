@@ -3006,6 +3006,22 @@
             },
             "inputId": {
               "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "const": "dead_at_start",
+                  "type": "string"
+                },
+                {
+                  "const": "ended",
+                  "type": "string"
+                }
+              ]
+            },
+            "why": {
+              "maxLength": 500,
+              "type": "string"
             }
           }
         },

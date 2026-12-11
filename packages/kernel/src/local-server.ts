@@ -68,6 +68,8 @@ export interface LocalHost {
   sessionPlacement?(sessionKey: string): Placement | undefined;
   /** Feature `session.placement`: the `machines` frame's answer; without it the frame is `unsupported`. */
   machines?(): PlacementMachine[];
+  /** Feature `host.status` (SR-1): the `status` frame, as the connection's origin (owner or host); without it the frame is `unsupported`. */
+  hostStatus?(origin: Origin): Outcome;
   /** Feature `agents.list`: reachable sessions for owner/host connections; without it the frame is `unsupported`. */
   agentsList?(): AgentsListAnswer;
   /** Feature `session.create.place`: the `session.create` frame (once per principal and `opId`); without it the frame is `unsupported`. */

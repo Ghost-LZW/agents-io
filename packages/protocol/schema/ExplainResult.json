@@ -921,6 +921,58 @@
           ]
         }
       }
+    },
+    {
+      "type": "object",
+      "required": [
+        "kind",
+        "sessionKey",
+        "seq",
+        "at",
+        "by",
+        "reason",
+        "archivedNow",
+        "itemId"
+      ],
+      "properties": {
+        "kind": {
+          "const": "archive",
+          "type": "string"
+        },
+        "sessionKey": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "at": {
+          "type": "number"
+        },
+        "by": {
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "const": "dead_at_start",
+              "type": "string"
+            },
+            {
+              "const": "ended",
+              "type": "string"
+            }
+          ]
+        },
+        "why": {
+          "type": "string"
+        },
+        "archivedNow": {
+          "type": "boolean"
+        },
+        "itemId": {
+          "type": "string"
+        }
+      }
     }
   ]
 }

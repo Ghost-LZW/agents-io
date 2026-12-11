@@ -498,6 +498,26 @@ const KernelFile = Type.Object(
         Closed,
       ),
     ),
+    /**
+     * What the host archives by itself (`session-retention.ts`, INVARIANTS SR-1): a session whose
+     * harness is gone and that never completed a turn (its only turns failed), `deadAfterMinutes`
+     * after its last event (default 10; its upstream is told once); any session whose harness is gone
+     * with nothing queued, asked or waited on, `endedAfterDays` after its last event (default 3; a
+     * quiet record only). 0 turns that rule off; `enabled: false` both. Never a session with a role,
+     * the owner's, the local default or a backend's session, one a binding names, one a channel conversation feeds,
+     * or one `keep` lists. Archiving deletes nothing; `aio unarchive` or a message puts it back.
+     */
+    sessionRetention: Type.Optional(
+      Type.Object(
+        {
+          enabled: Type.Optional(Type.Boolean()),
+          deadAfterMinutes: Type.Optional(Type.Number({ minimum: 0 })),
+          endedAfterDays: Type.Optional(Type.Number({ minimum: 0 })),
+          keep: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        },
+        Closed,
+      ),
+    ),
     /** Working directory for harness sessions (default: the current directory). */
     cwd: Type.Optional(Type.String()),
     /** Named harness instances; `RunSpec.harness` is the name. Each entry is checked against its `use` (a registered kind, or `module`). */
@@ -1047,6 +1067,8 @@ export interface Config {
   socketPath: string;
   /** Blob store directory (0700), per-blob limit, and what of it stays (`keepDays`, `keepBytes`; defaults in blob-retention.ts). */
   blobs: { dir: string; maxBytes: number; keepDays?: number; keepBytes?: number };
+  /** What the host archives by itself (`sessionRetention`; defaults below): each duration in ms, 0 off; absent: the defaults. */
+  sessionRetention?: { deadAfterMs: number; endedAfterMs: number; keep: string[] };
   cwd: string;
   /** Named harness instances. */
   harnesses: Record<string, HarnessInstance>;
@@ -1792,6 +1814,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       ...(c.blobs?.keepDays !== undefined ? { keepDays: c.blobs.keepDays } : {}),
       ...(c.blobs?.keepBytes !== undefined ? { keepBytes: c.blobs.keepBytes } : {}),
     },
+    sessionRetention: resolveSessionRetention(c.sessionRetention),
     cwd: path(c.cwd ?? ctx.cwd ?? process.cwd()),
     harnesses,
     defaultHarness,
@@ -2804,3 +2827,18 @@ export function substituteEnv(v: unknown, env: Record<string, string | undefined
 function fail(msg: string): never {
   throw new ConfigError(msg);
 }
+
+/** `sessionRetention` as the host runs it: each duration in ms (0: that rule off; `enabled: false`: both). */
+export function resolveSessionRetention(r: { enabled?: boolean; deadAfterMinutes?: number; endedAfterDays?: number; keep?: string[] } | undefined): NonNullable<Config['sessionRetention']> {
+  const on = r?.enabled !== false;
+  return {
+    deadAfterMs: on ? Math.round((r?.deadAfterMinutes ?? DEFAULT_SESSION_DEAD_AFTER_MINUTES) * 60_000) : 0,
+    endedAfterMs: on ? Math.round((r?.endedAfterDays ?? DEFAULT_SESSION_ENDED_AFTER_DAYS) * 86_400_000) : 0,
+    keep: [...new Set(r?.keep ?? [])],
+  };
+}
+
+/** A session dead at its start (its harness gone, no turn completed) is archived this long after its last event. */
+export const DEFAULT_SESSION_DEAD_AFTER_MINUTES = 10;
+/** A session ended (its harness gone, nothing waiting on it) is archived this long after its last event: what xm shows as recently ended. */
+export const DEFAULT_SESSION_ENDED_AFTER_DAYS = 3;

@@ -662,6 +662,13 @@ export const Body = Type.Union([
     archived: Type.Boolean(),
     by: Type.String(),
     inputId: Type.Optional(Type.String()),
+    /**
+     * Why the host put it away by itself (`by: "host:retention"`, INVARIANTS SR-1): `dead_at_start` (its harness is gone
+     * and it never completed a turn) or `ended` (its harness is gone and nothing waited on it for the window); `why` says
+     * it in a line. Absent on an archive someone asked for.
+     */
+    reason: Type.Optional(Type.Union([Type.Literal('dead_at_start'), Type.Literal('ended')])),
+    why: Type.Optional(Type.String({ maxLength: 500 })),
   }),
   /**
    * The session's title set or cleared by a person (feature `session.rename`, INVARIANTS SI-2): by

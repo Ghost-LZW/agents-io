@@ -179,6 +179,8 @@ import {
   type ContactArgs,
   type ContentBlock,
   type EffectExplanation,
+  type RetentionExplanation,
+  type HostStatusAnswer,
   type Evidence,
   type HarnessAdapter,
   type HarnessPlace,
@@ -408,7 +410,7 @@ import { HostMcpServer, HostTools, SessionBlobRefs, ToolError, agentIdentity, ag
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
-import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type ConsoleConfig, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
+import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, resolveSessionRetention, tenantEnv, type AgentConfig, type Config, type ConsoleConfig, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { ConfigFileWatcher } from './config-watcher.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
@@ -433,6 +435,7 @@ import { methodEntry, addUses, categorySiblings, defaultsKeys, settingCategory, 
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { BLOB_REF_RE, blobRefsOfInputs, BlobRetention, type BlobRetentionLimits } from './blob-retention.js';
+import { retentionVerdict, SessionRetention, type RetentionFacts, type RetentionKeep, type RetentionLimits, type RetentionRule, type SessionRetentionTiming } from './session-retention.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
 import { HostLock } from './host-lock.js';
 import { historyExternal, historyPage } from './external-view.js';
@@ -598,6 +601,8 @@ export interface GatewayOptions {
   hostBlobs?: HostBlobsLimits;
   /** Retention of the shared blob store: the sweep interval, the put-away delay, the clock (tests). */
   blobRetention?: BlobRetentionLimits;
+  /** What the host archives by itself (`session-retention.ts`): the sweep interval and the clock (tests). */
+  sessionRetention?: SessionRetentionTiming;
   /** Scoped client keys (CK-4): override connection, frame-rate, and blob byte limits (tests). */
   clientKeys?: ClientKeyLimitsOverride;
   /** Serve the console API per `config.console` (default false; `aio serve` turns it on unless `console.enabled` is false); it needs `consoleFactory`. */
@@ -1179,6 +1184,10 @@ export class Gateway {
   readonly hostBlobs: HostBlobs;
   /** What of the shared blob store stays: a put-away session's media go, unused media age out (`blob-retention.ts`). */
   readonly blobRetention: BlobRetention;
+  /** What the host archives by itself: sessions dead at start and long ended (`session-retention.ts`, SR-1). */
+  readonly sessionRetention: SessionRetention;
+  /** SR-1: sessions seen to complete a turn (rule 1 never applies to them again), so their logs are read once. */
+  private readonly retentionCompleted = new Set<string>();
   /** CK-1: scoped client keys (`aioc_<id>_<secret>`, digests only) in the log's database. */
   readonly clientKeys: ClientKeys;
   /** CK-4: per-key and total connection and frame-rate limits for scoped client keys. */
@@ -1411,6 +1420,13 @@ export class Gateway {
       ...(c.blobs.keepBytes !== undefined ? { keepBytes: c.blobs.keepBytes } : {}),
       ...(o.restoreOnly ? { sweepEveryMs: 0 } : {}),
       ...o.blobRetention,
+    });
+    this.sessionRetention = new SessionRetention({
+      limits: () => this.retentionLimits(),
+      sweepOnce: (now) => this.retentionSweep(now),
+      log: (level, msg, data) => this.log(level, msg, data),
+      ...(o.restoreOnly ? { sweepEveryMs: 0 } : {}),
+      ...o.sessionRetention,
     });
     this.dispatches = new DispatchStore(this.records.db);
     this.requestWait = new RequestWaitStore({ db: this.records.db });
@@ -5674,6 +5690,8 @@ export class Gateway {
     if (e) return { ok: true, value: trip ? { ...e, loopGuard: trip } : e };
     const fx = this.explainEffect(id);
     if (fx) return { ok: true, value: fx };
+    const ra = this.explainRetention(id);
+    if (ra) return { ok: true, value: ra };
     const c = this.explainChain(id);
     return c ? { ok: true, value: c } : fail('unknown_input', `no routing record or delivery for ${id} (unknown, or older than the retention)`);
   }
@@ -9281,7 +9299,7 @@ ${a.summary}` }],
    * `ts` is `archivedAt`; the index folds it), with `within` in the same transaction (an op's
    * receipt); the same state again writes nothing and answers what it is. Never a deletion.
    */
-  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number } {
+  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; retention?: { reason: RetentionRule; why: string } } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
@@ -9301,15 +9319,213 @@ ${a.summary}` }],
     // An earlier input's own put-back not yet written is moot now: this change is the latest.
     this.unarchiveAfter.delete(key);
     return this.hub.batch(() => {
-      const e = this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived, by: principal ?? 'local' } });
+      const why = archived && opts.retention ? { reason: opts.retention.reason, why: opts.retention.why.slice(0, 500) } : {};
+      const e = this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived, by: principal ?? 'local', ...why } });
       if (archived) {
         this.revokeSessionRules(key, 'session:archived');
-        this.blobRetention.putAway(key);
+        // SR-1: what the host archives by itself takes nothing with it; its media age out like any unheld blob (MD-2's sweep).
+        if (!opts.retention) this.blobRetention.putAway(key);
       }
       const out = answer();
       opts.within?.(out, e.seq);
       return { ...out, seq: e.seq };
     });
+  }
+
+  /** SR-1: the limits in force now (the config's `sessionRetention`, else the defaults). */
+  private retentionConfig(): { deadAfterMs: number; endedAfterMs: number; keep: string[] } {
+    return this.o.config.sessionRetention ?? resolveSessionRetention(undefined);
+  }
+
+  private retentionLimits(): RetentionLimits {
+    const c = this.retentionConfig();
+    return { deadAfterMs: c.deadAfterMs, endedAfterMs: c.endedAfterMs };
+  }
+
+  /** What the host acts as when it archives by itself (SR-1). */
+  private static readonly RETENTION_ORIGIN: Origin = { kind: 'system', principal: { id: 'host:retention', labels: ['host'] }, evidence: 'device_only', via: 'retention', adapter: 'host' };
+
+  /**
+   * SR-1 rule 3, what holds without reading a log: the sessions configuration names (the owner's, the local default,
+   * a backend's, a binding's, `keep`), and one whose latest turn came from a channel conversation.
+   */
+  private retentionNamed(): { configured: Set<string>; owner: Set<string>; keep: Set<string>; channels: Set<string> } {
+    // A backend's own session is keyed by the backend's id.
+    const configured = new Set<string>([this.o.config.local.session, ...Object.keys(this.o.config.backends ?? {})]);
+    const owner = new Set<string>(['owner:feed']);
+    if (this.o.config.policy.ownerSessionKey) owner.add(this.o.config.policy.ownerSessionKey);
+    const tables = [this.o.config.table, this.router.hostTable()?.table];
+    for (const t of tables) {
+      for (const b of t?.bindings ?? []) {
+        for (const scope of [b.session, b.fallbackSession]) if (scope && typeof scope === 'object') configured.add(scope.key);
+      }
+    }
+    return { configured, owner, keep: new Set(this.retentionConfig().keep), channels: new Set(this.channels.map((c) => c.adapter.id)) };
+  }
+
+  /** SR-1 rule 3: why `key` is never archived by retention now, from what the host holds (no log read). */
+  private retentionKeep(key: string, row: IndexRow, named: ReturnType<Gateway['retentionNamed']>): RetentionKeep | undefined {
+    if (row.role !== undefined) return 'role';
+    if (named.owner.has(key)) return 'owner_feed';
+    if (named.configured.has(key)) return 'configured';
+    if (named.keep.has(key)) return 'keep_listed';
+    if (row.lastRoute !== undefined && named.channels.has(row.lastRoute.slice(0, row.lastRoute.indexOf(':')))) return 'channel';
+    if (this.retiring.has(key)) return 'retiring';
+    if (this.liveTurns.has(key) || this.takeovers.get(key)?.takeover.connected) return 'running';
+    const snap = this.hub.snapshot(key);
+    if (snap.turn) return 'running';
+    if (snap.pendingRequests.length > 0) return 'open_request';
+    if (snap.queued.length > 0 || this.listen.manager.pendingCount(key) > 0) return 'queued';
+    const registry = this.waits.dispatcher.registry;
+    if (registry.list({ child: key, state: 'active' }).length > 0 || registry.list({ waiter: key, state: 'active' }).length > 0) return 'waiter';
+    return undefined;
+  }
+
+  /**
+   * SR-1, from its log: turns started and completed other than `failed` (each by its first `turn.completed`; `turn.adopted`
+   * counts as started), and when it
+   * was last put back by hand (a `session.archived { archived: false }` no input wrote).
+   */
+  private retentionLog(key: string): { started: number; completedOk: number; putBackAt?: number } {
+    let started = 0;
+    let completedOk = 0;
+    let putBackAt: number | undefined;
+    // Only a turn's first `turn.completed` says how it ended (a late or repeated one changes nothing, as for attention).
+    const ended = new Set<string>();
+    for (const e of this.hub.log.read(key, 0)) {
+      const b = e.body;
+      if (b.t === 'turn.started' || b.t === 'turn.adopted') started += 1;
+      else if (b.t === 'turn.completed') {
+        if (ended.has(b.turnId)) continue;
+        ended.add(b.turnId);
+        if (b.status !== 'failed') completedOk += 1;
+      }
+      else if (b.t === 'session.archived') putBackAt = !b.archived && b.inputId === undefined ? e.ts : undefined;
+    }
+    return { started, completedOk, ...(putBackAt !== undefined ? { putBackAt } : {}) };
+  }
+
+  /**
+   * One retention sweep (SR-1; `session-retention.ts` says the rules): over every session not archived, cheapest test
+   * first (a window not yet passed, rule 3 from what is held, whether its harness runs), its log read only for one that
+   * could still go, and each that goes archived as a host with why, its upstream told (rule 1) or a quiet record (rule 2).
+   */
+  private async retentionSweep(now: number): Promise<{ deadAtStart: number; ended: number }> {
+    const out = { deadAtStart: 0, ended: 0 };
+    const limits = this.retentionLimits();
+    const windows = [limits.deadAfterMs, limits.endedAfterMs].filter((x) => x > 0);
+    if (!windows.length || this.stopped) return out;
+    const shortest = Math.min(...windows);
+    const named = this.retentionNamed();
+    for (const key of this.index.unarchivedKeys()) {
+      if (this.stopped) break;
+      if (key.startsWith('run:') || !this.isOurSession(key) || !this.sessionExists(key)) continue;
+      const row = this.index.get(key);
+      const last = row ? Math.max(row.lastAt ?? row.createdAt ?? 0, row.endedAt ?? 0) : 0;
+      if (!row || last <= 0 || now - last < shortest) continue;
+      // Rule 1 only for a session whose last turn failed and that was not seen to complete one; rule 2 only past its window.
+      const maybeDead = limits.deadAfterMs > 0 && now - last >= limits.deadAfterMs && !this.retentionCompleted.has(key) && this.hub.snapshot(key).attention?.state === 'failed';
+      const maybeEnded = limits.endedAfterMs > 0 && now - last >= limits.endedAfterMs;
+      if (!maybeDead && !maybeEnded) continue;
+      const keep = this.retentionKeep(key, row, named);
+      if (keep) continue;
+      let running: boolean | undefined;
+      try {
+        running = this.placement(key).running;
+      } catch {
+        running = undefined;
+      }
+      if (running !== false) continue;
+      const log = this.retentionLog(key);
+      if (log.completedOk > 0) this.retentionCompleted.add(key);
+      const facts: RetentionFacts = {
+        running,
+        quietSince: Math.max(last, log.putBackAt ?? 0),
+        turns: { started: log.started, completedOk: log.completedOk },
+        ...(log.putBackAt !== undefined ? { putBackByHand: true } : {}),
+      };
+      const v = retentionVerdict(facts, limits, now);
+      if (v.archive) {
+        if (this.retentionArchive(key, v.rule, v.why)) out[v.rule === 'dead_at_start' ? 'deadAtStart' : 'ended'] += 1;
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    return out;
+  }
+
+  /**
+   * SR-1: put `key` away as the host, with why; then rule 1 tells its upstream once (a `notice` `session.archived`
+   * through the IO rules: the default notice-upstream rule) and rule 2 leaves a quiet record (an IO item that went to
+   * nobody). Both are in `aio items` (`out:retention:<key>:<seq>`) and `aio explain` answers either id.
+   */
+  private retentionArchive(key: string, rule: RetentionRule, why: string): boolean {
+    const r = this.archiveSession(key, true, Gateway.RETENTION_ORIGIN, { retention: { reason: rule, why } });
+    if (!r.ok || r.seq === undefined) {
+      if (!r.ok) this.log('warn', `retention: ${key} not archived: ${r.code}: ${r.message}`);
+      return false;
+    }
+    const eventId = `retention:${key}:${r.seq}`;
+    const text = Gateway.truncateHeadUtf16(`Session ${key} archived by the host (${rule === 'dead_at_start' ? 'dead at start' : 'ended'}): ${why}. aio unarchive ${key} puts it back; a message to it does too.`, 2000);
+    const at = Date.now();
+    if (rule === 'dead_at_start') {
+      let upstream: IoNoticeUpstream | undefined;
+      try {
+        upstream = this.resolveSessionUpstream(key, { ignoreCallerWaiting: true });
+      } catch {
+        upstream = undefined;
+      }
+      this.dispatchSessionNotice({ eventId, category: 'notice', code: 'session.archived', sessionKey: key, text, ts: at, ...(upstream ? { upstream } : {}) });
+    } else {
+      this.ioItems.recordOutcome({ id: `out:${eventId}`, kind: 'notice', at, code: 'session.archived', sessionKey: key, eventId, summary: text, from: { sessionKey: key }, rules: [], destinations: [], nobodyReason: 'retention_quiet' });
+    }
+    this.log('info', `retention: archived ${key} (${rule}): ${why}`);
+    return true;
+  }
+
+  /** `explain` of a retention archive (SR-1): its item id (`out:retention:<key>:<seq>`) or event id; undefined for any other id. */
+  private explainRetention(id: string): RetentionExplanation | undefined {
+    const m = /^(?:out:)?retention:(.+):(\d+)$/.exec(id);
+    if (!m) return undefined;
+    const key = m[1]!;
+    const seq = Number(m[2]);
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return undefined;
+    const e = this.hub.log.read(key, seq - 1).find((x) => x.seq === seq);
+    if (!e || e.body.t !== 'session.archived' || !e.body.archived || e.body.reason === undefined) return undefined;
+    const at = this.index.archivedAt(key);
+    return {
+      kind: 'archive',
+      sessionKey: key,
+      seq,
+      at: e.ts,
+      by: e.body.by,
+      reason: e.body.reason,
+      ...(e.body.why !== undefined ? { why: e.body.why } : {}),
+      archivedNow: at !== undefined,
+      itemId: `out:retention:${key}:${seq}`,
+    };
+  }
+
+  /** The `status` frame (feature `host.status`): how the host keeps itself; owner or host only. */
+  hostStatus(origin: Origin): Outcome {
+    const denied = this.requireOwnerOrHost(origin, 'status');
+    if (denied) return denied;
+    return { ok: true, value: this.hostStatusValue() };
+  }
+
+  hostStatusValue(): HostStatusAnswer {
+    const c = this.retentionConfig();
+    const sr = this.sessionRetention;
+    return {
+      sessionRetention: {
+        enabled: c.deadAfterMs > 0 || c.endedAfterMs > 0,
+        ...(c.deadAfterMs > 0 ? { deadAfterMs: c.deadAfterMs } : {}),
+        ...(c.endedAfterMs > 0 ? { endedAfterMs: c.endedAfterMs } : {}),
+        keep: [...c.keep],
+        sweepEveryMs: sr.sweepEveryMs,
+        ...(sr.lastSweepAt !== undefined ? { lastSweepAt: sr.lastSweepAt } : {}),
+        archived: { ...sr.archived },
+      },
+    };
   }
 
   /**
@@ -13677,6 +13893,12 @@ ${a.summary}` }],
         const standing = this.checkSessionOwnerStanding(S);
         if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
         return { ok: true, value: { machines: this.machines().map(({ observed: _o, ...m }) => m) } };
+      }
+      case 'status': {
+        // How the host keeps itself (SR-1): for an agent of the owner's, as `machines`.
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        return { ok: true, value: this.hostStatusValue() };
       }
       case 'wait.add': {
         const payload = { ...raw, waiter: raw.waiter ?? { session: S } };
@@ -18782,6 +19004,7 @@ ${a.summary}` }],
         runSafe('host.close', () => this.host.close());
         runSafe('hostBlobs.close', () => this.hostBlobs.close());
         runSafe('blobRetention.close', () => this.blobRetention.close());
+        runSafe('sessionRetention.close', () => this.sessionRetention.close());
         runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
         runSafe('clientBlobs.close', () => this.clientBlobs.close());
         runSafe('server.close', () => this.server?.close(stopReason));
@@ -18807,6 +19030,7 @@ ${a.summary}` }],
       runSafe('host.close', () => this.host.close());
       runSafe('hostBlobs.close', () => this.hostBlobs.close());
       runSafe('blobRetention.close', () => this.blobRetention.close());
+      runSafe('sessionRetention.close', () => this.sessionRetention.close());
       runSafe('clientKeyLimiter.close', () => this.clientKeyLimiter.close());
       runSafe('clientBlobs.close', () => this.clientBlobs.close());
       const modStop = await this.modules.stop();

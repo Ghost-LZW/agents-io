@@ -40,6 +40,7 @@ export const METHODS = [
   { name: 'client.features', access: r, audience: client },
   { name: 'sessions', access: r, audience: owner, scope: 'sessions:read' },
   { name: 'machines', access: r, audience: owner, scope: 'machines:read' },
+  { name: 'status', access: r, audience: owner },
   { name: 'machine.state.set', access: w, audience: owner },
   { name: 'agents.list', access: r, audience: owner },
   { name: 'models', access: r, audience: client, scope: 'models:read' },

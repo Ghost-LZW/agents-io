@@ -475,6 +475,11 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('machines'), id: Type.String() }),
   /**
+   * How the host keeps itself (feature `host.status`, INVARIANTS SR-1). Value: `HostStatusAnswer`: what it archives by
+   * itself (`sessionRetention`) and what its last sweep did. Owner and host connections; a backend key `forbidden`.
+   */
+  Type.Object({ v: V, type: Type.Literal('status'), id: Type.String() }),
+  /**
    * Put a machine into maintenance or take it out (feature `machine.state`): `state: "maintenance"` with `why`
    * (and `until`, epoch ms, when it is expected back), `state: "ready"` to end it. Value: `MachineStateSetAnswer`.
    * The owner (never through a link) and the owner's agent sessions (`aio machine down|up`); a change is a `machine`
@@ -1586,6 +1591,30 @@ export type PlacementMachine = Static<typeof PlacementMachine>;
 /** `machines`'s answer (feature `session.placement`). */
 export const MachinesAnswer = Type.Object({ machines: Type.Array(PlacementMachine) });
 export type MachinesAnswer = Static<typeof MachinesAnswer>;
+
+/**
+ * What the host archives by itself (`sessionRetention`, INVARIANTS SR-1): each rule's window in ms (absent: that rule
+ * is off), the sessions it never archives besides the built-in exceptions (`keep`), and its sweeps since the daemon
+ * started (`lastSweepAt`, how many it archived by each rule).
+ */
+export const SessionRetentionStatus = Type.Object(
+  {
+    enabled: Type.Boolean(),
+    deadAfterMs: Type.Optional(Type.Number()),
+    endedAfterMs: Type.Optional(Type.Number()),
+    keep: Type.Array(Type.String()),
+    sweepEveryMs: Type.Number(),
+    lastSweepAt: Type.Optional(Type.Number()),
+    archived: Type.Object({ deadAtStart: Type.Number(), ended: Type.Number() }),
+  },
+  { additionalProperties: true },
+);
+export type SessionRetentionStatus = Static<typeof SessionRetentionStatus>;
+
+/** `status`'s answer (feature `host.status`). */
+export const HostStatusAnswer = Type.Object({ sessionRetention: SessionRetentionStatus }, { additionalProperties: true });
+export type HostStatusAnswer = Static<typeof HostStatusAnswer>;
+
 
 /**
  * `session.create`'s answer: the new session's key (`s:<agent>:<12 base32>`, the same for the same

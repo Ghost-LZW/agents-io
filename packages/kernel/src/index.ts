@@ -14,6 +14,7 @@ export * from './run-defaults.js';
 export { ChannelModuleFiles, isModuleChannelType, moduleChannelModule, moduleChannelType, moduleSpec, withModuleAccountMatchers, type ModuleAccountMatcher, type ModuleChannelEntry, type ModuleChannelSettings } from './module-channel.js';
 export { NO_REGISTRIES, coreRegistries, type Registries } from './core.js';
 export * from './gateway.js';
+export { retentionVerdict, SessionRetention, type RetentionFacts, type RetentionKeep, type RetentionLimits, type RetentionRule, type RetentionVerdict } from './session-retention.js';
 export { INTERNAL_STREAM_PREFIXES, isInternalStreamKey } from './stream-keys.js';
 export * from './http-mux.js';
 export * from './host-lock.js';

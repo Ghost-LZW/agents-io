@@ -21,3 +21,4 @@ export * from './agent-tools-format.js';
 export * from './title-line.js';
 export * from './run-aliases.js';
 export * from './machine-state-text.js';
+export * from './host-status-text.js';

@@ -17,6 +17,7 @@ import {
   formatAgentsListLines,
   formatAmbiguousExecutorsMessage,
   formatItemLines,
+  hostStatusLines,
   formatRuleDuration,
   formatWhoamiLine,
   itemsFrameLine,
@@ -62,6 +63,7 @@ import type {
   SessionTellResult,
   MachineStateSetAnswer,
   PlacementMachine,
+  HostStatusAnswer,
   SessionRenameAnswer,
   Wait,
   WaitEvent,
@@ -92,6 +94,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'rules',
   'machine',
   'machines',
+  'status',
   'rename',
   'role',
 ]);
@@ -118,6 +121,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   rules      list, add, remove and test IO rules scoped to your own session
   machine    put a machine into maintenance before taking it down (down), and out of it after (up)
   machines   the machines and their state (maintenance: why and until when)
+  status     how the host keeps itself: the sessions it archives by itself (dead at start, ended)
   rename     say what your session is for: \`aio rename me <title…>\` (shown in aio agents)
   role       the roles the owner gave sessions (\`aio role list\`: who is the coordinator, the reviewer…)
 common: --socket <path> (default $AIO_SOCKET), --json
@@ -198,6 +202,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   before you take a machine down (a restart, an upgrade): it goes into maintenance; the sessions on it, those
   waiting on them and the owner are told (the owner's rules decide), and a later use of it is refused with the why
   and until when. up ends it; it also ends once the machine is back after --until. Your session is named as who set it.`,
+  status: `usage: aio status [--json]
+  how your owner's host keeps itself: which sessions it archives by itself (dead at start after a short grace, ended after
+  a window), what it never archives, and what its sweeps archived since it started`,
   machines: `usage: aio machines [--json]
   the machines of your owner's deployment and their state: ready, away, or maintenance with why and until when`,
   rename: `usage: aio rename me (<title…> | --clear) [--json]
@@ -1853,6 +1860,14 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             process.stdout.write(`${m.name}  ${state}\n`);
           }
         }
+        return 0;
+      }
+
+      case 'status': {
+        if (rest.length) throw new ReachCliError('usage', 'usage: aio status [--json]', 2);
+        const r = await client.call<HostStatusAnswer>('status', {});
+        if (jsonOut) print(r);
+        else for (const line of hostStatusLines(r)) process.stdout.write(`${line}\n`);
         return 0;
       }
 

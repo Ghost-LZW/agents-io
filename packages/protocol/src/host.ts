@@ -1513,7 +1513,25 @@ export const ChainExplanation = Type.Object({
 export type ChainExplanation = Static<typeof ChainExplanation>;
 
 /** `explain`: a routing record (error `unknown_input` when there is none and no delivery has that id), a side effect, or a chain. */
-export const ExplainResult = Type.Union([RouteExplanation, EffectExplanation, ChainExplanation]);
+/**
+ * `explain` of an archive the host made by itself (INVARIANTS SR-1), by its item id (`out:retention:<key>:<seq>`, as
+ * `items.list` names it) or its event id (`retention:<key>:<seq>`): which session, when, by which rule (`reason`) and why,
+ * and whether it is still put away (`archivedNow`).
+ */
+export const RetentionExplanation = Type.Object({
+  kind: Type.Literal('archive'),
+  sessionKey: Type.String(),
+  seq: Type.Number(),
+  at: Type.Number(),
+  by: Type.String(),
+  reason: Type.Union([Type.Literal('dead_at_start'), Type.Literal('ended')]),
+  why: Type.Optional(Type.String()),
+  archivedNow: Type.Boolean(),
+  itemId: Type.String(),
+});
+export type RetentionExplanation = Static<typeof RetentionExplanation>;
+
+export const ExplainResult = Type.Union([RouteExplanation, EffectExplanation, ChainExplanation, RetentionExplanation]);
 export type ExplainResult = Static<typeof ExplainResult>;
 
 /** The host's answer to an `inbound` push: `accepted: true` once durably taken; anything else is retried. */

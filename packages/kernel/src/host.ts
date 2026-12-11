@@ -1104,7 +1104,9 @@ export class HostService implements HostFrames {
  * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `session.role` (SI-11; docs/HOSTS.md §4.32a): the client
  * frame `session.role.set` (owner or host), `SessionInfo.role`, `AgentReachEntry.role`, `session.role` in the log,
  * `KernelContext.sessions.setRole`, and `aio role`. `session.upstream`: `SessionInfo.upstream`, each session's direct upstream
- * as notices resolve it (no principal id), so a display draws who leads whom to any depth. `dispatches` (EX-9; docs/HOSTS.md §4.37):
+ * as notices resolve it (no principal id), so a display draws who leads whom to any depth. `host.status` (SR-1;
+ * docs/HOSTS.md §4.25a): the client frame `status` (owner or host) says what the host archives by itself
+ * (`sessionRetention`), `session.archived.reason` / `.why` on an archive it made, and `explain` answers it by its item id. `dispatches` (EX-9; docs/HOSTS.md §4.37):
  * durable dispatch records (`dispatched.list`, `RunStart.dispatchedBy`, `SessionCreateArgs.dispatchedBy`,
  * `KernelContext.dispatches.list`, `aio dispatched`) recording who dispatched whom, who waits, and the outcome. `turn.end`
  * (HC-11; docs/HOSTS.md §4.49): `turn.completed.end` says why a turn ended (finished, a limit, declined, interrupted and by
@@ -1178,6 +1180,7 @@ export const FEATURES = [
   'session.rename',
   'session.role',
   'session.upstream',
+  'host.status',
   'session.info',
   'session.compacted',
   'session.context',

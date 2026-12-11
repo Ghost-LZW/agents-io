@@ -60,6 +60,14 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message };
     }
   }
+  if (f.type === 'status') {
+    if (!host.hostStatus) return { ok: false, code: 'unsupported', message: 'status is not supported by this server' };
+    try {
+      return host.hostStatus(origin(''));
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
   if (f.type === 'agents.list') {
     if (!host.agentsList) return { ok: false, code: 'unsupported', message: 'agents.list is not supported by this server' };
     try {

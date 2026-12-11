@@ -47,6 +47,7 @@ import type {
   SessionCreateAnswer,
   SessionCreateArgs,
   SessionRenameAnswer,
+  HostStatusAnswer,
   SessionRoleAnswer,
   SessionInfoAnswer,
   SessionInfoQuery,
@@ -546,6 +547,13 @@ export class LocalClient {
     const r = await this.request({ type: 'machines' });
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
     return (r.value as { machines?: PlacementMachine[] } | undefined)?.machines ?? [];
+  }
+
+  /** How the host keeps itself (`status`, feature `host.status`): what it archives by itself and what its sweeps did. */
+  async hostStatus(): Promise<HostStatusAnswer> {
+    const r = await this.request({ type: 'status' });
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+    return r.value as HostStatusAnswer;
   }
 
   /** Put a machine into maintenance or take it out (`machine.state.set`, feature `machine.state`). */
