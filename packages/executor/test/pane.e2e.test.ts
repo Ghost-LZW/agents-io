@@ -202,7 +202,8 @@ afterAll(async () => {
   }
   await Promise.all(procs.map((p) => stopTracked(p.child)));
   db?.close();
-});
+  // Bounded above the executor's own 10 s grace plus the daemon's: the default 10 s hook timeout is less than the grace it gives.
+}, 60_000);
 
 describe('aio new --pane on another machine (session-placement §5, step 1a)', () => {
   it('opens one new tab there running Claude Code on the executor session id and the model, in the executor environment; the turn shows in the host log, placement reports the pane; input from here is typed into it #PL-9 #OV-4', async () => {

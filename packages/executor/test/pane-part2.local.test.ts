@@ -403,6 +403,11 @@ describe('pane-kinds part 2 end-to-end blob transfer and idle/humanTyped bounds'
     expect((await host.cmd({ cid: execCid.startTurn('turn_1'), op: 'startTurn', bid: B1, n: 2, gen: 1, he: 1, turnId: 'turn_1', inputs: [input('in_1', 'hello 1')] })).ok).toBe(true);
     await host.waitFor(() => host.evs(B1).find((e) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_1'));
 
+    // A second Claude Code is a second process: its own pid and registry file (one pid for both would name B2's
+    // conversation for B1's process, which B1 rightly reads as its terminal switching conversation, #281).
+    const firstPane = f.state.tabs.at(-1)!.pane;
+    f.state.paneProc = { ...f.state.paneProc, [firstPane]: { shell: f.state.shellPid } };
+    f.state.shellPid = f.state.shellPid + 7;
     expect((await host.cmd({ cid: execCid.open(B2, 1, 1), op: 'open', bid: B2, n: 1, gen: 1, he: 1, harness: 'claude', cwd: app, run, pane: { start: 'turn' } })).ok).toBe(true);
     expect((await host.cmd({ cid: execCid.startTurn('turn_2'), op: 'startTurn', bid: B2, n: 2, gen: 1, he: 1, turnId: 'turn_2', inputs: [input('in_2', 'hello 2')] })).ok).toBe(true);
     await host.waitFor(() => host.evs(B2).find((e) => e.e.body.t === 'turn.completed' && e.e.body.turnId === 'turn_2'));

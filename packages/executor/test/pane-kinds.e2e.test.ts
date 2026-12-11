@@ -407,11 +407,13 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     expect(herdrOf(m).sent!.at(-1)!.text).toContain('[Attached image (image/png):');
     expect(herdrOf(m).sent!.at(-1)!.text).not.toContain('@');
 
-    // Turn 3: real captured Claude permission screen -> card opened & answered via resolve
+    // Turn 3: real captured Claude permission screen -> card opened and answered as any request is (#301, decision 68):
+    // the policy's resolver for this bypass session allows it (`auto`), pressed in the pane through the checked respond.
     await owner.input(key, 'trigger-approval');
     const reqOpened = await waitFor('claude permission card', () => events(key).find((e) => e.body.t === 'request.opened'), 30_000, () => diag(m));
     const requestId = (reqOpened.body as { requestId: string }).requestId;
-    await owner.command({ type: 'resolve', sessionKey: key, requestId, decision: { kind: 'allow_once' } });
+    const resolved = await waitFor('claude permission card answered', () => events(key).find((e) => e.body.t === 'request.resolved' && (e.body as { requestId: string }).requestId === requestId), 30_000, () => diag(m));
+    expect(resolved.body).toMatchObject({ decision: { kind: 'allow_once' }, by: { kind: 'auto' } });
     await waitFor('claude approval turn complete', () => events(key).filter((e) => e.body.t === 'turn.completed').length >= 3, 30_000, () => diag(m));
     expect(events(key).some((e) => e.body.t === 'text.snapshot' && (e.body as { text?: string }).text === 'approved bash')).toBe(true);
 
@@ -525,10 +527,13 @@ describe('pane-kinds Part 4: per-kind real fixtures, lifecycle, idle/eviction, a
     });
     await expect(owner.setSessionConfig(key, { model: 'id:gpt-5' })).rejects.toMatchObject({ code: 'unsupported' });
 
-    // Real captured codex-shell-approval.txt -> card opened & answered via resolve
+    // Real captured codex-shell-approval.txt -> card opened and answered as any request is (#301, decision 68): the
+    // policy's resolver for this bypass session allows it (`auto`), pressed in the pane through the checked respond.
     await owner.input(key, 'trigger-approval');
     const reqOpened = await waitFor('codex approval card', () => events(key).find((e) => e.body.t === 'request.opened'), 30_000, () => diag(m));
-    await owner.command({ type: 'resolve', sessionKey: key, requestId: (reqOpened.body as { requestId: string }).requestId, decision: { kind: 'allow_once' } });
+    const codexReq = (reqOpened.body as { requestId: string }).requestId;
+    const codexResolved = await waitFor('codex approval card answered', () => events(key).find((e) => e.body.t === 'request.resolved' && (e.body as { requestId: string }).requestId === codexReq), 30_000, () => diag(m));
+    expect(codexResolved.body).toMatchObject({ decision: { kind: 'allow_once' }, by: { kind: 'auto' } });
     await waitFor('codex approval complete', () => events(key).filter((e) => e.body.t === 'turn.completed').length >= 2, 30_000, () => diag(m));
     expect(events(key).some((e) => e.body.t === 'text.snapshot' && (e.body as { text?: string }).text === 'codex approved')).toBe(true);
 
