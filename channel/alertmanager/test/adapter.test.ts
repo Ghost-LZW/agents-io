@@ -75,6 +75,18 @@ describe("AlertmanagerChannel HTTP", () => {
     expect(n.operationId).toMatch(/^am-ops-[0-9a-f]{24}$/);
   });
 
+  it("uses a fresh operation id per delivery so AM repeats are not deduped", async () => {
+    const { channel, port } = await start();
+    const ids: string[] = [];
+    channel.setNotificationHandler(async (n) => {
+      ids.push(n.operationId);
+    });
+    await post(port, "/alertmanager", amPayload);
+    await post(port, "/alertmanager", amPayload);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+
   it("rejects bad token with 401", async () => {
     const { channel, port } = await start("secret");
     channel.setNotificationHandler(async () => {});
