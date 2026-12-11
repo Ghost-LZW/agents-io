@@ -532,7 +532,7 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     }
   });
 
-  it('protects observed hand-opened sessions: never types unconsented (quiet owner feed), delivers echo-consented without resetting streak, defers offline, and notifies on ended observed #OV-4 #RF-17 #WN-9', async () => {
+  it('protects observed hand-opened sessions: never types into one whose lane is not open (quiet owner feed), delivers a pane line listener without resetting streak, defers offline, and notifies on ended observed #OV-4 #RF-17 #WN-9', async () => {
     let clock = 3_000_000;
     let machineOnline = false;
     const screen = new Map<string, string>();
@@ -569,7 +569,7 @@ describe('Self-Wake Timers E2E (Part A)', () => {
       });
     }
 
-    // 1. Unconsented observed: timer comes due -> NEVER types, stays pending for pull, owner feed stays QUIET!
+    // 1. Observed with no open lane (not projected): timer comes due -> NEVER types, stays pending for pull, owner feed stays QUIET!
     const tUnconsented = await c.listenTimerAdd({ target: 'observe:unconsented', delayMs: 1000, note: 'pull me' });
     clock += 2000;
     w.gw.listen.manager.fireDueTimers();
@@ -625,7 +625,7 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     expect(feedAfter.notices.filter((n) => n.eventId === `timer_undeliverable:${tEndedObs.id}`)).toHaveLength(1);
   });
 
-  it('wakes a hand-opened terminal with a timer it armed for itself, through the hosted timer path and the self-wake cap, while timers armed by others still wait for pull (decision 68) #OV-4 #RF-17 #WN-3', async () => {
+  it('wakes a hand-opened terminal with a timer it armed for itself, through the hosted timer path and the self-wake cap, and with a timer the owner armed for it as one typed pane line, no consent asked (decisions 68, 85) #OV-4 #RF-17 #WN-3', async () => {
     let clock = 3_500_000;
     const obsPane = { mux: 'herdr' as const, server: 'default', id: 'p-self' };
     const self = 'obs:m_x/self';
@@ -660,12 +660,14 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     const armed = await w.gw.listen.addTimer(sessionAgentOrigin(self, 'obs'), { target: self, delayMs: 1000, note: 'self check' });
     expect(armed.ok).toBe(true);
     const timerId = armed.ok ? (armed.value as ListenTimer).id : '';
-    // Armed by the owner for another hand-opened terminal without consent: never typed.
-    const others = await c.listenTimerAdd({ target: other, delayMs: 1000, note: 'pull me' });
+    // Armed by the owner for another hand-opened terminal: typed in as one framed line, no consent asked (decision 85).
+    const otherStreak = w.gw.listen.manager.getStreak(other).count;
+    const others = await c.listenTimerAdd({ target: other, delayMs: 1000, note: 'owner check' });
     clock += 2000;
     w.gw.listen.manager.fireDueTimers();
     await w.gw.listen.idle();
     await waitFor('self timer typed in', () => w.seenTurns.some((t) => t.sessionKey === self));
+    await waitFor('owner timer typed in', () => w.seenTurns.some((t) => t.sessionKey === other));
 
     const selfTurns = w.seenTurns.filter((t) => t.sessionKey === self);
     expect(selfTurns).toHaveLength(1);
@@ -679,12 +681,22 @@ describe('Self-Wake Timers E2E (Part A)', () => {
     expect(w.gw.listen.manager.getTimer(timerId)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
     expect(w.gw.listen.manager.pendingCount(self)).toBe(0);
 
-    expect(w.seenTurns.filter((t) => t.sessionKey === other)).toEqual([]);
+    const otherTurns = w.seenTurns.filter((t) => t.sessionKey === other);
+    expect(otherTurns).toHaveLength(1);
+    const otherText = otherTurns[0]!.texts.join('\n');
+    expect(otherText).toContain('[aio timer]');
+    expect(otherText).toContain('owner check');
+    expect(otherText).not.toContain('\n');
+    expect(otherText.length).toBeLessThanOrEqual(200);
+    const otherAdmitted = of(w.gw.hub.log.read(other, 0), 'input.admitted')[0]!;
+    expect(otherAdmitted.input?.channelContext?.listenPaneLine).toBe(true);
+    expect(w.gw.hub.log.read(other, 0).filter((e) => e.body.t === 'observe.typed')).toHaveLength(1);
+    expect(w.gw.listen.manager.getStreak(other).count).toBe(otherStreak);
+    expect(w.gw.listen.manager.getTimer(others.id)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
+    expect(w.gw.listen.manager.getConsent(other).state).toBe('none');
     const feed = await c.noticesRead({ limit: 50 });
     expect(feed.notices.filter((n) => n.block.code === 'timer.undeliverable')).toEqual([]);
-    const pulled = await c.listenNext({ target: other, once: true });
-    expect(pulled.items).toHaveLength(1);
-    expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: others.id, summary: 'pull me' });
+    expect(w.gw.listen.manager.pendingCount(other)).toBe(0);
 
     // Anyone `policy.admit` lets through types into it, as into any session (decision 68).
     const guest = await w.gw.command(

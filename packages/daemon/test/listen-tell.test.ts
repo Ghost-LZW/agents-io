@@ -289,7 +289,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(wait?.state).toBe('stopped');
   });
 
-  it('persists durable follow-up timers across daemon restart: hosted target auto-wakes without a listener, while unconsented observed target keeps item pullable via listenNext #RF-16 #RF-17 #WN-3', async () => {
+  it('persists durable follow-up timers across daemon restart: hosted target auto-wakes without a listener, while an observed target with no open lane keeps item pullable via listenNext #RF-16 #RF-17 #WN-3', async () => {
     const dir = tmpDir();
     let clock = 500_000;
     const targetInfo = (target: string) =>
@@ -299,7 +299,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     const w1 = await startWorld({ dir, reachListen: { now: () => clock, targetInfo } });
     const c1 = await w1.connect();
     await c1.input('s:later', 'init');
-    // Seed session log so `observe:later` is a known unconsented observed target.
+    // Seed session log so `observe:later` is a known observed target whose lane is not open (not projected).
     w1.gw.hub.append('observe:later', {
       ts: clock,
       level: 'detail',
@@ -317,7 +317,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
 
     // Restart daemon after fireAt:
     // (a) Hosted `s:later` auto-wakes directly without any active listener!
-    // (b) Unconsented observed `observe:later` keeps timer item pending for pull via `listenNext`!
+    // (b) Observed `observe:later` with no open lane keeps timer item pending for pull via `listenNext`!
     clock = 600_000;
     const w2 = await startWorld({ dir, reachListen: { now: () => clock, targetInfo } });
     await w2.gw.listen.idle();
@@ -338,7 +338,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: obsTimer.id, summary: 'observed follow up' });
   });
 
-  it('enforces echo-proved consent bound to pane identity, does not burn linePerHour on deferral, retries on idle, logs observe.typed, writes wait-free owner feed row, and revokes immediately #RF-17 #WN-9', async () => {
+  it('types into an observed pane without consent, does not burn linePerHour on deferral, retries on idle, logs observe.typed; the compatibility echo consent still verifies, writes a wait-free owner feed row, and its revoke stops pane listeners #RF-17 #WN-9', async () => {
     const dir = tmpDir();
     const screenContents = new Map<string, string>();
     const typedLines: { target: string; line: string }[] = [];
@@ -378,21 +378,17 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
       body: { t: 'notice', code: 'other', message: 'adopted pane' },
     });
 
-    // Without consent: BOTH `line` AND `input` on observed pane are refused `consent_required`!
-    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
-    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'input' } })).rejects.toMatchObject({ code: 'consent_required' });
-
     // Verifying with no pending challenge must NOT call checkPaneEcho!
     await expect(c.listenConsent({ target: 'observe:p1', op: 'verify', code: 'aio-consent-aaaaaaaaaaaa' })).rejects.toMatchObject({ code: 'consent_invalid' });
     expect(echoChecks).toBe(0);
 
-    // Tells still queue cleanly while unconsented so `aio listen --once --json` can pull them.
-    const q = await c.tell({ target: 'observe:p1', line: 'queued before consent', from: 's:coord' });
+    // Tells queue cleanly with no listener so `aio listen --once --json` can pull them.
+    const q = await c.tell({ target: 'observe:p1', line: 'queued before a listener', from: 's:coord' });
     expect(q).toMatchObject({ delivery: 'queued' });
     const pulled = await c.listenNext({ target: 'observe:p1', once: true });
-    expect(pulled.items.map((i) => i.summary)).toEqual(['queued before consent']);
+    expect(pulled.items.map((i) => i.summary)).toEqual(['queued before a listener']);
 
-    // Request echo challenge.
+    // Request echo challenge (kept for compatibility; it gates nothing since decision 85).
     const req = await c.listenConsent({ target: 'observe:p1', op: 'request' });
     expect(req.state).toBe('pending');
     expect(req.code).toMatch(/^aio-consent-/);
@@ -441,30 +437,30 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(typedLines).toHaveLength(2);
     expect(typedLines[1]!.line).toContain('while busy');
 
-    // Pane identity change invalidates consent (never types into a moved/different pane!).
+    // The terminal moved to another pane: typed into the pane it is in now, no new consent.
     currentPaneId = 'p2-moved';
     const tMoved = await c.tell({ target: 'observe:p1', line: 'pane moved', from: 's:ci' });
-    expect(tMoved).toMatchObject({ delivery: 'queued' });
-    expect(typedLines).toHaveLength(2);
+    expect(tMoved).toMatchObject({ delivery: 'delivered' });
+    expect(typedLines).toHaveLength(3);
     currentPaneId = 'p1';
 
-    // Immediate revocation stops pane typing and prevents re-attaching `line`.
+    // Revoking the compatibility consent stops the pane listeners; adding one again needs no consent.
     const revoked = await c.listenConsent({ target: 'observe:p1', op: 'revoke' });
     expect(revoked.state).toBe('revoked');
     const t3 = await c.tell({ target: 'observe:p1', line: 'after revoke', from: 's:ci' });
     expect(t3).toMatchObject({ delivery: 'queued' });
-    expect(typedLines).toHaveLength(2);
-    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+    expect(typedLines).toHaveLength(3);
+    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).resolves.toMatchObject({ channel: { via: 'line' } });
   });
 
-  it('lets a hand-opened terminal add a typing listener for itself without echo consent, typed in only while idle, while anyone else still needs consent (decision 68) #RF-17 #OV-4', async () => {
+  it("types another owner session's tell into an idle hand-opened terminal with no consent, as one framed line within the line quota, and the owner's observe rule items too (decision 85) #RF-17 #OV-4", async () => {
     const typedLines: { target: string; line: string }[] = [];
     let paneBusy = false;
-    const pane = { mux: 'herdr' as const, server: 'default', id: 'p-self' };
+    const pane = { mux: 'herdr' as const, server: 'default', id: 'p-hand' };
     const w = await startWorld({
       reachListen: {
         targetInfo: (target) =>
-          target === 'observe:self'
+          target === 'observe:hand'
             ? { observed: true, projected: true, pane, machine: 'local', harnessKind: 'claude-code' }
             : { observed: false, harnessKind: 'claude-code' },
         deliverPaneLine: async (target, line, _items, markDelivered) => {
@@ -476,7 +472,7 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
       },
     });
     const c = await w.connect();
-    w.gw.hub.append('observe:self', {
+    w.gw.hub.append('observe:hand', {
       ts: Date.now(),
       level: 'detail',
       audience: 'status',
@@ -485,31 +481,31 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
       body: { t: 'notice', code: 'other', message: 'terminal followed' },
     });
 
-    // Anyone else (here the owner) still needs echo-proved consent to have the pane typed into.
-    await expect(c.listenAdd({ target: 'observe:self', channel: { via: 'input' } })).rejects.toMatchObject({ code: 'consent_required' });
-    await expect(c.listenAdd({ target: 'observe:self', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+    // The owner adds the typing listeners on the hand-opened terminal: no echo consent is asked of it.
+    const own = await w.gw.listen.add(sessionAgentOrigin('observe:hand'), { target: 'observe:hand', channel: { via: 'line' }, kinds: ['ask'] });
+    expect(own).toMatchObject({ ok: true });
+    const byOwner = await c.listenAdd({ target: 'observe:hand', channel: { via: 'input' }, kinds: ['tell'] });
+    expect(byOwner).toMatchObject({ channel: { via: 'input' } });
+    await expect(c.listenAdd({ target: 'observe:hand', channel: { via: 'line' }, kinds: ['session'] })).resolves.toMatchObject({ channel: { via: 'line' } });
+    expect(w.gw.listen.manager.getConsent('observe:hand').state).toBe('none');
 
-    // The session itself: its own listener is its consent from inside, no echo step.
-    const own = await w.gw.listen.add(sessionAgentOrigin('observe:self'), { target: 'observe:self', channel: { via: 'input' }, kinds: ['tell'] });
-    expect(own).toMatchObject({ ok: true, value: { channel: { via: 'input' }, madeBy: 'session:observe:self' } });
-    const ownLine = await w.gw.listen.add(sessionAgentOrigin('observe:self'), { target: 'observe:self', channel: { via: 'line' }, kinds: ['ask'] });
-    expect(ownLine).toMatchObject({ ok: true });
-    expect(w.gw.listen.manager.getConsent('observe:self').state).toBe('none');
-
-    // Typed in as one framed line through the pane path, which keeps its physical rules.
-    const t1 = await c.tell({ target: 'observe:self', line: 'ci passed', body: 'BODY_NOT_TYPED', from: 's:ci' });
-    expect(t1).toMatchObject({ delivery: 'delivered' });
+    // Another of the owner's sessions tells it: typed in as one framed line, no body.
+    const t1 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'ci passed', body: 'BODY_NOT_TYPED' });
+    expect(t1).toMatchObject({ ok: true, value: { delivery: 'delivered' } });
     expect(typedLines).toHaveLength(1);
+    expect(typedLines[0]!.line.length).toBeLessThanOrEqual(200);
     expect(typedLines[0]!.line).toContain('ci passed');
+    expect(typedLines[0]!.line).toContain('s:coord');
     expect(typedLines[0]!.line).not.toContain('BODY_NOT_TYPED');
+    expect(w.gw.hub.log.read('observe:hand', 0).filter((e) => e.body.t === 'observe.typed')).toHaveLength(1);
 
     // While the terminal is busy nothing is typed; going idle types it.
     paneBusy = true;
-    const t2 = await c.tell({ target: 'observe:self', line: 'while busy', from: 's:ci' });
-    expect(t2).toMatchObject({ delivery: 'queued' });
+    const t2 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'while busy' });
+    expect(t2).toMatchObject({ ok: true, value: { delivery: 'queued' } });
     expect(typedLines).toHaveLength(1);
     paneBusy = false;
-    w.gw.hub.append('observe:self', {
+    w.gw.hub.append('observe:hand', {
       ts: Date.now(),
       level: 'primary',
       audience: 'status',
@@ -520,5 +516,41 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     await w.gw.listen.idle();
     expect(typedLines).toHaveLength(2);
     expect(typedLines[1]!.line).toContain('while busy');
+
+    // An owner's rule item with observe standing is typed in directly, with no listener for its kind.
+    const observeItem = w.gw.listen.enqueueRuleItem({
+      target: 'observe:hand',
+      expect: 'none',
+      from: 'rule:watch',
+      summary: 'build failed on main',
+      clientId: 'rule:watch:0',
+      meta: { ruleId: 'watch', stepIndex: 0, inputId: 'rule-in-observe', standing: 'observe' },
+    });
+    expect(observeItem).toMatchObject({ ok: true });
+    await w.gw.listen.idle();
+    expect(typedLines).toHaveLength(3);
+    expect(typedLines[2]!.line).toContain('build failed on main');
+
+    // One granting answer standing needs its whole prompt: it waits for pull.
+    const answerItem = w.gw.listen.enqueueRuleItem({
+      target: 'observe:hand',
+      expect: 'reply',
+      from: 'rule:review',
+      summary: 'approve the deploy?',
+      requestId: 'req-answer-1',
+      clientId: 'rule:review:0',
+      meta: { ruleId: 'review', stepIndex: 0, inputId: 'rule-in-answer', standing: 'answer' },
+    });
+    expect(answerItem).toMatchObject({ ok: true });
+    await w.gw.listen.idle();
+    expect(typedLines).toHaveLength(3);
+    const pulled = await c.listenNext({ target: 'observe:hand', once: true });
+    expect(pulled.items.map((i) => i.summary)).toEqual(['approve the deploy?']);
+
+    // The line quota still holds (linePerHour: 4): the fifth line waits.
+    await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'fourth' });
+    const t5 = await w.gw.listen.tell(sessionAgentOrigin('s:coord'), { target: 'observe:hand', line: 'fifth' });
+    expect(t5).toMatchObject({ ok: true, value: { delivery: 'queued' } });
+    expect(typedLines).toHaveLength(4);
   });
 });
