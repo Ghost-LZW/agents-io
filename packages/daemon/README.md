@@ -716,7 +716,8 @@ On this machine (`local`), turn on the host's own executor:
 "executors": { "local": true }
 ```
 
-`aio serve` then starts `aio-exec` here over loopback (approved by itself, its files under
+`aio serve` then starts `aio-exec` here over loopback (the executor of the daemon's own release,
+`packages/executor` of the same tree, before any `aio-exec` on PATH; approved by itself, its files under
 `<dataDir>/local-exec/`, stopped when the daemon stops or dies), with one pane-only instance per
 Claude Code instance of this config (same name, executable, config dir, settings, env, model;
 `env:NAME` values from `.env.live` resolve there too); `aio new --pane "…"` opens the tab through it,

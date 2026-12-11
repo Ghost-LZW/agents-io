@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ClientResultFrame, ModelsAnswer, errors, type HarnessAdapter, type HarnessDeclares, type HarnessOpenArgs, type HarnessPlace, type HarnessSession, type ModuleManifest, type PlacementMachine, type SessionCreateAnswer } from '@agents-io/protocol';
 import { FakeHarness } from '@agents-io/testkit';
 import { ModuleRegistry, tenantRefusals } from '@agents-io/kernel';
@@ -426,6 +426,33 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     expect(((await frame(p, { type: 'models' })).value as ModelsAnswer).sources).toEqual([{ source: 'config', state: 'ok' }]);
     expect((await frame(p, { type: 'session.create', opId: 'u', model: 'fast' })).error).toMatchObject({ code: 'model_unknown', detail: { sources: ['config'] } });
     expect((await p.createSession({ model: 'deep' })).placement).toMatchObject({ modelSource: 'preset' });
+  });
+
+  it("without a models section, this machine's resolver (aio exec models set, the executor's default config) is this daemon's, as for the executor it starts here #PL-2", async () => {
+    const stub = stubResolver(catalog('x'));
+    const machine = join(tmp(), 'aio-exec', 'config.json');
+    mkdirSync(join(machine, '..'), { recursive: true });
+    vi.stubEnv('AIO_EXEC_CONFIG', machine);
+    try {
+      const w = await daemon({ raw: raw(), declares: OPEN });
+      const c = await w.client();
+      expect(((await frame(c, { type: 'models' })).value as ModelsAnswer).sources).toEqual([{ source: 'config', state: 'ok' }]);
+      writeFileSync(machine, JSON.stringify({ hosts: {}, harnesses: {}, models: stub.models }));
+      // Followed live: within a second or so of the file's change.
+      let listed: ModelsAnswer | undefined;
+      for (const end = Date.now() + 5000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+        listed = (await frame(c, { type: 'models' })).value as ModelsAnswer;
+        if (listed.sources.some((x) => x.source === 'catalog')) break;
+      }
+      expect(listed!.sources).toEqual([{ source: 'config', state: 'ok' }, { source: 'catalog', state: 'ok' }]);
+      expect(listed!.models.filter((m) => m.source === 'catalog').map((m) => m.name)).toContain('fast');
+      // Its own section wins.
+      const own = await daemon({ raw: { ...raw(), models: { list: ['/nonexistent/own', 'list'], resolve: ['/nonexistent/own', '{name}'] } }, declares: OPEN });
+      const o = await own.client();
+      expect(((await frame(o, { type: 'models' })).value as ModelsAnswer).sources.find((x) => x.source === 'catalog')).toMatchObject({ state: 'failed' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('a tenant not in tenants.local may not configure a resolver: its kernel runs no host command (TN-3) #PL-2', () => {

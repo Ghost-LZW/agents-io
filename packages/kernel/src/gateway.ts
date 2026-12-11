@@ -285,6 +285,8 @@ import {
   type RunEnded,
   parseWaitActionId,
   CommandModelSource,
+  defaultExecConfigPath,
+  fileModels,
   LaunchMaterialSource,
   type LaunchMaterialSupport,
   launchMaterialEvents,
@@ -1301,7 +1303,11 @@ export class Gateway {
     // What each preset gives names a configured instance (the config checked it; a value written since, or a config built by hand, is checked here).
     this.namedRuns = new NamedRuns(modules.runDefaults(), (n) => Object.hasOwn(c.harnesses, n));
     this.namedRuns.check();
-    this.modelSource = new CommandModelSource(() => c.models, (level, msg) => this.log(level, msg), process.env, { configure: 'the models section of the config' });
+    // Without a `models` section, this machine's resolver (`aio exec models set`, kept in the executor's default config), as
+    // the executor `executors.local` starts here takes it: one resolver for this machine, whoever runs the session.
+    // Never for a tenant's kernel (TN-3: it runs no host command).
+    const machineModels = c.tenant && !c.tenant.local ? undefined : fileModels(defaultExecConfigPath(process.env), (level, msg) => this.log(level, msg));
+    this.modelSource = new CommandModelSource(() => c.models ?? machineModels?.(), (level, msg) => this.log(level, msg), process.env, { configure: 'the models section of the config, or aio exec models set' });
     // Session files (a resolved model's settings overlays, PL-2) only where this daemon owns its data directory (a persistent log): emptied below.
     // Under this process's pid: a daemon has no lock of its data directory, so it never sweeps a live one's (`sweepSessionFiles`).
     this.sessionFilesRoot = !o.log && c.logPath !== ':memory:' ? sessionFilesDir(c.dataDir) : undefined;

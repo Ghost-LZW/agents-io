@@ -1,7 +1,9 @@
 import { statSync } from 'node:fs';
-import { CommandModelSource, type ModelResolution, type ModelSourceSection } from '@agents-io/protocol';
+import { resolve } from 'node:path';
+import { CommandModelSource, fileModels, type ModelResolution, type ModelSourceSection } from '@agents-io/protocol';
 import type { ExecLog } from './bindings.js';
 import { readConfigFile, type ExecutorConfig } from './config.js';
+import { defaultConfigPath } from './paths.js';
 
 /*
  * This machine's model resolver (docs/design/session-placement §2.3, executor feature `models`;
@@ -10,7 +12,10 @@ import { readConfigFile, type ExecutorConfig } from './config.js';
  * `@agents-io/protocol` (`model-runner.ts`, shared with the daemon's own `models` section); this
  * file binds it to the executor's config. A resolution is kept per binding by the caller, never on
  * disk. The section is read again from the config file when the file changes (`liveModels`), so
- * `aio exec models set` and `clear` apply to a running executor without a restart.
+ * `aio exec models set` and `clear` apply to a running executor without a restart. An executor whose
+ * config is another file and names no resolver (the one `aio serve` starts for its own machine, one
+ * run with `--config`) uses this machine's: the one `aio exec models set` keeps in the default config
+ * (`defaultConfigPath`). One resolver per machine, whoever runs its executor.
  */
 
 export { hasProcessSettings, runModelCommand } from '@agents-io/protocol';
@@ -55,8 +60,18 @@ export function liveModels(cfg: Pick<ExecutorConfig, 'path' | 'models'>, log: Ex
   };
 }
 
+/**
+ * The section the executor uses: its config's (`liveModels`), else, when its config is not the
+ * machine's default one, the machine's (`machinePath`, followed the same way).
+ */
+export function executorModels(cfg: Pick<ExecutorConfig, 'path' | 'models'>, log: ExecLog, machinePath: string = defaultConfigPath(), now: () => number = Date.now): () => ModelSourceSection | undefined {
+  const own = liveModels(cfg, log, now);
+  const machine = cfg.path && resolve(cfg.path) !== resolve(machinePath) ? fileModels(machinePath, log, now) : undefined;
+  return () => own() ?? machine?.();
+}
+
 export class ModelSource extends CommandModelSource {
   constructor(cfg: ExecutorConfig, log: ExecLog, procEnv: Readonly<Record<string, string | undefined>> = process.env) {
-    super(liveModels(cfg, log), log, procEnv, { configure: 'aio exec models set' });
+    super(executorModels(cfg, log, defaultConfigPath(procEnv)), log, procEnv, { configure: 'aio exec models set' });
   }
 }

@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
 import {
   acpInstanceFlavor,
   applyModelArgs,
   checkCatalog,
   checkModelEnv,
   checkResolved,
+  badModelSource,
   harnessMatchesInstance,
   MODEL_NAME_PLACEHOLDER,
   MODEL_SOURCE_LIMITS,
@@ -17,7 +19,9 @@ import {
   type ModelSourceError,
   type ModelSourceResult,
   type ModelSourceSection,
+  ModelSourceSection as ModelSourceSectionSchema,
 } from './model-source.js';
+import { Value } from '@sinclair/typebox/value';
 
 /*
  * Running a model resolver (docs/design/session-placement §2.3, feature `models`; INVARIANTS PL-2,
@@ -386,3 +390,46 @@ function unavailable(message: string, detail: Record<string, unknown>): { ok: fa
 
 /** Whether a resolution sets anything of the process (env, unset, arguments). */
 export const hasProcessSettings = (s: ModelProcessSettings | undefined): boolean => !!s && (Object.keys(s.env).length > 0 || s.unset.length > 0 || s.launchArgs.length > 0);
+
+/** How often a file's time is looked at by `fileModels`, at most. */
+export const MODELS_FILE_RECHECK_MS = 1000;
+
+/**
+ * The `models` section of the JSON file at `path` as it says now: read again when the file's
+ * modification time changes (looked at once a second at most). No file, or none in it: undefined. A
+ * file that does not read, or a section that does not pass its checks, keeps the section it had
+ * (said once per change). For the machine's resolver kept in the executor's default config
+ * (`defaultExecConfigPath`, written by `aio exec models set`): what on the machine has no `models` of
+ * its own (the daemon's own sessions, the executor `aio serve` starts) uses it, the change within a
+ * second.
+ */
+export function fileModels(path: string, log?: ModelSourceLog, now: () => number = Date.now): () => ModelSourceSection | undefined {
+  let section: ModelSourceSection | undefined;
+  let seen: number | undefined;
+  let lookedAt: number | undefined;
+  return () => {
+    const t = now();
+    if (lookedAt !== undefined && t - lookedAt < MODELS_FILE_RECHECK_MS) return section;
+    lookedAt = t;
+    let mtime: number | undefined;
+    try {
+      mtime = statSync(path).mtimeMs;
+    } catch {
+      mtime = undefined;
+    }
+    if (mtime === seen) return section;
+    seen = mtime;
+    if (mtime === undefined) return (section = undefined);
+    try {
+      const raw = (JSON.parse(readFileSync(path, 'utf8')) as { models?: unknown } | null)?.models;
+      if (raw === undefined) return (section = undefined);
+      const bad = Value.Check(ModelSourceSectionSchema, raw) ? badModelSource(raw) : 'is not a models section';
+      if (bad) throw new Error(`models ${bad}`);
+      if (JSON.stringify(raw) !== JSON.stringify(section)) log?.('info', `this machine's model resolver (${path}) ${section ? 'changed' : 'is used'}`);
+      section = raw;
+    } catch (e) {
+      log?.('warn', `${path} changed but does not read (${e instanceof Error ? e.message : String(e)}); the model resolver stays as it was`);
+    }
+    return section;
+  };
+}

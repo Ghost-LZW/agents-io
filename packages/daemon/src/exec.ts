@@ -10,7 +10,8 @@ import { isatty } from 'node:tty';
  * `exec` is handed over, unchanged, to the executor program (`aio-exec`, package `@agents-io/executor`,
  * docs/design/host-executor), which stays its own package with its own small dependency set. The
  * daemon does not depend on it (scripts/boundaries.json: the executor is a `program`): it is found at
- * run time, the package installed next to the daemon first, else an `aio-exec` on PATH.
+ * run time, the package installed next to the daemon first (as Node resolves it, else the one of the
+ * daemon's own tree: a workspace or a release slot), else an `aio-exec` on PATH.
  */
 
 export const EXEC_PACKAGE = '@agents-io/executor';
@@ -49,11 +50,31 @@ const isExecutable = (p: string) => {
 const programName = (p: string) => basename(p).replace(/\.exe$/i, '');
 
 /**
+ * A file of the executor package installed with the daemon: as Node resolves it from here, else the
+ * one in the daemon's own tree, `packages/executor` beside `packages/daemon` (a workspace, and a release
+ * slot: the daemon does not depend on the executor, so nothing links it into the daemon's modules).
+ * So `aio serve`'s own executor (`executors.local`) and `aio exec` run the executor of the same release
+ * as the daemon, never an older `aio-exec` that happens to be on PATH.
+ */
+export function resolveExecutorFile(id: string, from: string = import.meta.url): string {
+  try {
+    return createRequire(from).resolve(id);
+  } catch (e) {
+    try {
+      // The package resolves itself by its own name from inside it (its `exports`).
+      return createRequire(new URL('../../executor/package.json', from)).resolve(id);
+    } catch {
+      throw e;
+    }
+  }
+}
+
+/**
  * The executor package installed with the daemon (its `aio-exec` bin, run by this Node), if any. Only
  * when this process runs under a JavaScript runtime (`execPath` is node or bun): a daemon compiled into
  * one binary would start itself again.
  */
-export function packageExecutor(resolveFrom: (id: string) => string = createRequire(import.meta.url).resolve, execPath: string = process.execPath): ExecTarget | undefined {
+export function packageExecutor(resolveFrom: (id: string) => string = resolveExecutorFile, execPath: string = process.execPath): ExecTarget | undefined {
   if (!/^(node|nodejs|bun)$/i.test(programName(execPath))) return undefined;
   let manifest: string;
   try {

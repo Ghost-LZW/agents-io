@@ -8,7 +8,7 @@ import {
   readReleaseVersion,
   resolvePackageRoot,
 } from '@agents-io/keeper';
-import { defaultExecStateDir, ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol/lite';
+import { defaultExecConfigPath, defaultExecStateDir, ensurePrivateDir, reachSocketPathFor } from '@agents-io/protocol/lite';
 
 /*
  * Where aio-exec keeps things (docs/design/host-executor §4.2, §4.7, §6.5):
@@ -31,9 +31,7 @@ export function defaultStateDir(env: Env = process.env): string {
 }
 
 export function defaultConfigPath(env: Env = process.env): string {
-  if (env.AIO_EXEC_CONFIG) return resolve(env.AIO_EXEC_CONFIG);
-  const home = env.HOME?.trim() || homedir();
-  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'aio-exec', 'config.json');
+  return defaultExecConfigPath(env);
 }
 
 const assertPathSegment = (label: string, v: string): string => {

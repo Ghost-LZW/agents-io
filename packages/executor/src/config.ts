@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, constants, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
@@ -444,7 +444,13 @@ export function writePaneStartupPolicy(path: string, policy: PaneStartupPolicy |
  * again within a second (`liveModels`).
  */
 export function writeModelsSource(path: string, value: ModelSourceSection | undefined): void {
-  const file = readConfigFile(path);
+  // No config yet (a machine whose executor `aio serve` runs, or one not joined): the file holds this machine's
+  // resolver alone, for what runs here with no resolver of its own (`executorModels`); `join` adds the rest.
+  if (!existsSync(path)) {
+    if (!value) return;
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  }
+  const file: ExecutorConfigFile = existsSync(path) ? readConfigFile(path) : { hosts: {}, harnesses: {} };
   const { models: _old, ...rest } = file;
   const next = value ? { ...rest, models: value } : rest;
   if (!Value.Check(ExecutorConfigSchema, next)) {
