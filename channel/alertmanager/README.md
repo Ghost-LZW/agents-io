@@ -7,8 +7,8 @@ markdown message.
 This is the agents-io-native replacement for a standalone Alertmanager-to-Feishu converter:
 Alertmanager posts v4 webhook JSON here, the channel renders severity / summary / description /
 labels / UTC+8 times as a markdown text and a Feishu interactive card, and the package's feature
-module (`alertmanager-delivery`) sends it through `kernel.send` (durable outbox, deterministic
-operation id) to the configured target channel, e.g. a lark-bot direct chat, without an LLM.
+module (`alertmanager-delivery`) sends it through `kernel.send` (durable outbox, one
+operation id per webhook POST) to the configured target channel, e.g. a lark-bot direct chat, without an LLM.
 
 ## Config (`type: "alertmanager"`)
 
@@ -43,8 +43,9 @@ Alertmanager side (`webhook_configs`):
       credentials: <token>
 ```
 
-The channel is receive-only (`send()` always rejects). Repeated unchanged groups collapse to a
-stable content-hash item id; a resolved group gets a different id so the recovery is delivered.
+The channel is receive-only (`send()` always rejects). Each webhook POST gets a fresh operation
+id, so Alertmanager's repeat notifications (`repeat_interval`) are delivered again rather than
+de-duplicated by the outbox; the outbox retries one POST under its own id.
 
 ## Testing
 
