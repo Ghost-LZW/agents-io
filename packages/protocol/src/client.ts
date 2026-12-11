@@ -318,6 +318,27 @@ const SessionCreateFields = {
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
   /** Session key of the dispatcher creating this session (feature `dispatches`, EX-9). */
   dispatchedBy: Type.Optional(Type.String()),
+  /**
+   * Feature `session.create.dispatcher` (decision 86): who dispatched this session, as the caller knows it,
+   * for a caller that does not know the agents-io key (a scheduler that recorded the session that asked
+   * it): an agents-io `session` key, or the harness's own session id (`nativeId`, e.g. a Claude Code
+   * session id) and/or the terminal pane it runs in (`pane`, with `machine`). agents-io resolves it to one
+   * session it knows and records it as this session's dispatcher, so its upstream is
+   * `{ kind: "agent", sessionKey, basis: "dispatch" }`. Unknown, ambiguous or not the caller's to name
+   * (EX-9): nothing is recorded and the create goes on as without it; `SessionCreateAnswer.dispatcher`
+   * says which. Only a session the create makes is attributed, never one that already was.
+   */
+  dispatcher: Type.Optional(
+    Type.Object(
+      {
+        session: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+        nativeId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+        pane: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+        machine: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+      },
+      { additionalProperties: false },
+    ),
+  ),
   /** True when the calling process is actively waiting on the created turn on this connection (suppresses owner inbox/channel rules while connected). */
   callerWaits: Type.Optional(Type.Boolean()),
 };
@@ -1605,6 +1626,17 @@ export const SessionCreateAnswer = Type.Object({
    * default preset (feature `session.create.preset.default`).
    */
   preset: Type.Optional(Type.Object({ name: Type.String(), machine: Type.Optional(Type.String()), default: Type.Optional(Type.Literal(true)) })),
+  /**
+   * Feature `session.create.dispatcher`, when the create named a `dispatcher` and made the session:
+   * `recorded` (its upstream is that session, `sessionKey`), `unknown` (no one session it knows
+   * matches), or `not_allowed` (the caller may not name that session; `sessionKey` says which).
+   */
+  dispatcher: Type.Optional(
+    Type.Object({
+      state: Type.Union([Type.Literal('recorded'), Type.Literal('unknown'), Type.Literal('not_allowed')]),
+      sessionKey: Type.Optional(Type.String()),
+    }),
+  ),
 });
 export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
 

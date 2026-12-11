@@ -450,6 +450,33 @@
           "type": "boolean"
         }
       }
+    },
+    "dispatcher": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "const": "recorded",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            },
+            {
+              "const": "not_allowed",
+              "type": "string"
+            }
+          ]
+        },
+        "sessionKey": {
+          "type": "string"
+        }
+      }
     }
   }
 }

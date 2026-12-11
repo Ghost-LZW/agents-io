@@ -999,6 +999,32 @@
         "dispatchedBy": {
           "type": "string"
         },
+        "dispatcher": {
+          "additionalProperties": false,
+          "type": "object",
+          "properties": {
+            "session": {
+              "minLength": 1,
+              "maxLength": 512,
+              "type": "string"
+            },
+            "nativeId": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "pane": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "machine": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        },
         "callerWaits": {
           "type": "boolean"
         }

@@ -13953,6 +13953,9 @@ ${a.summary}` }],
       for (const e of batch) {
         if (e.body.t !== 'input.admitted') continue;
         const o = e.body.input?.origin;
+        // A prompt typed at the session's own terminal (HX-13: `principal: null`, adapter `terminal`) is the person at that
+        // terminal, the owner's as `sessionPrincipal` says (decision 68): it makes no conversation shared.
+        if (o?.adapter === 'terminal' && o.via === `terminal:${target}`) continue;
         if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) {
           read.shared = true;
           break;
@@ -16457,6 +16460,19 @@ ${a.summary}` }],
         }
       }
     }
+    // Feature `session.create.dispatcher` (decision 86): the dispatcher as the caller knows it, resolved to one session
+    // this host knows; recorded only when the caller may name it (`mayNameDispatcher`) and only for a session this create makes.
+    let hinted: SessionCreateAnswer['dispatcher'];
+    let hintedBy: string | undefined;
+    if (explicitBy === undefined && args.dispatcher !== undefined) {
+      const key = this.resolveDispatcherHint(args.dispatcher);
+      if (key === undefined || key === sessionKey) hinted = { state: 'unknown' };
+      else if (!this.mayNameDispatcher(origin, key)) hinted = { state: 'not_allowed', sessionKey: key };
+      else {
+        hinted = { state: 'recorded', sessionKey: key };
+        hintedBy = key;
+      }
+    }
     const clientId = createClientId;
     if (clientId !== undefined && args.input) {
       const promoted = await this.clientBlobs.promoteContent(clientId, args.input.content);
@@ -16489,7 +16505,7 @@ ${a.summary}` }],
         args.title,
         principal,
       );
-      const bySession = explicitBy ?? agentBy;
+      const bySession = explicitBy ?? hintedBy ?? agentBy;
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;
         const waiter: DispatchWaiter | null = bySession !== undefined ? { session: bySession } : null;
@@ -16532,7 +16548,67 @@ ${a.summary}` }],
     }
     const placement = this.placement(sessionKey);
     if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.preset ? `, ${plan.preset.default ? 'default ' : ''}preset ${plan.preset.name}` : ''}${pane.hosting === 'pane' || (pane.hosting === undefined && this.placeRecord(sessionKey)?.pane) ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
-    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane, ...(created && plan?.preset ? { preset: plan.preset } : {}) } satisfies SessionCreateAnswer };
+    if (hinted !== undefined && created) {
+      const named = hinted.sessionKey !== undefined ? ` (${hinted.sessionKey})` : '';
+      this.log(hinted.state === 'recorded' ? 'info' : 'warn', `${sessionKey}: dispatcher ${hinted.state}${named}`);
+    }
+    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane, ...(created && plan?.preset ? { preset: plan.preset } : {}), ...(created && hinted !== undefined ? { dispatcher: hinted } : {}) } satisfies SessionCreateAnswer };
+  }
+
+  /**
+   * Feature `session.create.dispatcher`: the one session a dispatcher hint names. `session`: that key, when it is a
+   * session here. Else by the harness's own session id (`nativeId`: a native id the session was bound to, a followed
+   * terminal's included, with or without its machine prefix) and/or its terminal pane (`pane`, a pane id such as a
+   * herdr `w1:p3`), narrowed by `machine` when that still leaves several; a session put away or ended is passed over.
+   * Undefined when none or more than one is left.
+   */
+  private resolveDispatcherHint(h: NonNullable<SessionCreateArgs['dispatcher']>): string | undefined {
+    const session = h.session?.trim();
+    if (session) return this.sessionExists(session) ? session : undefined;
+    const native = h.nativeId?.trim();
+    const pane = h.pane?.trim();
+    const machine = h.machine?.trim();
+    if (!native && !pane) return undefined;
+    const bare = (id: string) => {
+      const slash = id.indexOf('/');
+      return slash < 0 ? id : id.slice(slash + 1);
+    };
+    const live = (key: string) => {
+      const row = this.index.get(key);
+      return row !== undefined && row.archivedAt === undefined && row.endedAt === undefined;
+    };
+    const paneOf = (key: string) => this.index.get(key)?.pane?.id ?? this.index.get(key)?.observe?.pane?.id;
+    let keys: string[];
+    if (native) {
+      keys = this.index
+        .natives()
+        .filter((r) => r.nativeIds.some((id) => bare(id) === native) || bare(r.sessionKey) === native)
+        .map((r) => r.sessionKey);
+      if (keys.length === 0 && this.sessionExists(native)) keys = [native];
+      if (pane && keys.length > 1) keys = keys.filter((k) => paneOf(k) === pane);
+    } else {
+      keys = this.index.paneKeys().filter((k) => paneOf(k) === pane);
+    }
+    keys = [...new Set(keys)].filter(live);
+    if (machine && keys.length > 1) keys = keys.filter((k) => (this.index.get(k)?.machine ?? this.placeRecord(k)?.machine) === machine);
+    return keys.length === 1 ? keys[0] : undefined;
+  }
+
+  /**
+   * Whether `origin` may name `key` as the dispatcher of a session it creates (feature `session.create.dispatcher`,
+   * EX-9): an owner or a host any session; an agent session only itself; a scoped client key (the owner gave it
+   * `sessions:create`) a session of the owner's (`sessionOwnerEligible`) or one it created; anyone else only a session
+   * it holds (`sessionHolder`). So a principal that is not the owner never makes a session it does not hold the
+   * dispatcher of what it starts, and never anyone's session the upstream of a session it did not start.
+   */
+  private mayNameDispatcher(origin: Origin, key: string): boolean {
+    const owners = this.ownerPrincipals();
+    if (this.ownerOrHost(origin, owners)) return true;
+    if (origin.kind === 'agent') return agentSessionKeyOf(origin) === key;
+    const clientId = clientKeyIdOfOrigin(origin);
+    if (clientId !== undefined) return this.sessionOwnerEligible(key) === true || this.ownsClientSession(clientId, key);
+    const caller = origin.principal?.id;
+    return caller !== undefined && this.sessionHolder(key, owners) === caller;
   }
 
   /** Whether this session has ever started a pane-hosted binding (never switch a previously-running pane session to headless). */
