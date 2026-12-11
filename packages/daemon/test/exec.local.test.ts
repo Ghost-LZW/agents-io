@@ -21,9 +21,10 @@ vi.mock('node:module', async (importOriginal) => {
   const m = await importOriginal<typeof import('node:module')>();
   const createRequire = (from: string | URL) => {
     const r = m.createRequire(from);
+    const base = r.resolve;
     const resolve = (id: string, o?: { paths?: string[] }) => {
       if (id.startsWith('@agents-io/executor')) throw Object.assign(new Error(`Cannot find module '${id}'`), { code: 'MODULE_NOT_FOUND' });
-      return r.resolve(id, o);
+      return base(id, o);
     };
     return Object.assign(r, { resolve: Object.assign(resolve, { paths: r.resolve.paths }) });
   };
