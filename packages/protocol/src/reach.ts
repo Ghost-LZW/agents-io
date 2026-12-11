@@ -381,6 +381,11 @@ export const AgentReachEntry = Type.Object({
   listening: Type.Array(ListenKind),
   can: Type.Array(AgentReachCapability),
   you: Type.Optional(Type.Literal(true)),
+  /**
+   * What the session says it is for: the title it set for itself (`aio rename me`, SI-2). Only that
+   * one: a person's title, a topic's and a first line never appear here (OV-8, RF-21).
+   */
+  title: Type.Optional(Type.String()),
 });
 export type AgentReachEntry = Static<typeof AgentReachEntry>;
 

@@ -2990,7 +2990,7 @@ export class Gateway {
       allOwners: () => gw().ownerPrincipals(),
       ownerRoute: () => gw().ownerRoute(),
       redispatch: async (item, o) => {
-        const r = await gw().ingress.redispatch(item, { by: o.by, ...(o.session !== undefined ? { session: o.session } : {}), ...(o.agent !== undefined ? { agent: o.agent } : {}), ...(o.on !== undefined ? { on: o.on } : {}) });
+        const r = await gw().ingress.redispatch(item, { by: o.by, ...(o.session !== undefined ? { session: o.session } : {}), ...(o.agent !== undefined ? { agent: o.agent } : {}), ...(o.on !== undefined ? { on: o.on } : {}), ...(o.note !== undefined ? { note: o.note } : {}) });
         if (!r.ok) return { ok: false, code: r.code, message: r.message };
         if (r.outcome.result?.ok === false) return { ok: false, code: 'refused', message: r.outcome.result.reason };
         return { ok: true, sessionKey: r.delivery.sessionKey, inputId: r.inputId };
@@ -9385,11 +9385,12 @@ ${a.summary}` }],
 
   /**
    * Feature `session.rename` (SI-2): set or clear the person's title on a session, as `origin`.
-   * Who may: as `archiveSession` (owner, host, or the one principal that holds the session).
+   * Who may: as `archiveSession` (owner, host, or the one principal that holds the session), and the
+   * session's own agent for its own session (`self`, over reach: `aio rename me`).
    * Writes `session.titled` once per change; moves no time (`lastAt`), never writes the topic table,
    * never unarchives or places the session.
    */
-  renameSession(key: string, title: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number; written?: { title: string | null; seq: number } } {
+  renameSession(key: string, title: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; self?: true } = {}): Outcome & { seq?: number; written?: { title: string | null; seq: number } } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run cannot be renamed`, { sessionKey: key });
@@ -9403,7 +9404,8 @@ ${a.summary}` }],
     if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
     const owners = this.ownerPrincipals();
     const principal = origin.principal?.id;
-    const full = this.ownerOrHost(origin, owners);
+    // `self`: the caller proved it is this session's agent (`handleSessionRpc`, SI-2): it names its own work.
+    const full = opts.self === true || this.ownerOrHost(origin, owners);
     if (!full && (principal === undefined || this.sessionHolder(key, owners) !== principal))
       return refusal('forbidden', `renaming ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key, reason: 'not_holder' });
     const answer = (): Outcome => {
@@ -9425,7 +9427,7 @@ ${a.summary}` }],
         level: 'detail',
         audience: 'status',
         durability: 'durable',
-        body: { t: 'session.titled', title: cleaned, ...(titleSource !== undefined ? { titleSource } : {}), by: principal ?? 'local' },
+        body: { t: 'session.titled', title: cleaned, ...(titleSource !== undefined ? { titleSource } : {}), by: opts.self === true ? `session:${key}` : (principal ?? 'local') },
       });
       const out = answer();
       opts.within?.(out, e.seq);
@@ -13397,6 +13399,17 @@ ${a.summary}` }],
         if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
         return nonRetryable(this.ioRules.testForSession(S, raw.sample));
       }
+      case 'session.rename': {
+        // `aio rename me <title…>` (SI-2): a session says what it is for, on its own session only.
+        const title = raw.title;
+        if (title !== null && typeof title !== 'string') return { ok: false, code: 'bad_request', message: 'session.rename: title must be a string or null', retryable: false };
+        if (raw.sessionKey !== undefined && raw.sessionKey !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only rename itself`, retryable: false };
+        const standing = this.checkSessionOwnerStanding(S);
+        if (!standing.ok) return { ok: false, code: standing.code, message: standing.message, retryable: false };
+        const { written, ...r } = this.renameSession(S, title, origin, { self: true });
+        if (written) void this.refreshRenamedCards(S, written.title, written.seq);
+        return nonRetryable(r);
+      }
       case 'machine.state.set': {
         // `aio machine down|up` from an agent of the owner's (never a shared, isolated or guest's session): set by it.
         if (!check(MachineStateSetRequest, raw)) return badSchema(MachineStateSetRequest, raw);
@@ -15876,6 +15889,15 @@ ${a.summary}` }],
    * Never includes titles or conversation content (OV-8), never writes to `hub.log`, and caps at
    * `AGENTS_LIST_LIMIT` rows while preserving the caller's `you: true` row.
    */
+  /**
+   * The title a session set for itself (`aio rename me`, SI-2): the one title an agent listing
+   * carries. A person's title, a topic's and a first line never do (OV-8, RF-21): they can be what
+   * someone said; this one is the agent's own word on its work.
+   */
+  private selfTitle(key: string, row: { renamedTitle?: string; renamedBy?: string } | undefined): string | undefined {
+    return row?.renamedTitle && row.renamedBy === `session:${key}` ? row.renamedTitle : undefined;
+  }
+
   agentsList(
     caller?: { session: string; machineId: string | null; harness?: string; observed?: boolean },
     opts: { only?: string } = {},
@@ -15983,6 +16005,7 @@ ${a.summary}` }],
         listening,
         can: canFor(key, reachable),
         ...(isSelf ? { you: true as const } : {}),
+        ...(this.selfTitle(key, row) ? { title: this.selfTitle(key, row) } : {}),
       });
     }
 

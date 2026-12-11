@@ -63,6 +63,7 @@ import type {
   SessionTellResult,
   MachineStateSetAnswer,
   PlacementMachine,
+  SessionRenameAnswer,
   Wait,
   WaitEvent,
   Waiter,
@@ -93,6 +94,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'rules',
   'machine',
   'machines',
+  'rename',
 ]);
 
 /** Exit codes every reach command shares (the daemon's `aio` uses the same). */
@@ -117,6 +119,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   rules      list, add, remove and test IO rules scoped to your own session
   machine    put a machine into maintenance before taking it down (down), and out of it after (up)
   machines   the machines and their state (maintenance: why and until when)
+  rename     say what your session is for: \`aio rename me <title…>\` (shown in aio agents)
 common: --socket <path> (default $AIO_SOCKET), --json
 ${REACH_EXIT_CODES}`;
 
@@ -199,6 +202,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   and until when. up ends it; it also ends once the machine is back after --until. Your session is named as who set it.`,
   machines: `usage: aio machines [--json]
   the machines of your owner's deployment and their state: ready, away, or maintenance with why and until when`,
+  rename: `usage: aio rename me (<title…> | --clear) [--json]
+  say in one line what your own session is for (1-200 characters); other sessions and the owner see it as
+  your title in aio agents, and a triage may pick you by it; --clear returns to the title you had before`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
@@ -718,6 +724,8 @@ export const REACH_CLI_OPTIONS = {
   label: { type: 'string' },
   priority: { type: 'string' },
   disabled: { type: 'boolean' },
+  // `rename` option
+  clear: { type: 'boolean' },
   on: { type: 'string', multiple: true },
   agent: { type: 'string', multiple: true },
   binding: { type: 'string', multiple: true },
@@ -1880,6 +1888,16 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             process.stdout.write(`${m.name}  ${state}\n`);
           }
         }
+        return 0;
+      }
+
+      case 'rename': {
+        const [who, ...words] = rest;
+        const clear = values.clear === true;
+        if (who !== 'me' || (clear ? words.length > 0 : words.length === 0)) throw new ReachCliError('usage', 'usage: aio rename me (<title…> | --clear) [--json]', 2);
+        const r = await client.call<SessionRenameAnswer>('session.rename', { title: clear ? null : words.join(' ') });
+        if (jsonOut) print(r);
+        else process.stdout.write(`${r.sessionKey}: ${r.title ?? '(no title)'}\n`);
         return 0;
       }
 

@@ -81,6 +81,8 @@ const TOOL_MODULES = [{ id: 'tools.watch', origin: 'builtin', enabled: true }, {
 /** The stranger approval as a file without `policy.strangers` (or its section) resolves it, and in `GET /api/status` `modules`: off. */
 const STRANGERS_RESOLVED = { id: 'strangers', enabled: false };
 const STRANGERS = { id: 'strangers', origin: 'builtin', enabled: false };
+const TRIAGE_RESOLVED = { id: 'triage', enabled: false };
+const TRIAGE = { id: 'triage', origin: 'builtin', enabled: false };
 /** The presets as a file without their section resolves them, and in `GET /api/status` `modules`: on, none. */
 const PRESETS_RESOLVED = { id: 'presets', enabled: true, config: {} };
 const PRESETS = { id: 'presets', origin: 'builtin', enabled: true };
@@ -111,20 +113,20 @@ const thrown = (f: () => unknown): string => {
 
 describe('the module registry', () => {
   it('the built-in ones are the topic titles and the watch, live and topic tools, on by default, the stranger approval, off by default, the presets and the owner\'s run-config commands, on, the north projections (ACP server, AG-UI endpoint), off, and the external MCP endpoint, off: their sections are in ConfigFile where externalMcp always was (presets where it was before it was a module\'s); an empty registry has no modules', () => {
-    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.timers', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin'], ['alertmanager-delivery', 'builtin']]);
+    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.timers', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['triage', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin'], ['alertmanager-delivery', 'builtin']]);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
-    expect(Object.keys(ConfigFile.properties).slice(-17)).toEqual(['host', 'tenants', 'topicTitles', 'watchTools', 'scheduleTools', 'timerTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'executors', 'externalMcp', 'local']);
+    expect(Object.keys(ConfigFile.properties).slice(-18)).toEqual(['host', 'tenants', 'topicTitles', 'watchTools', 'scheduleTools', 'timerTools', 'liveTools', 'topicTools', 'strangers', 'triage', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'executors', 'externalMcp', 'local']);
     // The presets' section is where it was in the file before it was a module's: after harness, before agents.
     const keys = Object.keys(ConfigFile.properties);
     expect(keys.slice(keys.indexOf('harness'), keys.indexOf('harness') + 3)).toEqual(['harness', 'presets', 'agents']);
-    expect(resolve({}).modules).toEqual([{ id: 'topic-title', enabled: true, config: {} }, ...TOOL_MODULES_RESOLVED, STRANGERS_RESOLVED, PRESETS_RESOLVED, OWNER_COMMANDS_RESOLVED, ...NORTH_RESOLVED, MAILBOX_RESOLVED, { id: 'external-mcp', enabled: false }, { id: 'alertmanager-delivery', enabled: true }]);
+    expect(resolve({}).modules).toEqual([{ id: 'topic-title', enabled: true, config: {} }, ...TOOL_MODULES_RESOLVED, STRANGERS_RESOLVED, TRIAGE_RESOLVED, PRESETS_RESOLVED, OWNER_COMMANDS_RESOLVED, ...NORTH_RESOLVED, MAILBOX_RESOLVED, { id: 'external-mcp', enabled: false }, { id: 'alertmanager-delivery', enabled: true }]);
     expect(resolve({}).externalMcp).toBeUndefined();
     // On: its settings are the module's, and (deprecated) Config.externalMcp is the same object.
     const on = resolve({ externalMcp: { clients: {} } });
     expect(on.modules).toEqual([
       { id: 'topic-title', enabled: true, config: {} },
       ...TOOL_MODULES_RESOLVED,
-      STRANGERS_RESOLVED,
+      STRANGERS_RESOLVED, TRIAGE_RESOLVED,
       PRESETS_RESOLVED,
       OWNER_COMMANDS_RESOLVED,
       ...NORTH_RESOLVED,
@@ -407,7 +409,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     expect(w.gw.adminStatus().modules).toEqual([]);
     const b = await daemon(builtinModules);
     expect(await features(b.socketPath)).toEqual(KERNEL_HELLO);
-    expect(b.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
+    expect(b.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
     expect(b.gw.adminStatus()).not.toHaveProperty('externalMcp');
   });
 
@@ -417,7 +419,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const st = w.gw.adminStatus();
     expect(st.externalMcp).toEqual({ url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//), clients: [] });
     expect(Object.keys(st).slice(-2)).toEqual(['externalMcp', 'modules']);
-    expect(st.modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: st.externalMcp }, ALERTMANAGER]);
+    expect(st.modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: st.externalMcp }, ALERTMANAGER]);
     // Stopping closes it first: nothing listens there afterwards.
     await w.gw.stop();
     await expect(fetch(st.externalMcp!.url, { method: 'POST' })).rejects.toThrow();
@@ -430,7 +432,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const busy = await daemon(builtinModules, { externalMcp: { listen: `127.0.0.1:${port}`, clients: {} } }, undefined, undefined, (level, msg) => logs.push(`${level}: ${msg}`));
     expect(await features(busy.socketPath)).toEqual(KERNEL_HELLO);
     expect(busy.gw.adminStatus()).not.toHaveProperty('externalMcp');
-    expect(busy.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true }, ALERTMANAGER]);
+    expect(busy.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true }, ALERTMANAGER]);
     expect(logs).toContainEqual(expect.stringMatching(new RegExp(`^error: module external-mcp: external MCP endpoint not started: cannot listen on 127\\.0\\.0\\.1:${port}: `)));
   });
 
@@ -438,10 +440,10 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const settings = resolveConfig({ externalMcp: { listen: '127.0.0.1:0', clients: {} } }, { env: {}, baseDir: '/base', cwd: '/work' }).externalMcp!;
     const on = await daemon(builtinModules, {}, undefined, undefined, undefined, (c) => ({ ...c, externalMcp: settings }));
     expect(await features(on.socketPath)).toEqual([...KERNEL_HELLO, 'external.mcp']);
-    expect(on.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
+    expect(on.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
     const off = await daemon(builtinModules, { externalMcp: { listen: '127.0.0.1:0', clients: {} } }, undefined, undefined, undefined, ({ externalMcp: _, ...c }) => c);
     expect(await features(off.socketPath)).toEqual(KERNEL_HELLO);
-    expect(off.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
+    expect(off.gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, PRESETS, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: false }, ALERTMANAGER]);
     // A config without modules at all (built by hand, as before modules): the field still decides; a built-in module
     // without one is as a file without its section makes it (the topic titles, on as before); any other module is still an error.
     const dir = mkdtempSync(join(tmpdir(), 'aio-mod-'));
@@ -452,7 +454,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     cleanups.push(() => gw.stop());
     expect(await features(bare.socketPath)).toEqual([...KERNEL_HELLO, 'external.mcp']);
     // The presets follow their field too (`Config.presets`, deprecated): absent, they are off (none).
-    expect(gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, { ...PRESETS, enabled: false }, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
+    expect(gw.adminStatus().modules).toEqual([{ id: 'topic-title', origin: 'builtin', enabled: true }, ...TOOL_MODULES, STRANGERS, TRIAGE, { ...PRESETS, enabled: false }, OWNER_COMMANDS, ...NORTH, MAILBOX, { id: 'external-mcp', origin: 'builtin', enabled: true, status: { url: expect.any(String), clients: [] } }, ALERTMANAGER]);
     await gw.stop();
     const withProbe = new ModuleRegistry([...builtinModules.modules, { manifest: probe('probe', []), origin: 'module' as const }], { fields: { 'external-mcp': { config: 'externalMcp' } } });
     await expect(Gateway.start({ config: bare, harness: new FakeHarness(), log: new MemorySessionLog(), listen: false, moduleRegistry: withProbe, logger: () => {} })).rejects.toThrow('module probe is registered but the config was resolved without it');

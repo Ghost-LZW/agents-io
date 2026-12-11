@@ -812,6 +812,8 @@ export class Ingress {
       /** Default `dispatch`; `context` records it as context of the session (IN-6), never a turn's input. */
       on?: 'dispatch' | 'context';
       by: string;
+      /** Why, recorded on the new input's `redispatchOf.note` (`aio explain`). */
+      note?: string;
       /** Called with the placed delivery before it is made: a refusal stops it (nothing delivered or recorded). */
       beforeDeliver?: (d: RouteDelivery, inputId: string, launch?: { cwd?: string; envKeys: string[]; outcome: string }) => { ok: true } | { ok: false; code: string; message: string };
     },
@@ -827,7 +829,7 @@ export class Ingress {
         ...(o.session !== undefined ? { session: o.session } : {}),
         ...(o.launch !== undefined ? { launch: o.launch } : {}),
         ...(o.on !== undefined ? { on: o.on } : {}),
-        redispatchOf: { inputId: item.input.inputId, cursor: item.cursor, by: o.by },
+        redispatchOf: { inputId: item.input.inputId, cursor: item.cursor, by: o.by, ...(o.note !== undefined ? { note: o.note } : {}) },
       });
     } catch (e) {
       if (e instanceof RouterError) return { ok: false, code: e.code === 'invalid' ? 'invalid_frame' : e.code, message: e.message };
