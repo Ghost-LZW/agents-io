@@ -216,6 +216,26 @@ export const SessionTellResult = Type.Object({
 });
 export type SessionTellResult = Static<typeof SessionTellResult>;
 
+/**
+ * `session.retire` (feature `session.retire`, docs/design/retire; INVARIANTS PL-13): a session whose
+ * work is done, wrapped up or handed off retires: its handoff is settled first, then it is put away
+ * (`session.archive`) and the herdr tab agents-io opened for it is closed. Nothing is deleted.
+ * `line`: one line, what was done and what is left. `to`: who takes it (a session key, or `owner`);
+ * absent: the session's direct upstream. `handoff`: a pointer to where the handoff is written
+ * (a workstream handoff file, `repo:path@commit`); required when the session has no upstream.
+ * `timeoutMs`: how long a session taking the handoff has to take it (default 2 min).
+ * `sessionKey`: which session (the owner or a host); a session retires only itself.
+ */
+export const SessionRetireFields = {
+  sessionKey: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  line: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.letterLineMaxChars }),
+  to: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  handoff: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 5_000, maximum: 900_000 })),
+};
+export const SessionRetireRequest = Type.Object(SessionRetireFields);
+export type SessionRetireRequest = Static<typeof SessionRetireRequest>;
+
 /** `session.ask`: send a request (`expect: "reply"`) expecting a reply. Requires a waiter (`no_waiter` otherwise). */
 export const SessionAskFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),

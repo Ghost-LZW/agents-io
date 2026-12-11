@@ -1808,6 +1808,23 @@ A subagent the agent launched is one item of `type: "subagent"` with `detail.kin
 - **Its own conversation.** `session.item.children { sessionKey, itemId, offset?, limit? }` (read, `client`, scope `sessions:read`) answers `SessionItemChildrenAnswer { available, items, words?, running?, total, calls?, offset }`: its items oldest first (the last page without `offset`), what it said last, whether its record says it still runs, and how many of all its items are calls (`isCallItem`). Its thinking (`reasoning`: a thinking or redacted thinking block, titled `thinking` when it has no words), its words and the harness's notes (`compaction`, `hook`) are items but never calls: neither `calls` nor `item.progress` `steps` counts them, and `item.progress` `text` is never one of them. A workflow's children are its agents, each a `subagent` item `subagent:<agent id>` read again the same way. Read by the executor of the session's machine with the same parser that reads the session; a session the host runs in process carries them in its own events (`parentItemId`). CLI: `aio item <session key> <item id> --steps [--json]`.
 - **Compatibility.** Additive: an `ItemDetail` kind, `ItemSummary.full`, `item.progress.steps`, two methods. An older client ignores them; an older executor answers neither method (`unsupported`).
 
+### 4.55 Retiring a session (feature `session.retire`; INVARIANTS PL-13)
+
+`docs/design/retire/`. A session retires only when its work is done, wrapped up or handed off (owner, 2026-12-11).
+
+```jsonc
+// From inside the session (session pass, or an executor reach socket); the owner or a host adds "sessionKey"
+{ "v": 1, "type": "session.retire", "id": "r1", "line": "tests green; release notes left", "to": "s:lead:k3q", "handoff": "handoffs:release.md@e594b28" }
+// → SessionRetireAnswer
+{ "sessionKey": "s:worker:a1", "state": "handing_off", "handoff": { "to": "s:lead:k3q", "basis": "to", "delivery": "queued", "itemId": "li_…", "pointer": "handoffs:release.md@e594b28" }, "timeoutMs": 120000 }
+```
+
+- **Who takes it**: `to`, else the direct upstream (§ notice addressing). The owner: an inbox letter (`code: "tell"`), settled at once. No upstream: `handoff` (a pointer to a workstream handoff file) is required (`handoff_required`), then an inbox letter with it. A session: a tell it must take (`listen_items` `delivered`) within `timeoutMs` (default 120 000, 5 000–900 000): `state: "handing_off"` until then, then the retiring session is archived; not taken: the tell is withdrawn, the owner gets a letter, the session stays open.
+- **Then**: `session.archive` (PL-11) and `session.close` (PL-9) of an agents-io-opened tab; from inside its own running turn the tab closes when that turn completes (`close: { state: "pending" }`), unless an input puts the session back first. Archives are written `by: retire:<sessionKey>` when the session retires itself.
+- **Refusals**: `forbidden` (another session's key from a session; a non-holder), `bad_request`, `handoff_required`, `children_running` (`detail.children`), `already_retiring`, `archived`, `unknown_recipient`, `not_found`, `unsupported` (`run:`), `no_owner_feed`.
+- **CLI**: `aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--session <key>] [--json]`, the same on an executor's reach socket (without `--session`). Exit 0 retired or handing off, 65 refused, 77 forbidden. The aio skill lists it.
+- **In memory only**: a pending handoff and a close deferred to the turn's end are forgotten by a daemon restart (the session stays open; nothing is lost).
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

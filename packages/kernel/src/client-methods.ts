@@ -117,6 +117,15 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
     }
   }
+  if (f.type === 'session.retire') {
+    if (!host.sessionRetire) return { ok: false, code: 'unsupported', message: 'session.retire is not supported by this server' };
+    const { v: _v, type: _t, id: _i, ...args } = f;
+    try {
+      return await host.sessionRetire(args, origin(f.sessionKey ?? ''));
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message };
+    }
+  }
   if (f.type === 'session.rename') {
     if (!host.sessionRename) return { ok: false, code: 'unsupported', message: 'session.rename is not supported by this server' };
     const args = { sessionKey: f.sessionKey, title: f.title, ...(f.opId !== undefined ? { opId: f.opId } : {}) };

@@ -28,6 +28,7 @@ import {
 } from '@agents-io/protocol/lite';
 import type {
   AgentsListAnswer,
+  SessionRetireAnswer,
   AppointedReplyArgs,
   AppointedReplyResult,
   CallerWhoamiAnswer,
@@ -78,6 +79,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'agents',
   'tell',
   'ask',
+  'retire',
   'listen',
   'timer',
   'wait',
@@ -103,6 +105,7 @@ const REACH_CLI_USAGE = `usage: aio <command> [options]      aio <command> --hel
   agents     the sessions you can reach
   tell       send a notice to another session
   ask        send a request to another session (needs a waiter)
+  retire     your work is done or handed off: settle the handoff, then archive your session and close its tab
   listen     receive tells, answers and child events; add, list and stop listeners
   timer      durable follow-up timers that wake you
   wait       block until another session's turn or run ends
@@ -139,6 +142,16 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   --hop <n>         how many agents this message already passed through (the loop guard stops it past maxHops)
   --from <session>  only your own session
   a refusal by a rate (rate_limited, or loop_guard for the per-pair cap) exits 75 and says when to retry`,
+  retire: `usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>] [--json]
+  retire your session once its work is done, wrapped up or handed off; nothing is deleted
+  <line>            one line (<=200 chars): what was done and what is left
+  --to <session>    who takes it (default: your direct upstream, the session or person that gave you the work);
+                    a session must take it (its listener) within --timeout (default 2m), else it goes to the
+                    owner's inbox and your session stays open
+  --handoff <ptr>   where the handoff is written (a workstream handoff file: path or repo:path@commit);
+                    required when you have no upstream
+  then your session is archived and its tab closes when this turn ends; 65 handoff_required,
+  children_running (you still wait on sessions), unknown_recipient`,
   ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
   send a request (expect: reply) to another session; prints its delivery and request id
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
@@ -263,6 +276,10 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'not_yet' ||
     code === 'wait_cycle' ||
     code === 'unknown_recipient' ||
+    code === 'handoff_required' ||
+    code === 'children_running' ||
+    code === 'already_retiring' ||
+    code === 'archived' ||
     code === 'not_answerable' ||
     code === 'pane_required' ||
     code === 'unbound' ||
@@ -691,6 +708,8 @@ export const REACH_CLI_OPTIONS = {
   since: { type: 'string' },
   kind: { type: 'string' },
   'letter-kind': { type: 'string' },
+  to: { type: 'string' },
+  handoff: { type: 'string' },
   addressee: { type: 'string' },
   nobody: { type: 'boolean' },
   cursor: { type: 'string' },
@@ -1013,6 +1032,20 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (jsonOut) print(r);
         else process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}\n`);
         return r.delivery === 'unknown_recipient' ? 65 : 0;
+      }
+
+      case 'retire': {
+        const line = rest.join(' ').trim();
+        if (!line) throw new ReachCliError('usage', 'usage: aio retire <line…> [--to <session|owner>] [--handoff <pointer>] [--timeout <dur>]', 2);
+        const r = await client.call<SessionRetireAnswer>('session.retire', {
+          line,
+          ...(values.to !== undefined ? { to: values.to } : {}),
+          ...(values.handoff !== undefined ? { handoff: values.handoff } : {}),
+          ...(values.timeout !== undefined ? { timeoutMs: parseDurationMs(values.timeout) } : {}),
+        });
+        if (jsonOut) print(r);
+        else process.stdout.write(`${retireSummary(r)}\n`);
+        return 0;
       }
 
       case 'ask': {
@@ -1863,4 +1896,14 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   } finally {
     client?.close();
   }
+}
+
+/** One line saying what `aio retire` did (as the daemon's `aio retire` prints it). */
+function retireSummary(r: SessionRetireAnswer): string {
+  const to = r.handoff.to === 'owner' ? "the owner's inbox" : r.handoff.to;
+  if (r.state === 'handing_off')
+    return `handing off to ${to}: ${r.sessionKey} retires when it takes the handoff (within ${Math.round((r.timeoutMs ?? 0) / 1000)} s); otherwise the handoff goes to the owner's inbox and ${r.sessionKey} stays open`;
+  const handed = r.handoff.delivery === 'none' ? 'nothing to hand off' : r.handoff.delivery === 'inbox' ? `handoff in ${to}` : `handoff taken by ${to}`;
+  const close = r.close ? `; tab ${r.close.state}${r.close.message ? ` (${r.close.message})` : ''}` : '';
+  return `retired ${r.sessionKey}: ${handed}; archived${close}`;
 }

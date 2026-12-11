@@ -4039,6 +4039,53 @@
         "v",
         "type",
         "id",
+        "line"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.retire",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "line": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
+        "to": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "handoff": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "timeoutMs": {
+          "minimum": 5000,
+          "maximum": 900000,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
         "target",
         "line"
       ],

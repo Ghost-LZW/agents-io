@@ -1165,6 +1165,7 @@ export const FEATURES = [
   'session.config',
   'sessions.past',
   'session.archive',
+  'session.retire',
   'session.close',
   'sessions.where',
   'session.running',
