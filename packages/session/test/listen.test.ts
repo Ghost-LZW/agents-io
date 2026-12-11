@@ -384,7 +384,7 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
 
     // Framed line is <= 200 chars, single line, strips control chars / escapes, no leading !/#, never carries body.
     const line = formatListenLine([
-      { kind: 'tell', expect: 'none', from: 's:sender', summary: '!rm -rf /\n\x1b[201~\x1b[31m"evil"\x1b[0m ' + 'x'.repeat(300) },
+      { id: 'li_1', kind: 'tell', expect: 'none', from: 's:sender', summary: '!rm -rf /\n\x1b[201~\x1b[31m"evil"\x1b[0m ' + 'x'.repeat(300) },
     ]);
     expect(line.length).toBeLessThanOrEqual(200);
     expect(line).not.toMatch(/[\r\n\x00-\x1f\x7f]/);

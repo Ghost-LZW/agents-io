@@ -13,6 +13,7 @@ import {
   type ListenKind,
   type ListenListRequest,
   type ListenNextRequest,
+  type ListenNextResult,
   type ListenStopRequest,
   type ListenTimer,
   type ListenTimerAddRequest,
@@ -759,6 +760,11 @@ export class KernelListen {
   async next(origin: Origin, f: ListenNextRequest, signal?: AbortSignal): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
+    if (f.item !== undefined) {
+      const item = this.manager.readItem(f.target, f.item);
+      if (!item) return fail('not_found', `${f.target} was sent no item ${f.item}`);
+      return ok({ target: f.target, items: [item], remaining: this.manager.pendingCount(f.target) } satisfies ListenNextResult);
+    }
     const res = await this.manager.next(
       f.target,
       {
@@ -1140,17 +1146,22 @@ export class KernelListen {
    * OV-4 + RF-17 + decision 85: type `items` into `target`'s pane as ONE framed line (≤ 200 chars, no
    * body), only while its machine is live and within the per-pane line quota; the pane path itself
    * types only into an idle prompt (`deliverPaneLine` defers otherwise). No consent is asked of the
-   * session: who may send at all was decided when the item was accepted.
+   * session: who may send at all was decided when the item was accepted. The line carries no body,
+   * so the items stay unread until the session runs the command the line names (`listen.next`).
    */
   private async typeIntoPane(target: string, items: ListenItem[], markDelivered: () => void): Promise<PushDeliveryOutcome> {
     const info = this.d.targetInfo(target);
     if (this.d.isMachineLive && !this.d.isMachineLive(info?.machine)) return 'deferred';
     if (!this.manager.hasLineQuota(target, info?.pane)) return 'deferred';
     const line = formatListenLine(items);
-    const outcome = await this.d.deliverPaneLine(target, line, items, markDelivered);
+    const ids = items.map((i) => i.id);
+    const outcome = await this.d.deliverPaneLine(target, line, items, () => {
+      markDelivered();
+      this.manager.markTyped(ids);
+    });
     if (outcome === 'delivered') {
       this.manager.bumpLineQuota(target, info?.pane);
-      this.recordObserveTyped(target, line.length, info?.pane, items.map((i) => i.id));
+      this.recordObserveTyped(target, line.length, info?.pane, ids);
     }
     return outcome;
   }

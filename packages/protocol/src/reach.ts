@@ -297,7 +297,10 @@ export const ListenStopFields = {
 export const ListenStopRequest = Type.Object(ListenStopFields);
 export type ListenStopRequest = Static<typeof ListenStopRequest>;
 
-/** `listen.next`: pull (or long-poll) the next batch of pending items for a target session. */
+/**
+ * `listen.next`: pull (or long-poll) the next batch for a target session: the items typed into its
+ * pane that it has not read yet (a pane line carries no body), then pending items; or one item by id.
+ */
 export const ListenNextFields = {
   target: Type.String({ minLength: 1, maxLength: 512 }),
   waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: LISTEN_LIMITS.maxWaitMs })),
@@ -305,6 +308,11 @@ export const ListenNextFields = {
   maxBatch: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.maxBatch })),
   kinds: Type.Optional(Type.Array(ListenKind, { minItems: 1 })),
   child: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  /**
+   * One item sent to `target`, by id, whatever became of it (a line typed into a pane names it):
+   * returned with its body and marked read, claimed if still pending; `not_found` otherwise.
+   */
+  item: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
 };
 export const ListenNextRequest = Type.Object(ListenNextFields);
 export type ListenNextRequest = Static<typeof ListenNextRequest>;
