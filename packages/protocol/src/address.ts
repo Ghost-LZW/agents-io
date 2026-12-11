@@ -62,3 +62,23 @@ export function agentPrincipalId(agent: string): string {
 export function agentInputOrigin(from: AgentAddress, principal: Origin['principal'] = { id: agentPrincipalId(from.agent), labels: ['agent'] }): Origin {
   return { kind: 'agent', principal, evidence: 'daemon', via: agentRouteKey(from), adapter: AGENT_CHANNEL };
 }
+
+/**
+ * Role addresses (feature `session.role.address`, docs/HOSTS.md §4.32b; INVARIANTS SI-12): `role:<label>` names
+ * whichever live session holds the owner's role `<label>` (`session.role.set`) when something is delivered to it,
+ * not a session. `aio tell` / `aio ask` targets, a rule's agent target (`{ kind: "agent", role }`, or a
+ * `sessionKey` written as a role address) and a binding's `session: { role }` take it.
+ */
+export const ROLE_ADDRESS_PREFIX = 'role:';
+
+/** The role label a `role:<label>` address names (as written, not cleaned); undefined when `s` is not one. */
+export function roleOfAddress(s: string): string | undefined {
+  if (typeof s !== 'string' || !s.startsWith(ROLE_ADDRESS_PREFIX)) return undefined;
+  const label = s.slice(ROLE_ADDRESS_PREFIX.length).trim();
+  return label ? label : undefined;
+}
+
+/** `role:<label>`. */
+export function roleAddress(label: string): string {
+  return `${ROLE_ADDRESS_PREFIX}${label}`;
+}

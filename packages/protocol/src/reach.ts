@@ -213,6 +213,10 @@ export const SessionTellResult = Type.Object({
   channel: Type.Optional(ListenChannelVia),
   queued: Type.Optional(Type.Integer({ minimum: 0 })),
   reason: Type.Optional(Type.String()),
+  /** A `role:<label>` target (feature `session.role.address`): the role, cleaned. */
+  role: Type.Optional(Type.String()),
+  /** A `role:<label>` target: the session holding the role it went to; absent when none held it (then held, `queued`). */
+  to: Type.Optional(Type.String()),
 });
 export type SessionTellResult = Static<typeof SessionTellResult>;
 
@@ -233,6 +237,22 @@ export const SessionRetireFields = {
   handoff: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 5_000, maximum: 900_000 })),
 };
+/**
+ * `session.role.handover` (feature `session.role.handover`, INVARIANTS SI-12): hand the owner's role `role` to the
+ * session `to`. `from`: which holder hands it over (needed only when several sessions hold the role; a session
+ * handing over its own role is `from`). `handoff`: a pointer to where the handoff is written (`repo:path@commit`),
+ * told to `to` and kept with the old holder's retire. `line`: one line for `to` (default: that it now holds the role).
+ */
+export const SessionRoleHandoverFields = {
+  role: Type.String({ minLength: 1, maxLength: 200 }),
+  to: Type.String({ minLength: 1, maxLength: 512 }),
+  from: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  handoff: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  line: Type.Optional(Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.letterLineMaxChars })),
+};
+export const SessionRoleHandoverRequest = Type.Object(SessionRoleHandoverFields);
+export type SessionRoleHandoverRequest = Static<typeof SessionRoleHandoverRequest>;
+
 export const SessionRetireRequest = Type.Object(SessionRetireFields);
 export type SessionRetireRequest = Static<typeof SessionRetireRequest>;
 
@@ -260,6 +280,10 @@ export const SessionAskResult = Type.Object({
   channel: Type.Optional(ListenChannelVia),
   queued: Type.Optional(Type.Integer({ minimum: 0 })),
   reason: Type.Optional(Type.String()),
+  /** A `role:<label>` target (feature `session.role.address`): the role, cleaned. */
+  role: Type.Optional(Type.String()),
+  /** A `role:<label>` target: the session holding the role it went to; absent when none held it (then held, `queued`). */
+  to: Type.Optional(Type.String()),
 });
 export type SessionAskResult = Static<typeof SessionAskResult>;
 
@@ -399,6 +423,8 @@ export const AgentReachEntry = Type.Object({
    * such as "coordinator"; several sessions may share one. Absent when it has none.
    */
   role: Type.Optional(Type.String()),
+  /** Its role's card (feature `session.role.card`, SI-12): what the role leads and where its handoff is. */
+  roleCard: Type.Optional(Type.Object({ scope: Type.Optional(Type.String()), handoff: Type.Optional(Type.String()) }, { additionalProperties: true })),
 });
 export type AgentReachEntry = Static<typeof AgentReachEntry>;
 

@@ -303,6 +303,18 @@
                     "type": "string"
                   }
                 }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                }
               }
             ]
           },
@@ -335,6 +347,18 @@
                 ],
                 "properties": {
                   "key": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "minLength": 1,
                     "type": "string"
                   }
                 }

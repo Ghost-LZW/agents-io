@@ -134,6 +134,8 @@ import type {
   SessionArchiveAnswer,
   SessionRetireAnswer,
   SessionRetireRequest,
+  SessionRoleHandoverRequest,
+  SessionRoleHandoverAnswer,
   SessionCloseAnswer,
   ArchivedFilter,
   SessionsPastQuery,
@@ -757,10 +759,28 @@ export class LocalClient {
    * `role` (1–40 chars after cleaning) or `null` to clear. Owner or host only. A refusal throws a
    * `CommandError` with its code and `detail`.
    */
-  async setSessionRole(sessionKey: string, role: string | null, opId?: string): Promise<SessionRoleAnswer> {
-    const r = (await this.request({ type: 'session.role.set', sessionKey, role, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async setSessionRole(sessionKey: string, role: string | null, opId?: string, card?: { scope?: string | null; handoff?: string | null }): Promise<SessionRoleAnswer> {
+    const r = (await this.request({
+      type: 'session.role.set',
+      sessionKey,
+      role,
+      ...(card?.scope !== undefined ? { scope: card.scope } : {}),
+      ...(card?.handoff !== undefined ? { handoff: card.handoff } : {}),
+      ...(opId !== undefined ? { opId } : {}),
+    })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionRoleAnswer;
+  }
+
+  /**
+   * Hand the owner's role to another session in one step (`session.role.handover`, feature `session.role.handover`,
+   * SI-12): the owner or a host, or from a session's own connection the session holding the role. A refusal throws a
+   * `CommandError` with its code and `detail`.
+   */
+  async roleHandover(req: SessionRoleHandoverRequest & { opId?: string }): Promise<SessionRoleHandoverAnswer> {
+    const r = (await this.request({ type: 'session.role.handover', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionRoleHandoverAnswer;
   }
 
   /** What a session was started with and how it stands now (`session.info`, feature `session.info`, SI-3). */

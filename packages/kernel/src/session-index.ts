@@ -699,6 +699,7 @@ export class SessionIndex {
     | 'natives'
     | 'archived'
     | 'archivedAt'
+    | 'roleHolders'
     | 'routed'
     | 'infoed'
     | 'ended'
@@ -797,6 +798,8 @@ export class SessionIndex {
     if (!fileCols.has('outside')) this.db.exec('ALTER TABLE session_files ADD COLUMN outside INTEGER NOT NULL DEFAULT 0');
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
+    // Who holds a role (`roleHolders`, SI-12): a role address is resolved on every delivery to it.
+    this.db.exec('CREATE INDEX IF NOT EXISTS session_index_role ON session_index (role) WHERE role IS NOT NULL');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
       // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
@@ -817,6 +820,7 @@ export class SessionIndex {
       natives: this.db.prepare('SELECT session_key, machine, natives_json, observe_native, bound_json FROM session_index WHERE natives_json IS NOT NULL OR observe_native IS NOT NULL OR bound_json IS NOT NULL'),
       archived: this.db.prepare('UPDATE session_index SET archived_seq = MAX(COALESCE(archived_seq, 0), ?1) WHERE session_key = ?2'),
       archivedAt: this.db.prepare('SELECT archived_at FROM session_index WHERE session_key = ?'),
+      roleHolders: this.db.prepare('SELECT session_key, last_at, ended_at, archived_at FROM session_index WHERE role = ?'),
       routed: this.db.prepare('UPDATE session_index SET route_seq = MAX(COALESCE(route_seq, 0), ?1) WHERE session_key = ?2'),
       infoed: this.db.prepare('UPDATE session_index SET info_seq = MAX(COALESCE(info_seq, 0), ?1) WHERE session_key = ?2'),
       ended: this.db.prepare('UPDATE session_index SET ended_seq = MAX(COALESCE(ended_seq, 0), ?1) WHERE session_key = ?2'),
@@ -1980,6 +1984,19 @@ export class SessionIndex {
   archivedAt(key: string): number | undefined {
     const v = (this.q.archivedAt.get(key) as { archived_at: number | null } | undefined)?.archived_at;
     return typeof v === 'number' ? v : undefined;
+  }
+
+  /**
+   * Feature `session.role.address` (SI-12): the sessions the owner gave the role `role` (exact, cleaned), with when
+   * each was last active, ended and put away (one indexed read, not the rows).
+   */
+  roleHolders(role: string): { sessionKey: string; lastAt: number; endedAt?: number; archivedAt?: number }[] {
+    return (this.q.roleHolders.all(role) as { session_key: string; last_at: number | null; ended_at: number | null; archived_at: number | null }[]).map((r) => ({
+      sessionKey: r.session_key,
+      lastAt: typeof r.last_at === 'number' ? r.last_at : 0,
+      ...(typeof r.ended_at === 'number' ? { endedAt: r.ended_at } : {}),
+      ...(typeof r.archived_at === 'number' ? { archivedAt: r.archived_at } : {}),
+    }));
   }
 
   /** Keys of sessions a terminal agents-io did not open holds (their binding declares one, not `origin: "pane"`) that no configured agent placed (candidates for the startup pin heal). */

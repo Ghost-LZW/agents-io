@@ -31,6 +31,7 @@ import {
 import type {
   AgentsListAnswer,
   SessionRetireAnswer,
+  SessionRoleHandoverAnswer,
   CallerWhoamiAnswer,
   Decision,
   IoEventKind,
@@ -141,7 +142,9 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   the sessions you can reach, one line each; \`you\` marks yours; --json: { agents, truncated? }`,
   tell: `usage: aio tell <target> <line…> [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--kind problem] [--json]
   send a notice (expect: none) to another session; never needs a waiter; prints delivered, queued or
-  unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules
+  unknown_recipient (exit 65); target owner: a one-line letter (<=200 chars) delivered by the owner's rules;
+  target role:<label> (e.g. "role:xm lead"): whichever session holds that role now (aio role list); while
+  none does, the notice is held and given to the next session the owner gives the role
   --kind problem    a letter to the owner only: it reports what is wrong with your task, brief or environment
                     (a missing file, a credential that fails, a tool that fails silently); the owner sees it as a problem
   --body <text>     a longer body after the line (the line and body caps: aio whoami --json)
@@ -160,7 +163,8 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   then your session is archived and its tab closes when this turn ends; 65 handoff_required,
   children_running (you still wait on sessions), unknown_recipient`,
   ask: `usage: aio ask <target> <line…> [--waiter me|<session>] [--body <text>] [--id <clientId>] [--hop <n>] [--from <session>] [--json]
-  send a request (expect: reply) to another session; prints its delivery and request id
+  send a request (expect: reply) to another session; prints its delivery and request id; target role:<label>:
+  the session holding that role now (none holds it: unknown_recipient, exit 65; a tell is held instead)
   --waiter me       the answer comes back to you (needed unless you listen for answers: aio listen add --for answer)
   --body, --id, --hop, --from: as aio tell; the same rates and caps apply`,
   listen: `usage: aio listen [next] [<target>] [--once] [--wait | --timeout <dur>] [--for <kinds>] [--child <key>] [--max <n>] [--json]
@@ -211,9 +215,14 @@ export const REACH_CLI_HELP: Readonly<Record<string, string>> = {
   say in one line what your own session is for (1-200 characters); other sessions and the owner see it as
   your title in aio agents, and a triage may pick you by it; --clear returns to the title you had before`,
   role: `usage: aio role list [--json]
-  the sessions you can reach that the owner gave a role (a free label such as "coordinator"), one line each:
-  role, session, machine, state; --json: { roles: [{ session, role, machine, state }] }. Only the owner sets or
-  clears a role (aio role set / clear on the host, or from xm): from a session they are refused (exit 77)`,
+       aio role handover <label…> --to <session key> [--handoff <pointer>] [--line "<text>"] [--json]
+  list: the sessions you can reach that the owner gave a role (a free label such as "coordinator"), one line each:
+  role, session, machine, state, the role's scope and handoff; --json: { roles: [{ session, role, machine, state, card }] }.
+  Only the owner sets or clears a role (aio role set / clear on the host, or from xm): from a session they are refused (exit 77).
+  handover: hand a role you hold to the session that takes over from you, in one step: the role moves; your waits,
+  listeners and queued items, and the sessions you dispatched, follow it; it is sent the role's card and
+  --handoff (where you wrote the handoff, e.g. handoffs:xm.md@e594b28); then you retire. Write the handoff first.
+  role:<label> is an address (aio tell role:<label> …): it always reaches the role's current holder`,
   notify: `usage: aio notify
   the owner's notices: not available to a session (refused, exit 77)`,
   requests: `usage: aio requests
@@ -722,6 +731,7 @@ export const REACH_CLI_OPTIONS = {
   'letter-kind': { type: 'string' },
   to: { type: 'string' },
   handoff: { type: 'string' },
+  line: { type: 'string' },
   addressee: { type: 'string' },
   nobody: { type: 'boolean' },
   cursor: { type: 'string' },
@@ -786,7 +796,7 @@ function formatRuleTargetBrief(target: IoRuleTarget): string {
     case 'expire':
       return 'expire';
     case 'agent':
-      return `agent:${target.sessionKey}`;
+      return 'role' in target ? `agent:role:${target.role}` : `agent:${target.sessionKey}`;
     case 'channel': {
       const parts = [target.channel];
       if (target.account) parts.push(target.account);
@@ -1886,15 +1896,31 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         if (op === 'set' || op === 'clear') {
           throw new ReachCliError('forbidden', 'a role is the owner\'s to set or clear (aio role set / clear on the host, or from xm): ask the owner', 77);
         }
-        if ((op !== undefined && op !== 'list') || more.length) throw new ReachCliError('usage', 'usage: aio role list [--json]', 2);
+        if (op === 'handover') {
+          const label = more.join(' ').trim();
+          if (!label || values.to === undefined) throw new ReachCliError('usage', 'usage: aio role handover <label…> --to <session key> [--handoff <pointer>] [--line "<text>"] [--json]', 2);
+          const r = await client.call<SessionRoleHandoverAnswer>('session.role.handover', {
+            role: label,
+            to: values.to,
+            ...(values.handoff !== undefined ? { handoff: values.handoff } : {}),
+            ...(values.line !== undefined ? { line: values.line } : {}),
+          });
+          if (jsonOut) print(r);
+          else
+            process.stdout.write(
+              `role "${r.role}" handed to ${r.to} (${r.moved.waits} waits, ${r.moved.listeners} listeners, ${r.moved.items} queued items${r.moved.children.length ? `; ${r.moved.children.join(', ')} now answer to ${r.to}` : ''}); card sent (${r.notice.delivery}); you retire${r.retired?.close?.state === 'pending' ? ' when this turn ends' : ''}\n`,
+            );
+          return 0;
+        }
+        if ((op !== undefined && op !== 'list') || more.length) throw new ReachCliError('usage', 'usage: aio role list [--json] | aio role handover <label…> --to <session key> [--handoff <pointer>]', 2);
         const ans = await client.call<AgentsListAnswer>('agents.list', {});
         const roles = ans.agents
           .filter((x) => typeof x.role === 'string' && x.role)
-          .map((x) => ({ session: x.session, role: x.role!, machine: x.machine, state: x.state }))
+          .map((x) => ({ session: x.session, role: x.role!, machine: x.machine, state: x.state, ...(x.roleCard ? { card: x.roleCard } : {}) }))
           .sort((x, y) => (x.role < y.role ? -1 : x.role > y.role ? 1 : x.session < y.session ? -1 : 1));
         if (jsonOut) print({ roles });
         else if (!roles.length) process.stderr.write('no session you can reach has a role\n');
-        else for (const r of roles) process.stdout.write(`${[r.role, r.session, r.machine, r.state].join('\t')}\n`);
+        else for (const r of roles) process.stdout.write(`${[r.role, r.session, r.machine, r.state, ...(r.card ? [r.card.scope ?? '-', r.card.handoff ?? '-'] : [])].join('\t')}\n`);
         return 0;
       }
 

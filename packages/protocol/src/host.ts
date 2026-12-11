@@ -101,6 +101,12 @@ export const SessionScope = Type.Union([
   /** Resolve the front-most session dynamically via the host's `front` callout, with fallback. */
   Type.Literal('front'),
   Type.Object({ key: Type.String() }),
+  /**
+   * The live session holding the owner's role `role` (feature `session.role.address`, INVARIANTS SI-12), resolved when
+   * the input is routed: the holder most recently active. None holds it: the input is held for the role (a `tell` on
+   * `role:<label>`) and delivered to the first session the role is given to.
+   */
+  Type.Object({ role: Type.String({ minLength: 1 }) }),
 ]);
 export type SessionScope = Static<typeof SessionScope>;
 

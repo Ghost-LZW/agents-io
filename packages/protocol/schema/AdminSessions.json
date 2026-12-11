@@ -825,6 +825,18 @@
           "role": {
             "type": "string"
           },
+          "roleCard": {
+            "additionalProperties": true,
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string"
+              },
+              "handoff": {
+                "type": "string"
+              }
+            }
+          },
           "upstream": {
             "anyOf": [
               {

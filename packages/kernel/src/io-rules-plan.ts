@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
+  agentTargetKey,
+  roleOfAddress,
   STORED_RULE_ID_PATTERN,
   USER_RULE_ID_PATTERN,
   formatRuleDuration,
@@ -603,10 +605,21 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
     }
 
     if (target.kind === 'agent') {
-      const sessionKey = typeof target.sessionKey === 'string' ? target.sessionKey.trim() : '';
+      // A role (feature `session.role.address`, SI-12): `{ kind: "agent", role }`, or a session key written as `role:<label>`;
+      // resolved to the role's live holder when an event is planned, so no session is checked here.
+      const rawRole = 'role' in target ? target.role : undefined;
+      if (rawRole !== undefined && 'sessionKey' in target) return bad(`${where}.target names a role or a sessionKey, not both`);
+      const role = typeof rawRole === 'string' ? rawRole.trim().replace(/\s+/g, ' ') : rawRole === undefined ? undefined : '';
+      if (role !== undefined && (!role || CONTROL_CHAR_RE.test(role) || role.length > 200)) {
+        return bad(`${where}.target.role must be a non-empty label`);
+      }
+      const sessionKey = role !== undefined ? `role:${role}` : 'sessionKey' in target && typeof target.sessionKey === 'string' ? target.sessionKey.trim() : '';
       if (!sessionKey || CONTROL_CHAR_RE.test(sessionKey)) {
         return bad(`${where}.target.sessionKey must be a non-empty string`);
       }
+      const isRole = sessionKey.startsWith('role:');
+      if (isRole && !sessionKey.slice('role:'.length).trim()) return bad(`${where}.target.sessionKey: role:<label> needs a label`);
+      const agentTarget: IoRuleTarget = role !== undefined ? { kind: 'agent', role } : { kind: 'agent', sessionKey };
       if (rawStep.standing === undefined) {
         return bad(`${where}.standing is required when target.kind is "agent"`);
       }
@@ -630,11 +643,11 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
         if (timeoutMs === undefined || timeoutMs < MIN_AGENT_TIMEOUT_MS || timeoutMs > MAX_AGENT_TIMEOUT_MS) {
           return bad(`${where}.timeout must be in [${MIN_AGENT_TIMEOUT_MS}, ${MAX_AGENT_TIMEOUT_MS}] ms`);
         }
-        const delegateErr = opts.validateDelegateSession?.(sessionKey, 'answer');
+        const delegateErr = isRole ? undefined : opts.validateDelegateSession?.(sessionKey, 'answer');
         if (delegateErr) return bad(delegateErr);
         normalizedSteps.push({
           after: 0,
-          target: { kind: 'agent', sessionKey },
+          target: agentTarget,
           standing: 'answer',
           timeout: timeoutMs,
         });
@@ -648,11 +661,11 @@ export function validateRuleDraft(draft: IoRuleDraft, opts: ValidateRuleDraftOpt
         if (afterMs > MAX_CHANNEL_INBOX_AFTER_MS) {
           return bad(`${where}.after must be strictly less than ${formatRuleDuration(MAX_EXPIRE_AFTER_MS)}`);
         }
-        const delegateErr = opts.validateDelegateSession?.(sessionKey, 'observe');
+        const delegateErr = isRole ? undefined : opts.validateDelegateSession?.(sessionKey, 'observe');
         if (delegateErr) return bad(delegateErr);
         normalizedSteps.push({
           after: afterMs,
-          target: { kind: 'agent', sessionKey },
+          target: agentTarget,
           standing: 'observe',
         });
       }
@@ -1252,6 +1265,12 @@ export interface IoRuleRuntimeChecks {
   now?: number;
   /** Maximum causal delegation depth (default `3`, bounds `[1, 6]`). */
   maxDelegationDepth?: number;
+  /**
+   * Feature `session.role.address` (SI-12): the live session holding the owner's role `label`, undefined when none
+   * does. An agent target naming a role is planned to it; with none, an `observe` step is held on `role:<label>`
+   * (delivered to the first session given the role) and an `answer` step is skipped (`no_role_holder`).
+   */
+  resolveRole?: (label: string) => string | undefined;
   /** Validate delegate session eligibility (`undefined` = eligible, else `{ code, reason }`). */
   checkDelegateSession?: (
     sessionKey: string,
@@ -1413,6 +1432,22 @@ function emptyPlan(ownerEligible: boolean): IoRuleExecutionPlan {
  * Pure deterministic event planner (`docs/design/io-rules/README.md` §1.3).
  * Used identically at runtime by `IoRuleEngine` and for dry-run simulation by `rules.test`.
  */
+/** Agent targets naming a role (`{ kind: "agent", role }` or `role:<label>`) as the session holding it now, else `role:<label>`. */
+function resolveRoleTargets<R extends { steps: readonly IoRuleStep[] }>(rules: readonly R[], resolveRole: ((label: string) => string | undefined) | undefined): readonly R[] {
+  const roleOf = (t: IoRuleTarget): string | undefined => (t.kind === 'agent' ? roleOfAddress(agentTargetKey(t)) : undefined);
+  if (!rules.some((r) => r.steps.some((st) => roleOf(st.target) !== undefined))) return rules;
+  return rules.map((r) => {
+    if (!r.steps.some((st) => roleOf(st.target) !== undefined)) return r;
+    const steps = r.steps.map((st) => {
+      const label = roleOf(st.target);
+      if (label === undefined) return st;
+      const holder = resolveRole?.(label);
+      return { ...st, target: { kind: 'agent' as const, sessionKey: holder ?? `role:${label}` } };
+    });
+    return { ...r, steps };
+  });
+}
+
 export function planIoEvent(
   rules: readonly LegacyLoweredIoRule[],
   sample: IoRuleTestSample,
@@ -1454,6 +1489,8 @@ export function planIoEvent(
     const synthesized = lowerLegacyRules({}, runtimeChecks.hostBindings).filter((r) => !existingIds.has(r.id));
     candidateRules = synthesized.length > 0 ? [...synthesized, ...filteredRules] : filteredRules;
   }
+  // Role targets (SI-12): each names the role's live holder now, else the role's own address (held there).
+  candidateRules = resolveRoleTargets(candidateRules, runtimeChecks.resolveRole);
 
   // 3. Risk floor & request classification
   const effectiveRequestKind = sample.requestKind;
@@ -1801,7 +1838,11 @@ export function planIoEvent(
           continue;
         }
 
-        const delegateKey = step.target.sessionKey;
+        const delegateKey = agentTargetKey(step.target);
+        if (delegateKey.startsWith('role:')) {
+          recordSkip(rule.id, idx, step.target, 'answer', 'no_role_holder', `no live session holds the role ${JSON.stringify(delegateKey.slice('role:'.length))}`);
+          continue;
+        }
         if (sample.sessionKey && delegateKey === sample.sessionKey) {
           recordSkip(rule.id, idx, step.target, 'answer', 'self_target', 'agent cannot answer its own session request');
           continue;
@@ -2196,21 +2237,21 @@ export function planIoEvent(
           );
           continue;
         }
-        if (sample.sessionKey && step.target.sessionKey === sample.sessionKey) {
+        if (sample.sessionKey && agentTargetKey(step.target) === sample.sessionKey) {
           recordSkip(rule.id, idx, step.target, 'observe', 'self_target', 'session cannot deliver a notice to itself');
           continue;
         }
-        const delegateCheck = runtimeChecks.checkDelegateSession?.(step.target.sessionKey, 'observe');
+        const delegateCheck = runtimeChecks.checkDelegateSession?.(agentTargetKey(step.target), 'observe');
         if (delegateCheck) {
           recordSkip(rule.id, idx, step.target, 'observe', delegateCheck.code, delegateCheck.reason);
           continue;
         }
-        if (!agentObserveBySession.has(step.target.sessionKey)) {
-          agentObserveBySession.set(step.target.sessionKey, {
+        if (!agentObserveBySession.has(agentTargetKey(step.target))) {
+          agentObserveBySession.set(agentTargetKey(step.target), {
             ruleId: rule.id,
             ruleSource: rule.source,
             stepIndex: idx,
-            stepKey: `observe:${step.target.sessionKey}`,
+            stepKey: `observe:${agentTargetKey(step.target)}`,
             afterMs,
             target: step.target,
             standing: 'observe',
@@ -2222,7 +2263,7 @@ export function planIoEvent(
             step.target,
             'observe',
             'duplicate_agent_observe',
-            `agent session ${step.target.sessionKey} already observing this event`,
+            `agent session ${agentTargetKey(step.target)} already observing this event`,
           );
         }
       }

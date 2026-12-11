@@ -5,6 +5,12 @@ import { dirname, join, resolve as resolvePath } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  agentTargetKey,
+  type RoleCard,
+  roleAddress,
+  roleOfAddress,
+  SessionRoleHandoverRequest,
+  type SessionRoleHandoverAnswer,
   EXEC_FEATURES,
   defaultLayers,
   hasRunSettings,
@@ -446,6 +452,10 @@ import { MAINTENANCE_FLAG, cleanWhy, maintenanceText, parseMaintenance, readyTex
 
 /** Records flag `retired:<session key>`: the `archivedAt` of the archive a retire made (PL-13), so a listing can say it was retired. */
 const RETIRED_FLAG = 'retired:';
+/** `records` flag of a session that handed its role over (`session.role.handover`, SI-12): `{ to, role, at, handoff? }`. */
+const HANDOVER_FLAG = 'handover:';
+/** `records` flag of a role's card (`session.role.card`, SI-12): `{ scope?, handoff?, by, at }`, keyed by the cleaned label. */
+const ROLE_CARD_FLAG = 'rolecard:';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
@@ -1472,6 +1482,7 @@ export class Gateway {
       isSelfDeclared: (declared) => declared.startsWith('session:') && this.isOurSession(declared.slice('session:'.length)),
       routeCallout: (bindingId, input, envelope) => this.host.routeCallout(bindingId, input, envelope),
       resolveFront: (req) => this.host.frontCallout(req),
+      resolveRole: (label) => this.roleHolder(label),
       frontAvailable: () => this.host.answers('front'),
       frontTimeoutMs: c.hostCallouts.frontTimeoutMs,
       ...(c.policy.defaultFrontSession !== undefined ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
@@ -1928,6 +1939,12 @@ export class Gateway {
       hub: this.hub,
       waits: this.waits,
       knownTarget: (target) => this.knownListenTarget(target),
+      resolveRole: (label) => {
+        const c = cleanRole(label);
+        if (!c.ok) return undefined;
+        const holder = this.roleHolder(c.role);
+        return { role: c.role, ...(holder !== undefined ? { holder } : {}) };
+      },
       isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
       targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
       canTellOwner: (sessionKey) => this.checkSessionCanTellOwner(sessionKey),
@@ -2055,6 +2072,7 @@ export class Gateway {
       maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       hostBindings: () => this.router.hostTable()?.table.bindings ?? [],
       validateDelegateSession: (key, standing) => this.validateRuleDelegateSession(key, standing),
+      resolveRole: (label) => this.roleHolder(label),
       checkDelegateSessionForPlan: (key, standing) => this.validateRuleDelegateSession(key, standing, { checkEnded: true }),
       hasPendingAgentPath: (delegateKey, askingKey) => this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
       isChannelReachable: (target) => {
@@ -2104,8 +2122,10 @@ export class Gateway {
       hostBindings: () => this.router.hostTable()?.table.bindings ?? [],
       maxDelegationDepth: () => this.o.config.policy.maxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH,
       checkDelegateSession: (key, standing) => this.validateRuleDelegateSession(key, standing, { checkEnded: true }),
+      resolveRole: (label) => this.roleHolder(label),
       hasPendingAgentPath: (delegateKey, askingKey) => this.requestWait.hasPendingAgentPath(delegateKey, askingKey),
-      enqueueRuleItem: (input) => this.listen.enqueueRuleItem(input),
+      // A role nobody holds (SI-12): held on its one address until the role is given.
+      enqueueRuleItem: (input) => this.listen.enqueueRuleItem({ ...input, target: this.heldAddress(input.target) }),
       dropPendingListenItem: (itemId) => this.listen.dropPendingItem(itemId),
       withdrawQueuedInput: (targetSessionKey, inputId) => this.withdrawRuleQueuedInput(targetSessionKey, inputId),
       reopenRequest: async (sessionKey, requestId, resolver, opts) => {
@@ -2560,6 +2580,7 @@ export class Gateway {
       policy: this.policy,
       router: this.router,
       lanes: (key, agent, launch) => this.laneAfterClose(key, agent, launch),
+      holdForRole: (a) => this.holdInputForRole(a.role, a.env, a.origin, a.input),
       hub: this.hub,
       lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
       watches: this.watches,
@@ -9357,7 +9378,12 @@ ${a.summary}` }],
     const tables = [this.o.config.table, this.router.hostTable()?.table];
     for (const t of tables) {
       for (const b of t?.bindings ?? []) {
-        for (const scope of [b.session, b.fallbackSession]) if (scope && typeof scope === 'object') configured.add(scope.key);
+        for (const scope of [b.session, b.fallbackSession]) {
+          if (!scope || typeof scope !== 'object') continue;
+          // A binding naming a role (SI-12) names whoever holds it now.
+          if ('role' in scope) for (const h of this.roleHolders(scope.role)) configured.add(h);
+          else configured.add(scope.key);
+        }
       }
     }
     return { configured, owner, keep: new Set(this.retentionConfig().keep), channels: new Set(this.channels.map((c) => c.adapter.id)) };
@@ -9791,7 +9817,7 @@ ${a.summary}` }],
    * `forbidden`): a role is the owner's word on what an agent is to him, never the agent's own claim.
    * Writes `session.role` once per change; moves no time (`lastAt`), never unarchives or places.
    */
-  setSessionRole(key: string, role: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number } {
+  setSessionRole(key: string, role: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void; card?: { scope?: string | null; handoff?: string | null } } = {}): Outcome & { seq?: number } {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
     if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run has no role`, { sessionKey: key });
@@ -9808,31 +9834,304 @@ ${a.summary}` }],
       const who = origin.principal?.id ?? 'this caller';
       return refusal('forbidden', `setting the role of ${key} is the owner's alone (${who} is not the owner): ask the owner, who sets it with \`aio role set <session> <label>\` or from xm`, { sessionKey: key, reason: 'not_owner' });
     }
-    const answer = (r: string | null): Outcome => ({ ok: true, value: { sessionKey: key, ...(r !== null ? { role: r } : {}) } satisfies SessionRoleAnswer });
-    const current = this.index.get(key)?.role ?? null;
-    if (current === cleaned) return answer(current);
+    const card = cleaned !== null && opts.card ? cleanRoleCard(opts.card) : undefined;
+    if (card && !card.ok) return refusal('invalid_frame', card.message, card.detail);
+    const answer = (r: string | null): Outcome => {
+      const c = r !== null ? this.roleCard(r) : undefined;
+      return { ok: true, value: { sessionKey: key, ...(r !== null ? { role: r } : {}), ...(c ? { card: c } : {}) } satisfies SessionRoleAnswer };
+    };
     const principal = origin.principal?.id;
-    return this.hub.batch(() => {
+    const by = principal ?? (isHostOrigin(origin) ? 'host' : 'local');
+    // The card (SI-12) is the role's, kept on the host: changing it does not move the role; its holders are told.
+    const cardChanged = cleaned !== null && card?.ok === true && this.setRoleCard(cleaned, card.patch, by);
+    const current = this.index.get(key)?.role ?? null;
+    if (current === cleaned) {
+      if (cardChanged && cleaned !== null) for (const h of this.roleHolders(cleaned)) this.tellRoleCard(h, cleaned, { changed: true });
+      return answer(current);
+    }
+    const r = this.hub.batch(() => {
       const e = this.hub.append(key, {
         ts: Date.now(),
         level: 'detail',
         audience: 'status',
         durability: 'durable',
-        body: { t: 'session.role', role: cleaned, by: principal ?? (isHostOrigin(origin) ? 'host' : 'local') },
+        body: { t: 'session.role', role: cleaned, by },
       });
       const out = answer(cleaned);
       opts.within?.(out, e.seq);
       return { ...out, seq: e.seq };
     });
+    if (cleaned !== null) {
+      // Given the role: what was held for it now goes to its holder, and this session is sent the card once.
+      this.flushHeldForRole(cleaned);
+      this.tellRoleCard(key, cleaned);
+      if (cardChanged) for (const h of this.roleHolders(cleaned)) if (h !== key) this.tellRoleCard(h, cleaned, { changed: true });
+    }
+    return r;
+  }
+
+  /** A role's card (feature `session.role.card`, SI-12): its scope and handoff pointer; undefined when it has neither. */
+  roleCard(role: string): RoleCard | undefined {
+    const v = this.records.flag(`${ROLE_CARD_FLAG}${role}`);
+    if (v === undefined) return undefined;
+    try {
+      const o = JSON.parse(v) as { scope?: unknown; handoff?: unknown };
+      const card: RoleCard = { ...(typeof o.scope === 'string' && o.scope ? { scope: o.scope } : {}), ...(typeof o.handoff === 'string' && o.handoff ? { handoff: o.handoff } : {}) };
+      return card.scope !== undefined || card.handoff !== undefined ? card : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Change a role's card (`undefined` keeps a field, `null` clears it); true when it changed. */
+  private setRoleCard(role: string, patch: { scope?: string | null; handoff?: string | null }, by: string): boolean {
+    const cur = this.roleCard(role) ?? {};
+    const next: RoleCard = { ...cur };
+    for (const f of ['scope', 'handoff'] as const) {
+      const v = patch[f];
+      if (v === null) delete next[f];
+      else if (v !== undefined) next[f] = v;
+    }
+    if (next.scope === cur.scope && next.handoff === cur.handoff) return false;
+    const empty = next.scope === undefined && next.handoff === undefined;
+    this.records.setFlag(`${ROLE_CARD_FLAG}${role}`, empty ? undefined : JSON.stringify({ ...next, by, at: Date.now() }));
+    return true;
+  }
+
+  /**
+   * Send `sessionKey` its role's card (SI-12), one notice (a `tell` from `role:<label>`): the role, what it leads,
+   * where its handoff is, who handed it over, and to read the lead skill when it is installed. `changed`: the card of a
+   * role it already holds changed. Returns the queued item, or undefined when it could not be queued (logged).
+   */
+  private tellRoleCard(sessionKey: string, role: string, o: { from?: string; handoff?: string; line?: string; children?: readonly string[]; changed?: boolean } = {}): { itemId: string; delivery: 'delivered' | 'queued' } | undefined {
+    const card = this.roleCard(role) ?? {};
+    const handoff = o.handoff ?? card.handoff;
+    const summary =
+      o.line ||
+      (o.changed
+        ? `The card of your role "${role}" changed${card.scope !== undefined ? `: ${card.scope}` : ''}`
+        : `You now hold the role "${role}"${o.from !== undefined ? `, handed over by ${o.from}` : ''}${card.scope !== undefined ? `: ${card.scope}` : ''}${handoff !== undefined ? `; handoff: ${handoff}` : ''}`);
+    const body = [
+      `role: ${role}`,
+      `scope: ${card.scope ?? '(none given: ask the owner what this role leads)'}`,
+      `handoff: ${handoff ?? '(none given)'}`,
+      ...(o.from !== undefined ? [`handed over by: ${o.from} (retired)`] : []),
+      ...(o.children?.length ? [`sessions now answering to you: ${o.children.join(', ')}`] : []),
+      ...(o.changed ? [] : ['If a lead skill is installed where you run (a skill named lead), read it now: it says how a lead works, keeps its state in files and hands over.', `Messages to role:${role} reach you while you hold it; hand it on with: aio role handover "${role}" --to <session key> --handoff <pointer>`]),
+    ].join('\n');
+    const enq = this.listen.manager.enqueue({ target: sessionKey, kind: 'tell', expect: 'none', from: roleAddress(role), summary, body, skipRateCheck: true });
+    if (!enq.ok) {
+      this.log('warn', `role ${JSON.stringify(role)}: card not sent to ${sessionKey}: ${enq.code}: ${enq.message}`);
+      return undefined;
+    }
+    return { itemId: enq.item.id, delivery: this.listen.itemState(enq.item.id) === 'delivered' ? 'delivered' : 'queued' };
   }
 
   /** The `session.role.set` frame (LocalHost) and `KernelContext.sessions.setRole`: once per principal and `opId` when it has one (PR-3). */
-  async sessionSetRole(args: { sessionKey: string; role: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+  async sessionSetRole(args: { sessionKey: string; role: string | null; scope?: string | null; handoff?: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
-    if (args.opId === undefined) return this.setSessionRole(args.sessionKey, args.role, origin);
+    const card = args.scope !== undefined || args.handoff !== undefined ? { card: { ...(args.scope !== undefined ? { scope: args.scope } : {}), ...(args.handoff !== undefined ? { handoff: args.handoff } : {}) } } : {};
+    if (args.opId === undefined) return this.setSessionRole(args.sessionKey, args.role, origin, card);
     return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.role.set', sessionKey: args.sessionKey }, async (op) =>
-      this.setSessionRole(args.sessionKey, args.role, origin, { within: (answer, seq) => op.settle(answer, seq) }),
+      this.setSessionRole(args.sessionKey, args.role, origin, { ...card, within: (answer, seq) => op.settle(answer, seq) }),
     );
+  }
+
+  /**
+   * Feature `session.role.address` (SI-12): the live session holding the owner's role `label` (cleaned as
+   * `session.role.set` cleans it): of the sessions given it that are ours and not put away, one whose agent has not
+   * ended before one that has, then the most recently active (`lastAt`), then the lowest key. Undefined: none does.
+   */
+  roleHolder(label: string): string | undefined {
+    return this.roleHolders(label)[0];
+  }
+
+  /** Every live holder of `label`, the one `roleHolder` picks first. */
+  private roleHolders(label: string): string[] {
+    const c = cleanRole(label);
+    if (!c.ok) return [];
+    return this.index
+      .roleHolders(c.role)
+      .filter((h) => h.archivedAt === undefined && !h.sessionKey.startsWith('run:') && this.isOurSession(h.sessionKey))
+      .sort((a, b) => Number(a.endedAt !== undefined) - Number(b.endedAt !== undefined) || b.lastAt - a.lastAt || (a.sessionKey < b.sessionKey ? -1 : a.sessionKey > b.sessionKey ? 1 : 0))
+      .map((h) => h.sessionKey);
+  }
+
+  /** A role address as the one key it is held on (`role:<cleaned label>`); any other key as it is. */
+  private heldAddress(key: string): string {
+    const label = roleOfAddress(key);
+    if (label === undefined) return key;
+    const c = cleanRole(label);
+    return c.ok ? roleAddress(c.role) : key;
+  }
+
+  /**
+   * What was held for role `role` while nobody held it (tells, rule notices, routed inputs on `role:<label>`) goes
+   * to its holder now, if it has one (SI-12). Returns how many items moved.
+   */
+  private flushHeldForRole(role: string): number {
+    const holder = this.roleHolder(role);
+    if (holder === undefined) return 0;
+    return this.listen.manager.retarget(roleAddress(role), holder).items;
+  }
+
+  /**
+   * A routed input for a binding's `session: { role }` nobody holds (SI-12): held for the role as a tell from its
+   * sender (its text, where it came from), delivered to the first session given the role.
+   */
+  private holdInputForRole(label: string, env: InboundEnvelope, origin: Origin, input: InputRecord): { ok: true; itemId?: string } | { ok: false; code: string; message: string } {
+    const c = cleanRole(label);
+    if (!c.ok) return { ok: false, code: 'no_role_holder', message: `binding names no role (${c.message})` };
+    const text = input.content.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join(' ').trim() || '(no text)';
+    const where = `${env.channel}:${env.account}:${env.conversation.id}`;
+    const enq = this.listen.manager.enqueue({
+      target: roleAddress(c.role),
+      kind: 'tell',
+      expect: 'none',
+      from: origin.principal?.id ?? origin.via,
+      summary: text,
+      body: `${text}\n\n(routed to the role "${c.role}" from ${where}, input ${input.inputId}, while no session held it; reply on that conversation with aio send)`,
+      clientId: input.inputId,
+      skipRateCheck: true,
+    });
+    if (!enq.ok) return { ok: false, code: enq.code, message: enq.message };
+    return { ok: true, itemId: enq.item.id };
+  }
+
+  /** The session the old holder of a role handed it to (`session.role.handover`), when it did. */
+  private handedTo(sessionKey: string): string | undefined {
+    const v = this.records.flag(`${HANDOVER_FLAG}${sessionKey}`);
+    if (v === undefined) return undefined;
+    try {
+      const to = (JSON.parse(v) as { to?: unknown }).to;
+      return typeof to === 'string' && to ? to : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Feature `session.role.handover` (docs/HOSTS.md §4.32b; INVARIANTS SI-12): hand the owner's role to `to` in one
+   * step. Who may: the owner or a host (any holder, `from` naming which when several hold it), or the session holding
+   * the role, for itself (`caller.self`); anyone else is refused `forbidden`. In order: the role moves (`session.role`
+   * on both); the old holder's active waits (it the waiter) wait for `to`; its listeners and pending items, and what
+   * was held for the role, go to `to`; the sessions it dispatched follow it (`resolveSessionUpstream` follows the
+   * handover); `to` is told once that it holds the role and where the handoff is; then the old holder retires (put
+   * away, its tab closed, as `aio retire`). With no live holder (owner or host only) the role is only given.
+   */
+  async handoverRole(args: SessionRoleHandoverRequest, caller: { origin: Origin; self?: string }): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const c = cleanRole(typeof args.role === 'string' ? args.role : '');
+    if (!c.ok) return refusal('invalid_frame', c.message, c.detail);
+    const role = c.role;
+    const to = typeof args.to === 'string' ? args.to.trim() : '';
+    if (!to) return refusal('bad_request', 'name the session that takes the role (--to <session key>)');
+    const holders = this.roleHolders(role);
+    let from: string | undefined;
+    if (caller.self !== undefined) {
+      // A session hands over only a role it holds, and only its own.
+      if (args.from !== undefined && args.from !== caller.self)
+        return refusal('forbidden', `session ${caller.self} may hand over only its own role, not ${args.from}'s`, { reason: 'not_holder', sessionKey: args.from });
+      if (!holders.includes(caller.self))
+        return refusal('forbidden', `session ${caller.self} does not hold the role ${JSON.stringify(role)}: only the owner, a host, or the session holding it may hand it over`, { reason: 'not_holder', role, ...(holders.length ? { holders } : {}) });
+      from = caller.self;
+    } else {
+      if (!this.ownerOrHost(caller.origin, this.ownerPrincipals())) {
+        const who = caller.origin.principal?.id ?? 'this caller';
+        return refusal('forbidden', `handing over the role ${JSON.stringify(role)} is the owner's, a host's or its holder's (${who} is none of them)`, { reason: 'not_owner', role });
+      }
+      if (args.from !== undefined) {
+        if (!holders.includes(args.from)) return refusal('not_holder', `${args.from} does not hold the role ${JSON.stringify(role)}${holders.length ? ` (${holders.join(', ')} ${holders.length === 1 ? 'does' : 'do'})` : ''}`, { role, sessionKey: args.from, holders });
+        from = args.from;
+      } else if (holders.length > 1) {
+        return refusal('ambiguous', `${holders.length} sessions hold the role ${JSON.stringify(role)} (${holders.join(', ')}): name the one handing it over with --from <session key>`, { role, holders });
+      } else from = holders[0];
+    }
+    if (to.startsWith('run:')) return refusal('unsupported', `${to} is a task run's session; a run has no role`, { sessionKey: to });
+    if (roleOfAddress(to) !== undefined) return refusal('bad_request', 'the role goes to a session: name its key, not a role', { sessionKey: to });
+    if (!this.isOurSession(to) || !this.sessionExists(to)) return refusal('not_found', `no session ${to}`, { sessionKey: to });
+    if (this.index.archivedAt(to) !== undefined) return refusal('archived', `${to} is put away: a role goes to a live session (unarchive it first)`, { sessionKey: to });
+    if (from === to) return refusal('bad_request', `${to} already holds the role ${JSON.stringify(role)}`, { sessionKey: to, role });
+    // A holder hands the owner's role only to a session the owner holds: never into a shared, guest or isolated conversation (decision 86).
+    if (caller.self !== undefined) {
+      const standing = this.checkSessionOwnerStanding(caller.self);
+      if (!standing.ok) return refusal('forbidden', standing.message, { reason: 'not_owner', role });
+      if (this.sessionOwnerEligible(to) === false)
+        return refusal('forbidden', `${to} is not a session of the owner's (a shared, guest or isolated conversation): only the owner gives it a role`, { reason: 'not_owner_session', sessionKey: to, role });
+    }
+    if (from !== undefined && this.retiring.has(from)) return refusal('already_retiring', `${from} is already handing off to ${this.retiring.get(from)!.to}`, { sessionKey: from });
+    const pointer = args.handoff !== undefined ? cleanOneLine(args.handoff, 512) || undefined : undefined;
+    const given = args.line !== undefined ? cleanOneLine(args.line, Number.MAX_SAFE_INTEGER) : '';
+    if (given.length > LISTEN_LIMITS.letterLineMaxChars)
+      return refusal('bad_request', `the line exceeds ${LISTEN_LIMITS.letterLineMaxChars} characters (${given.length}); write the details in the handoff and pass --handoff <pointer>`);
+    const by = caller.self !== undefined ? `session:${caller.self}` : (caller.origin.principal?.id ?? (isHostOrigin(caller.origin) ? 'host' : 'local'));
+
+    // 1. The role moves: one `session.role` on each (the same role again writes none).
+    this.hub.batch(() => {
+      if (this.index.get(to)?.role !== role) this.hub.append(to, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.role', role, by } });
+      if (from !== undefined && this.index.get(from)?.role === role) this.hub.append(from, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.role', role: null, by } });
+    });
+    let waits = 0;
+    let listeners = 0;
+    let items = 0;
+    const candidates = new Set<string>();
+    if (from !== undefined) {
+      // 2. What the old holder waits on, the successor waits on (a wait on the successor itself ends: nobody waits on itself).
+      for (const w of this.waits.dispatcher.registry.list({ waiter: from, state: 'active' })) {
+        if (!('session' in w.waiter) || w.waiter.session !== from) continue;
+        if (w.child.sessionKey === to) {
+          this.waits.dispatcher.stopWait(w.id);
+          continue;
+        }
+        this.waits.dispatcher.registry.update({ ...w, waiter: { ...w.waiter, session: to } });
+        candidates.add(w.child.sessionKey);
+        waits++;
+      }
+      // 3. Its listeners and the items queued for it.
+      const moved = this.listen.manager.retarget(from, to, { listeners: true, dropFrom: [roleAddress(role)] });
+      listeners = moved.listeners;
+      items += moved.items;
+      // 4. The sessions it dispatched answer to the successor (followed in `resolveSessionUpstream`).
+      this.records.setFlag(`${HANDOVER_FLAG}${from}`, JSON.stringify({ to, role, at: Date.now(), ...(pointer !== undefined ? { handoff: pointer } : {}) }));
+      for (const d of this.dispatches.list({ by: from, limit: 500 }, undefined, undefined, (x) => x.kind !== 'request')) if (d.target.sessionKey) candidates.add(d.target.sessionKey);
+    }
+    // What was held for the role while nobody held it.
+    items += this.listen.manager.retarget(roleAddress(role), to).items;
+    const children = [...candidates].filter((k) => k !== to && k !== from && this.index.archivedAt(k) === undefined && (() => {
+      const up = this.resolveSessionUpstream(k, { ignoreCallerWaiting: true });
+      return up.kind === 'agent' && up.sessionKey === to;
+    })()).sort();
+
+    // 5. One notice to the successor: the role's card (a handover's pointer is the role's handoff from now on).
+    if (pointer !== undefined) this.setRoleCard(role, { handoff: pointer }, by);
+    const sent = this.tellRoleCard(to, role, { ...(from !== undefined ? { from } : {}), ...(given ? { line: given } : {}), children });
+    const notice: SessionRoleHandoverAnswer['notice'] = sent ?? { delivery: 'unknown_recipient' };
+
+    // 6. The old holder retires.
+    let retired: SessionRoleHandoverAnswer['retired'];
+    if (from !== undefined) {
+      const r = await this.retireNow(from, caller.self !== undefined ? { origin: caller.origin, self: from } : { origin: caller.origin });
+      retired = { sessionKey: from, ...r };
+    }
+    this.log('info', `role ${JSON.stringify(role)} handed over${from !== undefined ? ` from ${from}` : ''} to ${to} by ${by}: ${waits} waits, ${listeners} listeners, ${items} items, ${children.length} sessions follow`);
+    const value: SessionRoleHandoverAnswer = {
+      role,
+      ...(from !== undefined ? { from } : {}),
+      to,
+      ...(pointer !== undefined ? { handoff: pointer } : {}),
+      moved: { waits, listeners, items, children },
+      ...((card) => (card ? { card } : {}))(this.roleCard(role)),
+      notice,
+      ...(retired ? { retired } : {}),
+    };
+    return { ok: true, value };
+  }
+
+  /** The `session.role.handover` frame (LocalHost): the owner or a host; once per principal and `opId` when it has one (PR-3). */
+  async sessionRoleHandover(args: SessionRoleHandoverRequest & { opId?: string }, origin: Origin): Promise<Outcome & { replayed?: true }> {
+    const { opId, ...req } = args;
+    if (opId === undefined) return this.handoverRole(req, { origin });
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId, frameType: 'session.role.handover', sessionKey: req.to }, async () => this.handoverRole(req, { origin }));
   }
 
   /**
@@ -11229,6 +11528,20 @@ ${a.summary}` }],
    *    and for a terminal that is the person at it. Isolated, shared and non-owner-held sessions -> `none`.
    */
   resolveSessionUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
+    const up = this.resolveDirectUpstream(sessionKey, opts);
+    if (up.kind !== 'agent') return up;
+    // An upstream that handed its role over (`session.role.handover`, SI-12): its successor, followed to the live one.
+    let key = up.sessionKey;
+    const seen = new Set([sessionKey, key]);
+    for (let next = this.handedTo(key); next !== undefined && !seen.has(next); next = this.handedTo(key)) {
+      seen.add(next);
+      key = next;
+    }
+    return key === up.sessionKey ? up : { ...up, sessionKey: key };
+  }
+
+  /** `resolveSessionUpstream` before a handover is followed: who waits on it, its parent, who dispatched it, who started it. */
+  private resolveDirectUpstream(sessionKey: string, opts?: { ignoreCallerWaiting?: boolean; listing?: { observedChildIds: ReadonlySet<string> } }): IoNoticeUpstream {
     const owners = new Set(this.ownerPrincipals());
 
     // 1. Active waits
@@ -11900,8 +12213,15 @@ ${a.summary}` }],
     standing: IoRuleStanding,
     opts?: { checkEnded?: boolean },
   ): { code: string; reason: string } | undefined {
-    const key = sessionKey.trim();
+    let key = sessionKey.trim();
     if (!key) return { code: 'delegate_ineligible', reason: 'target.sessionKey must be non-empty' };
+    // A role (SI-12): its live holder is checked; with none an observe step is held for the role, an answer step skipped.
+    const label = roleOfAddress(key);
+    if (label !== undefined) {
+      const holder = this.roleHolder(label);
+      if (holder === undefined) return standing === 'answer' ? { code: 'no_role_holder', reason: `no live session holds the role ${JSON.stringify(label)}` } : undefined;
+      key = holder;
+    }
     if (standing === 'answer') {
       if (key.startsWith('run:')) {
         return { code: 'delegate_ineligible', reason: 'task run sessions ("run:*") cannot be granted answer standing' };
@@ -13541,7 +13861,7 @@ ${a.summary}` }],
       for (const step of rule.steps) {
         if (step.target.kind === 'inbox' && (step.standing ?? 'answer') === 'answer') return true;
         if (step.target.kind === 'agent' && step.standing === 'answer') {
-          if (!this.validateRuleDelegateSession(step.target.sessionKey, 'answer', { checkEnded: true })) return true;
+          if (!this.validateRuleDelegateSession(agentTargetKey(step.target), 'answer', { checkEnded: true })) return true;
         }
         if (step.target.kind === 'channel' && (step.standing ?? 'answer') === 'answer') {
           const ch = this.channelFor({ channel: step.target.channel, account: step.target.account ?? 'default' });
@@ -13878,6 +14198,11 @@ ${a.summary}` }],
         const { written, ...r } = this.renameSession(S, title, origin, { self: true });
         if (written) void this.refreshRenamedCards(S, written.title, written.seq);
         return nonRetryable(r);
+      }
+      case 'session.role.handover': {
+        // The session holding a role hands it on (SI-12); `handoverRole` refuses a role it does not hold.
+        if (!check(SessionRoleHandoverRequest, raw)) return badSchema(SessionRoleHandoverRequest, raw);
+        return nonRetryable(await this.handoverRole(raw, { origin, self: S }));
       }
       case 'session.role.set':
         // A role is the owner's word on what an agent is to him (SI-11), never the agent's own claim.
@@ -15901,7 +16226,7 @@ ${a.summary}` }],
       ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
       ...(runningChildren > 0 ? { runningChildren } : {}),
       // Feature `session.role` (SI-11): the owner's label on it.
-      ...(row?.role !== undefined ? { role: row.role } : {}),
+      ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       // Feature `session.upstream`: who it reports to (a subagent row says it by `parent`).
       ...((up) => (up ? { upstream: up } : {}))(parent === undefined ? this.listedUpstream(sessionKey, ctx.observedChildIds) : undefined),
     };
@@ -16503,7 +16828,7 @@ ${a.summary}` }],
         can: canFor(key, reachable),
         ...(isSelf ? { you: true as const } : {}),
         ...(this.selfTitle(key, row) ? { title: this.selfTitle(key, row) } : {}),
-        ...(row?.role !== undefined ? { role: row.role } : {}),
+        ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       });
     }
 
@@ -16570,7 +16895,7 @@ ${a.summary}` }],
         listening,
         can: canFor(target, reachable),
         ...(isSelf ? { you: true as const } : {}),
-        ...(row?.role !== undefined ? { role: row.role } : {}),
+        ...(row?.role !== undefined ? ((card) => ({ role: row.role!, ...(card ? { roleCard: card } : {}) }))(this.roleCard(row.role)) : {}),
       });
     }
 
@@ -20031,6 +20356,24 @@ const MAX_RENAME_TITLE = 200;
  * Clean a `session.role.set` role (SI-11): strip control and bidi characters, collapse whitespace
  * runs to one space, trim, and require 1..`SESSION_ROLE_MAX` characters.
  */
+/** Clean a role card's fields (SI-12): `scope` one line of at most 200 characters, `handoff` one line of at most 512; `null` clears. */
+function cleanRoleCard(c: { scope?: string | null; handoff?: string | null }): { ok: true; patch: { scope?: string | null; handoff?: string | null } } | { ok: false; message: string; detail: Record<string, unknown> } {
+  const patch: { scope?: string | null; handoff?: string | null } = {};
+  for (const [f, max] of [['scope', 200], ['handoff', 512]] as const) {
+    const v = c[f];
+    if (v === undefined) continue;
+    if (v === null) {
+      patch[f] = null;
+      continue;
+    }
+    if (typeof v !== 'string') return { ok: false, message: `${f} must be a string or null`, detail: { reason: 'type', field: f } };
+    const line = cleanOneLine(v, Number.MAX_SAFE_INTEGER);
+    if ([...line].length > max) return { ok: false, message: `${f} is too long (${[...line].length} > ${max} characters): ${f === 'scope' ? 'one line on what the role leads' : 'a pointer such as handoffs:app.md@e594b28'}`, detail: { reason: 'too_long', field: f, max } };
+    patch[f] = line || null;
+  }
+  return { ok: true, patch };
+}
+
 function cleanRole(raw: string): { ok: true; role: string } | { ok: false; message: string; detail: Record<string, unknown> } {
   const cleaned = raw
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')

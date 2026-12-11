@@ -185,6 +185,11 @@ export type FrontResolver = (req: FrontRequest) => Promise<FrontAnswer | null | 
 export interface RouterOptions {
   /** Every agent a rule may name. */
   agents: AgentSpec[];
+  /**
+   * Feature `session.role.address` (SI-12): the live session holding the owner's role `label` (a binding's
+   * `session: { role }`), undefined when none does.
+   */
+  resolveRole?: (label: string) => string | undefined;
   /** Agent of dispatch/context/digest rules that name none. */
   defaultAgent?: string;
   /**
@@ -469,9 +474,11 @@ export class Router {
       ids.add(b.id);
       const actions = [b.on, ...(b.callout?.onFailure ? [b.callout.onFailure] : [])];
       if (actions.some(targets) || b.agent !== undefined) this.target(b.agent ?? this.o.defaultAgent, where);
-      if (typeof b.session === 'object' && !b.session.key) throw new RouterError('invalid', `${where}: session.key is empty`);
+      if (typeof b.session === 'object' && 'role' in b.session ? !b.session.role.trim() : typeof b.session === 'object' && !b.session.key)
+        throw new RouterError('invalid', `${where}: session.${typeof b.session === 'object' && 'role' in b.session ? 'role' : 'key'} is empty`);
       if (b.fallbackSession === 'front') throw new RouterError('invalid', `${where}: fallbackSession cannot be "front"`);
-      if (typeof b.fallbackSession === 'object' && !b.fallbackSession.key) throw new RouterError('invalid', `${where}: fallbackSession.key is empty`);
+      if (typeof b.fallbackSession === 'object' && 'role' in b.fallbackSession ? !b.fallbackSession.role.trim() : typeof b.fallbackSession === 'object' && !b.fallbackSession.key)
+        throw new RouterError('invalid', `${where}: fallbackSession.${typeof b.fallbackSession === 'object' && 'role' in b.fallbackSession ? 'role' : 'key'} is empty`);
       if (actions.includes('digest') && !(b.digest && b.digest.everyMs > 0)) throw new RouterError('invalid', `${where}: digest needs digest.everyMs > 0`);
       if (b.digest?.maxItems !== undefined && !(b.digest.maxItems >= 1)) throw new RouterError('invalid', `${where}: digest.maxItems must be >= 1`);
       if (b.match.conversationKind !== undefined && !KINDS.has(b.match.conversationKind)) throw new RouterError('invalid', `${where}: unknown conversationKind`);
@@ -754,6 +761,8 @@ export class Router {
           ? this.frontFallbackScope(r.binding.fallbackSession, agent, env, on)
           : this.scope(r.session, agent, env, on);
     const sessionKey = scope.sessionKey;
+    // A role's holder (SI-12) keeps the agent it runs as: the rule's agent does not claim it.
+    if (r.legacyKey === undefined && !r.frontFallback && typeof r.session === 'object' && 'role' in r.session) agent = undefined;
     if (agent) entry.agent = agent.name;
     entry.sessionKey = sessionKey;
     if (r.frontFallback) {
@@ -954,6 +963,9 @@ export class Router {
 
   private scope(scope: SessionScope | undefined, agent: AgentSpec | undefined, env: InboundEnvelope, on?: BindingAction, peek = false): { sessionKey: string; topic?: TopicRecord } {
     const s = scope ?? 'per-conversation';
+    // A role (feature `session.role.address`, SI-12): the live session holding it now; none: the role's address, where
+    // the input is held for the role until a session is given it.
+    if (typeof s === 'object' && 'role' in s) return { sessionKey: this.o.resolveRole?.(s.role) ?? `role:${s.role.trim()}` };
     if (typeof s === 'object') return { sessionKey: s.key };
     const name = agent?.name ?? this.o.defaultAgent ?? 'default';
     if (s === 'main') return { sessionKey: agent?.mainSession ?? `${name}:main` };

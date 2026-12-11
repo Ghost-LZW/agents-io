@@ -1878,6 +1878,81 @@
             }
           ]
         },
+        "scope": {
+          "anyOf": [
+            {
+              "maxLength": 400,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "handoff": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "opId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "role",
+        "to"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.role.handover",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "role": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
+        "to": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "from": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "handoff": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "line": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
         "opId": {
           "minLength": 1,
           "maxLength": 256,
@@ -2916,6 +2991,25 @@
                           },
                           "sessionKey": {
                             "minLength": 1,
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "additionalProperties": false,
+                        "type": "object",
+                        "required": [
+                          "kind",
+                          "role"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "agent",
+                            "type": "string"
+                          },
+                          "role": {
+                            "minLength": 1,
+                            "maxLength": 200,
                             "type": "string"
                           }
                         }

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
+  agentTargetKey,
   APPOINTMENT_ID_PATTERN,
   classifyRequestRisk,
   parseRuleDuration,
@@ -80,7 +81,7 @@ export function projectRuleToAppointment(rule: LegacyLoweredIoRule): Appointment
     id,
     source: rule.source === 'runtime' ? 'runtime' : 'config',
     appointedBy: rule.createdBy,
-    delegate: { sessionKey: step.target.sessionKey },
+    delegate: { sessionKey: agentTargetKey(step.target) },
     scope,
     timeoutMs,
     enabled: rule.enabled,
@@ -332,7 +333,7 @@ export function validateHostAgentResolver(
 
   function checkRule(rule: LegacyLoweredIoRule): { ok: true; resolver: AgentResolver } | { ok: false; reason: string } {
     const stepIndex = rule.steps.findIndex(
-      (s) => s.target.kind === 'agent' && s.standing === 'answer' && s.target.sessionKey === resolver.sessionKey,
+      (s) => s.target.kind === 'agent' && s.standing === 'answer' && agentTargetKey(s.target) === resolver.sessionKey,
     );
     if (stepIndex < 0) return { ok: false, reason: 'out_of_appointment_scope' };
     const step = rule.steps[stepIndex]!;

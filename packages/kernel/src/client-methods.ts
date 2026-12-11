@@ -125,6 +125,17 @@ export async function answerMethod(
       return { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
     }
   }
+  if (f.type === 'session.role.handover') {
+    if (!host.sessionRoleHandover) return { ok: false, code: 'unsupported', message: 'session.role.handover is not supported by this server' };
+    const { v: _v, type: _t, id: _i, ...args } = f;
+    try {
+      const r = await host.sessionRoleHandover(args, origin(f.to));
+      const { replayed: _replayed, ...plain } = r;
+      return f.opId !== undefined ? { ...r, opId: f.opId } : plain;
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+    }
+  }
   if (f.type === 'session.retire') {
     if (!host.sessionRetire) return { ok: false, code: 'unsupported', message: 'session.retire is not supported by this server' };
     const { v: _v, type: _t, id: _i, ...args } = f;
@@ -147,7 +158,7 @@ export async function answerMethod(
   }
   if (f.type === 'session.role.set') {
     if (!host.sessionSetRole) return { ok: false, code: 'unsupported', message: 'session.role.set is not supported by this server' };
-    const args = { sessionKey: f.sessionKey, role: f.role, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+    const args = { sessionKey: f.sessionKey, role: f.role, ...(f.scope !== undefined ? { scope: f.scope } : {}), ...(f.handoff !== undefined ? { handoff: f.handoff } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}) };
     try {
       const r = await host.sessionSetRole(args, origin(f.sessionKey));
       const { seq: _seq, replayed: _replayed, ...plain } = r;

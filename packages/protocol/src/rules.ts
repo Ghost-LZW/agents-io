@@ -120,11 +120,25 @@ export const IoRuleTarget = Type.Union([
     },
     { additionalProperties: false },
   ),
-  /** Another agent session, delivered via `listen_items` + `WN-3` hosted `system` input. */
+  /**
+   * Another agent session, delivered via `listen_items` + `WN-3` hosted `system` input. `sessionKey` may be a role
+   * address `role:<label>` (feature `session.role.address`): resolved when the event is delivered.
+   */
   Type.Object(
     {
       kind: Type.Literal('agent'),
       sessionKey: Type.String({ minLength: 1 }),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * The live session holding the owner's role `role` (feature `session.role.address`, INVARIANTS SI-12), resolved
+   * when the event is delivered: the holder most recently active; none holds it: held on `role:<label>` until one does.
+   */
+  Type.Object(
+    {
+      kind: Type.Literal('agent'),
+      role: Type.String({ minLength: 1, maxLength: 200 }),
     },
     { additionalProperties: false },
   ),
@@ -139,6 +153,14 @@ export const IoRuleTarget = Type.Union([
   Type.Object({ kind: Type.Literal('expire') }, { additionalProperties: false }),
 ]);
 export type IoRuleTarget = Static<typeof IoRuleTarget>;
+
+/**
+ * The session key an agent target names: its `sessionKey`, or the role address `role:<label>` of a
+ * `{ kind: "agent", role }` target (resolved to the role's holder when the event is planned).
+ */
+export function agentTargetKey(t: { sessionKey: string } | { role: string }): string {
+  return 'role' in t ? `role:${t.role}` : t.sessionKey;
+}
 
 export const IoRuleStanding = Type.Union([
   Type.Literal('observe'),

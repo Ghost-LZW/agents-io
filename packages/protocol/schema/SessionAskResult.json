@@ -65,6 +65,12 @@
     },
     "reason": {
       "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "to": {
+      "type": "string"
     }
   }
 }

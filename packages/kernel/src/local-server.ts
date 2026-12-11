@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostBlobPut, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AgentsListAnswer, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type IoRuleDraft, type IoRuleTestSample, type MachineStateSetRequest, type ItemsListQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type RulesListArgs, type SettingsDefaultsSetArgs, type PresetsSaveArgs, type PresetsRemoveArgs, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionItemFullQuery, type SessionItemChildrenQuery, type SessionsPastQuery, type SessionReadQuery, type SessionRetireRequest, type SessionRoleHandoverRequest, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import { classifyClientKeyFrame } from './client-key-gate.js';
@@ -95,7 +95,9 @@ export interface LocalHost {
   /** Feature `session.rename` (SI-2): the `session.rename` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
   sessionRename?(args: { sessionKey: string; title: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.role` (SI-11): the `session.role.set` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
-  sessionSetRole?(args: { sessionKey: string; role: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  sessionSetRole?(args: { sessionKey: string; role: string | null; scope?: string | null; handoff?: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Feature `session.role.handover` (SI-12): the `session.role.handover` frame, as the connection's origin (the owner or a host). */
+  sessionRoleHandover?(args: SessionRoleHandoverRequest & { opId?: string }, origin: Origin): Promise<Outcome & { replayed?: true }>;
   /** Feature `session.info` (SI-3): the `session.info` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionInfoQuery?(q: SessionInfoQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.files` (SI-4): the `session.files` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -740,6 +742,10 @@ export class FrameConn implements Peer {
           break;
         case 'requests.list':
           if (f.sessionKey !== undefined && !owns(f.sessionKey)) return notOwner(f.sessionKey);
+          break;
+        case 'session.role.handover':
+          if (!owns(f.to)) return notOwner(f.to);
+          if (f.from !== undefined && !owns(f.from)) return notOwner(f.from);
           break;
         case 'wait.add':
           if (!owns(f.child.sessionKey)) return notOwner(f.child.sessionKey);

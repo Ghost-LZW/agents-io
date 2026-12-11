@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HarnessSettingsSchema, ListenNextResult, MachineProvider, ProviderCandidate, SettingUse } from '@agents-io/protocol';
-import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer, HostStatusAnswer } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, Attention, BodyOf, ClientKeyBounds, ClientKeyScope, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, IoEventKind, IoItemKind, IoRule, IoRuleCondition, IoRuleDraft, IoRuleKind, LetterKind, IoRuleStanding, IoRuleStep, IoRuleTarget, IoRuleTestSample, ItemsListAnswer, ItemsListQuery, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PaneStartupPolicy, PlacementMachine, RenderedMessage, ReplyRoute, RequestKind, RequestOverturnArgs, RequestOverturnResult, RequestRiskLevel, RequestsListAnswer, RouteExplanation, RulesListResult, RulesTestResult, RunEnded, RunStart, Preset, PresetsAnswer, RefTarget, SessionArchiveAnswer, SessionRetireAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView, SessionRenameAnswer, HostStatusAnswer, SessionRoleHandoverAnswer } from '@agents-io/protocol';
 // A command loads only what it uses: the static imports below are the light entries (`…/lite`: no
 // schemas, no gateway, no module), and a command that needs the config, the host, the tenants or the
 // built-in modules imports them when it runs (`await import`). `aio whoami`, `aio tell`, `aio --version`
@@ -314,12 +314,25 @@ local ends (as the local principal)
                                                                        (set a session's title, or --clear to fall back to its topic / first message;
                                                                         kept in its log, shown in aio sessions, --past, /status and cards;
                                                                         65 not_found, unsupported, invalid_frame; 69 older daemon; 77 not allowed)
-  aio role      set <session key> <label…> | clear <session key> | list   [--op-id <id>] [--json]
+  aio role      set <session key> <label…> [--scope "<line>"] [--handoff <pointer>] | clear <session key> | list
+                | handover <label…> --to <session key> [--from <session key>] [--handoff <pointer>] [--line "<text>"]
+                                                                       [--op-id <id>] [--json]
                                                                        (the owner's role on a session: a free label such as "coordinator" or
                                                                         "reviewer", 1-40 characters; several sessions may share one, none is built in;
                                                                         kept in its log, shown in aio agents, aio role list and a display;
-                                                                        owner only; 65 not_found, unsupported, invalid_frame; 69 older daemon;
-                                                                        77 not allowed)
+                                                                        --scope / --handoff: the role's card (what it leads, where its handoff
+                                                                        is), kept on the host, editable without moving the role ('' clears);
+                                                                        a session given a role is sent the card once.
+                                                                        role:<label> is an address: aio tell / ask, a rule's agent target
+                                                                        {kind:"agent",role}, a binding's session {role}; the live holder most
+                                                                        recently active takes it; with none a tell is held until one is given it.
+                                                                        handover: the role moves to --to; the old holder's waits, listeners and
+                                                                        queued items, and the sessions it dispatched, follow; --to is sent the
+                                                                        card; the old holder retires (archived, its tab closed). --from: which
+                                                                        holder when several hold it. Owner or host; a holder hands over its
+                                                                        own role from inside its session;
+                                                                        65 not_found, archived, ambiguous, not_holder, invalid_frame; 69 older
+                                                                        daemon; 77 not allowed)
   aio info      (<session key> | --native <machine> <kind> <native id>) [--json]
                                                                        (what a session was started with (launch record, basis per field,
                                                                         changes since start, counts, git branch); --json: SessionInfoAnswer;
@@ -508,7 +521,13 @@ const EXAMPLES: Record<string, string[]> = {
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json', 'aio rename me "triage of the home mail inbox"   # from inside a session: its own'],
-  role: ['aio role set s:coder:abc123 coordinator', 'aio role clear s:coder:abc123 --json', 'aio role list --json'],
+  role: [
+    'aio role set s:coder:abc123 coordinator',
+    'aio role set s:xm:k3q "xm lead" --scope "the xm client: board, tree, inspector" --handoff handoffs:xm.md@e594b28',
+    'aio role handover "xm lead" --to s:xm:n7w --handoff handoffs:xm.md@c0ffee1',
+    'aio role clear s:coder:abc123 --json',
+    'aio role list --json',
+  ],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
   item: ['aio item s:coder:abc123 toolu_01 (the whole output)', 'aio item s:coder:abc123 toolu_01 --part input', 'aio item s:coder:abc123 toolu_02 --steps --json (a subagent\'s own steps)'],
@@ -740,6 +759,7 @@ export function parseCli(argv: string[]): CliArgs {
         body: { type: 'string' },
         to: { type: 'string' },
         handoff: { type: 'string' },
+        line: { type: 'string' },
         ttl: { type: 'string' },
         note: { type: 'string' },
         max: { type: 'string' },
@@ -794,13 +814,13 @@ export function parseCli(argv: string[]): CliArgs {
   const { values, positionals } = parsed;
   const [cmd = 'help', ...rest] = positionals;
   if (values.tier !== undefined && !TIERS.includes(values.tier)) throw new ConfigError(`--tier must be one of ${TIERS.join(', ')}`);
-  if (values.from !== undefined && cmd !== 'tell' && cmd !== 'ask' && cmd !== 'presets' && !/^\d+$/.test(values.from)) throw new ConfigError(cmd === 'tail' ? '--from must be a cursor number' : '--from must be a seq number');
+  if (values.from !== undefined && cmd !== 'tell' && cmd !== 'ask' && cmd !== 'presets' && cmd !== 'role' && !/^\d+$/.test(values.from)) throw new ConfigError(cmd === 'tail' ? '--from must be a cursor number' : '--from must be a seq number');
   if (values.mode !== undefined && !['queue', 'steer', 'interrupt'].includes(values.mode)) throw new ConfigError('--mode must be queue, steer or interrupt');
   if (values.limit !== undefined && !/^[1-9]\d*$/.test(values.limit)) throw new ConfigError('--limit must be a positive number');
   if (values.times !== undefined && !/^[1-9]\d*$/.test(values.times)) throw new ConfigError('--times must be a positive number');
   if (values.next !== undefined && !/^[1-9]\d*$/.test(values.next)) throw new ConfigError('--next must be a positive number');
   if (values.sequence !== undefined && !/^\d+$/.test(values.sequence)) throw new ConfigError('--sequence must be a whole number');
-  if (values.scope !== undefined && cmd !== 'git' && cmd !== 'diff' && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
+  if (values.scope !== undefined && cmd !== 'git' && cmd !== 'diff' && cmd !== 'role' && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
   if (values.state !== undefined && !['working', 'done', 'failed', 'none'].includes(values.state)) throw new ConfigError('--state must be working, done, failed or none');
   // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
   if (values.help) return { cmd: 'help', values, rest: positionals };
@@ -2266,7 +2286,8 @@ async function roleSupported(client: LocalClient): Promise<boolean> {
   return false;
 }
 
-const ROLE_USAGE = 'usage: aio role set <session key> <label…> | aio role clear <session key> | aio role list   [--op-id <id>] [--json]';
+const ROLE_USAGE =
+  'usage: aio role set <session key> <label…> [--scope "<what it leads>"] [--handoff <pointer>] | aio role clear <session key> | aio role list | aio role handover <label…> --to <session key> [--from <session key>] [--handoff <pointer>] [--line "<text>"]   [--op-id <id>] [--json]';
 
 /**
  * `aio role set <key> <label…>`, `aio role clear <key>`, `aio role list` (feature `session.role`,
@@ -2284,17 +2305,19 @@ async function roleCmd(a: CliArgs): Promise<number> {
       if (!(await roleSupported(client))) return 69;
       const list = (await client.sessions({ archived: 'exclude' })).filter((s) => s.role !== undefined && !isInternalStreamKey(s.sessionKey));
       const roles = list
-        .map((s) => ({ session: s.sessionKey, role: s.role!, ...(s.placement?.machine ? { machine: s.placement.machine } : {}), state: s.state }))
+        .map((s) => ({ session: s.sessionKey, role: s.role!, ...(s.placement?.machine ? { machine: s.placement.machine } : {}), state: s.state, ...(s.roleCard ? { card: s.roleCard } : {}) }))
         .sort((x, y) => (x.role < y.role ? -1 : x.role > y.role ? 1 : x.session < y.session ? -1 : 1));
       if (a.values.json) console.log(JSON.stringify({ roles }, null, 2));
       else if (!roles.length) console.error('no session has a role (aio role set <session key> <label>)');
-      else for (const r of roles) console.log([r.role, r.session, r.machine ?? '-', r.state].join('\t'));
+      else for (const r of roles) console.log([r.role, r.session, r.machine ?? '-', r.state, ...(r.card ? [`${r.card.scope ?? '-'}`, r.card.handoff ?? '-'] : [])].join('\t'));
       return 0;
     } finally {
       client.close();
     }
   }
+  if (op === 'handover') return roleHandoverCmd(a, [key, ...words].filter((w): w is string => w !== undefined).join(' '));
   if (op !== 'set' && op !== 'clear') throw new ConfigError(ROLE_USAGE);
+  if (op === 'clear' && (str(a, 'scope') !== undefined || str(a, 'handoff') !== undefined)) throw new ConfigError('aio role clear: takes no --scope or --handoff (a role\'s card stays with the role)');
   if (!key || !key.trim()) throw new ConfigError(ROLE_USAGE);
   if (op === 'clear' && words.length > 0) throw new ConfigError('aio role clear: takes a session key and no label');
   if (op === 'set' && !words.join(' ').trim()) throw new ConfigError(ROLE_USAGE);
@@ -2303,9 +2326,16 @@ async function roleCmd(a: CliArgs): Promise<number> {
   const client = await LocalClient.connect(await socketOf(a));
   try {
     try {
-      const r = await client.setSessionRole(key, role, opId);
+      const scope = str(a, 'scope');
+      const handoff = str(a, 'handoff');
+      const card = scope !== undefined || handoff !== undefined ? { ...(scope !== undefined ? { scope: scope.trim() ? scope : null } : {}), ...(handoff !== undefined ? { handoff: handoff.trim() ? handoff : null } : {}) } : undefined;
+      if (card && !(await client.features().catch(() => [] as string[])).includes('session.role.card')) {
+        console.error('aio role set --scope/--handoff: this daemon is older: it has no session.role.card (upgrade it)');
+        return 69;
+      }
+      const r = await client.setSessionRole(key, role, opId, card);
       if (a.values.json) console.log(JSON.stringify(r, null, 2));
-      else console.log(`${r.sessionKey}: ${r.role ?? '(no role)'}`);
+      else console.log(`${r.sessionKey}: ${r.role ?? '(no role)'}${r.card?.scope !== undefined ? ` — ${r.card.scope}` : ''}${r.card?.handoff !== undefined ? ` (handoff: ${r.card.handoff})` : ''}`);
       return 0;
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
@@ -2322,6 +2352,52 @@ async function roleCmd(a: CliArgs): Promise<number> {
   } finally {
     client.close();
   }
+}
+
+/**
+ * `aio role handover <label…> --to <session key> [--from <session key>] [--handoff <pointer>] [--line "<text>"]`
+ * (feature `session.role.handover`, SI-12): the role moves to `--to`, what waited for the old holder follows, the new
+ * holder is sent the role's card, the old holder retires. Exit codes: 0; 2 usage; 65 refused (`not_found`,
+ * `archived`, `ambiguous`, `not_holder`, …); 69 no daemon or one without `session.role.handover`; 77 not allowed.
+ */
+async function roleHandoverCmd(a: CliArgs, label: string): Promise<number> {
+  const to = str(a, 'to');
+  if (!label.trim() || !to) throw new ConfigError('usage: aio role handover <label…> --to <session key> [--from <session key>] [--handoff <pointer>] [--line "<text>"] [--json]');
+  const client = await LocalClient.connect(await socketOf(a));
+  try {
+    if (!(await client.features().catch(() => [] as string[])).includes('session.role.handover')) {
+      console.error('aio role handover: this daemon is older: it has no session.role.handover (upgrade it)');
+      return 69;
+    }
+    try {
+      const r = await client.roleHandover({
+        role: label,
+        to,
+        ...(str(a, 'from') !== undefined ? { from: str(a, 'from')! } : {}),
+        ...(str(a, 'handoff') !== undefined ? { handoff: str(a, 'handoff')! } : {}),
+        ...(str(a, 'line') !== undefined ? { line: str(a, 'line')! } : {}),
+        ...(str(a, 'op-id') !== undefined ? { opId: str(a, 'op-id')! } : {}),
+      });
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else console.log(roleHandoverLine(r));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized') return 77;
+      if (e.code === 'unknown_frame' || e.code === 'bad_frame') return 69;
+      return 65;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** One line saying what `aio role handover` did. */
+export function roleHandoverLine(r: SessionRoleHandoverAnswer): string {
+  const moved = `${r.moved.waits} waits, ${r.moved.listeners} listeners, ${r.moved.items} queued items${r.moved.children.length ? `; ${r.moved.children.join(', ')} now answer to ${r.to}` : ''}`;
+  const retired = r.retired ? `; ${r.retired.sessionKey} retired${r.retired.close?.state === 'pending' ? ' (its tab closes when its turn ends)' : ''}` : '';
+  return `role "${r.role}" ${r.from !== undefined ? `handed from ${r.from} ` : 'given '}to ${r.to} (${moved}); card sent (${r.notice.delivery})${retired}`;
 }
 
 /** The daemon has feature `session.info`; else says so (`aio info`: upgrade it) and false. */
@@ -3117,7 +3193,7 @@ function formatRuleTargetBrief(target: IoRuleTarget): string {
     case 'channel':
       return target.account ? `channel:${target.channel}/${target.account}` : `channel:${target.channel}`;
     case 'agent':
-      return `agent:${target.sessionKey}`;
+      return 'role' in target ? `agent:role:${target.role}` : `agent:${target.sessionKey}`;
     case 'default_answer':
       return 'default_answer';
     case 'expire':

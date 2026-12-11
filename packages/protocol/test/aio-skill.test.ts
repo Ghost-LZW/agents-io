@@ -47,16 +47,18 @@ describe('aio skill specification #SK-1', () => {
     const expectedSha = createHash('sha256').update(AIO_SKILL_TEXT, 'utf8').digest('hex');
     expect(AIO_SKILL_SHA256).toBe(expectedSha);
     expect(AIO_SKILL_TEXT).toContain('- `aio agents`:');
-    expect(AIO_SKILL_TEXT).toContain('`you` marks yours');
+    expect(AIO_SKILL_TEXT).toContain('(`you`: yours)');
+    expect(AIO_SKILL_TEXT).toContain('role:<label>');
+    expect(AIO_SKILL_TEXT).toContain('aio role handover');
     // What #205 gave agents: rules scoped to their own session and a one-way letter to the owner.
-    expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: rules for your own session.');
-    expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a one-line letter to the owner');
+    expect(AIO_SKILL_TEXT).toContain('`aio rules list`, `aio rules add`, `aio rules remove <id>`, `aio rules test`: your session\'s rules.');
+    expect(AIO_SKILL_TEXT).toContain('- `aio tell owner <line>`: a letter to the owner (<=200 chars)');
     expect(AIO_SKILL_TEXT).toContain('`aio --help` lists everything else.');
     // A problem is a letter of its own kind (`aio tell owner --kind problem`), and #207's read of another session.
-    expect(AIO_SKILL_TEXT).toContain('- `aio tell owner --kind problem <line>`: tell the owner what is wrong with your task or environment.');
+    expect(AIO_SKILL_TEXT).toContain('`--kind problem`: what is wrong with your task.');
     expect(AIO_SKILL_TEXT).toContain('- `aio session read <session>`:');
     // A machine taken down is put into maintenance first, and taken out after.
-    expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text> [--until 2h]` before you take it down; `aio machine up <m>` after.');
+    expect(AIO_SKILL_TEXT).toContain('`aio machine down <m> --why <text> [--until 2h]` before taking it down; `aio machine up <m>` after.');
   });
 
   it('resolves shared target plus existing-only declared harness skillDirs and extraDirs without duplicates #SK-1', () => {

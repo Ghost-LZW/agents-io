@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
+  agentTargetKey,
+  roleOfAddress,
   STORED_RULE_ID_PATTERN,
   USER_RULE_ID_PATTERN,
   classifyRequestRisk,
@@ -139,6 +141,8 @@ interface LegacyAppointmentMigrationRow {
 }
 
 export interface IoRuleStoreDeps {
+  /** Feature `session.role.address` (SI-12): the live session holding the owner's role `label`; undefined when none does. */
+  resolveRole?: (label: string) => string | undefined;
   db: DatabaseSync;
   /** Static `rules[]` declared in `aio.config.json` (`source: 'config'`). */
   configRules: () => readonly IoRule[];
@@ -934,6 +938,7 @@ export class IoRuleStore {
       now,
       maxDelegationDepth: this.d.maxDelegationDepth?.() ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ...(delegateCheck ? { checkDelegateSession: delegateCheck } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
       ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
       ...(this.d.isChannelReachable ? { isChannelReachable: this.d.isChannelReachable } : {}),
       ...(this.d.hostBindings ? { hostBindings: this.d.hostBindings() } : {}),
@@ -1194,6 +1199,8 @@ export type SessionResolveCmd =
     };
 
 export interface IoRuleEngineDeps {
+  /** Feature `session.role.address` (SI-12): the live session holding the owner's role `label`; undefined when none does. */
+  resolveRole?: (label: string) => string | undefined;
   store: IoRuleStore;
   requestWait: RequestWaitStore;
   feedDeliverer: FeedDeliverer;
@@ -1452,7 +1459,7 @@ function executionStepKey(step: IoRulePlannedStep): string {
     return `${step.stepKey}@${dest}`;
   }
   if (step.target.kind === 'agent') {
-    return `${step.stepKey}@agent:${step.target.sessionKey}`;
+    return `${step.stepKey}@agent:${agentTargetKey(step.target)}`;
   }
   return step.stepKey;
 }
@@ -1492,6 +1499,13 @@ export class IoRuleEngine implements RequestScheduleDriver {
   private readonly replyNotes = new Map<string, string>();
   private unsubHub?: () => void;
   private stopped = false;
+
+  /** An agent target's session: a role's live holder now (SI-12), else `role:<label>` (held; never granted answer standing). */
+  private agentKey(t: { sessionKey: string } | { role: string }): string {
+    const key = agentTargetKey(t);
+    const label = roleOfAddress(key);
+    return label !== undefined ? (this.d.resolveRole?.(label) ?? `role:${label}`) : key;
+  }
 
   constructor(private readonly d: IoRuleEngineDeps) {
     this.now = d.now ?? Date.now;
@@ -1566,6 +1580,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       now: query.now,
       maxDelegationDepth: this.d.maxDelegationDepth?.() ?? DEFAULT_MAX_DELEGATION_DEPTH,
       ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
       ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
       isChannelReachable: this.d.isChannelReachable,
       ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
@@ -1641,7 +1656,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
         steps.push({
           kind: 'agent_observe',
           execKey: executionStepKey(obsStep),
-          destKey: `agent:${obsStep.target.sessionKey}`,
+          destKey: `agent:${agentTargetKey(obsStep.target)}`,
           afterMs: obsStep.afterMs,
           stepIndex: obsStep.stepIndex,
           planned: obsStep,
@@ -1992,7 +2007,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
       const hop = this.d.turnHopOfSession?.(args.sessionKey) ?? 0;
       for (const step of agentObserveStepsToDeliver) {
         if (step.target.kind !== 'agent') continue;
-        const targetKey = step.target.sessionKey;
+        const targetKey = agentTargetKey(step.target);
         if (this.d.checkDelegateSession?.(targetKey, 'observe') !== undefined) continue;
         const hashPart = sha256Hex(`${args.sessionKey}/${args.turnKey}/${args.requestId}`).slice(0, 20);
         const inputId = `rule:obs:${step.ruleId}:${step.stepIndex}:${hashPart}`;
@@ -2074,6 +2089,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         now,
         maxDelegationDepth: this.d.maxDelegationDepth?.() ?? DEFAULT_MAX_DELEGATION_DEPTH,
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
+        ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
         ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
         isChannelReachable: this.d.isChannelReachable,
         ...(req.requireHuman === true ? { requireHuman: true } : {}),
@@ -2186,6 +2203,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         ...(args.noticeCode !== undefined ? { noticeCode: args.noticeCode } : {}),
         ...(args.critical !== undefined ? { isCriticalNotice: args.critical } : {}),
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
+        ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
         isChannelReachable: this.d.isChannelReachable,
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
@@ -2395,6 +2414,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
         now,
         maxDelegationDepth: this.maxDepth(),
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
+        ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
         ...(this.d.hasPendingAgentPath ? { hasPendingAgentPath: this.d.hasPendingAgentPath } : {}),
         isChannelReachable: this.d.isChannelReachable,
         ...(effectiveExpireCapMs !== undefined ? { effectiveExpireCapMs } : {}),
@@ -2437,7 +2458,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
     return {
       kind: 'agent',
-      sessionKey: first.target.sessionKey,
+      sessionKey: this.agentKey(first.target),
       appointedBy: rule.createdBy,
       appointmentId,
       ruleId: rule.id,
@@ -3086,6 +3107,8 @@ export class IoRuleEngine implements RequestScheduleDriver {
       {
         now,
         ...(this.d.checkDelegateSession ? { checkDelegateSession: this.d.checkDelegateSession } : {}),
+      ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
+        ...(this.d.resolveRole ? { resolveRole: this.d.resolveRole } : {}),
         isChannelReachable: this.d.isChannelReachable,
         ...(hostBindings && hostBindings.length > 0 ? { hostBindings } : {}),
       },
@@ -3100,7 +3123,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
 
     for (const step of immediateObserve) {
       if (step.target.kind !== 'agent') continue;
-      const targetKey = step.target.sessionKey;
+      const targetKey = agentTargetKey(step.target);
       // Defense-in-depth: skip shared/isolated targets (`RF-16`).
       if (this.d.checkDelegateSession?.(targetKey, 'observe') !== undefined) continue;
       const hashPart = sha256Hex(`${askingSessionKey}/${turnKey}/${req.requestId}`).slice(0, 20);
@@ -3207,7 +3230,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const hop = args.sessionKey ? (this.d.turnHopOfSession?.(args.sessionKey) ?? 0) : 0;
     for (const step of steps) {
       if (step.target.kind !== 'agent' || step.afterMs > 0) continue;
-      const targetKey = step.target.sessionKey;
+      const targetKey = agentTargetKey(step.target);
       const check = this.d.checkDelegateSession?.(targetKey, 'observe');
       if (check !== undefined) {
         results.push({ sessionKey: targetKey, ruleId: step.ruleId, outcome: 'dropped', reason: check.code });
@@ -3499,7 +3522,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     for (let idx = args.stepIndex + 1; idx < rule.steps.length; idx++) {
       const step = rule.steps[idx]!;
       if (step.target.kind !== 'agent' || step.standing !== 'answer') continue;
-      const nextTarget = step.target.sessionKey;
+      const nextTarget = this.agentKey(step.target);
       if (nextTarget === args.askingSessionKey) continue;
       if (this.d.checkDelegateSession?.(nextTarget, 'answer') !== undefined) continue;
       const canDeliver = this.d.canDeliverToAgent?.(nextTarget);

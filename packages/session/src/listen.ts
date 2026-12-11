@@ -618,12 +618,14 @@ export class ListenManager {
       lSetState: p('UPDATE listeners SET state = ?, stopped_at = ? WHERE id = ?'),
       lTouchPoll: p("UPDATE listeners SET last_polled_at = ? WHERE target = ? AND state IN ('active', 'stale')"),
       lSetWaitIds: p('UPDATE listeners SET wait_ids_json = ? WHERE id = ?'),
+      lRetarget: p('UPDATE listeners SET target = ?, made_by = ? WHERE id = ?'),
       // Items
       iByDedup: p('SELECT * FROM listen_items WHERE target = ? AND from_id = ? AND client_id = ?'),
       iInsert: p(
         'INSERT INTO listen_items (id, target, kind, expect, from_id, summary, body, child, event, request_id, timer_id, client_id, hop, created_at, delivered_at, state, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)',
       ),
       iById: p('SELECT * FROM listen_items WHERE id = ?'),
+      iRetarget: p("UPDATE listen_items SET target = ? WHERE id = ? AND state = 'pending'"),
       iPendingCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending'"),
       iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' AND kind != 'request'"),
       iPendingCounts: p("SELECT target, COUNT(*) AS n FROM listen_items WHERE state = 'pending' GROUP BY target"),
@@ -931,6 +933,52 @@ export class ListenManager {
       }
     }
     return ended;
+  }
+
+  /**
+   * Move what waits for `from` to `to` (feature `session.role.handover`, INVARIANTS SI-12): its pending items (not a
+   * timer's, which stays with the timer, nor a rule item giving `from` answer standing, whose grant is `from`'s, nor
+   * one already being delivered; one `to` sent itself, one from `dropFrom`, or one `to` already has, is dropped), and with
+   * `listeners: true` its live listeners (a listener a session made for itself is the new target's own; one for a
+   * delivery channel `to` already listens on is stopped instead). Then `to`'s delivery is kicked. Returns the counts.
+   */
+  retarget(from: string, to: string, o: { listeners?: boolean; dropFrom?: readonly string[] } = {}): { items: number; listeners: number; dropped: number } {
+    this.sweepExpired();
+    if (!from || !to || from === to) return { items: 0, listeners: 0, dropped: 0 };
+    let items = 0;
+    let dropped = 0;
+    let listeners = 0;
+    const now = this.now();
+    const ended: Listener[] = [];
+    this.tx(() => {
+      for (const raw of this.q.iPending!.all(from, 100_000) as RawItem[]) {
+        if (this.inFlightItems.has(raw.id) || raw.kind === 'timer') continue;
+        if (raw.kind === 'request' && parseRuleMeta(raw.meta_json)?.standing === 'answer') continue;
+        const dup = raw.client_id !== null && raw.client_id !== undefined && this.q.iByDedup!.get(to, raw.from_id, raw.client_id) !== undefined;
+        if (raw.from_id === to || dup || o.dropFrom?.includes(raw.from_id)) {
+          if (Number(this.q.iDropPending!.run(raw.id).changes ?? 0) > 0) dropped++;
+          continue;
+        }
+        if (Number(this.q.iRetarget!.run(to, raw.id).changes ?? 0) > 0) items++;
+      }
+      if (!o.listeners) return;
+      const theirs = this.listenersForTarget(to).filter((l) => l.state === 'active' || l.state === 'stale');
+      for (const l of this.listenersForTarget(from).filter((x) => x.state === 'active' || x.state === 'stale')) {
+        const madeBy = l.madeBy === `session:${from}` ? `session:${to}` : l.madeBy;
+        const clash = theirs.some((t) => t.channel.via === l.channel.via || (l.clientId !== undefined && t.clientId === l.clientId && t.madeBy === madeBy));
+        if (clash) {
+          this.q.lSetState!.run('stopped', now, l.id);
+          ended.push({ ...l, state: 'stopped', stoppedAt: now });
+          continue;
+        }
+        this.q.lRetarget!.run(to, madeBy, l.id);
+        listeners++;
+      }
+    });
+    for (const l of ended) this.notifyEnded(l);
+    if (this.selectNextDelivery(to)) this.triggerDelivery(to);
+    this.wakePullers(to);
+    return { items, listeners, dropped };
   }
 
   listListeners(f: { target?: string; includeEnded?: boolean } = {}): { listeners: Listener[]; pendingByTarget: Record<string, number> } {

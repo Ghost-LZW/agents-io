@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionRoleHandoverAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "role",
+    "to",
+    "moved",
+    "notice"
+  ],
+  "properties": {
+    "role": {
+      "type": "string"
+    },
+    "from": {
+      "type": "string"
+    },
+    "to": {
+      "type": "string"
+    },
+    "handoff": {
+      "type": "string"
+    },
+    "moved": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "waits",
+        "listeners",
+        "items",
+        "children"
+      ],
+      "properties": {
+        "waits": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "listeners": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "card": {
+      "additionalProperties": true,
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "handoff": {
+          "type": "string"
+        }
+      }
+    },
+    "notice": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "delivery"
+      ],
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "const": "delivered",
+              "type": "string"
+            },
+            {
+              "const": "queued",
+              "type": "string"
+            },
+            {
+              "const": "unknown_recipient",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "retired": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "sessionKey"
+      ],
+      "properties": {
+        "sessionKey": {
+          "type": "string"
+        },
+        "archivedAt": {
+          "type": "number"
+        },
+        "close": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "closed",
+                  "type": "string"
+                },
+                {
+                  "const": "not_running",
+                  "type": "string"
+                },
+                {
+                  "const": "closing",
+                  "type": "string"
+                },
+                {
+                  "const": "pending",
+                  "type": "string"
+                },
+                {
+                  "const": "skipped",
+                  "type": "string"
+                },
+                {
+                  "const": "refused",
+                  "type": "string"
+                }
+              ]
+            },
+            "pane": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "mux",
+                "id"
+              ],
+              "properties": {
+                "mux": {
+                  "type": "string"
+                },
+                "server": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            },
+            "tab": {
+              "anyOf": [
+                {
+                  "const": "closed",
+                  "type": "string"
+                },
+                {
+                  "const": "kept",
+                  "type": "string"
+                }
+              ]
+            },
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

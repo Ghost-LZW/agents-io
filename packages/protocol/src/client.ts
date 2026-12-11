@@ -50,6 +50,8 @@ import {
   SessionAskFields,
   SessionTellFields,
   SessionRetireFields,
+  SessionRoleHandoverFields,
+  DeliveryStatus,
 } from './reach.js';
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
@@ -642,8 +644,23 @@ export const ClientFrame = Type.Union([
     id: Type.String(),
     sessionKey: Type.String({ minLength: 1 }),
     role: Type.Union([Type.String(), Type.Null()]),
+    /**
+     * The role's card (feature `session.role.card`, SI-12), kept on the host per role, not per session: `scope`, one
+     * line saying what the role leads (at most 200 characters); `handoff`, a pointer to its handoff file. Absent: kept
+     * as it is; `null`: cleared. Changing them does not move the role. Ignored when `role` is null.
+     */
+    scope: Type.Optional(Type.Union([Type.String({ maxLength: 400 }), Type.Null()])),
+    handoff: Type.Optional(Type.Union([Type.String({ maxLength: 512 }), Type.Null()])),
     opId: Type.Optional(OpId),
   }),
+  /**
+   * Hand the owner's role `role` from the session holding it to `to` in one step (feature `session.role.handover`,
+   * docs/HOSTS.md §4.32b; INVARIANTS SI-12): the role moves to `to`; the old holder's live waits, listeners, queued
+   * items and the upstream of the sessions it dispatched follow to `to`; `to` gets one notice saying it holds the role
+   * and where the handoff is (`handoff`); then the old holder retires (put away, its tab closed). Who may: the owner, a
+   * host, or the session holding the role, for its own role. Value: `SessionRoleHandoverAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.role.handover'), id: Type.String(), ...SessionRoleHandoverFields, opId: Type.Optional(OpId) }),
   /**
    * What a session was started with and how it stands now (feature `session.info`, docs/HOSTS.md
    * §4.33; INVARIANTS SI-3, SI-6). Targets either a hosted session (`sessionKey`) or a native
@@ -1911,15 +1928,69 @@ export type SessionRenameAnswer = Static<typeof SessionRenameAnswer>;
 /** The longest role (`session.role.set`, feature `session.role`), in characters after cleaning. */
 export const SESSION_ROLE_MAX = 40;
 
-/** `session.role.set`'s answer (feature `session.role`, INVARIANTS SI-11): the session and the role it has now (absent after a clear). */
+/**
+ * A role's card (feature `session.role.card`, INVARIANTS SI-12), kept on the host per role label: what the role leads
+ * (`scope`, one line) and where its handoff is (`handoff`, a pointer such as `handoffs:xm.md@e594b28`). Every session
+ * given the role is sent it once.
+ */
+export const RoleCard = Type.Object(
+  {
+    scope: Type.Optional(Type.String()),
+    handoff: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type RoleCard = Static<typeof RoleCard>;
+
+/** `session.role.set`'s answer (feature `session.role`, INVARIANTS SI-11): the session and the role it has now (absent after a clear), with the role's card (`session.role.card`) when it has one. */
 export const SessionRoleAnswer = Type.Object(
   {
     sessionKey: Type.String(),
     role: Type.Optional(Type.String()),
+    card: Type.Optional(RoleCard),
   },
   { additionalProperties: true },
 );
 export type SessionRoleAnswer = Static<typeof SessionRoleAnswer>;
+
+/**
+ * `session.role.handover`'s answer (feature `session.role.handover`, INVARIANTS SI-12): the role, who held it
+ * (`from`; absent when nobody did and the role was only given), who holds it now (`to`), what followed to `to`
+ * (`moved`: waits the old holder was waiting with, listeners on it, items queued for it or held for the role,
+ * sessions whose upstream it was), the notice `to` was given (`notice.itemId`, `notice.delivery`), and the old
+ * holder's retire (`retired`: when it was put away, what happened to its tab).
+ */
+export const SessionRoleHandoverAnswer = Type.Object(
+  {
+    role: Type.String(),
+    from: Type.Optional(Type.String()),
+    to: Type.String(),
+    handoff: Type.Optional(Type.String()),
+    moved: Type.Object(
+      {
+        waits: Type.Integer({ minimum: 0 }),
+        listeners: Type.Integer({ minimum: 0 }),
+        items: Type.Integer({ minimum: 0 }),
+        children: Type.Array(Type.String()),
+      },
+      { additionalProperties: true },
+    ),
+    card: Type.Optional(RoleCard),
+    notice: Type.Object({ itemId: Type.Optional(Type.String()), delivery: DeliveryStatus }, { additionalProperties: true }),
+    retired: Type.Optional(
+      Type.Object(
+        {
+          sessionKey: Type.String(),
+          archivedAt: Type.Optional(Type.Number()),
+          close: Type.Optional(SessionArchiveClose),
+        },
+        { additionalProperties: true },
+      ),
+    ),
+  },
+  { additionalProperties: true },
+);
+export type SessionRoleHandoverAnswer = Static<typeof SessionRoleHandoverAnswer>;
 
 const UnknownValue = Type.Literal('unknown');
 
@@ -2228,6 +2299,8 @@ export const SessionInfo = Type.Object({
   runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
   /** Feature `session.role` (SI-11): the role the owner gave the session (`session.role.set`); absent when none. */
   role: Type.Optional(Type.String()),
+  /** Feature `session.role.card` (SI-12): its role's card (scope, handoff pointer); absent when it has no role or the role no card. */
+  roleCard: Type.Optional(RoleCard),
   /**
    * Feature `session.upstream`: the session's direct upstream as notices resolve it (who waits on it,
    * its subagent parent, who dispatched it, else who started it), never a live CLI caller and never a

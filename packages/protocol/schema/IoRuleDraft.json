@@ -293,6 +293,25 @@
                 "additionalProperties": false,
                 "type": "object",
                 "required": [
+                  "kind",
+                  "role"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "role": {
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
                   "kind"
                 ],
                 "properties": {

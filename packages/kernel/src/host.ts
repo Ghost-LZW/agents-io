@@ -1103,7 +1103,7 @@ export class HostService implements HostFrames {
  * docs/HOSTS.md §4.30): the client frame `session.rename`, `SessionInfo.title` / `.titleSource`, `session.titled` in the
  * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `session.role` (SI-11; docs/HOSTS.md §4.32a): the client
  * frame `session.role.set` (owner or host), `SessionInfo.role`, `AgentReachEntry.role`, `session.role` in the log,
- * `KernelContext.sessions.setRole`, and `aio role`. `session.upstream`: `SessionInfo.upstream`, each session's direct upstream
+ * `KernelContext.sessions.setRole`, and `aio role`. `session.role.address` (SI-12; docs/HOSTS.md §4.32b): `role:<label>` as a `session.tell` / `session.ask` target, a rule's `{ kind: "agent", role }`, a binding's `session: { role }`, resolved to the role's live holder when delivered, held while none holds it. `session.role.handover` (SI-12): the `session.role.handover` frame (owner, host, or the holder itself) and `aio role handover`. `session.role.card` (SI-12): a role's scope and handoff pointer (`session.role.set { scope, handoff }`, `SessionInfo.roleCard`), sent to each session given the role. `session.upstream`: `SessionInfo.upstream`, each session's direct upstream
  * as notices resolve it (no principal id), so a display draws who leads whom to any depth. `host.status` (SR-1;
  * docs/HOSTS.md §4.25a): the client frame `status` (owner or host) says what the host archives by itself
  * (`sessionRetention`), `session.archived.reason` / `.why` on an archive it made, and `explain` answers it by its item id. `dispatches` (EX-9; docs/HOSTS.md §4.37):
@@ -1179,6 +1179,9 @@ export const FEATURES = [
   'session.history',
   'session.rename',
   'session.role',
+  'session.role.address',
+  'session.role.handover',
+  'session.role.card',
   'session.upstream',
   'host.status',
   'session.info',

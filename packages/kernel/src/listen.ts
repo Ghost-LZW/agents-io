@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
+  roleAddress,
+  roleOfAddress,
   LISTEN_KINDS,
   LETTER_KINDS,
   LISTEN_LIMITS,
@@ -79,6 +81,11 @@ export interface KernelListenDeps {
   db?: DatabaseSync;
   hub: Hub;
   waits: KernelWaits;
+  /**
+   * Feature `session.role.address` (SI-12): a role label as the role it is (cleaned) and the live session holding it
+   * now (`holder`, absent when none does); undefined when the label is no role (empty, too long).
+   */
+  resolveRole?(label: string): { role: string; holder?: string } | undefined;
   knownTarget(target: string): boolean;
   isSharedSession(target: string): boolean;
   targetInfo(target: string): TargetInfo | undefined;
@@ -338,6 +345,15 @@ export class KernelListen {
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
+    // A role address (SI-12): the session holding the role now; none: held for the role until one does.
+    const label = f.target !== 'owner' ? roleOfAddress(f.target) : undefined;
+    if (label !== undefined) {
+      const r = this.d.resolveRole?.(label);
+      if (!r) return ok({ delivery: 'unknown_recipient', reason: `${f.target} names no role (a role is a label of 1 to 40 characters)` } satisfies SessionTellResult);
+      if (r.holder === undefined) return this.tellHeld(origin, f, r.role);
+      const out = await this.tell(origin, { ...f, target: r.holder });
+      return out.ok ? ok({ ...(out.value as SessionTellResult), role: r.role, to: r.holder }) : out;
+    }
     const self = agentSessionOf(origin);
     const clientId = clientKeyIdOfOrigin(origin);
     // A letter's kind (`problem`): only a letter to the owner has one.
@@ -507,10 +523,57 @@ export class KernelListen {
   }
 
   /**
+   * A tell to a role nobody holds now (SI-12): queued on `role:<label>` and moved to the first session given the role
+   * (`session.role.set`, `session.role.handover`). An agent session, the owner or a host may; a client key or any
+   * other principal is refused.
+   */
+  private tellHeld(origin: Origin, f: SessionTellRequest, role: string): Outcome {
+    const self = agentSessionOf(origin);
+    if (clientKeyIdOfOrigin(origin) !== undefined) return fail('forbidden', 'a client key may only send letters to "owner"');
+    if (f.kind !== undefined) return fail('bad_request', `kind ${JSON.stringify(f.kind)} is for a letter to the owner (target "owner")`);
+    if (self !== undefined) {
+      if (f.from !== undefined && f.from !== self) return fail('forbidden', `session ${self} may not send tell as ${f.from}`);
+    } else if (!isHost(origin) && !isOwner(origin)) {
+      return fail('forbidden', `${origin.principal?.id ?? 'this connection'} may not leave a tell for the role ${JSON.stringify(role)} while nobody holds it`);
+    }
+    const target = roleAddress(role);
+    const enq = this.manager.enqueue({
+      target,
+      kind: 'tell',
+      expect: 'none',
+      from: self ?? f.from ?? madeBy(origin),
+      summary: f.line,
+      ...(f.body !== undefined ? { body: f.body } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
+      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+    });
+    if (!enq.ok) return this.refused(enq);
+    const res: SessionTellResult = {
+      delivery: 'queued',
+      itemId: enq.item.id,
+      queued: this.manager.pendingCount(target),
+      role,
+      reason: `no live session holds the role "${role}": held until one is given it`,
+    };
+    return ok(res);
+  }
+
+  /**
    * `session.ask`: send a request (`expect: "reply"`). Requires a waiter (`f.waiter`, or an active
-   * listener on `f.from` for `'answer'`), otherwise refused with `no_waiter`.
+   * listener on `f.from` for `'answer'`), otherwise refused with `no_waiter`. A role address (SI-12) asks the session
+   * holding the role now; nobody holding it is `unknown_recipient` (an ask needs a session to wait on: a tell is held).
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
+    const label = roleOfAddress(f.target);
+    if (label !== undefined) {
+      const r = this.d.resolveRole?.(label);
+      const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      if (!r) return ok({ delivery: 'unknown_recipient', requestId, reason: `${f.target} names no role (a role is a label of 1 to 40 characters)` } satisfies SessionAskResult);
+      if (r.holder === undefined)
+        return ok({ delivery: 'unknown_recipient', requestId, role: r.role, reason: `no live session holds the role "${r.role}" to ask; aio tell role:${r.role} leaves a notice held until one does` } satisfies SessionAskResult);
+      const out = await this.ask(origin, { ...f, target: r.holder });
+      return out.ok ? ok({ ...(out.value as SessionAskResult), role: r.role, to: r.holder }) : out;
+    }
     const self = agentSessionOf(origin);
     if (self !== undefined) {
       if (f.from !== undefined && f.from !== self) {
@@ -985,6 +1048,8 @@ export class KernelListen {
    * prompt, which one pane line cannot carry: for such a terminal it waits for `listen.next`.
    */
   private mayDeliverDirect(target: string, item: ListenItem): boolean {
+    // Held for a role nobody holds (SI-12): nothing to deliver to until it is moved to a holder.
+    if (target.startsWith('role:')) return false;
     const info = this.d.targetInfo(target);
     if (info?.observed !== true) return true;
     if (item.kind === 'timer') {

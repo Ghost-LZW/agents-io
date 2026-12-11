@@ -91,6 +91,12 @@ export interface IngressOptions {
    */
   lanes: (sessionKey: string, agent?: string, launch?: SessionLaunch) => Lane | Promise<Lane>;
   /**
+   * Feature `session.role.address` (SI-12): a delivery for a binding's `session: { role }` that no live session holds
+   * (its session key is the role address `role:<label>`): the host holds it for the role until one does. Without it
+   * the delivery is refused (`no_role_holder`). Never opens a session named after the role.
+   */
+  holdForRole?: (a: { role: string; on: RouteDelivery['on']; env: InboundEnvelope; origin: Origin; input: InputRecord }) => Promise<{ ok: true; itemId?: string } | { ok: false; code: string; message: string }> | { ok: true; itemId?: string } | { ok: false; code: string; message: string };
+  /**
    * A table delivery was refused by `lanes` (`LaneUnavailableError`): tell the
    * session and, for a `dispatch` delivery, the route (a `context` delivery was never
    * addressed to the agent, so nothing is said there). Errors it throws are
@@ -859,6 +865,15 @@ export class Ingress {
   /** One table delivery: a turn, a context record, or a digest item. */
   private async deliverOwn(d: RouteDelivery, env: InboundEnvelope, origin: Origin, input: InputRecord): Promise<DeliveryOutcome> {
     const base = { bindingId: d.bindingId, source: d.source, on: d.on, sessionKey: d.sessionKey, ...(d.agent ? { agent: d.agent } : {}), inputId: input.inputId };
+    if (d.sessionKey.startsWith('role:')) {
+      // A role nobody holds now: held for it (SI-12), never a session of that name.
+      const role = d.sessionKey.slice('role:'.length);
+      const h = this.o.holdForRole
+        ? await this.o.holdForRole({ role, on: d.on, env, origin, input })
+        : { ok: false as const, code: 'no_role_holder', message: `no live session holds the role ${JSON.stringify(role)}` };
+      if (h.ok) return { ...base, result: { ok: true, disposition: 'queued' } };
+      return { ...base, result: { ok: false, reason: h.code, message: h.message }, unavailable: { code: h.code, message: h.message } };
+    }
     if (d.on === 'digest' && this.o.watches && d.digest) {
       const w = await this.o.watches.deliverDigest(
         { rule: `${d.source}:${d.bindingId}`, sessionKey: d.sessionKey, digest: d.digest, source: sourceOf(d.match), ...(d.note !== undefined ? { note: d.note } : {}) },
