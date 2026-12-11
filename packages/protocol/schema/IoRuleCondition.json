@@ -82,6 +82,18 @@
           {
             "const": "problem",
             "type": "string"
+          },
+          {
+            "anyOf": [
+              {
+                "const": "maintenance",
+                "type": "string"
+              },
+              {
+                "const": "ready",
+                "type": "string"
+              }
+            ]
           }
         ]
       }

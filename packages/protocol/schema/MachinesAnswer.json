@@ -39,8 +39,38 @@
               {
                 "const": "away",
                 "type": "string"
+              },
+              {
+                "const": "maintenance",
+                "type": "string"
               }
             ]
+          },
+          "maintenance": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "why",
+              "by",
+              "at"
+            ],
+            "properties": {
+              "why": {
+                "minLength": 1,
+                "maxLength": 500,
+                "type": "string"
+              },
+              "until": {
+                "type": "number"
+              },
+              "by": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "at": {
+                "type": "number"
+              }
+            }
           },
           "connectionState": {
             "anyOf": [

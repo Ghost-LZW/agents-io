@@ -40,6 +40,10 @@
         {
           "const": "notice",
           "type": "string"
+        },
+        {
+          "const": "machine",
+          "type": "string"
         }
       ]
     },
@@ -252,6 +256,29 @@
     "durationMs": {
       "minimum": 0,
       "type": "integer"
+    },
+    "machine": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "machineState": {
+      "anyOf": [
+        {
+          "const": "maintenance",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "type": "string"
+        }
+      ]
+    },
+    "affected": {
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
     },
     "delegationChain": {
       "type": "array",

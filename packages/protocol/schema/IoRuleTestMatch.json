@@ -83,6 +83,10 @@
                 "type": "string"
               },
               {
+                "const": "affected",
+                "type": "string"
+              },
+              {
                 "const": "default_answer",
                 "type": "string"
               },

@@ -65,6 +65,10 @@
           {
             "const": "notice",
             "type": "string"
+          },
+          {
+            "const": "machine",
+            "type": "string"
           }
         ]
       }
@@ -151,6 +155,18 @@
               {
                 "const": "problem",
                 "type": "string"
+              },
+              {
+                "anyOf": [
+                  {
+                    "const": "maintenance",
+                    "type": "string"
+                  },
+                  {
+                    "const": "ready",
+                    "type": "string"
+                  }
+                ]
               }
             ]
           }
@@ -288,6 +304,19 @@
                   },
                   "sessionKey": {
                     "minLength": 1,
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "affected",
                     "type": "string"
                   }
                 }
