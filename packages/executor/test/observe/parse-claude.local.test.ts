@@ -155,6 +155,7 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       'text: I can\'t help with that.',
       "text final: I can't help with that.",
       'usage',
+      "notice blocked: the reply blocked by the model's usage policy",
       'turn.completed o:p-0203 failed refusal',
     ]);
   });

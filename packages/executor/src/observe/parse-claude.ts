@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { claudeFullSizes, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
+import { claudeFullSizes, claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, claudeSubagentDetail, claudeTaskNotification, clipText, displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, notificationRun, oneLine, planSteps, preview, REPORT_CLIP, resultPreviewText } from '@agents-io/harness-claude-code';
+import { blockedNotice, clipCompactionSummary, parseModelContextWindow, peerBodyOf, peerMessageOf, type Body, type ContentBlock, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSender, type ItemSummary, type PeerMessage, type RequestQuestion } from '@agents-io/protocol';
 import { observedEnd } from './end.js';
 import { promptImages, type PromptImage, type PutBlob } from './prompt-images.js';
 
@@ -292,6 +292,15 @@ interface Turn {
   /** Latest non-synthetic assistant message's single-call context occupancy paired atomically with its explicit window limit & source (never guessed) and timestamp. */
   lastContext?: ContextUsage;
   apiError?: string;
+  /** The turn's API error is a refusal (Claude Code gave up on a refused message): it fails as `refusal`. */
+  refusalError?: boolean;
+  /** A refusal of this turn was told (`notice` `blocked`): Claude Code's retry of it is the same refusal. */
+  refusalTold?: boolean;
+  /**
+   * The model's provider refused a message of this turn and what Claude Code does about it is not known yet: it goes
+   * on once, falls back to another model, or gives up. Told when one of those shows (`refusal`).
+   */
+  refused?: { kind?: string; reason?: string };
   lastStop?: string | null;
   /** Files this turn changed so far, path → +/- lines (`diff.updated` sends the whole set each time). */
   diff?: Map<string, { added: number; removed: number }>;
@@ -421,6 +430,7 @@ export class ClaudeTranscriptParser {
           this.complete('completed', undefined, typeof v.durationMs === 'number' ? v.durationMs : undefined);
         }
         else if (v.subtype === 'compact_boundary') this.compaction(v, true);
+        else if (typeof v.subtype === 'string' && v.subtype.startsWith('model_refusal_')) this.refusalSystem(v);
         break;
       case 'attachment':
         this.onAttachment(v);
@@ -470,7 +480,7 @@ export class ClaudeTranscriptParser {
   idle(): HarnessEvent[] {
     this.out = [];
     this.ts = (this.o.now ?? Date.now)();
-    if (!this.timed && this.turn && this.tools.size === 0 && this.turn.lastStop === 'end_turn') this.complete('completed');
+    if (!this.timed && this.turn && this.tools.size === 0 && (this.turn.lastStop === 'end_turn' || this.turn.lastStop === 'refusal')) this.complete('completed');
     return this.out;
   }
 
@@ -500,7 +510,8 @@ export class ClaudeTranscriptParser {
     switch (u.k) {
       case 'results':
         this.flush();
-        for (const b of u.blocks) this.result(b, v);
+        // The line's record of a denial (`toolDenialKind`, `permissionDecision`) is its result's when it holds only one.
+        for (const b of u.blocks) this.result(b, v, u.blocks.length === 1);
         if (u.interrupted) this.complete('interrupted');
         return;
       case 'interrupted':
@@ -635,10 +646,18 @@ export class ClaudeTranscriptParser {
       const said = textOf(m.content).text;
       const msg = oneLine((said ?? '').split('\n')[0] || `API error${typeof v.error === 'string' ? `: ${v.error}` : ''}`, 300);
       turn.apiError = msg;
+      // Claude Code gave up on a refused message ("API Error: … safeguards flagged this message"): the block says it.
+      if (m.stop_reason === 'refusal' || typeof v.refusedMessageId === 'string') {
+        turn.refusalError = true;
+        this.refusal(turn, 'stopped', { reason: (said ?? '').split('\n\n')[0] || msg });
+        return;
+      }
       this.emit({ t: 'notice', code: 'other', message: msg });
       return;
     }
     turn.apiError = undefined;
+    // A message after a refusal that is not refused again: Claude Code went on by itself (once, or with another model).
+    if (turn.refused && m.stop_reason !== 'refusal' && m.model !== '<synthetic>') this.refusal(turn, 'wentOn');
     const msgId = String(m.id ?? v.uuid);
     if (this.pending && this.pending.msgId !== msgId) this.flush();
     if (m.usage && typeof m.usage === 'object') {
@@ -687,7 +706,36 @@ export class ClaudeTranscriptParser {
       }
     });
     if (m.stop_reason !== undefined) turn.lastStop = m.stop_reason;
-    if (m.stop_reason === 'refusal') this.complete('failed', { code: 'refusal', retryable: false });
+    // The model's provider refused this message. Claude Code may go on once, or with another model, or give up (the
+    // lines after it say which); the turn ends where its lines say, failed `refusal` if nothing came after.
+    if (m.stop_reason === 'refusal' && !turn.refusalTold) {
+      turn.refused ??= claudeRefusalDetails(m);
+      // A transcript that writes no turn's end (older Claude Code, which never went on after a refusal): it ends here.
+      if (!this.timed) this.complete('failed', { code: 'refusal', retryable: false });
+    }
+  }
+
+  /** The turn's refusal, told once with how it ended: Claude Code went on by itself, or the turn stopped on it. */
+  private refusal(turn: Turn, how: 'wentOn' | 'stopped', more: { kind?: string; reason?: string } = {}): void {
+    if (turn.refusalTold) return;
+    turn.refusalTold = true;
+    const was = turn.refused ?? {};
+    turn.refused = undefined;
+    this.flush();
+    this.emit(blockedNotice({ by: 'policy', what: 'reply', ...was, ...more, ...(how === 'wentOn' ? { remedy: 'none' as const, wentOn: true as const } : { stopped: true as const }) }));
+  }
+
+  /** A `system` `model_refusal_*` line: another model answers (the harness went on), or Claude Code gave up. */
+  private refusalSystem(v: Line): void {
+    const b = claudeRefusalSystem(v);
+    if (!b || !this.turn) return;
+    const more = { ...(b.kind ? { kind: b.kind } : {}), ...(b.reason ? { reason: b.reason } : {}) };
+    // Gave up with nothing to say: its synthetic error line, next, says it (or the turn's end does).
+    if (b.wentOn !== true && !b.reason) {
+      if (!this.turn.refusalTold) this.turn.refused = { ...this.turn.refused, ...more };
+      return;
+    }
+    this.refusal(this.turn, b.wentOn === true ? 'wentOn' : 'stopped', more);
   }
 
   // ---------- pieces ----------
@@ -745,7 +793,7 @@ export class ClaudeTranscriptParser {
     if (steps) this.emit({ t: 'plan.updated', steps });
   }
 
-  private result(b: Line, v: Line): void {
+  private result(b: Line, v: Line, single = false): void {
     this.results += 1;
     if (!this.turn) return;
     const id = String(b.tool_use_id);
@@ -773,15 +821,19 @@ export class ClaudeTranscriptParser {
       itemDetail(known?.name ?? '', known?.input, v.toolUseResult, this.o.cwd, !isError) ??
       claudeSubagentDetail(known?.name ?? '', known?.input, v.toolUseResult, text, isError);
     const full = claudeFullSizes(known?.name ?? '', known?.input, known?.item.inputSummary, { text, cut: p.truncated });
+    // Claude Code's side blocked the call (a deny rule, its safety check, auto mode, a hook, the sandbox): it never ran.
+    const raw = textOf(b.content, 'tool').text ?? (typeof v.toolUseResult === 'string' ? v.toolUseResult : '');
+    const block = isError ? claudeToolBlock({ text: raw, isError, ...(single ? { denialKind: v.toolDenialKind, decision: v.permissionDecision } : {}) }) : undefined;
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
-      status: isError ? 'failed' : 'completed',
+      status: isError ? (block && block.by !== 'sandbox' ? 'declined' : 'failed') : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(resultMedia.length ? { media: resultMedia } : {}),
       ...(detail ? { detail } : {}),
       ...(full ? { full } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
+    if (block) this.emit(blockedNotice({ ...block, what: 'tool', itemId: id, title: item.title }), id);
     if (detail?.kind === 'subagent' && (detail as { background?: true }).background && !isError) this.rememberSubagent(id, item);
     if (!isError && known?.name === 'AskUserQuestion') {
       this.emitClaudeQuestionAnswer(id, known.input, b.content, v.toolUseResult);
@@ -980,7 +1032,10 @@ export class ClaudeTranscriptParser {
     const whole = usage || durationMs !== undefined ? { ...(usage ? { usage } : {}), ...(durationMs !== undefined ? { durationMs } : {}) } : undefined;
     const context = t.lastContext;
     if (whole || context) this.emit({ t: 'usage', usage: whole ?? {}, ...(context ? { context } : {}) });
-    if (status === 'completed' && t.apiError) (status = 'failed'), (error = { code: 'api_error', retryable: false, message: t.apiError });
+    if (status === 'completed' && t.apiError) (status = 'failed'), (error = { code: t.refusalError ? 'refusal' : 'api_error', retryable: false, message: t.apiError });
+    // Its last message was refused and nothing came after it.
+    else if (status === 'completed' && t.lastStop === 'refusal') (status = 'failed'), (error = { code: 'refusal', retryable: false });
+    if (t.refused) this.refusal(t, 'stopped');
     const end = observedEnd(status, t.lastStop);
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}), ...(end ? { end } : {}) });
     this.turn = undefined;

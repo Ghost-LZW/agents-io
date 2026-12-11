@@ -31,3 +31,4 @@ export {
   type CodexVersionPolicy,
 } from './version.js';
 export { recordTransport, type TranscriptTap } from './record.js';
+export { CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from './blocked.js';

@@ -1,0 +1,5 @@
+{"scenario": "blocked-while-turn-runs", "description": "A block the turn will end on is a reason at once, but while its turn runs the session is working.", "invariants": ["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"body":{"t":"input.admitted","inputId":"i1","disposition":"new_turn"}}}}
+{"emit":{"end":"log","event":{"ts":1001,"body":{"t":"turn.started","turnId":"t1","inputIds":["i1"],"replyRoute":null}}}}
+{"emit":{"end":"log","event":{"ts":1500,"turnId":"t1","body":{"t":"notice","code":"blocked","message":"the reply blocked by the model's usage policy","blocked":{"by":"policy","what":"reply","remedy":"rephrase","stopped":true}}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"working","reasons":[{"kind":"blocked","by":"policy","turnId":"t1","since":1500}],"since":1000,"seq":3,"turnId":"t1"}}}

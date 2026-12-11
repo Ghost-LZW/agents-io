@@ -1,0 +1,6 @@
+{"scenario": "blocked-stops-turn", "description": "A block the turn ended on (a notice blocked with stopped) asks for the person once the turn is over: needs_you, with the blocked reason before the failure.", "invariants": ["LN-11"]}
+{"emit":{"end":"log","event":{"ts":1000,"body":{"t":"input.admitted","inputId":"i1","disposition":"new_turn"}}}}
+{"emit":{"end":"log","event":{"ts":1001,"body":{"t":"turn.started","turnId":"t1","inputIds":["i1"],"replyRoute":null}}}}
+{"emit":{"end":"log","event":{"ts":1500,"turnId":"t1","body":{"t":"notice","code":"blocked","message":"the reply blocked by the model's usage policy","blocked":{"by":"policy","what":"reply","remedy":"rephrase","stopped":true}}}}}
+{"emit":{"end":"log","event":{"ts":2000,"body":{"t":"turn.completed","turnId":"t1","status":"failed","error":{"code":"refusal","retryable":false}}}}}
+{"expect":{"end":"attention","exact":true,"match":{"state":"needs_you","reasons":[{"kind":"blocked","by":"policy","turnId":"t1","since":1500},{"kind":"failed","turnId":"t1","code":"refusal","since":2000}],"since":2000,"seq":4}}}

@@ -1,5 +1,7 @@
 import { isAbsolute, relative } from 'node:path';
+import { CODEX_POLICY_ERRORS, codexOutputBlock, codexSandboxed } from '@agents-io/harness-codex';
 import {
+  blockedNotice,
   clipCompactionSummary,
   peerMessageOf,
   type Body,
@@ -483,6 +485,12 @@ function extractAgentText(item: Line): string {
 export class CodexTranscriptParser {
   private turn: CodexTurn | undefined;
   private model = '';
+  /** The turn's commands run in a sandbox (`turn_context.sandbox_policy`): only then is an EPERM the sandbox's. */
+  private sandboxed: boolean | undefined;
+  /** The calls a block was told for (feature `notice.blocked`): an item and the model wire's output say it once. */
+  private readonly told = new Set<string>();
+  /** The model wire's calls by call id: what a rejected one was (`response_item`). */
+  private readonly calls = new Map<string, string>();
   /** Active compaction boundary being assembled across `compacted`, `context_compacted`, and `ContextCompaction` in any order. */
   private activeCompaction:
     | {
@@ -566,14 +574,19 @@ export class CodexTranscriptParser {
 
     switch (v.type) {
       case 'turn_context':
-      case 'thread_settings_applied':
+      case 'thread_settings_applied': {
         if (typeof v.payload?.model === 'string' && v.payload.model) this.model = v.payload.model;
+        const sb = v.payload?.sandbox_policy;
+        const sandboxed = codexSandboxed(typeof sb === 'string' ? sb : sb?.type ?? sb?.mode ?? v.payload?.sandbox_mode);
+        if (sandboxed !== undefined) this.sandboxed = sandboxed;
         break;
+      }
       case 'compacted':
         this.onCompactedLine(v.payload as Line | undefined, ord);
         break;
       case 'response_item':
         this.cacheResponseQuestion(v.payload as Line | undefined);
+        this.responseCall(v.payload as Line | undefined);
         break;
       case 'event_msg':
         this.onEventMsg(v.payload as Line | undefined, ord);
@@ -638,7 +651,11 @@ export class CodexTranscriptParser {
         const durationMs = typeof p.duration_ms === 'number' ? p.duration_ms : undefined;
         if (err) {
           const msg = typeof err === 'string' ? err : typeof err.message === 'string' ? err.message : 'turn failed';
-          this.complete('failed', { code: typeof err.code === 'string' ? err.code : 'turn_error', retryable: false, message: oneLine(msg, 300) }, durationMs);
+          const info = err.codex_error_info ?? err.codexErrorInfo;
+          const code = typeof err.code === 'string' ? err.code : typeof info === 'string' ? info : info && typeof info === 'object' ? (Object.keys(info)[0] ?? 'turn_error') : 'turn_error';
+          // The model's provider refused (Codex's policy errors): feature `notice.blocked`.
+          if (CODEX_POLICY_ERRORS.has(code)) this.emit(blockedNotice({ by: 'policy', what: 'reply', kind: code, reason: msg, stopped: true }));
+          this.complete('failed', { code, retryable: false, message: oneLine(msg, 300) }, durationMs);
         } else {
           this.complete('completed', undefined, durationMs);
         }
@@ -883,6 +900,7 @@ export class CodexTranscriptParser {
             : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
+        if (isError) this.block(codexOutputBlock(out, { sandboxed: this.sandboxed === true }), itemId, summary.title);
         return;
       }
       case 'FileChange': {
@@ -1015,6 +1033,10 @@ export class CodexTranscriptParser {
           ...(p.truncated ? { full: { result: Buffer.byteLength(rawOut, 'utf8') } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
+        if (isError) {
+          const said = Array.isArray(item.result?.content) ? (item.result.content as Line[]).filter((c) => typeof c?.text === 'string').map((c) => c.text as string).join('\n') : rawOut;
+          this.block(codexOutputBlock(said), itemId, summary.title);
+        }
         return;
       }
       case 'ImageView': {
@@ -1100,6 +1122,44 @@ export class CodexTranscriptParser {
       default:
         return;
     }
+  }
+
+  /** A block Codex's side made (feature `notice.blocked`), once per call. */
+  private block(b: ReturnType<typeof codexOutputBlock>, itemId: string, title: string): void {
+    if (!b || !this.turn || this.told.has(itemId)) return;
+    this.told.add(itemId);
+    if (this.told.size > 256) this.told.delete(this.told.values().next().value!);
+    this.emit(blockedNotice({ ...b, what: 'tool', itemId, title }), itemId);
+  }
+
+  /**
+   * The model wire's calls and outputs (`response_item`), for what no `item_completed` says: a command Codex's auto
+   * review or exec policy rejected before it ran (`exec_command failed …: CreateProcess { message: "Rejected(…)" }`)
+   * has no `CommandExecution` item. The call names the command.
+   */
+  private responseCall(payload: Line | undefined): void {
+    if (!payload || typeof payload !== 'object') return;
+    const callId = typeof payload.call_id === 'string' && payload.call_id ? payload.call_id : undefined;
+    if (!callId) return;
+    if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+      let cmd: string | undefined;
+      if (typeof payload.arguments === 'string') {
+        try {
+          const a = JSON.parse(payload.arguments) as Line;
+          cmd = typeof a?.cmd === 'string' ? a.cmd : typeof a?.command === 'string' ? a.command : Array.isArray(a?.command) ? (a.command as unknown[]).join(' ') : undefined;
+        } catch {}
+      }
+      const name = typeof payload.name === 'string' ? payload.name : 'tool';
+      this.calls.set(callId, cmd ? `Bash: ${oneLine(stripShellWrapper(cmd), 80)}` : name);
+      if (this.calls.size > 256) this.calls.delete(this.calls.keys().next().value!);
+      return;
+    }
+    if (payload.type !== 'function_call_output' && payload.type !== 'custom_tool_call_output') return;
+    const out = typeof payload.output === 'string' ? payload.output : Array.isArray(payload.output) ? (payload.output as Line[]).map((o) => (typeof o?.text === 'string' ? o.text : '')).join('\n') : '';
+    if (!/Rejected\(/.test(out)) return;
+    const named = /exec_command failed for `([^`]+)`/.exec(out)?.[1];
+    const title = named ? `Bash: ${oneLine(stripShellWrapper(named), 80)}` : (this.calls.get(callId) ?? 'exec');
+    this.block(codexOutputBlock(out), callId, title);
   }
 
   private cacheResponseQuestion(payload: Line | undefined): void {

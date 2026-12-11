@@ -1,4 +1,4 @@
-import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
+import { blockedNotice, PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult, type TurnEnd } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -306,6 +306,8 @@ export class AcpSession implements HarnessSession {
           // The prompt's own usage when the agent reports it, else its last usage update.
           if (res.usage !== undefined && res.usage !== null) t.usage = res.usage;
           const o = turnOutcome(res.stopReason);
+          // The agent refused to go on (`stopReason: "refusal"`): its model's provider, as far as ACP says (feature `notice.blocked`).
+          if (res.stopReason === 'refusal') this.emit(blockedNotice({ by: 'policy', what: 'reply', stopped: true }), { turnId: t.turnId });
           this.finish(t, o.status, o.error, o.end);
         },
         (err: unknown) => {

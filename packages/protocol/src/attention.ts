@@ -9,7 +9,8 @@ import { V } from './common.js';
  */
 
 /**
- * - `needs_you`: a person is asked something (an open request whose resolver is `human`).
+ * - `needs_you`: a person is asked something (an open request whose resolver is `human`), or the
+ *   last turn ended because the harness's side blocked it (`blocked`) and nothing runs or waits.
  * - `working`: a turn runs, inputs wait for one, or the harness says it is stalled.
  * - `failed`: the last turn failed, and nothing runs or waits.
  * - `idle`: none of these.
@@ -37,6 +38,12 @@ export const AttentionReason = Type.Union([
    * Only that turn's own `turn.completed` says how it ended: a late or repeated one changes nothing.
    */
   Type.Object({ kind: Type.Literal('failed'), turnId: Type.String(), code: Type.Optional(Type.String()), since: Type.Number() }),
+  /**
+   * The harness's side blocked something (a `notice` with code `blocked`, feature `notice.blocked`)
+   * and the agent started no step after it: who (`by`), its turn, until the next turn starts. While
+   * that turn still runs the session is `working`; once it ended on the block, `needs_you`.
+   */
+  Type.Object({ kind: Type.Literal('blocked'), by: Type.String(), turnId: Type.Optional(Type.String()), since: Type.Number() }),
   /** The last `session.state` said `stalled`, until another state or a turn starts or ends. */
   Type.Object({ kind: Type.Literal('stalled'), since: Type.Number() }),
   /**
@@ -49,7 +56,7 @@ export type AttentionReason = Static<typeof AttentionReason>;
 
 export const Attention = Type.Object({
   state: AttentionState,
-  /** Requests first (in the order they were put to a person), then `failed`, `stalled`, `queued`. */
+  /** Requests first (in the order they were put to a person), then `blocked`, `failed`, `stalled`, `queued`. */
   reasons: Type.Array(AttentionReason),
   /** When the session entered `state` (the `ts` of the event that moved it there); 0 while no event has. */
   since: Type.Number(),

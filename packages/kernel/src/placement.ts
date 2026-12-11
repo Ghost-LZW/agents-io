@@ -221,6 +221,9 @@ export function resolveSessionState(input: {
   if (input.state === 'running') {
     return { phase: 'running', reason: 'turn_active', ...pickAt(input.attention?.state === 'working' ? attSince : undefined) };
   }
+  // The last turn ended because the harness's side blocked it (`notice.blocked`): the person is the one to act.
+  const blocked = input.attention?.state === 'needs_you' ? input.attention.reasons.find((r) => r.kind === 'blocked') : undefined;
+  if (blocked) return { phase: 'waiting', reason: 'blocked', ...pickAt(blocked.since > 0 ? blocked.since : attSince) };
   if (input.state === 'error' || input.attention?.state === 'failed') {
     const failedReason = input.attention?.reasons.find((r) => r.kind === 'failed');
     const code = failedReason && 'code' in failedReason && typeof failedReason.code === 'string' && failedReason.code ? failedReason.code : 'turn_failed';

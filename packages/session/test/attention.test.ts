@@ -12,7 +12,7 @@ import { draft } from './helpers.js';
  * the conformance scenario format (docs/design/conformance-fixtures §3): the files of
  * `packages/testkit/conformance/scenarios/attention/`, each a header, a session's log as `emit` lines
  * at the `log` end (SessionEvent bodies with `ts` and, where they matter, `visibility`, `durability`,
- * `audience`, `level`, `turnId`, `itemId`; the log stamps the rest, `seq` included), and one exact
+ * `audience`, `level`, `turnId`, `itemId`, `parentItemId`; the log stamps the rest, `seq` included), and one exact
  * `expect` at the `attention` end: the attention after the last of them.
  */
 
@@ -25,6 +25,7 @@ interface FixtureEvent {
   level?: SessionEvent['level'];
   turnId?: string;
   itemId?: string;
+  parentItemId?: string;
 }
 interface Fixture {
   scenario: Scenario;
@@ -48,7 +49,7 @@ function load(file: string): Fixture {
   return { scenario, description: scenario.header.description, input, expected: expected! };
 }
 const KEY = 's';
-const ENTRY_KEYS = new Set(['ts', 'body', 'visibility', 'durability', 'audience', 'level', 'turnId', 'itemId']);
+const ENTRY_KEYS = new Set(['ts', 'body', 'visibility', 'durability', 'audience', 'level', 'turnId', 'itemId', 'parentItemId']);
 
 const tmp = mkdtempSync(join(tmpdir(), 'aio-attention-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -63,6 +64,7 @@ function draftOf(e: FixtureEvent): EventDraft {
     ...(e.visibility !== undefined ? { visibility: e.visibility } : {}),
     ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
     ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+    ...(e.parentItemId !== undefined ? { parentItemId: e.parentItemId } : {}),
     body: e.body,
   };
 }

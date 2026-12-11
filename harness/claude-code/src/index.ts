@@ -30,6 +30,7 @@ export * from './subagent.js';
 export * from './media.js';
 export type * from './types.js';
 export * from './tui.js';
+export { claudeRefusalDetails, claudeRefusalSystem, claudeToolBlock, type ClaudeToolBlockInput } from './blocked.js';
 export { claudeTuiTakeover, type ClaudeTuiSettings } from './takeover.js';
 export { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
 export {
