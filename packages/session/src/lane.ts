@@ -4,6 +4,7 @@ import {
   checkCompactedBody,
   checkLaunchRecord,
   classifyRequestRisk,
+  nextBoundDeclaration,
   routeKey,
   type AgentResolver,
   type BodyOf,
@@ -461,8 +462,6 @@ export interface LaneOptions {
    * only a `session.bound.observe` the harness sends while the lane is open counts.
    */
   observable?: boolean;
-  /** True when the host drives this session (including a driven pane session temporarily following a hand-opened terminal). */
-  hosted?: boolean;
   /**
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
@@ -970,12 +969,13 @@ export class Lane {
       if (snap.seq > 0) this.hydrateFast(snap);
       else this.observeDecl = null;
     }
-    // An observed (hand-opened) terminal session's turn is owned by that terminal, never settled
+    // A turn a terminal a person opened runs (the binding that holds the session declares one agents-io
+    // did not start, whoever started the session: decision 68) is that terminal's, never settled
     // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
     // when the transcript says so (or `process_exited` if the terminal exited). The lane holds it as
     // the turn it held before the restart, adopted: what was queued behind it waits for its end.
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
-    if (snap.turn && !o.hosted && observed !== null && observed.origin !== 'pane') {
+    if (snap.turn && observed !== null && observed.origin !== 'pane') {
       this.turn = this.adoptedTurn(snap.turn.turnId, snap.turn.inputIds, snap.turn);
       // One typed in the terminal (no input of the lane's): a turn the agent runs by itself (IN-10).
       if (!snap.turn.inputIds.length) this.turn.unstarted = 'foreign';
@@ -997,6 +997,7 @@ export class Lane {
     this.ctxSeen = { ...ctx.ctxSeen };
     this.awayToldBefore = ctx.awayToldBefore;
     this.observeDecl = this.o.observable ? ctx.observeDecl : null;
+    this.observeGen = this.o.observable ? ctx.observeGen : undefined;
     for (const p of ctx.people) {
       this.people.set(`${p.channel}\u0000${p.userId}`, p);
     }
@@ -2183,6 +2184,8 @@ export class Lane {
    * log once and then kept from the harness's events; `null` for any other session.
    */
   private observeDecl: ObserveDeclaration | null | undefined;
+  /** The binding generation that declared `observeDecl`. */
+  private observeGen: number | undefined;
 
   /** Whether `requestId` is currently live and awaiting resolution in this lane. */
   hasPendingRequest(requestId: string): boolean {
@@ -2222,9 +2225,17 @@ export class Lane {
   private observeDeclaration(): ObserveDeclaration | null {
     if (this.observeDecl === undefined) {
       this.observeDecl = null;
-      if (this.o.observable) for (const e of this.o.hub.log.read(this.sessionKey, 0)) if (e.body.t === 'session.bound' && e.body.observe) this.observeDecl = e.body.observe;
+      if (this.o.observable) for (const e of this.o.hub.log.read(this.sessionKey, 0)) if (e.body.t === 'session.bound') this.foldBound(e.generation, e.body.observe);
     }
     return this.observeDecl;
+  }
+
+  /** What the binding that holds the session declares, after a `session.bound` of `generation` (`nextBoundDeclaration`, decision 68). */
+  private foldBound(generation: number, observe: ObserveDeclaration | undefined): void {
+    const cur = this.observeDecl ? { observe: this.observeDecl, ...(this.observeGen !== undefined ? { generation: this.observeGen } : {}) } : undefined;
+    const next = nextBoundDeclaration(cur, generation, observe);
+    this.observeDecl = next?.observe ?? null;
+    this.observeGen = next?.generation;
   }
 
   /**
@@ -3550,7 +3561,8 @@ export class Lane {
   private onHarnessEvent(e: HarnessEvent, gen: number): void | Promise<void> {
     const b = e.body;
     const t = this.turn;
-    if (b.t === 'session.bound' && b.observe) this.observeDecl = b.observe;
+    // A binding without a declaration before anything was read: the log, read when first needed, has it.
+    if (b.t === 'session.bound' && (b.observe !== undefined || this.observeDecl !== undefined)) this.foldBound(gen, b.observe);
     // A message typed in while a turn ran there (IN-11): its events are settled apart from that turn's.
     const of = 'turnId' in b && typeof b.turnId === 'string' ? b.turnId : e.turnId;
     if (this.ahead && of === this.ahead.id) return this.onAheadEvent(e, gen);

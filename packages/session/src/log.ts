@@ -177,6 +177,8 @@ export interface LaneContextSnapshot {
   people: Participant[];
   awayToldBefore: boolean;
   observeDecl: ObserveDeclaration | null;
+  /** The binding generation that declared `observeDecl` (absent: an older record, older than any binding). */
+  observeGen?: number;
   turnStart: { turnId: string; seq: number } | null;
   lastTurnStartSeq: number;
 }

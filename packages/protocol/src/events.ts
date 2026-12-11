@@ -328,6 +328,31 @@ export const ObserveDeclaration = Type.Object(
 );
 export type ObserveDeclaration = Static<typeof ObserveDeclaration>;
 
+/** The terminal declaration a session goes by, with the binding generation that declared it. */
+export interface BoundDeclaration {
+  observe: ObserveDeclaration;
+  generation: number;
+}
+
+/**
+ * The declaration a session goes by after a `session.bound` of binding `generation` (decision 68):
+ * the binding that holds the session says what it physically allows, whoever started it. One that
+ * declares a terminal replaces the declaration; one that declares none clears it when it is a later
+ * binding (the session was opened again without a terminal, e.g. a session a person resumed by hand
+ * that the host resumes headless), never when it is the same binding announcing its native id beside
+ * its declaration. `cur.generation` undefined (a record from before generations were kept) counts as
+ * older than any binding.
+ */
+export function nextBoundDeclaration(
+  cur: { observe: ObserveDeclaration; generation?: number } | undefined,
+  generation: number,
+  observe: ObserveDeclaration | undefined,
+): BoundDeclaration | undefined {
+  if (observe) return { observe, generation };
+  if (cur === undefined || cur.generation === undefined || generation > cur.generation) return undefined;
+  return { observe: cur.observe, generation: cur.generation };
+}
+
 /**
  * Where `ContextUsage.limit` came from (feature `session.context.limit`, INVARIANTS SI-8):
  * - `"harness"`: explicitly reported by this session's harness / SDK / transcript (e.g. Claude SDK `modelUsage.contextWindow`, Codex `model_context_window`, agy `context_window`).

@@ -1022,7 +1022,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
         pendingSet.delete(`${sk}/${rid}`);
         return { ok: true };
       },
-      isOwnerObservedSession: () => false,
+      isOwnerScreenSession: () => false,
       agentOf: (sk) => (sk === 's:th' ? 'th' : 'main'),
       channelFor: (r) => (channelReady && r.channel === 'boot-ch' ? { adapter: bootChannel, account: 'default' } : undefined),
       configuredAccounts: () => ['default'],
@@ -1201,7 +1201,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
         hub,
         hasPendingRequest: () => false,
         resolveRequest: async () => ({ ok: true }),
-        isOwnerObservedSession: () => false,
+        isOwnerScreenSession: () => false,
         agentOf: () => 'main',
         channelFor: (r) => (r.channel === 'dm-bot' && r.account === 'default' ? { adapter: ownerDmCh, account: 'default' } : undefined),
         configuredAccounts: () => ['default'],
@@ -1273,7 +1273,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
         hub,
         hasPendingRequest: (sk, rid) => pending.has(`${sk}/${rid}`),
         resolveRequest: async () => ({ ok: true }),
-        isOwnerObservedSession: () => false,
+        isOwnerScreenSession: () => false,
         agentOf: () => 'dev',
         channelFor: (r) => {
           if (r.channel === 'card-bot') return { adapter: cardCh, account: 'default' };
@@ -1361,7 +1361,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
       hub,
       hasPendingRequest: (sk, rid) => sk === 's:reuse' && rid === '1' && pendingTurn !== undefined,
       resolveRequest: async () => ({ ok: true }),
-      isOwnerObservedSession: () => false,
+      isOwnerScreenSession: () => false,
       agentOf: () => 'dev',
       channelFor: (r) => (r.channel === 'card-bot' ? { adapter: cardCh, account: 'default' } : undefined),
       configuredAccounts: () => ['default'],
@@ -1481,7 +1481,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
           pending.delete(`${sk}/${rid}`);
           return { ok: true };
         },
-        isOwnerObservedSession: () => false,
+        isOwnerScreenSession: () => false,
         agentOf: () => 'main',
         channelFor: (r) => {
           if (r.channel === 'imm-bot') return { adapter: immCh, account: 'default' };
@@ -1509,7 +1509,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
         hub,
         hasPendingRequest: () => false,
         resolveRequest: async () => ({ ok: true }),
-        isOwnerObservedSession: () => false,
+        isOwnerScreenSession: () => false,
         agentOf: () => 'main',
         channelFor: (r) => (r.channel === 'quiet-dm' ? { adapter: quietDmCh, account: 'default' } : undefined),
         configuredAccounts: () => ['default'],
@@ -1807,7 +1807,7 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
         hub,
         hasPendingRequest: (sk, rid) => pending.has(`${sk}/${rid}`),
         resolveRequest: async () => ({ ok: true }),
-        isOwnerObservedSession: () => false,
+        isOwnerScreenSession: () => false,
         agentOf: () => 'main',
         channelFor: (r) => (r.channel === 'text-dm' ? { adapter: textCh, account: 'default' } : undefined),
         configuredAccounts: () => ['default'],

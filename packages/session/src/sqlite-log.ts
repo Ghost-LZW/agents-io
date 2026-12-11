@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, backup as sqliteBackup, type StatementSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { restoreEach, type BodyOf, type Decision, type InputRecord, type RestoreFailure, type SessionEvent } from '@agents-io/protocol';
+import { nextBoundDeclaration, restoreEach, type BodyOf, type Decision, type InputRecord, type RestoreFailure, type SessionEvent } from '@agents-io/protocol';
 import { attentionFromSnapshot } from './attention.js';
 import {
   BaseSessionLog,
@@ -495,7 +495,11 @@ function applyLaneContextEvent(
   } else if (b.t === 'notice') {
     if (b.code === 'executor_away') ctx.awayToldBefore = true;
   } else if (b.t === 'session.bound') {
-    if (b.observe) ctx.observeDecl = b.observe;
+    // What the binding that holds the session declares (decision 68): a later binding without a terminal clears it.
+    const next = nextBoundDeclaration(ctx.observeDecl ? { observe: ctx.observeDecl, ...(ctx.observeGen !== undefined ? { generation: ctx.observeGen } : {}) } : undefined, e.generation, b.observe);
+    ctx.observeDecl = next?.observe ?? null;
+    if (next) ctx.observeGen = next.generation;
+    else delete ctx.observeGen;
   }
   return newlyHanded;
 }

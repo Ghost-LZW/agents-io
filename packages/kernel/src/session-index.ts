@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   WORKSPACE_LIMITS,
+  nextBoundDeclaration,
   normalizeScopedRecordPath,
   paginateDiffFiles,
   restoreEach,
@@ -20,6 +21,7 @@ import {
   type SessionFileEntry,
   type SessionFilesAnswer,
 } from '@agents-io/protocol';
+import { planSetsModel } from './session-caps.js';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -184,6 +186,13 @@ const MODEL_CONFIRMED_COLUMNS = ['model_confirmed TEXT'] as const;
 
 /** Watermark for observed `first_line` backfill so observed sessions without a `user_message` are never re-scanned on restart. */
 const FIRST_LINE_COLUMNS = ['first_line_seq INTEGER'] as const;
+
+/**
+ * The binding generation of `observe_json` (decision 68): a later binding that declares no terminal
+ * clears it (`nextBoundDeclaration`). Added empty to an older table: such a row's declaration counts
+ * as older than any binding.
+ */
+const OBSERVE_GEN_COLUMNS = ['observe_gen INTEGER'] as const;
 
 const FILES_DDL = `CREATE TABLE IF NOT EXISTS session_files (
   session_key TEXT NOT NULL,
@@ -625,12 +634,8 @@ export interface IndexPosition {
 type Raw = Record<string, string | number | null>;
 
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
-const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned', 'model_confirmed'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json'], ['context_json']] as const;
+const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json', 'observe_gen'], ['model_id', 'model_harness', 'model_planned', 'model_confirmed'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json'], ['context_json']] as const;
 
-/** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself, and never a row with a host-placed configured agent unless keyed `observe:`). */
-const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
-const isObservedRow = (sessionKey: string, observe: ObserveDeclaration | undefined, agent: string | null | undefined): boolean =>
-  sessionKey.startsWith('observe:') || (isObserved(observe) && (agent === null || agent === undefined || agent === ''));
 
 /** Fold output token counts from a durable `usage` payload into `counts.outputTokens`, keeping cumulative snapshots separate from per-turn deltas. */
 function applyOutputTokens(counts: SessionCounts, raw: unknown, prevCum: number): { changed: boolean; nextCum: number } {
@@ -778,6 +783,7 @@ export class SessionIndex {
         "UPDATE session_index SET first_line_seq = seq WHERE first_line IS NOT NULL OR observe_json IS NULL OR COALESCE(json_extract(observe_json, '$.origin'), '') = 'pane'",
       );
     }
+    for (const c of OBSERVE_GEN_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     const fileCols = new Set((this.db.prepare('PRAGMA table_info(session_files)').all() as { name: string }[]).map((c) => c.name));
     if (!fileCols.has('outside')) this.db.exec('ALTER TABLE session_files ADD COLUMN outside INTEGER NOT NULL DEFAULT 0');
     // The listing's order (`page`), without a scan and sort of the whole table.
@@ -811,14 +817,14 @@ export class SessionIndex {
       filesOutsideSeq: this.db.prepare('UPDATE session_index SET files_outside_seq = MAX(COALESCE(files_outside_seq, 0), ?1) WHERE session_key = ?2'),
       firstLineSeq: this.db.prepare('UPDATE session_index SET first_line_seq = MAX(COALESCE(first_line_seq, 0), ?1) WHERE session_key = ?2'),
       observedKeys: this.db.prepare(
-        "SELECT session_key FROM session_index WHERE session_key LIKE 'observe:%' OR (observe_json IS NOT NULL AND COALESCE(json_extract(observe_json, '$.origin'), '') != 'pane' AND agent IS NULL)",
+        "SELECT session_key FROM session_index WHERE observe_json IS NOT NULL AND COALESCE(json_extract(observe_json, '$.origin'), '') != 'pane' AND agent IS NULL",
       ),
       paneKeys: this.db.prepare(
         "SELECT session_key FROM session_index WHERE (pane_json IS NOT NULL OR json_extract(observe_json, '$.origin') = 'pane') AND archived_at IS NULL",
       ),
       unarchivedKeys: this.db.prepare('SELECT session_key FROM session_index WHERE archived_at IS NULL'),
       drivenCandidateKeys: this.db.prepare(
-        "SELECT session_key FROM session_index WHERE session_key NOT LIKE 'observe:%' AND (agent IS NOT NULL OR pane_json IS NOT NULL OR observe_json IS NOT NULL)",
+        'SELECT session_key FROM session_index WHERE agent IS NOT NULL OR pane_json IS NOT NULL OR observe_json IS NOT NULL',
       ),
       upsertFileChange: this.db.prepare(
         `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id, outside)
@@ -925,7 +931,7 @@ export class SessionIndex {
       heads,
       ([key, head]) => {
         const row = have.get(key);
-        const observedRow = row !== undefined && isObservedRow(key, parse<ObserveDeclaration>(row.observe_json), row.agent);
+        const observedRow = row !== undefined && !planSetsModel(parse<ObserveDeclaration>(row.observe_json));
         const staleObservedModel = row !== undefined && row.model_planned !== null && observedRow;
         // Each session in its own savepoint: one that fails is left as it was, marked dirty.
         this.db.exec('SAVEPOINT session_index_row');
@@ -1062,7 +1068,7 @@ export class SessionIndex {
             this.q.markLegacyOutsideFiles.run(key);
             this.q.filesOutsideSeq.run(row.seq, key);
           }
-          if (row.model_planned === null || !isObservedRow(key, parse<ObserveDeclaration>(row.observe_json), row.agent)) return;
+          if (row.model_planned === null || planSetsModel(parse<ObserveDeclaration>(row.observe_json))) return;
           const old = this.raw(key);
           if (!old) return;
           const sets: Record<string, string | number | null> = { model_planned: null };
@@ -1282,19 +1288,29 @@ export class SessionIndex {
       case 'session.bound': {
         const row = this.raw(key);
         const pending = b.nativeId.startsWith('pending:');
-        const sets: Record<string, string | null> = {};
+        const sets: Record<string, string | number | null> = {};
         if (!pending) {
           const natives = parse<Record<string, string>>(row?.natives_json) ?? {};
           natives[e.harness] = b.nativeId;
           sets.natives_json = JSON.stringify(natives);
         }
+        // What the binding that holds the session declares (decision 68): a later binding without a terminal clears what an earlier one declared.
+        const prior = typeof row?.observe_json === 'string' ? parse<ObserveDeclaration>(row.observe_json) : undefined;
+        const held = nextBoundDeclaration(prior ? { observe: prior, ...(typeof row?.observe_gen === 'number' ? { generation: row.observe_gen } : {}) } : undefined, e.generation, b.observe);
+        if (prior !== undefined && held === undefined) {
+          sets.observe_json = null;
+          sets.observe_native = null;
+          sets.pane_json = null;
+          sets.observe_gen = null;
+        }
         if (b.observe) {
           sets.observe_json = JSON.stringify(b.observe);
+          sets.observe_gen = e.generation;
           if (!pending) sets.observe_native = b.nativeId;
           sets.pane_json = b.observe.pane ? JSON.stringify(b.observe.pane) : null;
           const cwd = (b.observe as { cwd?: unknown }).cwd;
           if (typeof cwd === 'string' && cwd) sets.cwd = cwd;
-          if (isObservedRow(key, b.observe, typeof row?.agent === 'string' ? row.agent : null) && row?.model_planned !== null && row?.model_planned !== undefined) {
+          if (!planSetsModel(b.observe) && row?.model_planned !== null && row?.model_planned !== undefined) {
             sets.model_planned = null;
             if (row.model_id === row.model_planned) {
               sets.model_id = null;
@@ -1334,7 +1350,7 @@ export class SessionIndex {
         // An observed (hand-opened) session runs whatever its person chose: a plan means nothing.
         if (!b.run?.model) break;
         const r = this.raw(key);
-        if (isObservedRow(key, parse<ObserveDeclaration>(r?.observe_json), typeof r?.agent === 'string' ? r.agent : null)) break;
+        if (!planSetsModel(parse<ObserveDeclaration>(r?.observe_json))) break;
         const planned = b.run.model;
         if (r?.model_harness !== e.harness || r?.model_planned !== planned) {
           const keepConfirmed = r?.model_harness === e.harness && r?.model_confirmed === planned ? planned : null;
@@ -1949,7 +1965,7 @@ export class SessionIndex {
     return typeof v === 'number' ? v : undefined;
   }
 
-  /** Session keys of hand-opened observed terminal sessions (excluding pane-hosted sessions). */
+  /** Keys of sessions a terminal agents-io did not open holds (their binding declares one, not `origin: "pane"`) that no configured agent placed (candidates for the startup pin heal). */
   observedKeys(): string[] {
     return (this.q.observedKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
@@ -1964,7 +1980,7 @@ export class SessionIndex {
     return (this.q.unarchivedKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
-  /** Non-`observe:` session keys that have a recorded agent, pane, or observe row (candidates for startup pin repair). */
+  /** Keys of sessions that have a recorded agent, pane, or observe row (candidates for startup pin repair). */
   drivenCandidateKeys(): string[] {
     return (this.q.drivenCandidateKeys.all() as { session_key: string }[]).map((r) => r.session_key);
   }

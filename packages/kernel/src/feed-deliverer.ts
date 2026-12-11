@@ -201,9 +201,12 @@ export interface FeedDelivererDeps {
   hub: Hub;
   hasPendingRequest: (sessionKey: string, requestId: string) => boolean;
   resolveRequest: (sessionKey: string, requestId: string, decision: Decision, origin: Origin) => Promise<CommandResult>;
-  isOwnerObservedSession: (sessionKey: string) => boolean;
-  /** True where a card that names nobody is the owners' (a session in a terminal, whoever started it; not shared or isolated). */
-  isOwnerScreenSession?: (sessionKey: string) => boolean;
+  /**
+   * Its owners may answer a request of this session that names nobody: the request is answered in
+   * the session's terminal (its binding declares `answers: "screen"` or `"none"`), whoever started it;
+   * never a shared or isolated session.
+   */
+  isOwnerScreenSession: (sessionKey: string) => boolean;
   agentOf: (sessionKey: string) => string | undefined;
   channelFor: (route: { channel: string; account: string }) => { adapter: ChannelAdapter; account: string } | undefined;
   configuredAccounts: (channel: string) => string[];
@@ -849,7 +852,7 @@ export class FeedDeliverer {
     const owners = this.ownersSet();
     if (owners.size === 0) return;
     const hasOwnerPrincipal = req.resolver.principals.some((p) => owners.has(p));
-    const observedOwner = req.resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey);
+    const observedOwner = req.resolver.principals.length === 0 && this.d.isOwnerScreenSession(sessionKey);
     if (!hasOwnerPrincipal && !observedOwner) return;
 
     const category = requestCategory(req);
@@ -1007,7 +1010,7 @@ export class FeedDeliverer {
       req.resolver?.kind === 'human' &&
       owners.size > 0 &&
       (req.resolver.principals.some((p) => owners.has(p)) ||
-        (req.resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey)));
+        (req.resolver.principals.length === 0 && this.d.isOwnerScreenSession(sessionKey)));
 
     const category = requestCategory(req);
     const itemKey = `req:${sessionKey}/${turnKey}/${req.requestId}:rem:${stage}`;

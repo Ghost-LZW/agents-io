@@ -26,6 +26,27 @@ export interface SessionCapsSources {
 
 const INPUT: Record<string, SessionCaps['input']> = { none: 'none', pane: 'limited', native: 'full' };
 
+/**
+ * Whether a terminal agents-io did not open holds the session now (`Placement.observed`,
+ * `SessionInfo.observed`): the binding that holds it declares a terminal, and not a tab agents-io
+ * started (`origin: "pane"`). Read from that binding's declaration only, so a session the host
+ * started and one a person opened go the same way while the same kind of terminal holds them
+ * (decision 68).
+ */
+export function heldByTerminal(o: ObserveDeclaration | undefined): boolean {
+  return o !== undefined && o.origin !== 'pane';
+}
+
+/**
+ * Whether a turn's planned model is what its harness runs (the session index's `model_planned`):
+ * where no terminal holds the session, where agents-io started the terminal (it starts it with the
+ * plan), or where the terminal takes a model change typed into it (`paneCaps.modelSwitch: "turn"`).
+ * A terminal a person started that takes none runs what they chose there.
+ */
+export function planSetsModel(o: ObserveDeclaration | undefined): boolean {
+  return !heldByTerminal(o) || o?.paneCaps?.modelSwitch === 'turn';
+}
+
 export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
   const o = s.observe;
   // What a terminal the session is typed into takes from here (model, effort, plan, compact), whoever started it (decision 68).

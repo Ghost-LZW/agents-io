@@ -1221,9 +1221,8 @@ export interface IoRuleEngineDeps {
   requestWait: RequestWaitStore;
   feedDeliverer: FeedDeliverer;
   owners: () => readonly string[];
-  isOwnerObservedSession: (sessionKey: string) => boolean;
-  /** True where a card that names nobody is the owners' (a session in a terminal, whoever started it; not shared or isolated). */
-  isOwnerScreenSession?: (sessionKey: string) => boolean;
+  /** Its owners may answer a request of this session that names nobody: it is answered in its terminal (not a shared or isolated session). */
+  isOwnerScreenSession: (sessionKey: string) => boolean;
   agentOfSession: (sessionKey: string) => string | undefined;
   bindingOfSession: (sessionKey: string, ctx?: TurnContext) => string | undefined;
   isChannelReachable: (target: Extract<IoRuleTarget, { kind: 'channel' }>) => boolean;
@@ -1529,7 +1528,7 @@ export class IoRuleEngine implements RequestScheduleDriver {
     const owners = new Set(this.d.owners());
     if (owners.size === 0) return false;
     if (resolver.principals.some((p) => owners.has(p))) return true;
-    return resolver.principals.length === 0 && (this.d.isOwnerScreenSession ?? this.d.isOwnerObservedSession)(sessionKey);
+    return resolver.principals.length === 0 && this.d.isOwnerScreenSession(sessionKey);
   }
 
   private sessionWatchedOf(sessionKey: string | undefined): boolean | undefined {

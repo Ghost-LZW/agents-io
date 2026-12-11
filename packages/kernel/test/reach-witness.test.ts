@@ -389,7 +389,7 @@ describe('Host standing & witness validation (RF-19, RF-20)', () => {
     }
 
     // A terminal session the host follows can be given answer standing, like a hosted one.
-    expect((gw as unknown as { hasObservedTerminal(k: string): boolean }).hasObservedTerminal(adopted)).toBe(true);
+    expect((gw as unknown as { heldByTerminal(k: string): boolean }).heldByTerminal(adopted)).toBe(true);
     expect(
       gw.rulesAdd(ownerOrigin, {
         id: 'terminal-answers',
