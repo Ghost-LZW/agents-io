@@ -9146,7 +9146,12 @@ ${a.summary}` }],
     const creator = this.placeRecord(key)?.creator;
     if (creator !== undefined) return creator;
     if (this.heldByTerminal(key)) return 'me';
-    return this.sessionHolder(key, this.ownerPrincipals());
+    try {
+      return this.sessionHolder(key, this.ownerPrincipals());
+    } catch {
+      // A log that cannot be read (RS-10) tells nobody.
+      return undefined;
+    }
   }
 
   /** Whether owner rules may treat `key` as the owner's: never a module-isolated or shared session; else by `sessionPrincipal`. */
