@@ -260,7 +260,7 @@ export interface ModuleRegistryOptions {
 /** What `kernel:<capability>` may name in `ModuleManifest.needs`: the members of `KernelContext`. */
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
-  'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
+  'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'sentBy', 'explain', 'host',
   'schedules', 'timers', 'slots', 'http', 'release', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries', 'items', 'rules',
 ];
 
@@ -1394,6 +1394,8 @@ export interface KernelBackend {
   redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context'; note?: string }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
   /** `KernelContext.causeOf`: the cause the outbox gives a send of that turn; undefined for a turn the session's lane does not know. */
   causeOf(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined;
+  /** `KernelContext.sentBy`: the session whose turn delivered that platform message. */
+  sentBy?(channel: string, providerMessageId: string): { sessionKey: string; turnId: string } | undefined;
   explain(inputId: string, chain: boolean): KernelOutcome;
   hostConnected(): boolean;
   hostAnswers(hook: string): boolean;
@@ -2365,6 +2367,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     causeOf: (sessionKey, turnId) => {
       const c = live().causeOf(text(sessionKey, 'causeOf: sessionKey'), text(turnId, 'causeOf: turnId'));
       return c ? { hop: c.hop, chain: c.chain } : undefined;
+    },
+    sentBy: (channel, providerMessageId) => {
+      const r = live().sentBy?.(text(channel, 'sentBy: channel'), text(providerMessageId, 'sentBy: providerMessageId'));
+      return r ? { sessionKey: r.sessionKey, turnId: r.turnId } : undefined;
     },
     explain: (inputId, chain) => live().explain(inputId, chain ?? false),
     host: {

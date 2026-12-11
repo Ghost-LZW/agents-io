@@ -3029,6 +3029,7 @@ export class Gateway {
         return { ok: true, sessionKey: r.delivery.sessionKey, inputId: r.inputId };
       },
       causeOf: (key, turnId) => gw().turnCause(key, turnId),
+      sentBy: (channel, id) => gw().sentBy(channel, id),
       explain: (id, chain) => gw().explain(id, chain),
       hostConnected: () => gw().router.hostConnected,
       hostAnswers: (hook) => gw().host.answers(hook as CalloutHook),
@@ -5635,6 +5636,12 @@ export class Gateway {
     if (!r?.turnId) return undefined;
     const agent = r.agent ?? this.o.config.defaultAgent ?? 'default';
     return { from: { agent, sessionKey: r.sessionKey }, turnId: r.turnId, ...(r.provenance ? { provenance: r.provenance } : {}) };
+  }
+
+  /** `KernelContext.sentBy`: the outbound index's session for a platform message a turn here delivered. */
+  sentBy(channel: string, id: string): { sessionKey: string; turnId: string } | undefined {
+    const r = this.records.outboundByMessage(channel, id);
+    return r?.turnId !== undefined ? { sessionKey: r.sessionKey, turnId: r.turnId } : undefined;
   }
 
   /**
