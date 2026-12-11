@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { ChannelAdapter, ChannelCaps, ChannelContext, SendResult } from "@agents-io/protocol";
 import { buildFeishuCard } from "./card.js";
 import { parseAlertmanager } from "./parse.js";
@@ -29,7 +29,7 @@ export interface AlertmanagerConfig {
 
 /** A rendered notification handed to the feature module for deterministic delivery. */
 export interface AlertNotification {
-  /** Deterministic outbox/operation id for dedup across Alertmanager retries. */
+  /** Outbox/operation id, fresh per webhook POST (see `newOperationId`). */
   operationId: string;
   /** Plain/markdown fallback text. */
   text: string;
@@ -56,15 +56,15 @@ function bearer(req: IncomingMessage): string | undefined {
   return undefined;
 }
 
-/** Stable id per group + status + alert set, so unchanged repeats collapse and recovery differs. */
-export function operationIdFor(account: string, p: AlertmanagerPayload): string {
-  const alerts = [...p.alerts]
-    .map((a) => `${a.fingerprint ?? ""}:${a.status}:${a.startsAt}`)
-    .sort()
-    .join("|");
-  const basis = `${p.groupKey ?? ""}|${p.status}|${alerts}`;
-  const hash = createHash("sha256").update(basis).digest("hex").slice(0, 24);
-  return `am-${account}-${hash}`;
+/**
+ * Per-webhook-POST id. Alertmanager sends a repeat notification (`repeat_interval`) as a new
+ * POST with the same content, so a content-hash id would be de-duplicated by the durable outbox
+ * and the reminder never delivered. A fresh id per POST lets repeats through; the outbox still
+ * retries the same id internally, and Alertmanager re-POSTs only after a non-2xx answer.
+ * An occasional duplicate is preferable to a missing reminder.
+ */
+export function newOperationId(account: string): string {
+  return `am-${account}-${randomBytes(12).toString("hex")}`;
 }
 
 export class AlertmanagerChannel implements ChannelAdapter {
@@ -194,7 +194,7 @@ export class AlertmanagerChannel implements ChannelAdapter {
     }
 
     const notification: AlertNotification = {
-      operationId: operationIdFor(this.cfg.account, payload),
+      operationId: newOperationId(this.cfg.account),
       text: renderAlertmanager(payload),
       card: buildFeishuCard(payload),
       payload,
